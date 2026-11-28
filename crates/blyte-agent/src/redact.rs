@@ -39,7 +39,7 @@ impl Redactor {
         Self::for_root_with_main(root, main_checkout.as_deref())
     }
 
-    pub fn for_root_with_main(
+    pub(crate) fn for_root_with_main(
         root: &Path,
         main_checkout: Option<&Path>,
     ) -> Result<Redactor, String> {

@@ -474,7 +474,7 @@ fn run_combine_inner(
             &shell,
             &gate,
             &worktree_dir,
-            Some(&repo_dirs.main_checkout),
+            &repo_dirs.main_checkout,
             &[],
             &mut deadline,
             |_| {},
