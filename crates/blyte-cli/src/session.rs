@@ -120,6 +120,12 @@ pub enum EntryBody {
         reason: String,
         publish: blyte_agent::approval::PublishDetails,
     },
+    LandApprovalRequested {
+        id: String,
+        command: String,
+        reason: String,
+        land: blyte_agent::approval::LandDetails,
+    },
     ApprovalAnswered {
         id: String,
         command: String,
@@ -195,7 +201,9 @@ enum EntryBodyWire {
         command: String,
         reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        publish: Option<blyte_agent::approval::PublishDetails>,
+        publish: Option<Box<blyte_agent::approval::PublishDetails>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        land: Option<Box<blyte_agent::approval::LandDetails>>,
     },
     ApprovalAnswered {
         id: String,
@@ -287,6 +295,7 @@ impl From<EntryBody> for EntryBodyWire {
                 command,
                 reason,
                 publish: None,
+                land: None,
             },
             EntryBody::PublishApprovalRequested {
                 id,
@@ -297,7 +306,20 @@ impl From<EntryBody> for EntryBodyWire {
                 id,
                 command,
                 reason,
-                publish: Some(publish),
+                publish: Some(Box::new(publish)),
+                land: None,
+            },
+            EntryBody::LandApprovalRequested {
+                id,
+                command,
+                reason,
+                land,
+            } => EntryBodyWire::ApprovalRequested {
+                id,
+                command,
+                reason,
+                publish: None,
+                land: Some(Box::new(land)),
             },
             EntryBody::ApprovalAnswered {
                 id,
@@ -325,9 +347,11 @@ impl From<EntryBody> for EntryBodyWire {
     }
 }
 
-impl From<EntryBodyWire> for EntryBody {
-    fn from(wire: EntryBodyWire) -> Self {
-        match wire {
+impl TryFrom<EntryBodyWire> for EntryBody {
+    type Error = &'static str;
+
+    fn try_from(wire: EntryBodyWire) -> Result<Self, &'static str> {
+        let body = match wire {
             EntryBodyWire::UserMessage {
                 text,
                 reports,
@@ -397,6 +421,7 @@ impl From<EntryBodyWire> for EntryBody {
                 command,
                 reason,
                 publish: None,
+                land: None,
             } => EntryBody::ApprovalRequested {
                 id,
                 command,
@@ -407,12 +432,32 @@ impl From<EntryBodyWire> for EntryBody {
                 command,
                 reason,
                 publish: Some(publish),
+                land: None,
             } => EntryBody::PublishApprovalRequested {
                 id,
                 command,
                 reason,
-                publish,
+                publish: *publish,
             },
+            EntryBodyWire::ApprovalRequested {
+                id,
+                command,
+                reason,
+                publish: None,
+                land: Some(land),
+            } => EntryBody::LandApprovalRequested {
+                id,
+                command,
+                reason,
+                land: *land,
+            },
+            EntryBodyWire::ApprovalRequested {
+                publish: Some(_),
+                land: Some(_),
+                ..
+            } => {
+                return Err("approval_requested entry cannot have both publish and land");
+            }
             EntryBodyWire::ApprovalAnswered {
                 id,
                 command,
@@ -435,7 +480,8 @@ impl From<EntryBodyWire> for EntryBody {
                 queued,
                 held,
             },
-        }
+        };
+        Ok(body)
     }
 }
 
@@ -453,7 +499,8 @@ impl<'de> serde::Deserialize<'de> for EntryBody {
     where
         D: serde::Deserializer<'de>,
     {
-        EntryBodyWire::deserialize(deserializer).map(EntryBody::from)
+        let wire = EntryBodyWire::deserialize(deserializer)?;
+        EntryBody::try_from(wire).map_err(serde::de::Error::custom)
     }
 }
 
@@ -497,6 +544,13 @@ impl SurfaceApprover {
         })
     }
 
+    pub fn has_pending_land(&self, request: &str) -> bool {
+        let state = self.shared.lock_state();
+        state.approvals.values().any(|record| {
+            record.answer.is_none() && record.land_request.as_deref() == Some(request)
+        })
+    }
+
     fn wait_for_approval(&self, id: &str) -> blyte_agent::approval::Approval {
         let mut state = self.shared.lock_state();
         loop {
@@ -531,6 +585,7 @@ impl blyte_agent::approval::Approver for SurfaceApprover {
                     order,
                     command: command.to_string(),
                     publish_request: None,
+                    land_request: None,
                     answer: None,
                 },
             );
@@ -566,6 +621,7 @@ impl blyte_agent::approval::Approver for SurfaceApprover {
                     order,
                     command: command.clone(),
                     publish_request: Some(details.request.clone()),
+                    land_request: None,
                     answer: None,
                 },
             );
@@ -575,6 +631,43 @@ impl blyte_agent::approval::Approver for SurfaceApprover {
                 command,
                 reason: details.title.clone(),
                 publish: details.clone(),
+            });
+            id
+        };
+        sync_activity_hook(&self.shared);
+        self.shared.log_cv.notify_all();
+        self.wait_for_approval(&id)
+    }
+
+    fn ask_land(
+        &self,
+        details: &blyte_agent::approval::LandDetails,
+    ) -> blyte_agent::approval::Approval {
+        let id = {
+            let mut state = self.shared.lock_state();
+            if state.closed {
+                return blyte_agent::approval::Approval::Denied;
+            }
+            state.next_approval_id += 1;
+            let order = state.next_approval_id;
+            let id = format!("approval-{order}");
+            let command = format!("land {}", details.request);
+            state.approvals.insert(
+                id.clone(),
+                ApprovalRecord {
+                    order,
+                    command: command.clone(),
+                    publish_request: None,
+                    land_request: Some(details.request.clone()),
+                    answer: None,
+                },
+            );
+            state.surface_state = SurfaceState::Approval;
+            state.push_entry(EntryBody::LandApprovalRequested {
+                id: id.clone(),
+                command,
+                reason: details.title.clone(),
+                land: details.clone(),
             });
             id
         };
@@ -800,6 +893,7 @@ struct ApprovalRecord {
     order: u64,
     command: String,
     publish_request: Option<String>,
+    land_request: Option<String>,
     answer: Option<ApprovalAnswer>,
 }
 
@@ -982,6 +1076,7 @@ fn max_approval_id(entries: &[Entry]) -> u64 {
         .filter_map(|e| match &e.body {
             EntryBody::ApprovalRequested { id, .. }
             | EntryBody::PublishApprovalRequested { id, .. }
+            | EntryBody::LandApprovalRequested { id, .. }
             | EntryBody::ApprovalAnswered { id, .. } => {
                 id.strip_prefix("approval-")?.parse::<u64>().ok()
             }
@@ -1436,6 +1531,13 @@ impl Session {
         let state = self.guard.shared.lock_state();
         state.approvals.values().any(|record| {
             record.answer.is_none() && record.publish_request.as_deref() == Some(request)
+        })
+    }
+
+    pub fn has_pending_land(&self, request: &str) -> bool {
+        let state = self.guard.shared.lock_state();
+        state.approvals.values().any(|record| {
+            record.answer.is_none() && record.land_request.as_deref() == Some(request)
         })
     }
 

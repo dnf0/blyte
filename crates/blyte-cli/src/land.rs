@@ -2,8 +2,16 @@ use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use blyte_agent::approval::{Approval, Approver, LandDetails};
 
 use crate::publish::{output_detail, run_gh, run_git};
+use crate::requests::{
+    check_request_ownership, load_published_record, write_published_record, RequestOwnership,
+    RequestOwnershipError,
+};
+use crate::serve::Surface;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullRequestInfo {
@@ -313,4 +321,210 @@ pub fn update_default_branch(root: &Path, base: &str) -> Result<String, String> 
         "fetched origin/{base} and fast-forwarded {base} in {}",
         root.display()
     ))
+}
+
+pub trait Lander: Send + Sync {
+    fn view(&self, root: &Path, url: &str) -> Result<PullRequestInfo, String>;
+    fn check(
+        &self,
+        root: &Path,
+        command: &str,
+        number: u64,
+        commit: &str,
+    ) -> Result<CheckReport, String>;
+    fn merge(&self, root: &Path, url: &str, commit: &str) -> Result<(), String>;
+    fn update(&self, root: &Path, base: &str) -> Result<String, String>;
+}
+
+pub struct RealLander;
+
+impl Lander for RealLander {
+    fn view(&self, root: &Path, url: &str) -> Result<PullRequestInfo, String> {
+        view_pull_request(root, url)
+    }
+
+    fn check(
+        &self,
+        root: &Path,
+        command: &str,
+        number: u64,
+        commit: &str,
+    ) -> Result<CheckReport, String> {
+        run_land_check(root, command, number, commit)
+    }
+
+    fn merge(&self, root: &Path, url: &str, commit: &str) -> Result<(), String> {
+        merge_pull_request(root, url, commit)
+    }
+
+    fn update(&self, root: &Path, base: &str) -> Result<String, String> {
+        update_default_branch(root, base)
+    }
+}
+
+pub struct SurfaceLandTool {
+    surface: Arc<Surface>,
+    approver: Arc<dyn Approver>,
+    lander: Arc<dyn Lander>,
+}
+
+impl SurfaceLandTool {
+    pub fn new(surface: Arc<Surface>) -> Self {
+        let approver: Arc<dyn Approver> = surface.session.approver();
+        Self {
+            surface,
+            approver,
+            lander: Arc::new(RealLander),
+        }
+    }
+
+    pub fn with_lander(
+        surface: Arc<Surface>,
+        approver: Arc<dyn Approver>,
+        lander: Arc<dyn Lander>,
+    ) -> Self {
+        Self {
+            surface,
+            approver,
+            lander,
+        }
+    }
+}
+
+impl blyte_agent::tools::LandTool for SurfaceLandTool {
+    fn land(&self, request: &str) -> Result<String, String> {
+        land_request(
+            &self.surface,
+            self.approver.as_ref(),
+            self.lander.as_ref(),
+            request,
+        )
+    }
+}
+
+pub fn land_request(
+    surface: &Surface,
+    approver: &dyn Approver,
+    lander: &dyn Lander,
+    request: &str,
+) -> Result<String, String> {
+    if let Some(started_by) = blyte_agent::tools::blyte_started_by() {
+        return Err(format!(
+            "cannot land during a turn started by another surface ({started_by})"
+        ));
+    }
+
+    crate::dispatch::validate_request_id(request)?;
+    match check_request_ownership(surface, request) {
+        Ok(RequestOwnership::Owned) => {}
+        Ok(RequestOwnership::OtherSurface) => {
+            return Err(format!("request {request} belongs to another surface"));
+        }
+        Ok(RequestOwnership::Unowned) => {
+            return Err(format!("request {request} was not started by this surface"));
+        }
+        Ok(RequestOwnership::NotFound) => {
+            return Err(format!("unknown request {request}"));
+        }
+        Err(RequestOwnershipError::Mixed(msg)) | Err(RequestOwnershipError::IoOrParse(msg)) => {
+            return Err(msg);
+        }
+    }
+
+    let mut published = load_published_record(&surface.root, request)?;
+    let (Some(url), Some(pushed_commit)) = (
+        published.pull_request_url.clone(),
+        published.pushed_commit.clone(),
+    ) else {
+        return Err(format!(
+            "request {request} has no pull request: publish it first"
+        ));
+    };
+    if published.landed_head.is_some() {
+        return Err(format!("request {request} is already landed ({url})"));
+    }
+
+    let land_check = match crate::config::load_with_fallback(&surface.root)? {
+        Some((cfg, _)) => match cfg.surface.land_check {
+            Some(cmd) => cmd,
+            None => {
+                return Err(
+                    "no landing check is set: add land_check to [surface] in blyte.toml, the command that must pass before a merge ({pr} is replaced by the pull request number)"
+                        .to_string(),
+                );
+            }
+        },
+        None => {
+            return Err(
+                "no landing check is set: add land_check to [surface] in blyte.toml, the command that must pass before a merge ({pr} is replaced by the pull request number)"
+                    .to_string(),
+            );
+        }
+    };
+
+    let _in_flight = surface
+        .requests
+        .try_begin_publish(request)
+        .ok_or_else(|| format!("request {request} is already being published or landed"))?;
+
+    let info = lander.view(&surface.root, &url)?;
+    check_landable(&info, &pushed_commit)?;
+
+    let expanded = expand_check_command(&land_check, info.number);
+    let report = lander.check(&surface.root, &land_check, info.number, &pushed_commit)?;
+    if !report.passed {
+        let code = match report.exit_code {
+            Some(c) => c.to_string(),
+            None => "signal".to_string(),
+        };
+        return Err(format!(
+            "the landing check failed (exit {code}): {expanded}\n{}",
+            report.output_tail
+        ));
+    }
+
+    let details = LandDetails {
+        request: request.to_string(),
+        pull_request_url: url.clone(),
+        number: info.number,
+        title: info.title.clone(),
+        branch: info.head_ref_name.clone(),
+        base: info.base_ref_name.clone(),
+        commit: pushed_commit.clone(),
+        check_command: expanded,
+    };
+    match approver.ask_land(&details) {
+        Approval::Approved => {}
+        Approval::Denied => {
+            return Err("the user declined".to_string());
+        }
+        Approval::Unavailable => {
+            return Err("merge approval is not available here".to_string());
+        }
+    }
+
+    lander.merge(&surface.root, &url, &pushed_commit)?;
+
+    published.landed_head = Some(pushed_commit.clone());
+    write_published_record(&surface.root, request, &published)?;
+
+    let notice = format!(
+        "Merged pull request #{} ({url}) into {} at {pushed_commit}",
+        info.number, info.base_ref_name
+    );
+    if let Err(e) = surface
+        .session
+        .record_decision(request, "land", Some(&notice), None)
+    {
+        surface.session.record_error(&format!(
+            "failed to record land decision for {request}: {e}"
+        ));
+    }
+
+    let update_line = match lander.update(&surface.root, &info.base_ref_name) {
+        Ok(msg) => msg,
+        Err(err) => format!("could not update {}: {err}", surface.root.display()),
+    };
+
+    Ok(format!("{notice}\n{update_line}"))
 }

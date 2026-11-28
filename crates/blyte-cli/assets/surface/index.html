@@ -1341,7 +1341,8 @@
       display: none;
     }
 
-    .entry-approval-publish {
+    .entry-approval-publish,
+    .entry-approval-land {
       border-color: var(--accent, var(--amber));
     }
 
@@ -5116,6 +5117,33 @@
               '</div>'
             );
           }
+          if (hasOwn(entry, "land") && entry.land !== undefined && entry.land !== null) {
+            if (!isValidLandDetails(entry.land)) {
+              return renderEntryError(entry.seq, "approval_requested entry has invalid field land");
+            }
+            const l = entry.land;
+            const shortCommit = l.commit.slice(0, 12);
+            return (
+              '<div class="entry entry-approval entry-approval-land" data-seq="' + seqAttr + '" data-approval-card="' + idAttr + '">' +
+                '<div class="approval-header">' +
+                  '<span class="approval-title">Merge pull request #' + escapeHtml(String(l.number)) + '</span>' +
+                  '<span class="approval-badge approval-badge-pending">Waiting for approval</span>' +
+                '</div>' +
+                '<div class="approval-publish-title">' + escapeHtml(l.title) + '</div>' +
+                '<div class="approval-publish-meta">' +
+                  '<div class="approval-publish-row"><span class="approval-publish-label">URL</span><span class="approval-publish-value mono">' + escapeHtml(l.pull_request_url) + '</span></div>' +
+                  '<div class="approval-publish-row"><span class="approval-publish-label">Branch</span><span class="approval-publish-value mono">' + escapeHtml(l.branch) + ' → ' + escapeHtml(l.base) + '</span></div>' +
+                  '<div class="approval-publish-row"><span class="approval-publish-label">Commit</span><span class="approval-publish-value mono">' + escapeHtml(shortCommit) + '</span></div>' +
+                  '<div class="approval-publish-row"><span class="approval-publish-value mono">Landing check passed: ' + escapeHtml(l.check_command) + '</span></div>' +
+                '</div>' +
+                '<div class="approval-actions">' +
+                  '<button type="button" class="btn approval-btn approval-btn-yes" data-approval-id="' + idAttr + '" data-approval-answer="yes"' + disabledAttr + '>Approve once</button>' +
+                  '<button type="button" class="btn approval-btn approval-btn-no" data-approval-id="' + idAttr + '" data-approval-answer="no"' + disabledAttr + '>Refuse</button>' +
+                '</div>' +
+                '<div class="approval-error" hidden></div>' +
+              '</div>'
+            );
+          }
           return (
             '<div class="entry entry-approval" data-seq="' + seqAttr + '" data-approval-card="' + idAttr + '">' +
               '<div class="approval-header">' +
@@ -5173,6 +5201,19 @@
       if (!Array.isArray(p.commits) || !p.commits.every(c => typeof c === "string")) return false;
       if (typeof p.title !== "string") return false;
       if (typeof p.body !== "string") return false;
+      return true;
+    }
+
+    function isValidLandDetails(l) {
+      if (!isPlainObject(l)) return false;
+      if (typeof l.request !== "string" || !l.request) return false;
+      if (typeof l.pull_request_url !== "string") return false;
+      if (typeof l.number !== "number" || !Number.isInteger(l.number) || l.number < 0) return false;
+      if (typeof l.title !== "string") return false;
+      if (typeof l.branch !== "string") return false;
+      if (typeof l.base !== "string") return false;
+      if (typeof l.commit !== "string") return false;
+      if (typeof l.check_command !== "string") return false;
       return true;
     }
 
@@ -5567,13 +5608,14 @@
           continue;
         }
 
-        if (isPlainObject(entry) && entry.kind === "approval_requested" && typeof entry.id === "string" && entry.id && typeof entry.command === "string" && typeof entry.reason === "string" && (!hasOwn(entry, "publish") || entry.publish === undefined || entry.publish === null || isValidPublishDetails(entry.publish)) && hasValidSeq && isTimestamp(entry.ts)) {
+        if (isPlainObject(entry) && entry.kind === "approval_requested" && typeof entry.id === "string" && entry.id && typeof entry.command === "string" && typeof entry.reason === "string" && (!hasOwn(entry, "publish") || entry.publish === undefined || entry.publish === null || isValidPublishDetails(entry.publish)) && (!hasOwn(entry, "land") || entry.land === undefined || entry.land === null || isValidLandDetails(entry.land)) && hasValidSeq && isTimestamp(entry.ts)) {
           pendingApprovalFromSession = false;
           approvalsById.set(entry.id, {
             seq: entry.seq,
             command: entry.command,
             reason: entry.reason,
             publish: hasOwn(entry, "publish") ? entry.publish : null,
+            land: hasOwn(entry, "land") ? entry.land : null,
             answer: null,
             inFlight: false
           });

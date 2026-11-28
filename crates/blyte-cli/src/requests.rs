@@ -132,6 +132,8 @@ pub struct PublishedRecord {
     pub pushed_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_head: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -312,19 +314,19 @@ fn list_start_files(wt_dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(entries)
 }
 
-enum RequestOwnership {
+pub(crate) enum RequestOwnership {
     Owned,
     OtherSurface,
     Unowned,
     NotFound,
 }
 
-enum RequestOwnershipError {
+pub(crate) enum RequestOwnershipError {
     Mixed(String),
     IoOrParse(String),
 }
 
-fn check_request_ownership(
+pub(crate) fn check_request_ownership(
     surface: &Surface,
     request: &str,
 ) -> Result<RequestOwnership, RequestOwnershipError> {
