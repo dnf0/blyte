@@ -1891,8 +1891,12 @@ pub fn publish_request_with_approval(
             (Some(publish_guard), commit)
         }
         crate::config::PublishApproval::Auto => {
+            let publish_guard = surface
+                .requests
+                .try_begin_publish(request)
+                .ok_or_else(|| format!("request {request} is already being published"))?;
             let commit = verify_auto_publish_branch(&surface.root, request, &branch)?;
-            (None, commit)
+            (Some(publish_guard), commit)
         }
     };
 
