@@ -31,6 +31,10 @@ pub trait PublishTool: Send + Sync {
     fn publish(&self, request: &str, title: &str, body: &str) -> Result<String, String>;
 }
 
+pub trait LandTool: Send + Sync {
+    fn land(&self, request: &str) -> Result<String, String>;
+}
+
 pub const PUBLISH_TITLE_MAX_CHARS: usize = 200;
 pub const PUBLISH_BODY_MAX_BYTES: usize = 20_000;
 
@@ -46,6 +50,7 @@ static BLYTE_SURFACE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new
 static APPROVAL: std::sync::RwLock<Option<ApprovalConfig>> = std::sync::RwLock::new(None);
 static PEER_TOOLS: std::sync::RwLock<Option<Arc<dyn PeerTools>>> = std::sync::RwLock::new(None);
 static PUBLISH_TOOL: std::sync::RwLock<Option<Arc<dyn PublishTool>>> = std::sync::RwLock::new(None);
+static LAND_TOOL: std::sync::RwLock<Option<Arc<dyn LandTool>>> = std::sync::RwLock::new(None);
 static WRITE_SCOPE: std::sync::RwLock<Option<WriteScope>> = std::sync::RwLock::new(None);
 thread_local! {
     static BLYTE_REQUEST: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -308,6 +313,20 @@ pub fn set_publish_tool(tool: Option<Arc<dyn PublishTool>>) {
 
 pub fn publish_tool() -> Option<Arc<dyn PublishTool>> {
     PUBLISH_TOOL
+        .read()
+        .map(|r| r.clone())
+        .unwrap_or_else(|e| e.into_inner().clone())
+}
+
+pub fn set_land_tool(tool: Option<Arc<dyn LandTool>>) {
+    match LAND_TOOL.write() {
+        Ok(mut lock) => *lock = tool,
+        Err(poisoned) => *poisoned.into_inner() = tool,
+    }
+}
+
+pub fn land_tool() -> Option<Arc<dyn LandTool>> {
+    LAND_TOOL
         .read()
         .map(|r| r.clone())
         .unwrap_or_else(|e| e.into_inner().clone())
@@ -1230,6 +1249,22 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         });
     }
+    if land_tool().is_some() {
+        tools.push(ToolSpec {
+            name: "land".into(),
+            description: "Merge the pull request of a request you published into the default branch. Runs the repository's landing check first, then asks the user; nothing is merged unless the check passes and the user approves.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "request": {
+                        "type": "string",
+                        "description": "Request id of this surface to land"
+                    }
+                },
+                "required": ["request"]
+            }),
+        });
+    }
     tools
 }
 
@@ -2050,6 +2085,38 @@ fn execute_unbounded(
                 ));
             }
             match tool.publish(request, title.trim(), body) {
+                Ok(text) => ToolOutcome::ok(text),
+                Err(text) => ToolOutcome::err(text),
+            }
+        }
+        "land" => {
+            let Some(tool) = land_tool() else {
+                return ToolOutcome::err("the land tool is not available here");
+            };
+            if !crate::sandbox::is_git_repository(root) {
+                return ToolOutcome::err(NOT_A_GIT_REPOSITORY_ERROR);
+            }
+            if let Some(started_by) = blyte_started_by() {
+                return ToolOutcome::err(format!(
+                    "cannot land during a turn started by another surface ({started_by})"
+                ));
+            }
+            let Some(obj) = args.as_object() else {
+                return ToolOutcome::err("land arguments must be an object");
+            };
+            for key in obj.keys() {
+                if key != "request" {
+                    return ToolOutcome::err(format!("land does not accept field {key}"));
+                }
+            }
+            let Some(request) = obj
+                .get("request")
+                .and_then(|v| v.as_str())
+                .filter(|v| !v.trim().is_empty())
+            else {
+                return ToolOutcome::err("land needs a non-empty request");
+            };
+            match tool.land(request) {
                 Ok(text) => ToolOutcome::ok(text),
                 Err(text) => ToolOutcome::err(text),
             }

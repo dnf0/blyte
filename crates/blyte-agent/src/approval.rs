@@ -13,6 +13,19 @@ pub struct PublishDetails {
     pub body: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LandDetails {
+    pub request: String,
+    pub pull_request_url: String,
+    pub number: u64,
+    pub title: String,
+    pub branch: String,
+    pub base: String,
+    pub commit: String,
+    pub check_command: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Approval {
     Approved,
@@ -26,6 +39,10 @@ pub trait Approver: Send + Sync {
     fn ask_publish(&self, _details: &PublishDetails) -> Approval {
         Approval::Unavailable
     }
+
+    fn ask_land(&self, _details: &LandDetails) -> Approval {
+        Approval::Unavailable
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -37,6 +54,10 @@ impl Approver for NoApprover {
     }
 
     fn ask_publish(&self, _details: &PublishDetails) -> Approval {
+        Approval::Unavailable
+    }
+
+    fn ask_land(&self, _details: &LandDetails) -> Approval {
         Approval::Unavailable
     }
 }
