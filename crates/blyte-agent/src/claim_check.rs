@@ -181,7 +181,7 @@ pub fn check_claims_with_clock(
     for (batch_idx, batch) in batches.iter().enumerate() {
         let pairs: Vec<(usize, &Claim)> =
             batch.iter().enumerate().map(|(i, c)| (i + 1, c)).collect();
-        let mut req = redactor.redact_request(&build_check_request(&pairs));
+        let mut req = build_check_request(&pairs);
 
         let mut parsed: Option<Vec<VerdictItem>> = None;
         let mut out_of_time = false;
@@ -195,7 +195,7 @@ pub fn check_claims_with_clock(
                 req.timeout = Some(time_left);
             }
             out.calls += 1;
-            match provider.complete(&req) {
+            match provider.complete(&redactor.redact_request(&req)) {
                 Ok(resp) => {
                     add_usage(&mut out.usage, &resp.usage);
                     if let Ok(items) = parse_verdict_reply(&resp.text) {
@@ -596,5 +596,79 @@ mod tests {
             2,
             "req: {req_debug}"
         );
+    }
+
+    #[test]
+    fn claim_check_retry_request_is_redacted() {
+        struct RetryCaptureProvider {
+            replies: Mutex<VecDeque<Response>>,
+            seen: Mutex<Vec<Request>>,
+        }
+        impl Provider for RetryCaptureProvider {
+            fn complete(&self, req: &Request) -> Result<Response, ProviderError> {
+                self.seen.lock().unwrap().push(req.clone());
+                let resp = self
+                    .replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("expected scripted reply");
+                Ok(resp)
+            }
+            fn model_id(&self) -> String {
+                "retry-capture".into()
+            }
+        }
+
+        let secret = "sk-test-0123456789abcdef";
+        let claims = vec![Claim {
+            id: 1,
+            line: 1,
+            text: format!("claim mentions {secret}"),
+            quoted: None,
+            evidence: vec![Evidence {
+                path: "src/a.rs".into(),
+                start: 1,
+                end: 1,
+                lines: format!("1\tconst K: &str = \"{secret}\";"),
+            }],
+        }];
+        let provider = RetryCaptureProvider {
+            replies: Mutex::new(VecDeque::from([
+                Response {
+                    text: "not valid json".into(),
+                    ..Default::default()
+                },
+                Response {
+                    text: r#"[{"id": 1, "verdict": "supported", "reason": "ok"}]"#.into(),
+                    ..Default::default()
+                },
+            ])),
+            seen: Mutex::new(Vec::new()),
+        };
+        let redactor = crate::redact::Redactor::from_pairs(vec![("API_KEY".into(), secret.into())]);
+        let res = check_claims_with_clock(
+            &provider,
+            &redactor,
+            &claims,
+            None,
+            &std::time::Instant::now,
+        );
+        assert_eq!(res.calls, 2);
+        assert_eq!(res.parse_errors, 0);
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        for (idx, req) in seen.iter().enumerate() {
+            let req_debug = format!("{req:?}");
+            assert!(
+                !req_debug.contains(secret),
+                "attempt {idx} leaked secret: {req_debug}"
+            );
+            assert_eq!(
+                req_debug.matches("[redacted API_KEY]").count(),
+                2,
+                "attempt {idx} req: {req_debug}"
+            );
+        }
     }
 }

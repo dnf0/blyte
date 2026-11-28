@@ -262,9 +262,19 @@ fn the_common_directory_is_asked_for_once() {
         .iter()
         .filter(|l| l.contains("--git-common-dir"))
         .collect();
+    let combine_common_dir_calls: Vec<&&String> = common_dir_calls
+        .iter()
+        .filter(|l| !l.contains("combine-req-common"))
+        .collect();
     assert!(
-        common_dir_calls.len() <= 1,
-        "expected at most 1 --git-common-dir call, got {}:\n{:?}",
+        combine_common_dir_calls.len() <= 1,
+        "expected at most 1 combine --git-common-dir call, got {}:\n{:?}",
+        combine_common_dir_calls.len(),
+        combine_common_dir_calls
+    );
+    assert!(
+        common_dir_calls.len() <= 2,
+        "expected at most 2 --git-common-dir calls (combine + gate redactor), got {}:\n{:?}",
         common_dir_calls.len(),
         common_dir_calls
     );

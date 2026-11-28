@@ -1839,17 +1839,6 @@ pub fn run_gate_step(
     deadline: Option<std::time::Instant>,
     now: &(dyn Fn() -> std::time::Instant + Sync),
 ) -> (bool, String) {
-    run_gate_step_with_main(shell, cmd, dir, None, deadline, now)
-}
-
-fn run_gate_step_with_main(
-    shell: &dyn Shell,
-    cmd: &str,
-    dir: &Path,
-    main_checkout: Option<&Path>,
-    deadline: Option<std::time::Instant>,
-    now: &(dyn Fn() -> std::time::Instant + Sync),
-) -> (bool, String) {
     let timeout = match deadline {
         Some(d) => {
             let left = d.saturating_duration_since(now());
@@ -1905,11 +1894,7 @@ fn run_gate_step_with_main(
             (false, text)
         }
     };
-    let redactor = match main_checkout {
-        Some(main) => crate::redact::Redactor::for_root_with_main(dir, Some(main)),
-        None => crate::redact::Redactor::for_root(dir),
-    };
-    match redactor {
+    match crate::redact::Redactor::for_root(dir) {
         Ok(redactor) => (passed, redactor.apply(&output)),
         Err(e) => (false, e),
     }
@@ -1925,36 +1910,10 @@ pub fn run_gate_steps(
     on_slot_wait: impl FnOnce(u64),
     now: &(dyn Fn() -> std::time::Instant + Sync),
 ) -> GateRunResult {
-    run_gate_steps_inner(
+    run_gate_steps_cancellable(
         shell,
         gate,
         dir,
-        None,
-        last_failed,
-        deadline,
-        on_slot_wait,
-        now,
-        None,
-    )
-}
-
-/// Run a multi-line verification gate in `dir` through `shell` using an already resolved main checkout path.
-#[allow(clippy::too_many_arguments)]
-pub fn run_gate_steps_with_main(
-    shell: &dyn Shell,
-    gate: &str,
-    dir: &Path,
-    main_checkout: &Path,
-    last_failed: &[String],
-    deadline: &mut Option<std::time::Instant>,
-    on_slot_wait: impl FnOnce(u64),
-    now: &(dyn Fn() -> std::time::Instant + Sync),
-) -> GateRunResult {
-    run_gate_steps_inner(
-        shell,
-        gate,
-        dir,
-        Some(main_checkout),
         last_failed,
         deadline,
         on_slot_wait,
@@ -1969,31 +1928,6 @@ pub fn run_gate_steps_cancellable(
     shell: &dyn Shell,
     gate: &str,
     dir: &Path,
-    last_failed: &[String],
-    deadline: &mut Option<std::time::Instant>,
-    on_slot_wait: impl FnOnce(u64),
-    now: &(dyn Fn() -> std::time::Instant + Sync),
-    cancel: Option<&crate::shell::CancelHandle>,
-) -> GateRunResult {
-    run_gate_steps_inner(
-        shell,
-        gate,
-        dir,
-        None,
-        last_failed,
-        deadline,
-        on_slot_wait,
-        now,
-        cancel,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_gate_steps_inner(
-    shell: &dyn Shell,
-    gate: &str,
-    dir: &Path,
-    main_checkout: Option<&Path>,
     last_failed: &[String],
     deadline: &mut Option<std::time::Instant>,
     on_slot_wait: impl FnOnce(u64),
@@ -2052,8 +1986,7 @@ fn run_gate_steps_inner(
     let steps = gate_steps(gate);
     if steps.len() <= 1 {
         let step_cmd = steps.first().copied().unwrap_or(gate);
-        let (passed, output) =
-            run_gate_step_with_main(shell, step_cmd, dir, main_checkout, *deadline, now);
+        let (passed, output) = run_gate_step(shell, step_cmd, dir, *deadline, now);
         let failures = if passed {
             Vec::new()
         } else {
@@ -2085,8 +2018,7 @@ fn run_gate_steps_inner(
         if cancel.is_some_and(crate::shell::CancelHandle::is_cancelled) {
             break;
         }
-        let (passed, output) =
-            run_gate_step_with_main(shell, step, dir, main_checkout, *deadline, now);
+        let (passed, output) = run_gate_step(shell, step, dir, *deadline, now);
         if !passed {
             formatted_failures.push(format!("$ {step}\n{output}"));
             failures.push(GateStepFailure {
@@ -2130,8 +2062,7 @@ fn run_gate_steps_inner(
         if cancel.is_some_and(crate::shell::CancelHandle::is_cancelled) {
             break;
         }
-        let (passed, output) =
-            run_gate_step_with_main(shell, step, dir, main_checkout, *deadline, now);
+        let (passed, output) = run_gate_step(shell, step, dir, *deadline, now);
         if !passed {
             formatted_failures.push(format!("$ {step}\n{output}"));
             failures.push(GateStepFailure {

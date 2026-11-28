@@ -36,13 +36,6 @@ impl Redactor {
 
     pub fn for_root(root: &Path) -> Result<Redactor, String> {
         let main_checkout = resolve_main_checkout(root)?;
-        Self::for_root_with_main(root, main_checkout.as_deref())
-    }
-
-    pub(crate) fn for_root_with_main(
-        root: &Path,
-        main_checkout: Option<&Path>,
-    ) -> Result<Redactor, String> {
         let mut pairs = Vec::new();
         for &name in shell::HARNESS_ENV {
             if let Some(value) = std::env::var_os(name) {
@@ -55,7 +48,7 @@ impl Redactor {
             }
         }
         read_env_file(&root.join(".env"), &mut pairs)?;
-        if let Some(main_root) = main_checkout {
+        if let Some(main_root) = main_checkout.as_deref() {
             if !same_path(main_root, root) {
                 read_env_file(&main_root.join(".env"), &mut pairs)?;
             }
@@ -187,8 +180,25 @@ impl Redactor {
     }
 }
 
+fn in_git_tree(root: &Path) -> bool {
+    if std::env::var_os("GIT_DIR").is_some() {
+        return true;
+    }
+    let abs_root = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(root),
+            Err(_) => root.to_path_buf(),
+        }
+    };
+    abs_root
+        .ancestors()
+        .any(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
+}
+
 fn resolve_main_checkout(root: &Path) -> Result<Option<PathBuf>, String> {
-    if !crate::sandbox::is_git_repository(root) {
+    if !in_git_tree(root) {
         return Ok(None);
     }
     let output = Command::new("git")
@@ -199,6 +209,9 @@ fn resolve_main_checkout(root: &Path) -> Result<Option<PathBuf>, String> {
         .map_err(|e| format!("cannot run git rev-parse in {}: {e}", root.display()))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("not a git repository (or any") {
+            return Ok(None);
+        }
         return Err(format!(
             "git rev-parse --git-common-dir failed in {}: {}",
             root.display(),
