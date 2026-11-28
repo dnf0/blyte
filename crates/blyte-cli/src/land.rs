@@ -125,8 +125,12 @@ pub fn check_landable(info: &PullRequestInfo, published_commit: &str) -> Result<
     Ok(())
 }
 
+fn land_worktree_rel_path(number: u64) -> PathBuf {
+    Path::new(".wt").join(format!("land-{number}"))
+}
+
 pub fn land_worktree_path(root: &Path, number: u64) -> PathBuf {
-    root.join(".wt").join(format!("land-{number}"))
+    root.join(land_worktree_rel_path(number))
 }
 
 pub fn expand_check_command(command: &str, number: u64) -> String {
@@ -139,7 +143,8 @@ pub fn run_land_check(
     number: u64,
     commit: &str,
 ) -> Result<CheckReport, String> {
-    let wt_path = land_worktree_path(root, number);
+    let wt_rel = land_worktree_rel_path(number);
+    let wt_path = root.join(&wt_rel);
     if wt_path.exists() || wt_path.symlink_metadata().is_ok() {
         let display = wt_path.display();
         return Err(format!(
@@ -149,7 +154,7 @@ pub fn run_land_check(
 
     let add_out = Command::new("git")
         .args(["worktree", "add", "--detach"])
-        .arg(&wt_path)
+        .arg(&wt_rel)
         .arg(commit)
         .current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -162,7 +167,7 @@ pub fn run_land_check(
 
     let expanded = expand_check_command(command, number);
     let check_res = execute_check(&wt_path, &expanded);
-    let remove_res = remove_land_worktree(root, &wt_path);
+    let remove_res = remove_land_worktree(root, &wt_rel, &wt_path);
     match (check_res, remove_res) {
         (Ok(report), Ok(())) => Ok(report),
         (Ok(_), Err(remove_err)) => Err(remove_err),
@@ -204,10 +209,10 @@ fn execute_check(wt_path: &Path, expanded: &str) -> Result<CheckReport, String> 
     })
 }
 
-fn remove_land_worktree(root: &Path, wt_path: &Path) -> Result<(), String> {
+fn remove_land_worktree(root: &Path, wt_rel: &Path, wt_path: &Path) -> Result<(), String> {
     let out = Command::new("git")
         .args(["worktree", "remove", "--force"])
-        .arg(wt_path)
+        .arg(wt_rel)
         .current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()

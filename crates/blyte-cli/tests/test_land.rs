@@ -396,6 +396,77 @@ fn check_runs_in_a_detached_worktree_of_the_commit_and_removes_it() {
     );
 }
 
+fn relative_path(from: &Path, to: &Path) -> PathBuf {
+    let from_parts: Vec<_> = from.components().collect();
+    let to_parts: Vec<_> = to.components().collect();
+    let common = from_parts
+        .iter()
+        .zip(&to_parts)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut rel = PathBuf::new();
+    for _ in common..from_parts.len() {
+        rel.push("..");
+    }
+    for part in &to_parts[common..] {
+        rel.push(part.as_os_str());
+    }
+    rel
+}
+
+#[test]
+fn check_works_with_relative_root_path() {
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut parent = tmp.path().canonicalize().unwrap();
+    while parent.components().count() <= cwd.components().count() {
+        parent = parent.join("sub");
+    }
+    let work = parent.join("repo");
+    std::fs::create_dir_all(&work).unwrap();
+    git(&work, &["init", "-b", "main"]);
+    git(&work, &["config", "user.email", "test@example.com"]);
+    git(&work, &["config", "user.name", "Test User"]);
+    std::fs::write(work.join("README.md"), "hello\n").unwrap();
+    git(&work, &["add", "README.md"]);
+    git(&work, &["commit", "--no-gpg-sign", "-m", "initial commit"]);
+    let commit = git(&work, &["rev-parse", "HEAD"]);
+
+    let rel_work = relative_path(&cwd, &work);
+    assert!(!rel_work.is_absolute());
+    assert_ne!(rel_work, Path::new("."));
+
+    let abs_wt_path = land_worktree_path(&work, 77);
+    let report = run_land_check(&rel_work, "git rev-parse HEAD; pwd", 77, &commit).unwrap();
+
+    assert!(report.passed, "expected pass, got: {report:?}");
+    assert_eq!(report.exit_code, Some(0));
+    assert!(
+        report.output_tail.contains(&commit),
+        "expected output to contain commit {commit}, got: {}",
+        report.output_tail
+    );
+    assert!(
+        report
+            .output_tail
+            .contains(&abs_wt_path.display().to_string()),
+        "expected output to contain {}, got: {}",
+        abs_wt_path.display(),
+        report.output_tail
+    );
+    assert!(!abs_wt_path.exists());
+    let worktrees = git(&work, &["worktree", "list"]);
+    assert!(
+        !worktrees.contains("land-77"),
+        "expected worktree list not to contain land-77, got:\n{worktrees}"
+    );
+    assert!(
+        !work.join(&rel_work).exists(),
+        "stray nested path created at {}",
+        work.join(&rel_work).display()
+    );
+}
+
 #[test]
 fn check_failure_reports_exit_code_and_tail_and_removes_worktree() {
     let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
