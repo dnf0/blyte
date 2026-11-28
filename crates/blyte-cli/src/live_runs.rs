@@ -283,8 +283,16 @@ pub fn collect_in_place(
 
         let summary_path = records_dir.join(format!("{id}.json"));
         if !summary_path.exists() {
-            let pid = start_val.get("pid").and_then(|v| v.as_i64());
-            let is_alive = pid.is_some_and(crate::clean::is_pid_alive);
+            let is_alive = match crate::clean::run_process_alive(&start_val) {
+                Ok(alive) => alive,
+                Err(err) => {
+                    skipped.push(Skipped {
+                        key,
+                        reason: format!("start file unreadable: {err}"),
+                    });
+                    continue;
+                }
+            };
             if is_alive {
                 let (turns, gate_running, activity) =
                     match parse_running_log(&records_dir.join(format!("{id}.log"))) {
