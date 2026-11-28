@@ -640,10 +640,18 @@ fn run_with_task_and_provider(
         }
     };
 
+    let redactor = match blyte_agent::redact::Redactor::for_root(wt) {
+        Ok(r) => r,
+        Err(err) => {
+            return finish_failed(root, id, Some(model_id), None, err);
+        }
+    };
+
     let candidates = crate::fallback_check::added_fallbacks(&diff_out);
     let expect_fallbacks = !candidates.is_empty();
     let req = build_request(task_text, &stat_out, &diff_out, &candidates);
-    let resp = match provider.complete(&req) {
+    let sent_req = redactor.redact_request(&req);
+    let resp = match provider.complete(&sent_req) {
         Ok(r) => r,
         Err(e) => {
             return finish_failed(root, id, Some(model_id), None, e.to_string());
@@ -665,7 +673,8 @@ fn run_with_task_and_provider(
         Err(_) if is_max_tokens(resp.finish_reason.as_deref()) => {
             let mut retry_req = req.clone();
             retry_req.max_output_tokens = retry_req.max_output_tokens.map(|n| n.saturating_mul(2));
-            let resp2 = match provider.complete(&retry_req) {
+            let sent_retry_req = redactor.redact_request(&retry_req);
+            let resp2 = match provider.complete(&sent_retry_req) {
                 Ok(r) => r,
                 Err(e2) => {
                     let err_msg = format!("{e2} (after one retry)");

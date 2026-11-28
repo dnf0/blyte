@@ -739,6 +739,7 @@ impl<'a> Runner<'a> {
 
     fn run_claim_check(
         &self,
+        redactor: &crate::redact::Redactor,
         deadline: Option<std::time::Instant>,
         now: &(dyn Fn() -> std::time::Instant + Sync),
     ) -> Option<claim_check::ClaimCheck> {
@@ -774,6 +775,7 @@ impl<'a> Runner<'a> {
         );
         Some(claim_check::check_claims_with_clock(
             self.provider,
+            redactor,
             &claims,
             deadline,
             now,
@@ -895,6 +897,18 @@ impl<'a> Runner<'a> {
                 return (Outcome::Error(err), RunReport::default());
             }
         };
+        let redactor = match crate::redact::Redactor::for_root(&self.root) {
+            Ok(r) => r,
+            Err(err) => {
+                if let BaseCheck::Polled(handle) = self.base_check {
+                    handle.stop();
+                }
+                if state.runtime.conversation.is_some() {
+                    state.runtime.conversation = Some(history);
+                }
+                return (Outcome::Error(err), RunReport::default());
+            }
+        };
 
         let mut seen_names = HashSet::new();
         if self.research {
@@ -929,6 +943,7 @@ impl<'a> Runner<'a> {
             &mut history,
             &mut seen_names,
             &system,
+            &redactor,
             baseline,
             start_fp,
             loop_deadline,
@@ -966,7 +981,7 @@ impl<'a> Runner<'a> {
                 report.quote_problems = Some(problems);
             }
             if report.claim_check.is_none() && report.claim_check_skipped.is_none() {
-                if let Some(cc) = self.run_claim_check(deadline, now) {
+                if let Some(cc) = self.run_claim_check(&redactor, deadline, now) {
                     report.usage.input += cc.usage.input;
                     report.usage.cached += cc.usage.cached;
                     report.usage.output += cc.usage.output;
@@ -993,6 +1008,7 @@ impl<'a> Runner<'a> {
         history: &mut Vec<Message>,
         seen_names: &mut HashSet<String>,
         system: &str,
+        redactor: &crate::redact::Redactor,
         baseline: Option<String>,
         start_fp: Option<String>,
         deadline: Option<std::time::Instant>,
@@ -1237,6 +1253,7 @@ impl<'a> Runner<'a> {
             last_sent = Some(req.messages.clone());
             // A burst rate limit ended a run after 28 calls (2026-09-23). Transient failures are
             // waited out, but never past the deadline: a run that cannot finish in time reports.
+            let mut sent_req = redactor.redact_request(&req);
             let model_start = now();
             let mut attempt = 0;
             let mut failed_attempts: Vec<FailedAttempt> = Vec::new();
@@ -1247,9 +1264,10 @@ impl<'a> Runner<'a> {
                         return (Outcome::BudgetExhausted, report);
                     }
                     req.timeout = Some(time_left);
+                    sent_req.timeout = Some(time_left);
                 }
                 let call_start = std::time::Instant::now();
-                match self.provider.complete(&req) {
+                match self.provider.complete(&sent_req) {
                     Ok(r) => break (r, call_start),
                     Err(e) => {
                         let (u_in, u_cached, u_out, u_think) = match &e {
@@ -1633,7 +1651,7 @@ impl<'a> Runner<'a> {
                 problems.truncate(research_check::MAX_PROBLEMS);
                 report.quote_problems = Some(problems);
                 if passed {
-                    if let Some(cc) = self.run_claim_check(claim_deadline, now) {
+                    if let Some(cc) = self.run_claim_check(redactor, claim_deadline, now) {
                         report.usage.input += cc.usage.input;
                         report.usage.cached += cc.usage.cached;
                         report.usage.output += cc.usage.output;
@@ -1821,6 +1839,17 @@ pub fn run_gate_step(
     deadline: Option<std::time::Instant>,
     now: &(dyn Fn() -> std::time::Instant + Sync),
 ) -> (bool, String) {
+    run_gate_step_with_main(shell, cmd, dir, None, deadline, now)
+}
+
+fn run_gate_step_with_main(
+    shell: &dyn Shell,
+    cmd: &str,
+    dir: &Path,
+    main_checkout: Option<&Path>,
+    deadline: Option<std::time::Instant>,
+    now: &(dyn Fn() -> std::time::Instant + Sync),
+) -> (bool, String) {
     let timeout = match deadline {
         Some(d) => {
             let left = d.saturating_duration_since(now());
@@ -1876,7 +1905,11 @@ pub fn run_gate_step(
             (false, text)
         }
     };
-    match crate::redact::Redactor::for_root(dir) {
+    let redactor = match main_checkout {
+        Some(main) => crate::redact::Redactor::for_root_with_main(dir, Some(main)),
+        None => crate::redact::Redactor::for_root(dir),
+    };
+    match redactor {
         Ok(redactor) => (passed, redactor.apply(&output)),
         Err(e) => (false, e),
     }
@@ -1892,10 +1925,36 @@ pub fn run_gate_steps(
     on_slot_wait: impl FnOnce(u64),
     now: &(dyn Fn() -> std::time::Instant + Sync),
 ) -> GateRunResult {
-    run_gate_steps_cancellable(
+    run_gate_steps_inner(
         shell,
         gate,
         dir,
+        None,
+        last_failed,
+        deadline,
+        on_slot_wait,
+        now,
+        None,
+    )
+}
+
+/// Run a multi-line verification gate in `dir` through `shell` using an already resolved main checkout path.
+#[allow(clippy::too_many_arguments)]
+pub fn run_gate_steps_with_main(
+    shell: &dyn Shell,
+    gate: &str,
+    dir: &Path,
+    main_checkout: Option<&Path>,
+    last_failed: &[String],
+    deadline: &mut Option<std::time::Instant>,
+    on_slot_wait: impl FnOnce(u64),
+    now: &(dyn Fn() -> std::time::Instant + Sync),
+) -> GateRunResult {
+    run_gate_steps_inner(
+        shell,
+        gate,
+        dir,
+        main_checkout,
         last_failed,
         deadline,
         on_slot_wait,
@@ -1910,6 +1969,31 @@ pub fn run_gate_steps_cancellable(
     shell: &dyn Shell,
     gate: &str,
     dir: &Path,
+    last_failed: &[String],
+    deadline: &mut Option<std::time::Instant>,
+    on_slot_wait: impl FnOnce(u64),
+    now: &(dyn Fn() -> std::time::Instant + Sync),
+    cancel: Option<&crate::shell::CancelHandle>,
+) -> GateRunResult {
+    run_gate_steps_inner(
+        shell,
+        gate,
+        dir,
+        None,
+        last_failed,
+        deadline,
+        on_slot_wait,
+        now,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_gate_steps_inner(
+    shell: &dyn Shell,
+    gate: &str,
+    dir: &Path,
+    main_checkout: Option<&Path>,
     last_failed: &[String],
     deadline: &mut Option<std::time::Instant>,
     on_slot_wait: impl FnOnce(u64),
@@ -1968,7 +2052,8 @@ pub fn run_gate_steps_cancellable(
     let steps = gate_steps(gate);
     if steps.len() <= 1 {
         let step_cmd = steps.first().copied().unwrap_or(gate);
-        let (passed, output) = run_gate_step(shell, step_cmd, dir, *deadline, now);
+        let (passed, output) =
+            run_gate_step_with_main(shell, step_cmd, dir, main_checkout, *deadline, now);
         let failures = if passed {
             Vec::new()
         } else {
@@ -2000,7 +2085,8 @@ pub fn run_gate_steps_cancellable(
         if cancel.is_some_and(crate::shell::CancelHandle::is_cancelled) {
             break;
         }
-        let (passed, output) = run_gate_step(shell, step, dir, *deadline, now);
+        let (passed, output) =
+            run_gate_step_with_main(shell, step, dir, main_checkout, *deadline, now);
         if !passed {
             formatted_failures.push(format!("$ {step}\n{output}"));
             failures.push(GateStepFailure {
@@ -2044,7 +2130,8 @@ pub fn run_gate_steps_cancellable(
         if cancel.is_some_and(crate::shell::CancelHandle::is_cancelled) {
             break;
         }
-        let (passed, output) = run_gate_step(shell, step, dir, *deadline, now);
+        let (passed, output) =
+            run_gate_step_with_main(shell, step, dir, main_checkout, *deadline, now);
         if !passed {
             formatted_failures.push(format!("$ {step}\n{output}"));
             failures.push(GateStepFailure {

@@ -162,6 +162,7 @@ fn add_usage(dst: &mut Usage, src: &Usage) {
 /// Check up to [`MAX_CLAIMS`] claims in batches of [`BATCH_SIZE`] using `provider`, reading the current time from `now`.
 pub fn check_claims_with_clock(
     provider: &dyn Provider,
+    redactor: &crate::redact::Redactor,
     claims: &[Claim],
     deadline: Option<std::time::Instant>,
     now: &(dyn Fn() -> std::time::Instant + Sync),
@@ -180,7 +181,7 @@ pub fn check_claims_with_clock(
     for (batch_idx, batch) in batches.iter().enumerate() {
         let pairs: Vec<(usize, &Claim)> =
             batch.iter().enumerate().map(|(i, c)| (i + 1, c)).collect();
-        let mut req = build_check_request(&pairs);
+        let mut req = redactor.redact_request(&build_check_request(&pairs));
 
         let mut parsed: Option<Vec<VerdictItem>> = None;
         let mut out_of_time = false;
@@ -332,8 +333,15 @@ mod tests {
     #[test]
     fn seventeen_claims_batched_into_8_8_1() {
         let provider = ScriptedProvider::new(Vec::new());
+        let redactor = crate::redact::Redactor::from_pairs(vec![]);
         let claims = make_claims(17);
-        let res = check_claims_with_clock(&provider, &claims, None, &std::time::Instant::now);
+        let res = check_claims_with_clock(
+            &provider,
+            &redactor,
+            &claims,
+            None,
+            &std::time::Instant::now,
+        );
         assert_eq!(res.checked, 17);
         assert_eq!(res.unchecked, 0);
         assert_eq!(res.calls, 3);
@@ -344,8 +352,15 @@ mod tests {
     #[test]
     fn seventy_claims_caps_at_64_checked_and_6_unchecked() {
         let provider = ScriptedProvider::new(Vec::new());
+        let redactor = crate::redact::Redactor::from_pairs(vec![]);
         let claims = make_claims(70);
-        let res = check_claims_with_clock(&provider, &claims, None, &std::time::Instant::now);
+        let res = check_claims_with_clock(
+            &provider,
+            &redactor,
+            &claims,
+            None,
+            &std::time::Instant::now,
+        );
         assert_eq!(res.checked, 64);
         assert_eq!(res.unchecked, 6);
         assert_eq!(res.calls, 8);
@@ -376,8 +391,15 @@ mod tests {
                 ..Default::default()
             }),
         ]);
+        let redactor = crate::redact::Redactor::from_pairs(vec![]);
         let claims = make_claims(2);
-        let res = check_claims_with_clock(&provider, &claims, None, &std::time::Instant::now);
+        let res = check_claims_with_clock(
+            &provider,
+            &redactor,
+            &claims,
+            None,
+            &std::time::Instant::now,
+        );
         assert_eq!(res.calls, 2);
         assert_eq!(res.parse_errors, 0);
         assert_eq!(res.not_enough_evidence, 1);
@@ -416,8 +438,15 @@ mod tests {
                 },
             }),
         ]);
+        let redactor = crate::redact::Redactor::from_pairs(vec![]);
         let claims = make_claims(3);
-        let res = check_claims_with_clock(&provider, &claims, None, &std::time::Instant::now);
+        let res = check_claims_with_clock(
+            &provider,
+            &redactor,
+            &claims,
+            None,
+            &std::time::Instant::now,
+        );
         assert_eq!(res.calls, 2);
         assert_eq!(res.parse_errors, 3);
         assert_eq!(
@@ -441,8 +470,15 @@ mod tests {
             .into(),
             ..Default::default()
         })]);
+        let redactor = crate::redact::Redactor::from_pairs(vec![]);
         let claims = make_claims(2);
-        let res = check_claims_with_clock(&provider, &claims, None, &std::time::Instant::now);
+        let res = check_claims_with_clock(
+            &provider,
+            &redactor,
+            &claims,
+            None,
+            &std::time::Instant::now,
+        );
         assert_eq!(res.calls, 1);
         assert_eq!(res.parse_errors, 0);
         assert_eq!(
@@ -494,9 +530,10 @@ mod tests {
             calls: Mutex::new(0),
             timeouts: Mutex::new(Vec::new()),
         };
-        let claims = make_claims(17); // 3 batches (8, 8, 1)
+        let redactor = crate::redact::Redactor::from_pairs(vec![]);
+        let claims = make_claims(17);
         let deadline = Some(Instant::now() + Duration::from_millis(200));
-        let res = check_claims_with_clock(&provider, &claims, deadline, &Instant::now);
+        let res = check_claims_with_clock(&provider, &redactor, &claims, deadline, &Instant::now);
         assert_eq!(res.calls, 1);
         assert_eq!(res.checked, 8);
         assert_eq!(res.unchecked, 9);
@@ -507,5 +544,57 @@ mod tests {
         let seen = provider.timeouts.lock().unwrap();
         assert_eq!(seen.len(), 1);
         assert!(seen[0].is_some_and(|t| t <= Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn check_claims_redacts_secrets_from_request() {
+        struct CaptureProvider {
+            seen: Mutex<Vec<Request>>,
+        }
+        impl Provider for CaptureProvider {
+            fn complete(&self, req: &Request) -> Result<Response, ProviderError> {
+                self.seen.lock().unwrap().push(req.clone());
+                Ok(Response {
+                    text: r#"[{"id": 1, "verdict": "supported", "reason": "ok"}]"#.into(),
+                    ..Default::default()
+                })
+            }
+            fn model_id(&self) -> String {
+                "capture".into()
+            }
+        }
+
+        let secret = "tok-claim-0123456789";
+        let claims = vec![Claim {
+            id: 1,
+            line: 1,
+            text: format!("claim mentions {secret}"),
+            quoted: None,
+            evidence: vec![Evidence {
+                path: "src/a.rs".into(),
+                start: 1,
+                end: 1,
+                lines: format!("1\tconst K: &str = \"{secret}\";"),
+            }],
+        }];
+        let provider = CaptureProvider {
+            seen: Mutex::new(Vec::new()),
+        };
+        let redactor = crate::redact::Redactor::from_pairs(vec![("API_KEY".into(), secret.into())]);
+        let res = check_claims_with_clock(
+            &provider,
+            &redactor,
+            &claims,
+            None,
+            &std::time::Instant::now,
+        );
+        assert_eq!(res.calls, 1);
+        let req_debug = format!("{:?}", provider.seen.lock().unwrap()[0]);
+        assert!(!req_debug.contains(secret), "secret leaked: {req_debug}");
+        assert_eq!(
+            req_debug.matches("[redacted API_KEY]").count(),
+            2,
+            "req: {req_debug}"
+        );
     }
 }

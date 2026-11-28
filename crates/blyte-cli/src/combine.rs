@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use blyte_agent::run::{cut_gate_output, gate_steps, run_gate_steps};
+use blyte_agent::run::{cut_gate_output, gate_steps, run_gate_steps_with_main};
 use blyte_agent::shell::{LocalShell, Output, Shell};
 use serde::{Deserialize, Serialize};
 
@@ -470,10 +470,11 @@ fn run_combine_inner(
             env: dispatch_cfg.env.clone(),
         };
         let mut deadline = None;
-        let gate_result = run_gate_steps(
+        let gate_result = run_gate_steps_with_main(
             &shell,
             &gate,
             &worktree_dir,
+            Some(&repo_dirs.main_checkout),
             &[],
             &mut deadline,
             |_| {},

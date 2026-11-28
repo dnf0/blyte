@@ -1,4 +1,8 @@
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use blyte_provider::{Message, Request, UserPart};
 
 use crate::shell;
 
@@ -31,6 +35,14 @@ impl Redactor {
     }
 
     pub fn for_root(root: &Path) -> Result<Redactor, String> {
+        let main_checkout = resolve_main_checkout(root)?;
+        Self::for_root_with_main(root, main_checkout.as_deref())
+    }
+
+    pub fn for_root_with_main(
+        root: &Path,
+        main_checkout: Option<&Path>,
+    ) -> Result<Redactor, String> {
         let mut pairs = Vec::new();
         for &name in shell::HARNESS_ENV {
             if let Some(value) = std::env::var_os(name) {
@@ -42,25 +54,86 @@ impl Redactor {
                 pairs.push((name, value.to_string_lossy().into_owned()));
             }
         }
-        let env_path = root.join(".env");
-        match std::fs::read_to_string(&env_path) {
-            Ok(text) => {
-                for (name, value) in parse_env_file(&text) {
-                    if shell::credential_like(&name, &value) {
-                        pairs.push((name, value));
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if std::fs::symlink_metadata(&env_path).is_ok() {
-                    return Err(format!("cannot read {}: {e}", env_path.display()));
-                }
-            }
-            Err(e) => {
-                return Err(format!("cannot read {}: {e}", env_path.display()));
+        read_env_file(&root.join(".env"), &mut pairs)?;
+        if let Some(main_root) = main_checkout {
+            if !same_path(main_root, root) {
+                read_env_file(&main_root.join(".env"), &mut pairs)?;
             }
         }
         Ok(Redactor::from_pairs(pairs))
+    }
+
+    pub fn redact_request(&self, req: &Request) -> Request {
+        if self.pairs.is_empty() {
+            return req.clone();
+        }
+        Request {
+            system: self.apply(&req.system),
+            messages: req
+                .messages
+                .iter()
+                .map(|m| self.redact_message(m))
+                .collect(),
+            tools: req.tools.clone(),
+            max_output_tokens: req.max_output_tokens,
+            timeout: req.timeout,
+        }
+    }
+
+    fn redact_message(&self, msg: &Message) -> Message {
+        match msg {
+            Message::User(text) => Message::User(self.apply(text)),
+            Message::UserParts(parts) => Message::UserParts(
+                parts
+                    .iter()
+                    .map(|p| match p {
+                        UserPart::Text(t) => UserPart::Text(self.apply(t)),
+                        UserPart::Image { mime_type, data } => UserPart::Image {
+                            mime_type: mime_type.clone(),
+                            data: data.clone(),
+                        },
+                    })
+                    .collect(),
+            ),
+            Message::Assistant(text) => Message::Assistant(self.apply(text)),
+            Message::ToolCall {
+                id,
+                name,
+                arguments,
+                signature,
+            } => Message::ToolCall {
+                id: id.clone(),
+                name: name.clone(),
+                arguments: self.redact_json(arguments),
+                signature: signature.clone(),
+            },
+            Message::ToolResult {
+                id,
+                name,
+                content,
+                is_error,
+            } => Message::ToolResult {
+                id: id.clone(),
+                name: name.clone(),
+                content: self.apply(content),
+                is_error: *is_error,
+            },
+        }
+    }
+
+    fn redact_json(&self, val: &serde_json::Value) -> serde_json::Value {
+        match val {
+            serde_json::Value::String(s) => serde_json::Value::String(self.apply(s)),
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.iter().map(|v| self.redact_json(v)).collect())
+            }
+            serde_json::Value::Object(map) => serde_json::Value::Object(
+                map.iter()
+                    .map(|(k, v)| (k.clone(), self.redact_json(v)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
     }
 
     pub fn apply(&self, text: &str) -> String {
@@ -111,6 +184,71 @@ impl Redactor {
             }
         }
         out
+    }
+}
+
+fn resolve_main_checkout(root: &Path) -> Result<Option<PathBuf>, String> {
+    if !crate::sandbox::is_git_repository(root) {
+        return Ok(None);
+    }
+    let output = Command::new("git")
+        .args(["-C"])
+        .arg(root)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output()
+        .map_err(|e| format!("cannot run git rev-parse in {}: {e}", root.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "git rev-parse --git-common-dir failed in {}: {}",
+            root.display(),
+            stderr.trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "git rev-parse --git-common-dir returned empty output in {}",
+                root.display()
+            )
+        })?;
+    let common_dir = Path::new(line);
+    if common_dir.file_name() == Some(OsStr::new(".git")) {
+        if let Some(main_root) = common_dir.parent() {
+            return Ok(Some(main_root.to_path_buf()));
+        }
+    }
+    Ok(None)
+}
+
+fn read_env_file(env_path: &Path, pairs: &mut Vec<(String, String)>) -> Result<(), String> {
+    match std::fs::read_to_string(env_path) {
+        Ok(text) => {
+            for (name, value) in parse_env_file(&text) {
+                if shell::credential_like(&name, &value) {
+                    pairs.push((name, value));
+                }
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::symlink_metadata(env_path).is_ok() {
+                return Err(format!("cannot read {}: {e}", env_path.display()));
+            }
+            Ok(())
+        }
+        Err(e) => Err(format!("cannot read {}: {e}", env_path.display())),
+    }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
     }
 }
 
