@@ -180,25 +180,19 @@ impl Redactor {
     }
 }
 
-fn in_git_tree(root: &Path) -> bool {
+fn in_git_tree(root: &Path) -> Result<bool, String> {
     if std::env::var_os("GIT_DIR").is_some() {
-        return true;
+        return Ok(true);
     }
-    let abs_root = if root.is_absolute() {
-        root.to_path_buf()
-    } else {
-        match std::env::current_dir() {
-            Ok(cwd) => cwd.join(root),
-            Err(_) => root.to_path_buf(),
-        }
-    };
-    abs_root
+    let abs_root =
+        std::path::absolute(root).map_err(|e| format!("cannot resolve {}: {e}", root.display()))?;
+    Ok(abs_root
         .ancestors()
-        .any(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
+        .any(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok()))
 }
 
 fn resolve_main_checkout(root: &Path) -> Result<Option<PathBuf>, String> {
-    if !in_git_tree(root) {
+    if !in_git_tree(root)? {
         return Ok(None);
     }
     let output = Command::new("git")
