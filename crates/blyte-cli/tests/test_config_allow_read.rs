@@ -141,6 +141,40 @@ fn test_load_surface_publish() {
     );
 }
 
+#[test]
+fn test_load_surface_land_check() {
+    let tmp_set = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp_set.path().join("blyte.toml"),
+        "[surface]\nland_check = \"scripts/land.sh --check {pr}\"\n",
+    )
+    .unwrap();
+    let cfg_set = load(tmp_set.path()).unwrap().expect("should load config");
+    assert_eq!(
+        cfg_set.surface.land_check.as_deref(),
+        Some("scripts/land.sh --check {pr}")
+    );
+
+    let tmp_absent = tempfile::tempdir().unwrap();
+    std::fs::write(tmp_absent.path().join("blyte.toml"), "[surface]\n").unwrap();
+    let cfg_absent = load(tmp_absent.path())
+        .unwrap()
+        .expect("should load config");
+    assert_eq!(cfg_absent.surface.land_check, None);
+
+    let tmp_blank = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp_blank.path().join("blyte.toml"),
+        "[surface]\nland_check = \"  \"\n",
+    )
+    .unwrap();
+    let err_blank = load(tmp_blank.path()).unwrap_err();
+    assert!(
+        err_blank.contains("[surface] land_check"),
+        "expected error naming `[surface] land_check`, got: {err_blank}"
+    );
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let ok = Command::new("git")
         .args(["-c", "user.name=t", "-c", "user.email=t@t"])

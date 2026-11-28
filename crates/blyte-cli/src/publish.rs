@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Command, Output};
 
-fn run_git(root: &Path, args: &[&str]) -> Result<Output, String> {
+pub(crate) fn run_git(root: &Path, args: &[&str]) -> Result<Output, String> {
     Command::new("git")
         .args(args)
         .current_dir(root)
@@ -11,7 +11,7 @@ fn run_git(root: &Path, args: &[&str]) -> Result<Output, String> {
         .map_err(|e| format!("failed to run git {}: {e}", args.join(" ")))
 }
 
-fn output_detail(out: &Output) -> String {
+pub(crate) fn output_detail(out: &Output) -> String {
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     if !stderr.is_empty() {
         return stderr;
@@ -144,7 +144,7 @@ pub fn branch_commit_subjects(
         .collect())
 }
 
-fn is_gh_auth_error(out: &Output) -> bool {
+pub(crate) fn is_gh_auth_error(out: &Output) -> bool {
     if out.status.code() == Some(4) {
         return true;
     }
@@ -165,6 +165,38 @@ fn is_gh_auth_error(out: &Output) -> bool {
     ]
     .iter()
     .any(|needle| combined.contains(needle))
+}
+
+pub(crate) fn run_gh(
+    root: &Path,
+    gh_bin: &OsStr,
+    args: &[&str],
+    label: &str,
+) -> Result<Output, String> {
+    let out = Command::new(gh_bin)
+        .args(args)
+        .current_dir(root)
+        .env("GH_PROMPT_DISABLED", "1")
+        .output()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "gh CLI is not installed or not found on PATH".to_string()
+            } else {
+                format!("failed to run {label}: {e}")
+            }
+        })?;
+
+    if !out.status.success() {
+        let detail = output_detail(&out);
+        if is_gh_auth_error(&out) {
+            return Err(format!(
+                "gh is not signed in (run `gh auth login`): {detail}"
+            ));
+        }
+        return Err(format!("{label} failed: {detail}"));
+    }
+
+    Ok(out)
 }
 
 fn extract_pr_url(stdout: &str) -> Option<String> {
@@ -225,8 +257,10 @@ pub fn open_pull_request_with_gh(
     }
     ensure_local_branch(root, branch)?;
 
-    let out = Command::new(gh_bin)
-        .args([
+    let out = run_gh(
+        root,
+        gh_bin,
+        &[
             "pr",
             "create",
             "--base",
@@ -237,27 +271,9 @@ pub fn open_pull_request_with_gh(
             title,
             "--body",
             body,
-        ])
-        .current_dir(root)
-        .env("GH_PROMPT_DISABLED", "1")
-        .output()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                "gh CLI is not installed or not found on PATH".to_string()
-            } else {
-                format!("failed to run gh pr create: {e}")
-            }
-        })?;
-
-    if !out.status.success() {
-        let detail = output_detail(&out);
-        if is_gh_auth_error(&out) {
-            return Err(format!(
-                "gh is not signed in (run `gh auth login`): {detail}"
-            ));
-        }
-        return Err(format!("gh pr create failed: {detail}"));
-    }
+        ],
+        "gh pr create",
+    )?;
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     extract_pr_url(&stdout).ok_or_else(|| {
