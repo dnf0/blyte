@@ -271,6 +271,7 @@ fn nothing_advertises_the_surface_while_its_session_is_starting() {
             let reg_files = registry_files(&reg_dir_bg);
             let live_ids = live_entries(&reg_dir_bg)
                 .unwrap()
+                .entries
                 .into_iter()
                 .map(|e| e.id)
                 .collect();
@@ -344,7 +345,7 @@ fn nothing_advertises_the_surface_while_its_session_is_starting() {
         "list_records_in must be empty while session is starting; found {during_records:?}"
     );
 
-    let after_live = live_entries(state.registry_dir()).unwrap();
+    let after_live = live_entries(state.registry_dir()).unwrap().entries;
     assert_eq!(after_live.len(), 1, "after_live={after_live:?}");
     assert_eq!(after_live[0].name, running.name);
     assert_eq!(after_live[0].port, running.port);

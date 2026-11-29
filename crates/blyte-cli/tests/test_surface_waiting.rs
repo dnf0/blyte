@@ -380,7 +380,7 @@ fn wait_for_event_kind(port: u16, token: &str, after: u64, kind: &str) -> serde_
 }
 
 fn registry_entry(reg_dir: &Path) -> RegistryEntry {
-    let entries = live_entries(reg_dir).unwrap();
+    let entries = live_entries(reg_dir).unwrap().entries;
     assert_eq!(entries.len(), 1, "expected 1 live entry, got {entries:?}");
     entries.into_iter().next().unwrap()
 }

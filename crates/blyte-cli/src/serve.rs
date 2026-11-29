@@ -2076,7 +2076,10 @@ where
     }
 
     let live_registry = match crate::surface_registry::live_entries(&registry_dir) {
-        Ok(entries) => entries,
+        Ok(listing) => {
+            crate::surface_registry::report_unreadable(&listing.unreadable, err);
+            listing.entries
+        }
         Err(e) => {
             let _ = writeln!(err, "blyte: {e}");
             return 1;

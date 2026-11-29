@@ -1,16 +1,16 @@
 use std::cell::RefCell;
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
 use blyte_agent::sandbox::surface_token_path_for_id;
-use blyte_cli::surface_registry::{write_entry, RegistryEntry, SurfaceState};
+use blyte_cli::surface_registry::{entry_path, write_entry, RegistryEntry, SurfaceState};
 use blyte_cli::surfaces_cmd::{run_open, run_surfaces};
 
 static ENV_MUTEX: Mutex<()> = Mutex::new(());
@@ -546,4 +546,187 @@ fn blyte_help_lists_surfaces_and_open() {
         help.contains("Open a running surface's page by name"),
         "{help}"
     );
+}
+
+#[test]
+fn run_surfaces_lists_valid_surface_and_prints_skipped_line_on_stderr() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let server = MockHealthServer::start("s00000000000000aa");
+    let valid = make_entry(
+        "s00000000000000aa",
+        "alpha",
+        "/tmp/repo-a",
+        "main",
+        server.port,
+        100,
+        "idle",
+    );
+    write_entry(dir, &valid).unwrap();
+
+    let bad_path = entry_path(dir, "s00000000000000bb");
+    std::fs::write(
+        &bad_path,
+        r#"{"id":"s00000000000000bb","name":"legacy","root":"/tmp/old","branch":"main","pid":1,"port":18081,"started_at":200,"doing":"idle"}"#,
+    )
+    .unwrap();
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_surfaces(dir, false, &mut out, &mut err);
+    assert_eq!(code, 0);
+    let stdout = String::from_utf8(out).unwrap();
+    let stderr = String::from_utf8(err).unwrap();
+    assert!(stdout.contains("alpha"), "{stdout}");
+    let expected_prefix = format!("blyte: skipped surface record {}: ", bad_path.display());
+    assert!(stderr.starts_with(&expected_prefix), "{stderr}");
+    assert!(stderr.contains("missing field `state`"), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(bad_path.exists());
+
+    let mut json_out = Vec::new();
+    let mut json_err = Vec::new();
+    let json_code = run_surfaces(dir, true, &mut json_out, &mut json_err);
+    assert_eq!(json_code, 0);
+    let parsed: Vec<RegistryEntry> = serde_json::from_slice(&json_out).unwrap();
+    assert_eq!(parsed, vec![valid]);
+    let json_stderr = String::from_utf8(json_err).unwrap();
+    assert!(json_stderr.starts_with(&expected_prefix), "{json_stderr}");
+    assert!(
+        json_stderr.contains("missing field `state`"),
+        "{json_stderr}"
+    );
+    assert!(bad_path.exists());
+}
+
+#[test]
+fn run_open_works_for_valid_and_names_unreadable_when_unknown() {
+    let state = tempfile::tempdir().unwrap();
+    let _guard = EnvGuard::set_state_root(state.path());
+
+    let dir = tempfile::tempdir().unwrap();
+    let server =
+        MockHealthServer::start_with_open_code("s00000000000000aa", Ok("open-code-ok".to_string()));
+    let valid = make_entry(
+        "s00000000000000aa",
+        "alpha",
+        "/tmp/repo-a",
+        "main",
+        server.port,
+        100,
+        "idle",
+    );
+    write_entry(dir.path(), &valid).unwrap();
+
+    let bad_path = entry_path(dir.path(), "s00000000000000bb");
+    std::fs::write(
+        &bad_path,
+        r#"{"id":"s00000000000000bb","name":"legacy","root":"/tmp/old","branch":"main","pid":1,"port":18081,"started_at":200,"doing":"idle"}"#,
+    )
+    .unwrap();
+
+    let token_path = surface_token_path_for_id(&valid.id).unwrap();
+    std::fs::create_dir_all(token_path.parent().unwrap()).unwrap();
+    std::fs::write(&token_path, "secret-token\n").unwrap();
+
+    let opened: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    let opener = |url: &str| opened.borrow_mut().push(url.to_string());
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_open(dir.path(), "alpha", &opener, &mut out, &mut err);
+    assert_eq!(code, 0);
+    assert_eq!(opened.borrow().len(), 1);
+    assert!(bad_path.exists());
+
+    let mut out_missing = Vec::new();
+    let mut err_missing = Vec::new();
+    let code_missing = run_open(
+        dir.path(),
+        "ghost",
+        &opener,
+        &mut out_missing,
+        &mut err_missing,
+    );
+    assert_eq!(code_missing, 1);
+    let stderr_missing = String::from_utf8(err_missing).unwrap();
+    assert!(
+        stderr_missing.contains("no running surface named ghost"),
+        "{stderr_missing}"
+    );
+    assert!(
+        stderr_missing.contains(&bad_path.display().to_string()),
+        "{stderr_missing}"
+    );
+    assert!(bad_path.exists());
+}
+
+#[test]
+fn starting_a_surface_skips_unreadable_record_and_prints_stderr_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("demo-repo");
+    let state = tmp.path().join("state");
+    let reg_dir = state.join("surfaces");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&reg_dir).unwrap();
+
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+
+    let bad_path = entry_path(&reg_dir, "s00000000000000bb");
+    std::fs::write(
+        &bad_path,
+        r#"{"id":"s00000000000000bb","name":"legacy","root":"/tmp/old","branch":"main","pid":1,"port":18081,"started_at":200,"doing":"idle"}"#,
+    )
+    .unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_blyte"))
+        .args(["--no-open", "--port", "0"])
+        .current_dir(&repo)
+        .env("BLYTE_STATE_DIR", &state)
+        .env("BLYTE_ENV_FILE", "")
+        .env("BLYTE_NO_UPDATE_CHECK", "1")
+        .env("BLYTE_NO_KEEP_AWAKE", "1")
+        .env("BLYTE_USAGE_LOG", "off")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let started = loop {
+        line.clear();
+        let n = reader.read_line(&mut line).unwrap();
+        if n == 0 {
+            break false;
+        }
+        if line.contains("http://127.0.0.1:") {
+            break true;
+        }
+    };
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let mut stderr_text = String::new();
+    let _ = stderr.read_to_string(&mut stderr_text);
+
+    assert!(started, "surface failed to start; stderr={stderr_text}");
+    let expected_prefix = format!("blyte: skipped surface record {}: ", bad_path.display());
+    assert!(
+        stderr_text.contains(&expected_prefix),
+        "stderr={stderr_text}"
+    );
+    assert!(
+        stderr_text.contains("missing field `state`"),
+        "stderr={stderr_text}"
+    );
+    assert!(bad_path.exists());
 }

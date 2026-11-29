@@ -272,7 +272,8 @@ fn live_entries_keeps_a_stalled_entry_and_removes_a_dead_one() {
     write_entry(dir, &dead).unwrap();
 
     let live = live_entries(dir).unwrap();
-    assert_eq!(live, vec![stalled]);
+    assert_eq!(live.entries, vec![stalled]);
+    assert!(live.unreadable.is_empty());
     assert!(entry_path(dir, "s00000000000000a1").exists());
     assert!(!entry_path(dir, "s00000000000000b2").exists());
 }
