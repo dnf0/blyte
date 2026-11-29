@@ -353,6 +353,33 @@ fn handle_events(surface: &Surface, req: &Request) -> Response {
     )
 }
 
+fn handle_usage(req: &Request, now: u64) -> Response {
+    let since = match req.query_value("since") {
+        None => None,
+        Some(raw) => {
+            let parsed = if raw.bytes().all(|b| b.is_ascii_digit()) {
+                raw.parse::<u64>().ok()
+            } else {
+                None
+            };
+            match parsed {
+                Some(ts) => Some(ts),
+                None => return json_error(400, format!("since must be unix seconds, got {raw}")),
+            }
+        }
+    };
+    let Some(log_path) = crate::usage_log::default_path() else {
+        return json_error(404, "the usage log is switched off (BLYTE_USAGE_LOG=off)");
+    };
+    match crate::usage_report::build(&log_path, since, now) {
+        Ok(report) => match serde_json::to_value(&report) {
+            Ok(value) => Response::json(200, &value),
+            Err(err) => json_error(500, format!("failed to serialise usage report: {err}")),
+        },
+        Err(err) => json_error(500, err),
+    }
+}
+
 fn handle_post_message(surface: &Surface, req: &Request) -> Response {
     let obj = match parse_json_object(&req.body) {
         Ok(o) => o,
@@ -1146,6 +1173,7 @@ enum ApiGetHandler {
     Requests,
     Map,
     RunDiff,
+    Usage,
 }
 
 const API_GET_ROUTES: &[(&str, ApiGetHandler)] = &[
@@ -1156,6 +1184,7 @@ const API_GET_ROUTES: &[(&str, ApiGetHandler)] = &[
     ("/api/requests", ApiGetHandler::Requests),
     ("/api/map", ApiGetHandler::Map),
     ("/api/runs/{id}/diff", ApiGetHandler::RunDiff),
+    ("/api/usage", ApiGetHandler::Usage),
 ];
 
 pub fn authenticated_api_get_routes() -> Vec<&'static str> {
@@ -1271,6 +1300,7 @@ fn route_inner(
                 ApiGetHandler::Requests => handle_requests(surface),
                 ApiGetHandler::Map => handle_map(surface),
                 ApiGetHandler::RunDiff => handle_run_diff(surface, id.unwrap_or("")),
+                ApiGetHandler::Usage => handle_usage(req, now),
             };
         }
     }

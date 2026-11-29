@@ -25,6 +25,8 @@ Type a message and press Return to talk to the surface; tool calls, replies, dec
 - **Piped input.** When standard input is piped and reaches end of file, blyte waits until the current turn, any queued messages and any dispatched runs finish and the surface has been quiet for 3 seconds, then exits (`0` on success, `1` if an error was reported).
 - **The page stays reachable.** `blyte --terminal` still serves the web page at the printed `http://127.0.0.1:<port>/#token=<token>` address (and can be opened with `blyte open <name>`), showing the same live session.
 
+A running surface also answers `GET /api/usage` (authenticated with the surface token, optional `?since=<unix seconds>`) with a JSON report aggregated from the machine's usage log (`totals`, `by_day`, `by_kind`, `by_surface`, `by_repo`, and `by_model`), or 404 when `BLYTE_USAGE_LOG=off`.
+
 ## Headless runs
 
 ```bash

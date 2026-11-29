@@ -2199,6 +2199,12 @@ fn every_api_get_rejects_a_missing_or_wrong_token() {
                 "GET {path} with right token returned unexpected status {}",
                 ok.status
             );
+        } else if pattern == "/api/usage" {
+            assert!(
+                (200..300).contains(&ok.status) || ok.status == 404,
+                "GET {path} with right token returned unexpected status {}",
+                ok.status
+            );
         } else {
             assert!(
                 (200..300).contains(&ok.status),
