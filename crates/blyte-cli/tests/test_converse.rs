@@ -1,9 +1,6 @@
 use blyte_cli::cli::{apply_converse_defaults, Cli};
-use blyte_cli::repl::{
-    format_usage_line, handle_repl_command, ReplConfig, ReplControl, ReplSession,
-};
+use blyte_cli::repl::{ReplConfig, ReplSession};
 use blyte_cli::skill::SKILL_MD;
-use blyte_provider::Usage;
 use clap::{CommandFactory, FromArgMatches};
 
 #[test]
@@ -106,37 +103,6 @@ fn session_gets_instructions() {
     };
     let session_normal = ReplSession::new(&config_normal);
     assert!(session_normal.state.brief.instructions.is_none());
-}
-
-#[test]
-fn gate_refused_in_converse() {
-    let tmp = tempfile::tempdir().unwrap();
-    let config = ReplConfig {
-        repo_root: tmp.path().to_path_buf(),
-        converse: true,
-        ..Default::default()
-    };
-    let mut session = ReplSession::new(&config);
-    let mut out = Vec::new();
-    let res = handle_repl_command(&mut session, "/gate true", &mut out).unwrap();
-    assert_eq!(res, ReplControl::Handled);
-    let text = String::from_utf8(out).unwrap();
-    assert!(text.contains("No gate in converse mode."));
-    assert_eq!(session.gate, None);
-}
-
-#[test]
-fn usage_line_format() {
-    let line = format_usage_line(
-        3,
-        &Usage {
-            input: 12000,
-            cached: 9000,
-            output: 450,
-            thinking: 0,
-        },
-    );
-    assert_eq!(line, "3 turns · 12000 in (9000 cached) · 450 out");
 }
 
 #[test]

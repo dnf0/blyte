@@ -240,7 +240,7 @@ fn test_run_task_with_state_and_writer_preserves_state() {
 }
 
 #[test]
-fn test_repl_stream_prompt_dispatch() {
+fn test_repl_session_prompt_dispatch() {
     let _guard = ENV_LOCK.lock().unwrap();
 
     std::env::remove_var("GEMINI_API_KEY");
@@ -250,18 +250,13 @@ fn test_repl_stream_prompt_dispatch() {
     std::env::remove_var("OLLAMA_HOST");
 
     let config = blyte_cli::repl::ReplConfig::default();
-    let session = blyte_cli::repl::ReplSession::new(&config);
-
-    let input = b"Implement feature X\n/exit\n";
-    let reader = std::io::Cursor::new(input);
+    let mut session = blyte_cli::repl::ReplSession::new(&config);
+    let task_config = session.task_config_for_prompt("Implement feature X");
     let mut writer = Vec::new();
 
-    let res = blyte_cli::repl::run_repl_stream(reader, &mut writer, session);
-    assert!(res.is_ok());
-
-    let output = String::from_utf8(writer).unwrap();
-    assert!(output.contains("Dispatching turn for prompt: Implement feature X"));
-    assert!(output.contains("GEMINI_API_KEY"));
+    let err =
+        run_task_with_state_and_writer(&task_config, &mut session.state, &mut writer).unwrap_err();
+    assert!(err.contains("GEMINI_API_KEY"), "{err}");
 }
 
 struct EnvRestore {

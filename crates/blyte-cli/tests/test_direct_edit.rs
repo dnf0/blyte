@@ -902,7 +902,7 @@ fn configure_converse_policy_allows_writes_only_while_direct_edit_is_open() {
     );
     assert!(start_out.status.success());
 
-    let _ = blyte_cli::task_runner::configure_converse_policy(true, true, root, None, false)
+    let _ = blyte_cli::task_runner::configure_converse_policy(true, true, root, None)
         .expect("configure policy");
     let scope = blyte_agent::tools::write_scope().expect("write scope set");
     assert_eq!(

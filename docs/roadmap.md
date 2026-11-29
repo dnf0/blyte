@@ -21,9 +21,6 @@ and land. What is left, in the order it blocks that goal:
 - **Landing has not been used on a real pull request yet:** the first use from a page surface is
   the test of the whole path. Cutting a release from a surface is still done by the workflow on
   merge, not by the surface.
-- **A terminal surface has no requests:** `blyte --terminal` gives its turns no surface or request
-  identity and never combines runs, so it has nothing to publish or land. Giving it the request
-  lifecycle is a decision to take first: the page surface may be the only place for it.
 - **Secret values blyte does not know are still shown to the model:** only exact known values are
   removed (`docs/security.md`).
 

@@ -663,7 +663,7 @@ pub struct Cli {
 
     #[arg(
         long,
-        help = "Run the interactive terminal session instead of starting the live surface"
+        help = "Run the surface in the terminal instead of opening the page"
     )]
     pub terminal: bool,
 
