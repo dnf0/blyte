@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use blyte_agent::approval::Approver;
 use blyte_agent::sandbox::{surface_message_path_for_id, surface_token_path_for_id};
+use blyte_agent::shell::HARNESS_ENV;
 use blyte_cli::cli::SurfaceArgs;
 use blyte_cli::http::{Request, Response};
 use blyte_cli::repl::ReplConfig;
@@ -276,6 +277,14 @@ fn parse_json(resp: &Response) -> serde_json::Value {
     })
 }
 
+fn blyte_command() -> std::process::Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_blyte"));
+    for &name in HARNESS_ENV {
+        cmd.env_remove(name);
+    }
+    cmd
+}
+
 fn ensure_isolated_state_home() {
     static STATE_HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
     STATE_HOME.get_or_init(|| {
@@ -284,6 +293,9 @@ fn ensure_isolated_state_home() {
         let dir = tempfile::tempdir_in(base).unwrap();
         std::env::set_var("XDG_STATE_HOME", dir.path());
         std::env::set_var("BLYTE_STATE_DIR", dir.path().join("blyte"));
+        for &name in HARNESS_ENV {
+            std::env::remove_var(name);
+        }
         dir
     });
 }
@@ -1100,11 +1112,23 @@ fn map_is_served() {
 }
 
 #[test]
+fn surface_tests_start_blyte_without_model_keys() {
+    let cmd = blyte_command();
+    let envs: Vec<_> = cmd.get_envs().collect();
+    for &name in HARNESS_ENV {
+        assert!(
+            envs.iter()
+                .any(|(k, v)| *k == std::ffi::OsStr::new(name) && v.is_none()),
+            "blyte_command() must remove {name}"
+        );
+    }
+}
+
+#[test]
 fn terminal_flag_conflicts() {
-    let bin = env!("CARGO_BIN_EXE_blyte");
     let home = tempfile::tempdir().unwrap();
 
-    let conflict = Command::new(bin)
+    let conflict = blyte_command()
         .args(["--terminal", "--port", "1"])
         .env("HOME", home.path())
         .env("BLYTE_NO_UPDATE_CHECK", "1")
@@ -1117,7 +1141,7 @@ fn terminal_flag_conflicts() {
         "expected usage error naming conflicting flags, got: {stderr}"
     );
 
-    let prompt_conflict = Command::new(bin)
+    let prompt_conflict = blyte_command()
         .args(["--port", "1", "do something"])
         .env("HOME", home.path())
         .env("BLYTE_NO_UPDATE_CHECK", "1")
@@ -1125,7 +1149,7 @@ fn terminal_flag_conflicts() {
         .unwrap();
     assert!(!prompt_conflict.status.success());
 
-    let subcmd_conflict = Command::new(bin)
+    let subcmd_conflict = blyte_command()
         .args(["--no-open", "clean"])
         .env("HOME", home.path())
         .env("BLYTE_NO_UPDATE_CHECK", "1")
@@ -1133,7 +1157,7 @@ fn terminal_flag_conflicts() {
         .unwrap();
     assert!(!subcmd_conflict.status.success());
 
-    let bad_days = Command::new(bin)
+    let bad_days = blyte_command()
         .args(["--days", "32"])
         .env("HOME", home.path())
         .env("BLYTE_NO_UPDATE_CHECK", "1")
@@ -1141,7 +1165,7 @@ fn terminal_flag_conflicts() {
         .unwrap();
     assert!(!bad_days.status.success());
 
-    let help = Command::new(bin)
+    let help = blyte_command()
         .arg("--help")
         .env("HOME", home.path())
         .env("BLYTE_NO_UPDATE_CHECK", "1")
@@ -1159,7 +1183,7 @@ fn terminal_flag_conflicts() {
 #[test]
 fn the_terminal_flag_runs_the_terminal_session_on_piped_input() {
     let home = tempfile::tempdir().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_blyte"))
+    let mut child = blyte_command()
         .arg("--terminal")
         .env("HOME", home.path())
         .env("BLYTE_NO_UPDATE_CHECK", "1")
@@ -1196,7 +1220,7 @@ fn bare_blyte_starts_the_surface_without_a_terminal() {
     let home = tempfile::tempdir().unwrap();
     init_repo_with_commit(&repo);
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_blyte"))
+    let mut child = blyte_command()
         .args(["--no-open", "--port", "0"])
         .current_dir(&repo)
         .env("HOME", home.path())
@@ -1206,12 +1230,6 @@ fn bare_blyte_starts_the_surface_without_a_terminal() {
         .env("BLYTE_ENV_FILE", "")
         .env("BLYTE_NO_UPDATE_CHECK", "1")
         .env("BLYTE_USAGE_LOG", "off")
-        .env_remove("GEMINI_API_KEY")
-        .env_remove("GOOGLE_API_KEY")
-        .env_remove("ANTHROPIC_API_KEY")
-        .env_remove("OPENAI_API_KEY")
-        .env_remove("OPENROUTER_API_KEY")
-        .env_remove("OLLAMA_API_KEY")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -3579,7 +3597,7 @@ fn surface_keeps_token_out_of_wt_and_rejects_unauthenticated_actions() {
     std::fs::create_dir_all(&fake_home).unwrap();
     init_git_repo(&repo);
 
-    let child = Command::new(env!("CARGO_BIN_EXE_blyte"))
+    let child = blyte_command()
         .args(["--no-open", "--port", "0"])
         .current_dir(&repo)
         .env("HOME", &fake_home)
