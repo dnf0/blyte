@@ -473,7 +473,8 @@ pub fn surfaces_payload(
     current_id: &str,
     stopped: &[StoppedSurface],
 ) -> Result<serde_json::Value, String> {
-    let mut entries = live_entries(registry_dir)?.entries;
+    let listing = live_entries(registry_dir)?;
+    let mut entries = listing.entries;
     entries.sort_by(|a, b| {
         a.name
             .cmp(&b.name)
@@ -505,7 +506,22 @@ pub fn surfaces_payload(
             })
         })
         .collect();
-    Ok(serde_json::json!({ "surfaces": surfaces, "stopped": stopped, "folders": folders }))
+    let unreadable: Vec<serde_json::Value> = listing
+        .unreadable
+        .iter()
+        .map(|record| {
+            serde_json::json!({
+                "path": record.path.to_string_lossy(),
+                "reason": record.reason,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "surfaces": surfaces,
+        "stopped": stopped,
+        "folders": folders,
+        "unreadable": unreadable,
+    }))
 }
 
 pub fn run_open(

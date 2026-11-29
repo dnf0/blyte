@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -223,10 +224,17 @@ pub struct SurfacePeerTools {
 impl blyte_agent::tools::PeerTools for SurfacePeerTools {
     fn surfaces(&self) -> Result<String, String> {
         let listing = crate::surface_registry::live_entries(&self.registry_dir)?;
-        Ok(crate::surfaces_cmd::format_surfaces_table(
-            &listing.entries,
-            Some(&self.surface_id),
-        ))
+        let mut out =
+            crate::surfaces_cmd::format_surfaces_table(&listing.entries, Some(&self.surface_id));
+        for record in &listing.unreadable {
+            let _ = writeln!(
+                out,
+                "skipped surface record {}: {}",
+                record.path.display(),
+                record.reason
+            );
+        }
+        Ok(out)
     }
 
     fn tell(&self, name: &str, message: &str) -> Result<String, String> {
