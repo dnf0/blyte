@@ -1,3 +1,9 @@
+## v0.80.0 (2026-11-29)
+
+### Feat
+
+- the top bar names the other surfaces waiting on you (#483)
+
 ## v0.79.0 (2026-11-29)
 
 ### Feat
