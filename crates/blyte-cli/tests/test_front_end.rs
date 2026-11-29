@@ -91,7 +91,6 @@ fn init_git_repo(root: &Path) {
 }
 
 fn default_repl_config(repo_root: PathBuf) -> ReplConfig {
-    ensure_isolated_home();
     ReplConfig {
         repo_root,
         gate: None,
@@ -130,6 +129,7 @@ fn wait_for_idle(ctx: &FrontEndContext, mut after: u64, timeout: Duration) -> bo
 
 #[test]
 fn front_end_submits_prompt_and_returns_exit_code() {
+    ensure_isolated_home();
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo-submit");
     init_git_repo(&repo);
@@ -163,6 +163,7 @@ fn front_end_submits_prompt_and_returns_exit_code() {
 
 #[test]
 fn registry_record_exists_during_front_end_and_is_removed_after() {
+    ensure_isolated_home();
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo-registry");
     init_git_repo(&repo);
@@ -204,6 +205,7 @@ fn registry_record_exists_during_front_end_and_is_removed_after() {
 
 #[test]
 fn no_open_false_does_not_open_and_prints_surface_address() {
+    ensure_isolated_home();
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo-no-open");
     init_git_repo(&repo);
@@ -243,6 +245,7 @@ fn no_open_false_does_not_open_and_prints_surface_address() {
 
 #[test]
 fn external_stop_returns_promptly_with_stopped_page_exit_code() {
+    ensure_isolated_home();
     let page_dir = tempfile::tempdir().unwrap();
     let page_repo = page_dir.path().join("repo-page-stop");
     init_git_repo(&page_repo);
@@ -323,6 +326,7 @@ fn external_stop_returns_promptly_with_stopped_page_exit_code() {
 
 #[test]
 fn panicking_front_end_reports_error_and_returns_one() {
+    ensure_isolated_home();
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo-panic");
     init_git_repo(&repo);
@@ -358,6 +362,7 @@ fn panicking_front_end_reports_error_and_returns_one() {
 
 #[test]
 fn front_end_receives_supplied_take_interrupt() {
+    ensure_isolated_home();
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo-interrupt");
     init_git_repo(&repo);
