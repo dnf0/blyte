@@ -1,6 +1,6 @@
 # A terminal surface is a full surface
 
-Date: 2026-11-29. Status: proposed; open questions at the end need the user's answer before a plan.
+Date: 2026-11-29. Status: accepted by the user on 2026-11-29, with the three decisions at the end.
 
 ## The problem
 
@@ -100,13 +100,12 @@ landing.
   with `--terminal`, `--dispatch-cmd`, and the tests that cover piped input.
 - Whether `/help` (the only slash command the terminal has) should remain.
 
-## Open questions for the user
+## Decisions (the user, 2026-11-29)
 
-1. **One front end at a time, or both?** This spec leaves the page reachable while the terminal is
-   attached, so either can send messages and answer approvals. The alternative is to refuse page
-   input while a terminal is attached. Leaning: both, because it is less code and the page is useful
-   for reading long output.
-2. **Should the old plain terminal chat survive under another flag?** Leaning: no. One kind of
-   surface, two front ends.
-3. **Piped input.** Is "send the lines, wait for idle, exit" the behaviour wanted for scripts, or
-   should piped input be refused for a surface and left to one-shot `blyte "<task>"`?
+1. **Page and terminal together.** The page stays reachable while the terminal is attached; either
+   can send messages and answer an approval, and the first answer wins. The local server therefore
+   stays behind a terminal surface. Reaching surfaces without a port (a socket) is a separate,
+   later question.
+2. **The old plain terminal chat is removed.** One kind of surface, two front ends.
+3. **Piped input is run:** send the lines, wait until the surface is idle with no run working, then
+   stop and exit. An approval asked meanwhile is refused, so a piped surface can publish but not land.
