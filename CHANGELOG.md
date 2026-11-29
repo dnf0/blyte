@@ -1,3 +1,9 @@
+## v0.81.0 (2026-11-29)
+
+### Feat
+
+- a usage page across every surface on the machine (#484)
+
 ## v0.80.0 (2026-11-29)
 
 ### Feat
