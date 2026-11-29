@@ -1,3 +1,9 @@
+## v0.77.1 (2026-11-29)
+
+### Fix
+
+- a run in its review round is running, not dead (#472)
+
 ## v0.77.0 (2026-11-28)
 
 ### Feat
