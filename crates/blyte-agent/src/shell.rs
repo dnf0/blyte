@@ -154,7 +154,9 @@ pub fn model_shell_refusal_message(command: &str) -> String {
     )
 }
 
-fn scrub_harness(cmd: &mut Command) {
+/// Remove blyte's own variables (the model API keys and `BLYTE_*`, except `BLYTE_SESSION`) from a
+/// command about to run on this machine.
+pub fn scrub_harness(cmd: &mut Command) {
     cmd.env_remove(MODEL_SHELL_ENV);
     for name in HARNESS_ENV {
         cmd.env_remove(name);

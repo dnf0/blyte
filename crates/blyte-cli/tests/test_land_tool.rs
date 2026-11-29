@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -118,6 +118,7 @@ impl FakeLander {
                 passed: true,
                 exit_code: Some(0),
                 output_tail: "all checks green".to_string(),
+                output_log: PathBuf::from(".wt/land-42.check.log"),
             })),
             merge_result: Mutex::new(Ok(())),
             update_result: Mutex::new(Ok("Updated main to deadbeef".to_string())),
@@ -592,6 +593,7 @@ fn land_stops_at_a_failed_check_without_asking() {
         passed: false,
         exit_code: Some(3),
         output_tail: "ci check red on pr 42".to_string(),
+        output_log: root.join(".wt/land-42.check.log"),
     }));
     let approver = FakeApprover::new(Approval::Approved);
 
