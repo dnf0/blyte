@@ -2366,6 +2366,8 @@ where
     {
         std::env::set_var("BLYTE_SESSION", &session_id);
     }
+    std::env::set_var(crate::usage_log::SURFACE_ID_ENV, &surface_id);
+    std::env::set_var(crate::usage_log::SURFACE_NAME_ENV, &surface_name);
 
     let token = match generate_token() {
         Ok(t) => t,
