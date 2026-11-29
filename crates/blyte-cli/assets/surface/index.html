@@ -327,6 +327,34 @@
       display: none;
     }
 
+    .surface-waiting-alert {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      line-height: 1.3;
+      padding: 2px 8px;
+      margin-left: 6px;
+      border-radius: 999px;
+      border: 1px solid var(--brand-rust);
+      background: var(--brand-rust-soft);
+      color: var(--brand-rust);
+      cursor: pointer;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 40ch;
+    }
+
+    .surface-waiting-alert:hover,
+    .surface-waiting-alert:focus-visible {
+      background: var(--brand-rust);
+      color: var(--color-card);
+    }
+
+    .surface-waiting-alert[hidden] {
+      display: none;
+    }
+
     .surface-switcher-list {
       position: absolute;
       top: calc(100% + 6px);
@@ -1539,6 +1567,15 @@
       border: 1px solid var(--color-line);
       border-radius: 6px;
       overflow: hidden;
+    }
+
+    .running-head {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--color-line);
+      background: var(--lane);
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 500;
     }
 
     .running-list {
@@ -3097,6 +3134,7 @@
           </span>
           <div id="surface-switcher-wrap" class="surface-switcher-wrap">
             <button id="surface-switcher" class="repo-name" type="button" aria-haspopup="listbox" aria-expanded="false"><span class="surface-switcher-label"></span><span id="surface-switcher-dot" class="surface-switcher-dot" role="img" aria-label="another surface is waiting on you" hidden></span></button>
+            <button id="surface-waiting-alert" class="surface-waiting-alert" type="button" hidden></button>
             <div id="surface-switcher-list" class="surface-switcher-list" role="listbox" aria-label="Running surfaces" hidden></div>
           </div>
           <span id="no-repo-badge" class="no-repo-badge" hidden></span>
@@ -3207,6 +3245,7 @@
     let surfaceStartError = "";
     let surfaceStartControls = null;
     let surfaceStopConfirming = false;
+    let latestWaitingSurfaces = [];
 
     const seenSeqs = new Set();
     const logEntries = [];
@@ -3961,6 +4000,76 @@
       dotEl.hidden = !otherWaiting;
     }
 
+    function waitingSurfaces(surfaces) {
+      if (!Array.isArray(surfaces)) return [];
+      return surfaces
+        .filter(s => isPlainObject(s) && !s.current && isSurfaceWaiting(s))
+        .sort((a, b) => {
+          const aRank = a.state === "approval" ? 0 : 1;
+          const bRank = b.state === "approval" ? 0 : 1;
+          if (aRank !== bRank) return aRank - bRank;
+          const aName = typeof a.name === "string" ? a.name : "";
+          const bName = typeof b.name === "string" ? b.name : "";
+          if (aName < bName) return -1;
+          if (aName > bName) return 1;
+          return 0;
+        });
+    }
+
+    function formatWaitingAlert(waiting) {
+      if (!Array.isArray(waiting)) return "";
+      const list = waiting.filter(s => isPlainObject(s) && isSurfaceWaiting(s));
+      if (list.length === 0) return "";
+      if (list.length === 1) {
+        const s = list[0];
+        const name = typeof s.name === "string" ? s.name : "";
+        return s.state === "approval"
+          ? name + " needs your approval"
+          : name + " replied";
+      }
+      return (
+        list.length +
+        " waiting: " +
+        list
+          .map(s => (typeof s.name === "string" ? s.name : "") + " (" + s.state + ")")
+          .join(", ")
+      );
+    }
+
+    function waitingAlertTarget(waiting) {
+      if (!Array.isArray(waiting) || waiting.length !== 1) return null;
+      const entry = waiting[0];
+      if (!isPlainObject(entry)) return null;
+      if (typeof entry.url !== "string" || entry.url.length === 0) return null;
+      return entry.url;
+    }
+
+    function updateSwitcherWaitingAlert(surfaces) {
+      latestWaitingSurfaces = waitingSurfaces(surfaces);
+      if (typeof document === "undefined") return;
+      const alertEl = document.getElementById("surface-waiting-alert");
+      if (!alertEl) return;
+      const text = formatWaitingAlert(latestWaitingSurfaces);
+      alertEl.textContent = text;
+      alertEl.title = text;
+      alertEl.hidden = !text;
+    }
+
+    function handleWaitingAlertClick() {
+      const target = waitingAlertTarget(latestWaitingSurfaces);
+      if (typeof target === "string") {
+        if (typeof window !== "undefined" && window.location && typeof window.location.assign === "function") {
+          window.location.assign(target);
+        }
+        return;
+      }
+      if (surfaceSwitcherOpen) {
+        closeSurfaceSwitcher();
+      } else {
+        openSurfaceSwitcher();
+      }
+    }
+
     function validateSurfaces(data) {
       if (!isPlainObject(data) || !Array.isArray(data.surfaces)) {
         return "/api/surfaces: missing surfaces array";
@@ -4554,6 +4663,7 @@
         return;
       }
       updateSwitcherWaitingDot(data.surfaces);
+      updateSwitcherWaitingAlert(data.surfaces);
       renderSurfaceList(list, data.surfaces, data.stopped, data.folders);
     }
 
@@ -4590,6 +4700,7 @@
         return;
       }
       updateSwitcherWaitingDot(data.surfaces);
+      updateSwitcherWaitingAlert(data.surfaces);
       if (surfaceSwitcherOpen && !surfaceStarting && !surfaceStopConfirming && typeof document !== "undefined") {
         const active = document.activeElement;
         if (active && active.id === "surface-start-folder") {
@@ -8770,6 +8881,11 @@
             openSurfaceSwitcher();
           }
         });
+      }
+
+      const waitingAlertBtn = document.getElementById("surface-waiting-alert");
+      if (waitingAlertBtn) {
+        waitingAlertBtn.addEventListener("click", handleWaitingAlertClick);
       }
 
       const switcherList = document.getElementById("surface-switcher-list");
