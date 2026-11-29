@@ -1,3 +1,9 @@
+## v0.78.3 (2026-11-29)
+
+### Fix
+
+- surface listings report unreadable records and working runs, blyte plan matches worktree plan paths, and the surface tests ignore ambient model keys (#478)
+
 ## v0.78.2 (2026-11-29)
 
 ### Fix
