@@ -16,6 +16,8 @@ const TAIL_LINES: usize = 20;
 
 pub const STRIPPED_ENV_VARS: &[&str] = &[
     "BLYTE_SESSION",
+    crate::usage_log::SURFACE_ID_ENV,
+    crate::usage_log::SURFACE_NAME_ENV,
     "BLYTE_DISPATCH_ID",
     "BLYTE_DISPATCH_PARENT",
     "BLYTE_MODEL_SHELL",

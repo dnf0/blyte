@@ -780,6 +780,10 @@ fn build_usage_entry(
     turns: u32,
     usage: &blyte_provider::Usage,
 ) -> crate::usage_log::Entry {
+    let (surface, surface_name) = crate::usage_log::surface_from(
+        std::env::var(crate::usage_log::SURFACE_ID_ENV).ok(),
+        std::env::var(crate::usage_log::SURFACE_NAME_ENV).ok(),
+    );
     crate::usage_log::Entry {
         ts: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -790,6 +794,8 @@ fn build_usage_entry(
             std::env::var("BLYTE_SESSION").ok(),
             std::env::var("CLAUDE_CODE_SESSION_ID").ok(),
         ),
+        surface,
+        surface_name,
         dispatch: std::env::var("BLYTE_DISPATCH_ID")
             .ok()
             .filter(|s| !s.is_empty()),
@@ -1349,5 +1355,40 @@ mod tests {
         assert!(String::from_utf8(fallback_err)
             .unwrap()
             .contains("no provider"));
+    }
+
+    #[test]
+    fn build_usage_entry_records_surface_env() {
+        let _guard = crate::usage_log::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_id = std::env::var_os(crate::usage_log::SURFACE_ID_ENV);
+        let prev_name = std::env::var_os(crate::usage_log::SURFACE_NAME_ENV);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_task_config(dir.path(), None, None);
+        let usage = blyte_provider::Usage::default();
+
+        std::env::set_var(crate::usage_log::SURFACE_ID_ENV, "s1");
+        std::env::set_var(crate::usage_log::SURFACE_NAME_ENV, "alpha");
+        let with_surface = build_usage_entry(&cfg, "m", "verified".into(), 1, &usage);
+
+        std::env::remove_var(crate::usage_log::SURFACE_ID_ENV);
+        std::env::remove_var(crate::usage_log::SURFACE_NAME_ENV);
+        let without_surface = build_usage_entry(&cfg, "m", "verified".into(), 1, &usage);
+
+        match prev_id {
+            Some(v) => std::env::set_var(crate::usage_log::SURFACE_ID_ENV, v),
+            None => std::env::remove_var(crate::usage_log::SURFACE_ID_ENV),
+        }
+        match prev_name {
+            Some(v) => std::env::set_var(crate::usage_log::SURFACE_NAME_ENV, v),
+            None => std::env::remove_var(crate::usage_log::SURFACE_NAME_ENV),
+        }
+
+        assert_eq!(with_surface.surface.as_deref(), Some("s1"));
+        assert_eq!(with_surface.surface_name.as_deref(), Some("alpha"));
+        assert_eq!(without_surface.surface, None);
+        assert_eq!(without_surface.surface_name, None);
     }
 }

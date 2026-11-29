@@ -32,9 +32,9 @@ use crate::sandbox::Profile;
 /// Variables the harness itself uses, never passed to the commands it runs: provider credentials
 /// (the model could otherwise read them with `env`) and blyte's own configuration (a
 /// `BLYTE_MODEL` in the environment broke the repository's provider tests). Every variable named
-/// `BLYTE_*` is removed as well, except `BLYTE_SESSION`: an interactive session's id, which the
-/// dispatches it starts must inherit so the usage log can attribute them. Container commands never
-/// inherit the host environment.
+/// `BLYTE_*` is removed as well, except [`KEPT_BLYTE_ENV`]: an interactive session's id and the
+/// surface's id and name, which the dispatches it starts must inherit so the usage log can
+/// attribute them. Container commands never inherit the host environment.
 pub const HARNESS_ENV: &[&str] = &[
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
@@ -45,6 +45,10 @@ pub const HARNESS_ENV: &[&str] = &[
     "OPENAI_BASE_URL",
     "OPENROUTER_API_KEY",
 ];
+
+/// `BLYTE_*` variables that commands inherit so the usage log can attribute runs to their session
+/// and surface.
+pub const KEPT_BLYTE_ENV: &[&str] = &["BLYTE_SESSION", "BLYTE_SURFACE_ID", "BLYTE_SURFACE_NAME"];
 
 const CREDENTIAL_SEGMENTS: &[&str] = &[
     "TOKEN",
@@ -154,8 +158,8 @@ pub fn model_shell_refusal_message(command: &str) -> String {
     )
 }
 
-/// Remove blyte's own variables (the model API keys and `BLYTE_*`, except `BLYTE_SESSION`) from a
-/// command about to run on this machine.
+/// Remove blyte's own variables (the model API keys and `BLYTE_*`, except [`KEPT_BLYTE_ENV`]) from
+/// a command about to run on this machine.
 pub fn scrub_harness(cmd: &mut Command) {
     cmd.env_remove(MODEL_SHELL_ENV);
     for name in HARNESS_ENV {
@@ -163,7 +167,7 @@ pub fn scrub_harness(cmd: &mut Command) {
     }
     for (name, _) in std::env::vars_os() {
         let n = name.to_string_lossy();
-        if n.starts_with("BLYTE_") && n != "BLYTE_SESSION" {
+        if n.starts_with("BLYTE_") && !KEPT_BLYTE_ENV.contains(&n.as_ref()) {
             cmd.env_remove(&name);
         }
     }

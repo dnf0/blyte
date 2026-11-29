@@ -571,10 +571,16 @@ fn record_model_review_usage(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let (surface, surface_name) = crate::usage_log::surface_from(
+        std::env::var(crate::usage_log::SURFACE_ID_ENV).ok(),
+        std::env::var(crate::usage_log::SURFACE_NAME_ENV).ok(),
+    );
     let entry = crate::usage_log::Entry {
         ts,
         repo: crate::usage_log::repo_of(root),
         session: session.map(str::to_string),
+        surface,
+        surface_name,
         dispatch: Some(id.to_string()),
         research: false,
         model: model_id.to_string(),

@@ -59,6 +59,18 @@ pub fn session_from(blyte: Option<String>, claude: Option<String>) -> Option<Str
         .or_else(|| claude.filter(|s| !s.trim().is_empty()))
 }
 
+pub const SURFACE_ID_ENV: &str = "BLYTE_SURFACE_ID";
+pub const SURFACE_NAME_ENV: &str = "BLYTE_SURFACE_NAME";
+
+/// The surface a usage line belongs to: `(id, name)`.
+pub fn surface_from(id: Option<String>, name: Option<String>) -> (Option<String>, Option<String>) {
+    let Some(id) = id.filter(|s| !s.trim().is_empty()) else {
+        return (None, None);
+    };
+    let name = name.filter(|s| !s.trim().is_empty());
+    (Some(id), name)
+}
+
 /// An entry in the usage log recording metadata and token consumption of a single run.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Entry {
@@ -66,6 +78,10 @@ pub struct Entry {
     pub repo: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch: Option<String>,
     pub research: bool,
@@ -227,6 +243,8 @@ mod tests {
             ts: 1700000000,
             repo: "/repo/one".into(),
             session: Some("sess-1".into()),
+            surface: None,
+            surface_name: None,
             dispatch: Some("disp-1".into()),
             research: false,
             model: "claude-3-7-sonnet".into(),
@@ -243,6 +261,8 @@ mod tests {
             ts: 1700000010,
             repo: "/repo/two".into(),
             session: None,
+            surface: None,
+            surface_name: None,
             dispatch: None,
             research: true,
             model: "gemini-3.8-flash".into(),
@@ -281,6 +301,8 @@ mod tests {
             ts: 1700000000,
             repo: "/r".into(),
             session: None,
+            surface: None,
+            surface_name: None,
             dispatch: None,
             research: false,
             model: "m".into(),

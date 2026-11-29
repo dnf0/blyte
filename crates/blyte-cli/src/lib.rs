@@ -63,4 +63,5 @@ pub mod terminal_front;
 pub mod update;
 pub mod update_notice;
 pub mod usage_log;
+pub mod usage_report;
 pub mod wait;

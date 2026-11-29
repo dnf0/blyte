@@ -289,6 +289,8 @@ mod tests {
             ts,
             repo: repo.to_string(),
             session: session.map(String::from),
+            surface: None,
+            surface_name: None,
             dispatch: dispatch.map(String::from),
             research: false,
             model: "test-model".into(),
