@@ -24,8 +24,6 @@ and land. What is left, in the order it blocks that goal:
 - **A terminal surface has no requests:** `blyte --terminal` gives its turns no surface or request
   identity and never combines runs, so it has nothing to publish or land. Giving it the request
   lifecycle is a decision to take first: the page surface may be the only place for it.
-- **`blyte wait` reports a run as dead while its review round is running:** `blyte status` shows
-  the same run as finished and verified. Merging on that report misses the round's commit.
 - **Secret values blyte does not know are still shown to the model:** only exact known values are
   removed (`docs/security.md`).
 
