@@ -3904,7 +3904,7 @@
       if (!sessionBusy) {
         if (waitingReplyUnseen) {
           waitingReplyUnseen = false;
-          updateDocumentTitle();
+          updateWorkingState();
         }
         reportSessionSeen();
       }
@@ -3913,10 +3913,35 @@
       }
     }
 
+    function stateBadgeLabel(state, runningCount) {
+      if (state === "working") {
+        return "working";
+      }
+      if (state === "idle" && runningCount > 0) {
+        return runningCount === 1 ? "1 run working" : runningCount + " runs working";
+      }
+      return "";
+    }
+
+    function currentSurfaceState() {
+      if (sessionBusy) return "working";
+      if (hasPendingApproval()) return "approval";
+      if (waitingReplyUnseen) return "replied";
+      return "idle";
+    }
+
+    function currentRunningRunsCount() {
+      return liveRuns && Array.isArray(liveRuns.running) ? liveRuns.running.length : 0;
+    }
+
     function updateWorkingState() {
       if (typeof document === "undefined") return;
       const workingEl = document.getElementById("working-indicator");
-      if (workingEl) workingEl.hidden = !sessionBusy;
+      if (workingEl) {
+        const label = stateBadgeLabel(currentSurfaceState(), currentRunningRunsCount());
+        workingEl.textContent = label || "working";
+        workingEl.hidden = !label;
+      }
       const sendBtn = document.getElementById("conversation-send");
       if (sendBtn) sendBtn.textContent = sessionBusy ? "Queue" : "Send";
       updateDocumentTitle();
@@ -5622,7 +5647,7 @@
           });
           insertEntryHtml(threadEl, entry.seq, renderEntry(entry));
           sawPendingApproval = true;
-          updateDocumentTitle();
+          updateWorkingState();
           continue;
         }
 
@@ -5631,10 +5656,10 @@
           if (approvalsById.has(entry.id)) {
             markApprovalCardAnswered(threadEl, entry.id, entry.answer);
             insertEntryHtml(threadEl, entry.seq, renderEntry(entry, { matched: true }));
-            updateDocumentTitle();
+            updateWorkingState();
             continue;
           }
-          updateDocumentTitle();
+          updateWorkingState();
         }
 
         insertEntryHtml(threadEl, hasValidSeq ? entry.seq : null, renderEntry(entry));
@@ -8198,6 +8223,7 @@
           }
         }
         renderAll(true);
+        updateWorkingState();
       } finally {
         runsFetchInFlight = false;
         if (runsRefetchNeeded && !pollingStopped) {

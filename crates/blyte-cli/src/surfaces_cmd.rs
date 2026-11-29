@@ -3,17 +3,18 @@ use std::fmt::Write as _;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::serve::TOKEN_HEADER;
 use crate::session::{Entry, EntryBody};
 use crate::surface_dir::{is_running, list_records_for_root};
 use crate::surface_registry::{
-    find_by_name, first_line, live_entries, report_unreadable, RegistryEntry,
+    find_by_name, first_line, live_entries, report_unreadable, RegistryEntry, SurfaceState,
 };
 
 const OPEN_CODE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_OPEN_CODE_RESPONSE_BYTES: usize = 64 * 1024;
+const RUNS_WINDOW_DAYS: u64 = 14;
 
 /// A stopped surface belonging to a folder.
 ///
@@ -230,12 +231,45 @@ fn repository_name(root: &Path) -> String {
         .unwrap_or_else(|| root.display().to_string())
 }
 
+fn count_running_runs_at(root: &Path, now: SystemTime) -> Result<usize, String> {
+    let now = now
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| format!("system clock is before UNIX_EPOCH: {e}"))?
+        .as_secs();
+    crate::live_runs::collect(root, now, RUNS_WINDOW_DAYS).map(|live| live.running.len())
+}
+
+fn count_running_runs(root: &Path) -> Result<usize, String> {
+    count_running_runs_at(root, SystemTime::now())
+}
+
+fn format_surface_state(entry: &RegistryEntry) -> String {
+    if entry.state != SurfaceState::Idle {
+        return entry.state.display_label().to_string();
+    }
+    match count_running_runs(&entry.root) {
+        Ok(0) => entry.state.display_label().to_string(),
+        Ok(1) => "idle (1 run working)".to_string(),
+        Ok(n) => format!("idle ({n} runs working)"),
+        Err(err) => format!("idle (runs unknown: {err})"),
+    }
+}
+
+#[derive(serde::Serialize)]
+struct SurfaceJsonEntry<'a> {
+    #[serde(flatten)]
+    entry: &'a RegistryEntry,
+    runs_working: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runs_error: Option<String>,
+}
+
 pub fn format_surfaces_table(entries: &[RegistryEntry], current_id: Option<&str>) -> String {
     if entries.is_empty() {
         return "no surfaces are running\n".to_string();
     }
 
-    let rows: Vec<(String, String, &str, &str, &str)> = entries
+    let rows: Vec<(String, String, &str, String, &str)> = entries
         .iter()
         .map(|entry| {
             let name = if current_id == Some(entry.id.as_str()) {
@@ -247,7 +281,7 @@ pub fn format_surfaces_table(entries: &[RegistryEntry], current_id: Option<&str>
                 name,
                 repository_name(&entry.root),
                 entry.branch.as_deref().unwrap_or("-"),
-                entry.state.display_label(),
+                format_surface_state(entry),
                 entry.doing.as_str(),
             )
         })
@@ -304,7 +338,23 @@ pub fn run_surfaces(dir: &Path, json: bool, out: &mut dyn Write, err: &mut dyn W
     report_unreadable(&listing.unreadable, err);
 
     if json {
-        match serde_json::to_string_pretty(&listing.entries) {
+        let payload: Vec<SurfaceJsonEntry<'_>> = listing
+            .entries
+            .iter()
+            .map(|entry| match count_running_runs(&entry.root) {
+                Ok(count) => SurfaceJsonEntry {
+                    entry,
+                    runs_working: Some(count),
+                    runs_error: None,
+                },
+                Err(runs_err) => SurfaceJsonEntry {
+                    entry,
+                    runs_working: None,
+                    runs_error: Some(runs_err),
+                },
+            })
+            .collect();
+        match serde_json::to_string_pretty(&payload) {
             Ok(text) => {
                 let _ = writeln!(out, "{text}");
                 return 0;
@@ -473,7 +523,8 @@ pub fn surfaces_payload(
     current_id: &str,
     stopped: &[StoppedSurface],
 ) -> Result<serde_json::Value, String> {
-    let mut entries = live_entries(registry_dir)?.entries;
+    let listing = live_entries(registry_dir)?;
+    let mut entries = listing.entries;
     entries.sort_by(|a, b| {
         a.name
             .cmp(&b.name)
@@ -505,7 +556,22 @@ pub fn surfaces_payload(
             })
         })
         .collect();
-    Ok(serde_json::json!({ "surfaces": surfaces, "stopped": stopped, "folders": folders }))
+    let unreadable: Vec<serde_json::Value> = listing
+        .unreadable
+        .iter()
+        .map(|record| {
+            serde_json::json!({
+                "path": record.path.to_string_lossy(),
+                "reason": record.reason,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "surfaces": surfaces,
+        "stopped": stopped,
+        "folders": folders,
+        "unreadable": unreadable,
+    }))
 }
 
 pub fn run_open(
@@ -543,4 +609,26 @@ pub fn run_open(
     opener(&url);
     let _ = writeln!(out, "blyte: opened surface {}", entry.name);
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::count_running_runs_at;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn count_running_runs_at_rejects_pre_epoch_time() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join(".git")).expect("create .git");
+        let pre_epoch = UNIX_EPOCH
+            .checked_sub(Duration::from_secs(1))
+            .expect("pre-epoch SystemTime");
+
+        let err = count_running_runs_at(tmp.path(), pre_epoch)
+            .expect_err("expected error for system clock before UNIX_EPOCH");
+        assert!(
+            err.contains("UNIX_EPOCH"),
+            "error should name UNIX_EPOCH: {err}"
+        );
+    }
 }

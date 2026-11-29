@@ -50,9 +50,69 @@ fn normalize_components(p: &Path) -> PathBuf {
     out
 }
 
+fn canonicalize_with_tail(p: &Path) -> Option<PathBuf> {
+    let mut cur = p;
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(canon) = cur.canonicalize() {
+            let mut out = canon;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return Some(out);
+        }
+        let name = cur.file_name()?;
+        tail.push(name.to_os_string());
+        cur = cur.parent()?;
+    }
+}
+
+fn strip_root_prefix(root: &Path, norm_plan: &Path) -> Option<PathBuf> {
+    let norm_root = normalize_components(root);
+    if let Ok(r) = norm_plan.strip_prefix(&norm_root) {
+        return Some(r.to_path_buf());
+    }
+    let canon_root = root.canonicalize().ok()?;
+    if let Ok(r) = norm_plan.strip_prefix(&canon_root) {
+        return Some(r.to_path_buf());
+    }
+    let canon_plan = canonicalize_with_tail(norm_plan)?;
+    canon_plan
+        .strip_prefix(&canon_root)
+        .ok()
+        .map(Path::to_path_buf)
+}
+
+fn strip_worktree_prefix(rel: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut comps = rel.components();
+    if matches!(comps.next(), Some(Component::Normal(first)) if first == ".wt")
+        && matches!(comps.next(), Some(Component::Normal(_)))
+    {
+        let rest = comps.as_path();
+        if !rest.as_os_str().is_empty() {
+            return rest.to_path_buf();
+        }
+    }
+    rel.to_path_buf()
+}
+
+fn repo_relative_plan(root: &Path, plan: &str) -> PathBuf {
+    let norm_plan = normalize_components(Path::new(plan));
+    let rel = if norm_plan.is_absolute() {
+        match strip_root_prefix(root, &norm_plan) {
+            Some(r) => r,
+            None => return norm_plan,
+        }
+    } else {
+        norm_plan
+    };
+    strip_worktree_prefix(&rel)
+}
+
 fn paths_match(root: &Path, start_plan: &str, plan_rel: &str) -> bool {
-    let p1 = root.join(start_plan);
-    let p2 = root.join(plan_rel);
+    let p1 = root.join(repo_relative_plan(root, start_plan));
+    let p2 = root.join(repo_relative_plan(root, plan_rel));
     match (p1.canonicalize(), p2.canonicalize()) {
         (Ok(c1), Ok(c2)) => c1 == c2,
         _ => normalize_components(&p1) == normalize_components(&p2),

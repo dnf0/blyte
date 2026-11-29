@@ -187,10 +187,12 @@ fn run_surfaces_prints_aligned_table_in_started_at_order() {
         "add retry backoff",
     );
     later.state = SurfaceState::Working;
+    let frontend_dir = tmp.path().join("frontend");
+    std::fs::create_dir_all(&frontend_dir).unwrap();
     let earlier = make_entry(
         "s00000000000000aa",
         "web",
-        "/tmp/work/frontend",
+        frontend_dir.to_str().unwrap(),
         "main",
         server_a.port,
         100,
@@ -260,10 +262,12 @@ fn run_surfaces_table_prints_all_four_state_wordings() {
         "fix bug",
     );
     e3.state = SurfaceState::Working;
+    let r4_dir = tmp.path().join("r4");
+    std::fs::create_dir_all(&r4_dir).unwrap();
     let mut e4 = make_entry(
         "s00000000000000a4",
         "four",
-        "/tmp/r4",
+        r4_dir.to_str().unwrap(),
         "main",
         s4.port,
         400,
