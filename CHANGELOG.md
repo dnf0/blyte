@@ -1,3 +1,9 @@
+## v0.78.1 (2026-11-29)
+
+### Fix
+
+- one unreadable surface record no longer hides the other surfaces (#475)
+
 ## v0.78.0 (2026-11-29)
 
 ### Feat
