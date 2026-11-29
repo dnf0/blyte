@@ -1697,15 +1697,18 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
                 return 2;
             }
         };
-        let Some(pid) = start_val.get("pid").and_then(|v| v.as_i64()) else {
-            eprintln!("error: missing pid in {}", start_path.display());
-            return 2;
+        let alive = match crate::clean::run_process_alive(&start_val) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("error in {}: {e}", start_path.display());
+                return 2;
+            }
         };
         let Some(started_at) = start_val.get("started_at").and_then(|v| v.as_u64()) else {
             eprintln!("error: missing started_at in {}", start_path.display());
             return 2;
         };
-        if crate::clean::is_pid_alive(pid) {
+        if alive {
             let finished_since_start = if summary_path.exists() {
                 let meta = match std::fs::metadata(&summary_path) {
                     Ok(m) => m,
@@ -1733,8 +1736,17 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
                 false
             };
             if !finished_since_start {
+                let pid_opt = start_val.get("pid").and_then(|v| v.as_i64());
+                let dispatch_pid_opt = start_val.get("dispatch_pid").and_then(|v| v.as_i64());
+                let live_pid = match (pid_opt, dispatch_pid_opt) {
+                    (Some(p), _) if crate::clean::is_pid_alive(p) => p,
+                    (_, Some(dp)) if crate::clean::is_pid_alive(dp) => dp,
+                    (_, Some(dp)) => dp,
+                    (Some(p), None) => p,
+                    (None, None) => unreachable!(),
+                };
                 eprintln!(
-                    "error: run {} is still running (pid {pid}). Wait for it to finish, or dispatch with a new ID.",
+                    "error: run {} is still running (pid {live_pid}). Wait for it to finish, or dispatch with a new ID.",
                     args.id
                 );
                 return 2;
@@ -2049,6 +2061,7 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
     let mut initial_start = serde_json::json!({
         "id": args.id,
         "pid": std::process::id(),
+        "dispatch_pid": std::process::id(),
         "started_at": started_at,
         "starting": true,
         "tags": tags,
@@ -2339,6 +2352,7 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
             let mut start_json = serde_json::json!({
                 "id": args.id,
                 "pid": pid,
+                "dispatch_pid": std::process::id(),
                 "started_at": started_at,
                 "task_file": task_file_recorded,
                 "gate": gate,
@@ -3294,6 +3308,8 @@ pub fn parse_log(log: &str) -> LogProgress {
 pub struct StatusOutput {
     pub id: String,
     pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
     pub elapsed_s: u64,
     pub turn: u32,
     pub last_tool: Option<String>,
@@ -3340,10 +3356,13 @@ pub fn run_status(id: &str, json: bool) -> i32 {
         }
     };
 
-    let pid = start_record
-        .get("pid")
-        .and_then(|v| v.as_i64())
-        .map(|v| v as libc::pid_t);
+    let is_alive = match crate::clean::run_process_alive(&start_record) {
+        Ok(alive) => alive,
+        Err(e) => {
+            eprintln!("error in {}: {e}", start_path.display());
+            return 2;
+        }
+    };
     let Some(started_at) = start_record.get("started_at").and_then(|v| v.as_u64()) else {
         eprintln!(
             "error: missing or invalid \"started_at\" in {}",
@@ -3352,21 +3371,7 @@ pub fn run_status(id: &str, json: bool) -> i32 {
         return 2;
     };
 
-    let is_alive = if let Some(pid) = pid {
-        if pid > 0 {
-            let ret = unsafe { libc::kill(pid, 0) };
-            if ret == 0 {
-                true
-            } else {
-                std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-            }
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-
+    let summary_exists = records_dir.join(format!("{id}.json")).exists();
     let report_path = records_dir.join(format!("{id}.report.json"));
     let report_json: Option<serde_json::Value> = match std::fs::read_to_string(&report_path) {
         Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
@@ -3390,12 +3395,17 @@ pub fn run_status(id: &str, json: bool) -> i32 {
         }
     };
 
-    let state = if report_json.is_some() {
-        "finished"
-    } else if is_alive {
+    let state = if !summary_exists && is_alive {
         "running"
+    } else if report_json.is_some() {
+        "finished"
     } else {
         "dead"
+    };
+    let phase = if state == "running" && report_json.is_some() {
+        Some("reviewing".to_string())
+    } else {
+        None
     };
 
     let now = std::time::SystemTime::now()
@@ -3442,6 +3452,7 @@ pub fn run_status(id: &str, json: bool) -> i32 {
         let status_obj = StatusOutput {
             id: id.to_string(),
             state: state.to_string(),
+            phase,
             elapsed_s,
             turn: progress.turn,
             last_tool: progress.last_tool,
@@ -3455,7 +3466,11 @@ pub fn run_status(id: &str, json: bool) -> i32 {
         println!("{json_str}");
     } else {
         println!("id: {id}");
-        println!("state: {state}");
+        if let Some(ref p) = phase {
+            println!("state: {state} {p}");
+        } else {
+            println!("state: {state}");
+        }
         println!("elapsed_s: {elapsed_s}");
         println!("turn: {}", progress.turn);
         println!(
@@ -3827,5 +3842,25 @@ mod tests {
             err.contains(&blocker.display().to_string()),
             "error should name archive root path: {err}"
         );
+    }
+
+    #[test]
+    fn update_start_record_pid_keeps_dispatch_pid() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("T1.start.json");
+        let initial = serde_json::json!({
+            "id": "T1",
+            "pid": 100,
+            "dispatch_pid": 200,
+            "started_at": 1700000000,
+        });
+        write_start_record(&path, &initial).unwrap();
+
+        update_start_record_pid(&path, 300);
+
+        let updated: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(updated["pid"], 300);
+        assert_eq!(updated["dispatch_pid"], 200);
     }
 }

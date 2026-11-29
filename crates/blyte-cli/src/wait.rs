@@ -70,7 +70,7 @@ fn read_summary(path: &Path) -> SummaryState {
     }
 }
 
-fn read_start_pid(path: &Path) -> Result<Option<libc::pid_t>, String> {
+fn check_start_alive(path: &Path) -> Result<Option<bool>, String> {
     let raw = match std::fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -78,23 +78,9 @@ fn read_start_pid(path: &Path) -> Result<Option<libc::pid_t>, String> {
     };
     let val: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| format!("cannot parse {}: {e}", path.display()))?;
-    let pid = val
-        .get("pid")
-        .and_then(|v| v.as_i64())
-        .ok_or_else(|| format!("{} is missing integer field \"pid\"", path.display()))?;
-    Ok(Some(pid as libc::pid_t))
-}
-
-fn is_pid_alive(pid: libc::pid_t) -> bool {
-    if pid <= 0 {
-        return false;
-    }
-    let ret = unsafe { libc::kill(pid, 0) };
-    if ret == 0 {
-        true
-    } else {
-        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    }
+    crate::clean::run_process_alive(&val)
+        .map(Some)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn format_summary_line(
@@ -145,23 +131,19 @@ fn check_id_status(wt: &Path, id: &str) -> IdStatus {
     }
 
     let start_path = wt.join(format!("{id}.start.json"));
-    match read_start_pid(&start_path) {
-        Ok(Some(pid)) => {
-            if is_pid_alive(pid) {
-                return IdStatus::Running;
-            }
-            match read_summary(&summary_path) {
-                SummaryState::Ready(summary) => {
-                    match format_summary_line(&summary_path, id, &summary) {
-                        Ok(line) => IdStatus::Finished(line),
-                        Err(e) => IdStatus::Corrupt(e),
-                    }
+    match check_start_alive(&start_path) {
+        Ok(Some(true)) => IdStatus::Running,
+        Ok(Some(false)) => match read_summary(&summary_path) {
+            SummaryState::Ready(summary) => {
+                match format_summary_line(&summary_path, id, &summary) {
+                    Ok(line) => IdStatus::Finished(line),
+                    Err(e) => IdStatus::Corrupt(e),
                 }
-                SummaryState::Corrupt(e) => IdStatus::Corrupt(e),
-                SummaryState::InProgress => IdStatus::Running,
-                SummaryState::Absent => IdStatus::LooksDead,
             }
-        }
+            SummaryState::Corrupt(e) => IdStatus::Corrupt(e),
+            SummaryState::InProgress => IdStatus::Running,
+            SummaryState::Absent => IdStatus::LooksDead,
+        },
         Ok(None) => IdStatus::Unknown,
         Err(e) => IdStatus::Corrupt(e),
     }

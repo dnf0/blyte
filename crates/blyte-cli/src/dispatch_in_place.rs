@@ -533,6 +533,7 @@ pub fn run(args: &DispatchArgs) -> i32 {
     let mut start_record = serde_json::json!({
         "id": args.id,
         "pid": std::process::id(),
+        "dispatch_pid": std::process::id(),
         "started_at": started_at,
         "task_file": recorded_task_file,
         "gate": gate,
