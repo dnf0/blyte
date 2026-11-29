@@ -1,3 +1,9 @@
+## v0.78.2 (2026-11-29)
+
+### Fix
+
+- the landing check runs without blyte's keys and keeps its full output; the activity summary keeps its height (#476)
+
 ## v0.78.1 (2026-11-29)
 
 ### Fix
