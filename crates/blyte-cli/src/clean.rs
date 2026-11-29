@@ -206,6 +206,25 @@ pub fn is_pid_alive(pid: i64) -> bool {
     }
 }
 
+fn read_pid_field(start: &serde_json::Value, field: &str) -> Result<Option<i64>, String> {
+    match start.get(field) {
+        None => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| format!("start record field \"{field}\" is not an integer")),
+    }
+}
+
+pub fn run_process_alive(start: &serde_json::Value) -> Result<bool, String> {
+    let pid = read_pid_field(start, "pid")?;
+    let dispatch_pid = read_pid_field(start, "dispatch_pid")?;
+    if pid.is_none() && dispatch_pid.is_none() {
+        return Err("start record has neither \"pid\" nor \"dispatch_pid\"".to_string());
+    }
+    Ok(pid.is_some_and(is_pid_alive) || dispatch_pid.is_some_and(is_pid_alive))
+}
+
 /// Finds the root repository (resolving the main checkout if inside a linked worktree).
 pub fn find_repo_root() -> Result<PathBuf, String> {
     let out = std::process::Command::new("git")
@@ -1507,22 +1526,30 @@ impl<'a> CleanContext<'a> {
 
         // Check if run is finished: no live process (pid not running) or a summary from this run exists.
         if let Some(start) = start_json {
-            if let Some(pid) = start.get("pid").and_then(|p| p.as_i64()) {
-                if is_pid_alive(pid) {
-                    if !summary_exists {
-                        return Err(KeptReason::Running);
-                    }
-                    let Some(started_at) = parse_started_at(start) else {
-                        return Err(KeptReason::Running);
-                    };
-                    let summary_mtime = std::fs::metadata(&summary_path)
-                        .ok()
-                        .and_then(|m| m.modified().ok())
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs());
-                    if summary_mtime.is_none_or(|mtime| mtime < started_at) {
-                        return Err(KeptReason::Running);
-                    }
+            let alive = match run_process_alive(start) {
+                Ok(alive) => alive,
+                Err(err) => {
+                    let start_path = wt_dir.join(format!("{id}.start.json"));
+                    return Err(KeptReason::UnreadableStartRecord(format!(
+                        "{}: {err}",
+                        start_path.display()
+                    )));
+                }
+            };
+            if alive {
+                if !summary_exists {
+                    return Err(KeptReason::Running);
+                }
+                let Some(started_at) = parse_started_at(start) else {
+                    return Err(KeptReason::Running);
+                };
+                let summary_mtime = std::fs::metadata(&summary_path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs());
+                if summary_mtime.is_none_or(|mtime| mtime < started_at) {
+                    return Err(KeptReason::Running);
                 }
             }
         }
