@@ -59,6 +59,7 @@ pub mod surface_start;
 pub mod surfaces_cmd;
 pub mod task_runner;
 pub mod tell;
+pub mod terminal_front;
 pub mod tty_approver;
 pub mod update;
 pub mod update_notice;
