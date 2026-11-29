@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use crate::serve::TOKEN_HEADER;
 use crate::session::{Entry, EntryBody};
 use crate::surface_dir::{is_running, list_records_for_root};
-use crate::surface_registry::{find_by_name, first_line, live_entries, RegistryEntry};
+use crate::surface_registry::{
+    find_by_name, first_line, live_entries, report_unreadable, RegistryEntry,
+};
 
 const OPEN_CODE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_OPEN_CODE_RESPONSE_BYTES: usize = 64 * 1024;
@@ -292,16 +294,17 @@ pub fn format_surfaces_table(entries: &[RegistryEntry], current_id: Option<&str>
 }
 
 pub fn run_surfaces(dir: &Path, json: bool, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    let entries = match live_entries(dir) {
-        Ok(entries) => entries,
+    let listing = match live_entries(dir) {
+        Ok(listing) => listing,
         Err(e) => {
             let _ = writeln!(err, "blyte: {e}");
             return 1;
         }
     };
+    report_unreadable(&listing.unreadable, err);
 
     if json {
-        match serde_json::to_string_pretty(&entries) {
+        match serde_json::to_string_pretty(&listing.entries) {
             Ok(text) => {
                 let _ = writeln!(out, "{text}");
                 return 0;
@@ -313,7 +316,7 @@ pub fn run_surfaces(dir: &Path, json: bool, out: &mut dyn Write, err: &mut dyn W
         }
     }
 
-    let _ = write!(out, "{}", format_surfaces_table(&entries, None));
+    let _ = write!(out, "{}", format_surfaces_table(&listing.entries, None));
     0
 }
 
@@ -470,7 +473,7 @@ pub fn surfaces_payload(
     current_id: &str,
     stopped: &[StoppedSurface],
 ) -> Result<serde_json::Value, String> {
-    let mut entries = live_entries(registry_dir)?;
+    let mut entries = live_entries(registry_dir)?.entries;
     entries.sort_by(|a, b| {
         a.name
             .cmp(&b.name)

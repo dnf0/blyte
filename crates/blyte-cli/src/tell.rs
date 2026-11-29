@@ -222,9 +222,9 @@ pub struct SurfacePeerTools {
 
 impl blyte_agent::tools::PeerTools for SurfacePeerTools {
     fn surfaces(&self) -> Result<String, String> {
-        let entries = crate::surface_registry::live_entries(&self.registry_dir)?;
+        let listing = crate::surface_registry::live_entries(&self.registry_dir)?;
         Ok(crate::surfaces_cmd::format_surfaces_table(
-            &entries,
+            &listing.entries,
             Some(&self.surface_id),
         ))
     }

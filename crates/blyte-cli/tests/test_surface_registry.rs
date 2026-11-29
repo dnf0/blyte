@@ -94,8 +94,9 @@ fn write_entry_then_read_entries_round_trips_and_sets_mode_0600() {
     let entry = sample_entry("s00000000000000aa", "alpha", 18080, 1_700_000_000);
     write_entry(&dir, &entry).unwrap();
 
-    let entries = read_entries(&dir).unwrap();
-    assert_eq!(entries, vec![entry.clone()]);
+    let listing = read_entries(&dir).unwrap();
+    assert_eq!(listing.entries, vec![entry.clone()]);
+    assert!(listing.unreadable.is_empty());
 
     #[cfg(unix)]
     {
@@ -113,35 +114,54 @@ fn write_entry_then_read_entries_round_trips_and_sets_mode_0600() {
 fn read_entries_on_missing_directory_is_empty() {
     let tmp = tempfile::tempdir().unwrap();
     let missing = tmp.path().join("does-not-exist");
-    assert_eq!(read_entries(&missing).unwrap(), Vec::new());
+    let listing = read_entries(&missing).unwrap();
+    assert!(listing.entries.is_empty());
+    assert!(listing.unreadable.is_empty());
 }
 
 #[test]
-fn read_entries_ignores_non_json_and_errors_on_corrupt_json() {
+fn read_entries_ignores_non_json_and_collects_corrupt_json_as_unreadable() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let entry = sample_entry("s00000000000000aa", "alpha", 18080, 100);
     write_entry(dir, &entry).unwrap();
     std::fs::write(dir.join("x.tmp"), "not json").unwrap();
 
-    assert_eq!(read_entries(dir).unwrap(), vec![entry]);
+    let clean = read_entries(dir).unwrap();
+    assert_eq!(clean.entries, vec![entry.clone()]);
+    assert!(clean.unreadable.is_empty());
 
     let bad = dir.join("bad.json");
     std::fs::write(&bad, "{").unwrap();
-    let err = read_entries(dir).unwrap_err();
-    assert!(err.contains(&bad.display().to_string()), "{err}");
+    let listing = read_entries(dir).unwrap();
+    assert_eq!(listing.entries, vec![entry]);
+    assert_eq!(listing.unreadable.len(), 1);
+    assert_eq!(listing.unreadable[0].path, bad);
+    assert!(!listing.unreadable[0].reason.is_empty());
+    assert!(bad.exists());
 }
 
 #[test]
-fn read_entries_errors_when_id_differs_from_file_name() {
+fn read_entries_collects_mismatched_id_as_unreadable_while_keeping_valid_entries() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    let mismatched = sample_entry("s00000000000000bb", "beta", 18081, 100);
+    let valid = sample_entry("s00000000000000cc", "gamma", 18082, 100);
+    write_entry(dir, &valid).unwrap();
+
+    let mismatched = sample_entry("s00000000000000bb", "beta", 18081, 200);
     let path = entry_path(dir, "s00000000000000aa");
     std::fs::write(&path, serde_json::to_string_pretty(&mismatched).unwrap()).unwrap();
 
-    let err = read_entries(dir).unwrap_err();
-    assert!(err.contains(&path.display().to_string()), "{err}");
+    let listing = read_entries(dir).unwrap();
+    assert_eq!(listing.entries, vec![valid]);
+    assert_eq!(listing.unreadable.len(), 1);
+    assert_eq!(listing.unreadable[0].path, path);
+    assert!(
+        listing.unreadable[0].reason.contains("s00000000000000bb"),
+        "{:?}",
+        listing.unreadable[0]
+    );
+    assert!(path.exists());
 }
 
 #[test]
@@ -184,7 +204,8 @@ fn live_entries_keeps_live_and_removes_stale() {
     write_entry(dir, &stale).unwrap();
 
     let got = live_entries(dir).unwrap();
-    assert_eq!(got, vec![live]);
+    assert_eq!(got.entries, vec![live]);
+    assert!(got.unreadable.is_empty());
     assert!(entry_path(dir, "s00000000000000aa").exists());
     assert!(!entry_path(dir, "s00000000000000bb").exists());
 }
@@ -199,7 +220,8 @@ fn live_entries_treats_mismatched_surface_id_listener_as_stale() {
     write_entry(dir, &entry).unwrap();
 
     let got = live_entries(dir).unwrap();
-    assert!(got.is_empty());
+    assert!(got.entries.is_empty());
+    assert!(got.unreadable.is_empty());
     assert!(!entry_path(dir, "s00000000000000aa").exists());
 }
 
@@ -249,22 +271,42 @@ fn first_line_trims_skips_blanks_and_truncates_by_chars() {
 }
 
 #[test]
-fn read_and_live_entries_reject_missing_or_unknown_state_like_malformed_json() {
+fn read_and_live_entries_collect_missing_or_unknown_state_as_unreadable_without_deleting() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
+
+    let valid_server = MockHealthServer::start("s00000000000000cc");
+    let valid = sample_entry("s00000000000000cc", "gamma", valid_server.port, 100);
+    write_entry(dir, &valid).unwrap();
+
     let missing_path = entry_path(dir, "s00000000000000aa");
     std::fs::write(
         &missing_path,
         r#"{"id":"s00000000000000aa","name":"alpha","root":"/tmp/a","branch":"main","pid":1,"port":18080,"started_at":100,"doing":"idle"}"#,
     )
     .unwrap();
-    let err = read_entries(dir).unwrap_err();
-    assert!(err.contains(&missing_path.display().to_string()), "{err}");
-    let live_err = live_entries(dir).unwrap_err();
+
+    let read = read_entries(dir).unwrap();
+    assert_eq!(read.entries, vec![valid.clone()]);
+    assert_eq!(read.unreadable.len(), 1);
+    assert_eq!(read.unreadable[0].path, missing_path);
     assert!(
-        live_err.contains(&missing_path.display().to_string()),
-        "{live_err}"
+        read.unreadable[0].reason.contains("missing field `state`"),
+        "{:?}",
+        read.unreadable[0]
     );
+    assert!(missing_path.exists());
+
+    let live = live_entries(dir).unwrap();
+    assert_eq!(live.entries, vec![valid.clone()]);
+    assert_eq!(live.unreadable.len(), 1);
+    assert_eq!(live.unreadable[0].path, missing_path);
+    assert!(
+        live.unreadable[0].reason.contains("missing field `state`"),
+        "{:?}",
+        live.unreadable[0]
+    );
+    assert!(missing_path.exists());
     std::fs::remove_file(&missing_path).unwrap();
 
     let bad_state_path = entry_path(dir, "s00000000000000bb");
@@ -273,12 +315,64 @@ fn read_and_live_entries_reject_missing_or_unknown_state_like_malformed_json() {
         r#"{"id":"s00000000000000bb","name":"beta","root":"/tmp/b","branch":"main","pid":1,"port":18081,"started_at":100,"doing":"idle","state":"x"}"#,
     )
     .unwrap();
-    let err = read_entries(dir).unwrap_err();
-    assert!(err.contains(&bad_state_path.display().to_string()), "{err}");
-    let live_err = live_entries(dir).unwrap_err();
+    let read_bad = read_entries(dir).unwrap();
+    assert_eq!(read_bad.entries, vec![valid.clone()]);
+    assert_eq!(read_bad.unreadable.len(), 1);
+    assert_eq!(read_bad.unreadable[0].path, bad_state_path);
+    assert!(!read_bad.unreadable[0].reason.is_empty());
+    assert!(bad_state_path.exists());
+
+    let live_bad = live_entries(dir).unwrap();
+    assert_eq!(live_bad.entries, vec![valid]);
+    assert_eq!(live_bad.unreadable.len(), 1);
+    assert_eq!(live_bad.unreadable[0].path, bad_state_path);
+    assert!(bad_state_path.exists());
+}
+
+#[test]
+fn find_by_name_succeeds_for_valid_and_names_unreadable_paths_when_unknown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    let server = MockHealthServer::start("s00000000000000aa");
+    let valid = sample_entry("s00000000000000aa", "alpha", server.port, 100);
+    write_entry(dir, &valid).unwrap();
+
+    let unreadable_path = entry_path(dir, "s00000000000000bb");
+    std::fs::write(
+        &unreadable_path,
+        r#"{"id":"s00000000000000bb","name":"beta","root":"/tmp/b","branch":"main","pid":1,"port":18081,"started_at":200,"doing":"idle"}"#,
+    )
+    .unwrap();
+
+    assert_eq!(find_by_name(dir, "alpha").unwrap(), valid);
+    assert!(unreadable_path.exists());
+
+    let err = find_by_name(dir, "ghost").unwrap_err();
+    assert!(err.starts_with("no running surface named ghost"), "{err}");
     assert!(
-        live_err.contains(&bad_state_path.display().to_string()),
-        "{live_err}"
+        err.contains(&unreadable_path.display().to_string()),
+        "{err}"
+    );
+    assert!(unreadable_path.exists());
+}
+
+#[test]
+fn read_entries_returns_hard_error_on_io_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let dir_named_json = dir.join("not-a-file.json");
+    std::fs::create_dir(&dir_named_json).unwrap();
+
+    let err = read_entries(dir).unwrap_err();
+    assert!(err.contains(&dir_named_json.display().to_string()), "{err}");
+
+    let file_as_dir = tmp.path().join("not-a-dir");
+    std::fs::write(&file_as_dir, "x").unwrap();
+    let dir_err = read_entries(&file_as_dir).unwrap_err();
+    assert!(
+        dir_err.contains(&file_as_dir.display().to_string()),
+        "{dir_err}"
     );
 }
 
@@ -308,6 +402,7 @@ fn surface_state_serializes_as_lowercase_words() {
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["state"], word);
     }
-    let entries = read_entries(dir).unwrap();
-    assert_eq!(entries.len(), 4);
+    let listing = read_entries(dir).unwrap();
+    assert_eq!(listing.entries.len(), 4);
+    assert!(listing.unreadable.is_empty());
 }
