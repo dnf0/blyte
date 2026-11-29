@@ -191,14 +191,18 @@ fn execute_check(wt_path: &Path, expanded: &str) -> Result<CheckReport, String> 
         .try_clone()
         .map_err(|e| format!("could not run the land check: {e}"))?;
 
-    let mut child = Command::new("sh")
+    let mut command = Command::new("sh");
+    command
         .args(["-c", expanded])
         .current_dir(wt_path)
         .stdin(Stdio::null())
         .stdout(Stdio::from(writer))
-        .stderr(Stdio::from(writer_err))
+        .stderr(Stdio::from(writer_err));
+    blyte_agent::shell::scrub_harness(&mut command);
+    let mut child = command
         .spawn()
         .map_err(|e| format!("could not run the land check: {e}"))?;
+    drop(command);
 
     let mut output_bytes = Vec::new();
     let read_res = reader.read_to_end(&mut output_bytes);

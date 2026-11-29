@@ -4892,3 +4892,17 @@ const assert = require("node:assert");
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn activity_summary_keeps_its_height_in_a_full_thread() {
+    let html = load_surface_html();
+    let rule_start = html
+        .find("    .activity-summary {")
+        .expect("surface page must style .activity-summary");
+    let rule = &html[rule_start..];
+    let rule = &rule[..rule.find('}').expect("rule must close")];
+    assert!(
+        rule.contains("flex-shrink: 0;"),
+        "the summary hides its overflow, so it must not shrink in the thread column: {rule}"
+    );
+}

@@ -717,3 +717,30 @@ fn update_reports_fast_forward_failure_on_diverged_default_branch() {
         "expected ff-only error, got: {err}"
     );
 }
+
+#[test]
+fn check_is_not_given_the_harness_keys_or_blyte_variables() {
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+    let commit = git(&work, &["rev-parse", "HEAD"]);
+
+    std::env::set_var("OPENROUTER_API_KEY", "land-check-key-value");
+    std::env::set_var("BLYTE_LAND_CHECK_PROBE", "land-check-probe-value");
+    std::env::set_var("BLYTE_SESSION", "land-check-session");
+
+    let report = run_land_check(
+        &work,
+        "echo key=[$OPENROUTER_API_KEY] probe=[$BLYTE_LAND_CHECK_PROBE] session=[$BLYTE_SESSION]",
+        31,
+        &commit,
+    )
+    .unwrap();
+
+    std::env::remove_var("OPENROUTER_API_KEY");
+    std::env::remove_var("BLYTE_LAND_CHECK_PROBE");
+    std::env::remove_var("BLYTE_SESSION");
+
+    assert_eq!(
+        report.output_tail,
+        "key=[] probe=[] session=[land-check-session]\n"
+    );
+}
