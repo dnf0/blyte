@@ -1,6 +1,6 @@
 use std::io::{self, BufRead, Cursor, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use blyte_agent::approval::{Approval, Approver, LandDetails, PublishDetails};
@@ -9,12 +9,8 @@ use blyte_cli::session::{
 };
 use blyte_cli::terminal_front::{render_entry, run_terminal_front, TerminalOptions};
 
-type Flag = Arc<(Mutex<bool>, Condvar)>;
-
 struct ScriptedRunner {
     outcomes: Mutex<Vec<Result<(), String>>>,
-    gate: Option<Flag>,
-    started: Option<Flag>,
     seen: Arc<Mutex<Vec<String>>>,
 }
 
@@ -24,8 +20,6 @@ impl ScriptedRunner {
         (
             Self {
                 outcomes: Mutex::new(Vec::new()),
-                gate: None,
-                started: None,
                 seen: Arc::clone(&seen),
             },
             seen,
@@ -37,27 +31,8 @@ impl ScriptedRunner {
         (
             Self {
                 outcomes: Mutex::new(outcomes),
-                gate: None,
-                started: None,
                 seen: Arc::clone(&seen),
             },
-            seen,
-        )
-    }
-
-    fn gated_first() -> (Self, Flag, Flag, Arc<Mutex<Vec<String>>>) {
-        let started = Arc::new((Mutex::new(false), Condvar::new()));
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        (
-            Self {
-                outcomes: Mutex::new(Vec::new()),
-                gate: Some(Arc::clone(&gate)),
-                started: Some(Arc::clone(&started)),
-                seen: Arc::clone(&seen),
-            },
-            started,
-            gate,
             seen,
         )
     }
@@ -70,26 +45,7 @@ impl PromptRunner for ScriptedRunner {
         _model: &str,
         emit: &(dyn Fn(EntryBody) + Sync),
     ) -> Result<(), String> {
-        let first_call = {
-            let mut seen = self.seen.lock().unwrap();
-            let is_first = seen.is_empty();
-            seen.push(prompt.to_string());
-            is_first
-        };
-        if first_call {
-            if let Some(ref started) = self.started {
-                let (lock, cv) = &**started;
-                *lock.lock().unwrap() = true;
-                cv.notify_all();
-            }
-            if let Some(ref gate) = self.gate {
-                let (lock, cv) = &**gate;
-                let mut open = lock.lock().unwrap();
-                while !*open {
-                    open = cv.wait(open).unwrap();
-                }
-            }
-        }
+        self.seen.lock().unwrap().push(prompt.to_string());
         let outcome = {
             let mut outcomes = self.outcomes.lock().unwrap();
             if outcomes.is_empty() {
@@ -823,8 +779,14 @@ fn unknown_slash_command_prints_hint_and_sends_nothing() {
 
 #[test]
 fn interrupt_stops_busy_turn_and_exits_when_idle() {
-    let (runner, started, gate, _seen) = ScriptedRunner::gated_first();
-    let session = Session::start(Box::new(runner), "test-model".to_string());
+    let approval_result = Arc::new(Mutex::new(None));
+    let result_for_runner = Arc::clone(&approval_result);
+    let session = Session::start_with("test-model".to_string(), move |approver| {
+        Box::new(ApprovingRunner {
+            approver,
+            result: result_for_runner,
+        })
+    });
     let (input_tx, input_rx) = ChannelBufRead::new();
     let writer = SharedWriter::new();
     let interrupt_flag = Arc::new(AtomicBool::new(false));
@@ -849,26 +811,16 @@ fn interrupt_stops_busy_turn_and_exits_when_idle() {
     });
 
     input_tx.send(b"work\n".to_vec()).unwrap();
-    {
-        let (lock, cv) = &*started;
-        let mut ready = lock.lock().unwrap();
-        while !*ready {
-            ready = cv.wait(ready).unwrap();
-        }
-    }
+    wait_until(Duration::from_secs(5), || {
+        session.info().busy && writer.text().contains("Approve once? [y/N] ")
+    });
 
     interrupt_flag.store(true, Ordering::SeqCst);
     wait_until(Duration::from_secs(5), || {
-        writer.text().contains("stopping the current turn")
+        writer.text().contains("stopping the current turn") && !session.info().busy
     });
+    assert_eq!(*approval_result.lock().unwrap(), Some(Approval::Denied));
 
-    {
-        let (lock, cv) = &*gate;
-        *lock.lock().unwrap() = true;
-        cv.notify_all();
-    }
-
-    wait_until(Duration::from_secs(5), || !session.info().busy);
     interrupt_flag.store(true, Ordering::SeqCst);
 
     let code = front_handle.join().unwrap();

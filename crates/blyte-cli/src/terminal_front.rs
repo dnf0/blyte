@@ -309,7 +309,6 @@ pub fn run_terminal_front(
         if (options.take_interrupt)() {
             if session.info().busy {
                 session.stop_run();
-                waiting_approvals.clear();
                 write_line_breaking_prompt(out, &mut prompt_shown, "stopping the current turn");
                 let _ = out.flush();
                 quiet_since = None;
