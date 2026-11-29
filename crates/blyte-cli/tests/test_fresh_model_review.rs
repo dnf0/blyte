@@ -1451,3 +1451,47 @@ fn the_session_comes_from_the_start_record_when_the_environment_has_none() {
     assert_eq!(entries_none.len(), 1);
     assert_eq!(entries_none[0].session, None);
 }
+
+#[test]
+fn review_request_redacts_known_values_in_the_diff() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvRestore::set(&[("BLYTE_USAGE_LOG", Some("off"))]);
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    init_repo(&repo, None);
+
+    let secret = "tok-review-secret-123456";
+    std::fs::write(repo.join(".env"), format!("API_TOKEN={secret}\n")).unwrap();
+
+    let (base, wt) = setup_worktree_run(
+        &repo,
+        "REDACT1",
+        "Update `src/app.rs`.\n",
+        &[(
+            "src/app.rs",
+            &format!("pub fn greet() -> &'static str {{ \"{secret}\" }}\n"),
+        )],
+    );
+    assert!(!wt.join(".env").exists());
+
+    let valid_reply = serde_json::json!({
+        "concerns": [],
+        "fallbacks": []
+    })
+    .to_string();
+    let prov = SequenceProvider::new(
+        "gemini/gemini-3.8-flash",
+        vec![Ok(make_response(&valid_reply, Some("STOP"), 10_000, 5_000))],
+    );
+    let res = blyte_cli::model_review::run_with_provider(&repo, "REDACT1", &base, &wt, &prov);
+    assert_eq!(res.status, "ok");
+    assert_eq!(prov.calls(), 1);
+
+    let seen = prov.seen.lock().unwrap();
+    let req_debug = format!("{:?}", seen[0]);
+    assert!(!req_debug.contains(secret), "secret leaked: {req_debug}");
+    assert!(
+        req_debug.contains("[redacted API_TOKEN]"),
+        "expected redaction marker in request: {req_debug}"
+    );
+}

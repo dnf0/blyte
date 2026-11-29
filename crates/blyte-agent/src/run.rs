@@ -739,6 +739,7 @@ impl<'a> Runner<'a> {
 
     fn run_claim_check(
         &self,
+        redactor: &crate::redact::Redactor,
         deadline: Option<std::time::Instant>,
         now: &(dyn Fn() -> std::time::Instant + Sync),
     ) -> Option<claim_check::ClaimCheck> {
@@ -774,6 +775,7 @@ impl<'a> Runner<'a> {
         );
         Some(claim_check::check_claims_with_clock(
             self.provider,
+            redactor,
             &claims,
             deadline,
             now,
@@ -895,6 +897,18 @@ impl<'a> Runner<'a> {
                 return (Outcome::Error(err), RunReport::default());
             }
         };
+        let redactor = match crate::redact::Redactor::for_root(&self.root) {
+            Ok(r) => r,
+            Err(err) => {
+                if let BaseCheck::Polled(handle) = self.base_check {
+                    handle.stop();
+                }
+                if state.runtime.conversation.is_some() {
+                    state.runtime.conversation = Some(history);
+                }
+                return (Outcome::Error(err), RunReport::default());
+            }
+        };
 
         let mut seen_names = HashSet::new();
         if self.research {
@@ -929,6 +943,7 @@ impl<'a> Runner<'a> {
             &mut history,
             &mut seen_names,
             &system,
+            &redactor,
             baseline,
             start_fp,
             loop_deadline,
@@ -966,7 +981,7 @@ impl<'a> Runner<'a> {
                 report.quote_problems = Some(problems);
             }
             if report.claim_check.is_none() && report.claim_check_skipped.is_none() {
-                if let Some(cc) = self.run_claim_check(deadline, now) {
+                if let Some(cc) = self.run_claim_check(&redactor, deadline, now) {
                     report.usage.input += cc.usage.input;
                     report.usage.cached += cc.usage.cached;
                     report.usage.output += cc.usage.output;
@@ -993,6 +1008,7 @@ impl<'a> Runner<'a> {
         history: &mut Vec<Message>,
         seen_names: &mut HashSet<String>,
         system: &str,
+        redactor: &crate::redact::Redactor,
         baseline: Option<String>,
         start_fp: Option<String>,
         deadline: Option<std::time::Instant>,
@@ -1237,6 +1253,7 @@ impl<'a> Runner<'a> {
             last_sent = Some(req.messages.clone());
             // A burst rate limit ended a run after 28 calls (2026-09-23). Transient failures are
             // waited out, but never past the deadline: a run that cannot finish in time reports.
+            let mut sent_req = redactor.redact_request(&req);
             let model_start = now();
             let mut attempt = 0;
             let mut failed_attempts: Vec<FailedAttempt> = Vec::new();
@@ -1247,9 +1264,10 @@ impl<'a> Runner<'a> {
                         return (Outcome::BudgetExhausted, report);
                     }
                     req.timeout = Some(time_left);
+                    sent_req.timeout = Some(time_left);
                 }
                 let call_start = std::time::Instant::now();
-                match self.provider.complete(&req) {
+                match self.provider.complete(&sent_req) {
                     Ok(r) => break (r, call_start),
                     Err(e) => {
                         let (u_in, u_cached, u_out, u_think) = match &e {
@@ -1633,7 +1651,7 @@ impl<'a> Runner<'a> {
                 problems.truncate(research_check::MAX_PROBLEMS);
                 report.quote_problems = Some(problems);
                 if passed {
-                    if let Some(cc) = self.run_claim_check(claim_deadline, now) {
+                    if let Some(cc) = self.run_claim_check(redactor, claim_deadline, now) {
                         report.usage.input += cc.usage.input;
                         report.usage.cached += cc.usage.cached;
                         report.usage.output += cc.usage.output;

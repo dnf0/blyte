@@ -31,8 +31,8 @@ A value shorter than 8 bytes is not used: it would match ordinary text. Each occ
   the surface's model passes through it.
 - `run::run_gate_step`, on the output it returns.
 
-Direct edits, setup steps and the second-model review are not covered by this change; they are
-listed in `docs/security.md` as still open.
+Since `docs/plans/2026-11-28-land-tool.md` (task RX1) every request is also redacted just before
+it is sent to a model, which covers direct edits, setup steps and the second-model review.
 
 ## What this changes for a run
 

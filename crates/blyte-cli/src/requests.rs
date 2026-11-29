@@ -132,6 +132,8 @@ pub struct PublishedRecord {
     pub pushed_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_request_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_head: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -312,19 +314,19 @@ fn list_start_files(wt_dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(entries)
 }
 
-enum RequestOwnership {
+pub(crate) enum RequestOwnership {
     Owned,
     OtherSurface,
     Unowned,
     NotFound,
 }
 
-enum RequestOwnershipError {
+pub(crate) enum RequestOwnershipError {
     Mixed(String),
     IoOrParse(String),
 }
 
-fn check_request_ownership(
+pub(crate) fn check_request_ownership(
     surface: &Surface,
     request: &str,
 ) -> Result<RequestOwnership, RequestOwnershipError> {
@@ -1891,8 +1893,12 @@ pub fn publish_request_with_approval(
             (Some(publish_guard), commit)
         }
         crate::config::PublishApproval::Auto => {
+            let publish_guard = surface
+                .requests
+                .try_begin_publish(request)
+                .ok_or_else(|| format!("request {request} is already being published"))?;
             let commit = verify_auto_publish_branch(&surface.root, request, &branch)?;
-            (None, commit)
+            (Some(publish_guard), commit)
         }
     };
 

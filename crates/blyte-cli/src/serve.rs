@@ -1757,6 +1757,23 @@ impl Drop for PublishToolGuard {
     }
 }
 
+struct LandToolGuard;
+
+impl LandToolGuard {
+    fn install(surface: Arc<Surface>) -> Self {
+        blyte_agent::tools::set_land_tool(Some(Arc::new(crate::land::SurfaceLandTool::new(
+            surface,
+        ))));
+        Self
+    }
+}
+
+impl Drop for LandToolGuard {
+    fn drop(&mut self) {
+        blyte_agent::tools::set_land_tool(None);
+    }
+}
+
 struct StopControl<S> {
     should_stop: S,
     trigger: StopTrigger,
@@ -2492,6 +2509,7 @@ where
 
     let timer_guard = spawn_reconcile_timer(Arc::clone(&surface));
     let _publish_tool_guard = PublishToolGuard::install(Arc::clone(&surface));
+    let _land_tool_guard = LandToolGuard::install(Arc::clone(&surface));
 
     let serve_result =
         crate::http::serve_until(listener, should_stop, move |req| match now_duration() {
@@ -2499,6 +2517,7 @@ where
             Err(e) => json_error(500, e),
         });
 
+    drop(_land_tool_guard);
     drop(_publish_tool_guard);
     drop(timer_guard);
 

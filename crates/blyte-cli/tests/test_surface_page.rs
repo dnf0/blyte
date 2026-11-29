@@ -2243,6 +2243,47 @@ assert.ok(!plainHtml.includes("Publish request"), plainHtml);
 }
 
 #[test]
+fn land_approval_card_renders_details_and_escapes_script_as_text() {
+    let harness = r#"
+const assert = require("assert");
+
+const html = renderEntry({
+  seq: 44,
+  ts: "2026-01-01T00:00:00Z",
+  kind: "approval_requested",
+  id: "approval-land-1",
+  command: "land req-44",
+  reason: "Land <script>alert(1)</script>",
+  land: {
+    request: "req-44",
+    pull_request_url: "https://github.com/example/repo/pull/44",
+    number: 44,
+    title: "Land <script>alert(1)</script>",
+    branch: "blyte/req-44",
+    base: "main",
+    commit: "abcdef1234567890abcdef1234567890abcdef12",
+    check_command: "scripts/land.sh --check 44 && <b>ok</b>"
+  }
+});
+
+assert.ok(html.includes("entry-approval-land"), html);
+assert.ok(html.includes("Merge pull request #44"), html);
+assert.ok(!html.includes("Command outside the sandbox"), html);
+assert.ok(html.includes("Land &lt;script&gt;alert(1)&lt;/script&gt;"), html);
+assert.ok(html.includes("https://github.com/example/repo/pull/44"), html);
+assert.ok(html.includes("blyte/req-44 → main"), html);
+assert.ok(html.includes("abcdef123456"), html);
+assert.ok(!html.includes("abcdef1234567"), html);
+assert.ok(html.includes("Landing check passed: scripts/land.sh --check 44 &amp;&amp; &lt;b&gt;ok&lt;/b&gt;"), html);
+assert.ok(!html.includes("<script>"), html);
+assert.ok(!html.includes("<b>"), html);
+assert.ok(html.includes('data-approval-answer="yes"'), html);
+assert.ok(html.includes('data-approval-answer="no"'), html);
+"#;
+    run_surface_script(harness);
+}
+
+#[test]
 fn header_shows_not_a_git_repository_when_session_repository_is_false() {
     let html = load_surface_html();
     assert!(

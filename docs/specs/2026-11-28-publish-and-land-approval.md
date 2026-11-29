@@ -41,20 +41,33 @@ request opened with no person in between. The branch is one blyte combined from 
 verified runs, and nothing reaches the default branch without the merge approval. `docs/security.md`
 says so and names `publish = "ask"`.
 
-## Part 2: landing (not planned yet)
+## Part 2: landing
 
-A `land` tool for the surface's model:
+Plan: `docs/plans/2026-11-28-land-tool.md`.
+
+A `land` tool for the surface's model. It takes a request this surface published, never an
+arbitrary pull request:
 
 1. reads the pull request (`gh pr view`): open, not a draft, not conflicting, head equal to the
    published branch's commit;
 2. runs the repository's landing check: a new `[surface] land_check` command in `blyte.toml`
-   (for this repository `scripts/land.sh --check <pr>`); with none set, the tool refuses and names
-   the setting;
-3. asks the user: a card on the page, a prompt in a terminal, through a new `Approver::ask_land`.
-   A turn started by another surface cannot land;
+   (for this repository `scripts/land.sh --check {pr}`; `{pr}` is replaced by the pull request
+   number); with none set, the tool refuses and names the setting;
+3. asks the user: a card on the page, through a new `Approver::ask_land`, showing the pull
+   request, the commit and the check's result. A turn started by another surface cannot land;
 4. merges with `gh pr merge --squash --match-head-commit <sha>`;
 5. fetches the default branch and fast-forwards the main checkout when it is on that branch and
    clean; otherwise it says what it left.
 
-Open for the plan: whether the check runs in the main checkout or a worktree of the pull request's
-head, and what is removed after the merge.
+Decided for the plan (2026-11-28):
+
+- **Where the check runs.** In a new detached worktree of the pull request's head at
+  `.wt/land-<pr>`, made for the check and removed after it whatever the result. The main checkout
+  is never switched, and a check never sees uncommitted work. If the path exists the tool refuses
+  and names it.
+- **What is removed after the merge.** Only that worktree. The request's branch and worktrees are
+  left to `blyte clean`, which already removes merged work; the remote branch is left to the
+  repository's own setting.
+- **A failed check never reaches the user's card**: the tool returns the end of the check's output
+  to the model and stops.
+- No setting waives the merge approval. A terminal surface cannot land until it can publish.

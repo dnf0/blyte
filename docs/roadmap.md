@@ -6,28 +6,26 @@ is listed in `CHANGELOG.md`.
 
 ## In progress
 
-- **Self-hosting gaps, round 2 (2026-11-28, `docs/plans/2026-11-28-self-hosting-round-2.md`):** the
-  surface is woken when its request is combined and when a passing run is flagged; `blyte dispatch
-  --plan` reads a plan that exists only on `--base`; the research quote check does not read
-  protected files; `blyte update` checks its download against a published SHA-256; known secret
-  values are removed from tool results and gate output
-  (`docs/specs/2026-11-28-redact-known-secrets.md`).
+- **Landing from a surface (2026-11-28, `docs/plans/2026-11-28-land-tool.md`):** a page surface
+  has a `land` tool. It merges the pull request of a request it published, after the repository's
+  landing check (`[surface] land_check`) passes in a worktree of the pull request's head and the
+  user approves a card on the page; then it brings the default branch up to date. With
+  `publish = "auto"`, one publish of a request runs at a time. Known secret values are removed
+  from every request sent to a model, not only from tool results and gate output.
 
 ## Next
 
 The goal is a surface that does a whole change alone, on Gemini: plan, dispatch, review, publish
-and land. A check of the code on 2026-11-28 found every task of the two 2026-11-26 plans merged,
-and these gaps, in the order they block that goal:
+and land. What is left, in the order it blocks that goal:
 
-- **Landing:** a surface cannot check a pull request, merge it, or bring `main` up to date, and so
-  cannot finish a release either. What a surface may merge without the user is a decision to take
-  first.
-- **A terminal surface cannot publish:** it builds no surface state for requests. A page surface
-  publishes without asking by default since 2026-11-28 (`[surface] publish`), and merging stays
-  with the user (`docs/specs/2026-11-28-publish-and-land-approval.md`).
+- **Landing has not been used on a real pull request yet:** the first use from a page surface is
+  the test of the whole path. Cutting a release from a surface is still done by the workflow on
+  merge, not by the surface.
+- **A terminal surface has no requests:** `blyte --terminal` gives its turns no surface or request
+  identity and never combines runs, so it has nothing to publish or land. Giving it the request
+  lifecycle is a decision to take first: the page surface may be the only place for it.
 - **Secret values blyte does not know are still shown to the model:** only exact known values are
-  removed from tool results and gate output; direct edits, setup steps and the second-model review
-  are not covered (`docs/security.md`).
+  removed (`docs/security.md`).
 
 ## Done
 

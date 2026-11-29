@@ -313,3 +313,28 @@ fn instructions_describe_publish_tool_instead_of_no_command() {
         "{DEFAULT_PROCESS}"
     );
 }
+
+#[test]
+fn instructions_describe_land_tool() {
+    let normalized_process = DEFAULT_PROCESS
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let normalized_reference = REFERENCE.split_whitespace().collect::<Vec<_>>().join(" ");
+    let normalized_sandbox = blyte_cli::conversation_text::SANDBOX_ON_PARAGRAPH
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for (name, text) in [
+        ("process.md", normalized_process.as_str()),
+        ("reference.md", normalized_reference.as_str()),
+        ("SANDBOX_ON_PARAGRAPH", normalized_sandbox.as_str()),
+    ] {
+        assert!(text.contains("`land`"), "{name}: {text}");
+        assert!(
+            text.contains("asks the user") || text.contains("asking the user"),
+            "{name}: {text}"
+        );
+        assert!(text.contains("gh pr merge"), "{name}: {text}");
+    }
+}

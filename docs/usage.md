@@ -99,6 +99,7 @@ max_turns = 300
 | `comments` | string | default `"gate"`: the gate starts with `blyte comments --base <sha>`, which fails on any comment the run added, and `blyte review` flags them; `"review"` flags them in review only; `"off"` does neither. Any other value is an error |
 | `fix_round` | boolean | default `true`: when a verified run's fresh model review confirms fallbacks or raises concerns, run the implementer once more in the same worktree to address them and review again before writing the summary |
 | `[surface] publish` | string | default `"auto"`: the surface's `publish` tool pushes a combined request's branch and opens a pull request without asking, and records a notice in the surface log; set `"ask"` to require the user's approval before pushing and opening the pull request. Any other value is an error |
+| `[surface] land_check` | string | command the surface's `land` tool runs before asking the user to merge a pull request (`{pr}` is replaced by the pull request number); for example `land_check = "scripts/land.sh --check {pr}"`. If unset, `land` refuses to merge |
 | `allow_read` | array of strings | extra paths the sandbox may read, for every dispatch; `~/` and `$BLYTE_MAIN_CHECKOUT/` are expanded, otherwise absolute |
 | `model` | string | model identifier or provider selection |
 | `max_seconds` | integer | wall-clock budget in seconds (default 3600) |

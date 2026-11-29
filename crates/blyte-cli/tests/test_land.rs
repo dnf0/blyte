@@ -1,0 +1,719 @@
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use blyte_cli::land::{
+    check_landable, expand_check_command, land_worktree_path, merge_pull_request_with_gh,
+    run_land_check, update_default_branch, view_pull_request_with_gh, CheckReport, PullRequestInfo,
+    CHECK_OUTPUT_TAIL_BYTES,
+};
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run git {}: {e}", args.join(" ")));
+    assert!(
+        out.status.success(),
+        "git {} failed in {}: stdout={} stderr={}",
+        args.join(" "),
+        dir.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn setup_repo_with_bare_origin(default_branch: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let base_dir = tmp.path().canonicalize().unwrap();
+    let bare = base_dir.join("origin.git");
+    let work = base_dir.join("work");
+
+    git(
+        &base_dir,
+        &[
+            "init",
+            "--bare",
+            "-b",
+            default_branch,
+            bare.to_str().unwrap(),
+        ],
+    );
+    git(
+        &base_dir,
+        &["init", "-b", default_branch, work.to_str().unwrap()],
+    );
+    git(&work, &["config", "user.email", "test@example.com"]);
+    git(&work, &["config", "user.name", "Test User"]);
+    git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    std::fs::write(work.join("README.md"), "hello\n").unwrap();
+    git(&work, &["add", "README.md"]);
+    git(&work, &["commit", "--no-gpg-sign", "-m", "initial commit"]);
+    git(&work, &["push", "-u", "origin", default_branch]);
+
+    (tmp, bare, work)
+}
+
+fn write_executable(path: &Path, content: &str) {
+    std::fs::write(path, content).unwrap();
+    let mut perms = std::fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms).unwrap();
+}
+
+fn read_recorded_args(path: &Path) -> Vec<String> {
+    let raw = std::fs::read(path).unwrap();
+    let mut parts: Vec<String> = raw
+        .split(|&b| b == 0)
+        .map(|slice| String::from_utf8(slice.to_vec()).unwrap())
+        .collect();
+    assert_eq!(parts.pop().as_deref(), Some(""));
+    parts
+}
+
+fn push_commit_from_second_clone(
+    bare: &Path,
+    branch: &str,
+    filename: &str,
+    content: &str,
+) -> String {
+    let clone_tmp = tempfile::tempdir().unwrap();
+    let clone_dir = clone_tmp.path().join("clone");
+    git(
+        clone_tmp.path(),
+        &["clone", bare.to_str().unwrap(), clone_dir.to_str().unwrap()],
+    );
+    git(&clone_dir, &["config", "user.email", "other@example.com"]);
+    git(&clone_dir, &["config", "user.name", "Other User"]);
+    git(&clone_dir, &["checkout", branch]);
+    std::fs::write(clone_dir.join(filename), content).unwrap();
+    git(&clone_dir, &["add", filename]);
+    git(
+        &clone_dir,
+        &["commit", "--no-gpg-sign", "-m", "remote commit"],
+    );
+    git(&clone_dir, &["push", "origin", branch]);
+    git(&clone_dir, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn view_parses_all_fields() {
+    let bin_tmp = tempfile::tempdir().unwrap();
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+
+    let args_file = bin_tmp.path().join("gh-args.bin");
+    let env_file = bin_tmp.path().join("gh-env.txt");
+    let fake_gh = bin_tmp.path().join("gh");
+    let json = r#"{
+        "number": 42,
+        "state": "OPEN",
+        "isDraft": false,
+        "title": "Add landing helpers",
+        "headRefName": "feat/land",
+        "headRefOid": "0123456789abcdef0123456789abcdef01234567",
+        "baseRefName": "main",
+        "mergeable": "MERGEABLE"
+    }"#;
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\0' \"$@\" > '{}'\nprintf '%s' \"$GH_PROMPT_DISABLED\" > '{}'\ncat <<'EOF'\n{json}\nEOF\n",
+        args_file.display(),
+        env_file.display()
+    );
+    write_executable(&fake_gh, &script);
+
+    let url = "https://github.com/example/repo/pull/42";
+    let info = view_pull_request_with_gh(&work, fake_gh.to_str().unwrap(), url).unwrap();
+
+    assert_eq!(
+        info,
+        PullRequestInfo {
+            number: 42,
+            state: "OPEN".to_string(),
+            is_draft: false,
+            title: "Add landing helpers".to_string(),
+            head_ref_name: "feat/land".to_string(),
+            head_ref_oid: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            base_ref_name: "main".to_string(),
+            mergeable: "MERGEABLE".to_string(),
+        }
+    );
+    assert_eq!(
+        read_recorded_args(&args_file),
+        vec![
+            "pr",
+            "view",
+            url,
+            "--json",
+            "number,state,isDraft,title,headRefName,headRefOid,baseRefName,mergeable",
+        ]
+    );
+    assert_eq!(std::fs::read_to_string(&env_file).unwrap(), "1");
+}
+
+#[test]
+fn view_names_a_missing_field() {
+    let bin_tmp = tempfile::tempdir().unwrap();
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+
+    let fake_gh = bin_tmp.path().join("gh");
+    let json = r#"{
+        "number": 42,
+        "state": "OPEN",
+        "isDraft": false,
+        "title": "Add landing helpers",
+        "headRefName": "feat/land",
+        "baseRefName": "main",
+        "mergeable": "MERGEABLE"
+    }"#;
+    let script = format!("#!/bin/sh\ncat <<'EOF'\n{json}\nEOF\n");
+    write_executable(&fake_gh, &script);
+
+    let err = view_pull_request_with_gh(
+        &work,
+        fake_gh.to_str().unwrap(),
+        "https://github.com/example/repo/pull/42",
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("headRefOid"),
+        "expected error naming headRefOid, got: {err}"
+    );
+
+    let wrong_type_gh = bin_tmp.path().join("gh-wrong-type");
+    let wrong_type_json = r#"{
+        "number": "42",
+        "state": "OPEN",
+        "isDraft": false,
+        "title": "Add landing helpers",
+        "headRefName": "feat/land",
+        "headRefOid": "0123456789abcdef0123456789abcdef01234567",
+        "baseRefName": "main",
+        "mergeable": "MERGEABLE"
+    }"#;
+    write_executable(
+        &wrong_type_gh,
+        &format!("#!/bin/sh\ncat <<'EOF'\n{wrong_type_json}\nEOF\n"),
+    );
+    let type_err = view_pull_request_with_gh(
+        &work,
+        wrong_type_gh.to_str().unwrap(),
+        "https://github.com/example/repo/pull/42",
+    )
+    .unwrap_err();
+    assert!(
+        type_err.contains("number"),
+        "expected error naming number, got: {type_err}"
+    );
+
+    let bad_json_gh = bin_tmp.path().join("gh-bad-json");
+    write_executable(&bad_json_gh, "#!/bin/sh\necho 'not json'\n");
+    let json_err = view_pull_request_with_gh(
+        &work,
+        bad_json_gh.to_str().unwrap(),
+        "https://github.com/example/repo/pull/42",
+    )
+    .unwrap_err();
+    assert!(
+        json_err.contains("JSON"),
+        "expected JSON parse error, got: {json_err}"
+    );
+}
+
+#[test]
+fn view_reports_gh_failure() {
+    let bin_tmp = tempfile::tempdir().unwrap();
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+
+    let fake_gh = bin_tmp.path().join("gh");
+    write_executable(
+        &fake_gh,
+        "#!/bin/sh\necho 'no pull requests found' >&2\nexit 1\n",
+    );
+
+    let err = view_pull_request_with_gh(
+        &work,
+        fake_gh.to_str().unwrap(),
+        "https://github.com/example/repo/pull/999",
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("no pull requests found"),
+        "expected error to contain stderr, got: {err}"
+    );
+
+    let missing_gh = bin_tmp.path().join("missing-gh");
+    let missing_err = view_pull_request_with_gh(
+        &work,
+        missing_gh.to_str().unwrap(),
+        "https://github.com/example/repo/pull/999",
+    )
+    .unwrap_err();
+    assert!(
+        missing_err.contains("gh")
+            && (missing_err.contains("not installed") || missing_err.contains("not found")),
+        "unexpected missing gh error: {missing_err}"
+    );
+
+    let auth_gh = bin_tmp.path().join("auth-gh");
+    write_executable(
+        &auth_gh,
+        "#!/bin/sh\necho 'To get started with GitHub CLI, please run: gh auth login' >&2\nexit 4\n",
+    );
+    let auth_err = view_pull_request_with_gh(
+        &work,
+        auth_gh.to_str().unwrap(),
+        "https://github.com/example/repo/pull/999",
+    )
+    .unwrap_err();
+    assert!(
+        auth_err.contains("not signed in") && auth_err.contains("gh"),
+        "unexpected auth error: {auth_err}"
+    );
+}
+
+#[test]
+fn check_landable_refuses_closed_draft_conflicting_and_moved_head() {
+    let published = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let moved = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    let base = PullRequestInfo {
+        number: 17,
+        state: "OPEN".to_string(),
+        is_draft: false,
+        title: "Work".to_string(),
+        head_ref_name: "feat/x".to_string(),
+        head_ref_oid: published.to_string(),
+        base_ref_name: "main".to_string(),
+        mergeable: "MERGEABLE".to_string(),
+    };
+
+    assert_eq!(check_landable(&base, published), Ok(()));
+
+    let unknown_mergeable = PullRequestInfo {
+        mergeable: "UNKNOWN".to_string(),
+        ..base.clone()
+    };
+    assert_eq!(check_landable(&unknown_mergeable, published), Ok(()));
+
+    let closed_draft_conflicting_moved = PullRequestInfo {
+        state: "CLOSED".to_string(),
+        is_draft: true,
+        mergeable: "CONFLICTING".to_string(),
+        head_ref_oid: moved.to_string(),
+        ..base.clone()
+    };
+    assert_eq!(
+        check_landable(&closed_draft_conflicting_moved, published),
+        Err("pull request #17 is not open (state: CLOSED)".to_string())
+    );
+
+    let draft_conflicting_moved = PullRequestInfo {
+        is_draft: true,
+        mergeable: "CONFLICTING".to_string(),
+        head_ref_oid: moved.to_string(),
+        ..base.clone()
+    };
+    assert_eq!(
+        check_landable(&draft_conflicting_moved, published),
+        Err("pull request #17 is a draft".to_string())
+    );
+
+    let conflicting_moved = PullRequestInfo {
+        mergeable: "CONFLICTING".to_string(),
+        head_ref_oid: moved.to_string(),
+        ..base.clone()
+    };
+    assert_eq!(
+        check_landable(&conflicting_moved, published),
+        Err("pull request #17 conflicts with main".to_string())
+    );
+
+    let moved_only = PullRequestInfo {
+        head_ref_oid: moved.to_string(),
+        ..base
+    };
+    assert_eq!(
+        check_landable(&moved_only, published),
+        Err(format!(
+            "pull request #17 head {moved} is not the published commit {published}"
+        ))
+    );
+}
+
+#[test]
+fn expand_replaces_every_pr_placeholder() {
+    assert_eq!(expand_check_command("a {pr} b {pr}", 7), "a 7 b 7");
+    assert_eq!(expand_check_command("make check", 7), "make check");
+}
+
+#[test]
+fn check_runs_in_a_detached_worktree_of_the_commit_and_removes_it() {
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+    let commit = git(&work, &["rev-parse", "HEAD"]);
+    std::fs::write(work.join("uncommitted.txt"), "dirty\n").unwrap();
+
+    let wt_path = land_worktree_path(&work, 12);
+    let report = run_land_check(
+        &work,
+        "echo pr={pr}; git rev-parse HEAD; pwd; test ! -e uncommitted.txt",
+        12,
+        &commit,
+    )
+    .unwrap();
+
+    assert!(report.passed, "expected pass, got: {report:?}");
+    assert_eq!(report.exit_code, Some(0));
+    assert!(
+        report.output_tail.contains("pr=12"),
+        "expected {{pr}} expansion in output, got: {}",
+        report.output_tail
+    );
+    assert!(
+        report.output_tail.contains(&commit),
+        "expected output to contain commit {commit}, got: {}",
+        report.output_tail
+    );
+    assert!(
+        report.output_tail.contains(&wt_path.display().to_string()),
+        "expected output to contain {}, got: {}",
+        wt_path.display(),
+        report.output_tail
+    );
+    assert!(
+        !wt_path.exists(),
+        "expected {} to be removed",
+        wt_path.display()
+    );
+    let worktrees = git(&work, &["worktree", "list"]);
+    assert!(
+        !worktrees.contains(&wt_path.display().to_string()),
+        "expected worktree list not to contain {}, got:\n{worktrees}",
+        wt_path.display()
+    );
+}
+
+fn relative_path(from: &Path, to: &Path) -> PathBuf {
+    let from_parts: Vec<_> = from.components().collect();
+    let to_parts: Vec<_> = to.components().collect();
+    let common = from_parts
+        .iter()
+        .zip(&to_parts)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut rel = PathBuf::new();
+    for _ in common..from_parts.len() {
+        rel.push("..");
+    }
+    for part in &to_parts[common..] {
+        rel.push(part.as_os_str());
+    }
+    rel
+}
+
+#[test]
+fn check_works_with_relative_root_path() {
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut parent = tmp.path().canonicalize().unwrap();
+    while parent.components().count() <= cwd.components().count() {
+        parent = parent.join("sub");
+    }
+    let work = parent.join("repo");
+    std::fs::create_dir_all(&work).unwrap();
+    git(&work, &["init", "-b", "main"]);
+    git(&work, &["config", "user.email", "test@example.com"]);
+    git(&work, &["config", "user.name", "Test User"]);
+    std::fs::write(work.join("README.md"), "hello\n").unwrap();
+    git(&work, &["add", "README.md"]);
+    git(&work, &["commit", "--no-gpg-sign", "-m", "initial commit"]);
+    let commit = git(&work, &["rev-parse", "HEAD"]);
+
+    let rel_work = relative_path(&cwd, &work);
+    assert!(!rel_work.is_absolute());
+    assert_ne!(rel_work, Path::new("."));
+
+    let abs_wt_path = land_worktree_path(&work, 77);
+    let report = run_land_check(&rel_work, "git rev-parse HEAD; pwd", 77, &commit).unwrap();
+
+    assert!(report.passed, "expected pass, got: {report:?}");
+    assert_eq!(report.exit_code, Some(0));
+    assert!(
+        report.output_tail.contains(&commit),
+        "expected output to contain commit {commit}, got: {}",
+        report.output_tail
+    );
+    assert!(
+        report
+            .output_tail
+            .contains(&abs_wt_path.display().to_string()),
+        "expected output to contain {}, got: {}",
+        abs_wt_path.display(),
+        report.output_tail
+    );
+    assert!(!abs_wt_path.exists());
+    let worktrees = git(&work, &["worktree", "list"]);
+    assert!(
+        !worktrees.contains("land-77"),
+        "expected worktree list not to contain land-77, got:\n{worktrees}"
+    );
+    assert!(
+        !work.join(&rel_work).exists(),
+        "stray nested path created at {}",
+        work.join(&rel_work).display()
+    );
+}
+
+#[test]
+fn check_failure_reports_exit_code_and_tail_and_removes_worktree() {
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+    let commit = git(&work, &["rev-parse", "HEAD"]);
+    let wt_path = land_worktree_path(&work, 23);
+
+    let report = run_land_check(&work, "echo out; echo err >&2; exit 3", 23, &commit).unwrap();
+
+    assert_eq!(
+        report,
+        CheckReport {
+            passed: false,
+            exit_code: Some(3),
+            output_tail: "out\nerr\n".to_string(),
+        }
+    );
+    assert!(
+        !wt_path.exists(),
+        "expected {} to be removed after failure",
+        wt_path.display()
+    );
+}
+
+#[test]
+fn check_tail_is_bounded() {
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+    let commit = git(&work, &["rev-parse", "HEAD"]);
+
+    let cmd = "python3 -c 'import sys; sys.stdout.write(\"a\" * 9990 + \"TAIL_END!\\n\")'";
+    let report = run_land_check(&work, cmd, 34, &commit).unwrap();
+
+    assert!(report.passed);
+    assert!(
+        report.output_tail.len() <= CHECK_OUTPUT_TAIL_BYTES,
+        "tail exceeded limit: {} > {}",
+        report.output_tail.len(),
+        CHECK_OUTPUT_TAIL_BYTES
+    );
+    assert_eq!(report.output_tail.len(), CHECK_OUTPUT_TAIL_BYTES);
+    assert!(
+        report.output_tail.ends_with("TAIL_END!\n"),
+        "expected tail to end with marker, got tail ending in: {:?}",
+        &report.output_tail[report.output_tail.len().saturating_sub(20)..]
+    );
+
+    let utf8_cmd = "python3 -c 'import sys; sys.stdout.write(\"€\" * 2000)'";
+    let utf8_report = run_land_check(&work, utf8_cmd, 35, &commit).unwrap();
+    assert!(utf8_report.passed);
+    assert!(utf8_report.output_tail.len() <= CHECK_OUTPUT_TAIL_BYTES);
+    assert!(utf8_report.output_tail.len() >= CHECK_OUTPUT_TAIL_BYTES - 3);
+    assert!(utf8_report.output_tail.chars().all(|c| c == '€'));
+}
+
+#[test]
+fn check_signal_termination_reports_none_exit_code_and_removes_worktree() {
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+    let commit = git(&work, &["rev-parse", "HEAD"]);
+    let wt_path = land_worktree_path(&work, 36);
+
+    let report = run_land_check(&work, "kill -9 $$", 36, &commit).unwrap();
+
+    assert!(!report.passed);
+    assert_eq!(report.exit_code, None);
+    assert!(!wt_path.exists());
+}
+
+#[test]
+fn check_refuses_an_existing_worktree_path() {
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+    let commit = git(&work, &["rev-parse", "HEAD"]);
+    let wt_path = land_worktree_path(&work, 45);
+    std::fs::create_dir_all(&wt_path).unwrap();
+
+    let err = run_land_check(&work, "true", 45, &commit).unwrap_err();
+    assert!(
+        err.contains(&wt_path.display().to_string()),
+        "expected error to name {}, got: {err}",
+        wt_path.display()
+    );
+    assert!(
+        wt_path.exists(),
+        "expected pre-existing directory {} to remain untouched",
+        wt_path.display()
+    );
+}
+
+#[test]
+fn check_refuses_an_unknown_commit() {
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+    let wt_path = land_worktree_path(&work, 56);
+    let unknown = "0000000000000000000000000000000000000000";
+
+    let err = run_land_check(&work, "true", 56, unknown).unwrap_err();
+    assert!(!err.is_empty());
+    assert!(
+        !wt_path.exists(),
+        "expected no directory at {} after unknown commit error",
+        wt_path.display()
+    );
+}
+
+#[test]
+fn merge_passes_squash_and_head_commit() {
+    let bin_tmp = tempfile::tempdir().unwrap();
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+
+    let args_file = bin_tmp.path().join("gh-merge-args.bin");
+    let env_file = bin_tmp.path().join("gh-merge-env.txt");
+    let fake_gh = bin_tmp.path().join("gh");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\0' \"$@\" > '{}'\nprintf '%s' \"$GH_PROMPT_DISABLED\" > '{}'\nexit 0\n",
+        args_file.display(),
+        env_file.display()
+    );
+    write_executable(&fake_gh, &script);
+
+    let url = "https://github.com/example/repo/pull/42";
+    let commit = "1111111111111111111111111111111111111111";
+    merge_pull_request_with_gh(&work, fake_gh.to_str().unwrap(), url, commit).unwrap();
+
+    assert_eq!(
+        read_recorded_args(&args_file),
+        vec![
+            "pr",
+            "merge",
+            url,
+            "--squash",
+            "--match-head-commit",
+            commit
+        ]
+    );
+    assert_eq!(std::fs::read_to_string(&env_file).unwrap(), "1");
+
+    let failing_gh = bin_tmp.path().join("gh-fail");
+    write_executable(
+        &failing_gh,
+        "#!/bin/sh\necho 'head commit does not match' >&2\nexit 1\n",
+    );
+    let err =
+        merge_pull_request_with_gh(&work, failing_gh.to_str().unwrap(), url, commit).unwrap_err();
+    assert!(
+        err.contains("head commit does not match"),
+        "expected stderr in error, got: {err}"
+    );
+
+    let missing_gh = bin_tmp.path().join("missing-gh");
+    let missing_err =
+        merge_pull_request_with_gh(&work, missing_gh.to_str().unwrap(), url, commit).unwrap_err();
+    assert!(
+        missing_err.contains("gh")
+            && (missing_err.contains("not installed") || missing_err.contains("not found")),
+        "unexpected missing gh error: {missing_err}"
+    );
+
+    let auth_gh = bin_tmp.path().join("auth-gh");
+    write_executable(
+        &auth_gh,
+        "#!/bin/sh\necho 'not logged into any GitHub hosts' >&2\nexit 4\n",
+    );
+    let auth_err =
+        merge_pull_request_with_gh(&work, auth_gh.to_str().unwrap(), url, commit).unwrap_err();
+    assert!(
+        auth_err.contains("not signed in") && auth_err.contains("gh"),
+        "unexpected auth error: {auth_err}"
+    );
+}
+
+#[test]
+fn update_fast_forwards_a_clean_default_branch() {
+    let (_tmp, bare, work) = setup_repo_with_bare_origin("main");
+    let new_sha = push_commit_from_second_clone(&bare, "main", "remote.txt", "from remote\n");
+
+    let msg = update_default_branch(&work, "main").unwrap();
+
+    assert_eq!(git(&work, &["rev-parse", "HEAD"]), new_sha);
+    assert_eq!(
+        msg,
+        format!(
+            "fetched origin/main and fast-forwarded main in {}",
+            work.display()
+        )
+    );
+}
+
+#[test]
+fn update_leaves_another_branch() {
+    let (_tmp, bare, work) = setup_repo_with_bare_origin("main");
+    git(&work, &["checkout", "-b", "feat/other"]);
+    let before_head = git(&work, &["rev-parse", "HEAD"]);
+    let new_sha = push_commit_from_second_clone(&bare, "main", "remote.txt", "from remote\n");
+
+    let msg = update_default_branch(&work, "main").unwrap();
+
+    assert_eq!(git(&work, &["rev-parse", "HEAD"]), before_head);
+    assert_eq!(git(&work, &["rev-parse", "origin/main"]), new_sha);
+    assert_eq!(
+        msg,
+        format!(
+            "fetched origin/main; {} is on feat/other, left as it was",
+            work.display()
+        )
+    );
+}
+
+#[test]
+fn update_leaves_uncommitted_changes() {
+    let (_tmp, bare, work) = setup_repo_with_bare_origin("main");
+    let before_head = git(&work, &["rev-parse", "HEAD"]);
+    std::fs::write(work.join("dirty.txt"), "local change\n").unwrap();
+    let new_sha = push_commit_from_second_clone(&bare, "main", "remote.txt", "from remote\n");
+
+    let msg = update_default_branch(&work, "main").unwrap();
+
+    assert_eq!(git(&work, &["rev-parse", "HEAD"]), before_head);
+    assert_eq!(git(&work, &["rev-parse", "origin/main"]), new_sha);
+    assert_eq!(
+        msg,
+        format!(
+            "fetched origin/main; {} has uncommitted changes, left as it was",
+            work.display()
+        )
+    );
+}
+
+#[test]
+fn update_reports_fetch_failure() {
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+    git(&work, &["remote", "remove", "origin"]);
+
+    let err = update_default_branch(&work, "main").unwrap_err();
+    assert!(
+        err.contains("origin") || err.contains("fetch"),
+        "expected fetch error, got: {err}"
+    );
+}
+
+#[test]
+fn update_reports_fast_forward_failure_on_diverged_default_branch() {
+    let (_tmp, bare, work) = setup_repo_with_bare_origin("main");
+    std::fs::write(work.join("local.txt"), "local\n").unwrap();
+    git(&work, &["add", "local.txt"]);
+    git(&work, &["commit", "--no-gpg-sign", "-m", "local commit"]);
+    let _remote_sha = push_commit_from_second_clone(&bare, "main", "remote.txt", "remote\n");
+
+    let err = update_default_branch(&work, "main").unwrap_err();
+    assert!(
+        err.contains("merge --ff-only"),
+        "expected ff-only error, got: {err}"
+    );
+}

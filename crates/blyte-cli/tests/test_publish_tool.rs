@@ -1154,3 +1154,114 @@ fn auto_publish_branch_check_errors_when_combine_record_is_missing() {
     assert!(err.contains("combine record"), "{err}");
     assert!(err.contains("req-no-record"), "{err}");
 }
+
+#[test]
+fn auto_publish_refuses_while_another_publish_of_the_request_is_in_flight() {
+    let _guard = ToolLockGuard::acquire();
+    let (dir, base_sha, _) = init_repo_with_origin_toml(
+        "[dispatch]\ngate = \"true\"\n\n[surface]\npublish = \"auto\"\n",
+    );
+    let root = dir.path();
+
+    write_completed_run(
+        root,
+        "R1",
+        "req-auto-inflight",
+        Some("surf-a"),
+        &base_sha,
+        "inflight.txt",
+        "inflight\n",
+        "In-flight publish commit",
+    );
+
+    let pr_url = "https://github.com/example/blyte-test/pull/111";
+    let publisher = FakePublisher::ok(pr_url);
+    let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+    let surface = make_surface(root, "surf-a", publisher.clone(), session);
+    assert!(maybe_combine(&surface, "req-auto-inflight").unwrap());
+    surface.requests.wait_for_idle("req-auto-inflight");
+
+    let tool = SurfacePublishTool::new(Arc::clone(&surface));
+    let in_flight = surface
+        .requests
+        .try_begin_publish("req-auto-inflight")
+        .expect("guard should be acquired");
+    let err = tool
+        .publish("req-auto-inflight", "feat: inflight", "Body")
+        .unwrap_err();
+    assert_eq!(err, "request req-auto-inflight is already being published");
+    assert!(publisher.push_calls().is_empty());
+    assert!(publisher.pr_calls().is_empty());
+    let entries_before = surface.session.entries_after(0, Duration::ZERO);
+    assert!(
+        !entries_before
+            .iter()
+            .any(|e| matches!(e.body, EntryBody::Decision { .. })),
+        "expected no decision while publish is refused, got: {entries_before:?}"
+    );
+
+    drop(in_flight);
+
+    let url = tool
+        .publish("req-auto-inflight", "feat: inflight", "Body")
+        .unwrap();
+    assert_eq!(url, pr_url);
+    assert_eq!(
+        publisher.push_calls(),
+        vec![PushCall {
+            branch: "blyte/req-auto-inflight".to_string(),
+        }]
+    );
+    assert_eq!(
+        publisher.pr_calls(),
+        vec![PrCall {
+            branch: "blyte/req-auto-inflight".to_string(),
+            title: "feat: inflight".to_string(),
+            body: "Body".to_string(),
+        }]
+    );
+}
+
+#[test]
+fn auto_publish_releases_the_guard_after_a_failure() {
+    let _guard = ToolLockGuard::acquire();
+    let (dir, base_sha, _) = init_repo_with_origin_toml(
+        "[dispatch]\ngate = \"true\"\n\n[surface]\npublish = \"auto\"\n",
+    );
+    let root = dir.path();
+
+    write_completed_run(
+        root,
+        "R1",
+        "req-auto-retry",
+        Some("surf-a"),
+        &base_sha,
+        "retry.txt",
+        "retry\n",
+        "Retry publish commit",
+    );
+
+    let pr_url = "https://github.com/example/blyte-test/pull/112";
+    let publisher = FakePublisher::ok(pr_url);
+    publisher.set_pr_error("gh returned 500");
+    let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+    let surface = make_surface(root, "surf-a", publisher.clone(), session);
+    assert!(maybe_combine(&surface, "req-auto-retry").unwrap());
+    surface.requests.wait_for_idle("req-auto-retry");
+
+    let tool = SurfacePublishTool::new(Arc::clone(&surface));
+    let err = tool
+        .publish("req-auto-retry", "feat: retry", "Body")
+        .unwrap_err();
+    assert!(err.contains("pull request failed"), "{err}");
+    assert_eq!(publisher.push_calls().len(), 1);
+    assert_eq!(publisher.pr_calls().len(), 1);
+
+    publisher.set_pr_ok(pr_url);
+    let url = tool
+        .publish("req-auto-retry", "feat: retry", "Body")
+        .unwrap();
+    assert_eq!(url, pr_url);
+    assert_eq!(publisher.push_calls().len(), 1);
+    assert_eq!(publisher.pr_calls().len(), 2);
+}

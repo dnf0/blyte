@@ -90,6 +90,8 @@ pub enum PublishApproval {
 pub struct SurfaceConfig {
     #[serde(default)]
     pub publish: PublishApproval,
+    #[serde(default)]
+    pub land_check: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, serde::Deserialize)]
@@ -168,6 +170,14 @@ pub fn load(root: &Path) -> Result<Option<RepoConfig>, String> {
     if !config.review.risky.is_empty() {
         build_risky_globset(&config.review.risky)
             .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    if let Some(land_check) = &config.surface.land_check {
+        if land_check.trim().is_empty() {
+            return Err(format!(
+                "{}: [surface] land_check must not be blank",
+                path.display()
+            ));
+        }
     }
     Ok(Some(config))
 }

@@ -115,8 +115,11 @@ values are read fresh for each result from three sources:
 - entries in the workspace's `.env` that match the same credential-looking test (if `.env` exists
   and cannot be read, the tool result or gate step fails with an error naming the path).
 
-Redaction applies to every tool result and every gate step. It does not cover direct edits, setup
-steps or the second-model review. It also does not catch secrets blyte does not know (such as a
+Redaction applies to every tool result and every gate step, and again to every request just
+before it is sent to a model (the run's own model, the research claim check and the second-model
+review), which covers text that reaches a prompt by another route: setup step output, git errors,
+diffs, task and plan text, rules files and attached reports. A linked worktree uses the main
+checkout's `.env` as well as its own. It does not catch secrets blyte does not know (such as a
 token fetched by a command at runtime) or encoded forms of a known value (base64, hex, or split
 across lines).
 
