@@ -1649,10 +1649,16 @@ fn resolve_initial_model(config: &ReplConfig) -> String {
 }
 
 static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
+static SIGNAL_INTERRUPT: AtomicBool = AtomicBool::new(false);
 
 #[cfg(unix)]
 extern "C" fn handle_shutdown_signal(_: libc::c_int) {
     SIGNAL_STOP.store(true, Ordering::Relaxed);
+}
+
+#[cfg(unix)]
+extern "C" fn handle_interrupt_signal(_: libc::c_int) {
+    SIGNAL_INTERRUPT.store(true, Ordering::Relaxed);
 }
 
 fn ensure_token_dir(dir: &Path) -> Result<(), String> {
@@ -1774,6 +1780,24 @@ impl Drop for LandToolGuard {
     }
 }
 
+pub struct FrontEndContext {
+    pub surface: Arc<Surface>,
+    pub take_interrupt: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+pub type FrontEnd = Box<dyn FnOnce(FrontEndContext) -> i32 + Send>;
+
+struct FrontEndSpec {
+    front: FrontEnd,
+    take_interrupt: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+#[derive(Clone, Copy)]
+enum FrontEndOutcome {
+    Exited(i32),
+    Panicked,
+}
+
 struct StopControl<S> {
     should_stop: S,
     trigger: StopTrigger,
@@ -1814,6 +1838,43 @@ pub fn run(args: &SurfaceArgs, config: ReplConfig) -> i32 {
         &mut opener,
         stop_control,
         None,
+        None,
+    )
+}
+
+pub fn run_with_front_end(args: &SurfaceArgs, config: ReplConfig, front: FrontEnd) -> i32 {
+    SIGNAL_STOP.store(false, Ordering::Relaxed);
+    SIGNAL_INTERRUPT.store(false, Ordering::Relaxed);
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            handle_interrupt_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGTERM,
+            handle_shutdown_signal as *const () as libc::sighandler_t,
+        );
+    }
+    let mut opener = |_: &str| {};
+    let stop_control = StopControl {
+        should_stop: || SIGNAL_STOP.load(Ordering::Acquire),
+        trigger: Arc::new(|| SIGNAL_STOP.store(true, Ordering::Release)),
+    };
+    let take_interrupt: Arc<dyn Fn() -> bool + Send + Sync> =
+        Arc::new(|| SIGNAL_INTERRUPT.swap(false, Ordering::AcqRel));
+    run_inner(
+        args,
+        config,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+        &mut opener,
+        stop_control,
+        None,
+        Some(FrontEndSpec {
+            front,
+            take_interrupt,
+        }),
     )
 }
 
@@ -1834,6 +1895,7 @@ pub fn run_with_io(
         &mut opener,
         atomic_stop_control(stop),
         None,
+        None,
     )
 }
 
@@ -1852,6 +1914,7 @@ pub fn run_with_hooks(
         err,
         opener,
         atomic_stop_control(stop),
+        None,
         None,
     )
 }
@@ -1880,6 +1943,34 @@ pub fn run_with_runner(
         opener,
         atomic_stop_control(stop),
         Some(Box::new(|_, _| Ok((runner, None)))),
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_front_end_and_runner(
+    args: &SurfaceArgs,
+    config: ReplConfig,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    stop: Arc<AtomicBool>,
+    take_interrupt: Arc<dyn Fn() -> bool + Send + Sync>,
+    runner: Box<dyn PromptRunner>,
+    front: FrontEnd,
+) -> i32 {
+    let mut opener = |_: &str| {};
+    run_inner(
+        args,
+        config,
+        out,
+        err,
+        &mut opener,
+        atomic_stop_control(stop),
+        Some(Box::new(|_, _| Ok((runner, None)))),
+        Some(FrontEndSpec {
+            front,
+            take_interrupt,
+        }),
     )
 }
 
@@ -1900,6 +1991,7 @@ pub fn run_with_runner_factory(
         opener,
         atomic_stop_control(stop),
         Some(factory),
+        None,
     )
 }
 
@@ -1970,6 +2062,7 @@ fn spawn_reconcile_timer(surface: Arc<Surface>) -> ReconcileTimerGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_inner<S>(
     args: &SurfaceArgs,
     mut config: ReplConfig,
@@ -1978,6 +2071,7 @@ fn run_inner<S>(
     opener: &mut dyn FnMut(&str),
     stop_control: StopControl<S>,
     custom_runner: Option<RunnerFactory>,
+    front_end: Option<FrontEndSpec>,
 ) -> i32
 where
     S: Fn() -> bool,
@@ -2477,7 +2571,7 @@ where
     let url = format!("http://127.0.0.1:{actual_port}/#token={token}");
     let _ = writeln!(out, "blyte: surface {surface_name} at {url}");
     let _ = out.flush();
-    if !args.no_open {
+    if !args.no_open && front_end.is_none() {
         match issue_initial_open_code(&open_codes, now_duration()) {
             Ok(code) => {
                 let open_url = format!("http://127.0.0.1:{actual_port}/#open={code}");
@@ -2514,6 +2608,28 @@ where
     let _publish_tool_guard = PublishToolGuard::install(Arc::clone(&surface));
     let _land_tool_guard = LandToolGuard::install(Arc::clone(&surface));
 
+    let front_outcome = front_end.map(|spec| {
+        let outcome = Arc::new(Mutex::new(None));
+        let outcome_bg = Arc::clone(&outcome);
+        let surface_bg = Arc::clone(&surface);
+        let stop_trigger_bg = Arc::clone(&stop_trigger);
+        std::thread::spawn(move || {
+            let ctx = FrontEndContext {
+                surface: surface_bg,
+                take_interrupt: spec.take_interrupt,
+            };
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || (spec.front)(ctx)));
+            let value = match result {
+                Ok(code) => FrontEndOutcome::Exited(code),
+                Err(_) => FrontEndOutcome::Panicked,
+            };
+            *outcome_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
+            stop_trigger_bg();
+        });
+        outcome
+    });
+
     let serve_result =
         crate::http::serve_until(listener, should_stop, move |req| match now_duration() {
             Ok(d) => route_inner(&surface, req, d.as_secs(), Some(&stop_trigger)),
@@ -2531,7 +2647,18 @@ where
                 "blyte: stopped surface {stop_surface_name}; resume with: blyte --resume {stop_surface_name}"
             );
             let _ = out.flush();
-            0
+            match front_outcome
+                .as_ref()
+                .and_then(|o| *o.lock().unwrap_or_else(|e| e.into_inner()))
+            {
+                Some(FrontEndOutcome::Exited(code)) => code,
+                Some(FrontEndOutcome::Panicked) => {
+                    let _ = writeln!(err, "blyte: the front end stopped unexpectedly");
+                    let _ = err.flush();
+                    1
+                }
+                None => 0,
+            }
         }
         Err(e) => {
             let _ = writeln!(err, "blyte: server error: {e}");
