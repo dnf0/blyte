@@ -1126,19 +1126,37 @@ fn surface_tests_start_blyte_without_model_keys() {
 
 #[test]
 fn terminal_flag_conflicts() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = repo_dir.path().join("demo-repo");
+    init_repo_with_commit(&repo);
     let home = tempfile::tempdir().unwrap();
 
-    let conflict = blyte_command()
-        .args(["--terminal", "--port", "1"])
+    let mut terminal_port = blyte_command()
+        .args(["--terminal", "--port", "0"])
+        .current_dir(&repo)
         .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
+        .env_remove("BLYTE_STATE_DIR")
+        .env_remove("XDG_STATE_HOME")
+        .env("BLYTE_ENV_FILE", "")
         .env("BLYTE_NO_UPDATE_CHECK", "1")
-        .output()
+        .env("BLYTE_USAGE_LOG", "off")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-    assert!(!conflict.status.success());
-    let stderr = String::from_utf8_lossy(&conflict.stderr);
+    terminal_port
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/exit\n")
+        .unwrap();
+    let terminal_port_out = terminal_port.wait_with_output().unwrap();
     assert!(
-        stderr.contains("--terminal") || stderr.contains("--port"),
-        "expected usage error naming conflicting flags, got: {stderr}"
+        terminal_port_out.status.success(),
+        "expected --terminal --port 0 to succeed, stderr: {}",
+        String::from_utf8_lossy(&terminal_port_out.stderr)
     );
 
     let prompt_conflict = blyte_command()
@@ -1182,11 +1200,20 @@ fn terminal_flag_conflicts() {
 
 #[test]
 fn the_terminal_flag_runs_the_terminal_session_on_piped_input() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let repo = repo_dir.path().join("demo-repo");
+    init_repo_with_commit(&repo);
     let home = tempfile::tempdir().unwrap();
     let mut child = blyte_command()
         .arg("--terminal")
+        .current_dir(&repo)
         .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
+        .env_remove("BLYTE_STATE_DIR")
+        .env_remove("XDG_STATE_HOME")
+        .env("BLYTE_ENV_FILE", "")
         .env("BLYTE_NO_UPDATE_CHECK", "1")
+        .env("BLYTE_USAGE_LOG", "off")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1194,9 +1221,16 @@ fn the_terminal_flag_runs_the_terminal_session_on_piped_input() {
         .unwrap();
     child.stdin.take().unwrap().write_all(b"/exit\n").unwrap();
     let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("Blyte Interactive Harness"));
+    assert!(
+        stdout.contains("http://127.0.0.1:") && stdout.contains("#token="),
+        "expected surface address in stdout, got: {stdout}"
+    );
 }
 
 #[cfg(unix)]

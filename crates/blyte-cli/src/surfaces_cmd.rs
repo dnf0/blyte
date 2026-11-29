@@ -239,7 +239,7 @@ fn count_running_runs_at(root: &Path, now: SystemTime) -> Result<usize, String> 
     crate::live_runs::collect(root, now, RUNS_WINDOW_DAYS).map(|live| live.running.len())
 }
 
-fn count_running_runs(root: &Path) -> Result<usize, String> {
+pub fn count_running_runs(root: &Path) -> Result<usize, String> {
     count_running_runs_at(root, SystemTime::now())
 }
 

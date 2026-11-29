@@ -1,6 +1,5 @@
 use blyte_cli::cli::{apply_converse_defaults, Cli, SurfaceArgs};
 use clap::{CommandFactory, FromArgMatches};
-use std::path::PathBuf;
 
 /// Restore the default SIGPIPE behaviour.
 ///
@@ -80,10 +79,14 @@ fn main() {
         || cli.days.is_some()
         || cli.name.is_some()
         || cli.resume.is_some();
-    if has_surface_flags && (cli.terminal || cli.prompt.is_some() || cli.command.is_some()) {
+    if has_surface_flags && (cli.prompt.is_some() || cli.command.is_some()) {
         eprintln!(
-            "error: --port, --no-open, --open-in, --days, --name, and --resume cannot be used with --terminal, a prompt, or a subcommand"
+            "error: --port, --no-open, --open-in, --days, --name, and --resume cannot be used with a prompt or a subcommand"
         );
+        std::process::exit(2);
+    }
+    if cli.terminal && cli.open_in.is_some() {
+        eprintln!("error: --open-in cannot be used with --terminal");
         std::process::exit(2);
     }
     apply_converse_defaults(&mut cli, &matches);
@@ -443,55 +446,36 @@ fn main() {
         }
     }
 
-    let use_terminal = cli.terminal;
-    if !use_terminal {
-        let open_in = match blyte_cli::open_window::resolve_open_in_from_env(cli.open_in.as_deref())
-        {
+    let open_in = if cli.terminal {
+        blyte_cli::open_window::OpenIn::App
+    } else {
+        match blyte_cli::open_window::resolve_open_in_from_env(cli.open_in.as_deref()) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("error: {e}");
                 std::process::exit(2);
             }
-        };
-        cli.converse = true;
-        apply_converse_defaults(&mut cli, &matches);
-        let surface_args = SurfaceArgs {
-            port: cli.port.unwrap_or(0),
-            no_open: cli.no_open,
-            open_in,
-            days: cli.days.unwrap_or(14),
-            name: cli.name,
-            resume: cli.resume,
-        };
-        let cwd = match std::env::current_dir() {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("blyte: cannot determine current directory: {e}");
-                std::process::exit(1);
-            }
-        };
-        let repl_config = blyte_cli::repl::ReplConfig {
-            repo_root: cwd,
-            model: cli.model,
-            gate: cli.gate,
-            context_strategy: cli.context,
-            container: cli.container,
-            max_turns: cli.max_turns,
-            max_gates: cli.max_gates,
-            rollback: cli.rollback,
-            converse: cli.converse,
-            dispatch_cmd: cli.dispatch_cmd,
-            fold_budget: cli.fold_budget,
-            sandbox: cli.sandbox,
-            network: cli.network,
-            allow_read: cli.allow_read,
-            pass_env: cli.pass_env,
-        };
-        std::process::exit(blyte_cli::serve::run(&surface_args, repl_config));
-    }
-
+        }
+    };
+    cli.converse = true;
+    apply_converse_defaults(&mut cli, &matches);
+    let surface_args = SurfaceArgs {
+        port: cli.port.unwrap_or(0),
+        no_open: if cli.terminal { true } else { cli.no_open },
+        open_in,
+        days: cli.days.unwrap_or(14),
+        name: cli.name,
+        resume: cli.resume,
+    };
+    let cwd = match std::env::current_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("blyte: cannot determine current directory: {e}");
+            std::process::exit(1);
+        }
+    };
     let repl_config = blyte_cli::repl::ReplConfig {
-        repo_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        repo_root: cwd,
         model: cli.model,
         gate: cli.gate,
         context_strategy: cli.context,
@@ -507,8 +491,10 @@ fn main() {
         allow_read: cli.allow_read,
         pass_env: cli.pass_env,
     };
-    if let Err(e) = blyte_cli::repl::run_repl(repl_config) {
-        eprintln!("REPL error: {e}");
-        std::process::exit(1);
-    }
+    let code = if cli.terminal {
+        blyte_cli::serve::run_terminal(&surface_args, repl_config)
+    } else {
+        blyte_cli::serve::run(&surface_args, repl_config)
+    };
+    std::process::exit(code);
 }

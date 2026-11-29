@@ -1842,6 +1842,31 @@ pub fn run(args: &SurfaceArgs, config: ReplConfig) -> i32 {
     )
 }
 
+pub fn run_terminal(args: &SurfaceArgs, config: ReplConfig) -> i32 {
+    run_with_front_end(
+        args,
+        config,
+        Box::new(|ctx| {
+            let stdin = std::io::stdin();
+            let input_is_terminal = std::io::IsTerminal::is_terminal(&stdin);
+            let mut stdout = std::io::stdout();
+            let root = ctx.surface.root.clone();
+            let options = crate::terminal_front::TerminalOptions {
+                input_is_terminal,
+                settle: Duration::from_secs(3),
+                take_interrupt: ctx.take_interrupt,
+                runs_working: Arc::new(move || crate::surfaces_cmd::count_running_runs(&root)),
+            };
+            crate::terminal_front::run_terminal_front(
+                &ctx.surface.session,
+                Box::new(std::io::BufReader::new(stdin)),
+                &mut stdout,
+                options,
+            )
+        }),
+    )
+}
+
 pub fn run_with_front_end(args: &SurfaceArgs, config: ReplConfig, front: FrontEnd) -> i32 {
     SIGNAL_STOP.store(false, Ordering::Relaxed);
     SIGNAL_INTERRUPT.store(false, Ordering::Relaxed);
