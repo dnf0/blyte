@@ -520,6 +520,53 @@ fn build_aggregates_six_line_log_with_exact_groups_and_ordering() {
 }
 
 #[test]
+fn dispatched_turn_is_not_counted_as_a_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("usage.jsonl");
+
+    usage_log::append(
+        &log,
+        &entry(EntrySpec {
+            ts: 1_795_996_800,
+            repo: "/work/alpha",
+            surface: Some("s_alpha"),
+            surface_name: Some("alpha"),
+            dispatch: Some("T1"),
+            research: false,
+            model: "m1",
+            outcome: "turn",
+            tokens: (100, 10, 20, 0),
+            cost_usd: Some(0.5),
+        }),
+    )
+    .unwrap();
+    usage_log::append(
+        &log,
+        &entry(EntrySpec {
+            ts: 1_795_996_900,
+            repo: "/work/alpha",
+            surface: Some("s_alpha"),
+            surface_name: Some("alpha"),
+            dispatch: Some("T1"),
+            research: false,
+            model: "m1",
+            outcome: "verified",
+            tokens: (100, 10, 20, 0),
+            cost_usd: Some(0.5),
+        }),
+    )
+    .unwrap();
+
+    let report = build(&log, None, 1_796_000_000).unwrap();
+    assert_eq!(report.totals.lines, 2);
+    assert_eq!(report.totals.runs, 1);
+    assert_eq!(report.by_kind.len(), 1);
+    assert_eq!(report.by_kind[0].kind, "implementer");
+    assert_eq!(report.by_kind[0].group.lines, 2);
+    assert_eq!(report.by_kind[0].group.runs, 1);
+}
+
+#[test]
 fn renamed_surface_uses_name_from_latest_ts_with_a_name() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("usage.jsonl");
