@@ -1,3 +1,9 @@
+## v0.78.0 (2026-11-29)
+
+### Feat
+
+- land tool for a surface, publish in-flight guard, and redaction of every request to a model (#471)
+
 ## v0.77.1 (2026-11-29)
 
 ### Fix
