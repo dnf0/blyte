@@ -14,7 +14,7 @@ use blyte_cli::conversation_text::{
     SANDBOX_OFF_NO_REPO_PARAGRAPH, SANDBOX_OFF_PARAGRAPH, SANDBOX_ON_NO_REPO_PARAGRAPH,
     SANDBOX_ON_PARAGRAPH,
 };
-use blyte_cli::repl::{render_banner_to, ReplConfig, ReplSession};
+use blyte_cli::repl::{ReplConfig, ReplSession};
 use blyte_provider::{Provider, ProviderError, Request, Response};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -207,7 +207,7 @@ fn repository_rules_for_implementers_are_not_given() {
 }
 
 #[test]
-fn interactive_banner_prints_process_and_repo_rules() {
+fn session_loads_default_process_and_repo_rules() {
     let root = tempfile::tempdir().unwrap();
     let xdg = tempfile::tempdir().unwrap();
     let repo_rules = root.path().join(".blyte").join("process.md");
@@ -224,16 +224,10 @@ fn interactive_banner_prints_process_and_repo_rules() {
         .unwrap()
     };
 
-    let mut out = Vec::new();
-    render_banner_to(&mut out, &session).unwrap();
-    let banner = String::from_utf8(out).unwrap();
-    let mode_pos = banner.find("  Mode       : conversation model").unwrap();
-    let process_pos = banner.find("  Process    : default (built in)").unwrap();
-    let repo_pos = banner
-        .find(&format!("  Repo rules : {}", repo_rules.display()))
-        .unwrap();
-    assert!(process_pos > mode_pos, "{banner}");
-    assert!(repo_pos > process_pos, "{banner}");
+    let instructions = session.state.brief.instructions.as_deref().unwrap();
+    let proc_first = DEFAULT_PROCESS.lines().next().unwrap();
+    assert!(instructions.contains(proc_first), "{instructions}");
+    assert!(instructions.contains("Repo rule."), "{instructions}");
 }
 
 #[test]

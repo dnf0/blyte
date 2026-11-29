@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use blyte_agent::approval::{Approval, ApprovalConfig, Approver, PublishDetails};
+use blyte_agent::approval::{ApprovalConfig, PublishDetails};
 use blyte_agent::fs::LocalFs;
 use blyte_agent::shell::{Output, Shell};
 use blyte_agent::tools::{execute, set_approval, set_publish_tool, PublishTool};
@@ -16,7 +16,6 @@ use blyte_cli::requests::{
 };
 use blyte_cli::serve::{route, Surface, MESSAGE_HEADER, TOKEN_HEADER};
 use blyte_cli::session::{Entry, EntryBody, PromptRunner, Session};
-use blyte_cli::tty_approver::TtyApprover;
 use serde_json::json;
 
 static GLOBAL_TOOL_LOCK: Mutex<()> = Mutex::new(());
@@ -383,21 +382,6 @@ fn post_approval(surface: &Surface, id: &str, answer: &str, header: (&str, &str)
         body: serde_json::to_vec(&json!({ "answer": answer })).unwrap(),
     };
     route(surface, &req, 1700000100)
-}
-
-#[test]
-fn tty_approver_returns_unavailable_for_ask_publish() {
-    let details = PublishDetails {
-        request: "req-1".to_string(),
-        remote_url: "https://github.com/example/blyte-test.git".to_string(),
-        branch: "blyte/req-1".to_string(),
-        base: "main".to_string(),
-        commit: "0123456789abcdef0123456789abcdef01234567".to_string(),
-        commits: vec!["Add feature".to_string()],
-        title: "Add feature".to_string(),
-        body: "Body".to_string(),
-    };
-    assert_eq!(TtyApprover.ask_publish(&details), Approval::Unavailable);
 }
 
 #[test]

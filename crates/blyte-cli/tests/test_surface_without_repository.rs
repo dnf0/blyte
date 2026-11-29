@@ -383,7 +383,6 @@ fn a_plain_folder_gets_no_write_scope_over_itself() {
         true,
         &folder,
         Some(approver.clone()),
-        true,
     )
     .expect("configure policy for plain folder");
     let _reset = ResetPolicyGuard {
@@ -1030,11 +1029,10 @@ fn broken_git_after_start_returns_500_instead_of_non_repo() {
     );
     assert_eq!(pr_status, 500, "body={pr_body}");
 
-    let policy_err = blyte_cli::task_runner::configure_converse_policy_with_paths(
-        true, true, &folder, None, false,
-    )
-    .err()
-    .expect("broken repository must fail configure_converse_policy_with_paths");
+    let policy_err =
+        blyte_cli::task_runner::configure_converse_policy_with_paths(true, true, &folder, None)
+            .err()
+            .expect("broken repository must fail configure_converse_policy_with_paths");
     assert!(
         policy_err.contains("git") || policy_err.contains("repository"),
         "unexpected error: {policy_err}"

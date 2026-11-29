@@ -180,7 +180,6 @@ pub fn configure_converse_policy_with_paths(
     sandbox_on: bool,
     root: &Path,
     approver: Option<Arc<dyn blyte_agent::approval::Approver>>,
-    has_conversation: bool,
 ) -> Result<ConversePolicy, String> {
     if !converse || !sandbox_on {
         blyte_agent::tools::set_write_scope(None);
@@ -232,11 +231,8 @@ pub fn configure_converse_policy_with_paths(
     }));
     let rules = crate::approval_file::load()?;
     let allowed_count = rules.len();
-    let approver: Arc<dyn blyte_agent::approval::Approver> = match approver {
-        Some(a) => a,
-        None if has_conversation => Arc::new(crate::tty_approver::TtyApprover),
-        None => Arc::new(blyte_agent::approval::NoApprover),
-    };
+    let approver: Arc<dyn blyte_agent::approval::Approver> =
+        approver.unwrap_or_else(|| Arc::new(blyte_agent::approval::NoApprover));
     blyte_agent::tools::set_approval(Some(blyte_agent::approval::ApprovalConfig {
         rules,
         approver,
@@ -253,16 +249,8 @@ pub fn configure_converse_policy(
     sandbox_on: bool,
     root: &Path,
     approver: Option<Arc<dyn blyte_agent::approval::Approver>>,
-    has_conversation: bool,
 ) -> Result<usize, String> {
-    Ok(configure_converse_policy_with_paths(
-        converse,
-        sandbox_on,
-        root,
-        approver,
-        has_conversation,
-    )?
-    .allowed_count)
+    Ok(configure_converse_policy_with_paths(converse, sandbox_on, root, approver)?.allowed_count)
 }
 
 struct BackgroundBaseCheckData {
@@ -918,13 +906,8 @@ fn run_task_with_event_callback(
             std::env::set_var("BLYTE_SESSION", &id);
         }
         let sandbox_on = config.sandbox == "on";
-        let policy = configure_converse_policy_with_paths(
-            true,
-            sandbox_on,
-            &config.root,
-            approver,
-            state.runtime.conversation.is_some(),
-        )?;
+        let policy =
+            configure_converse_policy_with_paths(true, sandbox_on, &config.root, approver)?;
         let (owned_tmpdir, guard) = if state.runtime.conversation.is_none() {
             (None, policy.private_tmpdir.map(|p| TempDirGuard(Some(p))))
         } else {
@@ -962,7 +945,7 @@ fn run_task_with_event_callback(
         }
         (owned_tmpdir, guard)
     } else {
-        configure_converse_policy(false, false, &config.root, None, false)?;
+        configure_converse_policy(false, false, &config.root, None)?;
         blyte_agent::tools::set_blyte_tool(None);
         blyte_agent::tools::set_blyte_tasks_dir(None);
         blyte_agent::tools::set_blyte_run_store(None);

@@ -1,8 +1,7 @@
-use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Configuration options for launching the interactive REPL harness.
+/// Configuration options for launching a session.
 #[derive(Debug, Clone)]
 pub struct ReplConfig {
     pub repo_root: PathBuf,
@@ -44,12 +43,11 @@ impl Default for ReplConfig {
     }
 }
 
-/// Active state and parameters of an ongoing REPL session.
+/// Active state and parameters of an ongoing session.
 pub struct ReplSession {
     pub repo_root: PathBuf,
     pub gate: Option<String>,
     pub model: String,
-    pub cached_models: Vec<blyte_provider::ModelInfo>,
     pub context_strategy: String,
     pub container: Option<String>,
     pub max_turns: usize,
@@ -62,7 +60,6 @@ pub struct ReplSession {
     pub network: String,
     pub allow_read: Vec<PathBuf>,
     pub pass_env: Vec<String>,
-    pub conversation_start_lines: Option<[String; 3]>,
     pub state: blyte_agent::state::State,
     pub session_id: String,
     private_tmpdir: Option<PathBuf>,
@@ -125,27 +122,21 @@ impl ReplSession {
             sandbox_on,
             &config.repo_root,
             approver,
-            true,
         )?;
-        let conversation_start_lines = if config.converse {
-            match crate::conversation_text::set_state_instructions(
+        if config.converse {
+            if let Err(e) = crate::conversation_text::set_state_instructions(
                 &mut state,
                 config.dispatch_cmd.is_some(),
                 &config.repo_root,
                 sandbox_on,
                 policy.allowed_count,
             ) {
-                Ok(lines) => Some(lines),
-                Err(e) => {
-                    if let Some(ref dir) = policy.private_tmpdir {
-                        let _ = std::fs::remove_dir_all(dir);
-                    }
-                    return Err(e);
+                if let Some(ref dir) = policy.private_tmpdir {
+                    let _ = std::fs::remove_dir_all(dir);
                 }
+                return Err(e);
             }
-        } else {
-            None
-        };
+        }
 
         Ok(Self {
             repo_root: config.repo_root.clone(),
@@ -154,7 +145,6 @@ impl ReplSession {
                 .model
                 .clone()
                 .unwrap_or_else(|| "gemini-3.8-flash".to_string()),
-            cached_models: Vec::new(),
             context_strategy: config.context_strategy.clone(),
             container: config.container.clone(),
             max_turns: config.max_turns,
@@ -167,7 +157,6 @@ impl ReplSession {
             network,
             allow_read: config.allow_read.clone(),
             pass_env: config.pass_env.clone(),
-            conversation_start_lines,
             state,
             session_id,
             private_tmpdir: policy.private_tmpdir,
@@ -215,47 +204,6 @@ impl ReplSession {
     }
 }
 
-/// Control flow signal emitted after handling REPL input.
-#[derive(Debug, PartialEq, Eq)]
-pub enum ReplControl {
-    Handled,
-    Exit,
-    SubmitPrompt(String),
-}
-
-/// Formats turns and token usage into a single line summary.
-pub fn format_usage_line(turns: u32, usage: &blyte_provider::Usage) -> String {
-    format!(
-        "{} turns · {} in ({} cached) · {} out",
-        turns, usage.input, usage.cached, usage.output
-    )
-}
-
-/// Formats turns, token usage, and session cost into a single line summary.
-pub fn format_usage_line_with_session(
-    turns: u32,
-    usage: &blyte_provider::Usage,
-    totals: &crate::cost::Totals,
-) -> String {
-    let total = totals.conversation_usd + totals.implementers_usd;
-    format!(
-        "{} · session ${:.2} (implementers ${:.2}, {} runs)",
-        format_usage_line(turns, usage),
-        total,
-        totals.implementers_usd,
-        totals.runs
-    )
-}
-
-/// Reads the usage log and computes totals for the given session.
-fn current_session_totals(session_id: &str) -> crate::cost::Totals {
-    let entries = crate::usage_log::default_path()
-        .as_deref()
-        .map(crate::usage_log::read)
-        .unwrap_or_default();
-    crate::cost::totals(&entries, Some(session_id), None, None)
-}
-
 /// Formats a runtime event emitted during agent turn or gate execution.
 pub fn format_event(event: &blyte_agent::run::Event<'_>) -> String {
     match event {
@@ -300,476 +248,10 @@ pub fn format_event(event: &blyte_agent::run::Event<'_>) -> String {
     }
 }
 
-/// Renders the blyte banner and environment summary to a writer.
-pub fn render_banner_to<W: Write>(writer: &mut W, session: &ReplSession) -> std::io::Result<()> {
-    let version = env!("CARGO_PKG_VERSION");
-    let repo = session.repo_root.display().to_string();
-    let model = &session.model;
-    let gate = session
-        .gate
-        .as_deref()
-        .unwrap_or("None (fail-closed disabled)");
-
-    let mut toolchains = Vec::new();
-    if session.repo_root.join("Cargo.toml").exists() {
-        toolchains.push("Rust (Cargo)");
-    }
-    if session.repo_root.join("pyproject.toml").exists()
-        || session.repo_root.join("requirements.txt").exists()
-    {
-        toolchains.push("Python");
-    }
-    if session.repo_root.join("package.json").exists() {
-        toolchains.push("Node.js");
-    }
-    if session.repo_root.join("go.mod").exists() {
-        toolchains.push("Go");
-    }
-    let toolchains_str = if toolchains.is_empty() {
-        "Standard POSIX".to_string()
-    } else {
-        toolchains.join(", ")
-    };
-
-    writeln!(writer, "blyte")?;
-    writeln!(writer, "  Blyte Interactive Harness v{}", version)?;
-    writeln!(writer, "  Repository : {}", repo)?;
-    writeln!(writer, "  Model      : {}", model)?;
-    if session.converse {
-        writeln!(writer, "  Mode       : conversation model")?;
-        if let Some([process_line, repo_line, sandbox_line]) = &session.conversation_start_lines {
-            let process = process_line
-                .strip_prefix("process: ")
-                .unwrap_or(process_line);
-            let repo_rules = repo_line
-                .strip_prefix("repository rules: ")
-                .unwrap_or(repo_line);
-            let sandbox = sandbox_line
-                .strip_prefix("sandbox: ")
-                .unwrap_or(sandbox_line);
-            writeln!(writer, "  Process    : {}", process)?;
-            writeln!(writer, "  Repo rules : {}", repo_rules)?;
-            writeln!(writer, "  Sandbox    : {}", sandbox)?;
-        }
-    } else {
-        writeln!(writer, "  Gate       : {}", gate)?;
-    }
-    writeln!(writer, "  Toolchains : {}", toolchains_str)?;
-    writeln!(
-        writer,
-        "  Type /help for slash commands or enter a prompt to begin."
-    )?;
-    writeln!(writer)?;
-    Ok(())
-}
-
-/// Renders the Blyte banner to standard output.
-pub fn render_banner(session: &ReplSession) {
-    let mut stdout = std::io::stdout();
-    let _ = render_banner_to(&mut stdout, session);
-}
-
-/// Processes a single line of REPL input, dispatching slash commands or submitting prompts.
-pub fn handle_repl_command<W: Write>(
-    session: &mut ReplSession,
-    line: &str,
-    writer: &mut W,
-) -> Result<ReplControl, String> {
-    let trimmed = line.trim();
-
-    // Check if input is a slash command
-    if trimmed.starts_with('/') {
-        let (cmd, args) = match trimmed.split_once(char::is_whitespace) {
-            Some((c, a)) => (c, a.trim()),
-            None => (trimmed, ""),
-        };
-
-        match cmd {
-            "/help" => {
-                if session.converse {
-                    writeln!(
-                        writer,
-                        "Mode: conversation model (plan, dispatch implementers, review and merge)"
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-                writeln!(writer, "Available Slash Commands:").map_err(|e| e.to_string())?;
-                writeln!(writer, "  /help         - Show this command reference")
-                    .map_err(|e| e.to_string())?;
-                writeln!(
-                    writer,
-                    "  /model [name|idx] - Discover and switch active AI model"
-                )
-                .map_err(|e| e.to_string())?;
-                writeln!(writer, "  /cost         - Show session cost totals")
-                    .map_err(|e| e.to_string())?;
-                writeln!(
-                    writer,
-                    "  /state        - Inspect blyte state (Brief, Runtime)"
-                )
-                .map_err(|e| e.to_string())?;
-                writeln!(
-                    writer,
-                    "  /diff         - Show current git diff in working tree"
-                )
-                .map_err(|e| e.to_string())?;
-                writeln!(
-                    writer,
-                    "  /gate [cmd]   - Inspect or update the verification gate command"
-                )
-                .map_err(|e| e.to_string())?;
-                writeln!(
-                    writer,
-                    "  /clear        - Clear session history and reset working state"
-                )
-                .map_err(|e| e.to_string())?;
-                writeln!(writer, "  /exit, /quit  - Exit the interactive REPL")
-                    .map_err(|e| e.to_string())?;
-                Ok(ReplControl::Handled)
-            }
-            "/model" => {
-                let args = args.trim();
-                if args.is_empty() {
-                    // Discover and display all models supported by configured providers
-                    writeln!(writer, "Discovering available cloud models...")
-                        .map_err(|e| e.to_string())?;
-                    session.cached_models.clear();
-                    let discovered = blyte_provider::discover_all_models();
-                    for (provider_name, res) in discovered {
-                        match res {
-                            Ok(models) => {
-                                let via_info = match provider_name.as_str() {
-                                    "Google Gemini" => " (via GEMINI_API_KEY)",
-                                    "Anthropic Claude" => " (via ANTHROPIC_API_KEY)",
-                                    "Ollama Cloud" => "",
-                                    _ => "",
-                                };
-                                let header = if provider_name == "Ollama Cloud" {
-                                    let host = std::env::var("OLLAMA_HOST")
-                                        .unwrap_or_else(|_| "https://ollama.com/api".to_string());
-                                    format!("[Ollama Cloud] (via OLLAMA_API_KEY at {})", host)
-                                } else {
-                                    format!("[{}]{}", provider_name, via_info)
-                                };
-                                writeln!(writer, "\n{}", header).map_err(|e| e.to_string())?;
-
-                                for m in models {
-                                    session.cached_models.push(m.clone());
-                                    let idx = session.cached_models.len();
-                                    let is_active = session.model == m.id
-                                        || session.model.ends_with(&format!("/{}", m.id));
-                                    let active_tag = if is_active { " (active)" } else { "" };
-                                    let id_with_active = format!("{}{}", m.id, active_tag);
-
-                                    if let Some(ref desc) = m.description {
-                                        if id_with_active.len() < 25 {
-                                            writeln!(
-                                                writer,
-                                                "  [{}] {:<25} - {}",
-                                                idx, id_with_active, desc
-                                            )
-                                            .map_err(|e| e.to_string())?;
-                                        } else {
-                                            writeln!(
-                                                writer,
-                                                "  [{}] {} - {}",
-                                                idx, id_with_active, desc
-                                            )
-                                            .map_err(|e| e.to_string())?;
-                                        }
-                                    } else {
-                                        writeln!(writer, "  [{}] {}", idx, id_with_active)
-                                            .map_err(|e| e.to_string())?;
-                                    }
-                                }
-                            }
-                            Err(blyte_provider::ProviderError::MissingKey(key)) => {
-                                writeln!(
-                                    writer,
-                                    "\n[{}] Not configured (set {} to discover models)",
-                                    provider_name, key
-                                )
-                                .map_err(|e| e.to_string())?;
-                            }
-                            Err(err) => {
-                                writeln!(writer, "\n[{}] Discovery error: {}", provider_name, err)
-                                    .map_err(|e| e.to_string())?;
-                            }
-                        }
-                    }
-                    writeln!(writer, "\nActive model: {}", session.model)
-                        .map_err(|e| e.to_string())?;
-                    writeln!(
-                        writer,
-                        "To switch: /model <number> or /model <name> (e.g. /model 1 or /model claude-3-7-sonnet-latest)"
-                    )
-                    .map_err(|e| e.to_string())?;
-                } else if let Ok(idx) = args.parse::<usize>() {
-                    // Populate model cache on-demand if user immediately specifies numeric index
-                    if session.cached_models.is_empty() {
-                        let discovered = blyte_provider::discover_all_models();
-                        for (_, res) in discovered {
-                            if let Ok(models) = res {
-                                session.cached_models.extend(models);
-                            }
-                        }
-                    }
-                    if idx >= 1 && idx <= session.cached_models.len() {
-                        let chosen = &session.cached_models[idx - 1];
-                        session.model = chosen.id.clone();
-                        writeln!(
-                            writer,
-                            "Switched active model to: {} ({})",
-                            chosen.id, chosen.provider
-                        )
-                        .map_err(|e| e.to_string())?;
-                    } else {
-                        writeln!(
-                            writer,
-                            "Invalid model index: {}. Use /model to view available models.",
-                            idx
-                        )
-                        .map_err(|e| e.to_string())?;
-                    }
-                } else if let Ok(idx) = args.parse::<i64>() {
-                    writeln!(
-                        writer,
-                        "Invalid model index: {}. Use /model to view available models.",
-                        idx
-                    )
-                    .map_err(|e| e.to_string())?;
-                } else {
-                    // Switch model by explicit identifier or provider-namespaced tag
-                    let kind = blyte_provider::registry::detect_provider_kind(Some(args));
-                    session.model = args.to_string();
-                    writeln!(writer, "Switched active model to: {} ({:?})", args, kind)
-                        .map_err(|e| e.to_string())?;
-                }
-                Ok(ReplControl::Handled)
-            }
-            "/cost" => {
-                let totals = current_session_totals(&session.session_id);
-                writeln!(writer, "{}", crate::cost::format_totals(&totals))
-                    .map_err(|e| e.to_string())?;
-                Ok(ReplControl::Handled)
-            }
-            "/state" => {
-                writeln!(writer, "=== blyte state ===").map_err(|e| e.to_string())?;
-                writeln!(writer, "session: {}", session.session_id).map_err(|e| e.to_string())?;
-                let mut orch_val =
-                    serde_json::to_value(&session.state.brief).map_err(|e| e.to_string())?;
-                if let Some(map) = orch_val.as_object_mut() {
-                    if let Some(serde_json::Value::String(instructions)) =
-                        map.get_mut("instructions")
-                    {
-                        let n = instructions.chars().count();
-                        *instructions = format!("<{n} characters>");
-                    }
-                }
-                let orch = serde_json::to_string_pretty(&orch_val).map_err(|e| e.to_string())?;
-                writeln!(writer, "Brief:\n{}", orch).map_err(|e| e.to_string())?;
-
-                // Render runtime state including attempt counts, rollback metrics, and action ledger
-                let mut rt_without_conv = session.state.runtime.clone();
-                let conv = rt_without_conv.conversation.take();
-                let rt_json =
-                    serde_json::to_string_pretty(&rt_without_conv).map_err(|e| e.to_string())?;
-                let rt = if let Some(msgs) = conv {
-                    let conv_line = format!("  conversation: {} messages", msgs.len());
-                    let lines: Vec<&str> = rt_json.lines().collect();
-                    if lines.len() >= 2 {
-                        let mut out_lines = Vec::new();
-                        out_lines.push(lines[0]);
-                        out_lines.push(&conv_line);
-                        out_lines.extend_from_slice(&lines[1..]);
-                        out_lines.join("\n")
-                    } else {
-                        conv_line
-                    }
-                } else {
-                    rt_json
-                };
-                writeln!(writer, "Runtime:\n{}", rt).map_err(|e| e.to_string())?;
-
-                Ok(ReplControl::Handled)
-            }
-            "/diff" => {
-                let out = std::process::Command::new("git")
-                    .arg("diff")
-                    .current_dir(&session.repo_root)
-                    .output();
-                match out {
-                    Ok(output) => {
-                        let stdout = String::from_utf8_lossy(&output.stdout);
-                        if stdout.trim().is_empty() {
-                            writeln!(writer, "No uncommitted diff in repository.")
-                                .map_err(|e| e.to_string())?;
-                        } else {
-                            write!(writer, "{}", stdout).map_err(|e| e.to_string())?;
-                        }
-                    }
-                    Err(e) => {
-                        writeln!(writer, "Failed to run git diff: {}", e)
-                            .map_err(|e| e.to_string())?;
-                    }
-                }
-                Ok(ReplControl::Handled)
-            }
-            "/gate" => {
-                if session.converse {
-                    writeln!(writer, "No gate in converse mode.").map_err(|e| e.to_string())?;
-                } else if args.is_empty() {
-                    match &session.gate {
-                        Some(g) => {
-                            writeln!(writer, "Current gate: {}", g).map_err(|e| e.to_string())?
-                        }
-                        None => {
-                            writeln!(writer, "No gate configured.").map_err(|e| e.to_string())?
-                        }
-                    }
-                } else {
-                    session.gate = Some(args.to_string());
-                    session.state.brief.verification_cmd = args.to_string();
-                    writeln!(writer, "Gate set to: {}", args).map_err(|e| e.to_string())?;
-                }
-                Ok(ReplControl::Handled)
-            }
-            "/clear" => {
-                session.state.runtime = blyte_agent::state::Runtime::default();
-                session.state.runtime.conversation = Some(Vec::new());
-                writeln!(
-                    writer,
-                    "Conversation cleared; the next prompt starts a new one."
-                )
-                .map_err(|e| e.to_string())?;
-                Ok(ReplControl::Handled)
-            }
-            "/exit" | "/quit" => Ok(ReplControl::Exit),
-            unknown => {
-                writeln!(
-                    writer,
-                    "Unknown command: {}. Type /help for available commands.",
-                    unknown
-                )
-                .map_err(|e| e.to_string())?;
-                Ok(ReplControl::Handled)
-            }
-        }
-    } else if trimmed.is_empty() {
-        Ok(ReplControl::Handled)
-    } else {
-        Ok(ReplControl::SubmitPrompt(line.to_string()))
-    }
-}
-
-/// Runs the interactive REPL event loop over generic input and output streams.
-pub fn run_repl_stream<R: BufRead, W: Write>(
-    mut reader: R,
-    mut writer: W,
-    mut session: ReplSession,
-) -> Result<(), String> {
-    loop {
-        write!(writer, "blyte > ").map_err(|e| e.to_string())?;
-        writer.flush().map_err(|e| e.to_string())?;
-
-        let mut line = String::new();
-        let bytes_read = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if bytes_read == 0 {
-            // EOF reached
-            break;
-        }
-
-        let trimmed = line.trim_end();
-        match handle_repl_command(&mut session, trimmed, &mut writer)? {
-            ReplControl::Exit => break,
-            ReplControl::Handled => {}
-            ReplControl::SubmitPrompt(prompt) => {
-                writeln!(writer, "Dispatching turn for prompt: {}", prompt)
-                    .map_err(|e| e.to_string())?;
-                session.state.brief.goal = prompt.clone();
-                if let Some(ref g) = session.gate {
-                    session.state.brief.verification_cmd = g.clone();
-                }
-
-                // Build task configuration from current session parameters
-                let task_config = session.task_config_for_prompt(&prompt);
-
-                // Invoke solver task runner preserving state and outputting directly to REPL writer
-                match crate::task_runner::run_task_with_state_and_writer(
-                    &task_config,
-                    &mut session.state,
-                    &mut writer,
-                ) {
-                    Ok((
-                        blyte_agent::run::Outcome::Verified | blyte_agent::run::Outcome::Finished,
-                        report,
-                    )) => {
-                        if session.converse {
-                            let totals = current_session_totals(&session.session_id);
-                            writeln!(
-                                writer,
-                                "{}",
-                                format_usage_line_with_session(
-                                    report.outcome_turns,
-                                    &report.usage,
-                                    &totals
-                                )
-                            )
-                            .map_err(|e| e.to_string())?;
-                        } else {
-                            writeln!(
-                                writer,
-                                "Task verified in {} turns (usage: {:?})",
-                                report.outcome_turns, report.usage
-                            )
-                            .map_err(|e| e.to_string())?;
-                        }
-                    }
-                    Ok((outcome, report)) => {
-                        if session.converse {
-                            let totals = current_session_totals(&session.session_id);
-                            writeln!(
-                                writer,
-                                "Stopped ({outcome:?}): {}",
-                                format_usage_line_with_session(
-                                    report.outcome_turns,
-                                    &report.usage,
-                                    &totals
-                                )
-                            )
-                            .map_err(|e| e.to_string())?;
-                        } else {
-                            writeln!(
-                                writer,
-                                "Task finished with outcome: {:?} in {} turns",
-                                outcome, report.outcome_turns
-                            )
-                            .map_err(|e| e.to_string())?;
-                        }
-                    }
-                    Err(err) => {
-                        writeln!(writer, "Task execution error: {}", err)
-                            .map_err(|e| e.to_string())?;
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Initializes a REPL session and runs the interactive terminal loop.
-pub fn run_repl(config: ReplConfig) -> Result<(), String> {
-    let session = ReplSession::try_new(&config)?;
-    render_banner(&session);
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    run_repl_stream(stdin.lock(), stdout.lock(), session)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blyte_agent::run::Event;
 
     #[test]
     fn test_new_session_id_format() {
@@ -777,107 +259,103 @@ mod tests {
     }
 
     #[test]
-    fn test_repl_state_contains_session() {
-        let config = ReplConfig::default();
-        let mut session = ReplSession::new(&config);
-        let instructions = "x".repeat(600);
-        session.state.brief.instructions = Some(instructions.clone());
-        let mut out = Vec::new();
-        let res = handle_repl_command(&mut session, "/state", &mut out).unwrap();
-        assert_eq!(res, ReplControl::Handled);
-        let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("session: "));
-        assert!(text.contains(&format!("session: {}", session.session_id)));
-        assert!(text.contains("<600 characters>"));
-        assert!(!text.contains(&instructions));
+    fn test_repl_session_default_model_is_gemini_3_8_flash() {
+        let session = ReplSession::new(&ReplConfig::default());
+        assert_eq!(session.model, "gemini-3.8-flash");
     }
 
     #[test]
-    fn test_repl_cost_command_with_usage_log() {
-        let tmp = tempfile::tempdir().unwrap();
-        let log_path = tmp.path().join("usage.jsonl");
-
-        let config = ReplConfig {
-            repo_root: tmp.path().to_path_buf(),
-            converse: true,
-            ..Default::default()
+    fn test_format_event() {
+        let e1 = Event::Turn {
+            n: 1,
+            text: "Thinking about plan",
+            usage: Default::default(),
         };
-        let mut session = ReplSession::new(&config);
+        let s1 = format_event(&e1);
+        assert!(s1.contains('1') && s1.contains("Thinking about plan"));
 
-        let entry1 = crate::usage_log::Entry {
-            ts: 1700000000,
-            repo: "/test/repo".into(),
-            session: Some(session.session_id.clone()),
-            dispatch: None,
-            research: false,
-            model: "model-a".into(),
-            outcome: "verified".into(),
-            turns: 2,
-            input: 500,
-            cached: 100,
-            output: 200,
-            thinking: 0,
-            cost_usd: Some(0.12),
+        let e2 = Event::Tool {
+            name: "bash",
+            input: "git status".to_string(),
+            summary: "clean working tree".to_string(),
+            is_error: false,
         };
+        let s2 = format_event(&e2);
+        assert!(s2.contains('●') && s2.contains("bash") && s2.contains("git status"));
 
-        let entry2 = crate::usage_log::Entry {
-            ts: 1700000010,
-            repo: "/test/repo".into(),
-            session: Some(session.session_id.clone()),
-            dispatch: Some("disp-1".into()),
-            research: false,
-            model: "model-b".into(),
-            outcome: "verified".into(),
-            turns: 5,
-            input: 1000,
-            cached: 200,
-            output: 400,
-            thinking: 0,
-            cost_usd: Some(0.34),
+        let e3 = Event::Tool {
+            name: "bash",
+            input: "cargo test".to_string(),
+            summary: "exit 101".to_string(),
+            is_error: true,
         };
+        let s3 = format_event(&e3);
+        assert!(s3.contains('●') && s3.contains("cargo test"));
 
-        crate::usage_log::append(&log_path, &entry1).unwrap();
-        crate::usage_log::append(&log_path, &entry2).unwrap();
+        let e4 = Event::Gate {
+            attempt: 1,
+            passed: true,
+            output: "ok",
+        };
+        let s4 = format_event(&e4);
+        assert!(s4.contains("✓ Gate passed"));
 
-        let _env_guard = crate::usage_log::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let old_env = std::env::var_os("BLYTE_USAGE_LOG");
-        std::env::set_var("BLYTE_USAGE_LOG", &log_path);
+        let e5 = Event::Gate {
+            attempt: 2,
+            passed: false,
+            output: "failed",
+        };
+        let s5 = format_event(&e5);
+        assert!(s5.contains("✗ Gate failed"));
 
-        let mut out = Vec::new();
-        let res = handle_repl_command(&mut session, "/cost", &mut out).unwrap();
-        assert_eq!(res, ReplControl::Handled);
+        let e6 = Event::RolledBack { to: "abc1234" };
+        let s6 = format_event(&e6);
+        assert!(s6.contains("↺ Rolled back working tree to abc1234"));
+    }
 
-        match old_env {
-            Some(val) => std::env::set_var("BLYTE_USAGE_LOG", val),
-            None => std::env::remove_var("BLYTE_USAGE_LOG"),
-        }
+    #[test]
+    fn test_format_event_turn_full_text() {
+        let text = "x".repeat(299) + "Z";
+        let event = Event::Turn {
+            n: 3,
+            text: &text,
+            usage: Default::default(),
+        };
+        let formatted = format_event(&event);
+        assert_eq!(formatted, format!("[Turn 3] {text}"));
+        assert!(formatted.contains('Z'));
+        assert!(!formatted.ends_with("..."));
+    }
 
-        let text = String::from_utf8(out).unwrap();
+    #[test]
+    fn test_format_event_turn_multiline() {
+        let text = "Plan:\n1. a\n2. b\nShall I go ahead?";
+        let event = Event::Turn {
+            n: 1,
+            text,
+            usage: Default::default(),
+        };
         assert_eq!(
-            text.trim(),
-            "blyte $0.46 (conversation model $0.12, implementers $0.34 in 1 runs)"
+            format_event(&event),
+            "[Turn 1] Plan:\n1. a\n2. b\nShall I go ahead?"
         );
     }
 
     #[test]
-    fn test_format_usage_line_with_session() {
-        let usage = blyte_provider::Usage {
-            input: 12000,
-            cached: 9000,
-            output: 450,
-            thinking: 0,
+    fn test_format_event_turn_multibyte() {
+        let text = "é".repeat(100);
+        let event = Event::Turn {
+            n: 1,
+            text: &text,
+            usage: Default::default(),
         };
-        let totals = crate::cost::Totals {
-            conversation_usd: 0.15,
-            implementers_usd: 0.35,
-            runs: 2,
-        };
-        let line = format_usage_line_with_session(3, &usage, &totals);
-        assert_eq!(
-            line,
-            "3 turns · 12000 in (9000 cached) · 450 out · session $0.50 (implementers $0.35, 2 runs)"
-        );
+        let formatted = format_event(&event);
+        assert_eq!(formatted.chars().count(), "[Turn 1] ".len() + 100);
+    }
+
+    #[test]
+    fn a_gate_start_renders_as_gate_running() {
+        let e = Event::GateStart { attempt: 2 };
+        assert_eq!(format_event(&e), "⏳ Gate running (attempt 2)");
     }
 }

@@ -12,11 +12,10 @@ use blyte_cli::approval_file;
 use blyte_cli::cli::Cli;
 use blyte_cli::conversation_text;
 use blyte_cli::instructions_cmd;
-use blyte_cli::repl::{render_banner_to, ReplConfig, ReplSession};
+use blyte_cli::repl::{ReplConfig, ReplSession};
 use blyte_cli::task_runner::{
     build_local_shell, build_sandbox_profile, run_task_with_state_and_events, TaskConfig,
 };
-use blyte_cli::tty_approver::decide;
 use clap::Parser;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -71,16 +70,6 @@ fn blyte_cmd(root: &Path, home: &Path, xdg: &Path) -> Command {
         .env_remove("OLLAMA_API_KEY")
         .env_remove("OLLAMA_HOST");
     cmd
-}
-
-#[test]
-fn decide_accepts_only_y_or_yes() {
-    assert_eq!(decide("y"), Approval::Approved);
-    assert_eq!(decide("Y"), Approval::Approved);
-    assert_eq!(decide(" yes "), Approval::Approved);
-    assert_eq!(decide("n"), Approval::Denied);
-    assert_eq!(decide(""), Approval::Denied);
-    assert_eq!(decide("yep"), Approval::Denied);
 }
 
 #[test]
@@ -482,7 +471,7 @@ fn blyte_instructions_includes_unsandboxed_and_switches_sandbox_paragraph() {
 }
 
 #[test]
-fn start_lines_and_banner_report_sandbox_state() {
+fn start_lines_and_session_instructions_report_sandbox_state() {
     let root = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let xdg = tempfile::tempdir().unwrap();
@@ -518,15 +507,8 @@ fn start_lines_and_banner_report_sandbox_state() {
             ..Default::default()
         })
         .unwrap();
-        let mut banner_on = Vec::new();
-        render_banner_to(&mut banner_on, &session_on).unwrap();
-        let banner_on = String::from_utf8(banner_on).unwrap();
-        assert!(
-            banner_on.contains(
-                "  Sandbox    : on (a command leaves it only with your approval; 2 allowed in advance)"
-            ),
-            "{banner_on}"
-        );
+        let instr_on = session_on.state.brief.instructions.as_deref().unwrap();
+        assert!(instr_on.contains("The shell is sandboxed:"), "{instr_on}");
 
         let session_off = ReplSession::try_new(&ReplConfig {
             repo_root: root.path().to_path_buf(),
@@ -535,10 +517,15 @@ fn start_lines_and_banner_report_sandbox_state() {
             ..Default::default()
         })
         .unwrap();
-        let mut banner_off = Vec::new();
-        render_banner_to(&mut banner_off, &session_off).unwrap();
-        let banner_off = String::from_utf8(banner_off).unwrap();
-        assert!(banner_off.contains("  Sandbox    : off"), "{banner_off}");
+        let instr_off = session_off.state.brief.instructions.as_deref().unwrap();
+        assert!(
+            instr_off.contains("The shell is not sandboxed."),
+            "{instr_off}"
+        );
+        assert!(
+            !instr_off.contains("The shell is sandboxed:"),
+            "{instr_off}"
+        );
     }
 
     let out_on = blyte_cmd(root.path(), home.path(), xdg.path())
