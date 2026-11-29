@@ -1,3 +1,9 @@
+## v0.79.0 (2026-11-29)
+
+### Feat
+
+- blyte --terminal is a full surface with the terminal as its front end (#481)
+
 ## v0.78.3 (2026-11-29)
 
 ### Fix
