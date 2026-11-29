@@ -231,12 +231,16 @@ fn repository_name(root: &Path) -> String {
         .unwrap_or_else(|| root.display().to_string())
 }
 
-fn count_running_runs(root: &Path) -> Result<usize, String> {
-    let now = SystemTime::now()
+fn count_running_runs_at(root: &Path, now: SystemTime) -> Result<usize, String> {
+    let now = now
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
+        .map_err(|e| format!("system clock is before UNIX_EPOCH: {e}"))?
         .as_secs();
     crate::live_runs::collect(root, now, RUNS_WINDOW_DAYS).map(|live| live.running.len())
+}
+
+fn count_running_runs(root: &Path) -> Result<usize, String> {
+    count_running_runs_at(root, SystemTime::now())
 }
 
 fn format_surface_state(entry: &RegistryEntry) -> String {
@@ -605,4 +609,26 @@ pub fn run_open(
     opener(&url);
     let _ = writeln!(out, "blyte: opened surface {}", entry.name);
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::count_running_runs_at;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn count_running_runs_at_rejects_pre_epoch_time() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join(".git")).expect("create .git");
+        let pre_epoch = UNIX_EPOCH
+            .checked_sub(Duration::from_secs(1))
+            .expect("pre-epoch SystemTime");
+
+        let err = count_running_runs_at(tmp.path(), pre_epoch)
+            .expect_err("expected error for system clock before UNIX_EPOCH");
+        assert!(
+            err.contains("UNIX_EPOCH"),
+            "error should name UNIX_EPOCH: {err}"
+        );
+    }
 }
