@@ -29,6 +29,7 @@ pub const OPEN_CODE_TTL_SECS: u64 = 60;
 pub const MAX_OPEN_CODES: usize = 16;
 
 const INDEX_HTML: &str = include_str!("../assets/surface/index.html");
+const USAGE_HTML: &str = include_str!("../assets/usage/index.html");
 const MAX_WAIT_MS: u64 = 25_000;
 const RECONCILE_POLL_WAIT: Duration = Duration::from_millis(50);
 const TOKEN_BYTES: usize = 32;
@@ -1278,6 +1279,13 @@ fn route_inner(
             return method_not_allowed(req);
         }
         return Response::html(INDEX_HTML.as_bytes().to_vec());
+    }
+
+    if req.path == "/usage" {
+        if req.method != "GET" {
+            return method_not_allowed(req);
+        }
+        return Response::html(USAGE_HTML.as_bytes().to_vec());
     }
 
     if req.path == "/api/health" {

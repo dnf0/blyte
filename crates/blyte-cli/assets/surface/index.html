@@ -762,6 +762,29 @@
       font-weight: 600;
     }
 
+    .usage-link {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 9px;
+      border-radius: 4px;
+      border: 1px solid var(--color-line);
+      background: var(--color-page);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--color-muted);
+      text-decoration: none;
+    }
+
+    .usage-link:hover {
+      border-color: var(--brand-rust);
+      color: var(--color-strong);
+    }
+
+    .usage-link:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 2px;
+    }
+
     .workspace {
       flex: 1;
       min-height: 0;
@@ -3152,6 +3175,7 @@
           <span id="header-error" class="inline-error" hidden></span>
           <div id="wip" class="metric nums"><span class="metric-label">wip</span><span class="metric-val">0 / 3</span></div>
           <div id="waiting" class="metric nums"><span class="metric-label">waiting</span><span class="metric-val">0 / 7</span></div>
+          <a id="usage-link" class="usage-link" href="/usage">Usage</a>
         </div>
       </div>
     </header>
