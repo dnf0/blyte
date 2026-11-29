@@ -481,6 +481,7 @@ fn check_failure_reports_exit_code_and_tail_and_removes_worktree() {
             passed: false,
             exit_code: Some(3),
             output_tail: "out\nerr\n".to_string(),
+            output_log: work.join(".wt").join("land-23.check.log"),
         }
     );
     assert!(

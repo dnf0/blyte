@@ -30,6 +30,7 @@ pub struct CheckReport {
     pub passed: bool,
     pub exit_code: Option<i32>,
     pub output_tail: String,
+    pub output_log: PathBuf,
 }
 
 pub const CHECK_OUTPUT_TAIL_BYTES: usize = 4000;
@@ -141,6 +142,10 @@ pub fn land_worktree_path(root: &Path, number: u64) -> PathBuf {
     root.join(land_worktree_rel_path(number))
 }
 
+pub fn land_check_log_path(root: &Path, number: u64) -> PathBuf {
+    root.join(".wt").join(format!("land-{number}.check.log"))
+}
+
 pub fn expand_check_command(command: &str, number: u64) -> String {
     command.replace("{pr}", &number.to_string())
 }
@@ -174,7 +179,8 @@ pub fn run_land_check(
     }
 
     let expanded = expand_check_command(command, number);
-    let check_res = execute_check(&wt_path, &expanded);
+    let output_log = land_check_log_path(root, number);
+    let check_res = execute_check(&wt_path, &expanded, output_log);
     let remove_res = remove_land_worktree(root, &wt_rel, &wt_path);
     match (check_res, remove_res) {
         (Ok(report), Ok(())) => Ok(report),
@@ -184,7 +190,11 @@ pub fn run_land_check(
     }
 }
 
-fn execute_check(wt_path: &Path, expanded: &str) -> Result<CheckReport, String> {
+fn execute_check(
+    wt_path: &Path,
+    expanded: &str,
+    output_log: PathBuf,
+) -> Result<CheckReport, String> {
     let (mut reader, writer) =
         std::io::pipe().map_err(|e| format!("could not run the land check: {e}"))?;
     let writer_err = writer
@@ -211,6 +221,21 @@ fn execute_check(wt_path: &Path, expanded: &str) -> Result<CheckReport, String> 
         .map_err(|e| format!("could not run the land check: {e}"))?;
     read_res.map_err(|e| format!("could not run the land check: {e}"))?;
 
+    if let Some(parent) = output_log.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "could not write the land check output to {}: {e}",
+                output_log.display()
+            )
+        })?;
+    }
+    std::fs::write(&output_log, &output_bytes).map_err(|e| {
+        format!(
+            "could not write the land check output to {}: {e}",
+            output_log.display()
+        )
+    })?;
+
     let exit_code = status.code();
     let passed = exit_code == Some(0);
     let output_tail = tail_utf8(&output_bytes, CHECK_OUTPUT_TAIL_BYTES);
@@ -218,6 +243,7 @@ fn execute_check(wt_path: &Path, expanded: &str) -> Result<CheckReport, String> 
         passed,
         exit_code,
         output_tail,
+        output_log,
     })
 }
 
@@ -482,7 +508,8 @@ pub fn land_request(
             None => "signal".to_string(),
         };
         return Err(format!(
-            "the landing check failed (exit {code}): {expanded}\n{}",
+            "the landing check failed (exit {code}): {expanded}\nfull output: {}\n{}",
+            report.output_log.display(),
             report.output_tail
         ));
     }
