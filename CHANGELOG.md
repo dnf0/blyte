@@ -1,3 +1,9 @@
+## v0.84.0 (2026-11-30)
+
+### Feat
+
+- **surface**: track running blyte version and support graceful live reload (#499)
+
 ## v0.83.1 (2026-11-30)
 
 ### Fix
