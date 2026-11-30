@@ -875,10 +875,28 @@
     }
 
     #conversation {
+      position: relative;
       flex: 1;
       min-height: 0;
       display: flex;
       flex-direction: column;
+    }
+
+    .copy-indicator {
+      position: absolute;
+      top: 10px;
+      right: 16px;
+      z-index: 10;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--color-line);
+      background: var(--color-card);
+      color: var(--color-strong);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+      pointer-events: none;
     }
 
     #conversation.drop-active {
@@ -3193,6 +3211,7 @@
         </div>
 
         <div id="conversation">
+          <div id="copy-indicator" class="copy-indicator" role="status" aria-live="polite" hidden>Copied</div>
           <div id="conversation-thread" class="thread"></div>
           <div id="attached-reports" class="attached-reports" hidden></div>
           <div id="composer-error" class="inline-error composer-error" hidden></div>
@@ -4310,6 +4329,104 @@
           }
         }).catch(() => {});
       }
+    }
+
+    let copyIndicatorTimer = null;
+
+    function isEditableNode(node) {
+      let cur = node;
+      while (cur) {
+        const tag = typeof cur.tagName === "string" ? cur.tagName.toUpperCase() : "";
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+          return true;
+        }
+        if (cur.isContentEditable) {
+          return true;
+        }
+        if (cur.id === "conversation-form" || cur.id === "conversation-input") {
+          return true;
+        }
+        if (typeof cur.closest === "function") {
+          if (cur.closest("input, textarea, select, [contenteditable], #conversation-form")) {
+            return true;
+          }
+        }
+        cur = cur.parentNode || cur.parentElement || null;
+      }
+      return false;
+    }
+
+    function nodeInsideContainer(node, container) {
+      if (!node || !container) return false;
+      if (node === container) return true;
+      if (typeof container.contains === "function") {
+        try {
+          if (container.contains(node)) return true;
+        } catch (_) {}
+      }
+      let cur = node.parentNode || node.parentElement || null;
+      while (cur) {
+        if (cur === container) return true;
+        cur = cur.parentNode || cur.parentElement || null;
+      }
+      return false;
+    }
+
+    function showCopyIndicator() {
+      const el = document.getElementById("copy-indicator");
+      if (!el) return;
+      el.textContent = "Copied";
+      el.hidden = false;
+      if (copyIndicatorTimer !== null) {
+        clearTimeout(copyIndicatorTimer);
+      }
+      copyIndicatorTimer = setTimeout(() => {
+        el.hidden = true;
+        copyIndicatorTimer = null;
+      }, 1400);
+    }
+
+    function handleChatSelectionCopy(e) {
+      if (e && e.target && isEditableNode(e.target)) return;
+      const thread = document.getElementById("conversation-thread");
+      if (!thread) return;
+      const sel =
+        typeof window !== "undefined" && typeof window.getSelection === "function"
+          ? window.getSelection()
+          : typeof document !== "undefined" && typeof document.getSelection === "function"
+            ? document.getSelection()
+            : null;
+      if (!sel || sel.isCollapsed) return;
+      const text = typeof sel.toString === "function" ? sel.toString() : "";
+      if (!text || !text.trim()) return;
+      const anchor = sel.anchorNode || null;
+      const focus = sel.focusNode || null;
+      if (anchor && isEditableNode(anchor)) return;
+      if (focus && isEditableNode(focus)) return;
+      if (anchor && focus) {
+        if (!nodeInsideContainer(anchor, thread) || !nodeInsideContainer(focus, thread)) return;
+      } else if (anchor) {
+        if (!nodeInsideContainer(anchor, thread)) return;
+      } else if (!e || !e.target || !nodeInsideContainer(e.target, thread)) {
+        return;
+      }
+      if (
+        typeof navigator === "undefined" ||
+        !navigator.clipboard ||
+        typeof navigator.clipboard.writeText !== "function"
+      ) {
+        return;
+      }
+      try {
+        const result = navigator.clipboard.writeText(text);
+        if (result && typeof result.then === "function") {
+          result.then(() => {
+            showCopyIndicator();
+          }).catch(() => {});
+        } else {
+          showCopyIndicator();
+        }
+      } catch (_) {}
     }
 
     function renderSurfaceList(container, surfaces, stopped, folders) {
@@ -8717,6 +8834,7 @@
           e.preventDefault();
           uploadAttachmentFiles(files);
         });
+        document.addEventListener("mouseup", handleChatSelectionCopy);
       }
 
       document.getElementById("conversation-thread").addEventListener("click", (e) => {

@@ -4915,3 +4915,218 @@ fn activity_summary_keeps_its_height_in_a_full_thread() {
         "the summary hides its overflow, so it must not shrink in the thread column: {rule}"
     );
 }
+
+#[test]
+fn chat_selection_auto_copies_on_mouseup_and_skips_empty_or_editable_selections() {
+    let html = load_surface_html();
+    assert!(
+        html.contains("id=\"copy-indicator\""),
+        "surface page must include #copy-indicator"
+    );
+
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  const elements = {};
+  const docListeners = new Map();
+
+  function makeNode(id, tagName, parentNode) {
+    const classes = new Set();
+    const attrs = new Map();
+    const el = {
+      id,
+      tagName: tagName || "DIV",
+      parentNode: parentNode || null,
+      textContent: "",
+      innerHTML: "",
+      value: "",
+      hidden: id === "copy-indicator",
+      disabled: false,
+      dataset: {},
+      style: {},
+      children: [],
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === el) return true;
+          cur = cur.parentNode || cur.parentElement || null;
+        }
+        return false;
+      },
+      closest(sel) {
+        let cur = el;
+        while (cur) {
+          const t = (cur.tagName || "").toLowerCase();
+          if (sel.includes("textarea") && t === "textarea") return cur;
+          if (sel.includes("input") && t === "input") return cur;
+          if (sel.includes("#conversation-form") && cur.id === "conversation-form") return cur;
+          if (sel.includes("[contenteditable]") && cur.isContentEditable) return cur;
+          cur = cur.parentNode || null;
+        }
+        return null;
+      },
+      classList: {
+        toggle(name, force) {
+          if (force) classes.add(name);
+          else classes.delete(name);
+        },
+        add(name) { classes.add(name); },
+        remove(name) { classes.delete(name); },
+        contains(name) { return classes.has(name); },
+      },
+      setAttribute(name, val) { attrs.set(name, String(val)); },
+      getAttribute(name) { return attrs.has(name) ? attrs.get(name) : null; },
+      removeAttribute(name) { attrs.delete(name); },
+      addEventListener() {},
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    };
+    return el;
+  }
+
+  let currentSelection = null;
+  global.window = {
+    innerHeight: 900,
+    addEventListener() {},
+    getSelection() { return currentSelection; },
+  };
+  global.document = {
+    getElementById(id) {
+      if (!elements[id]) {
+        const tag = id === "conversation-input" ? "TEXTAREA" : id === "conversation-form" ? "FORM" : "DIV";
+        elements[id] = makeNode(id, tag, null);
+      }
+      return elements[id];
+    },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+
+  const copied = [];
+  let shouldReject = false;
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      clipboard: {
+        writeText(text) {
+          if (shouldReject) {
+            return Promise.reject(new Error("clipboard denied"));
+          }
+          copied.push(text);
+          return Promise.resolve();
+        },
+      },
+    },
+  });
+
+  bindEvents();
+
+  const handlers = docListeners.get("mouseup") || [];
+  assert.ok(handlers.length > 0, "expected mouseup handler on document");
+  const fireMouseup = (target) => {
+    for (const fn of handlers) fn({ target });
+  };
+
+  const thread = document.getElementById("conversation-thread");
+  const msgNode = makeNode("msg-1", "P", thread);
+  const textNode = { nodeType: 3, parentNode: msgNode };
+  const indicator = document.getElementById("copy-indicator");
+
+  currentSelection = {
+    isCollapsed: false,
+    anchorNode: textNode,
+    focusNode: textNode,
+    toString() { return "selected transcript line"; },
+  };
+  fireMouseup(msgNode);
+  await new Promise(r => setTimeout(r, 0));
+  assert.deepStrictEqual(copied, ["selected transcript line"]);
+  assert.strictEqual(indicator.hidden, false);
+  assert.strictEqual(indicator.textContent, "Copied");
+
+  indicator.hidden = true;
+  currentSelection = {
+    isCollapsed: true,
+    anchorNode: textNode,
+    focusNode: textNode,
+    toString() { return ""; },
+  };
+  fireMouseup(msgNode);
+  await new Promise(r => setTimeout(r, 0));
+  assert.deepStrictEqual(copied, ["selected transcript line"]);
+  assert.strictEqual(indicator.hidden, true);
+
+  currentSelection = {
+    isCollapsed: false,
+    anchorNode: textNode,
+    focusNode: textNode,
+    toString() { return "   "; },
+  };
+  fireMouseup(msgNode);
+  await new Promise(r => setTimeout(r, 0));
+  assert.deepStrictEqual(copied, ["selected transcript line"]);
+  assert.strictEqual(indicator.hidden, true);
+
+  const form = document.getElementById("conversation-form");
+  const textarea = document.getElementById("conversation-input");
+  textarea.parentNode = form;
+  currentSelection = {
+    isCollapsed: false,
+    anchorNode: textarea,
+    focusNode: textarea,
+    toString() { return "draft composer text"; },
+  };
+  fireMouseup(textarea);
+  await new Promise(r => setTimeout(r, 0));
+  assert.deepStrictEqual(copied, ["selected transcript line"]);
+  assert.strictEqual(indicator.hidden, true);
+
+  const inlineInput = makeNode("inline-input", "INPUT", thread);
+  currentSelection = {
+    isCollapsed: false,
+    anchorNode: inlineInput,
+    focusNode: inlineInput,
+    toString() { return "input text"; },
+  };
+  fireMouseup(inlineInput);
+  await new Promise(r => setTimeout(r, 0));
+  assert.deepStrictEqual(copied, ["selected transcript line"]);
+  assert.strictEqual(indicator.hidden, true);
+
+  shouldReject = true;
+  let unhandled = false;
+  process.on("unhandledRejection", () => { unhandled = true; });
+  currentSelection = {
+    isCollapsed: false,
+    anchorNode: textNode,
+    focusNode: textNode,
+    toString() { return "rejected copy"; },
+  };
+  fireMouseup(msgNode);
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(unhandled, false);
+  assert.strictEqual(indicator.hidden, true);
+
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {},
+  });
+  fireMouseup(msgNode);
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(indicator.hidden, true);
+
+  if (copyIndicatorTimer !== null) {
+    clearTimeout(copyIndicatorTimer);
+  }
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
