@@ -1,3 +1,9 @@
+## v0.85.0 (2026-11-30)
+
+### Feat
+
+- **surface**: detach surfaces by default with pre-launch picker and blyte stop (#501)
+
 ## v0.84.0 (2026-11-30)
 
 ### Feat
