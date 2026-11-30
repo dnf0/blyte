@@ -232,6 +232,7 @@ fn stopped_record(id: &str, name: &str, started_at: u64) -> SurfaceRecord {
         port: 0,
         started_at,
         session_id: format!("sess-{id}"),
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
     }
 }
 
@@ -358,6 +359,7 @@ fn running_surface_is_left_out() {
             port: server.port,
             started_at: 1_700_001_000,
             session_id: format!("sess-{running_id}"),
+            runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
         },
     )
     .unwrap();
@@ -674,6 +676,7 @@ fn surfaces_without_stopped_prints_unchanged_output_for_same_state() {
         started_at: 1_700_001_000,
         doing: "working on tests".to_string(),
         state: SurfaceState::Working,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
     };
     let reg_dir = state.path().join("surfaces");
     write_entry(&reg_dir, &live_entry).unwrap();
@@ -724,6 +727,7 @@ fn non_git_folder_lists_stopped_surfaces_the_same_way() {
             port: server.port,
             started_at: 1_700_002_000,
             session_id: format!("sess-{live_id}"),
+            runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
         },
     )
     .unwrap();

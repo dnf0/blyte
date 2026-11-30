@@ -255,10 +255,21 @@ fn format_surface_state(entry: &RegistryEntry) -> String {
     }
 }
 
+fn format_surface_version(entry: &RegistryEntry) -> String {
+    match entry.runtime.is_stale() {
+        Ok(false) => entry.runtime.version.clone(),
+        Ok(true) => format!("{} (stale)", entry.runtime.version),
+        Err(err) => format!("{} (stale unknown: {err})", entry.runtime.version),
+    }
+}
+
 #[derive(serde::Serialize)]
 struct SurfaceJsonEntry<'a> {
     #[serde(flatten)]
     entry: &'a RegistryEntry,
+    stale: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stale_error: Option<String>,
     runs_working: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     runs_error: Option<String>,
@@ -269,7 +280,7 @@ pub fn format_surfaces_table(entries: &[RegistryEntry], current_id: Option<&str>
         return "no surfaces are running\n".to_string();
     }
 
-    let rows: Vec<(String, String, &str, String, &str)> = entries
+    let rows: Vec<(String, String, &str, String, String, &str)> = entries
         .iter()
         .map(|entry| {
             let name = if current_id == Some(entry.id.as_str()) {
@@ -281,6 +292,7 @@ pub fn format_surfaces_table(entries: &[RegistryEntry], current_id: Option<&str>
                 name,
                 repository_name(&entry.root),
                 entry.branch.as_deref().unwrap_or("-"),
+                format_surface_version(entry),
                 format_surface_state(entry),
                 entry.doing.as_str(),
             )
@@ -305,9 +317,15 @@ pub fn format_surfaces_table(entries: &[RegistryEntry], current_id: Option<&str>
         .max()
         .unwrap_or(0)
         .max("BRANCH".len());
-    let state_w = rows
+    let version_w = rows
         .iter()
         .map(|row| row.3.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("VERSION".len());
+    let state_w = rows
+        .iter()
+        .map(|row| row.4.chars().count())
         .max()
         .unwrap_or(0)
         .max("STATE".len());
@@ -315,13 +333,13 @@ pub fn format_surfaces_table(entries: &[RegistryEntry], current_id: Option<&str>
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{:<name_w$}  {:<repo_w$}  {:<branch_w$}  {:<state_w$}  DOING",
-        "NAME", "REPOSITORY", "BRANCH", "STATE"
+        "{:<name_w$}  {:<repo_w$}  {:<branch_w$}  {:<version_w$}  {:<state_w$}  DOING",
+        "NAME", "REPOSITORY", "BRANCH", "VERSION", "STATE"
     );
-    for (name, repo, branch, state, doing) in rows {
+    for (name, repo, branch, version, state, doing) in rows {
         let _ = writeln!(
             out,
-            "{name:<name_w$}  {repo:<repo_w$}  {branch:<branch_w$}  {state:<state_w$}  {doing}"
+            "{name:<name_w$}  {repo:<repo_w$}  {branch:<branch_w$}  {version:<version_w$}  {state:<state_w$}  {doing}"
         );
     }
     out
@@ -341,17 +359,22 @@ pub fn run_surfaces(dir: &Path, json: bool, out: &mut dyn Write, err: &mut dyn W
         let payload: Vec<SurfaceJsonEntry<'_>> = listing
             .entries
             .iter()
-            .map(|entry| match count_running_runs(&entry.root) {
-                Ok(count) => SurfaceJsonEntry {
+            .map(|entry| {
+                let (stale, stale_error) = match entry.runtime.is_stale() {
+                    Ok(stale) => (Some(stale), None),
+                    Err(stale_err) => (None, Some(stale_err)),
+                };
+                let (runs_working, runs_error) = match count_running_runs(&entry.root) {
+                    Ok(count) => (Some(count), None),
+                    Err(runs_err) => (None, Some(runs_err)),
+                };
+                SurfaceJsonEntry {
                     entry,
-                    runs_working: Some(count),
-                    runs_error: None,
-                },
-                Err(runs_err) => SurfaceJsonEntry {
-                    entry,
-                    runs_working: None,
-                    runs_error: Some(runs_err),
-                },
+                    stale,
+                    stale_error,
+                    runs_working,
+                    runs_error,
+                }
             })
             .collect();
         match serde_json::to_string_pretty(&payload) {
@@ -543,6 +566,10 @@ pub fn surfaces_payload(
                 Ok(url) => (Some(url), None),
                 Err(err) => (None, Some(err)),
             };
+            let (stale, stale_error) = match entry.runtime.is_stale() {
+                Ok(stale) => (Some(stale), None),
+                Err(err) => (None, Some(err)),
+            };
             serde_json::json!({
                 "id": entry.id,
                 "name": entry.name,
@@ -550,6 +577,10 @@ pub fn surfaces_payload(
                 "branch": entry.branch,
                 "doing": entry.doing,
                 "state": entry.state,
+                "version": entry.runtime.version,
+                "boot_id": entry.runtime.boot_id,
+                "stale": stale,
+                "stale_error": stale_error,
                 "current": entry.id == current_id,
                 "url": url,
                 "error": error,

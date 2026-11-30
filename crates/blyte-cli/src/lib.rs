@@ -56,6 +56,7 @@ pub mod surface_dir;
 pub mod surface_notify;
 pub mod surface_registry;
 pub mod surface_start;
+pub mod surface_version;
 pub mod surfaces_cmd;
 pub mod task_runner;
 pub mod tell;

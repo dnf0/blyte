@@ -103,6 +103,7 @@ pub struct Surface {
     pub session: Session,
     pub session_id: String,
     pub started_at: u64,
+    pub runtime: crate::surface_version::SurfaceRuntimeInfo,
     pub days: u64,
     pub token: String,
     pub message_credential: String,
@@ -290,6 +291,10 @@ fn session_response(surface: &Surface) -> Response {
         Ok(v) => v,
         Err(e) => return json_error(500, e),
     };
+    let stale = match surface.runtime.is_stale() {
+        Ok(v) => v,
+        Err(e) => return json_error(500, e),
+    };
     Response::json(
         200,
         &serde_json::json!({
@@ -298,6 +303,9 @@ fn session_response(surface: &Surface) -> Response {
             "repo": surface.repo,
             "repository": repository,
             "started_at": surface.started_at,
+            "version": surface.runtime.version,
+            "boot_id": surface.runtime.boot_id,
+            "stale": stale,
             "model": info.model,
             "effort": info.effort,
             "effort_supported": info.effort_supported,
@@ -2557,6 +2565,14 @@ where
             return 1;
         }
     };
+    let runtime = match crate::surface_version::SurfaceRuntimeInfo::current() {
+        Ok(info) => info,
+        Err(e) => {
+            let _ = writeln!(err, "blyte: {e}");
+            let _ = err.flush();
+            return 1;
+        }
+    };
     let record = SurfaceRecord {
         id: surface_id.clone(),
         name: surface_name.clone(),
@@ -2564,6 +2580,7 @@ where
         port: actual_port,
         session_id: session_id.clone(),
         started_at,
+        runtime: runtime.clone(),
     };
     if let Err(e) = crate::surface_dir::write_record_in(&surface_record_dir, &record) {
         let _ = writeln!(err, "blyte: {e}");
@@ -2580,6 +2597,7 @@ where
         started_at,
         doing: "idle".to_string(),
         state: crate::surface_registry::SurfaceState::Idle,
+        runtime: runtime.clone(),
     };
     if let Err(e) = crate::surface_registry::write_entry(&registry_dir, &registry_entry) {
         let _ = writeln!(err, "blyte: {e}");
@@ -2659,6 +2677,7 @@ where
         session,
         session_id,
         started_at,
+        runtime,
         days: args.days,
         token,
         message_credential,

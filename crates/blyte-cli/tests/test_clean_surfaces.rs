@@ -360,6 +360,7 @@ fn stopped_surface_older_than_threshold_and_token_are_removed() {
         port: unused_port(),
         session_id: "sess-15d".to_string(),
         started_at: NOW_SECS - DAY_SECS,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
     };
     let sdir = surface_dir::surface_dir(repo.path(), id);
     surface_dir::write_record_in(&sdir, &record).expect("write record");
@@ -395,6 +396,7 @@ fn stopped_surface_younger_than_threshold_is_kept_with_token() {
         port: unused_port(),
         session_id: "sess-13d".to_string(),
         started_at: NOW_SECS - 13 * DAY_SECS,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
     };
     let sdir = surface_dir::surface_dir(repo.path(), id);
     surface_dir::write_record_in(&sdir, &record).expect("write record");
@@ -428,6 +430,7 @@ fn stopped_surface_with_old_record_and_newer_file_is_kept() {
         port: unused_port(),
         session_id: "sess-mixed".to_string(),
         started_at: NOW_SECS - 20 * DAY_SECS,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
     };
     let sdir = surface_dir::surface_dir(repo.path(), id);
     surface_dir::write_record_in(&sdir, &record).expect("write record");
@@ -466,6 +469,7 @@ fn running_surface_with_old_files_is_kept() {
         port,
         session_id: "sess-live".to_string(),
         started_at: NOW_SECS - 15 * DAY_SECS,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
     };
     let sdir = surface_dir::surface_dir(repo.path(), id);
     surface_dir::write_record_in(&sdir, &record).expect("write record");
@@ -633,6 +637,7 @@ fn cli_blyte_clean_dry_run_leaves_stopped_surface_intact() {
         port: unused_port(),
         session_id: "sess-cli-dry".to_string(),
         started_at: old_ts,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
     };
     let sdir = surface_dir::surface_dir(repo.path(), id);
     surface_dir::write_record_in(&sdir, &record).expect("write record");

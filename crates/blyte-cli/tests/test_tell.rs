@@ -279,6 +279,7 @@ fn tell_a_stale_entry_is_an_error() {
         started_at: 1_700_000_000,
         doing: "idle".to_string(),
         state: SurfaceState::Idle,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
     };
     write_entry(&reg_dir, &entry).unwrap();
     assert!(entry_path(&reg_dir, stale_id).exists());

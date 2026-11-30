@@ -6,6 +6,7 @@ use blyte_agent::sandbox::validate_surface_id;
 use serde::{Deserialize, Serialize};
 
 use crate::surface_dir::{probe, validate_surface_name, Liveness};
+use crate::surface_version::SurfaceRuntimeInfo;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -49,6 +50,8 @@ pub struct RegistryEntry {
     pub started_at: u64,
     pub doing: String,
     pub state: SurfaceState,
+    #[serde(flatten)]
+    pub runtime: SurfaceRuntimeInfo,
 }
 
 pub fn state_dir() -> Result<PathBuf, String> {
@@ -69,6 +72,7 @@ pub fn entry_path(dir: &Path, id: &str) -> PathBuf {
 pub fn write_entry(dir: &Path, entry: &RegistryEntry) -> Result<(), String> {
     validate_surface_id(&entry.id)?;
     validate_surface_name(&entry.name)?;
+    entry.runtime.validate()?;
     std::fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
     let dest = entry_path(dir, &entry.id);
     let mut json = serde_json::to_string_pretty(entry)
@@ -193,6 +197,10 @@ pub fn read_entries(dir: &Path) -> Result<RegistryEntries, String> {
                 path,
                 reason: format!("has id {}, expected {stem}", entry.id),
             });
+            continue;
+        }
+        if let Err(reason) = entry.runtime.validate() {
+            unreadable.push(UnreadableRecord { path, reason });
             continue;
         }
         entries.push(entry);

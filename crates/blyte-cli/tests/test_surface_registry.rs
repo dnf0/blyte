@@ -84,6 +84,7 @@ fn sample_entry(id: &str, name: &str, port: u16, started_at: u64) -> RegistryEnt
         started_at,
         doing: "idle".to_string(),
         state: SurfaceState::Idle,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
     }
 }
 

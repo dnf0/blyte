@@ -327,6 +327,7 @@ fn make_surface(
         session,
         session_id: "sess-1".to_string(),
         started_at: 1700000000,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
         days: 7,
         token: "surface-secret-token".to_string(),
         message_credential: "peer-msg-credential".to_string(),

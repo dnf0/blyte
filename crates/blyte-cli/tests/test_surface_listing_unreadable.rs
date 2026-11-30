@@ -79,6 +79,7 @@ fn make_entry(id: &str, name: &str, root: &str, port: u16) -> RegistryEntry {
         started_at: 100,
         doing: "idle".to_string(),
         state: SurfaceState::Idle,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
     }
 }
 
