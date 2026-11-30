@@ -17,6 +17,7 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 pub enum Readiness {
     Ready,
     Waiting { reasons: Vec<String> },
+    Redone,
 }
 
 pub trait Publisher: Send + Sync {
@@ -175,6 +176,7 @@ pub struct RequestStatus {
     pub suggested_title: Option<String>,
     pub suggested_body: Option<String>,
     pub pushed: bool,
+    pub landed: bool,
     pub pull_request_url: Option<String>,
     pub started_by: Option<String>,
 }
@@ -474,9 +476,7 @@ pub fn request_readiness(root: &Path, request: &str) -> Result<Readiness, String
     }
 
     if active_runs.is_empty() {
-        return Ok(Readiness::Waiting {
-            reasons: vec!["every run was redone".to_string()],
-        });
+        return Ok(Readiness::Redone);
     }
 
     let left_out_refs: BTreeSet<&str> = left_out_ids.iter().map(String::as_str).collect();
@@ -1098,8 +1098,15 @@ pub fn maybe_combine(surface: &Surface, request: &str) -> Result<bool, String> {
         return Ok(false);
     }
     match request_readiness(&surface.root, request)? {
-        Readiness::Waiting { .. } => return Ok(false),
+        Readiness::Waiting { .. } | Readiness::Redone => return Ok(false),
         Readiness::Ready => {}
+    }
+
+    if load_published_record(&surface.root, request)?
+        .landed_head
+        .is_some()
+    {
+        return Ok(false);
     }
 
     if let Some(rec) = load_combine_record(&surface.root, request)? {
@@ -1442,13 +1449,14 @@ fn build_request_status(
         .collect();
     let left_out = left_out_res.as_ref().ok().cloned().unwrap_or_default();
 
-    let (pushed, pull_request_url) = match (&published_res, &record_res) {
+    let (pushed, landed, pull_request_url) = match (&published_res, &record_res) {
         (Ok(p), Ok(Some(rec))) => (
             rec.state == CombineState::Combined && is_record_pushed(p, rec),
+            p.landed_head.is_some(),
             p.pull_request_url.clone(),
         ),
-        (Ok(p), _) => (false, p.pull_request_url.clone()),
-        (Err(_), _) => (false, None),
+        (Ok(p), _) => (false, p.landed_head.is_some(), p.pull_request_url.clone()),
+        (Err(_), _) => (false, false, None),
     };
 
     let mut status = RequestStatus {
@@ -1469,6 +1477,7 @@ fn build_request_status(
         suggested_title: None,
         suggested_body: None,
         pushed,
+        landed,
         pull_request_url,
         started_by,
     };
@@ -1487,11 +1496,14 @@ fn build_request_status(
         return status;
     }
 
-    if let Err(e) = published_res {
-        status.state = "error".to_string();
-        status.error = Some(e);
-        return status;
-    }
+    let published = match published_res {
+        Ok(p) => p,
+        Err(e) => {
+            status.state = "error".to_string();
+            status.error = Some(e);
+            return status;
+        }
+    };
 
     let attempt = match attempt_res {
         Ok(a) => a,
@@ -1511,10 +1523,25 @@ fn build_request_status(
         }
     };
 
+    if published.landed_head.is_some() {
+        status.state = "landed".to_string();
+        if let Some(ref rec) = record {
+            populate_record_metadata(&surface.root, rec, &mut status);
+        }
+        return status;
+    }
+
     match request_readiness(&surface.root, &request) {
         Err(e) => {
             status.state = "error".to_string();
             status.error = Some(e);
+            status
+        }
+        Ok(Readiness::Redone) => {
+            status.state = "redone".to_string();
+            if let Some(ref rec) = record {
+                populate_record_metadata(&surface.root, rec, &mut status);
+            }
             status
         }
         Ok(Readiness::Waiting { reasons }) => {
@@ -1649,6 +1676,11 @@ pub fn push_request(surface: &Surface, request: &str) -> Result<(), RequestActio
 
     let mut published =
         load_published_record(&surface.root, request).map_err(RequestActionError::Internal)?;
+    if published.landed_head.is_some() {
+        return Err(RequestActionError::Conflict(format!(
+            "request {request} is already landed"
+        )));
+    }
 
     match surface.publisher.push_branch(&surface.root, &record.branch) {
         Ok(()) => {
@@ -1717,6 +1749,11 @@ pub fn open_request_pull_request(
 
     let mut published =
         load_published_record(&surface.root, request).map_err(RequestActionError::Internal)?;
+    if published.landed_head.is_some() {
+        return Err(RequestActionError::Conflict(format!(
+            "request {request} is already landed"
+        )));
+    }
     if !is_record_pushed(&published, &record) {
         return Err(RequestActionError::Conflict(format!(
             "branch {} must be pushed before opening a pull request",

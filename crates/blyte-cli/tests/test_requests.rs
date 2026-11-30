@@ -15,8 +15,8 @@ use blyte_cli::repl::ReplConfig;
 use blyte_cli::requests::{
     format_combined_message, list_requests, load_attempt_record, load_published_record,
     maybe_combine, open_request_pull_request, push_request, request_readiness,
-    write_attempt_record, AttemptRecord, AttemptResult, Publisher, Readiness, RealPublisher,
-    RequestActionError, RequestsState,
+    write_attempt_record, write_published_record, AttemptRecord, AttemptResult, Publisher,
+    Readiness, RealPublisher, RequestActionError, RequestsState,
 };
 use blyte_cli::serve::{generate_token, route, run_with_hooks, Surface, TOKEN_HEADER};
 use blyte_cli::session::{EntryBody, PromptRunner, Session};
@@ -516,7 +516,7 @@ fn readiness_cases() {
         Readiness::Waiting { reasons } => {
             assert!(reasons.iter().any(|r| r.contains("flagged")), "{reasons:?}");
         }
-        Readiness::Ready => panic!("expected waiting for flagged run"),
+        Readiness::Ready | Readiness::Redone => panic!("expected waiting for flagged run"),
     }
 
     record_verdict(root, "T3", ReviewVerdict::Accepted, "ok", 200).unwrap();
@@ -533,7 +533,7 @@ fn readiness_cases() {
         Readiness::Waiting { reasons } => {
             assert!(reasons.iter().any(|r| r.contains("hold")), "{reasons:?}");
         }
-        Readiness::Ready => panic!("expected waiting for held run"),
+        Readiness::Ready | Readiness::Redone => panic!("expected waiting for held run"),
     }
 
     write_start_file(root, "T5", Some("req-gate"), &base, 105, false);
@@ -546,7 +546,7 @@ fn readiness_cases() {
                 "{reasons:?}"
             );
         }
-        Readiness::Ready => panic!("expected waiting for gate_failed run"),
+        Readiness::Ready | Readiness::Redone => panic!("expected waiting for gate_failed run"),
     }
 
     write_start_file(root, "T6", Some("req-nochecks"), &base, 106, false);
@@ -558,7 +558,9 @@ fn readiness_cases() {
                 "{reasons:?}"
             );
         }
-        Readiness::Ready => panic!("expected waiting for run without checks file"),
+        Readiness::Ready | Readiness::Redone => {
+            panic!("expected waiting for run without checks file")
+        }
     }
 
     write_start_file(root, "T7", Some("req-broken"), &base, 107, false);
@@ -572,9 +574,7 @@ fn readiness_cases() {
     record_verdict(root, "T8", ReviewVerdict::Redone, "redo", 200).unwrap();
     assert_eq!(
         request_readiness(root, "req-redone").unwrap(),
-        Readiness::Waiting {
-            reasons: vec!["every run was redone".to_string()],
-        }
+        Readiness::Redone
     );
 
     write_start_file(root, "T9", Some("req-redone"), &base, 109, false);
@@ -1642,7 +1642,7 @@ fn run_based_on_left_out_run_is_readiness_and_api_error() {
 }
 
 #[test]
-fn every_run_redone_is_waiting_in_readiness_and_api() {
+fn every_run_redone_is_redone_in_readiness_and_api() {
     let (repo, base) = init_repo_with_gate("true");
     let root = repo.path();
     let now = now_secs();
@@ -1664,9 +1664,7 @@ fn every_run_redone_is_waiting_in_readiness_and_api() {
 
     assert_eq!(
         request_readiness(root, "req-all-redone").unwrap(),
-        Readiness::Waiting {
-            reasons: vec!["every run was redone".to_string()],
-        }
+        Readiness::Redone
     );
 
     let (surface, _prompts) = make_surface(root.to_path_buf(), Arc::new(RealPublisher));
@@ -1675,8 +1673,9 @@ fn every_run_redone_is_waiting_in_readiness_and_api() {
     let reqs = parse_json(&route(&surface, &get(&surface, "/api/requests"), now + 4));
     let item = &reqs.as_array().unwrap()[0];
     assert_eq!(item["request"], "req-all-redone");
-    assert_eq!(item["state"], "waiting");
-    assert_eq!(item["waiting_reasons"], json!(["every run was redone"]));
+    assert_eq!(item["state"], "redone");
+    assert_eq!(item["landed"], false);
+    assert_eq!(item["waiting_reasons"], json!([]));
     assert_eq!(item["runs"], json!(["AR1", "AR2"]));
     assert_eq!(item["left_out"], json!(["AR1", "AR2"]));
 }
@@ -3098,4 +3097,56 @@ fn unreported_combined_attempt_retries_notification_without_recombining() {
             .unwrap()
             .reported
     );
+}
+
+#[test]
+fn landed_request_shows_landed_in_api_and_rejects_publish_actions() {
+    let (repo, base) = init_repo_with_gate("true");
+    let root = repo.path();
+    let now = now_secs();
+
+    create_run_branch(root, "LD1", &base, "landed.txt", "landed\n", "feat: landed");
+    write_start_file(root, "LD1", Some("req-landed"), &base, now, false);
+    write_summary(root, "LD1", "verified", Some("wip/LD1"));
+    write_checks(root, "LD1", &[]);
+
+    let pr_url = "https://github.com/example/repo/pull/42";
+    let (surface, _prompts) = make_surface(root.to_path_buf(), FakePublisher::ok(pr_url));
+    assert!(maybe_combine(&surface, "req-landed").unwrap());
+    surface.requests.wait_for_idle("req-landed");
+
+    push_request(&surface, "req-landed").unwrap();
+    open_request_pull_request(&surface, "req-landed", "feat: landed", "body").unwrap();
+
+    let mut published = load_published_record(root, "req-landed").unwrap();
+    assert!(published.landed_head.is_none());
+    published.landed_head = published.pushed_commit.clone();
+    write_published_record(root, "req-landed", &published).unwrap();
+
+    let reqs = parse_json(&route(&surface, &get(&surface, "/api/requests"), now + 1));
+    let item = &reqs.as_array().unwrap()[0];
+    assert_eq!(item["request"], "req-landed");
+    assert_eq!(item["state"], "landed");
+    assert_eq!(item["landed"], true);
+    assert_eq!(item["pushed"], true);
+    assert_eq!(item["pull_request_url"], pr_url);
+    assert_eq!(item["branch"], "blyte/req-landed");
+    assert_eq!(item["commits"].as_array().unwrap().len(), 1);
+    assert!(!maybe_combine(&surface, "req-landed").unwrap());
+
+    assert!(matches!(
+        push_request(&surface, "req-landed"),
+        Err(RequestActionError::Conflict(_))
+    ));
+    assert!(matches!(
+        open_request_pull_request(&surface, "req-landed", "title", "body"),
+        Err(RequestActionError::Conflict(_))
+    ));
+
+    git(root, &["branch", "-D", "wip/LD1"]);
+    let reqs_after_cleanup = parse_json(&route(&surface, &get(&surface, "/api/requests"), now + 2));
+    let item_after_cleanup = &reqs_after_cleanup.as_array().unwrap()[0];
+    assert_eq!(item_after_cleanup["state"], "landed");
+    assert_eq!(item_after_cleanup["landed"], true);
+    assert_eq!(item_after_cleanup["pull_request_url"], pr_url);
 }
