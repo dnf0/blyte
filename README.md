@@ -106,16 +106,8 @@ Claude Code's status line and auto-compact window unless skipped (`--no-statusli
 `--no-autocompact`). Pass `--project` to install into the current repository, `--no-default` to
 install the skill without making blyte the default, and run `blyte skill uninstall` to remove it.
 
-This is the use the older measurements cover, all on Gemini 3.8 Flash:
-
-| | |
-|---|---|
-| **0.53×** the time, **0.64×** the cost | medians against agy (Google's Antigravity CLI) as the implementer on the same paired tasks (63 timed, 65 costed), same model and commit, both driven by Claude |
-| **19 / 27** FrontierHarness tasks | blyte on its own with no plan, one run; the best published Kimi K3 configuration passed 17 / 27 |
-| **About a third** the frontier spend | Claude planning and reviewing with blyte implementing, against Claude doing the same work itself, in a first check on two tasks |
-
-The agy comparison ended in September 2026 and none of these used the surface. Method, costs in USD
-and caveats: [docs/evidence.md](docs/evidence.md).
+Earlier measurements of this use, from September 2026, are on the
+[evidence page](docs/evidence.md#paired-shadow-runs-against-agy).
 
 ## Providers
 
