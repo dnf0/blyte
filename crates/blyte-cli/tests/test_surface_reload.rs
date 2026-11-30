@@ -287,7 +287,7 @@ mod unix_e2e {
     fn spawn_surface(repo: &Path, home: &Path, state_dir: &Path) -> RunningSurface {
         let bin_path = PathBuf::from(env!("CARGO_BIN_EXE_blyte"));
         let mut child = Command::new(&bin_path)
-            .args(["--no-open", "--port", "0"])
+            .args(["--foreground", "--no-open", "--port", "0"])
             .current_dir(repo)
             .env("HOME", home)
             .env("XDG_CONFIG_HOME", home.join(".config"))

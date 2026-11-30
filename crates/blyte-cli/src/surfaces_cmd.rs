@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufRead, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,8 +15,11 @@ use crate::surface_registry::{
 const OPEN_CODE_TIMEOUT: Duration = Duration::from_secs(5);
 const RELOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 const RELOAD_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_OPEN_CODE_RESPONSE_BYTES: usize = 64 * 1024;
 const RUNS_WINDOW_DAYS: u64 = 14;
+const PICKER_MAX_STOPPED: usize = 5;
 
 /// A stopped surface belonging to a folder.
 ///
@@ -963,6 +966,393 @@ pub fn run_reload(
     } else {
         0
     }
+}
+
+pub fn request_stop(entry: &RegistryEntry, token: &str, force: bool) -> Result<(), String> {
+    let payload = if force { "{\"force\":true}" } else { "{}" };
+    let (status, resp_body) = http_json_request(
+        &entry.name,
+        entry.port,
+        "POST",
+        "/api/stop",
+        token,
+        Some(payload),
+        OPEN_CODE_TIMEOUT,
+    )?;
+    if status != 200 && status != 202 {
+        let detail = serde_json::from_str::<serde_json::Value>(&resp_body)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string));
+        return match detail {
+            Some(msg) if !msg.trim().is_empty() => Err(format!(
+                "surface {} failed to stop (HTTP {status}): {msg}",
+                entry.name
+            )),
+            _ => Err(format!(
+                "surface {} failed to stop (HTTP {status})",
+                entry.name
+            )),
+        };
+    }
+    let parsed: serde_json::Value = serde_json::from_str(&resp_body).map_err(|_| {
+        format!(
+            "surface {} gave an answer blyte does not understand",
+            entry.name
+        )
+    })?;
+    if parsed.get("stopping").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(format!(
+            "surface {} gave an answer blyte does not understand",
+            entry.name
+        ));
+    }
+    Ok(())
+}
+
+fn wait_for_surface_stopped(
+    dir: &Path,
+    entry: &RegistryEntry,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    let addr = SocketAddr::from(([127, 0, 0, 1], entry.port));
+    let reg_path = dir.join(format!("{}.json", entry.id));
+    while Instant::now() < deadline {
+        let port_closed = TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_err();
+        if port_closed && !reg_path.exists() {
+            return Ok(());
+        }
+        if port_closed {
+            std::thread::sleep(STOP_POLL_INTERVAL);
+            if !reg_path.exists() {
+                return Ok(());
+            }
+            let _ = crate::surface_registry::remove_entry(dir, &entry.id);
+            return Ok(());
+        }
+        std::thread::sleep(STOP_POLL_INTERVAL);
+    }
+    Err(format!(
+        "surface {} did not stop within {}s",
+        entry.name,
+        timeout.as_secs()
+    ))
+}
+
+pub fn stop_surface_entry(
+    dir: &Path,
+    entry: &RegistryEntry,
+    force: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let token = match read_surface_token(entry) {
+        Ok(token) => token,
+        Err(e) => {
+            let _ = writeln!(err, "blyte: {e}");
+            return 1;
+        }
+    };
+    if let Err(e) = request_stop(entry, &token, force) {
+        let _ = writeln!(err, "blyte: {e}");
+        return 1;
+    }
+    if let Err(e) = wait_for_surface_stopped(dir, entry, STOP_WAIT_TIMEOUT) {
+        let _ = writeln!(err, "blyte: {e}");
+        return 1;
+    }
+    let _ = writeln!(
+        out,
+        "blyte: stopped surface {} ({}); resume with: blyte --resume {}",
+        entry.name, entry.id, entry.name
+    );
+    0
+}
+
+pub fn run_stop(
+    dir: &Path,
+    cwd: &Path,
+    target: Option<&str>,
+    all: bool,
+    force: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let targets = match select_reload_targets(dir, cwd, target, all, err) {
+        Ok(targets) => targets,
+        Err(e) => {
+            let _ = writeln!(err, "blyte: {e}");
+            return 1;
+        }
+    };
+
+    if targets.is_empty() {
+        let _ = writeln!(out, "blyte: no surfaces are running");
+        return 0;
+    }
+
+    let mut had_error = false;
+    let mut pending: Vec<RegistryEntry> = Vec::new();
+    for entry in targets {
+        let token = match read_surface_token(&entry) {
+            Ok(token) => token,
+            Err(e) => {
+                let _ = writeln!(err, "blyte: {e}");
+                had_error = true;
+                continue;
+            }
+        };
+        if let Err(e) = request_stop(&entry, &token, force) {
+            let _ = writeln!(err, "blyte: {e}");
+            had_error = true;
+            continue;
+        }
+        pending.push(entry);
+    }
+
+    for entry in pending {
+        match wait_for_surface_stopped(dir, &entry, STOP_WAIT_TIMEOUT) {
+            Ok(()) => {
+                let _ = writeln!(
+                    out,
+                    "blyte: stopped surface {} ({}); resume with: blyte --resume {}",
+                    entry.name, entry.id, entry.name
+                );
+            }
+            Err(e) => {
+                let _ = writeln!(err, "blyte: {e}");
+                had_error = true;
+            }
+        }
+    }
+
+    if had_error {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn open_running_entry(
+    entry: &RegistryEntry,
+    no_open: bool,
+    opener: &dyn Fn(&str),
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let token = match read_surface_token(entry) {
+        Ok(token) => token,
+        Err(e) => {
+            let _ = writeln!(err, "blyte: {e}");
+            return 1;
+        }
+    };
+
+    if no_open {
+        let _ = writeln!(
+            out,
+            "blyte: surface {} at http://127.0.0.1:{}/#token={token}",
+            entry.name, entry.port
+        );
+        return 0;
+    }
+
+    let code = match request_open_code(entry, &token) {
+        Ok(code) => code,
+        Err(e) => {
+            let _ = writeln!(err, "blyte: {e}");
+            return 1;
+        }
+    };
+
+    let url = format!("http://127.0.0.1:{}/#open={code}", entry.port);
+    opener(&url);
+    let _ = writeln!(out, "blyte: opened surface {}", entry.name);
+    0
+}
+
+pub fn running_surfaces_for_folder(
+    dir: &Path,
+    folder: &Path,
+) -> Result<Vec<RegistryEntry>, String> {
+    let root = crate::serve::resolve_folder(folder)?;
+    let listing = live_entries(dir)?;
+    let mut matches: Vec<RegistryEntry> = listing
+        .entries
+        .into_iter()
+        .filter(|e| e.root == root)
+        .collect();
+    matches.sort_by(|a, b| {
+        b.started_at
+            .cmp(&a.started_at)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(matches)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchAction {
+    OpenRunning(RegistryEntry),
+    Resume(String),
+    StartNew,
+    StopRunning(RegistryEntry),
+    Cancel,
+}
+
+pub fn should_run_picker(is_tty: bool, resume: Option<&str>, foreground: bool, new: bool) -> bool {
+    is_tty && resume.is_none() && !new && !foreground
+}
+
+pub fn pick_launch_action(
+    running: &[RegistryEntry],
+    stopped: &[StoppedSurface],
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<LaunchAction, String> {
+    if !running.is_empty() {
+        if running.len() == 1 {
+            let entry = &running[0];
+            writeln!(
+                out,
+                "Surface `{}` is already running for this folder (port {}).",
+                entry.name, entry.port
+            )
+            .map_err(|e| e.to_string())?;
+            writeln!(out, "  [1] Open running surface `{}` (default)", entry.name)
+                .map_err(|e| e.to_string())?;
+            writeln!(out, "  [n] Start a new surface").map_err(|e| e.to_string())?;
+            writeln!(out, "  [s] Stop running surface `{}`", entry.name)
+                .map_err(|e| e.to_string())?;
+            writeln!(out, "  [q] Cancel").map_err(|e| e.to_string())?;
+        } else {
+            writeln!(
+                out,
+                "Multiple surfaces are already running for this folder:"
+            )
+            .map_err(|e| e.to_string())?;
+            for (idx, entry) in running.iter().enumerate() {
+                let suffix = if idx == 0 { " (default)" } else { "" };
+                writeln!(
+                    out,
+                    "  [{}] Open `{}` ({}, port {}){}",
+                    idx + 1,
+                    entry.name,
+                    entry.id,
+                    entry.port,
+                    suffix
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            writeln!(out, "  [n] Start a new surface").map_err(|e| e.to_string())?;
+            writeln!(
+                out,
+                "  [s] Stop `{}` (or `s <num>` to stop another)",
+                running[0].name
+            )
+            .map_err(|e| e.to_string())?;
+            writeln!(out, "  [q] Cancel").map_err(|e| e.to_string())?;
+        }
+
+        loop {
+            write!(out, "Choice [1]: ").map_err(|e| e.to_string())?;
+            out.flush().map_err(|e| e.to_string())?;
+            let mut line = String::new();
+            let n = input.read_line(&mut line).map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Ok(LaunchAction::Cancel);
+            }
+            let choice = line.trim().to_ascii_lowercase();
+            if choice.is_empty() || choice == "o" || choice == "open" {
+                return Ok(LaunchAction::OpenRunning(running[0].clone()));
+            }
+            if choice == "n" || choice == "new" {
+                return Ok(LaunchAction::StartNew);
+            }
+            if choice == "q" || choice == "quit" {
+                return Ok(LaunchAction::Cancel);
+            }
+            if choice == "s" || choice == "stop" {
+                return Ok(LaunchAction::StopRunning(running[0].clone()));
+            }
+            if let Some(rest) = choice
+                .strip_prefix("s ")
+                .or_else(|| choice.strip_prefix("stop "))
+            {
+                if let Ok(idx) = rest.trim().parse::<usize>() {
+                    if idx >= 1 && idx <= running.len() {
+                        return Ok(LaunchAction::StopRunning(running[idx - 1].clone()));
+                    }
+                }
+            }
+            if let Ok(idx) = choice.parse::<usize>() {
+                if idx >= 1 && idx <= running.len() {
+                    return Ok(LaunchAction::OpenRunning(running[idx - 1].clone()));
+                }
+            }
+            writeln!(
+                out,
+                "Invalid choice. Enter 1..{}, n, s, or q.",
+                running.len()
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+
+    if !stopped.is_empty() {
+        let shown = &stopped[..stopped.len().min(PICKER_MAX_STOPPED)];
+        writeln!(out, "Recent stopped surfaces for this folder:").map_err(|e| e.to_string())?;
+        for (idx, entry) in shown.iter().enumerate() {
+            let suffix = if idx == 0 { " (default)" } else { "" };
+            let preview = match &entry.last_message {
+                Some(msg) => {
+                    let snippet: String = msg.chars().take(40).collect();
+                    format!(" - {snippet}")
+                }
+                None => String::new(),
+            };
+            writeln!(
+                out,
+                "  [{}] Resume `{}` ({}){}{}",
+                idx + 1,
+                entry.name,
+                entry.id,
+                preview,
+                suffix
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        writeln!(out, "  [n] Start a fresh surface").map_err(|e| e.to_string())?;
+        writeln!(out, "  [q] Cancel").map_err(|e| e.to_string())?;
+
+        loop {
+            write!(out, "Choice [1]: ").map_err(|e| e.to_string())?;
+            out.flush().map_err(|e| e.to_string())?;
+            let mut line = String::new();
+            let n = input.read_line(&mut line).map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Ok(LaunchAction::Cancel);
+            }
+            let choice = line.trim().to_ascii_lowercase();
+            if choice.is_empty() || choice == "r" || choice == "resume" {
+                return Ok(LaunchAction::Resume(shown[0].id.clone()));
+            }
+            if choice == "n" || choice == "new" {
+                return Ok(LaunchAction::StartNew);
+            }
+            if choice == "q" || choice == "quit" {
+                return Ok(LaunchAction::Cancel);
+            }
+            if let Ok(idx) = choice.parse::<usize>() {
+                if idx >= 1 && idx <= shown.len() {
+                    return Ok(LaunchAction::Resume(shown[idx - 1].id.clone()));
+                }
+            }
+            writeln!(out, "Invalid choice. Enter 1..{}, n, or q.", shown.len())
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    Ok(LaunchAction::StartNew)
 }
 
 #[cfg(test)]

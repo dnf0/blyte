@@ -281,6 +281,41 @@ fn handle_post_stop(stop_trigger: Option<&StopTrigger>) -> Response {
     Response::json(202, &serde_json::json!({ "stopping": true }))
 }
 
+fn handle_post_api_stop(
+    surface: &Surface,
+    req: &Request,
+    stop_trigger: Option<&StopTrigger>,
+) -> Response {
+    let body_text = match std::str::from_utf8(&req.body) {
+        Ok(text) => text,
+        Err(_) => return json_error(400, "request body must be valid UTF-8"),
+    };
+    let trimmed = body_text.trim();
+    let force = if trimmed.is_empty() {
+        false
+    } else {
+        let parsed: serde_json::Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(_) => return json_error(400, "invalid JSON body"),
+        };
+        match parsed.as_object() {
+            Some(obj) => match obj.get("force") {
+                None => false,
+                Some(serde_json::Value::Bool(b)) => *b,
+                Some(_) => return json_error(400, "field `force` must be a boolean"),
+            },
+            None => return json_error(400, "request body must be a JSON object"),
+        }
+    };
+    if !force && surface.session.info().busy {
+        return json_error(
+            409,
+            "cannot stop while a turn is in progress; pass force to stop anyway",
+        );
+    }
+    handle_post_stop(stop_trigger)
+}
+
 fn handle_post_reload(surface: &Surface, reload_trigger: Option<&ReloadTrigger>) -> Response {
     if surface.session.info().busy {
         return json_error(409, "cannot reload while a turn is in progress");
@@ -1373,6 +1408,12 @@ fn route_inner(
                 return method_not_allowed(req);
             }
             handle_post_stop(stop_trigger)
+        }
+        "/api/stop" => {
+            if req.method != "POST" {
+                return method_not_allowed(req);
+            }
+            handle_post_api_stop(surface, req, stop_trigger)
         }
         "/api/reload" => {
             if req.method != "POST" {
@@ -2939,6 +2980,7 @@ pub fn build_reload_args(
     if is_terminal {
         out.push(OsString::from("--terminal"));
     } else {
+        out.push(OsString::from("--foreground"));
         let open_in = match args.open_in {
             OpenIn::App => "app",
             OpenIn::Browser => "browser",
@@ -2982,6 +3024,76 @@ pub fn build_reload_args(
         out.push(OsString::from(network));
     }
     for path in allow_read {
+        out.push(OsString::from("--allow-read"));
+        out.push(path.as_os_str().to_os_string());
+    }
+    for var in &config.pass_env {
+        out.push(OsString::from("--pass-env"));
+        out.push(OsString::from(var));
+    }
+    out
+}
+
+pub fn build_detached_args(args: &SurfaceArgs, config: &ReplConfig) -> Vec<std::ffi::OsString> {
+    use std::ffi::OsString;
+
+    let mut out: Vec<OsString> = vec![
+        OsString::from("--foreground"),
+        OsString::from("--no-open"),
+        OsString::from("--port"),
+        OsString::from(args.port.to_string()),
+    ];
+    let open_in = match args.open_in {
+        OpenIn::App => "app",
+        OpenIn::Browser => "browser",
+    };
+    out.push(OsString::from("--open-in"));
+    out.push(OsString::from(open_in));
+    out.push(OsString::from("--days"));
+    out.push(OsString::from(args.days.to_string()));
+    if let Some(ref resume) = args.resume {
+        out.push(OsString::from("--resume"));
+        out.push(OsString::from(resume));
+    } else if let Some(ref name) = args.name {
+        out.push(OsString::from("--name"));
+        out.push(OsString::from(name));
+    }
+    if let Some(ref model) = config.model {
+        if !model.trim().is_empty() {
+            out.push(OsString::from("--model"));
+            out.push(OsString::from(model));
+        }
+    }
+    if let Some(ref dispatch_cmd) = config.dispatch_cmd {
+        out.push(OsString::from("--converse"));
+        out.push(OsString::from("--dispatch-cmd"));
+        out.push(OsString::from(dispatch_cmd));
+    } else if let Some(ref gate) = config.gate {
+        out.push(OsString::from("--gate"));
+        out.push(OsString::from(gate));
+    }
+    out.push(OsString::from("--context"));
+    out.push(OsString::from(&config.context_strategy));
+    if let Some(ref container) = config.container {
+        out.push(OsString::from("--container"));
+        out.push(OsString::from(container));
+    }
+    out.push(OsString::from("--max-turns"));
+    out.push(OsString::from(config.max_turns.to_string()));
+    out.push(OsString::from("--max-gates"));
+    out.push(OsString::from(config.max_gates.to_string()));
+    out.push(OsString::from(format!("--rollback={}", config.rollback)));
+    if let Some(fold_budget) = config.fold_budget {
+        out.push(OsString::from("--fold-budget"));
+        out.push(OsString::from(fold_budget.to_string()));
+    }
+    out.push(OsString::from("--sandbox"));
+    out.push(OsString::from(&config.sandbox));
+    if let Some(ref network) = config.network {
+        out.push(OsString::from("--network"));
+        out.push(OsString::from(network));
+    }
+    for path in &config.allow_read {
         out.push(OsString::from("--allow-read"));
         out.push(path.as_os_str().to_os_string());
     }

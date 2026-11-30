@@ -222,6 +222,33 @@ fn main() {
                     &mut err,
                 ));
             }
+            blyte_cli::cli::Command::Stop(args) => {
+                let dir = match blyte_cli::surface_registry::registry_dir() {
+                    Ok(dir) => dir,
+                    Err(e) => {
+                        eprintln!("blyte: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                let cwd = match std::env::current_dir() {
+                    Ok(dir) => dir,
+                    Err(e) => {
+                        eprintln!("blyte: cannot read current directory: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                let mut out = std::io::stdout();
+                let mut err = std::io::stderr();
+                std::process::exit(blyte_cli::surfaces_cmd::run_stop(
+                    &dir,
+                    &cwd,
+                    args.target.as_deref(),
+                    args.all,
+                    args.force,
+                    &mut out,
+                    &mut err,
+                ));
+            }
             blyte_cli::cli::Command::Tell {
                 name,
                 message,
@@ -485,7 +512,7 @@ fn main() {
     };
     cli.converse = true;
     apply_converse_defaults(&mut cli, &matches);
-    let surface_args = SurfaceArgs {
+    let mut surface_args = SurfaceArgs {
         port: cli.port.unwrap_or(0),
         no_open: if cli.terminal { true } else { cli.no_open },
         open_in,
@@ -519,8 +546,121 @@ fn main() {
     };
     let code = if cli.terminal {
         blyte_cli::serve::run_terminal(&surface_args, repl_config)
-    } else {
+    } else if cli.foreground {
         blyte_cli::serve::run(&surface_args, repl_config)
+    } else {
+        use std::io::IsTerminal;
+        let state_dir = match blyte_cli::surface_registry::state_dir() {
+            Ok(dir) => dir,
+            Err(e) => {
+                eprintln!("blyte: {e}");
+                std::process::exit(1);
+            }
+        };
+        let reg_dir = match blyte_cli::surface_registry::registry_dir() {
+            Ok(dir) => dir,
+            Err(e) => {
+                eprintln!("blyte: {e}");
+                std::process::exit(1);
+            }
+        };
+        if blyte_cli::surfaces_cmd::should_run_picker(
+            std::io::stdin().is_terminal(),
+            surface_args.resume.as_deref(),
+            cli.foreground,
+            cli.new,
+        ) {
+            let running = blyte_cli::surfaces_cmd::running_surfaces_for_folder(
+                &reg_dir,
+                &repl_config.repo_root,
+            )
+            .unwrap_or_default();
+            let stopped = if running.is_empty() {
+                blyte_cli::surfaces_cmd::stopped_surfaces(&repl_config.repo_root, &state_dir)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if !running.is_empty() || !stopped.is_empty() {
+                let stdin = std::io::stdin();
+                let mut reader = stdin.lock();
+                let mut out = std::io::stdout();
+                let mut err = std::io::stderr();
+                let action = match blyte_cli::surfaces_cmd::pick_launch_action(
+                    &running,
+                    &stopped,
+                    &mut reader,
+                    &mut out,
+                ) {
+                    Ok(action) => action,
+                    Err(e) => {
+                        eprintln!("blyte: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                match action {
+                    blyte_cli::surfaces_cmd::LaunchAction::OpenRunning(entry) => {
+                        let opener = |url: &str| {
+                            blyte_cli::serve::open_browser_in(surface_args.open_in, url);
+                        };
+                        std::process::exit(blyte_cli::surfaces_cmd::open_running_entry(
+                            &entry,
+                            surface_args.no_open,
+                            &opener,
+                            &mut out,
+                            &mut err,
+                        ));
+                    }
+                    blyte_cli::surfaces_cmd::LaunchAction::StopRunning(entry) => {
+                        std::process::exit(blyte_cli::surfaces_cmd::stop_surface_entry(
+                            &reg_dir, &entry, false, &mut out, &mut err,
+                        ));
+                    }
+                    blyte_cli::surfaces_cmd::LaunchAction::Resume(id) => {
+                        surface_args.resume = Some(id);
+                    }
+                    blyte_cli::surfaces_cmd::LaunchAction::StartNew => {}
+                    blyte_cli::surfaces_cmd::LaunchAction::Cancel => {
+                        std::process::exit(0);
+                    }
+                }
+            }
+        }
+        let detached_args = blyte_cli::serve::build_detached_args(&surface_args, &repl_config);
+        match blyte_cli::surface_start::launch_detached_surface(
+            &repl_config.repo_root,
+            &state_dir,
+            &detached_args,
+        ) {
+            Ok(launched) => {
+                println!(
+                    "blyte: surface {} at http://127.0.0.1:{}/#token={}",
+                    launched.name, launched.port, launched.token
+                );
+                println!("blyte: log at {}", launched.log_path.display());
+                if !surface_args.no_open {
+                    match blyte_cli::surfaces_cmd::request_open_code_at(
+                        &launched.name,
+                        launched.port,
+                        &launched.token,
+                    ) {
+                        Ok(code) => {
+                            let open_url =
+                                format!("http://127.0.0.1:{}/#open={code}", launched.port);
+                            blyte_cli::serve::open_browser_in(surface_args.open_in, &open_url);
+                        }
+                        Err(e) => {
+                            eprintln!("blyte: {e}");
+                        }
+                    }
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("blyte: {e}");
+                1
+            }
+        }
     };
     std::process::exit(code);
 }

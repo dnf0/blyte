@@ -22,9 +22,12 @@ Commands:
   cost        Show conversation model and implementer costs
   statusline  Print Claude Code's status line with blyte costs
   plan        List a plan's tasks with their state and the command to dispatch each ready one
-  surfaces    List running surfaces on this machine
+  surfaces    List the surfaces running on this machine
   open        Open a running surface's page by name
   reload      Reload a running surface onto the installed blyte binary
+  stop        Stop one or more running surfaces
+  tell        Send a message to a running surface
+  undo        Restore a folder to its state before an in-place run
   help        Print this message or the help of the given subcommand(s)
 
 Arguments:
@@ -89,13 +92,28 @@ Options:
           Open the live surface in an app window (`app`, default) or the default browser (`browser`)
       --days <N>
           How many days back to include finished runs in the live surface (1 to 31, default 14)
+      --name <NAME>
+          Name for this surface (default: the repository directory name)
+      --resume <NAME>
+          Restart a stopped surface, by name or id, with its transcript
+      --foreground
+          Keep the surface attached to the terminal instead of detaching
+      --new
+          Start a fresh surface without prompting to open or resume
   -h, --help
           Print help
   -V, --version
           Print version
 ```
 
-Bare `blyte` starts the live surface for the current repository whether or not standard input is a terminal (so it can be started by a service manager or with `< /dev/null`) and serves until `SIGINT` or `SIGTERM`. Pass `--terminal` to start the interactive terminal session instead.
+Bare `blyte` detaches the live surface server by default (in its own session on Unix), waits until it is listening, prints the surface URL and runtime log path (`$XDG_STATE_HOME/blyte/surface/<id>.log`, defaulting to `~/.local/state/blyte/surface/<id>.log`), opens the window unless `--no-open` is passed, and exits so the terminal prompt returns immediately.
+
+When standard input is a terminal and none of `--resume`, `--new`, or `--foreground` is passed, bare `blyte` presents an interactive pre-launch picker:
+
+- If a surface is already running for the current folder, it defaults to opening that running surface and offers options to start a new surface or stop the running one.
+- If no surface is running for the current folder but stopped surfaces exist for it, it offers to resume one of them or start a fresh surface.
+
+Non-TTY or scripted invocations skip the picker and launch directly. Pass `--new` to bypass the picker and force a fresh surface, `--foreground` to keep the server attached to the terminal until `SIGINT` or `SIGTERM` (for `launchd`, `systemd`, debugging, and tests), or `--terminal` to start the interactive terminal session instead.
 
 ## blyte init
 
@@ -421,7 +439,25 @@ Options:
   -h, --help  Print help
 ```
 
-Sends an authenticated `POST /api/reload` request to the target surface (or the current repository's running surface when `[NAME]` is omitted, or every running surface with `--all`). The surface refuses to reload with HTTP 409 Conflict if a model turn is in flight, verifies that the installed `blyte` binary on disk is executable, frees its listener port, and re-execs onto the same port, auth token, and resumed surface without disturbing running background dispatches.
+Sends an authenticated `POST /api/reload` request to the target surface (or the current repository's running surface when `[NAME]` is omitted, or every running surface with `--all`). The surface refuses to reload with HTTP 409 Conflict if a model turn is in flight, verifies that the installed `blyte` binary on disk is executable, frees its listener port, and re-execs directly with `--foreground` in its existing session onto the same port, auth token, and resumed surface without disturbing running background dispatches.
+
+## blyte stop
+
+```text
+Stop one or more running surfaces
+
+Usage: blyte stop [OPTIONS] [NAME]
+
+Arguments:
+  [NAME]  Surface name or id (defaults to the current folder's running surface)
+
+Options:
+      --all    Stop every running surface
+      --force  Stop even when a model turn is in progress
+  -h, --help   Print help
+```
+
+Sends an authenticated `POST /api/stop` request to the target running surface (the current folder's running surface when `[NAME]` is omitted, the named or ID surface, or every running surface with `--all`), waits for it to shut down cleanly and remove its registry entry, and reports what was stopped. Returns HTTP 409 Conflict (and exits non-zero) if a model turn is in progress unless `--force` is passed. Exits non-zero with an error when no matching running surface is found.
 
 ## Environment
 

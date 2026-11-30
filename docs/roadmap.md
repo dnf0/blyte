@@ -22,10 +22,13 @@ and land. The full end-to-end loop is now proven on live PRs (#495, #497); next 
 
 Kept for about the last four weeks; older items are in `CHANGELOG.md` and the git history.
 
-- **2026-12-01** Surface version tracking, binary fingerprint staleness detection, and graceful
-  live reload (`POST /api/reload`, `blyte reload [<name-or-id> | --all]`, top-bar Reload button,
-  and automatic browser reload on `boot_id`/version change). `land` proven end-to-end on live PRs
-  (#495, #497).
+- **2026-12-01** Detached-by-default surfaces (`setsid` background launcher with runtime logs in
+  `$XDG_STATE_HOME/blyte/surface/<id>.log`, `--foreground` escape hatch, `--new`, interactive
+  pre-launch resume/open/stop picker on TTY), and clean surface shutdown (`POST /api/stop`,
+  `blyte stop [<name-or-id> | --all]`, and the web switcher Stop control). Surface version
+  tracking, binary fingerprint staleness detection, and graceful live reload (`POST /api/reload`,
+  `blyte reload [<name-or-id> | --all]`, top-bar Reload button, and automatic browser reload on
+  `boot_id`/version change). `land` proven end-to-end on live PRs (#495, #497).
 - **2026-11-30** High-confidence unknown-secret pattern redaction across tool results, gate output
   and outgoing model requests (`docs/security.md`), and auto-copy on text selection in the web
   surface chat transcript. Blocked runs tell the conversation model why they stopped and the

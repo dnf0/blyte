@@ -1,6 +1,7 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -28,6 +29,20 @@ pub const STRIPPED_ENV_VARS: &[&str] = &[
 pub struct StartedSurface {
     pub name: String,
     pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetachedSurface {
+    pub id: String,
+    pub name: String,
+    pub port: u16,
+    pub token: String,
+    pub pid: u32,
+    pub log_path: PathBuf,
+}
+
+pub fn surface_log_path_for_id(state_dir: &Path, id: &str) -> PathBuf {
+    state_dir.join("surface").join(format!("{id}.log"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,25 +122,29 @@ fn random_hex_16() -> Result<String, String> {
     Ok(out)
 }
 
-fn create_log_file(state_dir: &Path) -> Result<(PathBuf, fs::File), String> {
-    let dir = state_dir.join("surface-starts");
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(&dir)
+            .create(dir)
             .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("failed to set permissions on {}: {e}", dir.display()))?;
     }
     #[cfg(not(unix))]
     {
-        fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+        fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
     }
+    Ok(())
+}
+
+fn create_private_log_file_in(dir: &Path, prefix: &str) -> Result<(PathBuf, fs::File), String> {
+    ensure_private_dir(dir)?;
 
     for _ in 0..16 {
-        let name = format!("{}.log", random_hex_16()?);
+        let name = format!("{prefix}{}.log", random_hex_16()?);
         let path = dir.join(name);
         let mut opts = OpenOptions::new();
         opts.create_new(true).read(true).write(true);
@@ -153,6 +172,41 @@ fn create_log_file(state_dir: &Path) -> Result<(PathBuf, fs::File), String> {
         "failed to create a unique log file in {}",
         dir.display()
     ))
+}
+
+fn create_log_file(state_dir: &Path) -> Result<(PathBuf, fs::File), String> {
+    create_private_log_file_in(&state_dir.join("surface-starts"), "")
+}
+
+pub fn fetch_health_surface_id(port: u16) -> Result<String, String> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let timeout = Duration::from_secs(5);
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| format!("failed to connect to surface health endpoint on port {port}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req =
+        format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("failed to write health request on port {port}: {e}"))?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("failed to read health response on port {port}: {e}"))?;
+    let text = String::from_utf8_lossy(&raw);
+    let (_, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| format!("malformed health response from port {port}"))?;
+    let parsed: serde_json::Value = serde_json::from_str(body)
+        .map_err(|e| format!("invalid health JSON from port {port}: {e}"))?;
+    let id = parsed
+        .get("surface_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("health response from port {port} is missing surface_id"))?;
+    Ok(id.to_string())
 }
 
 fn parse_start_line(line: &str) -> Option<ParsedStartLine> {
@@ -217,7 +271,182 @@ pub fn start_surface_in(raw_folder: &str, state_dir: &Path) -> Result<StartedSur
     let folder = resolve_start_folder(raw_folder).map_err(StartError::BadRequest)?;
     let exe = std::env::current_exe()
         .map_err(|e| StartError::Internal(format!("failed to locate blyte executable: {e}")))?;
-    start_surface_with_exe(&folder, state_dir, &exe, &["--no-open"], START_TIMEOUT)
+    start_surface_with_exe(
+        &folder,
+        state_dir,
+        &exe,
+        &["--foreground", "--no-open"],
+        START_TIMEOUT,
+    )
+}
+
+fn promote_start_log(
+    state_dir: &Path,
+    staging_path: &Path,
+    surface_id: &str,
+) -> Result<PathBuf, String> {
+    let dest = surface_log_path_for_id(state_dir, surface_id);
+    if let Some(parent) = dest.parent() {
+        ensure_private_dir(parent)?;
+    }
+    fs::rename(staging_path, &dest).map_err(|e| {
+        format!(
+            "failed to move surface log from {} to {}: {e}",
+            staging_path.display(),
+            dest.display()
+        )
+    })?;
+    Ok(dest)
+}
+
+pub fn launch_detached_surface(
+    folder: &Path,
+    state_dir: &Path,
+    args: &[OsString],
+) -> Result<DetachedSurface, String> {
+    let exe =
+        std::env::current_exe().map_err(|e| format!("failed to locate blyte executable: {e}"))?;
+    launch_detached_surface_with_exe(folder, state_dir, &exe, args, START_TIMEOUT)
+}
+
+pub fn launch_detached_surface_with_exe(
+    folder: &Path,
+    state_dir: &Path,
+    exe: &Path,
+    args: &[OsString],
+    timeout: Duration,
+) -> Result<DetachedSurface, String> {
+    let surface_dir = state_dir.join("surface");
+    let (log_path, stdout_file) = create_private_log_file_in(&surface_dir, ".starting-")?;
+    let stderr_file = match stdout_file.try_clone() {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = fs::remove_file(&log_path);
+            return Err(format!("failed to duplicate log file handle: {e}"));
+        }
+    };
+
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .current_dir(folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
+
+    for var in STRIPPED_ENV_VARS {
+        cmd.env_remove(var);
+    }
+
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            let _ = fs::remove_file(&log_path);
+            return Err(format!(
+                "failed to start blyte in {}: {e}",
+                folder.display()
+            ));
+        }
+    };
+    let pid = child.id();
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(bytes) = fs::read(&log_path) {
+            let text = String::from_utf8_lossy(&bytes);
+            if let Some(parsed) = find_start_line_in_complete_lines(&text) {
+                let surface_id = match fetch_health_surface_id(parsed.port) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = fs::remove_file(&log_path);
+                        return Err(e);
+                    }
+                };
+                let final_log = match promote_start_log(state_dir, &log_path, &surface_id) {
+                    Ok(path) => path,
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = fs::remove_file(&log_path);
+                        return Err(e);
+                    }
+                };
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Ok(DetachedSurface {
+                    id: surface_id,
+                    name: parsed.name,
+                    port: parsed.port,
+                    token: parsed.token,
+                    pid,
+                    log_path: final_log,
+                });
+            }
+        }
+
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = match fs::read(&log_path) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        let _ = fs::remove_file(&log_path);
+                        return Err(format!(
+                            "surface in {} exited before starting ({status}); failed to read start log {}: {e}",
+                            folder.display(),
+                            log_path.display()
+                        ));
+                    }
+                };
+                let text = String::from_utf8_lossy(&bytes);
+                let _ = fs::remove_file(&log_path);
+                let tail = last_lines_redacted(&text, TAIL_LINES);
+                let msg = if tail.trim().is_empty() {
+                    format!(
+                        "surface in {} exited before starting ({status})",
+                        folder.display()
+                    )
+                } else {
+                    format!(
+                        "surface in {} exited before starting ({status}):\n{tail}",
+                        folder.display()
+                    )
+                };
+                return Err(msg);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(&log_path);
+                return Err(format!("failed to check started surface process: {e}"));
+            }
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "timed out after {} s waiting for surface in {} to start; log kept at {}",
+                timeout.as_secs(),
+                folder.display(),
+                log_path.display()
+            ));
+        }
+        std::thread::sleep(POLL_INTERVAL.min(remaining));
+    }
 }
 
 pub fn start_surface_with_exe(
@@ -275,7 +504,13 @@ pub fn start_surface_with_exe(
         if let Ok(bytes) = fs::read(&log_path) {
             let text = String::from_utf8_lossy(&bytes);
             if let Some(parsed) = find_start_line_in_complete_lines(&text) {
-                let _ = fs::remove_file(&log_path);
+                if let Ok(surface_id) = fetch_health_surface_id(parsed.port) {
+                    if promote_start_log(state_dir, &log_path, &surface_id).is_err() {
+                        let _ = fs::remove_file(&log_path);
+                    }
+                } else {
+                    let _ = fs::remove_file(&log_path);
+                }
                 std::thread::spawn(move || {
                     let _ = child.wait();
                 });
