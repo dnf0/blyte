@@ -822,7 +822,7 @@ fn wait_for_reloaded_surface(
     }
 }
 
-fn select_reload_targets(
+fn select_surface_targets(
     dir: &Path,
     cwd: &Path,
     target: Option<&str>,
@@ -900,7 +900,7 @@ pub fn run_reload(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    let targets = match select_reload_targets(dir, cwd, target, all, err) {
+    let targets = match select_surface_targets(dir, cwd, target, all, err) {
         Ok(targets) => targets,
         Err(e) => {
             let _ = writeln!(err, "blyte: {e}");
@@ -1016,19 +1016,17 @@ fn wait_for_surface_stopped(
 ) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     let addr = SocketAddr::from(([127, 0, 0, 1], entry.port));
-    let reg_path = dir.join(format!("{}.json", entry.id));
+    let reg_path = crate::surface_registry::entry_path(dir, &entry.id);
     while Instant::now() < deadline {
         let port_closed = TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_err();
-        if port_closed && !reg_path.exists() {
-            return Ok(());
-        }
         if port_closed {
-            std::thread::sleep(STOP_POLL_INTERVAL);
             if !reg_path.exists() {
                 return Ok(());
             }
-            let _ = crate::surface_registry::remove_entry(dir, &entry.id);
-            return Ok(());
+            if !crate::surface_dir::pid_exists(entry.pid) {
+                crate::surface_registry::remove_entry(dir, &entry.id)?;
+                return Ok(());
+            }
         }
         std::thread::sleep(STOP_POLL_INTERVAL);
     }
@@ -1078,7 +1076,7 @@ pub fn run_stop(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    let targets = match select_reload_targets(dir, cwd, target, all, err) {
+    let targets = match select_surface_targets(dir, cwd, target, all, err) {
         Ok(targets) => targets,
         Err(e) => {
             let _ = writeln!(err, "blyte: {e}");
@@ -1087,8 +1085,12 @@ pub fn run_stop(
     };
 
     if targets.is_empty() {
-        let _ = writeln!(out, "blyte: no surfaces are running");
-        return 0;
+        if all {
+            let _ = writeln!(out, "blyte: no surfaces are running");
+            return 0;
+        }
+        let _ = writeln!(err, "blyte: no running surface matched");
+        return 1;
     }
 
     let mut had_error = false;
@@ -1188,6 +1190,31 @@ pub fn running_surfaces_for_folder(
             .then_with(|| a.name.cmp(&b.name))
     });
     Ok(matches)
+}
+
+pub fn load_picker_candidates(
+    reg_dir: &Path,
+    state_dir: &Path,
+    folder: &Path,
+) -> Result<(Vec<RegistryEntry>, Vec<StoppedSurface>), String> {
+    let running = running_surfaces_for_folder(reg_dir, folder).map_err(|e| {
+        format!(
+            "failed to load running surfaces from {}: {e}",
+            reg_dir.display()
+        )
+    })?;
+    let stopped = if running.is_empty() {
+        stopped_surfaces(folder, state_dir).map_err(|e| {
+            format!(
+                "failed to load stopped surfaces for {} (state dir {}): {e}",
+                folder.display(),
+                state_dir.display()
+            )
+        })?
+    } else {
+        Vec::new()
+    };
+    Ok((running, stopped))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1357,8 +1384,41 @@ pub fn pick_launch_action(
 
 #[cfg(test)]
 mod tests {
-    use super::count_running_runs_at;
-    use std::time::{Duration, UNIX_EPOCH};
+    use super::{count_running_runs_at, wait_for_surface_stopped};
+    use crate::surface_registry::{entry_path, write_entry, RegistryEntry, SurfaceState};
+    use crate::surface_version::SurfaceRuntimeInfo;
+    use std::net::TcpListener;
+    use std::path::Path;
+    use std::time::{Duration, Instant, UNIX_EPOCH};
+
+    fn unused_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0")
+            .expect("bind ephemeral port")
+            .local_addr()
+            .expect("local addr")
+            .port()
+    }
+
+    fn test_entry(dir: &Path, id: &str, name: &str, pid: u32, port: u16) -> RegistryEntry {
+        let fake_bin = dir.join("blyte-bin");
+        if !fake_bin.exists() {
+            std::fs::write(&fake_bin, b"#!/bin/sh\n").expect("write fake bin");
+        }
+        let runtime =
+            SurfaceRuntimeInfo::from_binary("0.83.1", &fake_bin, "boot-wait").expect("runtime");
+        RegistryEntry {
+            id: id.to_string(),
+            name: name.to_string(),
+            root: dir.to_path_buf(),
+            branch: Some("main".to_string()),
+            pid,
+            port,
+            started_at: 1_700_000_000,
+            doing: "idle".to_string(),
+            state: SurfaceState::Idle,
+            runtime,
+        }
+    }
 
     #[test]
     fn count_running_runs_at_rejects_pre_epoch_time() {
@@ -1374,5 +1434,91 @@ mod tests {
             err.contains("UNIX_EPOCH"),
             "error should name UNIX_EPOCH: {err}"
         );
+    }
+
+    #[test]
+    fn wait_for_surface_stopped_polls_until_registry_removed_while_pid_alive() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let reg_dir = tmp.path().join("surfaces");
+        let entry = test_entry(
+            tmp.path(),
+            "s00000000000000a1",
+            "slow-cleanup",
+            std::process::id(),
+            unused_port(),
+        );
+        write_entry(&reg_dir, &entry).expect("write entry");
+        let reg_path = entry_path(&reg_dir, &entry.id);
+        assert!(reg_path.exists());
+
+        let remover_path = reg_path.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(160));
+            std::fs::remove_file(&remover_path).expect("remove registry entry");
+        });
+
+        let started = Instant::now();
+        wait_for_surface_stopped(&reg_dir, &entry, Duration::from_secs(2))
+            .expect("wait should succeed once registry entry is removed");
+        let elapsed = started.elapsed();
+        handle.join().expect("join remover thread");
+        assert!(
+            elapsed >= Duration::from_millis(120),
+            "returned too early before cleanup finished: {elapsed:?}"
+        );
+        assert!(!reg_path.exists());
+    }
+
+    #[test]
+    fn wait_for_surface_stopped_times_out_and_keeps_registry_when_pid_still_alive() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let reg_dir = tmp.path().join("surfaces");
+        let entry = test_entry(
+            tmp.path(),
+            "s00000000000000a2",
+            "stuck-cleanup",
+            std::process::id(),
+            unused_port(),
+        );
+        write_entry(&reg_dir, &entry).expect("write entry");
+        let reg_path = entry_path(&reg_dir, &entry.id);
+
+        let err = wait_for_surface_stopped(&reg_dir, &entry, Duration::from_millis(180))
+            .expect_err("expected timeout while pid is alive and registry exists");
+        assert!(err.contains("stuck-cleanup"), "got: {err}");
+        assert!(err.contains("did not stop"), "got: {err}");
+        assert!(
+            reg_path.exists(),
+            "wait_for_surface_stopped must not delete registry while pid is still alive"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_for_surface_stopped_cleans_up_stale_registry_after_pid_exits() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let reg_dir = tmp.path().join("surfaces");
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn short-lived process");
+        let dead_pid = child.id();
+        let status = child.wait().expect("reap short-lived process");
+        assert!(status.success());
+
+        let entry = test_entry(
+            tmp.path(),
+            "s00000000000000a3",
+            "crashed-surface",
+            dead_pid,
+            unused_port(),
+        );
+        write_entry(&reg_dir, &entry).expect("write entry");
+        let reg_path = entry_path(&reg_dir, &entry.id);
+        assert!(reg_path.exists());
+
+        wait_for_surface_stopped(&reg_dir, &entry, Duration::from_secs(2))
+            .expect("dead pid with closed port should clean up stale registry entry");
+        assert!(!reg_path.exists());
     }
 }

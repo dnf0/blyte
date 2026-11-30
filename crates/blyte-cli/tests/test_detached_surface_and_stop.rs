@@ -17,7 +17,7 @@ use blyte_cli::surface_registry::{live_entries, RegistryEntry, SurfaceState};
 use blyte_cli::surface_start::surface_log_path_for_id;
 use blyte_cli::surface_version::{BinaryFingerprint, SurfaceRuntimeInfo};
 use blyte_cli::surfaces_cmd::{
-    pick_launch_action, should_run_picker, LaunchAction, StoppedSurface,
+    load_picker_candidates, pick_launch_action, should_run_picker, LaunchAction, StoppedSurface,
 };
 
 struct BlockingRunner {
@@ -706,4 +706,124 @@ fn non_tty_bare_blyte_bypasses_picker_even_when_surface_already_running() {
     let stdout = String::from_utf8_lossy(&second.stdout);
     assert!(stdout.contains("blyte: surface "));
     assert_eq!(live_entries(&reg_dir).unwrap().entries.len(), 2);
+}
+
+#[test]
+fn load_picker_candidates_errors_when_registry_dir_is_unreadable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("picker-reg-err");
+    init_repo(&repo);
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let bad_reg_dir = tmp.path().join("not-a-dir");
+    std::fs::write(&bad_reg_dir, "blocking-file").unwrap();
+
+    let err = load_picker_candidates(&bad_reg_dir, &state_dir, &repo)
+        .expect_err("expected error when registry dir cannot be read");
+    assert!(
+        err.contains(&bad_reg_dir.display().to_string()),
+        "error should name the unreadable registry path: {err}"
+    );
+}
+
+#[test]
+fn load_picker_candidates_errors_when_stopped_surface_record_is_unreadable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("picker-stopped-err");
+    init_repo(&repo);
+    let reg_dir = tmp.path().join("surfaces");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&reg_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let bad_surface_dir = repo.join(".wt").join("surfaces").join("s0000000000000099");
+    std::fs::create_dir_all(&bad_surface_dir).unwrap();
+    let bad_record = bad_surface_dir.join("surface.json");
+    std::fs::write(&bad_record, "{not valid json").unwrap();
+
+    let err = load_picker_candidates(&reg_dir, &state_dir, &repo)
+        .expect_err("expected error when stopped surface record is corrupt");
+    assert!(
+        err.contains("surface.json"),
+        "error should name the unreadable stopped surface record: {err}"
+    );
+}
+
+#[test]
+fn blyte_stop_errors_when_no_surfaces_running_and_stops_surface_by_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("stop-id-repo");
+    let home = tmp.path().join("home");
+    let xdg_state = tmp.path().join("xdg-state");
+    std::fs::create_dir_all(&home).unwrap();
+    init_repo(&repo);
+
+    let _guard = StopAllGuard {
+        cwd: repo.clone(),
+        home: home.clone(),
+        xdg_state: xdg_state.clone(),
+    };
+    let reg_dir = xdg_state.join("blyte").join("surfaces");
+
+    let stop_none = blyte_cmd_xdg(&repo, &home, &xdg_state)
+        .arg("stop")
+        .output()
+        .unwrap();
+    assert!(
+        !stop_none.status.success(),
+        "expected blyte stop with no running surfaces to exit non-zero"
+    );
+    let stop_none_err = String::from_utf8_lossy(&stop_none.stderr);
+    assert!(
+        stop_none_err.contains("no running surface for"),
+        "expected missing running surface error:\n{stop_none_err}"
+    );
+
+    let stop_unknown_empty = blyte_cmd_xdg(&repo, &home, &xdg_state)
+        .args(["stop", "missing-id"])
+        .output()
+        .unwrap();
+    assert!(
+        !stop_unknown_empty.status.success(),
+        "expected blyte stop <unknown> with no running surfaces to exit non-zero"
+    );
+    let stop_unknown_err = String::from_utf8_lossy(&stop_unknown_empty.stderr);
+    assert!(
+        stop_unknown_err.contains("no running surface named missing-id"),
+        "expected missing named surface error:\n{stop_unknown_err}"
+    );
+
+    let stop_all_empty = blyte_cmd_xdg(&repo, &home, &xdg_state)
+        .args(["stop", "--all"])
+        .output()
+        .unwrap();
+    assert!(
+        stop_all_empty.status.success(),
+        "expected blyte stop --all with no running surfaces to exit 0:\n{}",
+        String::from_utf8_lossy(&stop_all_empty.stderr)
+    );
+    assert!(String::from_utf8_lossy(&stop_all_empty.stdout).contains("no surfaces are running"));
+
+    let start = blyte_cmd_xdg(&repo, &home, &xdg_state)
+        .args(["--no-open", "--name", "by-id-surface"])
+        .output()
+        .unwrap();
+    assert!(start.status.success());
+    let (_, port, _, _) = parse_surface_stdout(&String::from_utf8_lossy(&start.stdout));
+    let (health_status, health) = http_json("GET", port, "/api/health", None, "").unwrap();
+    assert_eq!(health_status, 200);
+    let surface_id = health["surface_id"].as_str().unwrap().to_string();
+    assert!(!surface_id.is_empty());
+
+    let stop_by_id = blyte_cmd_xdg(&repo, &home, &xdg_state)
+        .args(["stop", &surface_id])
+        .output()
+        .unwrap();
+    assert!(
+        stop_by_id.status.success(),
+        "expected blyte stop <id> to succeed:\n{}",
+        String::from_utf8_lossy(&stop_by_id.stderr)
+    );
+    assert!(String::from_utf8_lossy(&stop_by_id.stdout).contains("stopped surface by-id-surface"));
+    assert!(live_entries(&reg_dir).unwrap().entries.is_empty());
 }

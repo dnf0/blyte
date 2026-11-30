@@ -570,16 +570,16 @@ fn main() {
             cli.foreground,
             cli.new,
         ) {
-            let running = blyte_cli::surfaces_cmd::running_surfaces_for_folder(
+            let (running, stopped) = match blyte_cli::surfaces_cmd::load_picker_candidates(
                 &reg_dir,
+                &state_dir,
                 &repl_config.repo_root,
-            )
-            .unwrap_or_default();
-            let stopped = if running.is_empty() {
-                blyte_cli::surfaces_cmd::stopped_surfaces(&repl_config.repo_root, &state_dir)
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
+            ) {
+                Ok(candidates) => candidates,
+                Err(e) => {
+                    eprintln!("blyte: {e}");
+                    std::process::exit(1);
+                }
             };
             if !running.is_empty() || !stopped.is_empty() {
                 let stdin = std::io::stdin();

@@ -425,7 +425,7 @@ pub fn list_records_for_root(
     Ok(records)
 }
 
-fn pid_exists(pid: u32) -> bool {
+pub(crate) fn pid_exists(pid: u32) -> bool {
     let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
         return false;
     };
