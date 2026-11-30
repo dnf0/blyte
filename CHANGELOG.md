@@ -1,3 +1,9 @@
+## v0.82.0 (2026-11-30)
+
+### Feat
+
+- a blocked run tells the conversation model why, and the process says how to prepare the environment (#492)
+
 ## v0.81.2 (2026-11-30)
 
 ### Fix
