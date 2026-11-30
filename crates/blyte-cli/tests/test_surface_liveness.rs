@@ -255,6 +255,7 @@ fn live_entries_keeps_a_stalled_entry_and_removes_a_dead_one() {
         started_at: 100,
         doing: "idle".to_string(),
         state: SurfaceState::Idle,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
     };
     let dead = RegistryEntry {
         id: "s00000000000000b2".to_string(),
@@ -266,6 +267,7 @@ fn live_entries_keeps_a_stalled_entry_and_removes_a_dead_one() {
         started_at: 200,
         doing: "idle".to_string(),
         state: SurfaceState::Idle,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
     };
 
     write_entry(dir, &stalled).unwrap();
@@ -288,6 +290,7 @@ fn is_running_is_true_when_unknown() {
         port: silent.port,
         session_id: "sess-busy".to_string(),
         started_at: 1_700_000_000,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
     };
     assert!(is_running(&record));
 }

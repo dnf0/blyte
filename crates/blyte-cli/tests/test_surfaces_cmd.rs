@@ -157,6 +157,7 @@ fn make_entry(
         started_at,
         doing: doing.to_string(),
         state: SurfaceState::Idle,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
     }
 }
 
@@ -209,18 +210,25 @@ fn run_surfaces_prints_aligned_table_in_started_at_order() {
 
     let stdout = String::from_utf8(out).unwrap();
     let lines: Vec<&str> = stdout.lines().collect();
+    let version = blyte_cli::surface_version::CURRENT_VERSION;
+    let ver_w = version.chars().count().max("VERSION".len());
     assert_eq!(lines.len(), 3, "{stdout}");
     assert_eq!(
         lines[0],
-        "NAME          REPOSITORY  BRANCH         STATE    DOING"
+        format!(
+            "NAME          REPOSITORY  BRANCH         {:<ver_w$}  STATE    DOING",
+            "VERSION"
+        )
     );
     assert_eq!(
         lines[1],
-        "web           frontend    main           idle     idle"
+        format!("web           frontend    main           {version:<ver_w$}  idle     idle")
     );
     assert_eq!(
         lines[2],
-        "payments-api  payments    feat/webhooks  working  add retry backoff"
+        format!(
+            "payments-api  payments    feat/webhooks  {version:<ver_w$}  working  add retry backoff"
+        )
     );
 }
 
@@ -287,26 +295,33 @@ fn run_surfaces_table_prints_all_four_state_wordings() {
 
     let stdout = String::from_utf8(out).unwrap();
     let lines: Vec<&str> = stdout.lines().collect();
+    let version = blyte_cli::surface_version::CURRENT_VERSION;
+    let ver_w = version.chars().count().max("VERSION".len());
     assert_eq!(lines.len(), 5, "{stdout}");
     assert_eq!(
         lines[0],
-        "NAME   REPOSITORY  BRANCH  STATE                      DOING"
+        format!(
+            "NAME   REPOSITORY  BRANCH  {:<ver_w$}  STATE                      DOING",
+            "VERSION"
+        )
     );
     assert_eq!(
         lines[1],
-        "one    r1          main    waiting on you (approval)  run deploy"
+        format!(
+            "one    r1          main    {version:<ver_w$}  waiting on you (approval)  run deploy"
+        )
     );
     assert_eq!(
         lines[2],
-        "two    r2          main    waiting on you (replied)   idle"
+        format!("two    r2          main    {version:<ver_w$}  waiting on you (replied)   idle")
     );
     assert_eq!(
         lines[3],
-        "three  r3          main    working                    fix bug"
+        format!("three  r3          main    {version:<ver_w$}  working                    fix bug")
     );
     assert_eq!(
         lines[4],
-        "four   r4          main    idle                       idle"
+        format!("four   r4          main    {version:<ver_w$}  idle                       idle")
     );
 }
 

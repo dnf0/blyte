@@ -986,6 +986,7 @@ fn make_idle_surface(root: PathBuf) -> Surface {
         session,
         session_id: "sess-direct-edit-test".to_string(),
         started_at: now_epoch(),
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
         days: 14,
         token: generate_token().unwrap(),
         message_credential: generate_token().unwrap(),

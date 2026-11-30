@@ -140,6 +140,7 @@ fn make_entry(
         started_at,
         doing: doing.to_string(),
         state: SurfaceState::Idle,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
     }
 }
 
@@ -159,6 +160,7 @@ fn make_surface(id: &str, name: &str, root: PathBuf) -> Surface {
         session,
         session_id: "sess-switcher-test".to_string(),
         started_at: 1_700_000_000,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
         days: 14,
         token: generate_token().unwrap(),
         message_credential: generate_token().unwrap(),

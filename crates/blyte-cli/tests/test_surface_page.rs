@@ -5315,3 +5315,487 @@ assert.strictEqual(
 "#;
     run_surface_script(harness);
 }
+
+#[test]
+fn surface_reload_button_tracks_stale_status_and_switcher_renders_version_and_stale() {
+    let harness = r#"
+const assert = require("assert");
+
+function makeEl(tag) {
+  const attrs = new Map();
+  const classes = new Set();
+  const children = [];
+  return {
+    tagName: (tag || "div").toUpperCase(),
+    textContent: "",
+    innerHTML: "",
+    hidden: false,
+    disabled: false,
+    value: "",
+    className: "",
+    children,
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      contains(c) { return classes.has(c); },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (classes.has(c)) { classes.delete(c); return false; }
+          classes.add(c); return true;
+        }
+        if (force) classes.add(c); else classes.delete(c);
+        return Boolean(force);
+      },
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    removeAttribute(k) { attrs.delete(k); },
+    appendChild(child) { children.push(child); return child; },
+    addEventListener() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+}
+
+const elements = {
+  "surface-version": makeEl("span"),
+  "surface-reload": makeEl("button"),
+  "surface-switcher": makeEl("button"),
+  "surface-switcher-list": makeEl("div"),
+  "working-indicator": makeEl("span"),
+  "no-repo-badge": makeEl("span"),
+  "model-select": makeEl("select"),
+  "effort-select": makeEl("select"),
+};
+elements["surface-version"].hidden = true;
+elements["surface-reload"].hidden = true;
+
+global.document = {
+  title: "",
+  getElementById(id) { return elements[id] || null; },
+  createElement(tag) { return makeEl(tag); },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+};
+global.window = {
+  location: { reload() {} },
+};
+
+surfaceToken = "tok-live-1";
+
+applySessionState({
+  session_id: "s1",
+  surface_name: "demo",
+  repo: "demo",
+  repository: true,
+  started_at: 1700000000,
+  model: "m1",
+  effort: null,
+  effort_supported: false,
+  busy: false,
+  queued: 0,
+  last_seq: 0,
+  version: "0.83.0",
+  boot_id: "boot-1",
+  stale: false,
+}, false);
+
+assert.strictEqual(elements["surface-version"].hidden, false);
+assert.strictEqual(elements["surface-version"].textContent, "v0.83.0");
+assert.strictEqual(elements["surface-version"].getAttribute("data-stale"), "false");
+assert.strictEqual(elements["surface-reload"].hidden, true);
+
+applySessionState({
+  session_id: "s1",
+  surface_name: "demo",
+  repo: "demo",
+  repository: true,
+  started_at: 1700000000,
+  model: "m1",
+  effort: null,
+  effort_supported: false,
+  busy: false,
+  queued: 0,
+  last_seq: 0,
+  version: "0.83.0",
+  boot_id: "boot-1",
+  stale: true,
+}, false);
+
+assert.strictEqual(elements["surface-version"].hidden, false);
+assert.strictEqual(elements["surface-version"].textContent, "v0.83.0 (stale)");
+assert.strictEqual(elements["surface-version"].getAttribute("data-stale"), "true");
+assert.strictEqual(elements["surface-reload"].hidden, false);
+assert.strictEqual(elements["surface-reload"].disabled, false);
+assert.strictEqual(elements["surface-reload"].textContent, "Reload");
+
+applySessionState({
+  session_id: "s1",
+  surface_name: "demo",
+  repo: "demo",
+  repository: true,
+  started_at: 1700000000,
+  model: "m1",
+  effort: null,
+  effort_supported: false,
+  busy: false,
+  queued: 0,
+  last_seq: 0,
+  version: "0.83.0",
+  boot_id: "boot-1",
+  stale: false,
+}, false);
+
+assert.strictEqual(elements["surface-reload"].hidden, true);
+
+const listEl = elements["surface-switcher-list"];
+renderSurfaceList(
+  listEl,
+  [
+    {
+      id: "s1",
+      name: "current-app",
+      root: "/tmp/a",
+      branch: "main",
+      doing: "idle",
+      state: "idle",
+      current: true,
+      url: "http://127.0.0.1:4001/#token=a",
+      error: null,
+      version: "0.83.0",
+      boot_id: "boot-1",
+      stale: false,
+    },
+    {
+      id: "s2",
+      name: "stale-app",
+      root: "/tmp/b",
+      branch: "dev",
+      doing: "idle",
+      state: "idle",
+      current: false,
+      url: "http://127.0.0.1:4002/#token=b",
+      error: null,
+      version: "0.82.0",
+      boot_id: "boot-2",
+      stale: true,
+    },
+  ],
+  [],
+  []
+);
+
+function collectByClass(node, cls, acc) {
+  if (!node) return;
+  if (typeof node.className === "string" && node.className.split(/\s+/).includes(cls)) {
+    acc.push(node);
+  }
+  for (const child of node.children || []) {
+    collectByClass(child, cls, acc);
+  }
+}
+
+const versionNodes = [];
+const staleNodes = [];
+collectByClass(listEl, "surface-switcher-version", versionNodes);
+collectByClass(listEl, "surface-switcher-stale-badge", staleNodes);
+assert.deepStrictEqual(versionNodes.map(n => n.textContent), ["v0.83.0", "v0.82.0"]);
+assert.deepStrictEqual(staleNodes.map(n => n.textContent), ["stale"]);
+"#;
+    run_surface_script(harness);
+}
+
+#[test]
+fn clicking_surface_reload_posts_with_token_and_reloads_on_new_boot_id() {
+    let harness = r#"
+const assert = require("assert");
+
+(async () => {
+  function makeEl(tag) {
+    const attrs = new Map();
+    const classes = new Set();
+    const listeners = new Map();
+    return {
+      tagName: (tag || "div").toUpperCase(),
+      textContent: "",
+      innerHTML: "",
+      hidden: false,
+      disabled: false,
+      value: "",
+      style: {},
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, force) {
+          if (force) classes.add(c); else classes.delete(c);
+          return Boolean(force);
+        },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      click() {
+        for (const fn of listeners.get("click") || []) fn({});
+      },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    };
+  }
+
+  const elements = Object.create(null);
+  function getEl(id) {
+    if (!elements[id]) elements[id] = makeEl(id.includes("btn") || id === "surface-reload" ? "button" : "div");
+    return elements[id];
+  }
+
+  let reloadCount = 0;
+  global.window = {
+    addEventListener() {},
+    location: {
+      reload() { reloadCount += 1; },
+    },
+  };
+  global.document = {
+    title: "",
+    getElementById(id) { return getEl(id); },
+    addEventListener() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+
+  const origSetTimeout = global.setTimeout;
+  global.setTimeout = (fn) => {
+    fn();
+    return 1;
+  };
+
+  try {
+    bindEvents();
+    surfaceToken = "tok-reload-xyz";
+    applySessionState({
+      session_id: "s1",
+      surface_name: "demo",
+      repo: "demo",
+      repository: true,
+      started_at: 1700000000,
+      model: "m1",
+      effort: null,
+      effort_supported: false,
+      busy: false,
+      queued: 0,
+      last_seq: 0,
+      version: "0.83.0",
+      boot_id: "boot-old",
+      stale: true,
+    }, false);
+
+    const reloadBtn = getEl("surface-reload");
+    assert.strictEqual(reloadBtn.hidden, false);
+
+    const conflictCalls = [];
+    global.fetch = async (url, opts) => {
+      conflictCalls.push({ url, opts });
+      return {
+        ok: false,
+        status: 409,
+        async text() {
+          return JSON.stringify({ error: "cannot reload while a model turn is in progress" });
+        },
+      };
+    };
+
+    await handleSurfaceReload();
+    assert.strictEqual(conflictCalls.length, 1);
+    assert.strictEqual(conflictCalls[0].url, "/api/reload");
+    assert.strictEqual(conflictCalls[0].opts.method, "POST");
+    assert.strictEqual(conflictCalls[0].opts.headers["X-Blyte-Token"], "tok-reload-xyz");
+    assert.strictEqual(reloadCount, 0);
+    assert.strictEqual(reloadBtn.disabled, false);
+    assert.strictEqual(reloadBtn.textContent, "Reload");
+    assert.ok(
+      getEl("header-error").textContent.includes("turn is in progress"),
+      getEl("header-error").textContent
+    );
+
+    const calls = [];
+    let sessionPoll = 0;
+    let sawReloadingLabel = false;
+    global.fetch = async (url, opts) => {
+      calls.push({ url, opts });
+      if (url === "/api/reload") {
+        sawReloadingLabel = reloadBtn.textContent === "Reloading…" && reloadBtn.disabled === true;
+        return {
+          ok: true,
+          status: 200,
+          async json() { return { reloading: true }; },
+        };
+      }
+      if (url === "/api/session") {
+        sessionPoll += 1;
+        if (sessionPoll === 1) {
+          throw new Error("connection refused");
+        }
+        if (sessionPoll === 2) {
+          return {
+            ok: true,
+            status: 200,
+            async json() { return { boot_id: "boot-old", version: "0.83.0", stale: true }; },
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async json() { return { boot_id: "boot-new", version: "0.83.0", stale: false }; },
+        };
+      }
+      throw new Error("unexpected fetch: " + url);
+    };
+
+    reloadBtn.click();
+    for (let i = 0; i < 30; i++) {
+      await Promise.resolve();
+    }
+
+    assert.strictEqual(sawReloadingLabel, true, "Reload button should show Reloading… while in flight");
+    assert.strictEqual(calls[0].url, "/api/reload");
+    assert.strictEqual(calls[0].opts.method, "POST");
+    assert.strictEqual(calls[0].opts.headers["X-Blyte-Token"], "tok-reload-xyz");
+    const sessionCalls = calls.filter(c => c.url === "/api/session");
+    assert.strictEqual(sessionCalls.length, 3);
+    assert.strictEqual(sessionCalls[0].opts.headers["X-Blyte-Token"], "tok-reload-xyz");
+    assert.strictEqual(reloadCount, 1);
+  } finally {
+    global.setTimeout = origSetTimeout;
+  }
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+    run_surface_script(harness);
+}
+
+#[test]
+fn boot_id_change_during_polling_triggers_page_reload() {
+    let harness = r#"
+const assert = require("assert");
+
+(async () => {
+  function makeEl() {
+    const attrs = new Map();
+    const classes = new Set();
+    return {
+      textContent: "",
+      innerHTML: "",
+      hidden: false,
+      disabled: false,
+      value: "",
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, force) {
+          if (force) classes.add(c); else classes.delete(c);
+          return Boolean(force);
+        },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    };
+  }
+
+  const elements = Object.create(null);
+  function getEl(id) {
+    if (!elements[id]) elements[id] = makeEl();
+    return elements[id];
+  }
+
+  let reloadCount = 0;
+  global.window = {
+    location: {
+      reload() { reloadCount += 1; },
+    },
+  };
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+
+  surfaceToken = "tok-poll-1";
+  pollingStopped = false;
+
+  applySessionState({
+    session_id: "s1",
+    surface_name: "demo",
+    repo: "demo",
+    repository: true,
+    started_at: 1700000000,
+    model: "m1",
+    effort: null,
+    effort_supported: false,
+    busy: false,
+    queued: 0,
+    last_seq: 0,
+    version: "0.83.0",
+    boot_id: "boot-initial",
+    stale: false,
+  }, false);
+
+  assert.strictEqual(reloadCount, 0);
+
+  let currentBoot = "boot-initial";
+  let currentStale = true;
+  global.fetch = async (url) => {
+    assert.strictEqual(url, "/api/surfaces");
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          surfaces: [
+            {
+              id: "s1",
+              name: "demo",
+              root: "/tmp/demo",
+              branch: "main",
+              doing: "idle",
+              state: "idle",
+              current: true,
+              url: "http://127.0.0.1:4001/#token=tok-poll-1",
+              error: null,
+              version: "0.83.0",
+              boot_id: currentBoot,
+              stale: currentStale,
+            },
+          ],
+          stopped: [],
+          folders: [],
+        };
+      },
+    };
+  };
+
+  await refreshSurfacesInBackground();
+  assert.strictEqual(reloadCount, 0);
+  assert.strictEqual(getEl("surface-reload").hidden, false);
+
+  currentBoot = "boot-reloaded-by-cli";
+  currentStale = false;
+  await refreshSurfacesInBackground();
+  assert.strictEqual(reloadCount, 1);
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+    run_surface_script(harness);
+}

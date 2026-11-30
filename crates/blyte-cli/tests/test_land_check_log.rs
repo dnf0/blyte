@@ -247,6 +247,7 @@ fn failed_check_error_names_the_log() {
         session,
         session_id: "sess-log".to_string(),
         started_at: 1700000000,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
         days: 7,
         token: "surface-secret-token".to_string(),
         message_credential: "peer-msg-credential".to_string(),

@@ -155,6 +155,7 @@ fn make_surface(root: PathBuf) -> (Surface, Arc<Mutex<Vec<String>>>) {
         session,
         session_id: "sess-run-results-test".to_string(),
         started_at: 1_700_000_000,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
         days: 14,
         token: generate_token().unwrap(),
         message_credential: generate_token().unwrap(),

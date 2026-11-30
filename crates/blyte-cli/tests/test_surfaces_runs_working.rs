@@ -111,6 +111,7 @@ fn make_entry(
             "implementing".to_string()
         },
         state,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
     }
 }
 
@@ -141,14 +142,19 @@ fn idle_surface_with_one_running_run_says_so() {
 
     let stdout = String::from_utf8(out).unwrap();
     let lines: Vec<&str> = stdout.lines().collect();
+    let version = blyte_cli::surface_version::CURRENT_VERSION;
+    let ver_w = version.chars().count().max("VERSION".len());
     assert_eq!(lines.len(), 2, "{stdout}");
     assert_eq!(
         lines[0],
-        "NAME   REPOSITORY  BRANCH  STATE                 DOING"
+        format!(
+            "NAME   REPOSITORY  BRANCH  {:<ver_w$}  STATE                 DOING",
+            "VERSION"
+        )
     );
     assert_eq!(
         lines[1],
-        "alpha  repo-one    main    idle (1 run working)  idle"
+        format!("alpha  repo-one    main    {version:<ver_w$}  idle (1 run working)  idle")
     );
 }
 
@@ -181,14 +187,19 @@ fn idle_surface_with_two_running_runs_says_so() {
 
     let stdout = String::from_utf8(out).unwrap();
     let lines: Vec<&str> = stdout.lines().collect();
+    let version = blyte_cli::surface_version::CURRENT_VERSION;
+    let ver_w = version.chars().count().max("VERSION".len());
     assert_eq!(lines.len(), 2, "{stdout}");
     assert_eq!(
         lines[0],
-        "NAME  REPOSITORY  BRANCH  STATE                  DOING"
+        format!(
+            "NAME  REPOSITORY  BRANCH  {:<ver_w$}  STATE                  DOING",
+            "VERSION"
+        )
     );
     assert_eq!(
         lines[1],
-        "beta  repo-two    main    idle (2 runs working)  idle"
+        format!("beta  repo-two    main    {version:<ver_w$}  idle (2 runs working)  idle")
     );
 }
 
@@ -218,9 +229,20 @@ fn idle_surface_with_no_runs_is_unchanged() {
 
     let stdout = String::from_utf8(out).unwrap();
     let lines: Vec<&str> = stdout.lines().collect();
+    let version = blyte_cli::surface_version::CURRENT_VERSION;
+    let ver_w = version.chars().count().max("VERSION".len());
     assert_eq!(lines.len(), 2, "{stdout}");
-    assert_eq!(lines[0], "NAME   REPOSITORY  BRANCH  STATE  DOING");
-    assert_eq!(lines[1], "gamma  repo-zero   main    idle   idle");
+    assert_eq!(
+        lines[0],
+        format!(
+            "NAME   REPOSITORY  BRANCH  {:<ver_w$}  STATE  DOING",
+            "VERSION"
+        )
+    );
+    assert_eq!(
+        lines[1],
+        format!("gamma  repo-zero   main    {version:<ver_w$}  idle   idle")
+    );
 }
 
 #[test]
@@ -252,9 +274,20 @@ fn working_surface_is_unchanged() {
 
     let stdout = String::from_utf8(out).unwrap();
     let lines: Vec<&str> = stdout.lines().collect();
+    let version = blyte_cli::surface_version::CURRENT_VERSION;
+    let ver_w = version.chars().count().max("VERSION".len());
     assert_eq!(lines.len(), 2, "{stdout}");
-    assert_eq!(lines[0], "NAME   REPOSITORY  BRANCH  STATE    DOING");
-    assert_eq!(lines[1], "delta  repo-work   main    working  implementing");
+    assert_eq!(
+        lines[0],
+        format!(
+            "NAME   REPOSITORY  BRANCH  {:<ver_w$}  STATE    DOING",
+            "VERSION"
+        )
+    );
+    assert_eq!(
+        lines[1],
+        format!("delta  repo-work   main    {version:<ver_w$}  working  implementing")
+    );
 }
 
 #[test]

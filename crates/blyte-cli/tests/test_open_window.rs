@@ -66,6 +66,7 @@ fn make_surface(root: PathBuf) -> Surface {
         session,
         session_id: "sess-open-codes".to_string(),
         started_at: 1_700_000_000,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
         days: 14,
         token: generate_token().unwrap(),
         message_credential: generate_token().unwrap(),

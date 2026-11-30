@@ -196,6 +196,32 @@ fn main() {
                     &dir, &name, &opener, &mut out, &mut err,
                 ));
             }
+            blyte_cli::cli::Command::Reload(args) => {
+                let dir = match blyte_cli::surface_registry::registry_dir() {
+                    Ok(dir) => dir,
+                    Err(e) => {
+                        eprintln!("blyte: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                let cwd = match std::env::current_dir() {
+                    Ok(dir) => dir,
+                    Err(e) => {
+                        eprintln!("blyte: cannot read current directory: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                let mut out = std::io::stdout();
+                let mut err = std::io::stderr();
+                std::process::exit(blyte_cli::surfaces_cmd::run_reload(
+                    &dir,
+                    &cwd,
+                    args.target.as_deref(),
+                    args.all,
+                    &mut out,
+                    &mut err,
+                ));
+            }
             blyte_cli::cli::Command::Tell {
                 name,
                 message,

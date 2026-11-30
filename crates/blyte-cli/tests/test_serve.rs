@@ -218,6 +218,7 @@ fn make_surface(
         session,
         session_id: "sess-test-1".to_string(),
         started_at: 1_700_000_000,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
         days: 14,
         token: generate_token().unwrap(),
         message_credential: generate_token().unwrap(),
@@ -364,6 +365,9 @@ fn session_info_shape() {
         "queued",
         "last_seq",
         "state",
+        "version",
+        "boot_id",
+        "stale",
     ]
     .into_iter()
     .collect();
@@ -380,6 +384,15 @@ fn session_info_shape() {
     assert_eq!(obj.get("queued").unwrap(), 0);
     assert_eq!(obj.get("last_seq").unwrap(), 0);
     assert_eq!(obj.get("state").unwrap(), "idle");
+    assert_eq!(
+        obj.get("version").unwrap(),
+        blyte_cli::surface_version::CURRENT_VERSION
+    );
+    assert_eq!(
+        obj.get("boot_id").unwrap(),
+        surface.runtime.boot_id.as_str()
+    );
+    assert_eq!(obj.get("stale").unwrap(), false);
 }
 
 #[test]
@@ -2761,6 +2774,7 @@ fn a_runs_changed_post_combines_without_waiting_for_the_timer() {
             port: 0,
             session_id: "sess-init".to_string(),
             started_at: now,
+            runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
         },
     )
     .unwrap();
@@ -2955,6 +2969,7 @@ fn make_busy_surface(root: PathBuf) -> (Surface, BlockingHandle) {
         session,
         session_id: "sess-test-busy".to_string(),
         started_at: 1_700_000_000,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
         days: 14,
         token: generate_token().unwrap(),
         message_credential: generate_token().unwrap(),
@@ -4053,6 +4068,7 @@ fn stale_registry_entry_does_not_block_name_and_is_removed() {
         started_at: 1_700_000_000,
         doing: "idle".to_string(),
         state: SurfaceState::Idle,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
     };
     write_entry(&reg_dir, &stale_entry).unwrap();
     assert!(entry_path(&reg_dir, stale_id).exists());

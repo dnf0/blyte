@@ -406,6 +406,7 @@ fn make_surface_with_session(
         session,
         session_id: "sess-req-test".to_string(),
         started_at: 1_700_000_000,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
         days: 14,
         token: generate_token().unwrap(),
         message_credential: generate_token().unwrap(),
@@ -2074,6 +2075,7 @@ fn start_stoppable_surface(
         port: 0,
         session_id: format!("sess-{surface_name}"),
         started_at: 1_700_000_000,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
     };
     blyte_cli::surface_dir::write_record_in(
         &blyte_cli::surface_dir::surface_dir(repo, &rec.id),

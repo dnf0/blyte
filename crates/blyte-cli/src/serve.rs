@@ -103,6 +103,7 @@ pub struct Surface {
     pub session: Session,
     pub session_id: String,
     pub started_at: u64,
+    pub runtime: crate::surface_version::SurfaceRuntimeInfo,
     pub days: u64,
     pub token: String,
     pub message_credential: String,
@@ -260,7 +261,14 @@ fn handle_post_start_surface(req: &Request) -> Response {
     }
 }
 
+pub const RELOAD_REUSE_TOKEN_ENV: &str = "BLYTE_RELOAD_REUSE_TOKEN";
+
 type StopTrigger = Arc<dyn Fn() + Send + Sync>;
+
+struct ReloadTrigger {
+    requested: Arc<AtomicBool>,
+    stop: StopTrigger,
+}
 
 fn handle_post_stop(stop_trigger: Option<&StopTrigger>) -> Response {
     if let Some(trigger) = stop_trigger {
@@ -271,6 +279,26 @@ fn handle_post_stop(stop_trigger: Option<&StopTrigger>) -> Response {
         });
     }
     Response::json(202, &serde_json::json!({ "stopping": true }))
+}
+
+fn handle_post_reload(surface: &Surface, reload_trigger: Option<&ReloadTrigger>) -> Response {
+    if surface.session.info().busy {
+        return json_error(409, "cannot reload while a turn is in progress");
+    }
+    if let Err(e) = surface.runtime.verify_executable() {
+        return json_error(500, e);
+    }
+    if let Some(trigger) = reload_trigger {
+        if trigger.requested.swap(true, Ordering::SeqCst) {
+            return json_error(409, "reload is already in progress");
+        }
+        let stop = Arc::clone(&trigger.stop);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            stop();
+        });
+    }
+    Response::json(200, &serde_json::json!({ "reloading": true }))
 }
 
 fn health_response(surface: &Surface) -> Response {
@@ -290,6 +318,10 @@ fn session_response(surface: &Surface) -> Response {
         Ok(v) => v,
         Err(e) => return json_error(500, e),
     };
+    let stale = match surface.runtime.is_stale() {
+        Ok(v) => v,
+        Err(e) => return json_error(500, e),
+    };
     Response::json(
         200,
         &serde_json::json!({
@@ -298,6 +330,9 @@ fn session_response(surface: &Surface) -> Response {
             "repo": surface.repo,
             "repository": repository,
             "started_at": surface.started_at,
+            "version": surface.runtime.version,
+            "boot_id": surface.runtime.boot_id,
+            "stale": stale,
             "model": info.model,
             "effort": info.effort,
             "effort_supported": info.effort_supported,
@@ -1234,7 +1269,7 @@ fn handle_post_open(surface: &Surface, req: &Request, now: u64) -> Response {
 }
 
 pub fn route(surface: &Surface, req: &Request, now: u64) -> Response {
-    route_inner(surface, req, now, None)
+    route_inner(surface, req, now, None, None)
 }
 
 fn route_inner(
@@ -1242,6 +1277,7 @@ fn route_inner(
     req: &Request,
     now: u64,
     stop_trigger: Option<&StopTrigger>,
+    reload_trigger: Option<&ReloadTrigger>,
 ) -> Response {
     if req.path == "/api/peer/messages" && req.method == "POST" {
         if !has_valid_message_credential(surface, req) {
@@ -1337,6 +1373,12 @@ fn route_inner(
                 return method_not_allowed(req);
             }
             handle_post_stop(stop_trigger)
+        }
+        "/api/reload" => {
+            if req.method != "POST" {
+                return method_not_allowed(req);
+            }
+            handle_post_reload(surface, reload_trigger)
         }
         "/api/session/open-codes" => {
             if req.method != "POST" {
@@ -1754,12 +1796,24 @@ fn write_token_file(token_file_path: &Path, token: &str) -> Result<(), String> {
 }
 
 struct TokenFileGuard {
-    path: PathBuf,
+    path: Option<PathBuf>,
+}
+
+impl TokenFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
 }
 
 impl Drop for TokenFileGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if let Some(ref path) = self.path {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -2407,11 +2461,32 @@ where
     std::env::set_var(crate::usage_log::SURFACE_ID_ENV, &surface_id);
     std::env::set_var(crate::usage_log::SURFACE_NAME_ENV, &surface_name);
 
-    let token = match generate_token() {
-        Ok(t) => t,
+    let token_file_path = match blyte_agent::sandbox::surface_token_path_for_id(&surface_id) {
+        Ok(p) => p,
         Err(e) => {
             let _ = writeln!(err, "blyte: {e}");
             return 1;
+        }
+    };
+    let reuse_token_requested = std::env::var_os(RELOAD_REUSE_TOKEN_ENV).is_some();
+    if reuse_token_requested {
+        std::env::remove_var(RELOAD_REUSE_TOKEN_ENV);
+    }
+    let token = if is_resume && reuse_token_requested {
+        match read_reused_token_file(&token_file_path) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = writeln!(err, "blyte: {e}");
+                return 1;
+            }
+        }
+    } else {
+        match generate_token() {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = writeln!(err, "blyte: {e}");
+                return 1;
+            }
         }
     };
     let message_credential = match generate_token() {
@@ -2438,20 +2513,11 @@ where
         }
     };
 
-    let token_file_path = match blyte_agent::sandbox::surface_token_path_for_id(&surface_id) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = writeln!(err, "blyte: {e}");
-            return 1;
-        }
-    };
     if let Err(e) = write_token_file(&token_file_path, &token) {
         let _ = writeln!(err, "blyte: {e}");
         return 1;
     }
-    let _token_guard = TokenFileGuard {
-        path: token_file_path,
-    };
+    let mut token_guard = TokenFileGuard::new(token_file_path.clone());
 
     let message_file_path = match blyte_agent::sandbox::surface_message_path_for_id(&surface_id) {
         Ok(p) => p,
@@ -2464,9 +2530,7 @@ where
         let _ = writeln!(err, "blyte: {e}");
         return 1;
     }
-    let _message_guard = TokenFileGuard {
-        path: message_file_path,
-    };
+    let _message_guard = TokenFileGuard::new(message_file_path);
 
     let mut starting_dir_guard = if is_resume {
         StartingDirGuard { dir: None }
@@ -2491,6 +2555,7 @@ where
         read_roots.push(attachments_dir.clone());
         blyte_agent::tools::set_read_roots(read_roots);
     }
+    let original_allow_read = config.allow_read.clone();
     if !config.allow_read.iter().any(|p| p == &attachments_dir) {
         config.allow_read.push(attachments_dir);
     }
@@ -2557,6 +2622,14 @@ where
             return 1;
         }
     };
+    let runtime = match crate::surface_version::SurfaceRuntimeInfo::current() {
+        Ok(info) => info,
+        Err(e) => {
+            let _ = writeln!(err, "blyte: {e}");
+            let _ = err.flush();
+            return 1;
+        }
+    };
     let record = SurfaceRecord {
         id: surface_id.clone(),
         name: surface_name.clone(),
@@ -2564,6 +2637,7 @@ where
         port: actual_port,
         session_id: session_id.clone(),
         started_at,
+        runtime: runtime.clone(),
     };
     if let Err(e) = crate::surface_dir::write_record_in(&surface_record_dir, &record) {
         let _ = writeln!(err, "blyte: {e}");
@@ -2580,6 +2654,7 @@ where
         started_at,
         doing: "idle".to_string(),
         state: crate::surface_registry::SurfaceState::Idle,
+        runtime: runtime.clone(),
     };
     if let Err(e) = crate::surface_registry::write_entry(&registry_dir, &registry_entry) {
         let _ = writeln!(err, "blyte: {e}");
@@ -2650,6 +2725,9 @@ where
     }
 
     let stop_surface_name = surface_name.clone();
+    let reload_surface_id = surface_id.clone();
+    let reload_workdir = main_checkout.clone();
+    let is_terminal = front_end.is_some();
 
     let surface = Arc::new(Surface {
         surface_id,
@@ -2659,6 +2737,7 @@ where
         session,
         session_id,
         started_at,
+        runtime,
         days: args.days,
         token,
         message_credential,
@@ -2695,15 +2774,67 @@ where
         outcome
     });
 
+    let reload_requested = Arc::new(AtomicBool::new(false));
+    let reload_trigger = ReloadTrigger {
+        requested: Arc::clone(&reload_requested),
+        stop: Arc::clone(&stop_trigger),
+    };
+    let surface_for_reload = Arc::clone(&surface);
+
     let serve_result =
         crate::http::serve_until(listener, should_stop, move |req| match now_duration() {
-            Ok(d) => route_inner(&surface, req, d.as_secs(), Some(&stop_trigger)),
+            Ok(d) => route_inner(
+                &surface,
+                req,
+                d.as_secs(),
+                Some(&stop_trigger),
+                Some(&reload_trigger),
+            ),
             Err(e) => json_error(500, e),
         });
 
     drop(_land_tool_guard);
     drop(_publish_tool_guard);
     drop(timer_guard);
+
+    if serve_result.is_ok() && reload_requested.load(Ordering::SeqCst) {
+        let current_model = surface_for_reload.session.info().model;
+        let exec_path = surface_for_reload.runtime.binary_fingerprint.path.clone();
+        drop(surface_for_reload);
+        drop(_registry_guard);
+        drop(_message_guard);
+        drop(_private_tmp_guard);
+        if let Err(e) = crate::surface_version::verify_executable(&exec_path) {
+            let _ = writeln!(err, "blyte: reload failed: {e}");
+            let _ = err.flush();
+            return 1;
+        }
+        let reload_args = build_reload_args(
+            &reload_surface_id,
+            actual_port,
+            args,
+            &config,
+            &original_allow_read,
+            &current_model,
+            is_terminal,
+        );
+        let _ = writeln!(
+            out,
+            "blyte: reloading surface {stop_surface_name} with {}",
+            exec_path.display()
+        );
+        let _ = out.flush();
+        token_guard.disarm();
+        return exec_reload(
+            &exec_path,
+            &reload_args,
+            &reload_workdir,
+            &token_file_path,
+            err,
+        );
+    }
+
+    drop(surface_for_reload);
 
     match serve_result {
         Ok(()) => {
@@ -2770,6 +2901,149 @@ impl Drop for StartingDirGuard {
     fn drop(&mut self) {
         if let Some(ref dir) = self.dir {
             crate::surface_dir::cleanup_starting_dir(dir);
+        }
+    }
+}
+
+fn read_reused_token_file(path: &Path) -> Result<String, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot reuse surface token from {}: {e}", path.display()))?;
+    let token = raw.trim().to_string();
+    if token.is_empty() {
+        return Err(format!(
+            "surface token file {} is empty; cannot reuse token on reload",
+            path.display()
+        ));
+    }
+    Ok(token)
+}
+
+pub fn build_reload_args(
+    surface_id: &str,
+    port: u16,
+    args: &SurfaceArgs,
+    config: &ReplConfig,
+    allow_read: &[PathBuf],
+    current_model: &str,
+    is_terminal: bool,
+) -> Vec<std::ffi::OsString> {
+    use std::ffi::OsString;
+
+    let mut out: Vec<OsString> = vec![
+        OsString::from("--resume"),
+        OsString::from(surface_id),
+        OsString::from("--port"),
+        OsString::from(port.to_string()),
+        OsString::from("--no-open"),
+    ];
+    if is_terminal {
+        out.push(OsString::from("--terminal"));
+    } else {
+        let open_in = match args.open_in {
+            OpenIn::App => "app",
+            OpenIn::Browser => "browser",
+        };
+        out.push(OsString::from("--open-in"));
+        out.push(OsString::from(open_in));
+    }
+    out.push(OsString::from("--days"));
+    out.push(OsString::from(args.days.to_string()));
+    if !current_model.trim().is_empty() {
+        out.push(OsString::from("--model"));
+        out.push(OsString::from(current_model));
+    }
+    if let Some(ref dispatch_cmd) = config.dispatch_cmd {
+        out.push(OsString::from("--converse"));
+        out.push(OsString::from("--dispatch-cmd"));
+        out.push(OsString::from(dispatch_cmd));
+    } else if let Some(ref gate) = config.gate {
+        out.push(OsString::from("--gate"));
+        out.push(OsString::from(gate));
+    }
+    out.push(OsString::from("--context"));
+    out.push(OsString::from(&config.context_strategy));
+    if let Some(ref container) = config.container {
+        out.push(OsString::from("--container"));
+        out.push(OsString::from(container));
+    }
+    out.push(OsString::from("--max-turns"));
+    out.push(OsString::from(config.max_turns.to_string()));
+    out.push(OsString::from("--max-gates"));
+    out.push(OsString::from(config.max_gates.to_string()));
+    out.push(OsString::from(format!("--rollback={}", config.rollback)));
+    if let Some(fold_budget) = config.fold_budget {
+        out.push(OsString::from("--fold-budget"));
+        out.push(OsString::from(fold_budget.to_string()));
+    }
+    out.push(OsString::from("--sandbox"));
+    out.push(OsString::from(&config.sandbox));
+    if let Some(ref network) = config.network {
+        out.push(OsString::from("--network"));
+        out.push(OsString::from(network));
+    }
+    for path in allow_read {
+        out.push(OsString::from("--allow-read"));
+        out.push(path.as_os_str().to_os_string());
+    }
+    for var in &config.pass_env {
+        out.push(OsString::from("--pass-env"));
+        out.push(OsString::from(var));
+    }
+    out
+}
+
+#[cfg(unix)]
+fn exec_reload<W: Write + ?Sized>(
+    exec_path: &Path,
+    reload_args: &[std::ffi::OsString],
+    workdir: &Path,
+    token_file_path: &Path,
+    err: &mut W,
+) -> i32 {
+    use std::os::unix::process::CommandExt;
+
+    let exec_err = std::process::Command::new(exec_path)
+        .args(reload_args)
+        .current_dir(workdir)
+        .env(RELOAD_REUSE_TOKEN_ENV, "1")
+        .exec();
+    let _ = std::fs::remove_file(token_file_path);
+    let _ = writeln!(
+        err,
+        "blyte: failed to re-exec {}: {exec_err}",
+        exec_path.display()
+    );
+    let _ = err.flush();
+    1
+}
+
+#[cfg(not(unix))]
+fn exec_reload<W: Write + ?Sized>(
+    exec_path: &Path,
+    reload_args: &[std::ffi::OsString],
+    workdir: &Path,
+    token_file_path: &Path,
+    err: &mut W,
+) -> i32 {
+    match std::process::Command::new(exec_path)
+        .args(reload_args)
+        .current_dir(workdir)
+        .env(RELOAD_REUSE_TOKEN_ENV, "1")
+        .status()
+    {
+        Ok(status) => match status.code() {
+            Some(code) => code,
+            None => 1,
+        },
+        Err(e) => {
+            let _ = std::fs::remove_file(token_file_path);
+            let _ = writeln!(
+                err,
+                "blyte: failed to re-launch {}: {e}",
+                exec_path.display()
+            );
+            let _ = err.flush();
+            1
         }
     }
 }

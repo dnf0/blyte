@@ -22,6 +22,9 @@ Commands:
   cost        Show conversation model and implementer costs
   statusline  Print Claude Code's status line with blyte costs
   plan        List a plan's tasks with their state and the command to dispatch each ready one
+  surfaces    List running surfaces on this machine
+  open        Open a running surface's page by name
+  reload      Reload a running surface onto the installed blyte binary
   help        Print this message or the help of the given subcommand(s)
 
 Arguments:
@@ -402,6 +405,23 @@ Options:
       --open-in <app|browser>  Open the surface in an app window (`app`, default) or the default browser (`browser`)
   -h, --help                   Print help
 ```
+
+## blyte reload
+
+```text
+Reload a running surface onto the installed blyte binary
+
+Usage: blyte reload [OPTIONS] [NAME]
+
+Arguments:
+  [NAME]  Surface name or id (defaults to the current folder's running surface)
+
+Options:
+      --all   Reload every running surface
+  -h, --help  Print help
+```
+
+Sends an authenticated `POST /api/reload` request to the target surface (or the current repository's running surface when `[NAME]` is omitted, or every running surface with `--all`). The surface refuses to reload with HTTP 409 Conflict if a model turn is in flight, verifies that the installed `blyte` binary on disk is executable, frees its listener port, and re-execs onto the same port, auth token, and resumed surface without disturbing running background dispatches.
 
 ## Environment
 
