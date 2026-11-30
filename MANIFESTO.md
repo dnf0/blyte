@@ -10,7 +10,7 @@ that division, and on what measuring it taught us.
 
 Holding the model fixed and changing only the harness moves cost by up to 40× and pass rate by a
 few points ([*The Scaffold Effect in Coding Agents*](https://arxiv.org/abs/2607.22585)). Our own numbers say the same. On paired
-plan tasks in real repositories, blyte and agy (Google's Antigravity CLI) running the same model
+plan tasks in real repositories in September 2026, blyte and agy (Google's Antigravity CLI) running the same model
 produced work of comparable quality, and blyte did it in a median 0.53× the time and 0.64× the
 cost. It was cheaper in 58 of 65.
 
