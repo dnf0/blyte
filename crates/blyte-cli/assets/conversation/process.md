@@ -89,6 +89,24 @@ for why (trim long output with `| tail -n 40` or `grep`), record `--verdict redo
 reason so the run is left out of the request, and dispatch it again when what was missing is clear;
 otherwise tell the user. If the budget ran out, ask the user before splitting the work.
 
+### A blocked run
+
+A run that ends `blocked` stopped before any change was made: `[dispatch] setup` or the check
+fails on the untouched commit. blyte sends you the failing lines. Dispatching it again unchanged
+fails the same way.
+
+- **A dependency could not be downloaded or installed** (the sandbox has no network, a package is
+  not in the local cache): run the repository's install command where it has the network, once, as
+  one of the unsandboxed commands the user approves, with a reason that quotes the failing line.
+  Use the command in `blyte.toml` under `[dispatch] setup`; if there is none, the install command
+  the repository documents; if you find neither, ask the user which command to run. Do not invent one. When it
+  exits 0, record the blocked run with `--verdict redone` and the reason, and dispatch the task
+  again under a new id.
+- **The command fails for want of credentials, or the user refuses:** tell the user the exact
+  command and what it needs, and stop. Do not look for tokens or read credential files.
+- **The untouched commit itself fails** (a failing test, a lint error): tell the user. If the task
+  is meant to fix that check, dispatch it again with `--no-base-check`.
+
 ### When blyte tells you a combine failed
 
 blyte combines a request's runs once every one has passed, and tells you only when that fails.
