@@ -1,8 +1,10 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use blyte_provider::{Message, Request, UserPart};
+use regex::Regex;
 
 use crate::shell;
 
@@ -15,7 +17,139 @@ pub struct Redactor {
 
 enum Piece<'a> {
     Raw(&'a str),
+    Literal(&'a str),
     Redacted(&'a str),
+}
+
+struct PatternSet {
+    redacted_marker: Regex,
+    pem_private_key: Regex,
+    github_token: Regex,
+    aws_access_key: Regex,
+    api_key: Regex,
+    url_password: Regex,
+    bearer_header: Regex,
+}
+
+fn patterns() -> &'static PatternSet {
+    static PATTERNS: OnceLock<PatternSet> = OnceLock::new();
+    PATTERNS.get_or_init(|| PatternSet {
+        redacted_marker: Regex::new(r"\[redacted(?: [^\[\]\r\n]+)?\]").unwrap(),
+        pem_private_key: Regex::new(
+            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|.*)",
+        )
+        .unwrap(),
+        github_token: Regex::new(
+            r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b",
+        )
+        .unwrap(),
+        aws_access_key: Regex::new(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b").unwrap(),
+        api_key: Regex::new(
+            r"(?:sk-ant-[A-Za-z0-9_-]{16,}|sk-proj-[A-Za-z0-9_-]{16,}|sk_live_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{35}|xox[baprs]-[A-Za-z0-9_-]{10,})",
+        )
+        .unwrap(),
+        url_password: Regex::new(
+            r#"\b([A-Za-z][A-Za-z0-9+.-]*://[^:@/\s"'<>`?#\[\]()]*:)([^\s/@"'<>?#`]+)(@[A-Za-z0-9.\[\]][A-Za-z0-9._\-\[\]:]*)"#,
+        )
+        .unwrap(),
+        bearer_header: Regex::new(
+            r#"(?i)\b(authorization[ \t]*:[ \t]*bearer[ \t]+)([^\s"'<>`]{8,})"#,
+        )
+        .unwrap(),
+    })
+}
+
+fn is_key_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn split_preserved_markers<'a>(pieces: Vec<Piece<'a>>, re: &Regex) -> Vec<Piece<'a>> {
+    let mut next = Vec::with_capacity(pieces.len());
+    for piece in pieces {
+        match piece {
+            Piece::Raw(s) => {
+                let mut cursor = 0;
+                for m in re.find_iter(s) {
+                    if m.start() > cursor {
+                        next.push(Piece::Raw(&s[cursor..m.start()]));
+                    }
+                    next.push(Piece::Literal(m.as_str()));
+                    cursor = m.end();
+                }
+                if cursor < s.len() {
+                    next.push(Piece::Raw(&s[cursor..]));
+                }
+            }
+            other => next.push(other),
+        }
+    }
+    next
+}
+
+fn replace_whole_matches<'a>(
+    pieces: Vec<Piece<'a>>,
+    re: &Regex,
+    label: &'static str,
+    check_key_bounds: bool,
+) -> Vec<Piece<'a>> {
+    let mut next = Vec::with_capacity(pieces.len());
+    for piece in pieces {
+        match piece {
+            Piece::Raw(s) => {
+                let bytes = s.as_bytes();
+                let mut cursor = 0;
+                for m in re.find_iter(s) {
+                    if check_key_bounds {
+                        let left_ok = m.start() == 0 || !is_key_token_char(bytes[m.start() - 1]);
+                        let right_ok = m.end() == bytes.len() || !is_key_token_char(bytes[m.end()]);
+                        if !left_ok || !right_ok {
+                            continue;
+                        }
+                    }
+                    if m.start() > cursor {
+                        next.push(Piece::Raw(&s[cursor..m.start()]));
+                    }
+                    next.push(Piece::Redacted(label));
+                    cursor = m.end();
+                }
+                if cursor < s.len() {
+                    next.push(Piece::Raw(&s[cursor..]));
+                }
+            }
+            other => next.push(other),
+        }
+    }
+    next
+}
+
+fn replace_capture_group<'a>(
+    pieces: Vec<Piece<'a>>,
+    re: &Regex,
+    group_idx: usize,
+    label: &'static str,
+) -> Vec<Piece<'a>> {
+    let mut next = Vec::with_capacity(pieces.len());
+    for piece in pieces {
+        match piece {
+            Piece::Raw(s) => {
+                let mut cursor = 0;
+                for caps in re.captures_iter(s) {
+                    if let Some(m) = caps.get(group_idx) {
+                        if m.start() > cursor {
+                            next.push(Piece::Raw(&s[cursor..m.start()]));
+                        }
+                        next.push(Piece::Redacted(label));
+                        cursor = m.end();
+                    }
+                }
+                if cursor < s.len() {
+                    next.push(Piece::Raw(&s[cursor..]));
+                }
+            }
+            other => next.push(other),
+        }
+    }
+    next
 }
 
 impl Redactor {
@@ -57,9 +191,6 @@ impl Redactor {
     }
 
     pub fn redact_request(&self, req: &Request) -> Request {
-        if self.pairs.is_empty() {
-            return req.clone();
-        }
         Request {
             system: self.apply(&req.system),
             messages: req
@@ -130,8 +261,8 @@ impl Redactor {
     }
 
     pub fn apply(&self, text: &str) -> String {
-        if self.pairs.is_empty() || text.is_empty() {
-            return text.to_string();
+        if text.is_empty() {
+            return String::new();
         }
         let mut pieces = vec![Piece::Raw(text)];
         for (name, value) in &self.pairs {
@@ -145,6 +276,7 @@ impl Redactor {
             for piece in pieces {
                 match piece {
                     Piece::Redacted(n) => next.push(Piece::Redacted(n)),
+                    Piece::Literal(l) => next.push(Piece::Literal(l)),
                     Piece::Raw(s) => {
                         if !s.contains(value.as_str()) {
                             next.push(Piece::Raw(s));
@@ -165,10 +297,19 @@ impl Redactor {
             }
             pieces = next;
         }
+        let p = patterns();
+        pieces = split_preserved_markers(pieces, &p.redacted_marker);
+        pieces = replace_whole_matches(pieces, &p.pem_private_key, "private key", false);
+        pieces = replace_whole_matches(pieces, &p.github_token, "github token", false);
+        pieces = replace_whole_matches(pieces, &p.aws_access_key, "aws key", false);
+        pieces = replace_whole_matches(pieces, &p.api_key, "api key", true);
+        pieces = replace_capture_group(pieces, &p.url_password, 2, "password");
+        pieces = replace_capture_group(pieces, &p.bearer_header, 2, "bearer token");
+
         let mut out = String::with_capacity(text.len());
         for piece in pieces {
             match piece {
-                Piece::Raw(s) => out.push_str(s),
+                Piece::Raw(s) | Piece::Literal(s) => out.push_str(s),
                 Piece::Redacted(name) => {
                     out.push_str("[redacted ");
                     out.push_str(name);

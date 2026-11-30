@@ -115,13 +115,28 @@ values are read fresh for each result from three sources:
 - entries in the workspace's `.env` that match the same credential-looking test (if `.env` exists
   and cannot be read, the tool result or gate step fails with an error naming the path).
 
+After exact known-secret replacement (so known values keep their `[redacted NAME]` label) and
+without altering already-redacted `[redacted ...]` markers, blyte also redacts unknown secrets that
+match high-confidence format patterns:
+
+- PEM private key blocks (`-----BEGIN ... PRIVATE KEY-----` through `-----END ... PRIVATE KEY-----`,
+  including truncated blocks starting with the BEGIN header);
+- GitHub tokens (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`);
+- AWS access key IDs (`AKIA` or `ASIA` followed by 16 uppercase alphanumerics on word boundaries);
+- provider and API keys (`sk-ant-...`, `sk-proj-...`, `sk_live_...`, `rk_live_...`, `sk-` with at
+  least 20 token characters, Google `AIza` keys, and Slack `xox[baprs]-` tokens);
+- inline URL passwords (`scheme://user:password@host`, preserving scheme, user, and host);
+- `Authorization: Bearer <token>` headers (case-insensitive, token at least 8 non-whitespace
+  characters).
+
 Redaction applies to every tool result and every gate step, and again to every request just
 before it is sent to a model (the run's own model, the research claim check and the second-model
 review), which covers text that reaches a prompt by another route: setup step output, git errors,
 diffs, task and plan text, rules files and attached reports. A linked worktree uses the main
-checkout's `.env` as well as its own. It does not catch secrets blyte does not know (such as a
-token fetched by a command at runtime) or encoded forms of a known value (base64, hex, or split
-across lines).
+checkout's `.env` as well as its own. Pattern redaction uses high-confidence formats only — no
+generic entropy heuristics, so ordinary code, commit hashes, UUIDs, edits and quote checks are not
+broken. Unknown secrets that do not match one of these formats (such as an opaque token fetched at
+runtime) and encoded forms of a secret (base64, hex, or split across lines) are still not caught.
 
 ## Network (`--network=off`)
 

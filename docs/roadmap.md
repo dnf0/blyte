@@ -6,31 +6,45 @@ is listed in `CHANGELOG.md`.
 
 ## In progress
 
-- **Landing from a surface (2026-11-28, `docs/plans/2026-11-28-land-tool.md`):** a page surface
-  has a `land` tool. It merges the pull request of a request it published, after the repository's
-  landing check (`[surface] land_check`) passes in a worktree of the pull request's head and the
-  user approves a card on the page; then it brings the default branch up to date. With
-  `publish = "auto"`, one publish of a request runs at a time. Known secret values are removed
-  from every request sent to a model, not only from tool results and gate output.
+- **First real PR landing from a surface:** `land` is implemented and ready for its first real pull
+  request run from a page surface to exercise the full plan -> dispatch -> review -> publish ->
+  land loop end to end. Releases continue to be cut automatically by CI on merge to `main`.
 
 ## Next
 
 The goal is a surface that does a whole change alone, on Gemini: plan, dispatch, review, publish
 and land. What is left, in the order it blocks that goal:
 
-- **Landing has not been used on a real pull request yet:** the first use from a page surface is
-  the test of the whole path. Cutting a release from a surface is still done by the workflow on
-  merge, not by the surface.
-- **Secret values blyte does not know are still shown to the model:** only exact known values are
-  removed (`docs/security.md`).
+- **Prove `land` on a real pull request:** run the full end-to-end landing path on a live PR from a
+  page surface and close any rough edges surfaced by real use. (Releases remain handled by the CI
+  release workflow on merge.)
+- **Show each running surface's blyte version:** record the blyte version a surface started with
+  and show it in `blyte surfaces` and the surface switcher, flagging surfaces that are running an
+  older version than the installed binary.
+- **Remaining unknown-secret gaps:** high-confidence secret formats are now redacted (`docs/security.md`),
+  while opaque unknown tokens and encoded forms (base64, hex, split across lines) are still outside
+  what static pattern redaction can catch without hurting edits and quote checks.
 
 ## Done
 
 Kept for about the last four weeks; older items are in `CHANGELOG.md` and the git history.
 
-- **2026-11-28** On Linux a run's shell is not granted folders that hold credentials: every grant
-  is compared with the protected paths before a profile is returned (#462). The surface shows
-  what is waiting on the user, starts in another folder, and opens as an app window (#458).
+- **2026-11-30** High-confidence unknown-secret pattern redaction across tool results, gate output
+  and outgoing model requests (`docs/security.md`), and auto-copy on text selection in the web
+  surface chat transcript. Blocked runs tell the conversation model why they stopped and the
+  process explains how to prepare the environment (#492). README and docs lead with the surface and
+  report measured surface outcomes (#487, #491); the surface page shows the blyte tab icon (#490)
+  and names work by what it did rather than commit hashes (#488).
+- **2026-11-29** Landing from a surface (`land` tool, `[surface] land_check`, approval card and
+  default-branch sync), publish in-flight guard, and request-level known-secret redaction on every
+  outgoing model request (#471, #476). `blyte --terminal` as a full surface with the terminal as
+  its front end (#481). Top-bar alerts naming other waiting surfaces (#483). Machine-wide usage
+  page across every surface (#484).
+- **2026-11-28** `publish` defaults to `auto` unless `blyte.toml` sets `ask` (#469). Known secrets
+  redacted from tool results and gate output (#467). On Linux a run's shell is not granted folders
+  that hold credentials: every grant is compared with the protected paths before a profile is
+  returned (#462). The surface shows what is waiting on the user, starts in another folder, and
+  opens as an app window (#458).
 - **2026-11-25 to 2026-11-27** Every `blyte` start is its own surface that owns its runs; a
   machine-wide list of surfaces (`blyte surfaces`, `blyte open`); surfaces message each other with
   `tell` (#425, #427, #429). A surface starts, dispatches, reviews and undoes runs in a folder that
