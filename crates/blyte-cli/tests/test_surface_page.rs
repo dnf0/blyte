@@ -4,6 +4,15 @@ fn load_surface_html() -> String {
 }
 
 #[test]
+fn page_links_the_blyte_symbol_as_its_tab_icon() {
+    let html = load_surface_html();
+    assert!(
+        html.contains("<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">"),
+        "surface page must link /favicon.svg as its icon"
+    );
+}
+
+#[test]
 fn page_has_its_parts() {
     let html = load_surface_html();
     for id in [
