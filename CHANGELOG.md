@@ -1,3 +1,9 @@
+## v0.83.1 (2026-11-30)
+
+### Fix
+
+- **surface**: show redone and landed request states and keep ordered list numbering across nested bullets (#497)
+
 ## v0.83.0 (2026-11-30)
 
 ### Feat
