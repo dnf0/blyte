@@ -1,3 +1,9 @@
+## v0.81.1 (2026-11-30)
+
+### Fix
+
+- the conversation model names work by what it did, not by commit hash (#488)
+
 ## v0.81.0 (2026-11-29)
 
 ### Feat
