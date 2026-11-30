@@ -477,6 +477,50 @@
       font-weight: 500;
     }
 
+    .surface-switcher-version {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--color-muted);
+      padding: 1px 5px;
+      border-radius: 4px;
+      border: 1px solid var(--color-line);
+      background: var(--color-page);
+    }
+
+    .surface-switcher-stale-badge {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--amber-soft);
+      border: 1px solid var(--amber);
+      color: var(--color-strong);
+    }
+
+    .surface-version {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--color-muted);
+      padding: 2px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--color-line);
+      background: var(--color-page);
+    }
+
+    .surface-version-stale {
+      background: var(--amber-soft);
+      border-color: var(--amber);
+      color: var(--color-strong);
+    }
+
+    .surface-reload-btn {
+      padding: 3px 9px;
+      font-size: 11px;
+    }
+
     .surface-switcher-root {
       font-size: 11px;
       color: var(--color-muted);
@@ -3207,6 +3251,8 @@
             <button id="surface-waiting-alert" class="surface-waiting-alert" type="button" hidden></button>
             <div id="surface-switcher-list" class="surface-switcher-list" role="listbox" aria-label="Running surfaces" hidden></div>
           </div>
+          <span id="surface-version" class="surface-version" hidden></span>
+          <button id="surface-reload" class="btn btn-warn surface-reload-btn" type="button" hidden>Reload</button>
           <span id="no-repo-badge" class="no-repo-badge" hidden></span>
           <span id="working-indicator" class="working-pill" hidden>working</span>
         </div>
@@ -3300,9 +3346,16 @@
     const RETRY_DELAYS_MS = [1000, 2000, 4000, 8000];
     const RUNS_POLL_MS = 5000;
     const SURFACES_POLL_MS = 15000;
+    const RELOAD_POLL_MS = 250;
+    const RELOAD_TIMEOUT_MS = 20000;
     const VALID_SURFACE_STATES = new Set(["idle", "working", "approval", "replied"]);
 
     let sessionState = null;
+    let knownBootId = null;
+    let knownVersion = null;
+    let surfaceStale = false;
+    let surfaceReloading = false;
+    let pageReloadTriggered = false;
     let modelsList = [];
     let sessionBusy = false;
     let waitingReplyUnseen = false;
@@ -3612,6 +3665,7 @@
         const rec = id ? approvalsById.get(id) : null;
         btn.disabled = missing || Boolean(rec && rec.inFlight);
       }
+      updateSurfaceRuntimeUI();
     }
 
     function setServerLost(lost) {
@@ -3661,6 +3715,7 @@
       let attempt = 0;
       while (true) {
         try {
+          const wasLost = serverLost;
           const res = await fetch(url, reqOptions);
           setServerLost(false);
           if (res.status === 403 && (isApi || isPost)) {
@@ -3668,6 +3723,8 @@
               stopAllPolling();
             }
             clearSurfaceToken();
+          } else if (wasLost && !surfaceReloading && !pollingStopped) {
+            refreshSurfacesInBackground();
           }
           return res;
         } catch (_) {
@@ -3735,6 +3792,15 @@
       }
       if (typeof data.last_seq !== "number" || !Number.isFinite(data.last_seq)) {
         return route + ": missing or invalid field last_seq";
+      }
+      if (hasOwn(data, "version") && data.version !== undefined && typeof data.version !== "string") {
+        return route + ": invalid field version";
+      }
+      if (hasOwn(data, "boot_id") && data.boot_id !== undefined && typeof data.boot_id !== "string") {
+        return route + ": invalid field boot_id";
+      }
+      if (hasOwn(data, "stale") && data.stale !== undefined && typeof data.stale !== "boolean") {
+        return route + ": invalid field stale";
       }
       return null;
     }
@@ -4167,6 +4233,15 @@
             return "/api/surfaces: surfaces[" + i + "] missing or invalid field " + f;
           }
         }
+        if (hasOwn(s, "version") && s.version !== undefined && typeof s.version !== "string") {
+          return "/api/surfaces: surfaces[" + i + "] invalid field version";
+        }
+        if (hasOwn(s, "boot_id") && s.boot_id !== undefined && typeof s.boot_id !== "string") {
+          return "/api/surfaces: surfaces[" + i + "] invalid field boot_id";
+        }
+        if (hasOwn(s, "stale") && s.stale !== undefined && s.stale !== null && typeof s.stale !== "boolean") {
+          return "/api/surfaces: surfaces[" + i + "] invalid field stale";
+        }
       }
       if (!Array.isArray(data.stopped)) {
         return "/api/surfaces: missing stopped array";
@@ -4519,6 +4594,21 @@
           head.appendChild(branchEl);
         }
 
+        const versionLabel = formatVersionLabel(s && s.version);
+        if (versionLabel) {
+          const versionEl = document.createElement("span");
+          versionEl.className = "surface-switcher-version";
+          versionEl.textContent = versionLabel;
+          head.appendChild(versionEl);
+        }
+
+        if (s && s.stale === true) {
+          const staleEl = document.createElement("span");
+          staleEl.className = "surface-switcher-stale-badge";
+          staleEl.textContent = "stale";
+          head.appendChild(staleEl);
+        }
+
         if (isCurrent) {
           const badgeEl = document.createElement("span");
           badgeEl.className = "surface-switcher-badge";
@@ -4834,6 +4924,10 @@
       }
       updateSwitcherWaitingDot(data.surfaces);
       updateSwitcherWaitingAlert(data.surfaces);
+      const currentSurface = data.surfaces.find(s => s && s.current);
+      if (currentSurface && syncSurfaceRuntime(currentSurface)) {
+        return;
+      }
       renderSurfaceList(list, data.surfaces, data.stopped, data.folders);
     }
 
@@ -4871,6 +4965,10 @@
       }
       updateSwitcherWaitingDot(data.surfaces);
       updateSwitcherWaitingAlert(data.surfaces);
+      const currentSurface = data.surfaces.find(s => s && s.current);
+      if (currentSurface && syncSurfaceRuntime(currentSurface)) {
+        return;
+      }
       if (surfaceSwitcherOpen && !surfaceStarting && !surfaceStopConfirming && typeof document !== "undefined") {
         const active = document.activeElement;
         if (active && active.id === "surface-start-folder") {
@@ -4880,6 +4978,164 @@
         if (list) {
           renderSurfaceList(list, data.surfaces, data.stopped, data.folders);
         }
+      }
+    }
+
+    function formatVersionLabel(version) {
+      if (typeof version !== "string") return "";
+      const trimmed = version.trim();
+      if (!trimmed) return "";
+      return trimmed.startsWith("v") ? trimmed : "v" + trimmed;
+    }
+
+    function updateSurfaceRuntimeUI() {
+      if (typeof document === "undefined") return;
+      const versionEl = document.getElementById("surface-version");
+      if (versionEl) {
+        const rawVersion = knownVersion || (sessionState && sessionState.version) || "";
+        const label = formatVersionLabel(rawVersion);
+        if (label) {
+          versionEl.textContent = surfaceStale ? label + " (stale)" : label;
+          versionEl.setAttribute("data-version", rawVersion);
+          versionEl.setAttribute("data-stale", surfaceStale ? "true" : "false");
+          if (versionEl.classList && typeof versionEl.classList.toggle === "function") {
+            versionEl.classList.toggle("surface-version-stale", surfaceStale);
+          }
+          versionEl.hidden = false;
+        } else {
+          versionEl.textContent = "";
+          versionEl.hidden = true;
+        }
+      }
+      const reloadBtn = document.getElementById("surface-reload");
+      if (reloadBtn) {
+        reloadBtn.hidden = !surfaceStale && !surfaceReloading;
+        reloadBtn.disabled = surfaceReloading || !surfaceToken;
+        reloadBtn.textContent = surfaceReloading ? "Reloading…" : "Reload";
+        reloadBtn.setAttribute("data-reloading", surfaceReloading ? "true" : "false");
+      }
+    }
+
+    function triggerPageReload() {
+      if (pageReloadTriggered) return;
+      pageReloadTriggered = true;
+      stopAllPolling();
+      if (typeof window !== "undefined" && window.location && typeof window.location.reload === "function") {
+        window.location.reload();
+      }
+    }
+
+    function syncSurfaceRuntime(data) {
+      if (!isPlainObject(data)) return false;
+      const bootId = typeof data.boot_id === "string" && data.boot_id.trim() ? data.boot_id.trim() : null;
+      const version = typeof data.version === "string" && data.version.trim() ? data.version.trim() : null;
+      if (typeof data.stale === "boolean") {
+        surfaceStale = data.stale;
+      }
+      let changed = false;
+      if (bootId) {
+        if (knownBootId !== null && knownBootId !== bootId) {
+          changed = true;
+        }
+        knownBootId = bootId;
+      }
+      if (version) {
+        if (knownVersion !== null && knownVersion !== version) {
+          changed = true;
+        }
+        knownVersion = version;
+      }
+      updateSurfaceRuntimeUI();
+      if (changed) {
+        triggerPageReload();
+        return true;
+      }
+      return false;
+    }
+
+    async function waitForSurfaceBack(previousBootId, previousVersion) {
+      const startedAt = Date.now();
+      while (Date.now() - startedAt < RELOAD_TIMEOUT_MS) {
+        await new Promise(resolve => setTimeout(resolve, RELOAD_POLL_MS));
+        const headers = {};
+        if (surfaceToken) {
+          headers[TOKEN_HEADER] = surfaceToken;
+        }
+        let res;
+        try {
+          res = await fetch("/api/session", { headers });
+        } catch (_) {
+          continue;
+        }
+        if (!res.ok) {
+          continue;
+        }
+        let data;
+        try {
+          data = await res.json();
+        } catch (_) {
+          continue;
+        }
+        const nextBootId = isPlainObject(data) && typeof data.boot_id === "string" ? data.boot_id.trim() : "";
+        const nextVersion = isPlainObject(data) && typeof data.version === "string" ? data.version.trim() : "";
+        if ((previousBootId && nextBootId && nextBootId !== previousBootId) ||
+            (previousVersion && nextVersion && nextVersion !== previousVersion) ||
+            (!previousBootId && !previousVersion && nextBootId)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    async function handleSurfaceReload() {
+      if (surfaceReloading || !surfaceToken || typeof fetch !== "function") {
+        return;
+      }
+      const previousBootId = knownBootId;
+      const previousVersion = knownVersion;
+      surfaceReloading = true;
+      setHeaderError("");
+      updateSurfaceRuntimeUI();
+
+      const headers = { "Content-Type": "application/json" };
+      headers[TOKEN_HEADER] = surfaceToken;
+      let res;
+      try {
+        res = await fetch("/api/reload", {
+          method: "POST",
+          headers,
+          body: "{}",
+        });
+      } catch (err) {
+        surfaceReloading = false;
+        updateSurfaceRuntimeUI();
+        setHeaderError("Failed to reload surface: " + (err && err.message ? err.message : String(err)));
+        return;
+      }
+      if (res.status === 403) {
+        surfaceReloading = false;
+        stopAllPolling();
+        clearSurfaceToken();
+        updateSurfaceRuntimeUI();
+        return;
+      }
+      if (!res.ok) {
+        const msg = await parseErrorPayload(res, "/api/reload");
+        surfaceReloading = false;
+        updateSurfaceRuntimeUI();
+        setHeaderError(msg);
+        return;
+      }
+
+      stopAllPolling();
+      const cameBack = await waitForSurfaceBack(previousBootId, previousVersion);
+      if (cameBack) {
+        triggerPageReload();
+      } else {
+        surfaceReloading = false;
+        updateSurfaceRuntimeUI();
+        setHeaderError("Surface did not come back up after reload.");
+        startPolling();
       }
     }
 
@@ -4943,6 +5199,7 @@
         effortEl.value = data.effort === null ? "" : data.effort;
         effortEl.disabled = !surfaceToken || !data.effort_supported;
       }
+      syncSurfaceRuntime(data);
       updateWorkingState();
     }
 
@@ -8933,6 +9190,13 @@
       document.getElementById("effort-select").addEventListener("change", (e) => {
         changeEffort(e.target.value === "" ? null : e.target.value);
       });
+
+      const reloadBtn = document.getElementById("surface-reload");
+      if (reloadBtn) {
+        reloadBtn.addEventListener("click", () => {
+          handleSurfaceReload();
+        });
+      }
 
       document.getElementById("conversation-form").addEventListener("submit", (e) => {
         e.preventDefault();

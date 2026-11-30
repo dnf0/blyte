@@ -108,6 +108,10 @@ impl SurfaceRuntimeInfo {
         self.binary_fingerprint.is_stale()
     }
 
+    pub fn verify_executable(&self) -> Result<(), String> {
+        verify_executable(&self.binary_fingerprint.path)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.version.trim().is_empty() {
             return Err("surface version cannot be empty".to_string());
@@ -155,4 +159,42 @@ fn hex_encode(bytes: &[u8]) -> String {
         let _ = write!(out, "{b:02x}");
     }
     out
+}
+
+pub fn verify_executable(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("blyte binary path is empty".to_string());
+    }
+    let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => format!("blyte binary not found at {}", path.display()),
+        _ => format!("cannot inspect blyte binary at {}: {e}", path.display()),
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "blyte binary at {} is not a regular file",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err(format!(
+                "blyte binary at {} is not executable",
+                path.display()
+            ));
+        }
+        let cpath = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| format!("blyte binary path {} contains a NUL byte", path.display()))?;
+        if unsafe { libc::access(cpath.as_ptr(), libc::X_OK) } != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!(
+                "blyte binary at {} is not executable: {err}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
 }

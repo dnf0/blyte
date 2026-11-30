@@ -73,6 +73,8 @@ pub enum Command {
         #[arg(long = "open-in", value_name = "app|browser")]
         open_in: Option<String>,
     },
+    /// Reload a running surface onto the installed blyte binary
+    Reload(ReloadArgs),
     /// Send a message to a running surface
     Tell {
         name: String,
@@ -94,6 +96,17 @@ pub enum Command {
 pub struct UndoArgs {
     /// Run id to undo
     pub id: String,
+}
+
+#[derive(clap::Args, Debug, PartialEq, Clone)]
+pub struct ReloadArgs {
+    /// Surface name or id (defaults to the current folder's running surface)
+    #[arg(value_name = "NAME", conflicts_with = "all")]
+    pub target: Option<String>,
+
+    /// Reload every running surface
+    #[arg(long)]
+    pub all: bool,
 }
 
 #[derive(clap::Args, Debug, PartialEq, Clone)]

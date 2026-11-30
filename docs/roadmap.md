@@ -6,29 +6,26 @@ is listed in `CHANGELOG.md`.
 
 ## In progress
 
-- **First real PR landing from a surface:** `land` is implemented and ready for its first real pull
-  request run from a page surface to exercise the full plan -> dispatch -> review -> publish ->
-  land loop end to end. Releases continue to be cut automatically by CI on merge to `main`.
+- **Remaining unknown-secret gaps:** high-confidence secret formats are redacted (`docs/security.md`),
+  while opaque unknown tokens and encoded forms (base64, hex, split across lines) remain outside
+  what static pattern redaction can catch without hurting edits and quote checks.
 
 ## Next
 
 The goal is a surface that does a whole change alone, on Gemini: plan, dispatch, review, publish
-and land. What is left, in the order it blocks that goal:
+and land. The full end-to-end loop is now proven on live PRs (#495, #497); next priorities:
 
-- **Prove `land` on a real pull request:** run the full end-to-end landing path on a live PR from a
-  page surface and close any rough edges surfaced by real use. (Releases remain handled by the CI
-  release workflow on merge.)
-- **Show each running surface's blyte version:** record the blyte version a surface started with
-  and show it in `blyte surfaces` and the surface switcher, flagging surfaces that are running an
-  older version than the installed binary.
-- **Remaining unknown-secret gaps:** high-confidence secret formats are now redacted (`docs/security.md`),
-  while opaque unknown tokens and encoded forms (base64, hex, split across lines) are still outside
-  what static pattern redaction can catch without hurting edits and quote checks.
+- **Remaining unknown-secret gaps:** strengthen redaction for opaque unknown tokens and encoded
+  forms without hurting edits and quote checks.
 
 ## Done
 
 Kept for about the last four weeks; older items are in `CHANGELOG.md` and the git history.
 
+- **2026-12-01** Surface version tracking, binary fingerprint staleness detection, and graceful
+  live reload (`POST /api/reload`, `blyte reload [<name-or-id> | --all]`, top-bar Reload button,
+  and automatic browser reload on `boot_id`/version change). `land` proven end-to-end on live PRs
+  (#495, #497).
 - **2026-11-30** High-confidence unknown-secret pattern redaction across tool results, gate output
   and outgoing model requests (`docs/security.md`), and auto-copy on text selection in the web
   surface chat transcript. Blocked runs tell the conversation model why they stopped and the

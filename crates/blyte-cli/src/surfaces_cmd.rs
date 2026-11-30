@@ -13,6 +13,8 @@ use crate::surface_registry::{
 };
 
 const OPEN_CODE_TIMEOUT: Duration = Duration::from_secs(5);
+const RELOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+const RELOAD_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_OPEN_CODE_RESPONSE_BYTES: usize = 64 * 1024;
 const RUNS_WINDOW_DAYS: u64 = 14;
 
@@ -640,6 +642,327 @@ pub fn run_open(
     opener(&url);
     let _ = writeln!(out, "blyte: opened surface {}", entry.name);
     0
+}
+
+fn http_json_request(
+    name: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<&str>,
+    timeout: Duration,
+) -> Result<(u16, String), String> {
+    let deadline = Instant::now() + timeout;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| {
+        if e.kind() == ErrorKind::ConnectionRefused {
+            format!("surface {name} refused the connection on port {port}")
+        } else {
+            format!("cannot connect to surface {name} on port {port}: {e}")
+        }
+    })?;
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(format!("surface {name} timed out on port {port}"));
+    }
+    let _ = stream.set_write_timeout(Some(remaining));
+
+    let req = match body {
+        Some(payload) => format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{TOKEN_HEADER}: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        ),
+        None => format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{TOKEN_HEADER}: {token}\r\nConnection: close\r\n\r\n"
+        ),
+    };
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("failed to contact surface {name}: {e}"))?;
+
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if raw.len() >= MAX_OPEN_CODE_RESPONSE_BYTES {
+            return Err(format!(
+                "surface {name} gave an answer blyte does not understand"
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("surface {name} timed out on port {port}"));
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        let max_read = (MAX_OPEN_CODE_RESPONSE_BYTES - raw.len()).min(chunk.len());
+        match stream.read(&mut chunk[..max_read]) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::TimedOut || e.kind() == ErrorKind::WouldBlock => {
+                return Err(format!("surface {name} timed out on port {port}"));
+            }
+            Err(e) => {
+                return Err(format!("failed to read answer from surface {name}: {e}"));
+            }
+        }
+    }
+
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| format!("surface {name} gave an answer blyte does not understand"))?;
+    let (head, resp_body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| format!("surface {name} gave an answer blyte does not understand"))?;
+    let status = parse_http_status(head)
+        .map_err(|_| format!("surface {name} gave an answer blyte does not understand"))?;
+    Ok((status, resp_body.to_string()))
+}
+
+pub fn request_reload(entry: &RegistryEntry, token: &str) -> Result<(), String> {
+    let (status, resp_body) = http_json_request(
+        &entry.name,
+        entry.port,
+        "POST",
+        "/api/reload",
+        token,
+        Some("{}"),
+        OPEN_CODE_TIMEOUT,
+    )?;
+    if status != 200 {
+        let detail = serde_json::from_str::<serde_json::Value>(&resp_body)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string));
+        return match detail {
+            Some(msg) if !msg.trim().is_empty() => Err(format!(
+                "surface {} failed to reload (HTTP {status}): {msg}",
+                entry.name
+            )),
+            _ => Err(format!(
+                "surface {} failed to reload (HTTP {status})",
+                entry.name
+            )),
+        };
+    }
+    let parsed: serde_json::Value = serde_json::from_str(&resp_body).map_err(|_| {
+        format!(
+            "surface {} gave an answer blyte does not understand",
+            entry.name
+        )
+    })?;
+    if parsed.get("reloading").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(format!(
+            "surface {} gave an answer blyte does not understand",
+            entry.name
+        ));
+    }
+    Ok(())
+}
+
+fn wait_for_reloaded_surface(
+    entry: &RegistryEntry,
+    token: &str,
+    timeout: Duration,
+) -> Result<(String, String), String> {
+    let deadline = Instant::now() + timeout;
+    let mut last_error: Option<String> = None;
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let step_timeout = remaining.min(Duration::from_secs(2));
+        match http_json_request(
+            &entry.name,
+            entry.port,
+            "GET",
+            "/api/session",
+            token,
+            None,
+            step_timeout,
+        ) {
+            Ok((200, body)) => {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if let (Some(boot_id), Some(version)) = (
+                        parsed
+                            .get("boot_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim),
+                        parsed
+                            .get("version")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim),
+                    ) {
+                        if !boot_id.is_empty() && boot_id != entry.runtime.boot_id {
+                            return Ok((version.to_string(), boot_id.to_string()));
+                        }
+                    }
+                }
+            }
+            Ok((status, _)) => {
+                last_error = Some(format!("HTTP {status} while waiting for reload"));
+            }
+            Err(e) => {
+                last_error = Some(e);
+            }
+        }
+        std::thread::sleep(RELOAD_POLL_INTERVAL);
+    }
+    match last_error {
+        Some(e) => Err(format!(
+            "surface {} did not come back after reload within {}s ({e})",
+            entry.name,
+            timeout.as_secs()
+        )),
+        None => Err(format!(
+            "surface {} did not report a new boot_id after reload within {}s",
+            entry.name,
+            timeout.as_secs()
+        )),
+    }
+}
+
+fn select_reload_targets(
+    dir: &Path,
+    cwd: &Path,
+    target: Option<&str>,
+    all: bool,
+    err: &mut dyn Write,
+) -> Result<Vec<RegistryEntry>, String> {
+    let listing = live_entries(dir)?;
+    report_unreadable(&listing.unreadable, err);
+    let mut entries = listing.entries;
+    entries.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.started_at.cmp(&b.started_at))
+    });
+
+    if all {
+        return Ok(entries);
+    }
+
+    if let Some(name_or_id) = target {
+        let matches: Vec<RegistryEntry> = entries
+            .iter()
+            .filter(|e| e.id == name_or_id || e.name == name_or_id)
+            .cloned()
+            .collect();
+        return match matches.len() {
+            0 => {
+                if entries.is_empty() {
+                    Err(format!(
+                        "no running surface named {name_or_id} (no surfaces are running)"
+                    ))
+                } else {
+                    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+                    Err(format!(
+                        "no running surface named {name_or_id}; running surfaces: {}",
+                        names.join(", ")
+                    ))
+                }
+            }
+            1 => Ok(matches),
+            _ => {
+                let ids: Vec<&str> = matches.iter().map(|e| e.id.as_str()).collect();
+                Err(format!(
+                    "more than one running surface is named {name_or_id}; specify by id: {}",
+                    ids.join(", ")
+                ))
+            }
+        };
+    }
+
+    let root = crate::serve::resolve_folder(cwd)?;
+    let matches: Vec<RegistryEntry> = entries.into_iter().filter(|e| e.root == root).collect();
+    match matches.len() {
+        0 => Err(format!("no running surface for {}", root.display())),
+        1 => Ok(matches),
+        _ => {
+            let names: Vec<String> = matches
+                .iter()
+                .map(|e| format!("{} ({})", e.name, e.id))
+                .collect();
+            Err(format!(
+                "multiple surfaces are running for {}; specify one by name or id: {}",
+                root.display(),
+                names.join(", ")
+            ))
+        }
+    }
+}
+
+pub fn run_reload(
+    dir: &Path,
+    cwd: &Path,
+    target: Option<&str>,
+    all: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let targets = match select_reload_targets(dir, cwd, target, all, err) {
+        Ok(targets) => targets,
+        Err(e) => {
+            let _ = writeln!(err, "blyte: {e}");
+            return 1;
+        }
+    };
+
+    if targets.is_empty() {
+        let _ = writeln!(out, "blyte: no surfaces are running");
+        return 0;
+    }
+
+    let mut had_error = false;
+    let mut pending: Vec<(RegistryEntry, String)> = Vec::new();
+    for entry in targets {
+        let token = match read_surface_token(&entry) {
+            Ok(token) => token,
+            Err(e) => {
+                let _ = writeln!(err, "blyte: {e}");
+                had_error = true;
+                continue;
+            }
+        };
+        if let Err(e) = request_reload(&entry, &token) {
+            let _ = writeln!(err, "blyte: {e}");
+            had_error = true;
+            continue;
+        }
+        pending.push((entry, token));
+    }
+
+    for (entry, token) in pending {
+        match wait_for_reloaded_surface(&entry, &token, RELOAD_WAIT_TIMEOUT) {
+            Ok((new_version, _new_boot_id)) => {
+                if !new_version.is_empty() && new_version != entry.runtime.version {
+                    let _ = writeln!(
+                        out,
+                        "blyte: reloaded surface {} ({} -> {})",
+                        entry.name, entry.runtime.version, new_version
+                    );
+                } else {
+                    let version_label = if new_version.is_empty() {
+                        entry.runtime.version.as_str()
+                    } else {
+                        new_version.as_str()
+                    };
+                    let _ = writeln!(
+                        out,
+                        "blyte: reloaded surface {} ({version_label})",
+                        entry.name
+                    );
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(err, "blyte: {e}");
+                had_error = true;
+            }
+        }
+    }
+
+    if had_error {
+        1
+    } else {
+        0
+    }
 }
 
 #[cfg(test)]
