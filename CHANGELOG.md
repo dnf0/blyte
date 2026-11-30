@@ -1,3 +1,9 @@
+## v0.83.0 (2026-11-30)
+
+### Feat
+
+- redact high-confidence unknown secrets, auto-copy chat selections, and update roadmap (#495)
+
 ## v0.82.0 (2026-11-30)
 
 ### Feat
