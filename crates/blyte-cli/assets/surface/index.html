@@ -2795,6 +2795,11 @@
       margin: 0.25em 0;
     }
 
+    .report-body li > ul,
+    .report-body li > ol {
+      margin: 0.25em 0;
+    }
+
     .report-body code {
       font-family: var(--font-mono);
       font-size: 12px;
@@ -2913,8 +2918,14 @@
       border-left-color: var(--pass);
     }
 
-    .request-card.request-state-done {
+    .request-card.request-state-done,
+    .request-card.request-state-landed {
       border-left-color: var(--merged);
+    }
+
+    .request-card.request-state-redone {
+      border-left-color: var(--color-line-dark);
+      opacity: 0.72;
     }
 
     .request-card.request-state-conflict,
@@ -2941,9 +2952,26 @@
       border-color: var(--brand-rust);
     }
 
-    .outcome-pill.request-done {
+    .outcome-pill.request-done,
+    .outcome-pill.request-landed {
       background: var(--merged-soft);
       border-color: var(--merged);
+    }
+
+    .outcome-pill.request-redone {
+      background: var(--lane);
+      border-color: var(--color-line-dark);
+      color: var(--color-muted);
+    }
+
+    .request-landed-label {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 4px;
+      background: var(--merged-soft);
+      border: 1px solid var(--merged);
+      color: var(--color-strong);
     }
 
     .request-runs {
@@ -6116,9 +6144,94 @@
       const isUl = (line) => /^ {0,3}[-*+]\s+(.+)$/.test(line);
       const isOl = (line) => /^ {0,3}\d+\.\s+(.+)$/.test(line);
 
+      const parseListItem = (line) => {
+        const ulMatch = line.match(/^([ \t]*)[-*+]\s+(.+)$/);
+        if (ulMatch) {
+          return {
+            indent: ulMatch[1].replace(/\t/g, "    ").length,
+            kind: "ul",
+            start: 1,
+            content: ulMatch[2],
+          };
+        }
+        const olMatch = line.match(/^([ \t]*)(\d+)\.\s+(.+)$/);
+        if (olMatch) {
+          return {
+            indent: olMatch[1].replace(/\t/g, "    ").length,
+            kind: "ol",
+            start: parseInt(olMatch[2], 10),
+            content: olMatch[3],
+          };
+        }
+        return null;
+      };
+
       const lines = String(text).replace(/\r\n?/g, "\n").split("\n");
       const blocks = [];
       let i = 0;
+
+      const peekNextNonBlank = (startIdx) => {
+        let j = startIdx;
+        while (j < lines.length && lines[j].trim() === "") {
+          j += 1;
+        }
+        return j;
+      };
+
+      const parseList = (baseIndent, listKind) => {
+        const items = [];
+        let startNum = 1;
+        let first = true;
+        while (i < lines.length) {
+          let lineIdx = i;
+          if (lines[lineIdx].trim() === "") {
+            const nextIdx = peekNextNonBlank(lineIdx);
+            if (nextIdx >= lines.length) break;
+            const nextItem = parseListItem(lines[nextIdx]);
+            if (!nextItem || nextItem.indent !== baseIndent || nextItem.kind !== listKind) {
+              break;
+            }
+            i = nextIdx;
+            lineIdx = nextIdx;
+          }
+          const item = parseListItem(lines[lineIdx]);
+          if (!item || item.indent !== baseIndent || item.kind !== listKind) {
+            break;
+          }
+          if (first) {
+            startNum = item.start;
+            first = false;
+          }
+          i += 1;
+          const nested = [];
+          while (i < lines.length) {
+            let subIdx = i;
+            if (lines[subIdx].trim() === "") {
+              const nextIdx = peekNextNonBlank(subIdx);
+              if (nextIdx >= lines.length) break;
+              const nextItem = parseListItem(lines[nextIdx]);
+              if (!nextItem || nextItem.indent <= baseIndent) {
+                break;
+              }
+              i = nextIdx;
+              subIdx = nextIdx;
+            }
+            const subItem = parseListItem(lines[subIdx]);
+            if (!subItem || subItem.indent <= baseIndent) {
+              break;
+            }
+            nested.push(parseList(subItem.indent, subItem.kind));
+          }
+          items.push("<li>" + renderInline(item.content) + nested.join("") + "</li>");
+        }
+        if (listKind === "ol") {
+          const openTag = Number.isFinite(startNum) && startNum !== 1
+            ? '<ol start="' + startNum + '">'
+            : "<ol>";
+          return openTag + items.join("") + "</ol>";
+        }
+        return "<ul>" + items.join("") + "</ul>";
+      };
 
       while (i < lines.length) {
         const line = lines[i];
@@ -6173,27 +6286,9 @@
           continue;
         }
 
-        if (isUl(line)) {
-          const items = [];
-          while (i < lines.length) {
-            const m = lines[i].match(/^ {0,3}[-*+]\s+(.+)$/);
-            if (!m) break;
-            items.push("<li>" + renderInline(m[1]) + "</li>");
-            i += 1;
-          }
-          blocks.push("<ul>" + items.join("") + "</ul>");
-          continue;
-        }
-
-        if (isOl(line)) {
-          const items = [];
-          while (i < lines.length) {
-            const m = lines[i].match(/^ {0,3}\d+\.\s+(.+)$/);
-            if (!m) break;
-            items.push("<li>" + renderInline(m[1]) + "</li>");
-            i += 1;
-          }
-          blocks.push("<ol>" + items.join("") + "</ol>");
+        if (isUl(line) || isOl(line)) {
+          const firstItem = parseListItem(line);
+          blocks.push(parseList(firstItem.indent, firstItem.kind));
           continue;
         }
 
@@ -7949,6 +8044,7 @@
           }
           break;
         case "done":
+        case "landed":
           if (hasOwn(req, "branch") && req.branch !== null && (typeof req.branch !== "string" || req.branch.length === 0)) {
             errors.push("missing or invalid field: branch");
           }
@@ -7971,9 +8067,14 @@
           if (hasOwn(req, "pushed") && typeof req.pushed !== "boolean") {
             errors.push("missing or invalid field: pushed");
           }
+          if (hasOwn(req, "landed") && typeof req.landed !== "boolean") {
+            errors.push("missing or invalid field: landed");
+          }
           if (hasOwn(req, "pull_request_url") && req.pull_request_url !== null && typeof req.pull_request_url !== "string") {
             errors.push("missing or invalid field: pull_request_url");
           }
+          break;
+        case "redone":
           break;
         case "conflict":
           if (!hasOwn(req, "conflicting_run") || typeof req.conflicting_run !== "string" || req.conflicting_run.length === 0) {
@@ -8047,6 +8148,14 @@
         pillClass += " request-done";
         cardStateClass = "request-state-done";
         stateLabel = "Done";
+      } else if (stateName === "landed") {
+        pillClass += " request-landed";
+        cardStateClass = "request-state-landed";
+        stateLabel = "landed";
+      } else if (stateName === "redone") {
+        pillClass += " request-redone";
+        cardStateClass = "request-state-redone";
+        stateLabel = "redone";
       } else if (stateName === "conflict" || stateName === "check_failed" || stateName === "error") {
         pillClass += " failed";
         cardStateClass = "request-state-" + stateName;
@@ -8148,6 +8257,30 @@
           ? '<div class="row-actions request-actions">' + renderPullRequestLink(req.pull_request_url) + '</div>'
           : "";
         bodyHtml = metaRowHtml + commitsHtml + prLinkHtml;
+      } else if (stateName === "landed") {
+        const metaRowHtml = typeof req.branch === "string" && req.branch.length > 0
+          ? '<div class="request-meta-row"><span class="request-branch mono">' + escapeHtml(req.branch) + '</span></div>'
+          : "";
+        const commitsHtml = Array.isArray(req.commits) && req.commits.length > 0
+          ? '<div class="request-commits">' +
+              req.commits.map(c =>
+                '<div class="request-commit">' +
+                  '<span class="request-sha mono">' + escapeHtml(c.sha.slice(0, 7)) + '</span>' +
+                  '<span class="request-subject">' + escapeHtml(c.subject) + '</span>' +
+                '</div>'
+              ).join("") +
+            '</div>'
+          : "";
+        const prLinkHtml = typeof req.pull_request_url === "string" && req.pull_request_url.length > 0
+          ? renderPullRequestLink(req.pull_request_url)
+          : "";
+        const actionsHtml = '<div class="row-actions request-actions">' +
+            '<span class="request-landed-label">Landed</span>' +
+            prLinkHtml +
+          '</div>';
+        bodyHtml = metaRowHtml + commitsHtml + actionsHtml;
+      } else if (stateName === "redone") {
+        bodyHtml = '<div class="request-muted">Every run was redone.</div>';
       } else if (stateName === "conflict") {
         const filesHtml = '<ul class="details-list">' +
             req.conflicting_files.map(f => '<li>' + escapeHtml(f) + '</li>').join("") +
@@ -8198,6 +8331,15 @@
       return false;
     }
 
+    function isTerminalRequestState(state) {
+      return state === "done" || state === "landed" || state === "redone";
+    }
+
+    function countOpenRequests(requests) {
+      if (!Array.isArray(requests)) return 0;
+      return requests.filter(req => !(isPlainObject(req) && isTerminalRequestState(req.state))).length;
+    }
+
     function renderRequestsList(requests, panelState) {
       const state = isPlainObject(panelState) ? panelState : {};
       const errText = typeof state.error === "string" ? state.error : "";
@@ -8212,9 +8354,9 @@
         return html;
       }
       const ordered = requests.slice().sort((a, b) => {
-        const aDone = isPlainObject(a) && a.state === "done" ? 1 : 0;
-        const bDone = isPlainObject(b) && b.state === "done" ? 1 : 0;
-        return aDone - bDone;
+        const aTerminal = isPlainObject(a) && isTerminalRequestState(a.state) ? 1 : 0;
+        const bTerminal = isPlainObject(b) && isTerminalRequestState(b.state) ? 1 : 0;
+        return aTerminal - bTerminal;
       });
       const cardsHtml = ordered.map(req => {
         const reqId = isPlainObject(req) && typeof req.request === "string" ? req.request : "";
@@ -8233,8 +8375,9 @@
       if (typeof document === "undefined") return;
       const tab = document.getElementById("map-tab-requests");
       if (!tab) return;
-      tab.textContent = liveRequests.length > 0
-        ? "Requests (" + liveRequests.length + ")"
+      const openCount = countOpenRequests(liveRequests);
+      tab.textContent = openCount > 0
+        ? "Requests (" + openCount + ")"
         : "Requests";
     }
 

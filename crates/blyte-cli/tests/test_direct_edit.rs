@@ -597,6 +597,7 @@ fn edit_finish_integrates_with_request_readiness_and_combine() {
                 "unexpected waiting reasons: {reasons:?}"
             );
         }
+        Readiness::Redone => panic!("unexpected redone readiness for req-comb"),
     }
 
     let mut out_buf = Vec::new();

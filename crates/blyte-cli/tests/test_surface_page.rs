@@ -5130,3 +5130,188 @@ const assert = require("assert");
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn redone_request_renders_redone_badge_and_is_excluded_from_tab_count() {
+    let harness = r#"
+const assert = require("assert");
+const elements = Object.create(null);
+global.document = {
+  getElementById(id) {
+    if (!elements[id]) {
+      elements[id] = { textContent: "", innerHTML: "" };
+    }
+    return elements[id];
+  },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+};
+
+const redoneReq = {
+  request: "req-redone",
+  runs: ["R1", "R2"],
+  left_out: ["R1", "R2"],
+  state: "redone",
+  waiting_reasons: [],
+  landed: false,
+  started_by: null,
+};
+
+const waitingReq = {
+  request: "req-waiting",
+  runs: ["W1"],
+  state: "waiting",
+  waiting_reasons: ["W1: needs review"],
+  started_by: null,
+};
+
+assert.deepStrictEqual(validateRequestCard(redoneReq), []);
+const redoneHtml = renderRequestCard(redoneReq);
+assert.ok(redoneHtml.includes(">redone</span>"), redoneHtml);
+assert.ok(redoneHtml.includes("request-state-redone"), redoneHtml);
+assert.ok(redoneHtml.includes("request-redone"), redoneHtml);
+assert.ok(!redoneHtml.includes(">waiting</span>"), redoneHtml);
+assert.ok(!redoneHtml.includes("request-waiting"), redoneHtml);
+assert.ok(!redoneHtml.includes("request-validation-error"), redoneHtml);
+assert.ok(!redoneHtml.includes("<button"), redoneHtml);
+
+const listHtml = renderRequestsList([redoneReq, waitingReq], {});
+const waitingPos = listHtml.indexOf('data-request-id="req-waiting"');
+const redonePos = listHtml.indexOf('data-request-id="req-redone"');
+assert.ok(waitingPos !== -1 && redonePos !== -1 && waitingPos < redonePos, listHtml);
+
+liveRequests = [redoneReq];
+updateRequestsTabLabel();
+assert.strictEqual(document.getElementById("map-tab-requests").textContent, "Requests");
+
+liveRequests = [redoneReq, waitingReq];
+updateRequestsTabLabel();
+assert.strictEqual(document.getElementById("map-tab-requests").textContent, "Requests (1)");
+"#;
+    run_surface_script(harness);
+}
+
+#[test]
+fn landed_request_renders_landed_keeps_pr_link_and_is_excluded_from_tab_count() {
+    let harness = r#"
+const assert = require("assert");
+const elements = Object.create(null);
+global.document = {
+  getElementById(id) {
+    if (!elements[id]) {
+      elements[id] = { textContent: "", innerHTML: "" };
+    }
+    return elements[id];
+  },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+};
+
+const landedReq = {
+  request: "req-landed",
+  runs: ["L1"],
+  state: "landed",
+  branch: "blyte/req-landed",
+  commits: [{ sha: "abcdef1234567", subject: "feat: landed" }],
+  pushed: true,
+  landed: true,
+  pull_request_url: "https://github.com/example/repo/pull/99",
+  started_by: null,
+};
+
+const combinedReq = {
+  request: "req-open",
+  runs: ["O1"],
+  state: "combined",
+  branch: "blyte/req-open",
+  commits: [{ sha: "1234567890abc", subject: "feat: open" }],
+  check: "ran",
+  pushed: false,
+  landed: false,
+  pull_request_url: null,
+  started_by: null,
+};
+
+assert.deepStrictEqual(validateRequestCard(landedReq), []);
+const landedHtml = renderRequestCard(landedReq);
+assert.ok(landedHtml.includes(">landed</span>"), landedHtml);
+assert.ok(landedHtml.includes("request-state-landed"), landedHtml);
+assert.ok(landedHtml.includes("request-landed"), landedHtml);
+assert.ok(landedHtml.includes(">Landed</span>"), landedHtml);
+assert.ok(landedHtml.includes('href="https://github.com/example/repo/pull/99"'), landedHtml);
+assert.ok(!landedHtml.includes(">combined</span>"), landedHtml);
+assert.ok(!landedHtml.includes("Pushed"), landedHtml);
+assert.ok(!landedHtml.includes("<button"), landedHtml);
+assert.ok(!landedHtml.includes("request-validation-error"), landedHtml);
+
+const listHtml = renderRequestsList([landedReq, combinedReq], {});
+const openPos = listHtml.indexOf('data-request-id="req-open"');
+const landedPos = listHtml.indexOf('data-request-id="req-landed"');
+assert.ok(openPos !== -1 && landedPos !== -1 && openPos < landedPos, listHtml);
+
+liveRequests = [landedReq];
+updateRequestsTabLabel();
+assert.strictEqual(document.getElementById("map-tab-requests").textContent, "Requests");
+
+liveRequests = [landedReq, combinedReq];
+updateRequestsTabLabel();
+assert.strictEqual(document.getElementById("map-tab-requests").textContent, "Requests (1)");
+"#;
+    run_surface_script(harness);
+}
+
+#[test]
+fn markdown_ordered_list_with_nested_bullets_preserves_numbering() {
+    let harness = r#"
+const assert = require("assert");
+
+const md = [
+  "1. First step",
+  "   - sub item a",
+  "   - sub item b",
+  "2. Second step",
+].join("\n");
+const html = renderReportMarkdown(md);
+assert.strictEqual(
+  html,
+  "<ol><li>First step<ul><li>sub item a</li><li>sub item b</li></ul></li><li>Second step</li></ol>"
+);
+assert.strictEqual((html.match(/<ol\b/g) || []).length, 1, html);
+
+const mdTwoSpace = [
+  "1. First step",
+  "  - two-space bullet",
+  "2. Second step",
+].join("\n");
+assert.strictEqual(
+  renderReportMarkdown(mdTwoSpace),
+  "<ol><li>First step<ul><li>two-space bullet</li></ul></li><li>Second step</li></ol>"
+);
+
+const mdWithBlankLines = [
+  "1. First step",
+  "",
+  "   - spaced bullet a",
+  "   - spaced bullet b",
+  "",
+  "2. Second step",
+].join("\n");
+assert.strictEqual(
+  renderReportMarkdown(mdWithBlankLines),
+  "<ol><li>First step<ul><li>spaced bullet a</li><li>spaced bullet b</li></ul></li><li>Second step</li></ol>"
+);
+
+const mdSeparated = [
+  "1. First step",
+  "",
+  "Intervening paragraph.",
+  "",
+  "2. Second step",
+].join("\n");
+assert.strictEqual(
+  renderReportMarkdown(mdSeparated),
+  '<ol><li>First step</li></ol><p>Intervening paragraph.</p><ol start="2"><li>Second step</li></ol>'
+);
+"#;
+    run_surface_script(harness);
+}
