@@ -1268,7 +1268,7 @@ fn bare_blyte_starts_the_surface_without_a_terminal() {
     init_repo_with_commit(&repo);
 
     let mut child = blyte_command()
-        .args(["--no-open", "--port", "0"])
+        .args(["--foreground", "--no-open", "--port", "0"])
         .current_dir(&repo)
         .env("HOME", home.path())
         .env("XDG_CONFIG_HOME", home.path().join(".config"))
@@ -3653,7 +3653,7 @@ fn surface_keeps_token_out_of_wt_and_rejects_unauthenticated_actions() {
     init_git_repo(&repo);
 
     let child = blyte_command()
-        .args(["--no-open", "--port", "0"])
+        .args(["--foreground", "--no-open", "--port", "0"])
         .current_dir(&repo)
         .env("HOME", &fake_home)
         .env("XDG_CONFIG_HOME", fake_home.join(".config"))

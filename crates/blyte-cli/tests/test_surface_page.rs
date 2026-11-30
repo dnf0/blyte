@@ -4632,7 +4632,7 @@ const assert = require("assert");
   clickStop({ stopPropagation() {} });
   await new Promise(r => setImmediate(r));
   assert.strictEqual(stopCalls.length, 1);
-  assert.strictEqual(stopCalls[0].url, "/api/session/stop");
+  assert.strictEqual(stopCalls[0].url, "/api/stop");
   assert.strictEqual(stopCalls[0].opts.method, "POST");
   assert.strictEqual(stopCalls[0].opts.headers["X-Blyte-Token"], "tok-page-test");
   assert.strictEqual(confirmCalls, 0);
@@ -5792,6 +5792,167 @@ const assert = require("assert");
   currentStale = false;
   await refreshSurfacesInBackground();
   assert.strictEqual(reloadCount, 1);
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+    run_surface_script(harness);
+}
+
+#[test]
+fn surface_switcher_stop_handles_409_busy_and_force_stop() {
+    let harness = r#"
+const assert = require("assert");
+
+(async () => {
+  function makeNode(tag) {
+    const attrs = new Map();
+    const classes = new Set();
+    const listeners = new Map();
+    const children = [];
+    return {
+      tagName: (tag || "div").toUpperCase(),
+      className: "",
+      textContent: "",
+      innerHTML: "",
+      hidden: false,
+      disabled: false,
+      style: {},
+      children,
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, force) {
+          if (force) classes.add(c); else classes.delete(c);
+          return Boolean(force);
+        },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(child) { children.push(child); return child; },
+      replaceChildren(...nodes) { children.length = 0; children.push(...nodes); },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      async triggerClick() {
+        for (const fn of listeners.get("click") || []) {
+          await fn({ stopPropagation() {}, preventDefault() {} });
+        }
+        await new Promise((r) => setImmediate(r));
+      },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    };
+  }
+
+  const elements = Object.create(null);
+  function getEl(id) {
+    if (!elements[id]) elements[id] = makeNode("div");
+    return elements[id];
+  }
+  getEl("surface-stopped").hidden = true;
+  getEl("surface-switcher-panel").hidden = false;
+
+  global.document = {
+    title: "",
+    getElementById(id) { return getEl(id); },
+    createElement(tag) { return makeNode(tag); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+  global.window = {
+    location: { reload() {} },
+  };
+
+  surfaceToken = "tok-stop-ui";
+  currentSurfaceName = "busy-app";
+  const listEl = getEl("surface-switcher-list");
+
+  const calls = [];
+  let attempt = 0;
+  global.fetch = async (url, opts) => {
+    calls.push({ url, opts });
+    attempt += 1;
+    if (attempt === 1) {
+      return {
+        ok: false,
+        status: 409,
+        async text() {
+          return JSON.stringify({ error: "cannot stop while a model turn is in progress" });
+        },
+      };
+    }
+    return {
+      ok: true,
+      status: 202,
+      async json() { return { stopping: true }; },
+    };
+  };
+
+  renderSurfaceList(
+    listEl,
+    [
+      {
+        id: "s-busy",
+        name: "busy-app",
+        root: "/tmp/busy",
+        branch: "main",
+        doing: "working",
+        state: "working",
+        current: true,
+        url: "http://127.0.0.1:4101/#token=tok-stop-ui",
+        error: null,
+        version: "0.83.1",
+        boot_id: "boot-1",
+        stale: false,
+      },
+    ],
+    [],
+    []
+  );
+
+  function findStopBtn(node) {
+    if (!node) return null;
+    if (typeof node.className === "string" && node.className.includes("surface-switcher-stop")) {
+      return node;
+    }
+    for (const child of node.children || []) {
+      const found = findStopBtn(child);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  const stopBtn = findStopBtn(listEl);
+  assert.ok(stopBtn, "surface switcher must render a Stop button for the current surface");
+  assert.strictEqual(stopBtn.textContent, "Stop");
+
+  await stopBtn.triggerClick();
+  assert.strictEqual(stopBtn.textContent, "Stop this surface?");
+  assert.strictEqual(calls.length, 0);
+
+  await stopBtn.triggerClick();
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].url, "/api/stop");
+  assert.strictEqual(calls[0].opts.method, "POST");
+  assert.strictEqual(calls[0].opts.headers["X-Blyte-Token"], "tok-stop-ui");
+  assert.strictEqual(calls[0].opts.body, "{}");
+  assert.strictEqual(stopBtn.textContent, "Force stop?");
+  assert.strictEqual(stopBtn.disabled, false);
+
+  await stopBtn.triggerClick();
+  assert.strictEqual(calls.length, 2);
+  assert.strictEqual(calls[1].url, "/api/stop");
+  assert.strictEqual(calls[1].opts.body, JSON.stringify({ force: true }));
+  assert.strictEqual(getEl("surface-stopped").hidden, false);
+  assert.strictEqual(
+    getEl("surface-stopped").textContent,
+    "This surface has stopped. Resume it with: blyte --resume busy-app"
+  );
 })().catch(err => {
   console.error(err);
   process.exit(1);

@@ -124,7 +124,7 @@ impl SurfaceProcess {
         let err_file = File::create(&stderr_path).unwrap();
 
         let mut child = Command::new(env!("CARGO_BIN_EXE_blyte"))
-            .arg("--no-open")
+            .args(["--foreground", "--no-open"])
             .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::from(out_file))

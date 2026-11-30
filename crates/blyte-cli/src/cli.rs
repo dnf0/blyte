@@ -75,6 +75,8 @@ pub enum Command {
     },
     /// Reload a running surface onto the installed blyte binary
     Reload(ReloadArgs),
+    /// Stop one or more running surfaces
+    Stop(StopArgs),
     /// Send a message to a running surface
     Tell {
         name: String,
@@ -107,6 +109,21 @@ pub struct ReloadArgs {
     /// Reload every running surface
     #[arg(long)]
     pub all: bool,
+}
+
+#[derive(clap::Args, Debug, PartialEq, Clone)]
+pub struct StopArgs {
+    /// Surface name or id (defaults to the current folder's running surface)
+    #[arg(value_name = "NAME", conflicts_with = "all")]
+    pub target: Option<String>,
+
+    /// Stop every running surface
+    #[arg(long)]
+    pub all: bool,
+
+    /// Stop even when a model turn is in progress
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(clap::Args, Debug, PartialEq, Clone)]
@@ -719,6 +736,19 @@ pub struct Cli {
         help = "Restart a stopped surface, by name or id, with its transcript"
     )]
     pub resume: Option<String>,
+
+    #[arg(
+        long,
+        help = "Keep the surface attached to the terminal instead of detaching"
+    )]
+    pub foreground: bool,
+
+    #[arg(
+        long,
+        conflicts_with = "resume",
+        help = "Start a fresh surface without prompting to open or resume"
+    )]
+    pub new: bool,
 }
 
 fn parse_from_label(raw: &str) -> Result<String, String> {

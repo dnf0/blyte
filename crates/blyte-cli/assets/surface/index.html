@@ -4286,17 +4286,18 @@
       }
     }
 
-    async function stopCurrentSurface(name, stopBtn, errorEl) {
+    async function stopCurrentSurface(name, stopBtn, errorEl, force) {
       const headers = { "Content-Type": "application/json" };
       if (surfaceToken) {
         headers[TOKEN_HEADER] = surfaceToken;
       }
+      const payload = force ? JSON.stringify({ force: true }) : "{}";
       let res;
       try {
-        res = await fetch("/api/session/stop", {
+        res = await fetch("/api/stop", {
           method: "POST",
           headers,
-          body: "{}",
+          body: payload,
         });
       } catch (err) {
         surfaceStopConfirming = false;
@@ -4317,7 +4318,21 @@
         clearSurfaceToken();
       }
       if (!res.ok) {
-        const errMsg = await parseErrorPayload(res, "/api/session/stop");
+        const errMsg = await parseErrorPayload(res, "/api/stop");
+        if (res.status === 409 && !force) {
+          surfaceStopConfirming = true;
+          if (stopBtn) {
+            stopBtn.disabled = false;
+            stopBtn.textContent = "Force stop?";
+            stopBtn.className = "surface-switcher-stop-btn surface-switcher-stop-confirm";
+            stopBtn.setAttribute("data-stop-state", "force");
+          }
+          if (errorEl) {
+            errorEl.textContent = errMsg;
+            errorEl.hidden = false;
+          }
+          return;
+        }
         surfaceStopConfirming = false;
         if (stopBtn) {
           stopBtn.disabled = false;
@@ -4663,9 +4678,10 @@
               }
               return;
             }
+            const isForce = stopBtn.getAttribute("data-stop-state") === "force";
             stopBtn.disabled = true;
             stopBtn.textContent = "Stopping\u2026";
-            stopCurrentSurface(nameStr, stopBtn, stopErrorEl);
+            stopCurrentSurface(nameStr, stopBtn, stopErrorEl, isForce);
           });
           head.appendChild(stopBtn);
         }

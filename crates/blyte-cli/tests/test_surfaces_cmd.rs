@@ -703,7 +703,7 @@ fn starting_a_surface_skips_unreadable_record_and_prints_stderr_line() {
     .unwrap();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_blyte"))
-        .args(["--no-open", "--port", "0"])
+        .args(["--foreground", "--no-open", "--port", "0"])
         .current_dir(&repo)
         .env("BLYTE_STATE_DIR", &state)
         .env("BLYTE_ENV_FILE", "")
