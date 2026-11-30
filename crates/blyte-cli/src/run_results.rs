@@ -9,6 +9,7 @@ use crate::serve::Surface;
 
 const MAX_FINAL_MESSAGE_CHARS: usize = 4000;
 const MAX_GATE_FAILURE_LINES: usize = 20;
+const MAX_BLOCKED_FINAL_MESSAGE_LINES: usize = 20;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -280,7 +281,30 @@ fn format_flagged_queue_message(run_id: &str, flags: &[String]) -> String {
     )
 }
 
+fn blocked_cause_lines(run_id: &str, final_message: Option<&str>) -> String {
+    match final_message {
+        Some(msg) if !msg.trim().is_empty() => {
+            let lines: Vec<&str> = msg.lines().collect();
+            let start = lines.len().saturating_sub(MAX_BLOCKED_FINAL_MESSAGE_LINES);
+            lines[start..].join("\n")
+        }
+        _ => format!("(the run's summary has no final_message: read blyte review {run_id})"),
+    }
+}
+
 fn format_failure_queue_message(run_id: &str, summary: &ParsedSummary) -> String {
+    if summary.outcome == "blocked" {
+        let cause = blocked_cause_lines(run_id, summary.final_message.as_deref());
+        return [
+            format!("Run {run_id} did not pass: blocked."),
+            "It stopped before any change was made: setup or the check fails on the untouched commit."
+                .to_string(),
+            cause,
+            "If this is the environment, follow \"A blocked run\" in your process; otherwise tell the user."
+                .to_string(),
+        ]
+        .join("\n");
+    }
     let header = format!("Run {run_id} did not pass: {}.", summary.outcome);
     let footer = format!("Read blyte review {run_id} and tell the user, or dispatch it again.");
     match last_gate_failure_lines(&summary.gate_failures) {
