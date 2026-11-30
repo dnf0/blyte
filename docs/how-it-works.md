@@ -1,92 +1,47 @@
 # How it works
 
-blyte is three crates and one loop.
+`blyte` puts a conversation surface in front of isolated, sandboxed, verified implementer runs. Each change moves through the system in the order below.
 
-```
-crates/
-  blyte-agent/     the loop, context strategies, tools, shell and file-system seams, sessions,
-                   search, the sandbox
-  blyte-provider/  Gemini, Anthropic, OpenAI-compatible, Ollama and ChatGPT clients; pricing
-  blyte-cli/       the `blyte` binary: headless runs, the REPL, run reports
-```
+## The surface and the conversation model
 
-## The loop
+Running `blyte` in a repository such as `alpha` or a plain folder such as `notes` starts a local surface bound to `127.0.0.1` with a session token. By default it opens in a window or browser (`--open-in`); passing `--terminal` keeps the conversation in your terminal. Inside the surface, a conversation model reads files, searches the folder, runs read-only commands, and plans work with you. You can shape its instructions with `~/.config/blyte/process.md` and `.blyte/process.md`. The conversation model does not edit your repository directly; when work needs changes or deep investigation, it invokes `blyte` to dispatch an implementer run. Even where direct writes are permitted, protected paths (credential stores, `.env` files, shell start-up files, git config, login autostart folders, `PATH` binary folders, and `blyte`'s own files) are blocked. See [Getting started](getting-started.md) and [Usage](usage.md).
 
-Each turn, blyte sends the prompt to the model, runs the tool calls it gets back, appends the
-results, and goes again. Tool calls run **synchronously, under deadlines**: there are no
-background tasks, hooks or polling to wait on. The loop ends when:
+## Dispatch
 
-1. the model says it is finished and the **gate** passes (`verified`);
-2. the gate has failed `--max-gates` times (`gate_failed`);
-3. a budget runs out: turns, seconds or cost (`budget_exhausted`);
-4. the model says it cannot go on, and the gate steps that fail also fail at the commit the run started
-   from, so the task cannot pass until that is fixed (`blocked`);
-5. something unrecoverable happens (`error`), for example an exhausted provider quota.
+When you agree on a task, the conversation model sends it out with `blyte dispatch <id>`, passing the task description, a request id that groups related runs, and the repository's verification gate from `blyte.toml`. For read-only questions, `blyte dispatch --research` runs in a scratch directory instead of changing the repository, requires a non-empty `report.md` checked by `test -s report.md`, and copies the finished report back. Every dispatch ends with a JSON summary reporting its outcome (`verified`, `gate_failed`, `budget_exhausted`, `blocked`, or `error`), commits, turns, duration, and cost in USD. See [Workflow](workflow.md).
 
-An ungated run (`--converse`) that stops by itself ends `finished`.
+## The worktree
 
-Transient provider errors (a burst rate limit, a 5xx, a dropped connection) are waited out with
-backoff, but never past the run's deadline.
+In a git repository, each code dispatch creates an isolated git worktree at `.wt/<id>` on a new branch `wip/<id>`. Your main checkout stays clean, independent runs can execute in parallel, and a follow-up run can start from an earlier run's branch. In a folder that is not a git repository, such as `notes`, `blyte` takes a snapshot first, holds an in-place lock so two runs do not collide, limits edits to the `write` and `edit` tools while shell commands stay read-only on that folder, and records the diff so `blyte undo <id>` can restore the previous state. See [Workflow](workflow.md).
+
+## The implementer and its sandbox
+
+Inside the worktree, the implementer runs a synchronous tool loop (`read`, `write`, `edit`, `bash`, `glob`, `grep`) backed by any configured model provider. Commands run one at a time to completion and older tool output is folded automatically as context grows (see [Evidence](evidence.md) for the measurements behind this design). Every shell command runs in an OS sandbox: Seatbelt on macOS and Landlock on Linux. Both restrict writes to the workspace, git common directory, temporary directories, and standard developer tool caches, and both block access to credential stores and environment secrets. On Linux, Landlock restricts reads to an allowlist of system directories, the workspace, tool caches under `$HOME`, and paths granted with `--allow-read`; on macOS, Seatbelt denies reading credential stores and environment secret files. API keys and tokens are stripped from child environments, and `--network` controls outbound network access. See [Security](security.md) and [Providers](providers.md).
 
 ## The gate
 
-The gate is a command, not a tool. The model is told a check exists and that it decides when the
-work is done, but it cannot call it, pass arguments to it or see it run early. When the model says
-it is finished, blyte runs every step of the gate, collects every failure, and either ends the run
-or hands all the failures back at once. On a later attempt it runs the steps that failed last time
-first, and stops there if one still fails. With rollback on, the tree is reset to the run's starting
-commit first, and the model is told its edits are gone.
+Before blaming a task for a failing check, `blyte` checks the base commit against the configured gate (`[dispatch] base_check`, disabled with `--no-base-check`); if the base already fails, the run stops as `blocked`. Trees that pass are cached so the same base tree is not rechecked. When the implementer stops calling tools, the harness runs the gate from `blyte.toml` step by step. On retries, steps that failed last time run first, and failure output goes back to the implementer until the gate exits 0 or the turn, attempt, cost (in USD), or wall-clock budget runs out. Comment checking (`[dispatch] comments`, backed by `blyte comments`) defaults to running as part of the gate so new code comments fail verification unless set to `"review"` or `"off"`. See [Architecture](architecture.md) and [Evidence](evidence.md).
 
-The model is asked to run the **quick** checks itself (formatting, lint, the affected tests)
-before it says it is finished, because a failed gate costs a whole test suite.
+## The second-model review
 
-## Context: folded, append-only
+After a code run finishes as `verified`, `blyte` runs mechanical checks on the worktree (changed files against the task, commit subjects, host commands, outside reads, risky paths configured under `[review] risky`, and fallback patterns) and writes `.wt/<id>.checks.json`. When those checks raise a flag, match a risky path, or find fallback candidates, `blyte` runs a second-model review (`blyte review <id> --model-review`) against the task and diff and writes `.wt/<id>.model-review.json`. If the review confirms fallbacks or raises concerns and `[dispatch] fix_round` is enabled (the default), `blyte` runs one automatic fix round in the same worktree, re-runs the gate, and re-checks the diff. See [Workflow](workflow.md) and [Reports](reports.md).
 
-Every turn re-sends the prompt, so the prompt's shape decides the bill. blyte's default context
-(`folded`) keeps the prompt append-only, which keeps the provider's prompt cache valid:
+## Verdicts
 
-```
-[opening: system prompt + task] [digest 1] … [digest k] [verbatim recent turns]
-```
+Any finished run can be inspected with `blyte review <id>` and given a verdict with `blyte review <id> --verdict <accepted|fixed|redone>`, recorded in `.wt/<id>.verdict.json`. An `accepted` verdict marks the run ready to combine, while `fixed` and `redone` leave a superseded run out of combination. Recording a verdict triggers cleanup for finished worktrees, and `blyte clean` removes merged or resolved worktrees and branches while leaving running, uncommitted, or unreviewed runs untouched. See [Workflow](workflow.md).
 
-When the verbatim part passes the fold budget (48K tokens by default, 180K for research runs), its older half becomes one
-digest: a line per tool call (``- `bash` `cargo test` -> exit 101``), written by the harness, not
-summarised by a model. Digests never change once written, so everything before the
-newest fold stays cached. If a turn's tool output exceeds half the fold budget, the harness warns the model to read narrower ranges, and if consecutive turns keep folding the previous turn's results it warns on the second and stops the run on the fifth.
+## Combining, publishing and landing
 
-## Tools
+Once all active runs for a request pass and clear review, the surface runs `blyte combine <request>` (also callable directly). It cherry-picks the runs in order onto a work branch `blyte/<request>` inside `.wt/combine-<request>`, verifies the combined tree with the repository's gate (skipping the gate if that exact tree already passed), and writes `.wt/combined/<request>.json`. From a combined request, the conversation model can call its `publish` tool to push `blyte/<request>` to `origin` and open a pull request with `gh pr create`; `[surface] publish` defaults to `"auto"`, or can be set to `"ask"` so the surface prompts you to approve the branch, commit, title, and body first. To merge an open pull request, the conversation model calls its `land` tool: landing requires `[surface] land_check` in `blyte.toml`, runs that command with `{pr}` replaced by the pull request number, asks for your approval, squash-merges via `gh pr merge` matching the approved head commit, and fast-forwards the local default branch if it is clean. See [Workflow](workflow.md) and [Usage](usage.md).
 
-| tool | what it does | bounds |
-|---|---|---|
-| `read` | a file, or a line range | whole files up to 2,000 lines; lines to 2,000 characters |
-| `write` | create or replace a file | |
-| `edit` | replace an exact string in a file | the match must be unique |
-| `bash` | a command in the persistent shell session | 5-minute deadline; 400 lines kept, head and tail |
-| `grep` | regex search, in-process (ripgrep's libraries), respecting `.gitignore` | 200 matches |
-| `glob` | find files by pattern (`pattern`, optional `path` under the workspace or a read root), respecting `.gitignore` | 200 matches |
+## Several surfaces on one machine
 
-No single result can exceed 60K characters. `read` returns whole files because every extra turn
-re-sends the prompt: paging through a 650-line file once cost 15 turns.
+You can run separate surfaces at the same time in different folders, such as `alpha` and `notes`. Each running surface registers its name (`--name`), folder, process id, and local URL in `blyte`'s state directory. From a shell, `blyte surfaces` lists running surfaces and `blyte tell <name> <message>` sends a message (with `--from` labelling the sender). Inside a surface, the conversation model has `surfaces` and `tell` tools so one surface can ask another for context or hand off a note. Incoming messages are queued and run as turns attributed to the sender, and a turn started by another surface cannot publish on your behalf. See [Usage](usage.md).
 
-**Persistent shell.** Commands run in one long-lived `bash` session (on the host or in a
-container), so `cd` and `export` carry over, as in a terminal, at about 0.7 ms of harness time per
-command. If the session dies, blyte starts a new one; if its temp directory disappears, it is
-recreated.
+## What is recorded on the machine
 
-## The sandbox
+In a git repository, run artifacts live in `.wt/` under the repository root: `.wt/<id>.start.json`, `.wt/<id>.json`, `.wt/<id>.report.json`, `.wt/<id>.log`, `.wt/<id>.checks.json`, `.wt/<id>.model-review.json`, `.wt/<id>.verdict.json`, and combined records in `.wt/combined/`. Surface state (conversations, active surface registrations, and non-git folder run records and snapshots) lives in `blyte`'s state directory (`$BLYTE_STATE_DIR`, `$XDG_STATE_HOME/blyte`, or `~/.local/state/blyte`). Every conversation turn, implementer run, and second-model review appends a record of token counts and cost in USD to the machine-wide usage log (`$BLYTE_USAGE_LOG`, `$XDG_STATE_HOME/blyte/usage.jsonl`, or `~/.local/state/blyte/usage.jsonl`), which `blyte cost` reads to report spend in USD. See [Reports](reports.md).
 
-On the host, the session runs under macOS Seatbelt (`sandbox-exec` with a generated profile) or
-Linux Landlock (applied in the child process before `bash` starts). See
-[Security](security.md) for what each allows.
+## Under another harness
 
-## Measuring the harness itself
-
-```bash
-cargo run --release -p blyte-agent --example harness_bench
-```
-
-measures blyte's own per-command and per-turn overhead with no model involved. Across a
-200-turn run the harness spends about 2 seconds of its own time; the rest is the model and the
-commands it chose.
-
-For the full walk through the code, see the [architecture deep dive](architecture.md).
+You do not have to use `blyte`'s own surface to get isolated worktrees, sandboxed execution, and gated verification. Another agent or a shell script can call `blyte dispatch`, `blyte status`, `blyte wait`, `blyte review`, `blyte combine`, and `blyte clean` directly and read the JSON summaries and `.wt/` records. See [Workflow](workflow.md) and [Architecture](architecture.md).

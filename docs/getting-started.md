@@ -1,136 +1,189 @@
 # Getting started
 
-blyte is meant to sit under a frontier model: Claude Code (or another frontier harness) plans and
-reviews, and blyte implements each task on a cheap model. This page sets that up. Running blyte
-on its own is covered at the end.
+This guide takes you from a fresh install to a first landed change with `blyte`.
 
-## 1. Install blyte
+blyte runs on macOS and Linux. In a git repository, each task runs in an isolated git worktree so blyte can combine runs, push branches, open pull requests, and land changes. In an ordinary folder without git, blyte edits files in place and keeps a snapshot so you can undo any run.
 
-blyte is a single Rust binary, for macOS and Linux. With a recent stable Rust toolchain:
+## 1. Install
+
+Download a prebuilt binary from [GitHub Releases](https://github.com/dnf0/blyte/releases):
+
+- macOS (Apple Silicon): `blyte-aarch64-apple-darwin`
+- macOS (Intel): `blyte-x86_64-apple-darwin`
+- Linux (x86_64 static musl): `blyte-x86_64-unknown-linux-musl`
+
+Each binary has a matching `.sha256` file. Make the binary executable and place it on your `PATH` as `blyte`.
+
+Or build from source with Cargo:
 
 ```bash
 cargo install blyte --locked
-blyte --version        # blyte <version> (<commit>)
 ```
 
-Or, without Rust, download the ready-built binary from the latest release with the GitHub CLI
-(`blyte-x86_64-apple-darwin` on an Intel Mac, `blyte-x86_64-unknown-linux-musl` on Linux):
+Confirm the install:
 
 ```bash
-gh release download --repo dnf0/blyte --pattern blyte-aarch64-apple-darwin -O ~/.local/bin/blyte
-chmod +x ~/.local/bin/blyte
+blyte --version
 ```
 
-To update later, `blyte update` installs the latest release in place (`--check` only shows the
-versions; `--rollback` restores the previous build, kept as `blyte.prev`). `blyte dispatch` and
-`blyte review` check for a newer release once a day and print one line when there is one. Set
-`BLYTE_NO_UPDATE_CHECK=1` to turn this off.
+To upgrade later, run `blyte update`. Pass `--check` to compare your build with the latest release without replacing it, or `--rollback` to restore the previous build (`blyte.prev`). Set `BLYTE_NO_UPDATE_CHECK=1` to turn off update notices.
 
-## 2. Give it a model
+## 2. Add a model key
 
-blyte's model does the implementation, so pick one that follows instructions well. `blyte skill
-install` asks for your default model (`gemini-4-neon` recommended, `gemini-3.8-flash-high` built-in
-default, or any model id) and writes `BLYTE_MODEL` to `~/.config/blyte/env` (or pass `blyte skill
-install --model <id>`); for an Argon model it also writes `BLYTE_MODEL_TIMEOUT_SECS=600`:
+Store your provider API key in `~/.config/blyte/env` (or `$XDG_CONFIG_HOME/blyte/env` when `XDG_CONFIG_HOME` is set):
 
 ```bash
-export GEMINI_API_KEY=...
-```
-
-A session that did not start with the key exported (a Claude Code session opened from another
-shell, say) will not see it. So you can keep it in `~/.config/blyte/env`, which blyte reads for any
-variable not already set:
-
-```bash
-mkdir -p ~/.config/blyte && printf 'GEMINI_API_KEY=%s\n' "$GEMINI_API_KEY" > ~/.config/blyte/env
+mkdir -p ~/.config/blyte
+cat > ~/.config/blyte/env << 'EOF'
+GEMINI_API_KEY=...
+EOF
 chmod 600 ~/.config/blyte/env
 ```
 
-blyte refuses the file if other users can read it. `BLYTE_ENV_FILE` names another file; an empty
-`BLYTE_ENV_FILE` turns it off.
+blyte loads this file automatically at startup. Any variable already exported in your shell takes precedence. You can point blyte at a different file with `BLYTE_ENV_FILE`, or set `BLYTE_ENV_FILE=` (empty) to turn file loading off.
 
-Other providers (Anthropic, any OpenAI-compatible API, OpenRouter, Ollama, a ChatGPT
-subscription) are on [Providers](providers.md). blyte reads the key itself; it never reaches the
-commands the model runs.
+The file must not be readable by other users. If its permissions are wider than `0600`, blyte warns and refuses to load it until you run `chmod 600`.
 
-## 3. Connect Claude Code
+Keys are never printed by blyte. Credential-like environment variables are stripped from commands the agent runs and redacted from tool output. See [Security](security.md) for the details.
 
-blyte carries a Claude Code skill that teaches Claude the workflow. Install it for every project:
+You can use any supported provider key (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and others). To choose a model, set `BLYTE_MODEL` in `~/.config/blyte/env` or your shell, or pass `-m` / `--model` on the command line. See [Providers](providers.md) for the full list of providers and model names.
+
+## 3. Set up checks with `blyte init`
+
+Inside a git repository (for example `alpha`), generate `blyte.toml`:
+
+```bash
+cd alpha
+blyte init
+```
+
+`blyte init` reads your CI workflows under `.github/workflows/` if present, or detects standard checks for your toolchain (Makefile targets, Rust, Python, Node, Go). It then creates a temporary worktree at `HEAD` and runs each check inside the sandbox to verify that it works on this machine.
+
+For each step, `blyte init` prints one of three results:
+
+- `passed`: the step succeeded on `HEAD` and is written to `[dispatch] gate` in `blyte.toml`.
+- `left out`: the step could not run in this environment (for example, a missing tool or a CI-only step). It is recorded as a comment in `blyte.toml` and omitted from the gate.
+- `failed on HEAD`: the step ran and failed on your current commit. It is still written to `blyte.toml`, `blyte init` prints a warning with the failing lines, and the command exits with code `3`. Fix the failure before starting work.
+
+Useful flags for `blyte init`:
+
+- `--print`: print the generated `blyte.toml` to stdout without writing it.
+- `--force`: overwrite an existing `blyte.toml`.
+- `--no-verify`: skip running checks on `HEAD`.
+
+Commit `blyte.toml` or keep it local. Every implementer run checks its changes against the gate in `blyte.toml` before finishing.
+
+If you are working in an ordinary folder without git (for example `notes`), skip `blyte init` and start `blyte` directly.
+
+## 4. Start the surface
+
+From your project directory, run:
+
+```bash
+blyte
+```
+
+`blyte` starts a local server on `127.0.0.1` (using a free port by default), prints its URL, and opens the surface in an app window.
+
+Useful flags for starting the surface:
+
+- `--open-in browser`: open the page in your default browser instead of an app window (`--open-in app` is the default).
+- `--no-open`: start the server and print its URL without opening a window.
+- `--port N`: listen on port `N` instead of a random free port.
+- `--name NAME`: give this surface a name (defaults to the directory name).
+- `--resume NAME`: restart a stopped surface by name or id with its previous transcript. Run `blyte surfaces --stopped` to list stopped surfaces for the current folder.
+
+The page has two panes:
+
+- **Left pane (Work surface):** `Design` for talking to the conversation model, `Review` for finished runs waiting on your decision, and `Activity` for the live event feed.
+- **Right pane (System map):** `Runs` for active and finished runs grouped by area, `Requests` for combined request branches and pull requests, `System` for the codebase map, and `Data` for data structure references.
+
+## 5. Ask for a change
+
+Open the `Design` tab and describe the change you want in plain language. For example:
+
+> Add a `--json` flag to the `notes` export command and tests for empty input.
+
+Press Return to send (Shift+Return inserts a new line).
+
+The conversation model reads your codebase, plans the work, and dispatches one or more implementer runs. In a git repository, each run gets its own worktree under `.wt/<id>` on a `wip/<id>` branch so your main checkout stays clean.
+
+## 6. Watch a run
+
+Switch to `Runs` on the right pane or `Activity` on the left pane while work is underway.
+
+Each active run shows its current turn count, what it is doing, and when its verification gate is running. Before a run finishes, blyte runs the full gate from `blyte.toml` and checks the diff. If the gate fails, the implementer fixes the failure and tries again within its budget.
+
+## 7. Review the result
+
+When a run finishes, it appears in the `Review` tab and the tab counter updates.
+
+- Click `Details` on any run to inspect its changed files, diff, and report.
+- Runs that passed checks with no flags show `Accept`.
+- Runs that failed checks or raised flags show `Accept`, `Send back` (prompts for a one-line note), `Redo`, and `Hold` (prompts for a one-line note).
+- Research runs show `Read report`, `Mark read`, and `Hold`.
+
+In an ordinary folder without git, finished runs also show an `Undo` button to restore the files the run edited. You can also roll back an in-place run from the command line with `blyte undo <id>`.
+
+## 8. Publish and land
+
+In a git repository, once every active run for a request has been accepted, blyte combines those runs onto a request branch and runs the repository's check on the combined result.
+
+Open the `Requests` tab to publish from the page:
+
+1. Click `Push branch` to push the combined branch to your remote.
+2. Click `Open pull request` to create the pull request (requires the GitHub CLI `gh` to be installed and signed in).
+
+You can also ask the conversation model in `Design` to publish the request. By default, `[surface] publish = "auto"` in `blyte.toml` allows the model to publish a combined request without asking first. Set `publish = "ask"` under `[surface]` in `blyte.toml` if you want blyte to ask for your approval before pushing or opening a pull request.
+
+When the pull request is ready to merge, ask the conversation model to land it. Before merging, blyte:
+
+1. Verifies that the pull request is open, not a draft, mergeable, and still at the commit blyte pushed.
+2. Runs `[surface] land_check` from `blyte.toml` in a temporary detached worktree, if you configured one.
+3. Asks for your approval. Landing always requires approval.
+4. Squash-merges the pull request with `gh` and fast-forwards your local default branch if it is checked out and clean.
+
+## Working in the terminal
+
+If you prefer not to open the page, run the same surface in your terminal:
+
+```bash
+blyte --terminal
+```
+
+Type your request at the prompt and read replies inline. Two slash commands are available:
+
+- `/help`: list the terminal commands.
+- `/exit`: stop the terminal session (Ctrl-D also exits).
+
+When an action needs your approval, the terminal prompts you directly. If standard input is not an interactive terminal (for example, piped input), blyte declines approval requests automatically.
+
+## Using blyte under another harness
+
+You can also use blyte as an implementer underneath Claude Code or Codex, where that harness leads the conversation and delegates tasks to `blyte dispatch`.
+
+Install the skill:
 
 ```bash
 blyte skill install
 ```
 
-or for one repository only (committed with it, so everyone on the repository gets it):
+By default this configures Claude Code and tells it to delegate implementation to blyte. Pass `--harness codex` for Codex, or `--harness all` for both.
 
-```bash
-cd your-repo && blyte skill install --project
-```
+Useful flags for `blyte skill install`:
 
-In an interactive terminal, `blyte skill install` asks for the default implementer model when
-`BLYTE_MODEL` is not yet in `~/.config/blyte/env`; pass `--model <id>` to set `BLYTE_MODEL` without
-asking. Installing also adds a short, marked block to `CLAUDE.md` (`~/.claude/CLAUDE.md`, or the
-repository's with `--project`) that makes blyte Claude Code's default implementer, with
-independent tasks dispatched in parallel. Pass `--no-default` to skip it. A global install adds a
-second marked block with rules for keeping a session's context small. For a global Claude Code
-install, `blyte skill install` also updates `~/.claude/settings.json` (backing up the original once
-to `settings.json.blyte-backup`) to set the status line (`--no-statusline` skips this) and to set
-`autoCompactWindow` to `200000` unless an auto-compact window is already set (`--no-autocompact`
-skips this). `blyte skill uninstall` removes the skill, both `CLAUDE.md` blocks, the status line, and
-`autoCompactWindow` if blyte set it and it is still `200000`. The skill always matches the
-installed blyte; after upgrading blyte, run `blyte skill install --force` to refresh it. Make sure
-the repository has a check command that proves a change is right: your tests, plus formatting and
-lint.
+- `--no-default`: install the skill without making blyte the default implementer.
+- `--project`: install into the current repository instead of your home directory.
+- `--model ID`: save a default implementer model to `~/.config/blyte/env`.
+- `--force`: overwrite an existing modified skill file.
+- `--no-statusline`: do not configure the Claude Code status line.
+- `--no-autocompact`: do not configure the Claude Code auto-compact window.
 
-## 4. Delegate your first task
+When you run `blyte update` later, blyte refreshes any unedited installed skill automatically. To remove the installed skill and configuration block, run `blyte skill uninstall` (with `--project` or `--harness` if used at install time).
 
-Start Claude Code in the repository and ask for a change as usual, for example *"make `parse()`
-return an error on empty input, and add `--strict` to the CLI"*. Claude will:
+## Next steps
 
-1. split it into tasks, independent ones touching disjoint files, and write each to a file with
-   the tests that prove it and the exact commit message;
-2. run `blyte dispatch` for each, independent tasks at the same time: blyte works in `.wt/T1`,
-   `.wt/T2`, … with your check command as the gate;
-3. read the JSON summary (outcome, commits, blyte's own report, gate failures, cost) and review
-   the diff with `blyte review`;
-4. merge it, or send a follow-up task.
-
-To watch the dispatches while they run, start `blyte dashboard --open` in another terminal
-([Dashboard](usage.md#dashboard)).
-
-Your Claude usage goes on steps 1, 3 and 4. [blyte as your implementer](workflow.md)
-explains the workflow in full, and [How tasks are written](writing-tasks.md) what makes a task
-succeed first time.
-
-## Running blyte on its own
-
-blyte also runs directly, from the root of a git repository:
-
-```bash
-blyte "handle empty input in parse() and add a test" --gate "cargo test"
-```
-
-It works until the gate exits 0 or a budget runs out:
-
-| exit | meaning |
-|---|---|
-| `0` | verified: the gate passed (ungated: the model said it was finished) |
-| `1` | the gate failed, a budget ran out, the gate already failed before the run changed anything (`blocked`), or an error stopped the run |
-| `2` | invalid arguments or environment (for example, not a git repository) |
-
-!!! warning "Start from a clean tree"
-    By default a failed gate resets the tree to the commit the run started from, discarding
-    uncommitted changes (`--rollback=false` keeps them). `blyte dispatch` turns rollback off and
-    works in a separate worktree, so your checkout is never touched.
-
-A gate of several lines is several steps; every step runs and every failure comes back at once:
-
-```bash
-blyte "..." --gate 'cargo fmt --all --check
-cargo clippy --all-targets -- -D warnings
-cargo test'
-```
-
-`blyte` with no prompt starts a REPL (`/help`, `/model`, `/cost`, `/gate`, `/state`, `/diff`,
-`/clear`, `/exit`). Every flag is on [Running tasks](usage.md) and
-[CLI flags](reference/cli.md).
+- [How it works](how-it-works.md) for the gate, worktrees, and review flow.
+- [Providers](providers.md) for supported models, keys, and pricing in USD.
+- [CLI reference](usage.md) for all commands and flags.
+- [Security](security.md) for the sandbox, credential stripping, and network controls.

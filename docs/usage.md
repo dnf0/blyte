@@ -3,10 +3,10 @@
 ## Live surface
 
 ```bash
-blyte [--port N] [--no-open] [--open-in app|browser] [--days N]
+blyte [--port N] [--no-open] [--open-in app|browser] [--days N] [--name NAME] [--resume NAME]
 ```
 
-Running bare `blyte` inside a git repository starts the live surface for that repository, prints `blyte: surface <name> at http://127.0.0.1:<port>/#token=<token>`, opens it unless `--no-open` is passed, and serves until `SIGINT` or `SIGTERM`. It starts the surface whether or not standard input is a terminal (so it can be run under a service manager or with `< /dev/null`).
+Running bare `blyte` starts the live surface for the current git repository or non-git folder, prints `blyte: surface <name> at http://127.0.0.1:<port>/#token=<token>`, opens it unless `--no-open` is passed, and serves until `SIGINT` or `SIGTERM`. Pass `--name NAME` to set the surface name (default: the folder name), or `--resume NAME` to restart a stopped surface with its transcript (cannot be combined with `--name`). Outside a git repository, dispatches run in place with file snapshots and can be reversed with `blyte undo <id>`. It starts the surface whether or not standard input is a terminal (so it can be run under a service manager or with `< /dev/null`).
 
 By default (`--open-in app`, or `BLYTE_OPEN_IN=app`), `blyte` and `blyte open <name>` open the surface in its own app window: a dedicated Chrome, Chromium, Microsoft Edge or Brave window with no address bar or browser tabs, launched via a one-time open code so the surface token never appears in process arguments. If none of those browsers is installed, blyte opens the surface in the default browser instead and prints on stderr: `blyte: no Chrome, Chromium, Edge or Brave found for an app window; opening in the default browser (--open-in browser stops this notice)`. Pass `--open-in browser` (or set `BLYTE_OPEN_IN=browser`) to open directly in the default browser without the notice; the flag overrides `BLYTE_OPEN_IN`.
 
@@ -29,6 +29,20 @@ Type a message and press Return to talk to the surface; tool calls, replies, dec
 
 Every running surface serves a usage page at `/usage`, linked from `Usage` in the top bar (opening in the same tab so it reuses the surface token). It reads `GET /api/usage` (authenticated with the surface token, optional `?since=<unix seconds>`, returning 404 when `BLYTE_USAGE_LOG=off`) and shows machine-wide totals, a daily cost chart, and breakdowns by surface, kind, repository, and model for the last 7 days, last 30 days, or all time. Days are UTC days and costs are in USD. Surfaces are named only on lines recorded from this version on; older lines without a surface appear under "Not from a surface".
 
+### Listing, opening and messaging surfaces
+
+```bash
+blyte surfaces [--json] [--stopped]
+blyte open <name> [--open-in app|browser]
+blyte tell <name> <message> [--from LABEL]
+```
+
+- `blyte surfaces` lists running surfaces on this machine. Pass `--stopped` to list stopped surfaces of the current folder instead, or `--json` for JSON output.
+- `blyte open <name>` opens a running surface's page by name. `--open-in app|browser` chooses an app window (`app`, default) or the default browser (`browser`).
+- `blyte tell <name> <message>` sends a message to a running surface. `--from LABEL` sets the sender label (default `terminal`).
+
+Inside a live surface, the conversation model uses the built-in `blyte` tool (with optional `background` and `task` fields), `surfaces`, `tell`, `publish` and `land`.
+
 ## Headless runs
 
 ```bash
@@ -38,6 +52,14 @@ blyte "<task>" --gate "<check command>" [options]
 blyte runs in the current directory, which should be a git repository: the gate's rollback and the
 run report's baseline both use git. The task is plain text; say what to change and what "done"
 looks like. A long task can be passed as a file's contents: `blyte "$(cat task.md)" --gate ...`.
+
+Additional top-level flags for headless runs (also passed internally by `blyte dispatch`):
+
+- `--base-check`: run the verification gate once before the first model call and stop as `blocked` if it fails.
+- `--base-check-dir DIR`: directory holding an untouched checkout of the base commit so the base check runs beside the model's first turns.
+- `--read-root DIR` (repeatable): directory allowed for the `read` and `grep` tools.
+- `--research`: research mode; periodically reminds the model to update `report.md`.
+- `--claim-check`: in research mode, check prose claims in `report.md` against their cited lines.
 
 ## The gate
 
@@ -76,8 +98,14 @@ be untracked). Rules are capped at 12,000 characters. The run prints which file 
 
 ## Repository configuration (`blyte.toml`)
 
+```bash
+blyte init [--force] [--print] [--no-verify] [--sandbox on|off] [--step-timeout SECONDS]
+```
+
 `blyte init` works out a repository's gate and environment settings, and proves each step in a
-fresh worktree before writing `blyte.toml`. It first extracts check commands from CI workflows
+fresh worktree before writing `blyte.toml`. Pass `--print` to write the configuration to standard
+output instead of `blyte.toml`, `--force` to overwrite an existing file, `--sandbox on|off`
+(default `on`), or `--step-timeout SECONDS` for each verification step (default 600). It first extracts check commands from CI workflows
 (`.github/workflows/*.yml` and `*.yaml`), stripping reporting arguments (like `--cov` and `| tee`),
 or falls back to toolchain detection (Makefiles, Cargo, pyproject, package.json, go.mod). Of overlapping
 pytest steps that test the same files, it keeps only the broader one. It detects
@@ -114,7 +142,7 @@ max_turns = 300
 |---|---|---|
 | `gate` | string | the check command; several lines are several steps |
 | `setup` | string | a command run once in each new dispatch worktree before the implementer starts, outside the sandbox, with `[dispatch.env]` and `BLYTE_MAIN_CHECKOUT` set; a failure ends the run as `blocked` |
-| `base_check` | boolean | default `true`: the gate is run once on the untouched worktree before the implementer starts, and a failure ends the run as `blocked` with no model call; set `false` (or pass `--no-base-check`) for a task meant to fix a check that already fails |
+| `base_check` | boolean | default `true`: unless the base tree has already passed the same gate and environment, the gate runs in a separate untouched checkout (`.wt/<id>.base`) in parallel beside the implementer's first turns, and a failure ends the run as `blocked`; set `false` (or pass `--no-base-check`) for a task meant to fix a check that already fails |
 | `comments` | string | default `"gate"`: the gate starts with `blyte comments --base <sha>`, which fails on any comment the run added, and `blyte review` flags them; `"review"` flags them in review only; `"off"` does neither. Any other value is an error |
 | `fix_round` | boolean | default `true`: when a verified run's fresh model review confirms fallbacks or raises concerns, run the implementer once more in the same worktree to address them and review again before writing the summary |
 | `[surface] publish` | string | default `"auto"`: the surface's `publish` tool pushes a combined request's branch and opens a pull request without asking, and records a notice in the surface log; set `"ask"` to require the user's approval before pushing and opening the pull request. Any other value is an error |
@@ -133,7 +161,7 @@ max_turns = 300
 
 **One fix round on confirmed fallbacks or concerns.** When `[dispatch] fix_round` is `true` (the default) and a verified non-research run's fresh review succeeds with at least one verdict `"fallback"` or at least one concern, `blyte dispatch` runs the implementer once more in the same worktree on the same branch to replace those fallbacks with explicit errors and tests or address those concerns, then re-runs the checks and fresh review before writing `.wt/<id>.json`. If the fix round fails its gate, exhausts its budget, errors, or makes no commit, the worktree is reset to the pre-round tip, the first review's flags stand with an extra flag noting the failed round, and the run still finishes `verified`. Progress is saved in `.wt/<id>.fixround.json` so re-running `blyte dispatch <id>` after an interrupted round resumes the round without repeating the first pass.
 
-**The environment is checked before the model starts.** After `setup`, a dispatch runs the gate once on the untouched worktree. If a step fails (dependencies that cannot be installed, a missing service, a base commit that is already broken), the run ends as `blocked` with zero turns and names the step and the end of its output. The implementer is also told never to copy, link or use a dependency environment from outside the worktree, and `blyte review` flags a run whose log shows it did: its gate may have passed in a borrowed environment, so do not accept it on the gate alone.
+**The base tree is checked beside the first turns.** Unless the base tree has already passed the same gate and environment, a dispatch creates an untouched checkout at `.wt/<id>.base` and runs the gate there in parallel beside the model's first turns. If a step fails (dependencies that cannot be installed, a missing service, a base commit that is already broken), the run stops as `blocked` and names the step and the end of its output. The implementer is also told never to copy, link or use a dependency environment from outside the worktree, and `blyte review` flags a run whose log shows it did: its gate may have passed in a borrowed environment, so do not accept it on the gate alone.
 
 **A run may not add comments.** The code and its tests carry the meaning; a comment is where an implementer notes an assumption or a shortcut instead of fixing it, and nothing checks it. By default the first gate step is `blyte comments --base <sha>`: it lists every comment on a line the run added (`file:line: text`) and fails, so the implementer removes them and says what they explained in its final report. Only added lines count, in Rust, Python, JavaScript and TypeScript files. Not counted, because a tool reads them: documentation comments (`///`, `//!`, `/** */`), a `#!` first line, and directives such as `noqa`, `type: ignore`, `eslint-disable`, `@ts-expect-error` and `SAFETY:`. `blyte review` shows `comments added (N): ...` for any that remain, which is the only effect under `comments = "review"`. You can run the command yourself on a branch: `blyte comments --base origin/main`.
 
@@ -160,7 +188,7 @@ and continues the dispatch normally without modifying `blyte.toml`. When `blyte.
 blyte dashboard
 ```
 
-On start, it prints `blyte dashboard: http://127.0.0.1:<port>` and serves until killed. The server binds to `127.0.0.1` only, and the page makes requests only to its own server—it runs strictly on this machine and makes no network calls. The page uses blyte's bundled Archivo and IBM Plex Mono fonts, under the SIL Open Font License, served locally. Pass `--open` to open the URL in your default browser automatically.
+On start, it prints `blyte dashboard: http://127.0.0.1:<port>` and serves until killed. The server binds to `127.0.0.1` only, and the page makes requests only to its own server; it runs strictly on this machine and makes no network calls. The page uses blyte's bundled Archivo and IBM Plex Mono fonts, under the SIL Open Font License, served locally. Pass `--open` to open the URL in your default browser automatically.
 
 The page refreshes every 5 seconds. Running jobs come first, then jobs that finished in the last
 24 hours. Each row shows the job's status, title, what it is doing now (the last tool call, "Gate
@@ -266,7 +294,7 @@ You can also pass sources explicitly:
 | `--max-turns N` | 25 | the model has taken N turns |
 | `--max-gates N` | 5 | the gate has failed N times |
 | `--max-seconds N` | none | N seconds of wall-clock time have passed; blyte stops itself and reports. The run stops, with a report, at most 30 s after the budget even if a model call or command never returns |
-| `--max-cost USD` | none | list-price spend reaches USD (Gemini 3.8 Flash only for now; refused for a model with no known price) |
+| `--max-cost USD` | none | list-price spend reaches USD (priced for `gemini-3.8-flash`, `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-argon` and `gemini-4-carbon`; refused for a model with no known price) |
 
 A run that hits a budget ends with outcome `budget_exhausted`.
 
@@ -301,7 +329,19 @@ blyte is built to be dispatched: one task per run, in its own worktree, with a g
 reviewed and merged by whoever dispatched it. [blyte as your implementer](workflow.md)
 describes the pattern, `blyte dispatch` and `blyte review`, and the Claude Code skill.
 `--plan <path>` and `--plan-task <text>` record which plan task the dispatch implements, so the
-dashboard can show plans.
+dashboard can show plans. When both `--plan` and `--plan-task` are passed, `<task_file>` may be
+omitted and blyte extracts the task from the plan file. `--request ID` links a dispatch to a
+request for `blyte combine`, and `--surface ID` records which surface started it.
+
+To inspect or wait for running dispatches:
+
+```bash
+blyte status <id> [--json]
+blyte wait <ids...> [--any] [--timeout SECONDS]
+```
+
+- `blyte status <id>` shows what a dispatch is doing; pass `--json` for JSON output.
+- `blyte wait <ids...>` waits until all listed runs finish, or until the first finishes with `--any`. `--timeout SECONDS` gives up after that many seconds with exit code 2 (default 280).
 
 ### Recording a verdict
 
@@ -327,6 +367,69 @@ blyte plan <path/to/plan.md> [--json]
 
 `blyte plan` lists each task in a plan file with its current state (`merged`, `review`, `running`, `dead`, `ready`, or `waiting`) worked out from `.wt/` and git. For every ready task whose dependencies are merged, it prints the exact `blyte dispatch` command to implement it, checked against the plan headings. Pass `--json` to output the task statuses as JSON.
 
+### Combining a request's runs (`blyte combine`)
+
+```bash
+blyte combine <request>
+```
+
+`blyte combine` cherry-picks the passed runs belonging to `<request>` onto branch `blyte/<request>` and runs the repository's check.
+
+### In-place runs and undo (`blyte undo`)
+
+```bash
+blyte undo <id>
+```
+
+Outside a git repository, `blyte dispatch` runs in place using a folder lock and file snapshots rather than creating a git worktree. No gate is required; an ungated run exits 0 with outcome `finished`. `blyte undo <id>` restores the folder to its snapshot before run `<id>`.
+
+### Direct edits (`blyte edit-start`, `blyte edit-finish`)
+
+```bash
+blyte edit-start <id> --task TEXT [--base REV]
+blyte edit-finish <id> [--request ID] [--surface ID] [--message TEXT]
+```
+
+Hidden commands used for a scoped direct edit in its own worktree (`.wt/<id>`, branch `wip/<id>`). `blyte edit-start` creates the worktree from `--base` (default `HEAD`) and records `--task`; `blyte edit-finish` commits uncommitted changes (using `--message` when given), runs the gate and fresh model review, and records the run under `--request` and `--surface` when given.
+
+### Installing the skill (`blyte skill`)
+
+```bash
+blyte skill install [--project] [--force] [--no-default] [--no-statusline] [--no-autocompact] [--harness claude|codex|all] [--model ID]
+blyte skill uninstall [--project] [--harness claude|codex|all]
+blyte skill print
+```
+
+- `blyte skill install` installs the implementer skill for `--harness` (`claude`, `codex` or `all`, default `claude`). Pass `--project` to install into the repository instead of the personal config directory, `--force` to overwrite a modified skill, `--no-default` to skip adding the default delegation block, `--no-statusline` to skip setting the status line, `--no-autocompact` to skip setting the auto-compact window, or `--model ID` to write the default implementer model to the env file.
+- `blyte skill uninstall` removes the installed skill and its delegation block.
+- `blyte skill print` writes the skill markdown to standard output.
+
+### Inspecting model instructions (`blyte instructions`)
+
+```bash
+blyte instructions [--default-process] [--one-shot] [--dispatch-tool] [--sandbox on|off]
+```
+
+Hidden command that prints the instructions given to the conversation model. `--default-process` prints the built-in default process and cannot be combined with `--one-shot` or `--dispatch-tool`. `--one-shot` shows instructions for a one-shot run, `--dispatch-tool` shows instructions for `--dispatch-cmd` mode, and `--sandbox on|off` selects the sandbox mode.
+
+### Costs and status line (`blyte cost`, `blyte statusline`)
+
+```bash
+blyte cost [--session ID] [--by-session] [--since UNIX_SECS] [--repo PATH] [--json]
+blyte statusline [--after COMMAND]
+```
+
+- `blyte cost` prints conversation model and implementer costs in USD. Filter by `--session ID`, `--since UNIX_SECS`, or `--repo PATH`; pass `--by-session` to break down totals by session id, or `--json` for JSON output.
+- `blyte statusline` prints the status line with blyte costs in USD. Pass `--after COMMAND` to run a command for the base line first (5 s timeout; override in milliseconds with `BLYTE_STATUSLINE_AFTER_TIMEOUT_MS`).
+
+### Updating blyte (`blyte update`)
+
+```bash
+blyte update [--check | --rollback]
+```
+
+`blyte update` replaces the binary with the latest release and keeps the previous binary as `blyte.prev`. Pass `--check` to print the installed and latest versions without updating, or `--rollback` to swap back to `blyte.prev` (`--check` and `--rollback` cannot be combined).
+
 ## Cleaning finished worktrees (`blyte clean`)
 
 Finished dispatches leave their worktree at `.wt/<id>` and branch `wip/<id>`. Worktrees are cleaned up automatically on review and at the start of new dispatches, or on demand with `blyte clean`:
@@ -351,7 +454,7 @@ The default branch is `origin/HEAD`'s target, else `main`, else `master`. In all
 3. **Base branch**: if dispatched from `--base`, the run's tip is an ancestor of the base branch or its remote tracking branch (`merged into <base>`).
 4. **Merged through a follow-up**: a child run was dispatched with `base: wip/<id>` (or inferred from git when a `wip/*` branch contains this run's tip without an explicit `base:`), and that child run is merged (`merged through <child>`). A child run counts as merged if its tip is merged, or if its worktree is gone and it has an `accepted` or `fixed` verdict or verified status.
 5. **Git cherry** (explicit clean only): every commit `git cherry <default> <branch>` (and `origin/<default>`) lists is marked `-` (`merged`).
-6. **Merge tree** (explicit clean only): merging it would change nothing—`git merge-tree --write-tree <default> <branch>` exits 0 and the tree id matches the target tree (`merged`).
+6. **Merge tree** (explicit clean only): merging it would change nothing: `git merge-tree --write-tree <default> <branch>` exits 0 and the tree id matches the target tree (`merged`).
 7. **History walk** (explicit clean only): walks first-parent commits on the default branch, `origin/<default>`, and base branches (up to 20 commits touching the modified files since the run started), testing with `git merge-tree` whether the run's diff was merged into history (`merged` or `merged into <base>`).
 8. **Squash-merge subjects**: every commit's subject on `<branch>` appears as a whole line in the messages of `<default>`'s (or `origin/<default>`'s, or base branch's) commits since the branch forked (`merged` or `merged into <base>`).
 
