@@ -1,3 +1,9 @@
+## v0.81.2 (2026-11-30)
+
+### Fix
+
+- the surface page shows the blyte symbol in its tab (#490)
+
 ## v0.81.1 (2026-11-30)
 
 ### Fix
