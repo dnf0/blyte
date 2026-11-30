@@ -106,6 +106,17 @@ Claude Code's status line and auto-compact window unless skipped (`--no-statusli
 `--no-autocompact`). Pass `--project` to install into the current repository, `--no-default` to
 install the skill without making blyte the default, and run `blyte skill uninstall` to remove it.
 
+This is the use the older measurements cover, all on Gemini 3.8 Flash:
+
+| | |
+|---|---|
+| **0.53×** the time, **0.64×** the cost | medians against agy (Google's Antigravity CLI) as the implementer on the same paired tasks (63 timed, 65 costed), same model and commit, both driven by Claude |
+| **19 / 27** FrontierHarness tasks | blyte on its own with no plan, one run; the best published Kimi K3 configuration passed 17 / 27 |
+| **About a third** the frontier spend | Claude planning and reviewing with blyte implementing, against Claude doing the same work itself, in a first check on two tasks |
+
+The agy comparison ended in September 2026 and none of these used the surface. Method, costs in USD
+and caveats: [docs/evidence.md](docs/evidence.md).
+
 ## Providers
 
 The model name (`--model` or `BLYTE_MODEL`) picks the provider:
@@ -123,17 +134,34 @@ The model name (`--model` or `BLYTE_MODEL`) picks the provider:
 Credentials are read by blyte and never reach the commands the model runs. Details:
 [docs/providers.md](docs/providers.md).
 
-## Evidence
+## Why blyte
 
-| | |
-|---|---|
-| **0.52×** the time, **0.63×** the cost | as an implementer against agy (Google's Antigravity CLI) on the same 37 tasks, same model, same commit, both driven by Claude |
-| **19 / 27** FrontierHarness tasks | blyte on its own on Gemini 3.8 Flash, no plan; the best published Kimi K3 configuration passed 17 / 27 |
-| **About a third** the frontier spend | in a first check on one task against Claude doing the same work itself, for the same result |
+What the design gives you, whichever model you use:
 
-All three come with caveats (one model, our own repositories, a single run on a different model from
-the leaderboard's, and one task for the direct comparison). See [docs/evidence.md](docs/evidence.md)
-for the method, costs in USD, and caveats.
+- **Done means the check passed.** The repository's own check decides when a task is finished. The
+  model cannot call it, skip it or grade itself.
+- **Nothing moves without you.** Each task works in its own worktree, sandboxed, with credentials
+  withheld. A change reaches your default branch only through a pull request you approve.
+- **One page for the whole job.** Planning, live runs, diffs, review, publishing, landing and spend
+  in USD are in one place, across every repository you have a surface in.
+- **Any provider.** The conversation and the implementers run on the model you choose, including
+  one provider for everything.
+
+What we have measured, on `gemini-4-neon` in blyte's own repository, three sessions each way
+([method and limits](docs/evidence.md#a-working-session-one-model-does-everything-against-the-default-process)):
+
+| | Handing each change to a run | One model doing everything |
+|---|---|---|
+| Largest prompt in the conversation | 80 to 94 thousand tokens | 133 to 158 thousand tokens |
+| Tests added across five changes | 10 to 14 | 5 |
+| Model cost for the session (USD) | 3.64 to 5.44 | 1.51 to 2.89 |
+
+So handing work to runs keeps the conversation small and gets more tests written, and it costs
+more: on a short session of small changes, one model doing everything was about half the price. On
+a request with several tasks, splitting it into parallel runs has not yet beaten one agent on cost
+or time ([six trials](docs/evidence.md#a-request-with-several-tasks-the-thin-orchestrator-against-one-agent)).
+We do not claim blyte is cheaper or faster in the surface; a longer session, where the smaller
+conversation should matter most, has not been measured.
 
 ## Documentation
 
@@ -147,7 +175,7 @@ for the method, costs in USD, and caveats.
 | [Providers](docs/providers.md) | model routing, credentials, thinking levels |
 | [Security and the sandbox](docs/security.md) | Seatbelt, Landlock, network, secret redaction |
 | [Run reports](docs/reports.md) | every field of `--report` |
-| [Evidence](docs/evidence.md) | paired runs, FrontierHarness, and caveats |
+| [Evidence](docs/evidence.md) | what was measured, in the surface and as an implementer, with caveats |
 | [Manifesto](MANIFESTO.md) | fast and good, no bunk |
 
 Contributing: [CONTRIBUTING.md](CONTRIBUTING.md). Security: [SECURITY.md](SECURITY.md). License:
