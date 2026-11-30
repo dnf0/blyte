@@ -5,7 +5,7 @@ hide:
 
 # blyte documentation
 
-Run `blyte` in a repository to start a live surface in an app window, or in the terminal with `blyte --terminal`. You plan work in conversation with a model. It dispatches implementers in parallel, each in its own git worktree, and the repository's own checks decide when each task is done. From the same surface you review each diff, combine passed runs onto a branch, publish a pull request and land it. Outside a git repository, runs edit the folder in place and can be reversed with `blyte undo`.
+Run `blyte` in a repository to start a live surface in an app window, or in the terminal with `blyte --terminal`. You talk to a conversation model that follows a short, fixed process: it answers small questions, edits documentation and one-file changes directly, and hands any other clear change to one implementer run in its own git worktree. Tasks from a written plan run in parallel. The repository's own checks decide when each run is done. From the same surface you review each diff, combine passed runs onto a branch, publish a pull request and land it. Outside a git repository, runs edit the folder in place and can be reversed with `blyte undo`.
 
 ## Start
 
@@ -30,7 +30,7 @@ Run `blyte` in a repository to start a live surface in an app window, or in the 
 ## Find what you need
 
 <div class="b-cards">
-<a class="b-card b-card-wide" href="workflow/"><strong>The workflow: plan, dispatch, review, land</strong><span>Plan in the live surface, dispatch implementers in parallel worktrees, review diffs, combine branches, publish and land pull requests, run several surfaces, or drive blyte from another harness.</span></a>
+<a class="b-card b-card-wide" href="workflow/"><strong>The workflow: plan, dispatch, review, land</strong><span>Plan in the live surface, hand changes to implementer runs in their own worktrees, review diffs, combine branches, publish and land pull requests, run several surfaces, or drive blyte from another harness.</span></a>
 <a class="b-card" href="getting-started/"><strong>Get set up</strong><span>Install blyte, add a provider key, generate <code>blyte.toml</code> with <code>blyte init</code>, and start your first surface.</span></a>
 <a class="b-card" href="writing-tasks/"><strong>Write a task</strong><span>How to size and structure implementation tasks, checks and research briefs.</span></a>
 <a class="b-card" href="usage/"><strong>Run and configure blyte</strong><span>Commands, <code>blyte.toml</code>, multi-step gates, budgets, rollback, containers, research runs, <code>blyte dashboard</code> and single-shot runs.</span></a>

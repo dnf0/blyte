@@ -13,31 +13,36 @@
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-56616A" alt="macOS and Linux">
 </p>
 
-Run `blyte` in a repository to open a local surface where you plan work with a conversation model.
-The conversation model splits independent work into tasks and dispatches implementers in parallel,
-each in its own git worktree (or in place in a non-git folder). The repository's own check runs as a
-sealed gate outside the implementer's tools and decides when each task is done. You review the
-diffs, publish a branch and pull request, and land the change after checks and your approval.
+Run `blyte` in a repository to open a local surface where you talk to a conversation model. It
+follows a short, fixed process that you can replace with your own:
+
+| You ask for | What blyte does |
+|---|---|
+| A question it can answer in a few file reads | answers it |
+| A larger question, or a change where it is unclear what or where | starts a read-only research run |
+| Documentation, or a change confined to one file | edits directly; the check and a review run on the edit |
+| Any other clear change | hands the whole request to one implementer run |
+| Work from a written plan, or a split you ask for | dispatches the plan's tasks, independent ones in parallel |
+| A design decision or an unclear requirement | asks you |
+
+Each run works in its own git worktree (or in place in a non-git folder). The repository's own
+check runs as a sealed gate outside the implementer's tools and decides when the run is done. You
+review the diff, publish a branch and pull request, and land the change after checks and your
+approval.
 
 ```mermaid
 flowchart LR
-    S["<b>You + conversation model</b><br/>in the surface (blyte)<br/>plan and split tasks"]
-    subgraph par ["parallel implementers: one worktree and one gate each"]
-        direction TB
-        T1["<b>T1</b> · .wt/T1<br/>implement, commit"] --> G1{{"gate"}}
-        T2["<b>T2</b> · .wt/T2<br/>implement, commit"] --> G2{{"gate"}}
-        T3["<b>T3</b> · .wt/T3<br/>implement, commit"] --> G3{{"gate"}}
-        G1 -. "fail: retry" .-> T1
-        G2 -. "fail: retry" .-> T2
-        G3 -. "fail: retry" .-> T3
-    end
-    S -- "dispatch" --> T1
-    S -- "dispatch" --> T2
-    S -- "dispatch" --> T3
-    G1 --> R["<b>Review</b><br/>diffs and checks"]
-    G2 --> R
-    G3 --> R
-    R -- "publish, land check,<br/>your approval" --> L[("land")]
+    S["<b>You + conversation model</b><br/>in the surface (blyte)"]
+    T["<b>One run</b> · .wt/T1<br/>implement, commit"]
+    G{{"gate:<br/>the repository's check"}}
+    R["<b>Review</b><br/>diff and checks"]
+    L[("land")]
+    S -- "a clear change" --> T
+    T --> G
+    G -. "fail: retry" .-> T
+    G --> R
+    R -- "publish, land check,<br/>your approval" --> L
+    S -. "a written plan:<br/>several runs in parallel,<br/>one worktree and gate each" .-> T
 ```
 
 ## Start in two minutes
@@ -59,9 +64,13 @@ Run `blyte --terminal` for the same surface in the terminal without opening a wi
   run cards, file and image attachments, and saved transcripts you can restart with `--resume`. You
   can run surfaces in several folders (such as `alpha` and `notes`) and coordinate them with
   `blyte surfaces`, `blyte open`, and `blyte tell`.
-- **Parallel dispatch.** The conversation model dispatches independent tasks at the same time. In a
-  git repository each task runs in its own worktree (`.wt/<id>`); outside git it runs in place and
-  can be reverted with `blyte undo`. Read-only research runs use `--research`.
+- **Runs.** A clear change goes to one implementer run. Tasks from a written plan run at the same
+  time when they are independent. In a git repository each run has its own worktree (`.wt/<id>`);
+  outside git it runs in place and can be reverted with `blyte undo`. Read-only research runs use
+  `--research`.
+- **Your own process.** The rules above are a built-in default. A file at
+  `~/.config/blyte/process.md` replaces them; `blyte instructions --default-process` prints the
+  default to start from.
 - **The gate.** The repository's check (from `blyte.toml` or `--gate`) runs as a sealed command
   outside the model's tools. The model cannot call it, skip it, or grade itself. Every step of a
   multi-line gate runs and all failures come back in one turn.
