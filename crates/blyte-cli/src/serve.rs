@@ -234,13 +234,14 @@ fn handle_surfaces(surface: &Surface) -> Response {
     ) {
         Ok(mut payload) => {
             if !stopped.unreadable.is_empty() {
-                if let Some(arr) = payload.get_mut("unreadable").and_then(|v| v.as_array_mut()) {
-                    for record in &stopped.unreadable {
-                        arr.push(serde_json::json!({
-                            "path": record.path.to_string_lossy(),
-                            "reason": record.reason,
-                        }));
-                    }
+                let Some(arr) = payload.get_mut("unreadable").and_then(|v| v.as_array_mut()) else {
+                    return json_error(500, "surfaces payload has no unreadable array".to_string());
+                };
+                for record in &stopped.unreadable {
+                    arr.push(serde_json::json!({
+                        "path": record.path.to_string_lossy(),
+                        "reason": record.reason,
+                    }));
                 }
             }
             Response::json(200, &payload)
