@@ -1307,13 +1307,10 @@ fn read_http_request_target(stream: &mut TcpStream) -> Option<(String, String)> 
             break;
         }
     }
-    if !found_header_end && buf.len() >= MAX_CALLBACK_REQUEST_BYTES {
+    if !found_header_end {
         return None;
     }
-    let line_end = buf
-        .windows(2)
-        .position(|w| w == b"\r\n")
-        .unwrap_or(buf.len());
+    let line_end = buf.windows(2).position(|w| w == b"\r\n")?;
     let request_line = std::str::from_utf8(&buf[..line_end]).ok()?;
     let mut parts = request_line.split_whitespace();
     let method = parts.next()?;
@@ -1682,6 +1679,74 @@ mod tests {
         let params = server.join().unwrap();
         assert_eq!(params.get("code").map(String::as_str), Some("abc123"));
         assert_eq!(params.get("state").map(String::as_str), Some("xyz789"));
+    }
+
+    #[test]
+    fn read_http_request_target_rejects_truncated_requests_on_eof() {
+        for truncated in [
+            &b"GET /callback?code=abc123&state=xyz789 HTTP/1.1"[..],
+            &b"GET /callback?code=abc123&state=xyz789 HTTP/1.1\r\nHost: 127.0.0.1\r\n"[..],
+            &b""[..],
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let payload = truncated.to_vec();
+
+            let client_handle = std::thread::spawn(move || {
+                let mut client = TcpStream::connect(addr).unwrap();
+                client.write_all(&payload).unwrap();
+                client.flush().unwrap();
+                client.shutdown(std::net::Shutdown::Write).unwrap();
+            });
+
+            let (mut server_stream, _) = listener.accept().unwrap();
+            server_stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            assert_eq!(read_http_request_target(&mut server_stream), None);
+            client_handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn loopback_callback_ignores_truncated_request_and_accepts_complete_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let mut cb = wait_for_loopback_callback(&listener, Duration::from_secs(5)).unwrap();
+            send_html_response(&mut cb.stream, "200 OK", "Done", "Authenticated").unwrap();
+            cb.params
+        });
+
+        {
+            let mut truncated = TcpStream::connect(addr).unwrap();
+            truncated
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            truncated
+                .write_all(b"GET /callback?code=bad&state=bad HTTP/1.1")
+                .unwrap();
+            truncated.flush().unwrap();
+            truncated.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut resp = Vec::new();
+            truncated.read_to_end(&mut resp).unwrap();
+            assert!(resp.is_empty());
+        }
+
+        let mut valid = TcpStream::connect(addr).unwrap();
+        valid
+            .write_all(b"GET /callback?code=good&state=ok HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        valid.flush().unwrap();
+
+        let mut response = String::new();
+        valid.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+
+        let params = server.join().unwrap();
+        assert_eq!(params.get("code").map(String::as_str), Some("good"));
+        assert_eq!(params.get("state").map(String::as_str), Some("ok"));
     }
 
     #[test]
