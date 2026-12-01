@@ -1,3 +1,9 @@
+## v0.86.0 (2026-12-01)
+
+### Feat
+
+- **mcp**: add MCP client, OAuth 2.1, surface tool integration, and Integrations panel (#504)
+
 ## v0.85.0 (2026-11-30)
 
 ### Feat
