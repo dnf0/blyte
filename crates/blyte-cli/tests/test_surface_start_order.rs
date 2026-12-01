@@ -276,7 +276,7 @@ fn nothing_advertises_the_surface_while_its_session_is_starting() {
                 .map(|e| e.id)
                 .collect();
             let records = list_records_in(&surfaces_root_bg)
-                .map(|list| list.into_iter().map(|r| r.record.id).collect());
+                .map(|list| list.records.into_iter().map(|r| r.record.id).collect());
             let allow_read = cfg.allow_read.clone();
             let read_roots = blyte_agent::tools::read_roots();
             let attachments_exists = allow_read
@@ -350,7 +350,7 @@ fn nothing_advertises_the_surface_while_its_session_is_starting() {
     assert_eq!(after_live[0].name, running.name);
     assert_eq!(after_live[0].port, running.port);
 
-    let after_records = list_records_in(&surfaces_dir(&repo)).unwrap();
+    let after_records = list_records_in(&surfaces_dir(&repo)).unwrap().records;
     assert_eq!(after_records.len(), 1, "after_records={after_records:?}");
     assert_eq!(after_records[0].record.name, running.name);
     assert_eq!(after_records[0].record.port, running.port);
@@ -408,7 +408,7 @@ fn a_failed_session_start_leaves_no_record_and_no_registry_entry() {
         "registry must hold no entry after failed start; found {:?}",
         registry_files(state.registry_dir())
     );
-    let records = list_records_in(&surfaces_dir(&repo)).unwrap();
+    let records = list_records_in(&surfaces_dir(&repo)).unwrap().records;
     assert!(
         records.is_empty(),
         "list_records_in must be empty after failed start; found {records:?}"
@@ -441,7 +441,7 @@ fn a_failed_resume_leaves_the_stopped_record_unchanged() {
     let (stop_code, stop_stderr) = initial.stop_and_join();
     assert_eq!(stop_code, 0, "stderr={stop_stderr}");
 
-    let records_before = list_records_in(&surfaces_dir(&repo)).unwrap();
+    let records_before = list_records_in(&surfaces_dir(&repo)).unwrap().records;
     assert_eq!(records_before.len(), 1);
     let record_path = records_before[0].dir.join("surface.json");
     let bytes_before = std::fs::read(&record_path).unwrap();

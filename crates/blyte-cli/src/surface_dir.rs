@@ -69,6 +69,12 @@ pub struct LocatedRecord {
     pub dir: PathBuf,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecordListing {
+    pub records: Vec<LocatedRecord>,
+    pub unreadable: Vec<crate::surface_registry::UnreadableRecord>,
+}
+
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &byte in bytes {
@@ -317,6 +323,17 @@ pub fn write_record_in(dir: &Path, record: &SurfaceRecord) -> Result<(), String>
     Ok(())
 }
 
+fn parse_record_body(id: &str, text: &str) -> Result<SurfaceRecord, String> {
+    let record: SurfaceRecord = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    if record.id != id {
+        return Err(format!("has id {}, expected {id}", record.id));
+    }
+    if let Err(e) = validate_surface_name(&record.name) {
+        return Err(format!("has {e}"));
+    }
+    Ok(record)
+}
+
 fn parse_record_text(path: &Path, id: &str, text: &str) -> Result<SurfaceRecord, String> {
     let record: SurfaceRecord = serde_json::from_str(text)
         .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
@@ -345,13 +362,14 @@ pub fn read_record(main_checkout: &Path, id: &str) -> Result<SurfaceRecord, Stri
     read_record_in(&surface_dir(main_checkout, id), id)
 }
 
-pub fn list_records_in(root: &Path) -> Result<Vec<LocatedRecord>, String> {
+pub fn list_records_in(root: &Path) -> Result<RecordListing, String> {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(RecordListing::default()),
         Err(e) => return Err(format!("failed to read {}: {e}", root.display())),
     };
     let mut records = Vec::new();
+    let mut unreadable = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| format!("failed to read {}: {e}", root.display()))?;
         let path = entry.path();
@@ -371,21 +389,44 @@ pub fn list_records_in(root: &Path) -> Result<Vec<LocatedRecord>, String> {
             return Err(format!("invalid surface directory {}: {e}", path.display()));
         }
         let record_path = path.join("surface.json");
-        let record = match std::fs::read_to_string(&record_path) {
-            Ok(text) => parse_record_text(&record_path, id, &text)?,
+        let text = match std::fs::read_to_string(&record_path) {
+            Ok(text) => text,
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 if path.join(STARTING_MARKER).is_file() {
                     continue;
                 }
                 match std::fs::read_to_string(&record_path) {
-                    Ok(text) => parse_record_text(&record_path, id, &text)?,
+                    Ok(text) => text,
                     Err(e2) if e2.kind() == ErrorKind::NotFound && !path.exists() => continue,
+                    Err(e2) if e2.kind() == ErrorKind::NotFound => {
+                        return Err(format!("failed to read {}: {e2}", record_path.display()));
+                    }
                     Err(e2) => {
-                        return Err(format!("failed to read {}: {e2}", record_path.display()))
+                        unreadable.push(crate::surface_registry::UnreadableRecord {
+                            path: record_path,
+                            reason: e2.to_string(),
+                        });
+                        continue;
                     }
                 }
             }
-            Err(e) => return Err(format!("failed to read {}: {e}", record_path.display())),
+            Err(e) => {
+                unreadable.push(crate::surface_registry::UnreadableRecord {
+                    path: record_path,
+                    reason: e.to_string(),
+                });
+                continue;
+            }
+        };
+        let record = match parse_record_body(id, &text) {
+            Ok(record) => record,
+            Err(reason) => {
+                unreadable.push(crate::surface_registry::UnreadableRecord {
+                    path: record_path,
+                    reason,
+                });
+                continue;
+            }
         };
         records.push(LocatedRecord { record, dir: path });
     }
@@ -395,26 +436,33 @@ pub fn list_records_in(root: &Path) -> Result<Vec<LocatedRecord>, String> {
             .cmp(&b.record.started_at)
             .then_with(|| a.record.id.cmp(&b.record.id))
     });
-    Ok(records)
+    unreadable.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(RecordListing {
+        records,
+        unreadable,
+    })
 }
 
 pub fn list_records_for_root(
     root: &Path,
     state_dir: Option<&Path>,
-) -> Result<Vec<LocatedRecord>, String> {
-    let mut records = list_records_in(&surfaces_dir(root))?;
+) -> Result<RecordListing, String> {
+    let mut listing = list_records_in(&surfaces_dir(root))?;
     if let Some(sd) = state_dir {
         if let Some(store) = existing_folder_store(sd, root)? {
-            records.extend(list_records_in(&store.join("surfaces"))?);
+            let store_listing = list_records_in(&store.join("surfaces"))?;
+            listing.records.extend(store_listing.records);
+            listing.unreadable.extend(store_listing.unreadable);
         }
     }
-    records.sort_by(|a, b| {
+    listing.records.sort_by(|a, b| {
         a.record
             .started_at
             .cmp(&b.record.started_at)
             .then_with(|| a.record.id.cmp(&b.record.id))
     });
-    Ok(records)
+    listing.unreadable.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(listing)
 }
 
 pub(crate) fn pid_exists(pid: u32) -> bool {

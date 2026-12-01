@@ -230,9 +230,21 @@ fn handle_surfaces(surface: &Surface) -> Response {
         &registry_dir,
         &state_dir,
         &surface.surface_id,
-        &stopped,
+        &stopped.surfaces,
     ) {
-        Ok(payload) => Response::json(200, &payload),
+        Ok(mut payload) => {
+            if !stopped.unreadable.is_empty() {
+                if let Some(arr) = payload.get_mut("unreadable").and_then(|v| v.as_array_mut()) {
+                    for record in &stopped.unreadable {
+                        arr.push(serde_json::json!({
+                            "path": record.path.to_string_lossy(),
+                            "reason": record.reason,
+                        }));
+                    }
+                }
+            }
+            Response::json(200, &payload)
+        }
         Err(e) => json_error(500, e),
     }
 }
@@ -2701,17 +2713,18 @@ where
     };
     let registry_dir = state_dir.join("surfaces");
 
-    let all_records =
+    let record_listing =
         match crate::surface_dir::list_records_for_root(&main_checkout, Some(&state_dir)) {
-            Ok(r) => r,
+            Ok(listing) => listing,
             Err(e) => {
                 let _ = writeln!(err, "blyte: {e}");
                 return 1;
             }
         };
+    crate::surface_registry::report_unreadable(&record_listing.unreadable, err);
     let mut running = Vec::new();
     let mut stopped = Vec::new();
-    for located in all_records {
+    for located in record_listing.records {
         if crate::surface_dir::is_running(&located.record) {
             running.push(located);
         } else {

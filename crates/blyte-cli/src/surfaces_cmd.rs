@@ -10,6 +10,7 @@ use crate::session::{Entry, EntryBody};
 use crate::surface_dir::{is_running, list_records_for_root};
 use crate::surface_registry::{
     find_by_name, first_line, live_entries, report_unreadable, RegistryEntry, SurfaceState,
+    UnreadableRecord,
 };
 
 const OPEN_CODE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -35,11 +36,17 @@ pub struct StoppedSurface {
     pub last_message: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoppedListing {
+    pub surfaces: Vec<StoppedSurface>,
+    pub unreadable: Vec<UnreadableRecord>,
+}
+
 fn scan_entries_summary(path: &Path) -> Result<(Option<u64>, Option<String>), String> {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((None, None)),
-        Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
+        Err(e) => return Err(e.to_string()),
     };
 
     let mut last_ts: Option<u64> = None;
@@ -67,12 +74,7 @@ fn scan_entries_summary(path: &Path) -> Result<(Option<u64>, Option<String>), St
             }
             Err(reason) => {
                 if !is_last_without_newline {
-                    return Err(format!(
-                        "invalid entry in {} at line {}: {}",
-                        path.display(),
-                        line_no,
-                        reason
-                    ));
+                    return Err(format!("invalid entry at line {line_no}: {reason}"));
                 }
             }
         }
@@ -91,29 +93,43 @@ fn scan_entries_summary(path: &Path) -> Result<(Option<u64>, Option<String>), St
     Ok((last_ts, last_message))
 }
 
-fn stopped_surfaces_for_root(root: &Path, state_dir: &Path) -> Result<Vec<StoppedSurface>, String> {
-    let records = list_records_for_root(root, Some(state_dir))?;
-    let mut stopped = Vec::new();
-    for located in records {
+fn stopped_surfaces_for_root(root: &Path, state_dir: &Path) -> Result<StoppedListing, String> {
+    let listing = list_records_for_root(root, Some(state_dir))?;
+    let mut surfaces = Vec::new();
+    let mut unreadable = listing.unreadable;
+    for located in listing.records {
         if is_running(&located.record) {
             continue;
         }
         let entries_path = located.dir.join("entries.jsonl");
-        let (last_ts, last_message) = scan_entries_summary(&entries_path)?;
+        let (last_ts, last_message) = match scan_entries_summary(&entries_path) {
+            Ok(summary) => summary,
+            Err(reason) => {
+                unreadable.push(UnreadableRecord {
+                    path: entries_path,
+                    reason,
+                });
+                continue;
+            }
+        };
         let last_used = last_ts.unwrap_or(located.record.started_at);
-        stopped.push(StoppedSurface {
+        surfaces.push(StoppedSurface {
             id: located.record.id,
             name: located.record.name,
             last_used,
             last_message,
         });
     }
-    stopped.sort_by(|a, b| b.last_used.cmp(&a.last_used).then_with(|| a.id.cmp(&b.id)));
-    Ok(stopped)
+    surfaces.sort_by(|a, b| b.last_used.cmp(&a.last_used).then_with(|| a.id.cmp(&b.id)));
+    unreadable.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(StoppedListing {
+        surfaces,
+        unreadable,
+    })
 }
 
 /// Collect stopped surfaces belonging to `folder`, newest first by `last_used`, then by `id`.
-pub fn stopped_surfaces(folder: &Path, state_dir: &Path) -> Result<Vec<StoppedSurface>, String> {
+pub fn stopped_surfaces(folder: &Path, state_dir: &Path) -> Result<StoppedListing, String> {
     let root = crate::serve::resolve_folder(folder)?;
     stopped_surfaces_for_root(&root, state_dir)
 }
@@ -205,16 +221,17 @@ pub fn run_stopped_surfaces(
             return 1;
         }
     };
-    let entries = match stopped_surfaces_for_root(&root, state_dir) {
-        Ok(entries) => entries,
+    let listing = match stopped_surfaces_for_root(&root, state_dir) {
+        Ok(listing) => listing,
         Err(e) => {
             let _ = writeln!(err, "blyte: {e}");
             return 1;
         }
     };
+    report_unreadable(&listing.unreadable, err);
 
     if json {
-        match serde_json::to_string_pretty(&entries) {
+        match serde_json::to_string_pretty(&listing.surfaces) {
             Ok(text) => {
                 let _ = writeln!(out, "{text}");
                 return 0;
@@ -226,7 +243,11 @@ pub fn run_stopped_surfaces(
         }
     }
 
-    let _ = write!(out, "{}", format_stopped_surfaces_table(&entries, &root));
+    let _ = write!(
+        out,
+        "{}",
+        format_stopped_surfaces_table(&listing.surfaces, &root)
+    );
     0
 }
 
@@ -1173,10 +1194,10 @@ pub fn open_running_entry(
     0
 }
 
-pub fn running_surfaces_for_folder(
+fn running_surfaces_listing_for_folder(
     dir: &Path,
     folder: &Path,
-) -> Result<Vec<RegistryEntry>, String> {
+) -> Result<(Vec<RegistryEntry>, Vec<UnreadableRecord>), String> {
     let root = crate::serve::resolve_folder(folder)?;
     let listing = live_entries(dir)?;
     let mut matches: Vec<RegistryEntry> = listing
@@ -1189,32 +1210,48 @@ pub fn running_surfaces_for_folder(
             .cmp(&a.started_at)
             .then_with(|| a.name.cmp(&b.name))
     });
-    Ok(matches)
+    Ok((matches, listing.unreadable))
 }
+
+pub fn running_surfaces_for_folder(
+    dir: &Path,
+    folder: &Path,
+) -> Result<Vec<RegistryEntry>, String> {
+    running_surfaces_listing_for_folder(dir, folder).map(|(entries, _)| entries)
+}
+
+pub type PickerCandidates = (
+    Vec<RegistryEntry>,
+    Vec<StoppedSurface>,
+    Vec<UnreadableRecord>,
+);
 
 pub fn load_picker_candidates(
     reg_dir: &Path,
     state_dir: &Path,
     folder: &Path,
-) -> Result<(Vec<RegistryEntry>, Vec<StoppedSurface>), String> {
-    let running = running_surfaces_for_folder(reg_dir, folder).map_err(|e| {
-        format!(
-            "failed to load running surfaces from {}: {e}",
-            reg_dir.display()
-        )
-    })?;
+) -> Result<PickerCandidates, String> {
+    let (running, mut unreadable) =
+        running_surfaces_listing_for_folder(reg_dir, folder).map_err(|e| {
+            format!(
+                "failed to load running surfaces from {}: {e}",
+                reg_dir.display()
+            )
+        })?;
     let stopped = if running.is_empty() {
-        stopped_surfaces(folder, state_dir).map_err(|e| {
+        let listing = stopped_surfaces(folder, state_dir).map_err(|e| {
             format!(
                 "failed to load stopped surfaces for {} (state dir {}): {e}",
                 folder.display(),
                 state_dir.display()
             )
-        })?
+        })?;
+        unreadable.extend(listing.unreadable);
+        listing.surfaces
     } else {
         Vec::new()
     };
-    Ok((running, stopped))
+    Ok((running, stopped, unreadable))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

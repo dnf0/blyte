@@ -656,3 +656,25 @@ fn cli_blyte_clean_dry_run_leaves_stopped_surface_intact() {
     );
     assert!(surface_dir::surface_dir(repo.path(), id).exists());
 }
+
+#[test]
+fn clean_surfaces_keeps_unreadable_record() {
+    let _xdg = XdgStateGuard::new();
+    let repo = init_temp_repo();
+    let id = "s00000000000000bb";
+    let sdir = surface_dir::surface_dir(repo.path(), id);
+    std::fs::create_dir_all(&sdir).expect("create surface dir");
+    let bad_path = sdir.join("surface.json");
+    std::fs::write(&bad_path, "not json").expect("write unreadable surface.json");
+    let old_ts = NOW_SECS - 30 * DAY_SECS;
+    set_mtime(&bad_path, old_ts);
+
+    let lines = clean_surfaces(repo.path(), 14, false, NOW_SECS).expect("clean_surfaces");
+    assert!(sdir.exists(), "unreadable surface directory must stay");
+    assert!(bad_path.exists(), "unreadable surface.json must stay");
+    let expected_prefix = format!("skipped surface record {}: ", bad_path.display());
+    assert!(
+        lines.iter().any(|l| l.starts_with(&expected_prefix)),
+        "expected line starting with {expected_prefix:?}, got {lines:?}"
+    );
+}

@@ -12,8 +12,8 @@ use blyte_cli::session::{Entry, EntryBody, PromptRunner, QueuedAttachment, Sessi
 use blyte_cli::surface_dir::{folder_store, surface_dir, write_record_in, SurfaceRecord};
 use blyte_cli::surface_registry::{write_entry, RegistryEntry, SurfaceState};
 use blyte_cli::surfaces_cmd::{
-    format_stopped_surfaces_table, format_surfaces_table, run_stopped_surfaces, stopped_surfaces,
-    StoppedSurface,
+    format_stopped_surfaces_table, format_surfaces_table, load_picker_candidates,
+    run_stopped_surfaces, stopped_surfaces, StoppedSurface,
 };
 
 struct MockHealthServer {
@@ -291,11 +291,15 @@ fn stopped_surfaces_returns_newest_first_with_last_used_and_last_message() {
     ];
 
     let got = stopped_surfaces(repo.path(), state.path()).unwrap();
-    assert_eq!(got, expected);
+    assert_eq!(got.surfaces, expected);
+    assert!(got.unreadable.is_empty());
 
     let subdir = repo.path().join("nested/sub");
     std::fs::create_dir_all(&subdir).unwrap();
-    assert_eq!(stopped_surfaces(&subdir, state.path()).unwrap(), expected);
+    assert_eq!(
+        stopped_surfaces(&subdir, state.path()).unwrap().surfaces,
+        expected
+    );
 
     #[cfg(unix)]
     {
@@ -303,7 +307,9 @@ fn stopped_surfaces_returns_newest_first_with_last_used_and_last_message() {
         let symlink_sub = link_parent.path().join("sub-link");
         std::os::unix::fs::symlink(&subdir, &symlink_sub).unwrap();
         assert_eq!(
-            stopped_surfaces(&symlink_sub, state.path()).unwrap(),
+            stopped_surfaces(&symlink_sub, state.path())
+                .unwrap()
+                .surfaces,
             expected
         );
     }
@@ -317,7 +323,10 @@ fn stopped_surfaces_returns_newest_first_with_last_used_and_last_message() {
         .output()
         .expect("git worktree add");
     assert!(wt_out.status.success());
-    assert_eq!(stopped_surfaces(&wt_path, state.path()).unwrap(), expected);
+    assert_eq!(
+        stopped_surfaces(&wt_path, state.path()).unwrap().surfaces,
+        expected
+    );
 
     let blank_repo = tempfile::tempdir().unwrap();
     init_git_repo(blank_repo.path());
@@ -330,7 +339,9 @@ fn stopped_surfaces_returns_newest_first_with_last_used_and_last_message() {
     .unwrap();
     let blank_ts = write_session_log(&blank_dir, &["   \n  \t  "]);
     assert_eq!(
-        stopped_surfaces(blank_repo.path(), state.path()).unwrap(),
+        stopped_surfaces(blank_repo.path(), state.path())
+            .unwrap()
+            .surfaces,
         vec![StoppedSurface {
             id: blank_id.to_string(),
             name: "blank-msg".to_string(),
@@ -374,7 +385,7 @@ fn running_surface_is_left_out() {
 
     let got = stopped_surfaces(repo.path(), state.path()).unwrap();
     assert_eq!(
-        got,
+        got.surfaces,
         vec![StoppedSurface {
             id: stopped_id.to_string(),
             name: "stopped-one".to_string(),
@@ -414,7 +425,7 @@ fn surface_without_entry_log_uses_started_at_and_has_no_message() {
 
     let got = stopped_surfaces(repo.path(), state.path()).unwrap();
     assert_eq!(
-        got,
+        got.surfaces,
         vec![
             StoppedSurface {
                 id: absent_id.to_string(),
@@ -454,7 +465,7 @@ fn truncated_final_line_is_ignored_and_bad_complete_line_is_an_error() {
 
     let got = stopped_surfaces(repo.path(), state.path()).unwrap();
     assert_eq!(
-        got,
+        got.surfaces,
         vec![StoppedSurface {
             id: trunc_id.to_string(),
             name: "truncated".to_string(),
@@ -473,15 +484,14 @@ fn truncated_final_line_is_ignored_and_bad_complete_line_is_an_error() {
     }
     std::fs::write(&log_path, bad).unwrap();
 
-    let err = stopped_surfaces(repo.path(), state.path()).unwrap_err();
+    let listing = stopped_surfaces(repo.path(), state.path()).unwrap();
+    assert!(listing.surfaces.is_empty());
+    assert_eq!(listing.unreadable.len(), 1);
+    assert_eq!(listing.unreadable[0].path, log_path.canonicalize().unwrap());
     assert!(
-        err.contains(&log_path.display().to_string()),
-        "expected error to contain path {}, got: {err}",
-        log_path.display()
-    );
-    assert!(
-        err.contains("line 2"),
-        "expected error to contain line number, got: {err}"
+        listing.unreadable[0].reason.contains("line 2"),
+        "expected reason to contain line number, got: {}",
+        listing.unreadable[0].reason
     );
 }
 
@@ -749,7 +759,7 @@ fn non_git_folder_lists_stopped_surfaces_the_same_way() {
 
     let got = stopped_surfaces(folder.path(), state.path()).unwrap();
     assert_eq!(
-        got,
+        got.surfaces,
         vec![
             StoppedSurface {
                 id: id_notes.to_string(),
@@ -803,7 +813,7 @@ fn stopped_surface_written_before_runtime_fields_is_listed() {
 
     let got = stopped_surfaces(repo.path(), state.path()).unwrap();
     assert_eq!(
-        got,
+        got.surfaces,
         vec![StoppedSurface {
             id: legacy_id.to_string(),
             name: "legacy".to_string(),
@@ -811,4 +821,119 @@ fn stopped_surface_written_before_runtime_fields_is_listed() {
             last_message: None,
         }]
     );
+}
+
+#[test]
+fn stopped_surfaces_skip_unreadable_record() {
+    let state = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    init_git_repo(repo.path());
+
+    let valid_id = "s0000000000000401";
+    let valid_dir = surface_dir(repo.path(), valid_id);
+    write_record_in(
+        &valid_dir,
+        &stopped_record(valid_id, "good-one", 1_700_000_100),
+    )
+    .unwrap();
+
+    let bad_dir = surface_dir(repo.path(), "s0000000000000402");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    let bad_path = bad_dir.join("surface.json");
+    std::fs::write(&bad_path, "not json").unwrap();
+
+    let listing = stopped_surfaces(repo.path(), state.path()).unwrap();
+    assert_eq!(
+        listing.surfaces,
+        vec![StoppedSurface {
+            id: valid_id.to_string(),
+            name: "good-one".to_string(),
+            last_used: 1_700_000_100,
+            last_message: None,
+        }]
+    );
+    assert_eq!(listing.unreadable.len(), 1);
+    assert_eq!(listing.unreadable[0].path, bad_path.canonicalize().unwrap());
+    assert!(!listing.unreadable[0].reason.is_empty());
+}
+
+#[test]
+fn stopped_surfaces_skip_surface_with_invalid_entries() {
+    let state = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    init_git_repo(repo.path());
+
+    let valid_id = "s0000000000000411";
+    let valid_dir = surface_dir(repo.path(), valid_id);
+    write_record_in(
+        &valid_dir,
+        &stopped_record(valid_id, "healthy", 1_700_000_100),
+    )
+    .unwrap();
+
+    let bad_id = "s0000000000000412";
+    let bad_dir = surface_dir(repo.path(), bad_id);
+    write_record_in(
+        &bad_dir,
+        &stopped_record(bad_id, "broken-log", 1_700_000_200),
+    )
+    .unwrap();
+    let log_path = bad_dir.join("entries.jsonl");
+    write_session_log(&bad_dir, &["valid prompt"]);
+    let valid_raw = std::fs::read_to_string(&log_path).unwrap();
+    let mut lines = valid_raw.lines();
+    let first = lines.next().expect("first entry line");
+    let bad_contents = format!("{{not valid json\n{first}\n");
+    std::fs::write(&log_path, bad_contents).unwrap();
+
+    let listing = stopped_surfaces(repo.path(), state.path()).unwrap();
+    assert_eq!(
+        listing.surfaces,
+        vec![StoppedSurface {
+            id: valid_id.to_string(),
+            name: "healthy".to_string(),
+            last_used: 1_700_000_100,
+            last_message: None,
+        }]
+    );
+    assert_eq!(listing.unreadable.len(), 1);
+    assert_eq!(listing.unreadable[0].path, log_path.canonicalize().unwrap());
+    assert!(!listing.unreadable[0].reason.is_empty());
+}
+
+#[test]
+fn picker_candidates_return_unreadable_records() {
+    let state = tempfile::tempdir().unwrap();
+    let reg_dir = state.path().join("surfaces");
+    std::fs::create_dir_all(&reg_dir).unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    init_git_repo(repo.path());
+
+    let valid_id = "s0000000000000421";
+    let valid_dir = surface_dir(repo.path(), valid_id);
+    write_record_in(
+        &valid_dir,
+        &stopped_record(valid_id, "pickable", 1_700_000_300),
+    )
+    .unwrap();
+
+    let bad_dir = surface_dir(repo.path(), "s0000000000000422");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    let bad_path = bad_dir.join("surface.json");
+    std::fs::write(&bad_path, "{not json").unwrap();
+
+    let (running, stopped, unreadable) =
+        load_picker_candidates(&reg_dir, state.path(), repo.path()).unwrap();
+    assert!(running.is_empty());
+    assert_eq!(
+        stopped,
+        vec![StoppedSurface {
+            id: valid_id.to_string(),
+            name: "pickable".to_string(),
+            last_used: 1_700_000_300,
+            last_message: None,
+        }]
+    );
+    assert_eq!(unreadable.len(), 1);
+    assert_eq!(unreadable[0].path, bad_path.canonicalize().unwrap());
 }

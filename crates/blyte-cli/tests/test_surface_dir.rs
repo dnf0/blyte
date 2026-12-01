@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use blyte_agent::sandbox::validate_surface_id;
 use blyte_cli::surface_dir::{
-    folder_store, in_place_lock_path, is_running, list_records_in, new_surface_id, pick_name,
-    read_record, run_store, surface_dir, surfaces_dir, tasks_dir, validate_surface_name,
-    write_record_in, SurfaceRecord,
+    folder_store, in_place_lock_path, is_running, list_records_for_root, list_records_in,
+    new_surface_id, pick_name, read_record, run_store, surface_dir, surfaces_dir, tasks_dir,
+    validate_surface_name, write_record_in, SurfaceRecord,
 };
 
 fn sample_record(id: &str, name: &str, port: u16, started_at: u64) -> SurfaceRecord {
@@ -164,7 +164,7 @@ fn read_record_errors_when_inner_id_differs() {
 fn list_records_handles_missing_dir_sorting_stray_files_and_errors() {
     let tmp = tempfile::tempdir().unwrap();
     let sdir = surfaces_dir(tmp.path());
-    assert_eq!(list_records_in(&sdir).unwrap(), Vec::new());
+    assert_eq!(list_records_in(&sdir).unwrap().records, Vec::new());
 
     let r_later = sample_record("s0000000000000002", "blyte-2", 18082, 200);
     let r_earlier = sample_record("s0000000000000001", "blyte", 18081, 100);
@@ -179,6 +179,7 @@ fn list_records_handles_missing_dir_sorting_stray_files_and_errors() {
 
     let listed: Vec<SurfaceRecord> = list_records_in(&sdir)
         .unwrap()
+        .records
         .into_iter()
         .map(|l| l.record)
         .collect();
@@ -374,4 +375,58 @@ fn run_store_of_a_missing_folder_is_an_error_naming_it() {
 
     let err = run_store(state.path(), &missing).unwrap_err();
     assert!(err.contains(&missing.display().to_string()), "{err}");
+}
+
+#[test]
+fn list_records_skips_unreadable_record_and_names_it() {
+    let state = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    init_git_repo(repo.path());
+
+    let valid = sample_record("s00000000000000aa", "valid", 18081, 100);
+    write_record_in(&surface_dir(repo.path(), &valid.id), &valid).unwrap();
+
+    let bad_dir = surface_dir(repo.path(), "s00000000000000bb");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    let bad_path = bad_dir.join("surface.json");
+    std::fs::write(&bad_path, "not json").unwrap();
+
+    let listing = list_records_for_root(repo.path(), Some(state.path())).unwrap();
+    assert_eq!(listing.records.len(), 1);
+    assert_eq!(listing.records[0].record, valid);
+    assert_eq!(listing.unreadable.len(), 1);
+    assert_eq!(listing.unreadable[0].path, bad_path);
+    assert!(!listing.unreadable[0].reason.is_empty());
+    assert!(
+        !listing.unreadable[0]
+            .reason
+            .contains(&bad_path.display().to_string()),
+        "reason repeated path: {}",
+        listing.unreadable[0].reason
+    );
+}
+
+#[test]
+fn list_records_reports_id_mismatch_as_unreadable() {
+    let state = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    init_git_repo(repo.path());
+
+    let dir_id = "s00000000000000aa";
+    let inner_id = "s00000000000000bb";
+    let bad_dir = surface_dir(repo.path(), dir_id);
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    let bad_path = bad_dir.join("surface.json");
+    let rec = sample_record(inner_id, "wrong-dir", 18081, 100);
+    std::fs::write(&bad_path, serde_json::to_string_pretty(&rec).unwrap()).unwrap();
+
+    let listing = list_records_for_root(repo.path(), Some(state.path())).unwrap();
+    assert!(listing.records.is_empty());
+    assert_eq!(listing.unreadable.len(), 1);
+    assert_eq!(listing.unreadable[0].path, bad_path);
+    assert!(
+        listing.unreadable[0].reason.contains("expected"),
+        "reason={}",
+        listing.unreadable[0].reason
+    );
 }

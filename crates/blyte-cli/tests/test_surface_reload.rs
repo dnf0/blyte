@@ -450,7 +450,7 @@ mod unix_e2e {
         assert_eq!(status1, 200);
         let boot1 = sess1["boot_id"].as_str().unwrap().to_string();
         let surface_name1 = sess1["surface_name"].as_str().unwrap().to_string();
-        let recs1 = list_records_in(&surfaces_dir(&repo)).unwrap();
+        let recs1 = list_records_in(&surfaces_dir(&repo)).unwrap().records;
         assert_eq!(recs1.len(), 1);
         let surface_id1 = recs1[0].record.id.clone();
         let pid1 = recs1[0].record.pid;
@@ -476,7 +476,7 @@ mod unix_e2e {
         assert_eq!(health_status, 200);
         assert_eq!(health["surface_id"].as_str().unwrap(), surface_id1);
 
-        let recs2 = list_records_in(&surfaces_dir(&repo)).unwrap();
+        let recs2 = list_records_in(&surfaces_dir(&repo)).unwrap().records;
         assert_eq!(recs2.len(), 1);
         assert_eq!(recs2[0].record.id, surface_id1);
         assert_eq!(recs2[0].record.pid, pid1);

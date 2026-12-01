@@ -589,7 +589,7 @@ fn resume_finds_a_surface_started_without_a_repository() {
     let seq_after_resume = wait_for_idle_after_seq(resumed.port, &resumed.token, seq_on_resume);
     assert!(seq_after_resume > seq_on_resume);
 
-    let located = list_records_for_root(&folder, Some(&sd)).unwrap();
+    let located = list_records_for_root(&folder, Some(&sd)).unwrap().records;
     assert_eq!(located.len(), 1);
     assert_eq!(located[0].record.id, first_id);
     assert_eq!(located[0].dir, store.join("surfaces").join(&first_id));
