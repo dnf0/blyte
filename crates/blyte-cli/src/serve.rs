@@ -3081,7 +3081,6 @@ where
         port: actual_port,
         session_id: session_id.clone(),
         started_at,
-        runtime: runtime.clone(),
     };
     if let Err(e) = crate::surface_dir::write_record_in(&surface_record_dir, &record) {
         let _ = writeln!(err, "blyte: {e}");

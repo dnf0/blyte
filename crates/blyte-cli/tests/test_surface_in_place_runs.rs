@@ -728,7 +728,6 @@ fn surface_notify_reaches_non_repository_surface_record() {
         port,
         session_id: format!("session-{surface_id}"),
         started_at: 1700000000,
-        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
     };
     write_record_in(&sdir, &record).unwrap();
     let token_path = surface_token_path_for_id(surface_id).unwrap();
@@ -830,7 +829,6 @@ fn surface_notify_uses_folder_store_for_non_repo_even_when_wt_dir_exists() {
         port,
         session_id: format!("session-{surface_id}"),
         started_at: 1700000000,
-        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
     };
     write_record_in(&sdir, &record).unwrap();
     let token_path = surface_token_path_for_id(surface_id).unwrap();

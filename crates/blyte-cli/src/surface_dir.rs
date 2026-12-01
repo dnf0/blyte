@@ -7,8 +7,6 @@ use std::time::Duration;
 use blyte_agent::sandbox::{is_git_repository, validate_surface_id};
 use serde::{Deserialize, Serialize};
 
-use crate::surface_version::SurfaceRuntimeInfo;
-
 const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 const PROBE_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
 const STARTING_MARKER: &str = ".starting";
@@ -30,8 +28,6 @@ pub struct SurfaceRecord {
     pub port: u16,
     pub session_id: String,
     pub started_at: u64,
-    #[serde(flatten)]
-    pub runtime: SurfaceRuntimeInfo,
 }
 
 pub fn new_surface_id() -> Result<String, String> {
@@ -298,7 +294,6 @@ pub fn cleanup_starting_dir(dir: &Path) {
 pub fn write_record_in(dir: &Path, record: &SurfaceRecord) -> Result<(), String> {
     validate_surface_id(&record.id)?;
     validate_surface_name(&record.name)?;
-    record.runtime.validate()?;
     std::fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
     let mut json = serde_json::to_string_pretty(record)
         .map_err(|e| format!("failed to serialize surface record {}: {e}", record.id))?;
@@ -333,9 +328,6 @@ fn parse_record_text(path: &Path, id: &str, text: &str) -> Result<SurfaceRecord,
         ));
     }
     if let Err(e) = validate_surface_name(&record.name) {
-        return Err(format!("surface record {} has {e}", path.display()));
-    }
-    if let Err(e) = record.runtime.validate() {
         return Err(format!("surface record {} has {e}", path.display()));
     }
     Ok(record)

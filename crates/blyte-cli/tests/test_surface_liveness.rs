@@ -290,7 +290,6 @@ fn is_running_is_true_when_unknown() {
         port: silent.port,
         session_id: "sess-busy".to_string(),
         started_at: 1_700_000_000,
-        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
     };
     assert!(is_running(&record));
 }

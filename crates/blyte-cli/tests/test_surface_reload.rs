@@ -480,7 +480,6 @@ mod unix_e2e {
         assert_eq!(recs2.len(), 1);
         assert_eq!(recs2[0].record.id, surface_id1);
         assert_eq!(recs2[0].record.pid, pid1);
-        assert_eq!(recs2[0].record.runtime.boot_id, boot2);
 
         let reg = read_entries(&state_dir.join("surfaces")).unwrap();
         assert!(reg.unreadable.is_empty(), "{:?}", reg.unreadable);

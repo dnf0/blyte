@@ -2776,7 +2776,6 @@ fn a_runs_changed_post_combines_without_waiting_for_the_timer() {
             port: 0,
             session_id: "sess-init".to_string(),
             started_at: now,
-            runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
         },
     )
     .unwrap();

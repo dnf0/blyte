@@ -232,7 +232,6 @@ fn stopped_record(id: &str, name: &str, started_at: u64) -> SurfaceRecord {
         port: 0,
         started_at,
         session_id: format!("sess-{id}"),
-        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
     }
 }
 
@@ -359,7 +358,6 @@ fn running_surface_is_left_out() {
             port: server.port,
             started_at: 1_700_001_000,
             session_id: format!("sess-{running_id}"),
-            runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
         },
     )
     .unwrap();
@@ -727,7 +725,6 @@ fn non_git_folder_lists_stopped_surfaces_the_same_way() {
             port: server.port,
             started_at: 1_700_002_000,
             session_id: format!("sess-{live_id}"),
-            runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
         },
     )
     .unwrap();
@@ -787,4 +784,31 @@ fn non_git_folder_lists_stopped_surfaces_the_same_way() {
         utc_notes = utc_notes
     );
     assert_eq!(String::from_utf8(cli_out.stdout).unwrap(), expected_table);
+}
+
+#[test]
+fn stopped_surface_written_before_runtime_fields_is_listed() {
+    let state = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    init_git_repo(repo.path());
+
+    let legacy_id = "s00000000000000a2";
+    let legacy_dir = surface_dir(repo.path(), legacy_id);
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::write(
+        legacy_dir.join("surface.json"),
+        r#"{"id":"s00000000000000a2","name":"legacy","pid":999999,"port":0,"session_id":"s","started_at":1}"#,
+    )
+    .unwrap();
+
+    let got = stopped_surfaces(repo.path(), state.path()).unwrap();
+    assert_eq!(
+        got,
+        vec![StoppedSurface {
+            id: legacy_id.to_string(),
+            name: "legacy".to_string(),
+            last_used: 1,
+            last_message: None,
+        }]
+    );
 }

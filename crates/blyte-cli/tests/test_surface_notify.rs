@@ -75,7 +75,6 @@ fn write_surface_files(root: &Path, sid: &str, name: &str, port: u16, token: Opt
             port,
             session_id: format!("session-{sid}"),
             started_at: 1_700_000_000,
-            runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
         },
     )
     .unwrap();

@@ -21,7 +21,6 @@ fn sample_record(id: &str, name: &str, port: u16, started_at: u64) -> SurfaceRec
         port,
         session_id: format!("sess-{id}"),
         started_at,
-        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
     }
 }
 
