@@ -1237,6 +1237,37 @@ fn finish_summary_with_writers(
     exit
 }
 
+fn refuse_in_use(records_dir: &Path, id: &str, message: &str) -> i32 {
+    eprintln!("{message}");
+    let refused_path = records_dir.join(format!("{id}.refused.json"));
+    match crate::dispatch_in_place::unix_timestamp_secs(std::time::SystemTime::now()) {
+        Ok(refused_at) => {
+            let record = serde_json::json!({
+                "id": id,
+                "refused_at": refused_at,
+                "error": message,
+            });
+            let record_json = serde_json::to_string(&record).unwrap();
+            if let Err(e) = std::fs::create_dir_all(records_dir)
+                .and_then(|()| std::fs::write(&refused_path, format!("{record_json}\n")))
+            {
+                eprintln!("blyte: could not write {}: {e}", refused_path.display());
+            }
+        }
+        Err(e) => {
+            eprintln!("blyte: could not write {}: {e}", refused_path.display());
+        }
+    }
+    let output = serde_json::json!({
+        "id": id,
+        "outcome": "refused",
+        "exit": 2,
+        "error": message,
+    });
+    println!("{}", serde_json::to_string(&output).unwrap());
+    2
+}
+
 const RUN_RECORD_EXTENSIONS: &[&str] = &[
     "json",
     "report.json",
@@ -1250,6 +1281,7 @@ const RUN_RECORD_EXTENSIONS: &[&str] = &[
     "fix.report.json",
     "hold.json",
     "removed.json",
+    "refused.json",
     "log",
     "setup.log",
 ];
@@ -1953,8 +1985,11 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
 
         if !worktree_dir.exists() {
             if branch_exists {
-                eprintln!("{}", branch_exists_message(&root, &branch, &args.id));
-                return 2;
+                return refuse_in_use(
+                    &wt_parent,
+                    &args.id,
+                    &branch_exists_message(&root, &branch, &args.id),
+                );
             }
             need_worktree_add = true;
         } else {
@@ -2015,8 +2050,11 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
         }
         Some(resolved_base)
     } else if worktree_dir.exists() {
-        eprintln!("error: {} already exists", worktree_dir.display());
-        return 2;
+        return refuse_in_use(
+            &wt_parent,
+            &args.id,
+            &format!("error: {} already exists", worktree_dir.display()),
+        );
     } else {
         None
     };
@@ -3862,5 +3900,24 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(updated["pid"], 300);
         assert_eq!(updated["dispatch_pid"], 200);
+    }
+
+    #[test]
+    fn archive_run_records_moves_refused_json() {
+        let d = tempfile::tempdir().unwrap();
+        let wt = d.path().join(".wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        let content = r#"{"id":"A1","refused_at":1700000000,"error":"branch exists"}"#;
+        std::fs::write(wt.join("A1.refused.json"), content).unwrap();
+
+        let rel = archive_run_records_at(d.path(), "A1", 1700000001)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rel, ".wt/archive/A1-1700000001");
+        assert!(!wt.join("A1.refused.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(d.path().join(&rel).join("A1.refused.json")).unwrap(),
+            content
+        );
     }
 }

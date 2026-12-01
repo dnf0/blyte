@@ -110,8 +110,47 @@ fn format_summary_line(
     Ok(format!("{id} {outcome} {turns} {cost}"))
 }
 
+#[derive(serde::Deserialize)]
+struct RefusedRecord {
+    refused_at: u64,
+    error: String,
+}
+
+fn read_refusal(path: &Path) -> Result<Option<RefusedRecord>, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let record: RefusedRecord =
+        serde_json::from_str(&raw).map_err(|e| format!("cannot parse {}: {e}", path.display()))?;
+    Ok(Some(record))
+}
+
+fn start_newer_than_refusal(start_path: &Path, refused_at: u64) -> Result<bool, String> {
+    let meta = match std::fs::metadata(start_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("cannot stat {}: {e}", start_path.display())),
+    };
+    let mtime = meta
+        .modified()
+        .map_err(|e| format!("cannot read mtime of {}: {e}", start_path.display()))?;
+    let mtime_secs = mtime
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| {
+            format!(
+                "mtime of {} is before UNIX_EPOCH: {e}",
+                start_path.display()
+            )
+        })?
+        .as_secs();
+    Ok(mtime_secs > refused_at)
+}
+
 enum IdStatus {
     Finished(String),
+    Refused(String),
     Running,
     LooksDead,
     Unknown,
@@ -119,6 +158,18 @@ enum IdStatus {
 }
 
 fn check_id_status(wt: &Path, id: &str) -> IdStatus {
+    let start_path = wt.join(format!("{id}.start.json"));
+    let refused_path = wt.join(format!("{id}.refused.json"));
+    match read_refusal(&refused_path) {
+        Ok(Some(refusal)) => match start_newer_than_refusal(&start_path, refusal.refused_at) {
+            Ok(true) => {}
+            Ok(false) => return IdStatus::Refused(refusal.error),
+            Err(e) => return IdStatus::Corrupt(e),
+        },
+        Ok(None) => {}
+        Err(e) => return IdStatus::Corrupt(e),
+    }
+
     let summary_path = wt.join(format!("{id}.json"));
     match read_summary(&summary_path) {
         SummaryState::Ready(summary) => match format_summary_line(&summary_path, id, &summary) {
@@ -130,7 +181,6 @@ fn check_id_status(wt: &Path, id: &str) -> IdStatus {
         SummaryState::Absent => {}
     }
 
-    let start_path = wt.join(format!("{id}.start.json"));
     match check_start_alive(&start_path) {
         Ok(Some(true)) => IdStatus::Running,
         Ok(Some(false)) => match read_summary(&summary_path) {
@@ -150,7 +200,9 @@ fn check_id_status(wt: &Path, id: &str) -> IdStatus {
 }
 
 fn is_known(wt: &Path, id: &str) -> bool {
-    wt.join(format!("{id}.json")).exists() || wt.join(format!("{id}.start.json")).exists()
+    wt.join(format!("{id}.json")).exists()
+        || wt.join(format!("{id}.start.json")).exists()
+        || wt.join(format!("{id}.refused.json")).exists()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -191,6 +243,16 @@ pub fn wait_in(
                 IdStatus::Finished(line) => {
                     let _ = writeln!(out, "{line}");
                     let _ = out.flush();
+                    printed[i] = true;
+                    first_dead[i] = None;
+                    printed_count += 1;
+                    printed_this_poll = true;
+                }
+                IdStatus::Refused(error) => {
+                    let _ = writeln!(out, "{id} refused - -");
+                    let _ = out.flush();
+                    let _ = writeln!(err, "{id}: {error}");
+                    let _ = err.flush();
                     printed[i] = true;
                     first_dead[i] = None;
                     printed_count += 1;
@@ -977,6 +1039,93 @@ mod tests {
         assert!(out_str.is_empty(), "stdout={out_str:?}");
         assert!(
             err_str.contains(&start_path.display().to_string()),
+            "stderr={err_str:?}"
+        );
+    }
+
+    #[test]
+    fn refused_run_prints_refused_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path();
+        std::fs::write(
+            wt.join("T1.refused.json"),
+            r#"{"id":"T1","refused_at":1700000000,"error":"error: branch wip/T1 already exists"}"#,
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = wait_in(
+            wt,
+            &["T1".to_string()],
+            false,
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            Duration::ZERO,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0);
+        assert_eq!(String::from_utf8(out).unwrap(), "T1 refused - -\n");
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "T1: error: branch wip/T1 already exists\n"
+        );
+    }
+
+    #[test]
+    fn run_started_after_refusal_is_not_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path();
+        std::fs::write(
+            wt.join("T1.refused.json"),
+            r#"{"id":"T1","refused_at":1,"error":"error: branch wip/T1 already exists"}"#,
+        )
+        .unwrap();
+        let pid = std::process::id();
+        std::fs::write(wt.join("T1.start.json"), format!(r#"{{"pid": {pid}}}"#)).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = wait_in(
+            wt,
+            &["T1".to_string()],
+            false,
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+            Duration::ZERO,
+            &mut out,
+            &mut err,
+        );
+        let out_str = String::from_utf8(out).unwrap();
+        let err_str = String::from_utf8(err).unwrap();
+        assert_eq!(code, 2, "stdout={out_str:?} stderr={err_str:?}");
+        assert!(!out_str.contains("refused"), "stdout={out_str:?}");
+        assert!(err_str.contains("still running: T1"), "stderr={err_str:?}");
+    }
+
+    #[test]
+    fn unparsable_refusal_is_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path();
+        let refused_path = wt.join("T1.refused.json");
+        std::fs::write(&refused_path, "not json").unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = wait_in(
+            wt,
+            &["T1".to_string()],
+            false,
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            Duration::ZERO,
+            &mut out,
+            &mut err,
+        );
+        let out_str = String::from_utf8(out).unwrap();
+        let err_str = String::from_utf8(err).unwrap();
+        assert_eq!(code, 1, "stdout={out_str:?} stderr={err_str:?}");
+        assert!(out_str.is_empty(), "stdout={out_str:?}");
+        assert!(
+            err_str.contains(&refused_path.display().to_string()),
             "stderr={err_str:?}"
         );
     }
