@@ -331,7 +331,7 @@ fn surface_dispatch_carries_current_request_and_two_messages_get_two_ids() {
         open_codes: blyte_cli::serve::OpenCodes::new(),
         requests: Arc::new(blyte_cli::requests::RequestsState::new()),
         publisher: Arc::new(blyte_cli::requests::RealPublisher),
-        mcp: Arc::new(blyte_cli::mcp::McpManager::empty_fallback(None)),
+        mcp: Arc::new(blyte_cli::mcp::McpManager::empty_in(&repo)),
         reconcile_lock: Mutex::new(()),
         reconcile_requested: std::sync::atomic::AtomicBool::new(false),
     };
@@ -480,7 +480,7 @@ fn make_test_surface(repo: &Path, now: u64) -> Surface {
         open_codes: blyte_cli::serve::OpenCodes::new(),
         requests: Arc::new(blyte_cli::requests::RequestsState::new()),
         publisher: Arc::new(blyte_cli::requests::RealPublisher),
-        mcp: Arc::new(blyte_cli::mcp::McpManager::empty_fallback(None)),
+        mcp: Arc::new(blyte_cli::mcp::McpManager::empty_in(repo)),
         reconcile_lock: Mutex::new(()),
         reconcile_requested: std::sync::atomic::AtomicBool::new(false),
     }

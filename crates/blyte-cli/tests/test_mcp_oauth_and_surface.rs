@@ -108,6 +108,13 @@ impl Approver for RecordingApprover {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProtectedResourceMode {
+    Normal,
+    NotFound,
+    EmptyAuthServers,
+}
+
 struct MockOAuthState {
     base_url: String,
     registered_clients: HashMap<String, (String, Vec<String>)>,
@@ -121,6 +128,9 @@ struct MockOAuthState {
     called_tools: Vec<(String, Value)>,
     dcr_calls: usize,
     refresh_calls: usize,
+    initialize_calls: usize,
+    protected_resource_mode: ProtectedResourceMode,
+    fail_tool_rpc_error: Option<String>,
 }
 
 struct MockOAuthServer {
@@ -152,6 +162,9 @@ impl MockOAuthServer {
             called_tools: Vec::new(),
             dcr_calls: 0,
             refresh_calls: 0,
+            initialize_calls: 0,
+            protected_resource_mode: ProtectedResourceMode::Normal,
+            fail_tool_rpc_error: None,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let state_bg = Arc::clone(&state);
@@ -323,20 +336,43 @@ fn handle_mock_http_conn(stream: &mut std::net::TcpStream, state: &Arc<Mutex<Moc
     let base = st.base_url.clone();
 
     if method == "GET" && path == "/.well-known/oauth-protected-resource" {
-        let payload = json!({
-            "resource": format!("{base}/mcp"),
-            "authorization_servers": [base],
-            "scopes_supported": ["mcp:read", "mcp:write"]
-        })
-        .to_string();
-        write_http_response(
-            stream,
-            200,
-            "OK",
-            &[("Content-Type", "application/json".to_string())],
-            &payload,
-        );
-        return;
+        match st.protected_resource_mode {
+            ProtectedResourceMode::NotFound => {
+                write_http_response(stream, 404, "Not Found", &[], "not found");
+                return;
+            }
+            ProtectedResourceMode::EmptyAuthServers => {
+                let payload = json!({
+                    "resource": format!("{base}/mcp"),
+                    "authorization_servers": []
+                })
+                .to_string();
+                write_http_response(
+                    stream,
+                    200,
+                    "OK",
+                    &[("Content-Type", "application/json".to_string())],
+                    &payload,
+                );
+                return;
+            }
+            ProtectedResourceMode::Normal => {
+                let payload = json!({
+                    "resource": format!("{base}/mcp"),
+                    "authorization_servers": [base],
+                    "scopes_supported": ["mcp:read", "mcp:write"]
+                })
+                .to_string();
+                write_http_response(
+                    stream,
+                    200,
+                    "OK",
+                    &[("Content-Type", "application/json".to_string())],
+                    &payload,
+                );
+                return;
+            }
+        }
     }
 
     if method == "GET" && path == "/.well-known/oauth-authorization-server" {
@@ -542,6 +578,7 @@ fn handle_mock_http_conn(stream: &mut std::net::TcpStream, state: &Arc<Mutex<Moc
 
         match rpc_method {
             "initialize" => {
+                st.initialize_calls += 1;
                 let resp = json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -617,6 +654,25 @@ fn handle_mock_http_conn(stream: &mut std::net::TcpStream, state: &Arc<Mutex<Moc
                 );
             }
             "tools/call" => {
+                if let Some(ref err_msg) = st.fail_tool_rpc_error {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32000,
+                            "message": err_msg
+                        }
+                    })
+                    .to_string();
+                    write_http_response(
+                        stream,
+                        200,
+                        "OK",
+                        &[("Content-Type", "application/json".to_string())],
+                        &resp,
+                    );
+                    return;
+                }
                 let params = parsed.get("params").cloned().unwrap_or(Value::Null);
                 let tool_name = params
                     .get("name")
@@ -810,6 +866,15 @@ fn cli_mcp_auth_and_logout_workflow_and_errors() {
     assert!(!unknown_auth.status.success());
     assert!(String::from_utf8_lossy(&unknown_auth.stderr).contains("not found"));
 
+    let unknown_logout = Command::new(blyte_bin())
+        .args(["mcp", "logout", "missing-srv"])
+        .current_dir(&work)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .output()
+        .unwrap();
+    assert!(!unknown_logout.status.success());
+    assert!(String::from_utf8_lossy(&unknown_logout.stderr).contains("not found"));
+
     let add_stdio = Command::new(blyte_bin())
         .args(["mcp", "add", "local", "echo", "--transport", "stdio"])
         .current_dir(&work)
@@ -826,6 +891,15 @@ fn cli_mcp_auth_and_logout_workflow_and_errors() {
         .unwrap();
     assert!(!stdio_auth.status.success());
     assert!(String::from_utf8_lossy(&stdio_auth.stderr).contains("HTTP"));
+
+    let stdio_logout = Command::new(blyte_bin())
+        .args(["mcp", "logout", "local"])
+        .current_dir(&work)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .output()
+        .unwrap();
+    assert!(!stdio_logout.status.success());
+    assert!(String::from_utf8_lossy(&stdio_logout.stderr).contains("stdio"));
 
     let add_http = Command::new(blyte_bin())
         .args(["mcp", "add", "notion", &server.mcp_url])
@@ -1445,13 +1519,36 @@ fn surface_session_approval_card_gates_mcp_write_tool() {
     drop(session);
 }
 
+struct XdgConfigGuard {
+    previous: Option<std::ffi::OsString>,
+}
+
+impl XdgConfigGuard {
+    fn set(path: &Path) -> Self {
+        let previous = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", path);
+        Self { previous }
+    }
+}
+
+impl Drop for XdgConfigGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(val) => std::env::set_var("XDG_CONFIG_HOME", val),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+    }
+}
+
 #[test]
 fn manager_refresh_on_401_and_project_trust_and_redactor_reads_xdg_tokens() {
+    let _guard = GLOBAL_TOOL_LOCK.lock().unwrap();
     let server = MockOAuthServer::start(None);
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("repo");
     std::fs::create_dir_all(&root).unwrap();
-    let cfg_dir = dir.path().join("cfg");
+    let xdg_dir = dir.path().join("xdg");
+    let cfg_dir = xdg_dir.join("blyte");
     let user_config_path = cfg_dir.join("mcp.json");
     let trust_store_path = cfg_dir.join("mcp-trust.json");
     let auth_store_path = cfg_dir.join("mcp-auth.json");
@@ -1485,6 +1582,7 @@ fn manager_refresh_on_401_and_project_trust_and_redactor_reads_xdg_tokens() {
             server_url: server.mcp_url.clone(),
             token_endpoint: Some(format!("{}/token", server.base_url)),
             client_id: Some("dyn-client-1".to_string()),
+            client_secret: Some("mcp-client-secret-value-99".to_string()),
             access_token: Some("expired-token".to_string()),
             refresh_token: Some("stale-refresh-1".to_string()),
             expires_at: Some(1),
@@ -1537,12 +1635,382 @@ fn manager_refresh_on_401_and_project_trust_and_redactor_reads_xdg_tokens() {
         .is_trusted(&root, "repo_mcp", &proj_cfg.mcp_servers["repo_mcp"])
         .unwrap());
 
-    let redactor = Redactor::from_pairs(vec![(
-        "MCP_AUTH".to_string(),
-        "mcp-refreshed-access-token-1".to_string(),
-    )]);
+    let _xdg_guard = XdgConfigGuard::set(&xdg_dir);
+    let redactor = Redactor::for_root(&root).unwrap();
+    let persisted = McpAuthStore::load(&auth_store_path).unwrap();
+    let entry = persisted.get("slack").unwrap();
+    let access_tok = entry.access_token.as_deref().unwrap();
+    let refresh_tok = entry.refresh_token.as_deref().unwrap();
+    let client_sec = entry.client_secret.as_deref().unwrap();
+
+    let input = format!("a={access_tok} r={refresh_tok} s={client_sec}");
+    let redacted = redactor.apply(&input);
+    assert!(!redacted.contains(access_tok));
+    assert!(!redacted.contains(refresh_tok));
+    assert!(!redacted.contains(client_sec));
+    assert!(redacted.contains("[redacted MCP_ACCESS_TOKEN_slack]"));
+    assert!(redacted.contains("[redacted MCP_REFRESH_TOKEN_slack]"));
+    assert!(redacted.contains("[redacted MCP_CLIENT_SECRET_slack]"));
+}
+
+#[test]
+fn oauth_discovery_fails_when_protected_resource_metadata_or_auth_servers_missing() {
+    let server = MockOAuthServer::start(None);
+    let dir = tempfile::tempdir().unwrap();
+    let auth_path = dir.path().join("mcp-auth.json");
+
+    server.state.lock().unwrap().protected_resource_mode = ProtectedResourceMode::NotFound;
+    let err_missing = prepare_oauth_flow(
+        &auth_path,
+        "notion",
+        &server.mcp_url,
+        None,
+        Duration::from_secs(5),
+    )
+    .err()
+    .expect("expected discovery failure when protected resource metadata is 404");
+    assert!(
+        err_missing
+            .to_string()
+            .contains("protected resource metadata"),
+        "unexpected error: {err_missing}"
+    );
+
+    let mut store = McpAuthStore::default();
+    store.upsert(
+        "notion",
+        StoredServerAuth {
+            server_url: server.mcp_url.clone(),
+            refresh_token: Some("stale-refresh".to_string()),
+            expires_at: Some(1),
+            ..StoredServerAuth::default()
+        },
+    );
+    store.save(&auth_path).unwrap();
+
+    let refresh_err_missing = refresh_access_token(
+        &auth_path,
+        "notion",
+        &server.mcp_url,
+        None,
+        Duration::from_secs(5),
+    )
+    .expect_err("expected refresh discovery failure when protected resource metadata is 404");
+    assert!(
+        refresh_err_missing
+            .to_string()
+            .contains("protected resource metadata"),
+        "unexpected error: {refresh_err_missing}"
+    );
+
+    server.state.lock().unwrap().protected_resource_mode = ProtectedResourceMode::EmptyAuthServers;
+    let err_empty = prepare_oauth_flow(
+        &auth_path,
+        "notion",
+        &server.mcp_url,
+        None,
+        Duration::from_secs(5),
+    )
+    .err()
+    .expect("expected discovery failure when authorization_servers is empty");
+    assert!(
+        err_empty.to_string().contains("authorization_servers"),
+        "unexpected error: {err_empty}"
+    );
+
+    let refresh_err_empty = refresh_access_token(
+        &auth_path,
+        "notion",
+        &server.mcp_url,
+        None,
+        Duration::from_secs(5),
+    )
+    .expect_err("expected refresh discovery failure when authorization_servers is empty");
+    assert!(
+        refresh_err_empty
+            .to_string()
+            .contains("authorization_servers"),
+        "unexpected error: {refresh_err_empty}"
+    );
+}
+
+#[test]
+fn auth_store_save_rejects_paths_missing_file_name_or_parent() {
+    let store = McpAuthStore::default();
+    let root_err = store
+        .save(Path::new("/"))
+        .expect_err("saving to root path without file name should fail");
+    assert!(
+        root_err.to_string().contains("file name") || root_err.to_string().contains("parent"),
+        "unexpected error: {root_err}"
+    );
+
+    let empty_err = store
+        .save(Path::new(""))
+        .expect_err("saving to empty path should fail");
+    assert!(
+        empty_err.to_string().contains("parent") || empty_err.to_string().contains("file name"),
+        "unexpected error: {empty_err}"
+    );
+}
+
+#[test]
+fn concurrent_token_refreshes_preserve_all_servers_in_auth_store() {
+    let server_a = MockOAuthServer::start(None);
+    let server_b = MockOAuthServer::start(None);
+    let server_c = MockOAuthServer::start(None);
+    let dir = tempfile::tempdir().unwrap();
+    let auth_path = dir.path().join("mcp-auth.json");
+
+    let servers = [
+        ("alpha", &server_a),
+        ("beta", &server_b),
+        ("gamma", &server_c),
+    ];
+    let mut store = McpAuthStore::default();
+    for (name, srv) in &servers {
+        let refresh = format!("initial-refresh-{name}");
+        srv.state
+            .lock()
+            .unwrap()
+            .valid_refresh_tokens
+            .insert(refresh.clone(), format!("client-{name}"));
+        store.upsert(
+            name,
+            StoredServerAuth {
+                server_url: srv.mcp_url.clone(),
+                token_endpoint: Some(format!("{}/token", srv.base_url)),
+                client_id: Some(format!("client-{name}")),
+                access_token: Some(format!("expired-{name}")),
+                refresh_token: Some(refresh),
+                expires_at: Some(1),
+                ..StoredServerAuth::default()
+            },
+        );
+    }
+    store.save(&auth_path).unwrap();
+
+    let mut handles = Vec::new();
+    for (name, srv) in &servers {
+        let auth_path = auth_path.clone();
+        let name = name.to_string();
+        let url = srv.mcp_url.clone();
+        handles.push(thread::spawn(move || {
+            refresh_access_token(&auth_path, &name, &url, None, Duration::from_secs(5)).unwrap()
+        }));
+    }
+    let refreshed: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+    let final_store = McpAuthStore::load(&auth_path).unwrap();
+    for ((name, _), entry) in servers.iter().zip(refreshed.iter()) {
+        let stored = final_store
+            .get(name)
+            .unwrap_or_else(|| panic!("missing server {name} after concurrent refresh"));
+        assert_eq!(stored.access_token, entry.access_token);
+        assert_eq!(stored.refresh_token, entry.refresh_token);
+        assert!(stored
+            .access_token
+            .as_deref()
+            .unwrap()
+            .starts_with("mcp-refreshed-access-token-"));
+    }
+}
+
+#[test]
+fn retry_call_after_refresh_preserves_non_auth_tool_error() {
+    let server = MockOAuthServer::start(None);
+    {
+        let mut st = server.state.lock().unwrap();
+        st.valid_access_tokens.push("initial-tok".to_string());
+        st.valid_refresh_tokens
+            .insert("refresh-tok-1".to_string(), "dyn-client-1".to_string());
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let cfg_dir = dir.path().join("cfg");
+    let user_config_path = cfg_dir.join("mcp.json");
+    let trust_store_path = cfg_dir.join("mcp-trust.json");
+    let auth_store_path = cfg_dir.join("mcp-auth.json");
+
+    let mut cfg_file = McpConfigFile::default();
+    cfg_file.mcp_servers.insert(
+        "slack".to_string(),
+        ServerConfig::http(&server.mcp_url, BTreeMap::new(), ApprovalPolicy::Auto),
+    );
+    save_config_file(&user_config_path, &cfg_file).unwrap();
+
+    let mut auth_store = McpAuthStore::default();
+    auth_store.upsert(
+        "slack",
+        StoredServerAuth {
+            server_url: server.mcp_url.clone(),
+            token_endpoint: Some(format!("{}/token", server.base_url)),
+            client_id: Some("dyn-client-1".to_string()),
+            access_token: Some("initial-tok".to_string()),
+            refresh_token: Some("refresh-tok-1".to_string()),
+            expires_at: Some(u64::MAX / 2),
+            ..StoredServerAuth::default()
+        },
+    );
+    auth_store.save(&auth_store_path).unwrap();
+
+    let manager = McpManager::new(
+        user_config_path,
+        Some(root.clone()),
+        trust_store_path,
+        auth_store_path,
+    )
+    .unwrap();
     assert_eq!(
-        redactor.apply("token=mcp-refreshed-access-token-1"),
-        "token=[redacted MCP_AUTH]"
+        manager.connect_server("slack").unwrap().status,
+        ServerStatus::Connected
+    );
+
+    {
+        let mut st = server.state.lock().unwrap();
+        st.valid_access_tokens.clear();
+        st.fail_tool_rpc_error = Some("backend query syntax error".to_string());
+    }
+
+    let outcome = manager
+        .execute_exposed_tool(
+            "mcp__slack__search_pages",
+            &json!({"query": "bad"}),
+            &root,
+            None,
+        )
+        .unwrap();
+    assert!(outcome.is_error);
+    assert!(
+        outcome.content.contains("backend query syntax error"),
+        "expected tool RPC error, got: {}",
+        outcome.content
+    );
+    assert!(!outcome.content.contains("requires authentication"));
+    assert_eq!(
+        manager.get_server("slack").unwrap().status,
+        ServerStatus::Connected
+    );
+    assert_eq!(server.state.lock().unwrap().refresh_calls, 1);
+}
+
+#[test]
+fn add_server_connects_once_and_start_oauth_rejects_duplicate_flow() {
+    let server = MockOAuthServer::start(None);
+    server
+        .state
+        .lock()
+        .unwrap()
+        .valid_access_tokens
+        .push("single-connect-token".to_string());
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let cfg_dir = dir.path().join("cfg");
+    let user_config_path = cfg_dir.join("mcp.json");
+    let trust_store_path = cfg_dir.join("mcp-trust.json");
+    let auth_store_path = cfg_dir.join("mcp-auth.json");
+
+    let mut auth_store = McpAuthStore::default();
+    auth_store.upsert(
+        "notion",
+        StoredServerAuth {
+            server_url: server.mcp_url.clone(),
+            access_token: Some("single-connect-token".to_string()),
+            expires_at: Some(u64::MAX / 2),
+            ..StoredServerAuth::default()
+        },
+    );
+    auth_store.save(&auth_store_path).unwrap();
+
+    let manager = Arc::new(
+        McpManager::new(
+            user_config_path,
+            Some(root),
+            trust_store_path,
+            auth_store_path,
+        )
+        .unwrap(),
+    );
+
+    let added = manager
+        .add_server(
+            "notion",
+            ServerConfig::http(&server.mcp_url, BTreeMap::new(), ApprovalPolicy::ReadOnly),
+            false,
+        )
+        .unwrap();
+    assert_eq!(added.status, ServerStatus::Connected);
+    assert_eq!(server.state.lock().unwrap().initialize_calls, 1);
+
+    let authorize_url = manager.start_oauth("notion").unwrap();
+    assert!(authorize_url.starts_with(&format!("{}/authorize?", server.base_url)));
+
+    let dup_err = manager
+        .start_oauth("notion")
+        .expect_err("second start_oauth while in progress should fail");
+    assert!(
+        dup_err.contains("already in progress"),
+        "unexpected duplicate start_oauth error: {dup_err}"
+    );
+
+    let (status, _body) = simulate_browser_authorize(&authorize_url);
+    assert_eq!(status, 200);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let info = manager.get_server("notion").unwrap();
+        if !info.auth_in_progress && info.status == ServerStatus::Connected {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let info = manager.get_server("notion").unwrap();
+    assert!(!info.auth_in_progress);
+    assert_eq!(info.status, ServerStatus::Connected);
+}
+
+#[test]
+fn serve_fails_startup_when_mcp_config_is_malformed() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+
+    let xdg_config = dir.path().join("xdg-config");
+    let xdg_state = dir.path().join("xdg-state");
+    let blyte_cfg = xdg_config.join("blyte");
+    std::fs::create_dir_all(&blyte_cfg).unwrap();
+    std::fs::write(blyte_cfg.join("mcp.json"), "{ not valid json").unwrap();
+
+    let output = Command::new(blyte_bin())
+        .args(["--no-open", "--model", "claude-sonnet-4-5"])
+        .current_dir(&repo)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("BLYTE_STATE_DIR", xdg_state.join("blyte"))
+        .env("ANTHROPIC_API_KEY", "test-key")
+        .env("BLYTE_NO_UPDATE_CHECK", "1")
+        .env("BLYTE_NO_KEEP_AWAKE", "1")
+        .output()
+        .unwrap();
+
+    assert!(
+        !output.status.success(),
+        "expected malformed mcp.json to fail surface startup; stdout={}, stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("mcp.json"),
+        "expected error naming mcp.json, got stderr: {stderr}"
     );
 }

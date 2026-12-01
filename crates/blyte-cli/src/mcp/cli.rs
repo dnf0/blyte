@@ -77,10 +77,15 @@ pub fn run_with_paths(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> i32 {
-    let auth_path = user_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("mcp-auth.json");
+    let Some(parent) = user_path.parent() else {
+        let _ = writeln!(
+            err,
+            "error: cannot determine parent directory for MCP config path '{}'",
+            user_path.display()
+        );
+        return 1;
+    };
+    let auth_path = parent.join("mcp-auth.json");
     run_with_all_paths(
         args,
         user_path,
@@ -545,4 +550,32 @@ fn parse_key_values(items: &[String], label: &str) -> Result<BTreeMap<String, St
         map.insert(key.to_string(), value.to_string());
     }
     Ok(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_with_paths_errors_when_user_config_path_has_no_parent() {
+        let td = tempfile::tempdir().unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_paths(
+            &McpArgs {
+                action: McpAction::List { json: false },
+            },
+            Path::new("/"),
+            None,
+            &td.path().join("mcp-trust.json"),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        let stderr = String::from_utf8_lossy(&err);
+        assert!(
+            stderr.contains("parent directory"),
+            "expected parent directory error, got: {stderr}"
+        );
+    }
 }

@@ -3,6 +3,8 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -118,7 +120,8 @@ impl McpAuthStore {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), McpOAuthError> {
-        if let Some(parent) = path.parent() {
+        let (parent, file_name) = auth_store_path_parts(path)?;
+        if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| {
                 McpOAuthError::Io(format!("cannot create {}: {e}", parent.display()))
             })?;
@@ -127,20 +130,11 @@ impl McpAuthStore {
         let body = serde_json::to_string_pretty(self)
             .map_err(|e| McpOAuthError::Config(format!("cannot serialize MCP auth store: {e}")))?;
         let pid = std::process::id();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let tmp_name = format!(
-            ".{}.tmp.{pid}.{nanos}",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("mcp-auth.json")
-        );
-        let tmp_path = path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(tmp_name);
+        let nanos = now_unix_nanos()?;
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".{file_name}.tmp.{pid}.{nanos}.{seq}");
+        let tmp_path = parent.join(tmp_name);
         write_file_0600(&tmp_path, format!("{body}\n").as_bytes())?;
         if let Err(e) = std::fs::rename(&tmp_path, path) {
             let _ = std::fs::remove_file(&tmp_path);
@@ -151,6 +145,20 @@ impl McpAuthStore {
         }
         set_file_permissions_0600(path)?;
         Ok(())
+    }
+
+    pub fn modify<T, F>(path: &Path, f: F) -> Result<T, McpOAuthError>
+    where
+        F: FnOnce(&mut Self) -> Result<(bool, T), McpOAuthError>,
+    {
+        with_auth_store_lock(path, || {
+            let mut store = Self::load(path)?;
+            let (dirty, out) = f(&mut store)?;
+            if dirty {
+                store.save(path)?;
+            }
+            Ok(out)
+        })
     }
 
     pub fn get(&self, server_name: &str) -> Option<&StoredServerAuth> {
@@ -186,6 +194,99 @@ impl McpAuthStore {
         }
         pairs
     }
+}
+
+fn auth_store_path_parts(path: &Path) -> Result<(&Path, &str), McpOAuthError> {
+    let parent = path.parent().ok_or_else(|| {
+        McpOAuthError::Config(format!(
+            "MCP auth store path '{}' has no parent directory",
+            path.display()
+        ))
+    })?;
+    let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        McpOAuthError::Config(format!(
+            "MCP auth store path '{}' has missing or non-UTF-8 file name",
+            path.display()
+        ))
+    })?;
+    Ok((parent, file_name))
+}
+
+fn auth_store_mutex() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+#[cfg(unix)]
+struct AuthStoreFileLock {
+    file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl AuthStoreFileLock {
+    fn acquire(path: &Path) -> Result<Self, McpOAuthError> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let (parent, file_name) = auth_store_path_parts(path)?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                McpOAuthError::Io(format!("cannot create {}: {e}", parent.display()))
+            })?;
+            set_dir_permissions_0700(parent)?;
+        }
+        let lock_path = parent.join(format!(".{file_name}.lock"));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&lock_path)
+            .map_err(|e| {
+                McpOAuthError::Io(format!(
+                    "cannot open lock file {}: {e}",
+                    lock_path.display()
+                ))
+            })?;
+        set_file_permissions_0600(&lock_path)?;
+        let fd = file.as_raw_fd();
+        loop {
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+            if rc == 0 {
+                return Ok(Self { file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(McpOAuthError::Io(format!(
+                "cannot lock {}: {err}",
+                lock_path.display()
+            )));
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for AuthStoreFileLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+fn with_auth_store_lock<T, F>(path: &Path, f: F) -> Result<T, McpOAuthError>
+where
+    F: FnOnce() -> Result<T, McpOAuthError>,
+{
+    let _in_process = auth_store_mutex()
+        .lock()
+        .map_err(|_| McpOAuthError::Io("MCP auth store lock is poisoned".to_string()))?;
+    #[cfg(unix)]
+    let _file_lock = AuthStoreFileLock::acquire(path)?;
+    #[cfg(not(unix))]
+    let _ = auth_store_path_parts(path)?;
+    f()
 }
 
 #[cfg(unix)]
@@ -392,7 +493,7 @@ impl PendingOAuthFlow {
             }
         };
 
-        let now = now_unix_secs();
+        let now = now_unix_secs()?;
         let stored = StoredServerAuth {
             server_url: self.server_url.clone(),
             authorization_server: Some(self.authorization_server.clone()),
@@ -407,9 +508,10 @@ impl PendingOAuthFlow {
             expires_at: token.expires_in.map(|secs| now.saturating_add(secs)),
         };
 
-        let mut store = McpAuthStore::load(&self.auth_store_path)?;
-        store.upsert(&self.server_name, stored.clone());
-        store.save(&self.auth_store_path)?;
+        McpAuthStore::modify(&self.auth_store_path, |store| {
+            store.upsert(&self.server_name, stored.clone());
+            Ok((true, ()))
+        })?;
 
         let _ = send_html_response(
             &mut stream,
@@ -436,12 +538,7 @@ pub fn prepare_oauth_flow(
     let (discovered_www_auth, resource_meta) =
         discover_protected_resource(&agent, server_url, www_authenticate)?;
 
-    let (origin, _) = parse_url_parts(server_url)?;
-    let auth_server_url = resource_meta
-        .as_ref()
-        .and_then(|m| m.authorization_servers.first())
-        .cloned()
-        .unwrap_or_else(|| origin.clone());
+    let auth_server_url = resolve_authorization_server_url(server_url, resource_meta.as_ref())?;
 
     let auth_meta = discover_authorization_server(&agent, &auth_server_url)?;
     let auth_server_id = auth_meta
@@ -449,7 +546,7 @@ pub fn prepare_oauth_flow(
         .clone()
         .unwrap_or_else(|| auth_server_url.clone());
 
-    let mut store = McpAuthStore::load(auth_store_path)?;
+    let store = McpAuthStore::load(auth_store_path)?;
     let cached = store
         .get(server_name)
         .filter(|entry| {
@@ -465,18 +562,24 @@ pub fn prepare_oauth_flow(
     let (listener, redirect_uri, client_id, client_secret) =
         obtain_client_and_listener(&agent, &auth_meta, cached.as_ref())?;
 
-    let mut cached_entry = cached.unwrap_or_else(|| StoredServerAuth {
-        server_url: server_url.to_string(),
-        ..StoredServerAuth::default()
-    });
-    cached_entry.server_url = server_url.to_string();
-    cached_entry.authorization_server = Some(auth_server_id.clone());
-    cached_entry.token_endpoint = Some(auth_meta.token_endpoint.clone());
-    cached_entry.client_id = Some(client_id.clone());
-    cached_entry.client_secret = client_secret.clone();
-    cached_entry.redirect_uri = Some(redirect_uri.clone());
-    store.upsert(server_name, cached_entry);
-    store.save(auth_store_path)?;
+    McpAuthStore::modify(auth_store_path, |store| {
+        let mut cached_entry = store
+            .get(server_name)
+            .filter(|entry| entry.server_url == server_url)
+            .cloned()
+            .unwrap_or_else(|| StoredServerAuth {
+                server_url: server_url.to_string(),
+                ..StoredServerAuth::default()
+            });
+        cached_entry.server_url = server_url.to_string();
+        cached_entry.authorization_server = Some(auth_server_id.clone());
+        cached_entry.token_endpoint = Some(auth_meta.token_endpoint.clone());
+        cached_entry.client_id = Some(client_id.clone());
+        cached_entry.client_secret = client_secret.clone();
+        cached_entry.redirect_uri = Some(redirect_uri.clone());
+        store.upsert(server_name, cached_entry);
+        Ok((true, ()))
+    })?;
 
     let code_verifier = generate_code_verifier()?;
     let code_challenge = compute_code_challenge_s256(&code_verifier);
@@ -538,7 +641,7 @@ pub fn refresh_access_token(
     www_authenticate: Option<&str>,
     http_timeout: Duration,
 ) -> Result<StoredServerAuth, McpOAuthError> {
-    let mut store = McpAuthStore::load(auth_store_path)?;
+    let store = McpAuthStore::load(auth_store_path)?;
     let existing = store
         .get(server_name)
         .filter(|entry| entry.server_url == server_url)
@@ -564,12 +667,8 @@ pub fn refresh_access_token(
         None => {
             let (_, resource_meta) =
                 discover_protected_resource(&agent, server_url, www_authenticate)?;
-            let (origin, _) = parse_url_parts(server_url)?;
-            let auth_server_url = resource_meta
-                .as_ref()
-                .and_then(|m| m.authorization_servers.first())
-                .cloned()
-                .unwrap_or(origin);
+            let auth_server_url =
+                resolve_authorization_server_url(server_url, resource_meta.as_ref())?;
             let auth_meta = discover_authorization_server(&agent, &auth_server_url)?;
             auth_meta.token_endpoint
         }
@@ -589,7 +688,7 @@ pub fn refresh_access_token(
     let token = post_token_form(&agent, &token_endpoint, &form)
         .map_err(|e| McpOAuthError::RefreshFailed(e.to_string()))?;
 
-    let now = now_unix_secs();
+    let now = now_unix_secs()?;
     let updated = StoredServerAuth {
         server_url: existing.server_url,
         authorization_server: existing.authorization_server,
@@ -604,8 +703,10 @@ pub fn refresh_access_token(
         expires_at: token.expires_in.map(|secs| now.saturating_add(secs)),
     };
 
-    store.upsert(server_name, updated.clone());
-    store.save(auth_store_path)?;
+    McpAuthStore::modify(auth_store_path, |store| {
+        store.upsert(server_name, updated.clone());
+        Ok((true, ()))
+    })?;
     Ok(updated)
 }
 
@@ -620,7 +721,7 @@ pub fn resolve_bearer_token(
         server_name,
         server_url,
         http_timeout,
-        now_unix_secs(),
+        now_unix_secs()?,
     )
 }
 
@@ -659,12 +760,10 @@ pub fn resolve_bearer_token_at(
 }
 
 pub fn logout_server(auth_store_path: &Path, server_name: &str) -> Result<bool, McpOAuthError> {
-    let mut store = McpAuthStore::load(auth_store_path)?;
-    let removed = store.remove(server_name);
-    if removed {
-        store.save(auth_store_path)?;
-    }
-    Ok(removed)
+    McpAuthStore::modify(auth_store_path, |store| {
+        let removed = store.remove(server_name);
+        Ok((removed, removed))
+    })
 }
 
 pub fn parse_www_authenticate_param(header: &str, param_name: &str) -> Option<String> {
@@ -760,12 +859,7 @@ fn generate_random_bytes(len: usize) -> Result<Vec<u8>, McpOAuthError> {
         while out.len() < len {
             let s = RandomState::new();
             let mut h = s.build_hasher();
-            h.write_u128(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0),
-            );
+            h.write_u128(now_unix_nanos()?);
             out.extend_from_slice(&h.finish().to_le_bytes());
         }
         out.truncate(len);
@@ -1326,9 +1420,165 @@ pub fn parse_query_params(query: &str) -> BTreeMap<String, String> {
     map
 }
 
-fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+fn resolve_authorization_server_url(
+    server_url: &str,
+    resource_meta: Option<&ProtectedResourceMetadata>,
+) -> Result<String, McpOAuthError> {
+    let meta = resource_meta.ok_or_else(|| {
+        McpOAuthError::Discovery(format!(
+            "could not discover OAuth protected resource metadata for {server_url}"
+        ))
+    })?;
+    meta.authorization_servers
+        .first()
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .ok_or_else(|| {
+            McpOAuthError::Discovery(format!(
+                "OAuth protected resource metadata for {server_url} is missing authorization_servers"
+            ))
+        })
+}
+
+fn system_time_secs(now: SystemTime) -> Result<u64, McpOAuthError> {
+    now.duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_err(|e| McpOAuthError::Io(format!("system clock is before UNIX_EPOCH: {e}")))
+}
+
+fn system_time_nanos(now: SystemTime) -> Result<u128, McpOAuthError> {
+    now.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .map_err(|e| McpOAuthError::Io(format!("system clock is before UNIX_EPOCH: {e}")))
+}
+
+fn now_unix_secs() -> Result<u64, McpOAuthError> {
+    system_time_secs(SystemTime::now())
+}
+
+fn now_unix_nanos() -> Result<u128, McpOAuthError> {
+    system_time_nanos(SystemTime::now())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_time_before_unix_epoch_returns_error() {
+        let before_epoch = UNIX_EPOCH - Duration::from_secs(5);
+        let secs_err = system_time_secs(before_epoch).unwrap_err().to_string();
+        assert!(
+            secs_err.contains("UNIX_EPOCH"),
+            "expected UNIX_EPOCH in error, got: {secs_err}"
+        );
+        let nanos_err = system_time_nanos(before_epoch).unwrap_err().to_string();
+        assert!(
+            nanos_err.contains("UNIX_EPOCH"),
+            "expected UNIX_EPOCH in error, got: {nanos_err}"
+        );
+    }
+
+    #[test]
+    fn auth_store_save_rejects_missing_parent_or_invalid_file_name() {
+        let store = McpAuthStore::default();
+        let err_root = store.save(Path::new("/")).unwrap_err().to_string();
+        assert!(
+            err_root.contains("no parent directory"),
+            "expected missing parent directory error, got: {err_root}"
+        );
+        let err_empty = store.save(Path::new("")).unwrap_err().to_string();
+        assert!(
+            err_empty.contains("no parent directory"),
+            "expected missing parent directory error, got: {err_empty}"
+        );
+        let err_dotdot = store.save(Path::new("/tmp/..")).unwrap_err().to_string();
+        assert!(
+            err_dotdot.contains("missing or non-UTF-8 file name"),
+            "expected missing file name error, got: {err_dotdot}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8 = Path::new("/tmp").join(OsStr::from_bytes(b"mcp-auth-\xff.json"));
+            let err_utf8 = store.save(&non_utf8).unwrap_err().to_string();
+            assert!(
+                err_utf8.contains("missing or non-UTF-8 file name"),
+                "expected non-UTF-8 file name error, got: {err_utf8}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_authorization_server_url_errors_when_metadata_or_servers_missing() {
+        let err_none = resolve_authorization_server_url("https://mcp.example.com/mcp", None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_none.contains("protected resource metadata"),
+            "expected protected resource metadata error, got: {err_none}"
+        );
+
+        let empty_meta = ProtectedResourceMetadata {
+            resource: Some("https://mcp.example.com/mcp".to_string()),
+            authorization_servers: Vec::new(),
+            scopes_supported: None,
+        };
+        let err_empty =
+            resolve_authorization_server_url("https://mcp.example.com/mcp", Some(&empty_meta))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err_empty.contains("authorization_servers"),
+            "expected authorization_servers error, got: {err_empty}"
+        );
+    }
+
+    #[test]
+    fn concurrent_auth_store_modifications_preserve_all_servers() {
+        let td = tempfile::tempdir().unwrap();
+        let store_path = td.path().join("mcp-auth.json");
+        let thread_count = 8usize;
+        let mut handles = Vec::new();
+        for idx in 0..thread_count {
+            let path = store_path.clone();
+            handles.push(std::thread::spawn(move || {
+                let server = format!("server-{idx}");
+                for round in 0..5 {
+                    McpAuthStore::modify(&path, |store| {
+                        store.upsert(
+                            &server,
+                            StoredServerAuth {
+                                server_url: format!("https://{server}.example/mcp"),
+                                access_token: Some(format!("tok-{idx}-{round}")),
+                                refresh_token: Some(format!("ref-{idx}-{round}")),
+                                ..StoredServerAuth::default()
+                            },
+                        );
+                        Ok((true, ()))
+                    })
+                    .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_store = McpAuthStore::load(&store_path).unwrap();
+        assert_eq!(final_store.servers.len(), thread_count);
+        for idx in 0..thread_count {
+            let server = format!("server-{idx}");
+            let entry = final_store.get(&server).expect("server entry must exist");
+            assert_eq!(
+                entry.access_token.as_deref(),
+                Some(format!("tok-{idx}-4").as_str())
+            );
+            assert_eq!(
+                entry.refresh_token.as_deref(),
+                Some(format!("ref-{idx}-4").as_str())
+            );
+        }
+    }
 }

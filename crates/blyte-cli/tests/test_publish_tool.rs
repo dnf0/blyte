@@ -334,7 +334,7 @@ fn make_surface(
         open_codes: blyte_cli::serve::OpenCodes::new(),
         requests: Arc::new(RequestsState::new()),
         publisher,
-        mcp: Arc::new(blyte_cli::mcp::McpManager::empty_fallback(None)),
+        mcp: Arc::new(blyte_cli::mcp::McpManager::empty_in(root)),
         reconcile_lock: Mutex::new(()),
         reconcile_requested: AtomicBool::new(false),
     })

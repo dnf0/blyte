@@ -210,6 +210,7 @@ fn make_surface(
         .to_string();
     let (runner, calls) = ScriptedRunner::new(responses);
     let session = Session::start(Box::new(runner), "gemini-4-neon".to_string());
+    let mcp = Arc::new(blyte_cli::mcp::McpManager::empty_in(&root));
     let surface = Surface {
         surface_id: "s00000000000000aa".to_string(),
         surface_name: repo.clone(),
@@ -225,7 +226,7 @@ fn make_surface(
         open_codes: blyte_cli::serve::OpenCodes::new(),
         requests: Arc::new(blyte_cli::requests::RequestsState::new()),
         publisher: Arc::new(blyte_cli::requests::RealPublisher),
-        mcp: Arc::new(blyte_cli::mcp::McpManager::empty_fallback(None)),
+        mcp,
         reconcile_lock: Mutex::new(()),
         reconcile_requested: std::sync::atomic::AtomicBool::new(false),
     };
@@ -2962,6 +2963,7 @@ fn make_busy_surface(root: PathBuf) -> (Surface, BlockingHandle) {
         .to_string();
     let (runner, handle) = BlockingRunner::new();
     let session = Session::start(Box::new(runner), "gemini-4-neon".to_string());
+    let mcp = Arc::new(blyte_cli::mcp::McpManager::empty_in(&root));
     let surface = Surface {
         surface_id: "s00000000000000aa".to_string(),
         surface_name: repo.clone(),
@@ -2977,7 +2979,7 @@ fn make_busy_surface(root: PathBuf) -> (Surface, BlockingHandle) {
         open_codes: blyte_cli::serve::OpenCodes::new(),
         requests: Arc::new(blyte_cli::requests::RequestsState::new()),
         publisher: Arc::new(blyte_cli::requests::RealPublisher),
-        mcp: Arc::new(blyte_cli::mcp::McpManager::empty_fallback(None)),
+        mcp,
         reconcile_lock: Mutex::new(()),
         reconcile_requested: std::sync::atomic::AtomicBool::new(false),
     };

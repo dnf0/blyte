@@ -254,7 +254,7 @@ fn failed_check_error_names_the_log() {
         open_codes: OpenCodes::new(),
         requests: Arc::new(RequestsState::new()),
         publisher: Arc::new(UnusedPublisher),
-        mcp: Arc::new(blyte_cli::mcp::McpManager::empty_fallback(None)),
+        mcp: Arc::new(blyte_cli::mcp::McpManager::empty_in(&work)),
         reconcile_lock: Mutex::new(()),
         reconcile_requested: AtomicBool::new(false),
     };
