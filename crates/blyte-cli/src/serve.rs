@@ -1366,9 +1366,34 @@ fn parse_string_map(
     Ok(out)
 }
 
+fn load_mcp_auth_store(surface: &Surface) -> Result<crate::mcp::oauth::McpAuthStore, Response> {
+    let path = surface.mcp.auth_store_path();
+    crate::mcp::oauth::McpAuthStore::load(path).map_err(|err| {
+        let safe = surface.mcp.redact_text(
+            &format!("failed to load MCP auth store: {err}"),
+            &surface.root,
+        );
+        json_error(500, safe)
+    })
+}
+
+fn mcp_server_response(surface: &Surface, snapshot: crate::mcp::McpServerSnapshot) -> Response {
+    let auth_store = match load_mcp_auth_store(surface) {
+        Ok(store) => store,
+        Err(resp) => return resp,
+    };
+    let server = mcp_server_to_api(surface, snapshot, &auth_store);
+    match serde_json::to_value(&server) {
+        Ok(val) => Response::json(200, &serde_json::json!({ "server": val })),
+        Err(e) => json_error(500, format!("failed to serialize MCP server: {e}")),
+    }
+}
+
 fn handle_mcp_list_servers(surface: &Surface) -> Response {
-    let auth_store =
-        crate::mcp::oauth::McpAuthStore::load(surface.mcp.auth_store_path()).unwrap_or_default();
+    let auth_store = match load_mcp_auth_store(surface) {
+        Ok(store) => store,
+        Err(resp) => return resp,
+    };
     let servers: Vec<McpServerApi> = surface
         .mcp
         .list_servers()
@@ -1462,15 +1487,7 @@ fn handle_mcp_add_server(surface: &Surface, req: &Request) -> Response {
         }
     };
     match surface.mcp.add_server(name, config, replace) {
-        Ok(snapshot) => {
-            let auth_store = crate::mcp::oauth::McpAuthStore::load(surface.mcp.auth_store_path())
-                .unwrap_or_default();
-            let server = mcp_server_to_api(surface, snapshot, &auth_store);
-            match serde_json::to_value(&server) {
-                Ok(val) => Response::json(200, &serde_json::json!({ "server": val })),
-                Err(e) => json_error(500, format!("failed to serialize MCP server: {e}")),
-            }
-        }
+        Ok(snapshot) => mcp_server_response(surface, snapshot),
         Err(err) => mcp_error_response(surface, err),
     }
 }
@@ -1501,15 +1518,7 @@ fn handle_mcp_toggle_server(surface: &Surface, name: &str, req: &Request) -> Res
         return json_error(400, "missing or invalid boolean field enabled");
     };
     match surface.mcp.set_enabled(name, enabled) {
-        Ok(snapshot) => {
-            let auth_store = crate::mcp::oauth::McpAuthStore::load(surface.mcp.auth_store_path())
-                .unwrap_or_default();
-            let server = mcp_server_to_api(surface, snapshot, &auth_store);
-            match serde_json::to_value(&server) {
-                Ok(val) => Response::json(200, &serde_json::json!({ "server": val })),
-                Err(e) => json_error(500, format!("failed to serialize MCP server: {e}")),
-            }
-        }
+        Ok(snapshot) => mcp_server_response(surface, snapshot),
         Err(err) => mcp_error_response(surface, err),
     }
 }
@@ -1527,45 +1536,21 @@ fn handle_mcp_approval_server(surface: &Surface, name: &str, req: &Request) -> R
         Err(resp) => return resp,
     };
     match surface.mcp.set_approval_policy(name, policy) {
-        Ok(snapshot) => {
-            let auth_store = crate::mcp::oauth::McpAuthStore::load(surface.mcp.auth_store_path())
-                .unwrap_or_default();
-            let server = mcp_server_to_api(surface, snapshot, &auth_store);
-            match serde_json::to_value(&server) {
-                Ok(val) => Response::json(200, &serde_json::json!({ "server": val })),
-                Err(e) => json_error(500, format!("failed to serialize MCP server: {e}")),
-            }
-        }
+        Ok(snapshot) => mcp_server_response(surface, snapshot),
         Err(err) => mcp_error_response(surface, err),
     }
 }
 
 fn handle_mcp_trust_server(surface: &Surface, name: &str) -> Response {
     match surface.mcp.trust_project_server(name) {
-        Ok(snapshot) => {
-            let auth_store = crate::mcp::oauth::McpAuthStore::load(surface.mcp.auth_store_path())
-                .unwrap_or_default();
-            let server = mcp_server_to_api(surface, snapshot, &auth_store);
-            match serde_json::to_value(&server) {
-                Ok(val) => Response::json(200, &serde_json::json!({ "server": val })),
-                Err(e) => json_error(500, format!("failed to serialize MCP server: {e}")),
-            }
-        }
+        Ok(snapshot) => mcp_server_response(surface, snapshot),
         Err(err) => mcp_error_response(surface, err),
     }
 }
 
 fn handle_mcp_reconnect_server(surface: &Surface, name: &str) -> Response {
     match surface.mcp.reconnect_server(name) {
-        Ok(snapshot) => {
-            let auth_store = crate::mcp::oauth::McpAuthStore::load(surface.mcp.auth_store_path())
-                .unwrap_or_default();
-            let server = mcp_server_to_api(surface, snapshot, &auth_store);
-            match serde_json::to_value(&server) {
-                Ok(val) => Response::json(200, &serde_json::json!({ "server": val })),
-                Err(e) => json_error(500, format!("failed to serialize MCP server: {e}")),
-            }
-        }
+        Ok(snapshot) => mcp_server_response(surface, snapshot),
         Err(err) => mcp_error_response(surface, err),
     }
 }
@@ -1573,8 +1558,10 @@ fn handle_mcp_reconnect_server(surface: &Surface, name: &str) -> Response {
 fn handle_mcp_auth_server(surface: &Surface, name: &str) -> Response {
     match surface.mcp.start_oauth(name) {
         Ok(authorize_url) => {
-            let auth_store = crate::mcp::oauth::McpAuthStore::load(surface.mcp.auth_store_path())
-                .unwrap_or_default();
+            let auth_store = match load_mcp_auth_store(surface) {
+                Ok(store) => store,
+                Err(resp) => return resp,
+            };
             let server = surface
                 .mcp
                 .get_server(name)
@@ -1602,15 +1589,7 @@ fn handle_mcp_auth_server(surface: &Surface, name: &str) -> Response {
 
 fn handle_mcp_logout_server(surface: &Surface, name: &str) -> Response {
     match surface.mcp.logout_server(name) {
-        Ok(snapshot) => {
-            let auth_store = crate::mcp::oauth::McpAuthStore::load(surface.mcp.auth_store_path())
-                .unwrap_or_default();
-            let server = mcp_server_to_api(surface, snapshot, &auth_store);
-            match serde_json::to_value(&server) {
-                Ok(val) => Response::json(200, &serde_json::json!({ "server": val })),
-                Err(e) => json_error(500, format!("failed to serialize MCP server: {e}")),
-            }
-        }
+        Ok(snapshot) => mcp_server_response(surface, snapshot),
         Err(err) => mcp_error_response(surface, err),
     }
 }

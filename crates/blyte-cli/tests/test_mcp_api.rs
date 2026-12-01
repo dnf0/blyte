@@ -924,3 +924,263 @@ fn mcp_api_stdio_add_never_leaks_env_and_delete_works_over_http_server() {
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();
 }
+
+#[test]
+fn mcp_api_corrupt_auth_store_returns_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, mcp) = make_isolated_mcp(&tmp);
+    let mock = MockMcpHttpServer::start(false);
+    let auth_mock = MockMcpHttpServer::start(true);
+
+    let project_cfg = serde_json::json!({
+        "mcpServers": {
+            "proj_srv": {
+                "url": mock.mcp_url,
+                "approval": "read_only"
+            }
+        }
+    });
+    std::fs::write(
+        root.join(".mcp.json"),
+        serde_json::to_string_pretty(&project_cfg).unwrap(),
+    )
+    .unwrap();
+    mcp.reload_config().unwrap();
+    let surface = make_surface_with_mcp(root, mcp);
+
+    let auth_store_path = surface.mcp.auth_store_path().to_path_buf();
+    std::fs::create_dir_all(auth_store_path.parent().unwrap()).unwrap();
+    std::fs::write(&auth_store_path, "{corrupt json").unwrap();
+
+    let list_resp = dispatch(
+        &surface,
+        &req("GET", "/api/mcp/servers", Some(&surface.token), None),
+    );
+    assert_eq!(list_resp.status, 500);
+    let list_err = parse_json(&list_resp)["error"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        list_err.contains("MCP auth store") && list_err.contains("mcp-auth.json"),
+        "expected auth store error on GET, got: {list_err}"
+    );
+
+    let add_resp = dispatch(
+        &surface,
+        &req(
+            "POST",
+            "/api/mcp/servers",
+            Some(&surface.token),
+            Some(json!({
+                "name": "demo",
+                "url": mock.mcp_url,
+                "approval": "read_only"
+            })),
+        ),
+    );
+    assert_eq!(add_resp.status, 500);
+    let add_err = parse_json(&add_resp)["error"].as_str().unwrap().to_string();
+    assert!(
+        add_err.contains("MCP auth store") && add_err.contains("mcp-auth.json"),
+        "expected auth store error on add, got: {add_err}"
+    );
+
+    let toggle_resp = dispatch(
+        &surface,
+        &req(
+            "POST",
+            "/api/mcp/servers/demo/toggle",
+            Some(&surface.token),
+            Some(json!({ "enabled": false })),
+        ),
+    );
+    assert_eq!(toggle_resp.status, 500);
+    assert!(parse_json(&toggle_resp)["error"]
+        .as_str()
+        .unwrap()
+        .contains("mcp-auth.json"));
+
+    let approval_resp = dispatch(
+        &surface,
+        &req(
+            "POST",
+            "/api/mcp/servers/demo/approval",
+            Some(&surface.token),
+            Some(json!({ "approval": "ask" })),
+        ),
+    );
+    assert_eq!(approval_resp.status, 500);
+    assert!(parse_json(&approval_resp)["error"]
+        .as_str()
+        .unwrap()
+        .contains("mcp-auth.json"));
+
+    let reconnect_resp = dispatch(
+        &surface,
+        &req(
+            "POST",
+            "/api/mcp/servers/demo/reconnect",
+            Some(&surface.token),
+            Some(json!({})),
+        ),
+    );
+    assert_eq!(reconnect_resp.status, 500);
+    assert!(parse_json(&reconnect_resp)["error"]
+        .as_str()
+        .unwrap()
+        .contains("mcp-auth.json"));
+
+    let trust_resp = dispatch(
+        &surface,
+        &req(
+            "POST",
+            "/api/mcp/servers/proj_srv/trust",
+            Some(&surface.token),
+            Some(json!({})),
+        ),
+    );
+    assert_eq!(trust_resp.status, 500);
+    assert!(parse_json(&trust_resp)["error"]
+        .as_str()
+        .unwrap()
+        .contains("mcp-auth.json"));
+
+    let _ = dispatch(
+        &surface,
+        &req(
+            "POST",
+            "/api/mcp/servers",
+            Some(&surface.token),
+            Some(json!({
+                "name": "oauth_srv",
+                "url": auth_mock.mcp_url,
+                "approval": "read_only"
+            })),
+        ),
+    );
+
+    let auth_resp = dispatch(
+        &surface,
+        &req(
+            "POST",
+            "/api/mcp/servers/oauth_srv/auth",
+            Some(&surface.token),
+            Some(json!({})),
+        ),
+    );
+    assert!(
+        auth_resp.status == 400 || auth_resp.status == 500,
+        "expected error status on auth with corrupt auth store, got {}",
+        auth_resp.status
+    );
+    assert!(parse_json(&auth_resp)["error"]
+        .as_str()
+        .unwrap()
+        .contains("mcp-auth.json"));
+
+    let logout_resp = dispatch(
+        &surface,
+        &req(
+            "POST",
+            "/api/mcp/servers/oauth_srv/logout",
+            Some(&surface.token),
+            Some(json!({})),
+        ),
+    );
+    assert!(
+        logout_resp.status == 400 || logout_resp.status == 500,
+        "expected error status on logout with corrupt auth store, got {}",
+        logout_resp.status
+    );
+    assert!(parse_json(&logout_resp)["error"]
+        .as_str()
+        .unwrap()
+        .contains("mcp-auth.json"));
+
+    std::fs::remove_file(&auth_store_path).unwrap();
+    std::fs::create_dir(&auth_store_path).unwrap();
+    let unreadable_resp = dispatch(
+        &surface,
+        &req("GET", "/api/mcp/servers", Some(&surface.token), None),
+    );
+    assert_eq!(unreadable_resp.status, 500);
+    let unreadable_err = parse_json(&unreadable_resp)["error"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        unreadable_err.contains("MCP auth store") && unreadable_err.contains("mcp-auth.json"),
+        "expected unreadable auth store error, got: {unreadable_err}"
+    );
+}
+
+#[test]
+fn mcp_api_percent_encoded_server_names_route_over_http_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, mcp) = make_isolated_mcp(&tmp);
+    let mock = MockMcpHttpServer::start(false);
+    let surface = Arc::new(make_surface_with_mcp(root, mcp));
+
+    let add_resp = dispatch(
+        &surface,
+        &req(
+            "POST",
+            "/api/mcp/servers",
+            Some(&surface.token),
+            Some(json!({
+                "name": "team@work:1",
+                "url": mock.mcp_url,
+                "approval": "read_only"
+            })),
+        ),
+    );
+    assert_eq!(add_resp.status, 200);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let surface_clone = Arc::clone(&surface);
+    let handle = thread::spawn(move || {
+        let _ = blyte_cli::http::serve_until(
+            listener,
+            move || stop_bg.load(Ordering::SeqCst),
+            move |request| route(&surface_clone, request, 1_700_000_020),
+        );
+    });
+
+    let toggle_body = r#"{"enabled":false}"#;
+    let raw_toggle = format!(
+        "POST /api/mcp/servers/team%40work%3A1/toggle HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{TOKEN_HEADER}: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{toggle_body}",
+        surface.token,
+        toggle_body.len()
+    );
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.write_all(raw_toggle.as_bytes()).unwrap();
+    let mut toggle_resp = String::new();
+    stream.read_to_string(&mut toggle_resp).unwrap();
+    assert!(
+        toggle_resp.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK on percent-encoded toggle, got: {toggle_resp}"
+    );
+    assert!(toggle_resp.contains("\"name\":\"team@work:1\""));
+    assert!(toggle_resp.contains("\"enabled\":false"));
+
+    let raw_delete = format!(
+        "DELETE /api/mcp/servers/team%40work%3A1 HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{TOKEN_HEADER}: {}\r\nConnection: close\r\n\r\n",
+        surface.token
+    );
+    let mut stream2 = std::net::TcpStream::connect(addr).unwrap();
+    stream2.write_all(raw_delete.as_bytes()).unwrap();
+    let mut delete_resp = String::new();
+    stream2.read_to_string(&mut delete_resp).unwrap();
+    assert!(
+        delete_resp.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK on percent-encoded DELETE, got: {delete_resp}"
+    );
+    assert!(delete_resp.contains("\"removed\":\"team@work:1\""));
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+}

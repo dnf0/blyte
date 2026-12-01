@@ -6460,3 +6460,224 @@ fn integrations_panel_presets_toggle_approval_and_custom_add_call_authenticated_
 "#;
     run_surface_script(harness);
 }
+
+#[test]
+fn integrations_panel_poll_preserves_dom_popup_fallback_and_mutation_errors() {
+    let harness = r#"
+(async () => {
+  const assert = require("assert");
+
+  function makeNode(tag) {
+    const listeners = {};
+    const attrs = {};
+    const node = {
+      tagName: String(tag || "DIV").toUpperCase(),
+      type: "",
+      className: "",
+      textContent: "",
+      value: "",
+      href: "",
+      target: "",
+      rel: "",
+      checked: false,
+      disabled: false,
+      hidden: false,
+      open: false,
+      style: {},
+      dataset: {},
+      children: [],
+      attributes: attrs,
+      replaceCount: 0,
+      classList: {
+        _set: new Set(),
+        add(c) { this._set.add(c); node.className = Array.from(this._set).join(" "); },
+        remove(c) { this._set.delete(c); node.className = Array.from(this._set).join(" "); },
+        toggle(c, force) {
+          const on = force === undefined ? !this._set.has(c) : !!force;
+          if (on) this._set.add(c); else this._set.delete(c);
+          node.className = Array.from(this._set).join(" ");
+          return on;
+        },
+        contains(c) { return this._set.has(c); },
+      },
+      appendChild(child) { this.children.push(child); return child; },
+      replaceChildren(...items) { this.replaceCount += 1; this.children = items.slice(); },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+      addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+      async trigger(ev, eventObj) {
+        const evt = Object.assign({
+          preventDefault() {},
+          stopPropagation() {},
+          target: node,
+        }, eventObj || {});
+        for (const fn of (listeners[ev] || [])) {
+          await fn(evt);
+        }
+        await new Promise(r => setTimeout(r, 0));
+      },
+      focus() {},
+    };
+    return node;
+  }
+
+  const elements = {};
+  function getEl(id) {
+    if (!elements[id]) {
+      elements[id] = makeNode("div");
+      elements[id].id = id;
+    }
+    return elements[id];
+  }
+
+  getEl("integrations-panel").hidden = false;
+  getEl("integrations-backdrop").hidden = false;
+  getEl("integrations-alert-dot").hidden = true;
+  getEl("integrations-error").hidden = true;
+  getEl("mcp-add-error").hidden = true;
+  getEl("mcp-add-transport").value = "http";
+  getEl("mcp-add-approval").value = "read_only";
+
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    createElement(tag) { return makeNode(tag); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+
+  let popupReturn = null;
+  const openedUrls = [];
+  global.window = {
+    open(url) { openedUrls.push(url); return popupReturn; },
+    addEventListener() {},
+  };
+
+  let servers = [
+    {
+      name: "notion",
+      transport: "http",
+      target: "https://mcp.notion.com/mcp",
+      source: "user",
+      trusted: true,
+      enabled: true,
+      approval: "read_only",
+      status: "needs_auth",
+      last_error: null,
+      has_oauth_tokens: false,
+      tools: [],
+    },
+  ];
+
+  global.fetch = async (url, opts) => {
+    opts = opts || {};
+    const method = opts.method || "GET";
+    if (url === "/api/mcp/servers" && method === "GET") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { servers: JSON.parse(JSON.stringify(servers)) };
+        },
+      };
+    }
+    if (url === "/api/mcp/servers/notion/auth" && method === "POST") {
+      servers = servers.map(s => Object.assign({}, s, { status: "auth_in_progress" }));
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            authorize_url: "https://oauth.example/notion/authorize?state=abc",
+            server: Object.assign({}, servers[0]),
+          };
+        },
+      };
+    }
+    throw new Error("unexpected fetch: " + method + " " + url);
+  };
+
+  function collectAll(node, pred, out) {
+    out = out || [];
+    if (!node) return out;
+    if (pred(node)) out.push(node);
+    for (const c of (node.children || [])) collectAll(c, pred, out);
+    return out;
+  }
+
+  surfaceToken = "tok-review";
+  pollingStopped = false;
+  mcpPanelOpen = true;
+
+  await fetchMcpServers();
+  const listEl = getEl("integrations-list");
+  assert.strictEqual(listEl.replaceCount, 1);
+  const firstCard = listEl.children[0];
+  const firstSelect = collectAll(firstCard, n => n.tagName === "SELECT")[0];
+  assert.ok(firstSelect, "approval select must be present");
+
+  await fetchMcpServers();
+  assert.strictEqual(listEl.replaceCount, 1, "unchanged poll must not rebuild cards");
+  assert.strictEqual(listEl.children[0], firstCard, "card DOM node must be preserved across unchanged poll");
+  assert.strictEqual(
+    collectAll(listEl.children[0], n => n.tagName === "SELECT")[0],
+    firstSelect,
+    "select DOM node must be preserved across unchanged poll"
+  );
+
+  popupReturn = null;
+  await startMcpAuth("notion");
+  assert.deepStrictEqual(openedUrls, ["https://oauth.example/notion/authorize?state=abc"]);
+  const fallbackLinks = collectAll(listEl, n => n.tagName === "A" && n.getAttribute("data-mcp-auth-link") === "notion");
+  assert.strictEqual(fallbackLinks.length, 1, "blocked popup must render clickable fallback link");
+  assert.strictEqual(fallbackLinks[0].getAttribute("href"), "https://oauth.example/notion/authorize?state=abc");
+  assert.strictEqual(fallbackLinks[0].target, "_blank");
+  const fallbackWrap = collectAll(listEl, n => n.getAttribute("data-mcp-auth-fallback") === "notion")[0];
+  assert.ok(fallbackWrap && collectAll(fallbackWrap, n => n.textContent.includes("Popup blocked")).length > 0);
+
+  servers = servers.map(s => Object.assign({}, s, {
+    status: "connected",
+    has_oauth_tokens: true,
+    tools: [{ name: "search", description: "Search pages", read_only: true }],
+  }));
+  await fetchMcpServers();
+  const linksAfterConnect = collectAll(listEl, n => n.tagName === "A" && n.getAttribute("data-mcp-auth-link") === "notion");
+  assert.strictEqual(linksAfterConnect.length, 0, "fallback link must clear once connected");
+
+  const origFetchWithRetry = fetchWithRetry;
+  fetchWithRetry = async () => {
+    throw new Error("network disconnected");
+  };
+  try {
+    const actionResult = await postMcpAction("notion", "/api/mcp/servers/notion/reconnect", {});
+    assert.strictEqual(actionResult, null);
+    assert.strictEqual(mcpBusyServers.has("notion"), false, "busy flag must clear on rejection");
+    assert.strictEqual(getEl("integrations-error").hidden, false);
+    assert.ok(
+      getEl("integrations-error").textContent.includes("network disconnected"),
+      "postMcpAction rejection must populate #integrations-error"
+    );
+
+    getEl("mcp-add-name").value = "broken_srv";
+    getEl("mcp-add-transport").value = "http";
+    getEl("mcp-add-url").value = "https://broken.example/mcp";
+    await submitAddMcpForm();
+    assert.strictEqual(getEl("mcp-add-error").hidden, false);
+    assert.ok(
+      getEl("mcp-add-error").textContent.includes("network disconnected"),
+      "submitAddMcpForm rejection must populate #mcp-add-error"
+    );
+  } finally {
+    fetchWithRetry = origFetchWithRetry;
+  }
+
+  stopAllPolling();
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+    run_surface_script(harness);
+}

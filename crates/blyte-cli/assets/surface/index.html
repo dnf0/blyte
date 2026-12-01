@@ -3514,6 +3514,25 @@
       word-break: break-word;
     }
 
+    .mcp-auth-fallback {
+      padding: 6px 8px;
+      border-radius: 4px;
+      background: var(--amber-soft);
+      border: 1px solid var(--status-amber);
+      color: var(--color-strong);
+      font-size: 11.5px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .mcp-auth-link {
+      color: var(--brand-rust);
+      font-weight: 600;
+      text-decoration: underline;
+    }
+
     .mcp-server-controls {
       display: flex;
       align-items: center;
@@ -3919,6 +3938,8 @@
     let mcpFetchInFlight = false;
     const openMcpToolLists = new Set();
     const mcpBusyServers = new Set();
+    const mcpPendingAuthUrls = new Map();
+    let lastRenderedMcpListKey = null;
 
     const seenSeqs = new Set();
     const logEntries = [];
@@ -10275,6 +10296,19 @@
       }
     }
 
+    function isSafeExternalUrl(url) {
+      return typeof url === "string" && (url.startsWith("https://") || url.startsWith("http://"));
+    }
+
+    function pruneMcpPendingAuthUrls() {
+      for (const name of Array.from(mcpPendingAuthUrls.keys())) {
+        const srv = mcpServers.find(s => isPlainObject(s) && s.name === name);
+        if (!srv || srv.status !== "auth_in_progress") {
+          mcpPendingAuthUrls.delete(name);
+        }
+      }
+    }
+
     function upsertMcpServer(server) {
       if (!isPlainObject(server) || typeof server.name !== "string") return;
       const idx = mcpServers.findIndex(s => isPlainObject(s) && s.name === server.name);
@@ -10284,12 +10318,14 @@
         mcpServers[idx] = server;
       }
       mcpServers.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+      pruneMcpPendingAuthUrls();
     }
 
     function removeMcpServerFromState(name) {
       mcpServers = mcpServers.filter(s => !isPlainObject(s) || s.name !== name);
       openMcpToolLists.delete(name);
       mcpBusyServers.delete(name);
+      mcpPendingAuthUrls.delete(name);
     }
 
     function renderIntegrationsButton() {
@@ -10379,6 +10415,28 @@
         errEl.className = "mcp-server-error mono";
         errEl.textContent = srv.last_error;
         card.appendChild(errEl);
+      }
+
+      const pendingAuth = srv.status === "auth_in_progress" ? mcpPendingAuthUrls.get(srv.name) : null;
+      if (pendingAuth && isSafeExternalUrl(pendingAuth.url)) {
+        const authFallback = document.createElement("div");
+        authFallback.className = "mcp-auth-fallback";
+        authFallback.setAttribute("data-mcp-auth-fallback", srv.name);
+        const authMsg = document.createElement("span");
+        authMsg.textContent = pendingAuth.blocked
+          ? "Popup blocked. Complete sign-in here:"
+          : "Waiting for browser sign-in:";
+        const authLink = document.createElement("a");
+        authLink.className = "mcp-auth-link";
+        authLink.href = pendingAuth.url;
+        authLink.setAttribute("href", pendingAuth.url);
+        authLink.target = "_blank";
+        authLink.rel = "noopener noreferrer";
+        authLink.setAttribute("data-mcp-auth-link", srv.name);
+        authLink.textContent = "Open sign-in page";
+        authFallback.appendChild(authMsg);
+        authFallback.appendChild(authLink);
+        card.appendChild(authFallback);
       }
 
       const controls = document.createElement("div");
@@ -10559,9 +10617,23 @@
       return card;
     }
 
+    function computeMcpListRenderKey() {
+      return JSON.stringify({
+        servers: Array.isArray(mcpServers) ? mcpServers : [],
+        busy: Array.from(mcpBusyServers).sort(),
+        openTools: Array.from(openMcpToolLists).sort(),
+        authUrls: Array.from(mcpPendingAuthUrls.entries()).sort((a, b) => a[0].localeCompare(b[0])),
+      });
+    }
+
     function renderIntegrationsList() {
       const listEl = document.getElementById("integrations-list");
       if (!listEl) return;
+      const renderKey = computeMcpListRenderKey();
+      if (renderKey === lastRenderedMcpListKey && listEl.children.length > 0) {
+        return;
+      }
+      lastRenderedMcpListKey = renderKey;
       if (!Array.isArray(mcpServers) || mcpServers.length === 0) {
         const empty = document.createElement("div");
         empty.className = "integrations-empty";
@@ -10647,6 +10719,7 @@
           return;
         }
         mcpServers = data.servers;
+        pruneMcpPendingAuthUrls();
         setMcpError("");
         renderIntegrationsPanel();
         syncMcpPolling();
@@ -10668,11 +10741,17 @@
       if (name) mcpBusyServers.add(name);
       renderIntegrationsPanel();
       try {
-        const res = await fetchWithRetry(route, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body || {}),
-        });
+        let res;
+        try {
+          res = await fetchWithRetry(route, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body || {}),
+          });
+        } catch (err) {
+          setMcpError(route + " request failed: " + (err && err.message ? err.message : String(err)));
+          return null;
+        }
         if (!res.ok) {
           setMcpError(await parseErrorPayload(res, route));
           return null;
@@ -10718,10 +10797,16 @@
     async function startMcpAuth(name) {
       const route = "/api/mcp/servers/" + encodeURIComponent(name) + "/auth";
       const data = await postMcpAction(name, route, {});
-      if (isPlainObject(data) && typeof data.authorize_url === "string" && data.authorize_url.length > 0) {
+      if (isPlainObject(data) && isSafeExternalUrl(data.authorize_url)) {
+        let popup = null;
         if (typeof window !== "undefined" && typeof window.open === "function") {
-          window.open(data.authorize_url, "_blank", "noopener,noreferrer");
+          popup = window.open(data.authorize_url, "_blank", "noopener,noreferrer");
         }
+        mcpPendingAuthUrls.set(name, {
+          url: data.authorize_url,
+          blocked: !popup,
+        });
+        renderIntegrationsPanel();
       }
       return data;
     }
@@ -10887,11 +10972,17 @@
         }
       }
 
-      const res = await fetchWithRetry("/api/mcp/servers", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
+      let res;
+      try {
+        res = await fetchWithRetry("/api/mcp/servers", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+      } catch (err) {
+        setMcpAddError("Failed to add integration: " + (err && err.message ? err.message : String(err)));
+        return;
+      }
       if (!res.ok) {
         setMcpAddError(await parseErrorPayload(res, "/api/mcp/servers"));
         return;
