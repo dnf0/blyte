@@ -126,9 +126,10 @@ blyte dispatch T2 --plan plan.md --plan-task "Task T2" > /dev/null 2>&1 &
 blyte wait --any T1 T2
 ```
 
-`blyte wait` prints `<id> <outcome> <turns> <cost>` for each run that has finished. Review those, drop them
-from the list and call it again for the rest. Exit 2 means none finished within its timeout (280 s): call
-it again.
+`blyte wait` prints `<id> <outcome> <turns> <cost>` for each run that has finished. `<id> refused - -` means
+the dispatch did not start because the id is in use (its reason follows on stderr): dispatch again with a new
+id. Review those, drop them from the list and call it again for the rest. Exit 2 means none finished within
+its timeout (280 s): call it again.
 
 Each dispatch also saves its summary to `.wt/<id>.json`, so nothing is lost when output is
 discarded. `blyte dashboard` shows every dispatch on the machine while they run.
@@ -147,9 +148,10 @@ run it with escalated permissions too, or leave the merge to the user. If `blyte
 run, stop and say why; do not implement the change yourself.
 
 Each dispatch prints one JSON object: `outcome` (`verified`, `no_changes`, `gate_failed`,
-`budget_exhausted`, `blocked`, `error`), `exit` (0 only for `verified`), `commits`, `changed_files`,
+`budget_exhausted`, `blocked`, `refused`, `error`), `exit` (0 only for `verified`), `commits`, `changed_files`,
 `final_message` (blyte's own report), `gate_failures`, `turns`, `cost_usd`, `seconds`, and the
-`log` and `report` paths. `no_changes` means the gate passed on an untouched tree: not done.
+`log` and `report` paths. `no_changes` means the gate passed on an untouched tree: not done. `refused` means
+the dispatch did not start because the id is in use: dispatch again with a new id.
 
 ## 4. Check each result: trust the gate, not the summary
 
