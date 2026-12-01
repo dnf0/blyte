@@ -993,6 +993,7 @@ fn make_idle_surface(root: PathBuf) -> Surface {
         open_codes: blyte_cli::serve::OpenCodes::new(),
         requests: Arc::new(RequestsState::new()),
         publisher: Arc::new(RealPublisher),
+        mcp: Arc::new(blyte_cli::mcp::McpManager::empty_fallback(None)),
         reconcile_lock: Mutex::new(()),
         reconcile_requested: std::sync::atomic::AtomicBool::new(false),
     }

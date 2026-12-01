@@ -4,6 +4,8 @@ pub mod cli;
 pub mod client;
 pub mod config;
 pub mod http;
+pub mod manager;
+pub mod oauth;
 pub mod protocol;
 pub mod stdio;
 
@@ -16,6 +18,17 @@ pub use config::{
     TransportKind,
 };
 pub use http::StreamableHttpTransport;
+pub use manager::{
+    format_exposed_tool_name, sanitize_name_segment, McpManager, McpServerSnapshot, McpToolInfo,
+    ServerStatus,
+};
+pub use oauth::{
+    compute_code_challenge_s256, generate_code_verifier, generate_state, logout_server,
+    parse_www_authenticate_param, prepare_oauth_flow, refresh_access_token, resolve_bearer_token,
+    resolve_bearer_token_at, AuthorizationServerMetadata, McpAuthStore, McpOAuthError,
+    PendingOAuthFlow, ProtectedResourceMetadata, StoredServerAuth, DEFAULT_CALLBACK_TIMEOUT,
+    DEFAULT_EXPIRY_MARGIN_SECS, DEFAULT_OAUTH_HTTP_TIMEOUT,
+};
 pub use protocol::{
     ContentBlock, ImplementationInfo, InitializeResult, JsonRpcErrorObject, JsonRpcNotification,
     JsonRpcRequest, JsonRpcResponse, McpError, ResourceContent, Tool, ToolAnnotations,

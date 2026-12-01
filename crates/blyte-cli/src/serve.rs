@@ -110,6 +110,7 @@ pub struct Surface {
     pub open_codes: OpenCodes,
     pub requests: Arc<RequestsState>,
     pub publisher: Arc<dyn Publisher>,
+    pub mcp: Arc<crate::mcp::McpManager>,
     pub reconcile_lock: Mutex<()>,
     pub reconcile_requested: AtomicBool,
 }
@@ -2606,53 +2607,72 @@ where
         surface_name: surface_name.clone(),
         repository: repo.clone(),
     })));
+    let mcp = Arc::new(
+        crate::mcp::McpManager::from_default_paths(Some(&main_checkout))
+            .unwrap_or_else(|_| crate::mcp::McpManager::empty_fallback(Some(&main_checkout))),
+    );
+    mcp.connect_all_in_background();
+    struct McpToolsClearGuard;
+    impl Drop for McpToolsClearGuard {
+        fn drop(&mut self) {
+            blyte_agent::tools::set_mcp_tools(None);
+        }
+    }
+    let _mcp_tools_guard = McpToolsClearGuard;
     let entries_log_path = surface_record_dir.join("entries.jsonl");
     blyte_agent::tools::set_blyte_surface(Some(surface_id.clone()));
     let mut _private_tmp_guard: Option<PrivateTmpDirGuard> = None;
+    let mcp_for_session = Arc::clone(&mcp);
     let session = match Session::try_start_with_log_and_resume_io(
         model,
         Some(entries_log_path),
         resume_memory,
         err,
-        |approver| match custom_runner {
-            Some(factory) => {
-                let (runner, tmpdir) = factory(&config, approver)?;
-                _private_tmp_guard = tmpdir.map(|path| PrivateTmpDirGuard { path });
-                if needs_digest_rewrite {
-                    if let Some(ref loaded) = loaded_conversation {
+        |approver| {
+            blyte_agent::tools::set_mcp_tools(Some(
+                mcp_for_session.tool_access(Some(approver.clone())),
+            ));
+            match custom_runner {
+                Some(factory) => {
+                    let (runner, tmpdir) = factory(&config, approver)?;
+                    _private_tmp_guard = tmpdir.map(|path| PrivateTmpDirGuard { path });
+                    if needs_digest_rewrite {
+                        if let Some(ref loaded) = loaded_conversation {
+                            conversation_store.rewrite(
+                                loaded.model.as_deref(),
+                                loaded.goal.as_deref(),
+                                &loaded.messages,
+                            )?;
+                        }
+                    }
+                    Ok(runner)
+                }
+                None => {
+                    let rewrite_payload = if needs_digest_rewrite {
+                        loaded_conversation.clone()
+                    } else {
+                        None
+                    };
+                    let mut runner = AgentRunner::try_new_with_conversation(
+                        &config,
+                        approver,
+                        None,
+                        loaded_conversation,
+                    )?;
+                    _private_tmp_guard = runner.private_tmpdir().map(|path| PrivateTmpDirGuard {
+                        path: path.to_path_buf(),
+                    });
+                    if let Some(ref loaded) = rewrite_payload {
                         conversation_store.rewrite(
                             loaded.model.as_deref(),
                             loaded.goal.as_deref(),
                             &loaded.messages,
                         )?;
                     }
+                    runner.set_conversation_store(conversation_store);
+                    runner.set_mcp_manager(Arc::clone(&mcp_for_session));
+                    Ok(Box::new(runner) as Box<dyn crate::session::PromptRunner>)
                 }
-                Ok(runner)
-            }
-            None => {
-                let rewrite_payload = if needs_digest_rewrite {
-                    loaded_conversation.clone()
-                } else {
-                    None
-                };
-                let mut runner = AgentRunner::try_new_with_conversation(
-                    &config,
-                    approver,
-                    None,
-                    loaded_conversation,
-                )?;
-                _private_tmp_guard = runner.private_tmpdir().map(|path| PrivateTmpDirGuard {
-                    path: path.to_path_buf(),
-                });
-                if let Some(ref loaded) = rewrite_payload {
-                    conversation_store.rewrite(
-                        loaded.model.as_deref(),
-                        loaded.goal.as_deref(),
-                        &loaded.messages,
-                    )?;
-                }
-                runner.set_conversation_store(conversation_store);
-                Ok(Box::new(runner) as Box<dyn crate::session::PromptRunner>)
             }
         },
     ) {
@@ -2785,6 +2805,7 @@ where
         open_codes,
         requests: Arc::new(RequestsState::new()),
         publisher: Arc::new(RealPublisher),
+        mcp,
         reconcile_lock: Mutex::new(()),
         reconcile_requested: AtomicBool::new(false),
     });

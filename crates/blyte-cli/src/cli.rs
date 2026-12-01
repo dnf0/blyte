@@ -117,6 +117,19 @@ pub enum McpAction {
         /// Name of the MCP server to remove
         name: String,
     },
+    /// Authenticate with a remote HTTP MCP server using OAuth 2.1 PKCE
+    Auth {
+        /// Name of the HTTP MCP server to authenticate
+        name: String,
+        /// Print the authorization URL instead of opening a browser window
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Clear stored OAuth credentials for an MCP server
+    Logout {
+        /// Name of the MCP server to log out
+        name: String,
+    },
 }
 
 #[derive(clap::Args, Debug, PartialEq, Clone)]

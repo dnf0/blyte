@@ -187,6 +187,7 @@ impl Redactor {
                 read_env_file(&main_root.join(".env"), &mut pairs)?;
             }
         }
+        read_mcp_auth_secrets(&mut pairs);
         Ok(Redactor::from_pairs(pairs))
     }
 
@@ -371,6 +372,52 @@ fn resolve_main_checkout(root: &Path) -> Result<Option<PathBuf>, String> {
         }
     }
     Ok(None)
+}
+
+fn mcp_auth_file_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("blyte").join("mcp-auth.json"));
+        }
+    }
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+    Some(
+        PathBuf::from(home)
+            .join(".config")
+            .join("blyte")
+            .join("mcp-auth.json"),
+    )
+}
+
+fn read_mcp_auth_secrets(pairs: &mut Vec<(String, String)>) {
+    let Some(path) = mcp_auth_file_path() else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return;
+    };
+    let Some(servers) = root.get("servers").and_then(|v| v.as_object()) else {
+        return;
+    };
+    for (server_name, entry) in servers {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        for (field, suffix) in [
+            ("access_token", "MCP_ACCESS_TOKEN"),
+            ("refresh_token", "MCP_REFRESH_TOKEN"),
+            ("client_secret", "MCP_CLIENT_SECRET"),
+        ] {
+            if let Some(val) = obj.get(field).and_then(|v| v.as_str()) {
+                if !val.is_empty() {
+                    pairs.push((format!("{suffix}_{server_name}"), val.to_string()));
+                }
+            }
+        }
+    }
 }
 
 fn read_env_file(env_path: &Path, pairs: &mut Vec<(String, String)>) -> Result<(), String> {

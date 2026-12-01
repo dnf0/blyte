@@ -167,6 +167,7 @@ fn make_surface(id: &str, name: &str, root: PathBuf) -> Surface {
         open_codes: blyte_cli::serve::OpenCodes::new(),
         requests: Arc::new(blyte_cli::requests::RequestsState::new()),
         publisher: Arc::new(blyte_cli::requests::RealPublisher),
+        mcp: Arc::new(blyte_cli::mcp::McpManager::empty_fallback(None)),
         reconcile_lock: Mutex::new(()),
         reconcile_requested: AtomicBool::new(false),
     }

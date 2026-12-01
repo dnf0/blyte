@@ -1,16 +1,23 @@
-//! CLI handlers for `blyte mcp list|add|remove`.
+//! CLI handlers for `blyte mcp list|add|remove|auth|logout`.
 
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Serialize;
 
 use crate::cli::{McpAction, McpAddArgs, McpArgs};
+use crate::mcp::client::McpClient;
 use crate::mcp::config::{
     add_user_server, load_configured_servers, remove_user_server, trust_store_path,
-    user_config_path, ConfiguredServer, ServerConfig, TransportKind,
+    user_config_path, ConfiguredServer, EnvLookup, ServerConfig, ServerTransport, TransportKind,
 };
+use crate::mcp::oauth::{
+    logout_server, prepare_oauth_flow, McpAuthStore, DEFAULT_CALLBACK_TIMEOUT,
+    DEFAULT_OAUTH_HTTP_TIMEOUT,
+};
+use crate::mcp::protocol::McpError;
 
 #[derive(Serialize)]
 struct ListEntryJson<'a> {
@@ -41,13 +48,21 @@ pub fn run(args: &McpArgs) -> i32 {
             return 1;
         }
     };
+    let auth_path = match McpAuthStore::default_path() {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = writeln!(err, "error: {e}");
+            return 1;
+        }
+    };
     let cwd = std::env::current_dir().ok();
     let project_root = cwd.as_deref().and_then(find_project_root);
-    run_with_paths(
+    run_with_all_paths(
         args,
         &user_path,
         project_root.as_deref(),
         &trust_path,
+        &auth_path,
         &mut out,
         &mut err,
     )
@@ -62,10 +77,252 @@ pub fn run_with_paths(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> i32 {
+    let auth_path = user_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("mcp-auth.json");
+    run_with_all_paths(
+        args,
+        user_path,
+        project_root,
+        trust_path,
+        &auth_path,
+        out,
+        err,
+    )
+}
+
+/// Runs `blyte mcp <subcommand>` with explicit config, trust, and OAuth auth-store paths.
+pub fn run_with_all_paths(
+    args: &McpArgs,
+    user_path: &Path,
+    project_root: Option<&Path>,
+    trust_path: &Path,
+    auth_path: &Path,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> i32 {
     match &args.action {
         McpAction::List { json } => run_list(user_path, project_root, trust_path, *json, out, err),
         McpAction::Add(add_args) => run_add(user_path, add_args, out, err),
         McpAction::Remove { name } => run_remove(user_path, name, out, err),
+        McpAction::Auth { name, no_open } => run_auth(
+            user_path,
+            project_root,
+            trust_path,
+            auth_path,
+            name,
+            *no_open,
+            DEFAULT_OAUTH_HTTP_TIMEOUT,
+            DEFAULT_CALLBACK_TIMEOUT,
+            None,
+            out,
+            err,
+        ),
+        McpAction::Logout { name } => run_logout(
+            user_path,
+            project_root,
+            trust_path,
+            auth_path,
+            name,
+            out,
+            err,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_auth(
+    user_path: &Path,
+    project_root: Option<&Path>,
+    trust_path: &Path,
+    auth_path: &Path,
+    name: &str,
+    no_open: bool,
+    http_timeout: Duration,
+    callback_timeout: Duration,
+    on_authorize_url: Option<&dyn Fn(&str)>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> i32 {
+    let servers = match load_configured_servers(user_path, project_root, trust_path) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = writeln!(err, "error: {e}");
+            return 1;
+        }
+    };
+    let Some(server) = servers.into_iter().find(|s| s.name == name) else {
+        let _ = writeln!(err, "error: MCP server '{name}' not found");
+        return 1;
+    };
+    if server.transport_kind != TransportKind::Http {
+        let _ = writeln!(
+            err,
+            "error: MCP server '{name}' uses stdio transport; OAuth authentication is only supported for HTTP servers"
+        );
+        return 2;
+    }
+    if !server.trusted {
+        let _ = writeln!(
+            err,
+            "error: MCP server '{name}' is an untrusted project server; trust it before authenticating"
+        );
+        return 1;
+    }
+    let lookup = match EnvLookup::from_system() {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = writeln!(err, "error: {e}");
+            return 1;
+        }
+    };
+    let server_url = match server.resolve_transport(&lookup) {
+        Ok(ServerTransport::Http { url, .. }) => url,
+        Ok(ServerTransport::Stdio { .. }) => {
+            let _ = writeln!(
+                err,
+                "error: MCP server '{name}' uses stdio transport; OAuth authentication is only supported for HTTP servers"
+            );
+            return 2;
+        }
+        Err(e) => {
+            let _ = writeln!(err, "error: {e}");
+            return 1;
+        }
+    };
+
+    let mut initial_www_authenticate = None;
+    match McpClient::connect_server(&server, &lookup, None, http_timeout) {
+        Ok((mut client, _)) => {
+            if let Ok(tools) = client.list_tools() {
+                let _ = writeln!(
+                    out,
+                    "MCP server '{name}' is already accessible without OAuth ({} tools discovered).",
+                    tools.len()
+                );
+                return 0;
+            }
+        }
+        Err(McpError::NeedsAuth {
+            www_authenticate, ..
+        }) => {
+            initial_www_authenticate = www_authenticate;
+        }
+        Err(_) => {}
+    }
+
+    let pending = match prepare_oauth_flow(
+        auth_path,
+        name,
+        &server_url,
+        initial_www_authenticate.as_deref(),
+        http_timeout,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = writeln!(err, "error: failed to start OAuth flow for '{name}': {e}");
+            return 1;
+        }
+    };
+
+    let authorize_url = pending.authorize_url().to_string();
+    let _ = writeln!(out, "Authorize MCP server '{name}' at:\n{authorize_url}");
+    let _ = out.flush();
+
+    if let Some(hook) = on_authorize_url {
+        hook(&authorize_url);
+    } else if !no_open {
+        crate::open_window::open_url(crate::open_window::OpenIn::Browser, &authorize_url);
+    }
+
+    let stored = match pending.complete(callback_timeout) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = writeln!(err, "error: OAuth authentication failed for '{name}': {e}");
+            return 1;
+        }
+    };
+
+    let Some(token) = stored.access_token else {
+        let _ = writeln!(
+            err,
+            "error: OAuth authentication completed for '{name}' but did not return an access token"
+        );
+        return 1;
+    };
+
+    match McpClient::connect_server(&server, &lookup, Some(token), http_timeout) {
+        Ok((mut client, _)) => match client.list_tools() {
+            Ok(tools) => {
+                let _ = writeln!(
+                    out,
+                    "authenticated MCP server '{name}' ({} tools discovered)",
+                    tools.len()
+                );
+                0
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    err,
+                    "error: authenticated '{name}', but listing tools failed: {e}"
+                );
+                1
+            }
+        },
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "error: stored credentials for '{name}', but verifying connection failed: {e}"
+            );
+            1
+        }
+    }
+}
+
+fn run_logout(
+    user_path: &Path,
+    project_root: Option<&Path>,
+    trust_path: &Path,
+    auth_path: &Path,
+    name: &str,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> i32 {
+    let servers = match load_configured_servers(user_path, project_root, trust_path) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = writeln!(err, "error: {e}");
+            return 1;
+        }
+    };
+    let Some(server) = servers.into_iter().find(|s| s.name == name) else {
+        let _ = writeln!(err, "error: MCP server '{name}' not found");
+        return 1;
+    };
+    if server.transport_kind != TransportKind::Http {
+        let _ = writeln!(
+            err,
+            "error: MCP server '{name}' uses stdio transport and does not store OAuth credentials"
+        );
+        return 2;
+    }
+    match logout_server(auth_path, name) {
+        Ok(true) => {
+            let _ = writeln!(out, "cleared OAuth credentials for MCP server '{name}'");
+            0
+        }
+        Ok(false) => {
+            let _ = writeln!(
+                out,
+                "no stored OAuth credentials found for MCP server '{name}'"
+            );
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "error: failed to clear OAuth credentials: {e}");
+            1
+        }
     }
 }
 
