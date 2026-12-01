@@ -135,9 +135,8 @@ impl McpTransport for StreamableHttpTransport {
         let content_type = resp.content_type().to_ascii_lowercase();
         match content_type.as_str() {
             "application/json" => {
-                let text = resp.into_string().map_err(|e| McpError::Transport {
-                    message: format!("failed reading JSON response body: {e}"),
-                    stderr: None,
+                let text = resp.into_string().map_err(|e| {
+                    map_body_read_error(e, method, timeout, "failed reading JSON response body")
                 })?;
                 let parsed: JsonRpcResponse = serde_json::from_str(&text).map_err(|e| {
                     McpError::Protocol(format!("invalid JSON-RPC response body: {e}"))
@@ -152,7 +151,9 @@ impl McpTransport for StreamableHttpTransport {
                 }
                 parsed.into_result()
             }
-            "text/event-stream" => parse_sse_response(resp.into_reader(), request_id),
+            "text/event-stream" => {
+                parse_sse_response(resp.into_reader(), request_id, method, timeout)
+            }
             other => Err(McpError::Protocol(format!(
                 "unexpected Content-Type '{other}' from MCP HTTP server"
             ))),
@@ -178,17 +179,21 @@ impl McpTransport for StreamableHttpTransport {
     }
 }
 
-fn parse_sse_response(reader: impl Read, request_id: u64) -> Result<Value, McpError> {
+fn parse_sse_response(
+    reader: impl Read,
+    request_id: u64,
+    operation: &str,
+    timeout: Duration,
+) -> Result<Value, McpError> {
     let mut buf = BufReader::new(reader);
     let mut line = String::new();
     let mut data_lines: Vec<String> = Vec::new();
 
     loop {
         line.clear();
-        let n = buf.read_line(&mut line).map_err(|e| McpError::Transport {
-            message: format!("failed reading SSE stream: {e}"),
-            stderr: None,
-        })?;
+        let n = buf
+            .read_line(&mut line)
+            .map_err(|e| map_body_read_error(e, operation, timeout, "failed reading SSE stream"))?;
         if n == 0 {
             if let Some(res) = dispatch_sse_event(&mut data_lines, request_id)? {
                 return res;
@@ -252,14 +257,37 @@ fn read_capped_body(resp: ureq::Response, max_bytes: usize) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+fn is_timeout_io_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    )
+}
+
+fn map_body_read_error(
+    err: std::io::Error,
+    operation: &str,
+    timeout: Duration,
+    context: &str,
+) -> McpError {
+    if is_timeout_io_error(&err) {
+        McpError::Timeout {
+            operation: operation.to_string(),
+            timeout,
+        }
+    } else {
+        McpError::Transport {
+            message: format!("{context}: {err}"),
+            stderr: None,
+        }
+    }
+}
+
 fn is_timeout_transport(t: &ureq::Transport) -> bool {
     if let Some(io_err) =
         std::error::Error::source(t).and_then(|s| s.downcast_ref::<std::io::Error>())
     {
-        if matches!(
-            io_err.kind(),
-            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-        ) {
+        if is_timeout_io_error(io_err) {
             return true;
         }
     }

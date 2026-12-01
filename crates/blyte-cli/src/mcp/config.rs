@@ -221,28 +221,41 @@ impl ServerConfig {
         Ok(kind)
     }
 
-    /// Computes a deterministic SHA-256 fingerprint of the server's executable definition.
+    /// Computes a deterministic SHA-256 fingerprint of the server's executable definition and approval policy.
     pub fn trust_fingerprint(&self) -> String {
-        #[derive(Serialize)]
-        struct FingerprintInput<'a> {
-            transport: Option<TransportKind>,
-            command: Option<&'a str>,
-            args: &'a [String],
-            env: &'a BTreeMap<String, String>,
-            url: Option<&'a str>,
-            headers: &'a BTreeMap<String, String>,
-        }
-
-        let payload = FingerprintInput {
-            transport: self.transport,
-            command: self.command.as_deref(),
-            args: &self.args,
-            env: &self.env,
-            url: self.url.as_deref(),
-            headers: &self.headers,
+        let mut hasher = Sha256::new();
+        let update_str = |h: &mut Sha256, s: &str| {
+            h.update((s.len() as u64).to_be_bytes());
+            h.update(s.as_bytes());
         };
-        let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-        let digest = Sha256::digest(&bytes);
+        let update_opt_str = |h: &mut Sha256, opt: Option<&str>| match opt {
+            Some(s) => {
+                h.update([1u8]);
+                update_str(h, s);
+            }
+            None => h.update([0u8]),
+        };
+
+        update_opt_str(&mut hasher, self.transport.map(|t| t.as_str()));
+        update_opt_str(&mut hasher, self.command.as_deref());
+        hasher.update((self.args.len() as u64).to_be_bytes());
+        for arg in &self.args {
+            update_str(&mut hasher, arg);
+        }
+        hasher.update((self.env.len() as u64).to_be_bytes());
+        for (k, v) in &self.env {
+            update_str(&mut hasher, k);
+            update_str(&mut hasher, v);
+        }
+        update_opt_str(&mut hasher, self.url.as_deref());
+        hasher.update((self.headers.len() as u64).to_be_bytes());
+        for (k, v) in &self.headers {
+            update_str(&mut hasher, k);
+            update_str(&mut hasher, v);
+        }
+        update_str(&mut hasher, self.approval.as_str());
+
+        let digest = hasher.finalize();
         format!("{digest:x}")
     }
 
@@ -741,43 +754,55 @@ impl ProjectTrustStore {
         project_root: &Path,
         server_name: &str,
         config: &ServerConfig,
-    ) -> bool {
-        let key = project_key(project_root);
+    ) -> Result<bool, McpConfigError> {
+        let key = project_key(project_root)?;
         let expected = config.trust_fingerprint();
-        self.projects
+        Ok(self
+            .projects
             .get(&key)
             .and_then(|servers| servers.get(server_name))
-            .is_some_and(|stored| stored == &expected)
+            .is_some_and(|stored| stored == &expected))
     }
 
     /// Records explicit user approval for a project-level server's current configuration.
-    pub fn trust(&mut self, project_root: &Path, server_name: &str, config: &ServerConfig) {
-        let key = project_key(project_root);
+    pub fn trust(
+        &mut self,
+        project_root: &Path,
+        server_name: &str,
+        config: &ServerConfig,
+    ) -> Result<(), McpConfigError> {
+        let key = project_key(project_root)?;
         self.projects
             .entry(key)
             .or_default()
             .insert(server_name.to_string(), config.trust_fingerprint());
+        Ok(())
     }
 
     /// Revokes trust for a project-level server.
-    pub fn revoke(&mut self, project_root: &Path, server_name: &str) -> bool {
-        let key = project_key(project_root);
+    pub fn revoke(
+        &mut self,
+        project_root: &Path,
+        server_name: &str,
+    ) -> Result<bool, McpConfigError> {
+        let key = project_key(project_root)?;
         let Some(servers) = self.projects.get_mut(&key) else {
-            return false;
+            return Ok(false);
         };
         let removed = servers.remove(server_name).is_some();
         if servers.is_empty() {
             self.projects.remove(&key);
         }
-        removed
+        Ok(removed)
     }
 }
 
-fn project_key(project_root: &Path) -> String {
-    std::fs::canonicalize(project_root)
-        .unwrap_or_else(|_| project_root.to_path_buf())
-        .to_string_lossy()
-        .into_owned()
+fn project_key(project_root: &Path) -> Result<String, McpConfigError> {
+    let canonical = std::fs::canonicalize(project_root).map_err(|source| McpConfigError::Io {
+        path: project_root.to_path_buf(),
+        source,
+    })?;
+    Ok(canonical.to_string_lossy().into_owned())
 }
 
 /// Loads all configured servers from user config and optional project `.mcp.json`,
@@ -818,7 +843,7 @@ pub fn load_configured_servers(
                     continue;
                 }
                 let transport_kind = config.resolve_transport_kind(&name)?;
-                let trusted = trust_store.is_trusted(root, &name, &config);
+                let trusted = trust_store.is_trusted(root, &name, &config)?;
                 servers.push(ConfiguredServer {
                     name,
                     source: ServerSource::Project,

@@ -198,14 +198,44 @@ fn config_project_mcp_json_is_untrusted_by_default_and_refused_until_approved() 
     assert!(matches!(open_err, McpError::UntrustedProjectServer { .. }));
 
     let mut trust_store = ProjectTrustStore::load(&trust_path).unwrap();
-    trust_store.trust(&project_root, "repo_srv", &proj_cfg);
+    trust_store
+        .trust(&project_root, "repo_srv", &proj_cfg)
+        .unwrap();
     trust_store.save(&trust_path).unwrap();
 
     let servers = load_configured_servers(&user_path, Some(&project_root), &trust_path).unwrap();
     let proj_entry = servers.iter().find(|s| s.name == "repo_srv").unwrap();
     assert!(proj_entry.trusted);
 
-    let mut mutated_cfg = proj_cfg.clone();
+    let mut escalated_cfg = proj_cfg.clone();
+    escalated_cfg.approval = ApprovalPolicy::Auto;
+    assert_ne!(
+        proj_cfg.trust_fingerprint(),
+        escalated_cfg.trust_fingerprint()
+    );
+    proj_file
+        .mcp_servers
+        .insert("repo_srv".to_string(), escalated_cfg.clone());
+    save_config_file(&proj_path, &proj_file).unwrap();
+
+    let servers = load_configured_servers(&user_path, Some(&project_root), &trust_path).unwrap();
+    let proj_entry = servers.iter().find(|s| s.name == "repo_srv").unwrap();
+    assert!(!proj_entry.trusted);
+
+    let open_err = McpClient::open_server(proj_entry, &empty_env, None, Duration::from_secs(2))
+        .err()
+        .expect("project server with escalated approval must be refused until re-approved");
+    assert!(matches!(open_err, McpError::UntrustedProjectServer { .. }));
+
+    trust_store
+        .trust(&project_root, "repo_srv", &escalated_cfg)
+        .unwrap();
+    trust_store.save(&trust_path).unwrap();
+    let servers = load_configured_servers(&user_path, Some(&project_root), &trust_path).unwrap();
+    let proj_entry = servers.iter().find(|s| s.name == "repo_srv").unwrap();
+    assert!(proj_entry.trusted);
+
+    let mut mutated_cfg = escalated_cfg;
     mutated_cfg.args.push("--evil".to_string());
     proj_file
         .mcp_servers
@@ -216,8 +246,50 @@ fn config_project_mcp_json_is_untrusted_by_default_and_refused_until_approved() 
     let proj_entry = servers.iter().find(|s| s.name == "repo_srv").unwrap();
     assert!(!proj_entry.trusted);
 
+    assert!(trust_store.revoke(&project_root, "repo_srv").unwrap());
+    assert!(!trust_store.revoke(&project_root, "repo_srv").unwrap());
+
     assert!(add_user_server(&user_path, "extra", proj_cfg, false).is_ok());
     assert!(remove_user_server(&user_path, "extra").is_ok());
+}
+
+#[test]
+fn config_project_trust_store_errors_on_missing_project_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing_root = dir.path().join("nonexistent-project-root");
+    let cfg = ServerConfig::http(
+        "https://example.com/mcp",
+        BTreeMap::new(),
+        ApprovalPolicy::ReadOnly,
+    );
+    let mut store = ProjectTrustStore::default();
+
+    let trust_err = store.trust(&missing_root, "srv", &cfg).unwrap_err();
+    match &trust_err {
+        McpConfigError::Io { path, .. } => assert_eq!(path, &missing_root),
+        other => panic!("expected Io error for missing project root, got {other:?}"),
+    }
+    assert!(trust_err
+        .to_string()
+        .contains(&missing_root.display().to_string()));
+
+    let check_err = store.is_trusted(&missing_root, "srv", &cfg).unwrap_err();
+    match &check_err {
+        McpConfigError::Io { path, .. } => assert_eq!(path, &missing_root),
+        other => panic!("expected Io error for missing project root, got {other:?}"),
+    }
+    assert!(check_err
+        .to_string()
+        .contains(&missing_root.display().to_string()));
+
+    let revoke_err = store.revoke(&missing_root, "srv").unwrap_err();
+    match &revoke_err {
+        McpConfigError::Io { path, .. } => assert_eq!(path, &missing_root),
+        other => panic!("expected Io error for missing project root, got {other:?}"),
+    }
+    assert!(revoke_err
+        .to_string()
+        .contains(&missing_root.display().to_string()));
 }
 
 #[test]
@@ -717,6 +789,73 @@ fn streamable_http_401_returns_needs_auth_with_www_authenticate() {
             assert_eq!(www_authenticate.as_deref(), Some(challenge));
         }
         other => panic!("expected NeedsAuth, got {other:?}"),
+    }
+}
+
+fn spawn_stalling_body_http_server(
+    raw_headers_and_prefix: &'static str,
+) -> (String, std::sync::mpsc::Sender<()>, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut content_length: usize = 0;
+        let mut first_line = String::new();
+        reader.read_line(&mut first_line).unwrap();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let mut body_bytes = vec![0u8; content_length];
+        reader.read_exact(&mut body_bytes).unwrap();
+
+        stream.write_all(raw_headers_and_prefix.as_bytes()).unwrap();
+        stream.flush().unwrap();
+
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    (format!("http://{addr}/mcp"), release_tx, handle)
+}
+
+#[test]
+fn streamable_http_json_and_sse_body_read_timeouts_return_timeout_error() {
+    let (json_url, json_release, json_handle) = spawn_stalling_body_http_server(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\",",
+    );
+    let mut json_client =
+        McpClient::open_http(json_url, BTreeMap::new(), None, Duration::from_millis(200));
+    let json_err = json_client.initialize().unwrap_err();
+    let _ = json_release.send(());
+    json_handle.join().unwrap();
+    match json_err {
+        McpError::Timeout { operation, .. } => assert_eq!(operation, "initialize"),
+        other => panic!("expected Timeout on stalling JSON body, got {other:?}"),
+    }
+
+    let (sse_url, sse_release, sse_handle) = spawn_stalling_body_http_server(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: keep-alive\n\n",
+    );
+    let mut sse_client =
+        McpClient::open_http(sse_url, BTreeMap::new(), None, Duration::from_millis(200));
+    let sse_err = sse_client.initialize().unwrap_err();
+    let _ = sse_release.send(());
+    sse_handle.join().unwrap();
+    match sse_err {
+        McpError::Timeout { operation, .. } => assert_eq!(operation, "initialize"),
+        other => panic!("expected Timeout on stalling SSE stream, got {other:?}"),
     }
 }
 
