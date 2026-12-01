@@ -22,6 +22,12 @@ and land. The full end-to-end loop is now proven on live PRs (#495, #497); next 
 
 Kept for about the last four weeks; older items are in `CHANGELOG.md` and the git history.
 
+- **2026-12-02** MCP integrations across CLI and surfaces: user `~/.config/blyte/mcp.json` and
+  fingerprinted project `.mcp.json` trust approval, stdio and Streamable HTTP transports, OAuth 2.1
+  PKCE browser flow (`blyte mcp auth|logout`), `McpManager` conversation model tool wiring with
+  `read_only`/`auto`/`ask` approval policies and secret redaction, authenticated `/api/mcp/*`
+  surface HTTP API, and the web surface **Integrations** drawer with Notion and Slack quick-add
+  presets.
 - **2026-12-01** Detached-by-default surfaces (`setsid` background launcher with runtime logs in
   `$XDG_STATE_HOME/blyte/surface/<id>.log`, `--foreground` escape hatch, `--new`, interactive
   pre-launch resume/open/stop picker on TTY), and clean surface shutdown (`POST /api/stop`,

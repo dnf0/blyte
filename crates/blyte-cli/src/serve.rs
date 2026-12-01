@@ -1236,6 +1236,385 @@ fn handle_request_pull_request(surface: &Surface, id: &str, req: &Request) -> Re
     }
 }
 
+#[derive(Serialize)]
+struct McpToolApi {
+    name: String,
+    exposed_name: String,
+    description: Option<String>,
+    read_only: bool,
+}
+
+#[derive(Serialize)]
+struct McpServerApi {
+    name: String,
+    transport: String,
+    target: String,
+    source: &'static str,
+    trusted: bool,
+    enabled: bool,
+    approval: &'static str,
+    status: &'static str,
+    last_error: Option<String>,
+    has_oauth_tokens: bool,
+    tools: Vec<McpToolApi>,
+}
+
+fn has_stored_oauth_tokens(store: &crate::mcp::oauth::McpAuthStore, name: &str) -> bool {
+    store.get(name).is_some_and(|auth| {
+        auth.access_token.as_deref().is_some_and(|t| !t.is_empty())
+            || auth.refresh_token.as_deref().is_some_and(|t| !t.is_empty())
+    })
+}
+
+fn mcp_server_to_api(
+    surface: &Surface,
+    snapshot: crate::mcp::McpServerSnapshot,
+    auth_store: &crate::mcp::oauth::McpAuthStore,
+) -> McpServerApi {
+    let (status, last_error) = if snapshot.auth_in_progress {
+        ("auth_in_progress", None)
+    } else {
+        match &snapshot.status {
+            crate::mcp::ServerStatus::Connected => ("connected", None),
+            crate::mcp::ServerStatus::NeedsAuth => ("needs_auth", None),
+            crate::mcp::ServerStatus::Disabled => ("disabled", None),
+            crate::mcp::ServerStatus::UntrustedProject => ("untrusted_project", None),
+            crate::mcp::ServerStatus::Error(msg) => {
+                ("error", Some(surface.mcp.redact_text(msg, &surface.root)))
+            }
+        }
+    };
+    let has_oauth_tokens = has_stored_oauth_tokens(auth_store, &snapshot.name);
+    let tools = snapshot
+        .tools
+        .into_iter()
+        .map(|tool| McpToolApi {
+            name: tool.name,
+            exposed_name: tool.exposed_name,
+            description: tool.description,
+            read_only: tool.read_only_hint == Some(true),
+        })
+        .collect();
+    McpServerApi {
+        name: snapshot.name,
+        transport: snapshot.transport,
+        target: surface.mcp.redact_text(&snapshot.target, &surface.root),
+        source: snapshot.source.as_str(),
+        trusted: snapshot.trusted,
+        enabled: snapshot.enabled,
+        approval: snapshot.approval.as_str(),
+        status,
+        last_error,
+        has_oauth_tokens,
+        tools,
+    }
+}
+
+fn mcp_error_response(surface: &Surface, err: String) -> Response {
+    let safe = surface.mcp.redact_text(&err, &surface.root);
+    let status = if safe.contains("not found") {
+        404
+    } else if safe.contains("already exists") || safe.contains("already in progress") {
+        409
+    } else {
+        400
+    };
+    json_error(status, safe)
+}
+
+fn parse_approval_policy(raw: &str) -> Result<crate::mcp::ApprovalPolicy, Response> {
+    match raw {
+        "read_only" => Ok(crate::mcp::ApprovalPolicy::ReadOnly),
+        "auto" => Ok(crate::mcp::ApprovalPolicy::Auto),
+        "ask" => Ok(crate::mcp::ApprovalPolicy::Ask),
+        _ => Err(json_error(
+            400,
+            format!("invalid approval policy '{raw}'; expected read_only, auto, or ask"),
+        )),
+    }
+}
+
+fn parse_string_map(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Result<std::collections::BTreeMap<String, String>, Response> {
+    let Some(val) = obj.get(field) else {
+        return Ok(std::collections::BTreeMap::new());
+    };
+    if val.is_null() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let Some(map) = val.as_object() else {
+        return Err(json_error(400, format!("field {field} must be an object")));
+    };
+    let mut out = std::collections::BTreeMap::new();
+    for (k, v) in map {
+        let Some(s) = v.as_str() else {
+            return Err(json_error(
+                400,
+                format!("field {field}.{k} must be a string"),
+            ));
+        };
+        if k.trim().is_empty() {
+            return Err(json_error(
+                400,
+                format!("field {field} cannot contain empty keys"),
+            ));
+        }
+        out.insert(k.clone(), s.to_string());
+    }
+    Ok(out)
+}
+
+fn handle_mcp_list_servers(surface: &Surface) -> Response {
+    let auth_store =
+        crate::mcp::oauth::McpAuthStore::load(surface.mcp.auth_store_path()).unwrap_or_default();
+    let servers: Vec<McpServerApi> = surface
+        .mcp
+        .list_servers()
+        .into_iter()
+        .map(|snap| mcp_server_to_api(surface, snap, &auth_store))
+        .collect();
+    match serde_json::to_value(&servers) {
+        Ok(val) => Response::json(200, &serde_json::json!({ "servers": val })),
+        Err(e) => json_error(500, format!("failed to serialize MCP servers: {e}")),
+    }
+}
+
+fn handle_mcp_add_server(surface: &Surface, req: &Request) -> Response {
+    let obj = match parse_json_object(&req.body) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let Some(name) = obj.get("name").and_then(|v| v.as_str()).map(str::trim) else {
+        return json_error(400, "missing or invalid field name");
+    };
+    if name.is_empty() {
+        return json_error(400, "field name must not be empty");
+    }
+    let url = match obj.get("url") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => return json_error(400, "field url must be a string"),
+    };
+    let command = match obj.get("command") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => return json_error(400, "field command must be a string"),
+    };
+    let args = match obj.get("args") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(items)) => {
+            let mut parsed = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return json_error(400, "field args must be an array of strings");
+                };
+                parsed.push(s.to_string());
+            }
+            parsed
+        }
+        Some(_) => return json_error(400, "field args must be an array of strings"),
+    };
+    let headers = match parse_string_map(&obj, "headers") {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    let env = match parse_string_map(&obj, "env") {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    let approval = match obj.get("approval") {
+        None | Some(serde_json::Value::Null) => crate::mcp::ApprovalPolicy::ReadOnly,
+        Some(serde_json::Value::String(s)) => match parse_approval_policy(s) {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        },
+        Some(_) => return json_error(400, "field approval must be a string"),
+    };
+    let replace = match obj.get("replace") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(_) => return json_error(400, "field replace must be a boolean"),
+    };
+    let config = match (url, command) {
+        (Some(url), None) => crate::mcp::ServerConfig::http(url, headers, approval),
+        (None, Some(command)) => crate::mcp::ServerConfig::stdio(command, args, env, approval),
+        (Some(_), Some(_)) => {
+            return json_error(400, "specify either url or command, not both");
+        }
+        (None, None) => {
+            return json_error(400, "must specify either url or command");
+        }
+    };
+    match surface.mcp.add_server(name, config, replace) {
+        Ok(snapshot) => {
+            let auth_store = crate::mcp::oauth::McpAuthStore::load(surface.mcp.auth_store_path())
+                .unwrap_or_default();
+            let server = mcp_server_to_api(surface, snapshot, &auth_store);
+            match serde_json::to_value(&server) {
+                Ok(val) => Response::json(200, &serde_json::json!({ "server": val })),
+                Err(e) => json_error(500, format!("failed to serialize MCP server: {e}")),
+            }
+        }
+        Err(err) => mcp_error_response(surface, err),
+    }
+}
+
+fn handle_mcp_remove_server(surface: &Surface, name: &str) -> Response {
+    if let Some(existing) = surface.mcp.get_server(name) {
+        if existing.source == crate::mcp::ServerSource::Project {
+            return json_error(
+                400,
+                format!(
+                    "MCP server '{name}' is defined in project .mcp.json and cannot be removed here"
+                ),
+            );
+        }
+    }
+    match surface.mcp.remove_server(name) {
+        Ok(()) => Response::json(200, &serde_json::json!({ "removed": name })),
+        Err(err) => mcp_error_response(surface, err),
+    }
+}
+
+fn handle_mcp_toggle_server(surface: &Surface, name: &str, req: &Request) -> Response {
+    let obj = match parse_json_object(&req.body) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let Some(enabled) = obj.get("enabled").and_then(|v| v.as_bool()) else {
+        return json_error(400, "missing or invalid boolean field enabled");
+    };
+    match surface.mcp.set_enabled(name, enabled) {
+        Ok(snapshot) => {
+            let auth_store = crate::mcp::oauth::McpAuthStore::load(surface.mcp.auth_store_path())
+                .unwrap_or_default();
+            let server = mcp_server_to_api(surface, snapshot, &auth_store);
+            match serde_json::to_value(&server) {
+                Ok(val) => Response::json(200, &serde_json::json!({ "server": val })),
+                Err(e) => json_error(500, format!("failed to serialize MCP server: {e}")),
+            }
+        }
+        Err(err) => mcp_error_response(surface, err),
+    }
+}
+
+fn handle_mcp_approval_server(surface: &Surface, name: &str, req: &Request) -> Response {
+    let obj = match parse_json_object(&req.body) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let Some(raw_approval) = obj.get("approval").and_then(|v| v.as_str()) else {
+        return json_error(400, "missing or invalid string field approval");
+    };
+    let policy = match parse_approval_policy(raw_approval) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    match surface.mcp.set_approval_policy(name, policy) {
+        Ok(snapshot) => {
+            let auth_store = crate::mcp::oauth::McpAuthStore::load(surface.mcp.auth_store_path())
+                .unwrap_or_default();
+            let server = mcp_server_to_api(surface, snapshot, &auth_store);
+            match serde_json::to_value(&server) {
+                Ok(val) => Response::json(200, &serde_json::json!({ "server": val })),
+                Err(e) => json_error(500, format!("failed to serialize MCP server: {e}")),
+            }
+        }
+        Err(err) => mcp_error_response(surface, err),
+    }
+}
+
+fn handle_mcp_trust_server(surface: &Surface, name: &str) -> Response {
+    match surface.mcp.trust_project_server(name) {
+        Ok(snapshot) => {
+            let auth_store = crate::mcp::oauth::McpAuthStore::load(surface.mcp.auth_store_path())
+                .unwrap_or_default();
+            let server = mcp_server_to_api(surface, snapshot, &auth_store);
+            match serde_json::to_value(&server) {
+                Ok(val) => Response::json(200, &serde_json::json!({ "server": val })),
+                Err(e) => json_error(500, format!("failed to serialize MCP server: {e}")),
+            }
+        }
+        Err(err) => mcp_error_response(surface, err),
+    }
+}
+
+fn handle_mcp_reconnect_server(surface: &Surface, name: &str) -> Response {
+    match surface.mcp.reconnect_server(name) {
+        Ok(snapshot) => {
+            let auth_store = crate::mcp::oauth::McpAuthStore::load(surface.mcp.auth_store_path())
+                .unwrap_or_default();
+            let server = mcp_server_to_api(surface, snapshot, &auth_store);
+            match serde_json::to_value(&server) {
+                Ok(val) => Response::json(200, &serde_json::json!({ "server": val })),
+                Err(e) => json_error(500, format!("failed to serialize MCP server: {e}")),
+            }
+        }
+        Err(err) => mcp_error_response(surface, err),
+    }
+}
+
+fn handle_mcp_auth_server(surface: &Surface, name: &str) -> Response {
+    match surface.mcp.start_oauth(name) {
+        Ok(authorize_url) => {
+            let auth_store = crate::mcp::oauth::McpAuthStore::load(surface.mcp.auth_store_path())
+                .unwrap_or_default();
+            let server = surface
+                .mcp
+                .get_server(name)
+                .map(|snap| mcp_server_to_api(surface, snap, &auth_store));
+            let server_val = match server {
+                Some(s) => match serde_json::to_value(&s) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return json_error(500, format!("failed to serialize MCP server: {e}"))
+                    }
+                },
+                None => serde_json::Value::Null,
+            };
+            Response::json(
+                200,
+                &serde_json::json!({
+                    "authorize_url": authorize_url,
+                    "server": server_val,
+                }),
+            )
+        }
+        Err(err) => mcp_error_response(surface, err),
+    }
+}
+
+fn handle_mcp_logout_server(surface: &Surface, name: &str) -> Response {
+    match surface.mcp.logout_server(name) {
+        Ok(snapshot) => {
+            let auth_store = crate::mcp::oauth::McpAuthStore::load(surface.mcp.auth_store_path())
+                .unwrap_or_default();
+            let server = mcp_server_to_api(surface, snapshot, &auth_store);
+            match serde_json::to_value(&server) {
+                Ok(val) => Response::json(200, &serde_json::json!({ "server": val })),
+                Err(e) => json_error(500, format!("failed to serialize MCP server: {e}")),
+            }
+        }
+        Err(err) => mcp_error_response(surface, err),
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ApiGetHandler {
     Session,
@@ -1260,7 +1639,10 @@ const API_GET_ROUTES: &[(&str, ApiGetHandler)] = &[
 ];
 
 pub fn authenticated_api_get_routes() -> Vec<&'static str> {
-    API_GET_ROUTES.iter().map(|(pattern, _)| *pattern).collect()
+    let mut routes: Vec<&'static str> =
+        API_GET_ROUTES.iter().map(|(pattern, _)| *pattern).collect();
+    routes.push("/api/mcp/servers");
+    routes
 }
 
 fn match_api_get_route<'a>(pattern: &str, path: &'a str) -> Option<Option<&'a str>> {
@@ -1324,7 +1706,7 @@ fn route_inner(
 
     let is_health_get = req.path == "/api/health" && req.method == "GET";
     let is_open_post = req.path == "/api/open" && req.method == "POST";
-    if (req.path.starts_with("/api/") || req.method == "POST")
+    if (req.path.starts_with("/api/") || req.method == "POST" || req.method == "DELETE")
         && !is_health_get
         && !is_open_post
         && !has_valid_token(surface, req)
@@ -1464,7 +1846,37 @@ fn route_inner(
             }
             handle_runs_changed(surface)
         }
+        "/api/mcp/servers" => match req.method.as_str() {
+            "GET" => handle_mcp_list_servers(surface),
+            "POST" => handle_mcp_add_server(surface, req),
+            _ => method_not_allowed(req),
+        },
         path => {
+            if let Some(rest) = path.strip_prefix("/api/mcp/servers/") {
+                if !rest.is_empty() && !rest.contains('/') {
+                    if req.method != "DELETE" {
+                        return method_not_allowed(req);
+                    }
+                    return handle_mcp_remove_server(surface, rest);
+                }
+                if let Some((name, action)) = rest.split_once('/') {
+                    if !name.is_empty() && !action.contains('/') {
+                        if req.method != "POST" {
+                            return method_not_allowed(req);
+                        }
+                        return match action {
+                            "remove" => handle_mcp_remove_server(surface, name),
+                            "toggle" => handle_mcp_toggle_server(surface, name, req),
+                            "approval" => handle_mcp_approval_server(surface, name, req),
+                            "trust" => handle_mcp_trust_server(surface, name),
+                            "reconnect" => handle_mcp_reconnect_server(surface, name),
+                            "auth" => handle_mcp_auth_server(surface, name),
+                            "logout" => handle_mcp_logout_server(surface, name),
+                            _ => json_error(404, "not found"),
+                        };
+                    }
+                }
+            }
             if let Some(id) = path.strip_prefix("/api/session/attachments/") {
                 if !id.is_empty() && !id.contains('/') {
                     if req.method != "GET" {

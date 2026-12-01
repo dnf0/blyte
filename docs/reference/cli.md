@@ -459,6 +459,88 @@ Options:
 
 Sends an authenticated `POST /api/stop` request to the target running surface (the current folder's running surface when `[NAME]` is omitted, the named or ID surface, or every running surface with `--all`), waits for it to shut down cleanly and remove its registry entry, and reports what was stopped. Returns HTTP 409 Conflict (and exits non-zero) if a model turn is in progress unless `--force` is passed. Exits non-zero with an error when no matching running surface is found.
 
+## blyte mcp
+
+```text
+Manage Model Context Protocol (MCP) server configurations
+
+Usage: blyte mcp <COMMAND>
+
+Commands:
+  list    List configured MCP servers
+  add     Add an MCP server to user configuration
+  remove  Remove an MCP server from user configuration
+  auth    Authenticate with a remote HTTP MCP server using OAuth 2.1 PKCE
+  logout  Clear stored OAuth credentials for an MCP server
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+### Subcommands
+
+- `blyte mcp list [--json]` — lists every configured MCP server from `~/.config/blyte/mcp.json` and the current repository's `.mcp.json` (showing transport/target, source, enabled/trusted status, and approval mode). Secrets are never printed.
+- `blyte mcp add <NAME> <URL_OR_COMMAND> [--transport <http|stdio>] [--header KEY=VAL]... [--env KEY=VAL]... [--approval <read_only|auto|ask>] [--replace] [-- <ARGS>...]` — adds a server to `~/.config/blyte/mcp.json`. Transport is inferred (`http://` or `https://` for Streamable HTTP, otherwise stdio) when `--transport` is omitted.
+- `blyte mcp remove <NAME>` — removes a user-level server from `~/.config/blyte/mcp.json`.
+- `blyte mcp auth <NAME> [--no-open]` — runs an OAuth 2.1 PKCE browser flow against a remote HTTP MCP server using a loopback redirect listener, saves the resulting tokens in `~/.config/blyte/mcp-auth.json`, and verifies the connection. Pass `--no-open` to print the authorization URL instead of opening a browser window.
+- `blyte mcp logout <NAME>` — removes stored OAuth tokens for `<NAME>` from `~/.config/blyte/mcp-auth.json`.
+
+### Configuration files
+
+User-level servers live in `$XDG_CONFIG_HOME/blyte/mcp.json` (default `~/.config/blyte/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "notion": {
+      "url": "https://mcp.notion.com/mcp",
+      "approval": "read_only"
+    },
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+      "approval": "read_only"
+    }
+  }
+}
+```
+
+Repositories can also ship a project-level `.mcp.json` using the same schema. Project-level servers start untrusted and are never spawned or connected until you explicitly trust them (via the web surface's **Trust & Connect** action); trust approvals are recorded in `~/.config/blyte/mcp-trust.json` keyed by repository path and server definition fingerprint, so modifying `.mcp.json` requires re-approval.
+
+### OAuth 2.1 examples (Notion and Slack)
+
+```bash
+blyte mcp add notion https://mcp.notion.com/mcp
+blyte mcp auth notion
+
+blyte mcp add slack https://mcp.slack.com/mcp
+blyte mcp auth slack
+```
+
+When the remote server advertises OAuth 2.1 Protected Resource Metadata (`RFC 9728`) and Authorization Server Metadata (`RFC 8414`), `blyte mcp auth` performs Dynamic Client Registration if needed, opens the PKCE authorization URL in your browser, exchanges the callback code on a local loopback port, and stores the access/refresh tokens in `~/.config/blyte/mcp-auth.json`.
+
+### Approval modes
+
+Every MCP server has an `approval` policy controlling how the conversation model may invoke its tools:
+
+| mode | behavior |
+|---|---|
+| `read_only` (default) | Tools whose MCP annotations mark them `readOnlyHint: true` (and non-destructive) run automatically; mutating or unannotated tools require approval. |
+| `auto` | All tools exposed by the server run without per-call approval. |
+| `ask` | Every tool call on the server requires explicit approval. |
+
+### Web surface Integrations panel
+
+Running surfaces expose an **Integrations** button in the top bar displaying the number of connected MCP servers (and an attention dot when an enabled integration needs OAuth, is untrusted, or has an error). Clicking **Integrations** opens a drawer where you can:
+
+- use one-click **Notion** (`https://mcp.notion.com/mcp`) and **Slack** (`https://mcp.slack.com/mcp`) quick-add presets to configure the server and open its OAuth 2.1 authorization page in a browser tab;
+- view every user and project integration's status (`connected`, `needs auth`, `authorizing…`, `disabled`, `untrusted`, `error`), toggle servers on or off, change their approval mode (`read_only`, `auto`, `ask`), and inspect discovered tools (with `read-only` vs. `approval required` badges);
+- run contextual actions (**Connect / Re-auth**, **Trust & Connect** for untrusted `.mcp.json` servers, **Reconnect**, **Sign out**, and **Remove** for user servers);
+- add custom Remote HTTP or Local stdio integrations directly from the drawer.
+
+While the drawer is open or an OAuth flow is in progress, the panel refreshes automatically so completing browser sign-in updates the server to `connected` and populates its tool list without reloading the page.
+
 ## Environment
 
 | variable | meaning |

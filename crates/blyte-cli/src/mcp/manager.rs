@@ -207,6 +207,44 @@ impl McpManager {
         &self.trust_store_path
     }
 
+    pub fn redact_text(&self, text: &str, root: &Path) -> String {
+        let mut redacted = apply_all_redactors(text, root, &self.auth_store_path);
+        let mut extra_pairs = Vec::new();
+        if let Ok(guard) = self.state.lock() {
+            let lookup = self.resolve_env_lookup().ok();
+            for (name, srv) in &guard.servers {
+                for (k, v) in &srv.configured.config.headers {
+                    if !v.is_empty() {
+                        extra_pairs.push((format!("MCP_HEADER_{name}_{k}"), v.clone()));
+                    }
+                    if let Some(ref env_lookup) = lookup {
+                        if let Ok(expanded) = crate::mcp::config::expand_env_vars(v, env_lookup) {
+                            if !expanded.is_empty() {
+                                extra_pairs.push((format!("MCP_HEADER_EXP_{name}_{k}"), expanded));
+                            }
+                        }
+                    }
+                }
+                for (k, v) in &srv.configured.config.env {
+                    if !v.is_empty() {
+                        extra_pairs.push((format!("MCP_ENV_{name}_{k}"), v.clone()));
+                    }
+                    if let Some(ref env_lookup) = lookup {
+                        if let Ok(expanded) = crate::mcp::config::expand_env_vars(v, env_lookup) {
+                            if !expanded.is_empty() {
+                                extra_pairs.push((format!("MCP_ENV_EXP_{name}_{k}"), expanded));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !extra_pairs.is_empty() {
+            redacted = Redactor::from_pairs(extra_pairs).apply(&redacted);
+        }
+        redacted
+    }
+
     pub fn connect_all_in_background(self: &Arc<Self>) {
         let names: Vec<String> = {
             let guard = self.lock_state().unwrap_or_else(|e| panic!("{e}"));

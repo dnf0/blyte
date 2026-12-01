@@ -5960,3 +5960,503 @@ const assert = require("assert");
 "#;
     run_surface_script(harness);
 }
+
+#[test]
+fn integrations_panel_topbar_badge_rows_tools_connect_and_trust() {
+    let harness = r#"
+(async () => {
+  const assert = require("assert");
+
+  function makeNode(tag) {
+    const listeners = {};
+    const attrs = {};
+    const node = {
+      tagName: String(tag || "DIV").toUpperCase(),
+      type: "",
+      className: "",
+      textContent: "",
+      value: "",
+      checked: false,
+      disabled: false,
+      hidden: false,
+      open: false,
+      style: {},
+      dataset: {},
+      children: [],
+      attributes: attrs,
+      classList: {
+        _set: new Set(),
+        add(c) { this._set.add(c); node.className = Array.from(this._set).join(" "); },
+        remove(c) { this._set.delete(c); node.className = Array.from(this._set).join(" "); },
+        toggle(c, force) {
+          const on = force === undefined ? !this._set.has(c) : !!force;
+          if (on) this._set.add(c); else this._set.delete(c);
+          node.className = Array.from(this._set).join(" ");
+          return on;
+        },
+        contains(c) { return this._set.has(c); },
+      },
+      appendChild(child) { this.children.push(child); return child; },
+      replaceChildren(...items) { this.children = items.slice(); },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+      addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+      async trigger(ev, eventObj) {
+        const evt = Object.assign({
+          preventDefault() {},
+          stopPropagation() {},
+          target: node,
+        }, eventObj || {});
+        for (const fn of (listeners[ev] || [])) {
+          await fn(evt);
+        }
+        await new Promise(r => setTimeout(r, 0));
+      },
+      focus() {},
+    };
+    return node;
+  }
+
+  const elements = {};
+  function getEl(id) {
+    if (!elements[id]) {
+      elements[id] = makeNode("div");
+      elements[id].id = id;
+    }
+    return elements[id];
+  }
+
+  getEl("integrations-panel").hidden = true;
+  getEl("integrations-backdrop").hidden = true;
+  getEl("integrations-alert-dot").hidden = true;
+  getEl("integrations-error").hidden = true;
+  getEl("mcp-add-http-fields").hidden = false;
+  getEl("mcp-add-stdio-fields").hidden = true;
+
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    createElement(tag) { return makeNode(tag); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+  const openedUrls = [];
+  global.window = {
+    open(url, target, features) {
+      openedUrls.push({ url, target, features });
+      return {};
+    },
+    addEventListener() {},
+  };
+
+  let serversState = [
+    {
+      name: "github",
+      transport: "http",
+      target: "https://mcp.github.example/mcp",
+      source: "user",
+      trusted: true,
+      enabled: true,
+      approval: "read_only",
+      status: "connected",
+      last_error: null,
+      has_oauth_tokens: true,
+      tools: [
+        { name: "list_issues", description: "List repository issues", read_only: true },
+        { name: "create_issue", description: "Create a new issue", read_only: false },
+      ],
+    },
+    {
+      name: "notion",
+      transport: "http",
+      target: "https://mcp.notion.com/mcp",
+      source: "user",
+      trusted: true,
+      enabled: true,
+      approval: "read_only",
+      status: "needs_auth",
+      last_error: "OAuth authentication required",
+      has_oauth_tokens: false,
+      tools: [],
+    },
+    {
+      name: "repo_db",
+      transport: "stdio",
+      target: "npx -y @example/db-mcp",
+      source: "project",
+      trusted: false,
+      enabled: true,
+      approval: "ask",
+      status: "untrusted_project",
+      last_error: null,
+      has_oauth_tokens: false,
+      tools: [],
+    },
+  ];
+
+  const calls = [];
+  global.fetch = async (url, opts) => {
+    calls.push({ url, opts: opts || {} });
+    if (url === "/api/mcp/servers" && (!opts || !opts.method || opts.method === "GET")) {
+      return { ok: true, status: 200, async json() { return { servers: serversState }; } };
+    }
+    if (url === "/api/mcp/servers/notion/auth" && opts.method === "POST") {
+      serversState[1] = Object.assign({}, serversState[1], { status: "auth_in_progress", last_error: null });
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            authorize_url: "https://auth.notion.example/authorize?state=xyz",
+            server: serversState[1],
+          };
+        },
+      };
+    }
+    if (url === "/api/mcp/servers/repo_db/trust" && opts.method === "POST") {
+      serversState[2] = Object.assign({}, serversState[2], {
+        trusted: true,
+        status: "connected",
+        tools: [{ name: "query_ro", description: "Run read-only SQL", read_only: true }],
+      });
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { server: serversState[2] }; },
+      };
+    }
+    throw new Error("unexpected fetch: " + url);
+  };
+
+  function collectAll(node, pred, out) {
+    out = out || [];
+    if (!node) return out;
+    if (pred(node)) out.push(node);
+    for (const c of (node.children || [])) collectAll(c, pred, out);
+    return out;
+  }
+
+  function textOf(node) {
+    if (!node) return "";
+    let s = node.textContent || "";
+    for (const c of (node.children || [])) s += " " + textOf(c);
+    return s;
+  }
+
+  surfaceToken = "tok-mcp-ui";
+  pollingStopped = false;
+  bindIntegrationsEvents();
+
+  await fetchMcpServers();
+  assert.strictEqual(getEl("integrations-badge").textContent, "1");
+  assert.strictEqual(getEl("integrations-alert-dot").hidden, false);
+  assert.strictEqual(getEl("integrations-panel").hidden, true);
+
+  await getEl("integrations-btn").trigger("click");
+  assert.strictEqual(getEl("integrations-panel").hidden, false);
+  assert.strictEqual(getEl("integrations-btn").getAttribute("aria-expanded"), "true");
+
+  const rows = collectAll(getEl("integrations-list"), n => typeof n.className === "string" && n.className.includes("mcp-server-card"));
+  assert.strictEqual(rows.length, 3);
+
+  const githubToolsToggle = collectAll(rows[0], n => typeof n.className === "string" && n.className.includes("mcp-tools-toggle"))[0];
+  assert.ok(githubToolsToggle, "github row must render Tools toggle");
+  assert.strictEqual(githubToolsToggle.textContent, "Tools (2)");
+  await githubToolsToggle.trigger("click");
+
+  const expandedRows = collectAll(getEl("integrations-list"), n => typeof n.className === "string" && n.className.includes("mcp-server-card"));
+  const githubToolsList = collectAll(expandedRows[0], n => typeof n.className === "string" && n.className.includes("mcp-tools-list"))[0];
+  assert.strictEqual(githubToolsList.hidden, false);
+  const githubText = textOf(expandedRows[0]);
+  assert.ok(githubText.includes("github"));
+  assert.ok(githubText.includes("connected"));
+  assert.ok(githubText.includes("Tools (2)"));
+  assert.ok(githubText.includes("list_issues"));
+  assert.ok(githubText.includes("List repository issues"));
+  assert.ok(githubText.includes("read-only"));
+  assert.ok(githubText.includes("create_issue"));
+  assert.ok(githubText.includes("approval required"));
+
+  const githubCheckboxes = collectAll(expandedRows[0], n => n.tagName === "INPUT" && n.type === "checkbox");
+  assert.strictEqual(githubCheckboxes.length, 1);
+  assert.strictEqual(githubCheckboxes[0].checked, true);
+  const githubSelects = collectAll(expandedRows[0], n => n.tagName === "SELECT");
+  assert.strictEqual(githubSelects.length, 1);
+  assert.strictEqual(githubSelects[0].value, "read_only");
+
+  const notionButtons = collectAll(expandedRows[1], n => n.tagName === "BUTTON");
+  const connectBtn = notionButtons.find(b => b.textContent === "Connect");
+  assert.ok(connectBtn, "needs_auth server must render a Connect button");
+
+  const trustButtons = collectAll(expandedRows[2], n => n.tagName === "BUTTON");
+  const trustBtn = trustButtons.find(b => b.textContent === "Trust & Connect");
+  assert.ok(trustBtn, "untrusted_project server must render a Trust & Connect button");
+  assert.ok(!trustButtons.some(b => b.textContent === "Remove"), "project server must not render Remove");
+
+  await connectBtn.trigger("click");
+  const authCall = calls.find(c => c.url === "/api/mcp/servers/notion/auth");
+  assert.ok(authCall, "clicking Connect must call /api/mcp/servers/notion/auth");
+  assert.strictEqual(authCall.opts.headers["X-Blyte-Token"], "tok-mcp-ui");
+  assert.strictEqual(openedUrls.length, 1);
+  assert.strictEqual(openedUrls[0].url, "https://auth.notion.example/authorize?state=xyz");
+  assert.ok(mcpPollTimer !== null, "auth_in_progress must keep auto-refresh polling active");
+
+  const updatedRows = collectAll(getEl("integrations-list"), n => typeof n.className === "string" && n.className.includes("mcp-server-card"));
+  const updatedTrustBtn = collectAll(updatedRows[2], n => n.tagName === "BUTTON").find(b => b.textContent === "Trust & Connect");
+  await updatedTrustBtn.trigger("click");
+  const trustCall = calls.find(c => c.url === "/api/mcp/servers/repo_db/trust");
+  assert.ok(trustCall, "clicking Trust & Connect must call /api/mcp/servers/repo_db/trust");
+  assert.strictEqual(trustCall.opts.headers["X-Blyte-Token"], "tok-mcp-ui");
+  assert.strictEqual(getEl("integrations-badge").textContent, "2");
+
+  closeMcpPanel();
+  stopAllPolling();
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+    run_surface_script(harness);
+}
+
+#[test]
+fn integrations_panel_presets_toggle_approval_and_custom_add_call_authenticated_endpoints() {
+    let harness = r#"
+(async () => {
+  const assert = require("assert");
+
+  function makeNode(tag) {
+    const listeners = {};
+    const attrs = {};
+    const node = {
+      tagName: String(tag || "DIV").toUpperCase(),
+      type: "",
+      className: "",
+      textContent: "",
+      value: "",
+      checked: false,
+      disabled: false,
+      hidden: false,
+      open: false,
+      style: {},
+      dataset: {},
+      children: [],
+      attributes: attrs,
+      classList: {
+        _set: new Set(),
+        add(c) { this._set.add(c); node.className = Array.from(this._set).join(" "); },
+        remove(c) { this._set.delete(c); node.className = Array.from(this._set).join(" "); },
+        toggle(c, force) {
+          const on = force === undefined ? !this._set.has(c) : !!force;
+          if (on) this._set.add(c); else this._set.delete(c);
+          node.className = Array.from(this._set).join(" ");
+          return on;
+        },
+        contains(c) { return this._set.has(c); },
+      },
+      appendChild(child) { this.children.push(child); return child; },
+      replaceChildren(...items) { this.children = items.slice(); },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+      addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+      async trigger(ev, eventObj) {
+        const evt = Object.assign({
+          preventDefault() {},
+          stopPropagation() {},
+          target: node,
+        }, eventObj || {});
+        for (const fn of (listeners[ev] || [])) {
+          await fn(evt);
+        }
+        await new Promise(r => setTimeout(r, 0));
+      },
+      focus() {},
+    };
+    return node;
+  }
+
+  const elements = {};
+  function getEl(id) {
+    if (!elements[id]) {
+      elements[id] = makeNode("div");
+      elements[id].id = id;
+    }
+    return elements[id];
+  }
+
+  getEl("integrations-panel").hidden = false;
+  getEl("integrations-backdrop").hidden = false;
+  getEl("integrations-alert-dot").hidden = true;
+  getEl("integrations-error").hidden = true;
+  getEl("mcp-add-transport").value = "http";
+  getEl("mcp-add-approval").value = "read_only";
+  getEl("mcp-add-http-fields").hidden = false;
+  getEl("mcp-add-stdio-fields").hidden = true;
+
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    createElement(tag) { return makeNode(tag); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+  const openedUrls = [];
+  global.window = {
+    open(url) { openedUrls.push(url); return {}; },
+    addEventListener() {},
+  };
+
+  let servers = [];
+  const calls = [];
+  global.fetch = async (url, opts) => {
+    opts = opts || {};
+    const method = opts.method || "GET";
+    const parsedBody = opts.body ? JSON.parse(opts.body) : null;
+    calls.push({ url, method, headers: opts.headers || {}, body: parsedBody });
+
+    if (url === "/api/mcp/servers" && method === "GET") {
+      return { ok: true, status: 200, async json() { return { servers }; } };
+    }
+    if (url === "/api/mcp/servers" && method === "POST") {
+      const isPreset = parsedBody.name === "notion" || parsedBody.name === "slack";
+      const entry = {
+        name: parsedBody.name,
+        transport: parsedBody.url ? "http" : "stdio",
+        target: parsedBody.url || [parsedBody.command].concat(parsedBody.args || []).join(" "),
+        source: "user",
+        trusted: true,
+        enabled: true,
+        approval: parsedBody.approval || "read_only",
+        status: isPreset ? "needs_auth" : "connected",
+        last_error: null,
+        has_oauth_tokens: false,
+        tools: isPreset ? [] : [{ name: "ping", description: "Ping tool", read_only: true }],
+      };
+      servers = servers.filter(s => s.name !== entry.name).concat([entry]);
+      return { ok: true, status: 200, async json() { return { server: entry }; } };
+    }
+    const authMatch = url.match(/^\/api\/mcp\/servers\/([^/]+)\/auth$/);
+    if (authMatch && method === "POST") {
+      const name = decodeURIComponent(authMatch[1]);
+      servers = servers.map(s => s.name === name ? Object.assign({}, s, { status: "auth_in_progress" }) : s);
+      const updated = servers.find(s => s.name === name);
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            authorize_url: "https://oauth.example/" + name + "/authorize",
+            server: updated,
+          };
+        },
+      };
+    }
+    const toggleMatch = url.match(/^\/api\/mcp\/servers\/([^/]+)\/toggle$/);
+    if (toggleMatch && method === "POST") {
+      const name = decodeURIComponent(toggleMatch[1]);
+      servers = servers.map(s => s.name === name ? Object.assign({}, s, {
+        enabled: parsedBody.enabled,
+        status: parsedBody.enabled ? "connected" : "disabled",
+      }) : s);
+      const updated = servers.find(s => s.name === name);
+      return { ok: true, status: 200, async json() { return { server: updated }; } };
+    }
+    const approvalMatch = url.match(/^\/api\/mcp\/servers\/([^/]+)\/approval$/);
+    if (approvalMatch && method === "POST") {
+      const name = decodeURIComponent(approvalMatch[1]);
+      servers = servers.map(s => s.name === name ? Object.assign({}, s, { approval: parsedBody.approval }) : s);
+      const updated = servers.find(s => s.name === name);
+      return { ok: true, status: 200, async json() { return { server: updated }; } };
+    }
+    throw new Error("unexpected fetch: " + method + " " + url);
+  };
+
+  function collectAll(node, pred, out) {
+    out = out || [];
+    if (!node) return out;
+    if (pred(node)) out.push(node);
+    for (const c of (node.children || [])) collectAll(c, pred, out);
+    return out;
+  }
+
+  surfaceToken = "tok-presets";
+  pollingStopped = false;
+  mcpPanelOpen = true;
+  bindIntegrationsEvents();
+
+  await getEl("mcp-preset-notion").trigger("click");
+  assert.ok(calls.some(c => c.url === "/api/mcp/servers" && c.method === "POST" && c.body.name === "notion" && c.body.url === "https://mcp.notion.com/mcp" && c.headers["X-Blyte-Token"] === "tok-presets"));
+  assert.ok(calls.some(c => c.url === "/api/mcp/servers/notion/auth" && c.method === "POST" && c.headers["X-Blyte-Token"] === "tok-presets"));
+  assert.ok(openedUrls.includes("https://oauth.example/notion/authorize"));
+
+  await getEl("mcp-preset-slack").trigger("click");
+  assert.ok(calls.some(c => c.url === "/api/mcp/servers" && c.method === "POST" && c.body.name === "slack" && c.body.url === "https://mcp.slack.com/mcp" && c.headers["X-Blyte-Token"] === "tok-presets"));
+  assert.ok(calls.some(c => c.url === "/api/mcp/servers/slack/auth" && c.method === "POST" && c.headers["X-Blyte-Token"] === "tok-presets"));
+  assert.ok(openedUrls.includes("https://oauth.example/slack/authorize"));
+
+  getEl("mcp-add-name").value = "custom_http";
+  getEl("mcp-add-transport").value = "http";
+  getEl("mcp-add-url").value = "https://mcp.custom.example/mcp";
+  getEl("mcp-add-headers").value = "X-Api-Key: secret-123";
+  getEl("mcp-add-approval").value = "ask";
+  await getEl("mcp-add-form").trigger("submit");
+
+  const addHttpCall = calls.find(c => c.url === "/api/mcp/servers" && c.method === "POST" && c.body.name === "custom_http");
+  assert.ok(addHttpCall, "submitting custom HTTP form must POST /api/mcp/servers");
+  assert.strictEqual(addHttpCall.headers["X-Blyte-Token"], "tok-presets");
+  assert.strictEqual(addHttpCall.body.url, "https://mcp.custom.example/mcp");
+  assert.deepStrictEqual(addHttpCall.body.headers, { "X-Api-Key": "secret-123" });
+  assert.strictEqual(addHttpCall.body.approval, "ask");
+  assert.strictEqual(getEl("integrations-badge").textContent, "1");
+
+  getEl("mcp-add-name").value = "local_cli";
+  getEl("mcp-add-transport").value = "stdio";
+  await getEl("mcp-add-transport").trigger("change");
+  assert.strictEqual(getEl("mcp-add-http-fields").hidden, true);
+  assert.strictEqual(getEl("mcp-add-stdio-fields").hidden, false);
+  getEl("mcp-add-command").value = "npx";
+  getEl("mcp-add-args").value = "-y @example/server";
+  getEl("mcp-add-approval").value = "read_only";
+  await getEl("mcp-add-form").trigger("submit");
+
+  const addStdioCall = calls.find(c => c.url === "/api/mcp/servers" && c.method === "POST" && c.body.name === "local_cli");
+  assert.ok(addStdioCall, "submitting custom stdio form must POST /api/mcp/servers");
+  assert.strictEqual(addStdioCall.body.command, "npx");
+  assert.deepStrictEqual(addStdioCall.body.args, ["-y", "@example/server"]);
+  assert.strictEqual(getEl("integrations-badge").textContent, "2");
+
+  const rows = collectAll(getEl("integrations-list"), n => typeof n.className === "string" && n.className.includes("mcp-server-card"));
+  const customRow = rows.find(r => r.children.length > 0 && collectAll(r, n => n.textContent === "custom_http").length > 0);
+  assert.ok(customRow, "custom_http row must be rendered");
+
+  const toggleInput = collectAll(customRow, n => n.tagName === "INPUT" && n.type === "checkbox")[0];
+  toggleInput.checked = false;
+  await toggleInput.trigger("change");
+  const toggleCall = calls.find(c => c.url === "/api/mcp/servers/custom_http/toggle");
+  assert.ok(toggleCall, "toggling checkbox must POST /api/mcp/servers/custom_http/toggle");
+  assert.strictEqual(toggleCall.headers["X-Blyte-Token"], "tok-presets");
+  assert.deepStrictEqual(toggleCall.body, { enabled: false });
+  assert.strictEqual(getEl("integrations-badge").textContent, "1");
+
+  const refreshedRows = collectAll(getEl("integrations-list"), n => typeof n.className === "string" && n.className.includes("mcp-server-card"));
+  const refreshedCustomRow = refreshedRows.find(r => collectAll(r, n => n.textContent === "custom_http").length > 0);
+  const approvalSelect = collectAll(refreshedCustomRow, n => n.tagName === "SELECT")[0];
+  approvalSelect.value = "auto";
+  await approvalSelect.trigger("change");
+  const approvalCall = calls.find(c => c.url === "/api/mcp/servers/custom_http/approval");
+  assert.ok(approvalCall, "changing approval selector must POST /api/mcp/servers/custom_http/approval");
+  assert.strictEqual(approvalCall.headers["X-Blyte-Token"], "tok-presets");
+  assert.deepStrictEqual(approvalCall.body, { approval: "auto" });
+
+  stopAllPolling();
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+    run_surface_script(harness);
+}
