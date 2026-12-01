@@ -341,6 +341,7 @@ fn post_api_stop_refuses_active_turn_with_409_and_accepts_force() {
 
     let runtime = SurfaceRuntimeInfo::from_binary("0.83.1", &fake_bin, "boot-stop-1").unwrap();
     let session = Session::start(Box::new(runner), "m1".to_string());
+    let mcp = Arc::new(blyte_cli::mcp::McpManager::empty_in(&repo));
     let surface = Surface {
         surface_id: "s00000000000000d1".to_string(),
         surface_name: "stop-test".to_string(),
@@ -356,6 +357,7 @@ fn post_api_stop_refuses_active_turn_with_409_and_accepts_force() {
         open_codes: OpenCodes::new(),
         requests: Arc::new(blyte_cli::requests::RequestsState::new()),
         publisher: Arc::new(blyte_cli::requests::RealPublisher),
+        mcp,
         reconcile_lock: Mutex::new(()),
         reconcile_requested: AtomicBool::new(false),
     };

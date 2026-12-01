@@ -61,6 +61,7 @@ fn make_surface_with_runner(
     runner: Box<dyn PromptRunner>,
 ) -> Surface {
     let session = Session::start(runner, "m1".to_string());
+    let mcp = Arc::new(blyte_cli::mcp::McpManager::empty_in(&root));
     Surface {
         surface_id: "s00000000000000c1".to_string(),
         surface_name: "reload-test".to_string(),
@@ -76,6 +77,7 @@ fn make_surface_with_runner(
         open_codes: OpenCodes::new(),
         requests: Arc::new(blyte_cli::requests::RequestsState::new()),
         publisher: Arc::new(blyte_cli::requests::RealPublisher),
+        mcp,
         reconcile_lock: Mutex::new(()),
         reconcile_requested: AtomicBool::new(false),
     }

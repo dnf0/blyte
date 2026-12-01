@@ -152,6 +152,7 @@ fn write_token(id: &str, token: &str) {
 
 fn make_surface(id: &str, name: &str, root: PathBuf) -> Surface {
     let session = Session::start(Box::new(NoopRunner), "gemini-4-neon".to_string());
+    let mcp = Arc::new(blyte_cli::mcp::McpManager::empty_in(&root));
     Surface {
         surface_id: id.to_string(),
         surface_name: name.to_string(),
@@ -167,6 +168,7 @@ fn make_surface(id: &str, name: &str, root: PathBuf) -> Surface {
         open_codes: blyte_cli::serve::OpenCodes::new(),
         requests: Arc::new(blyte_cli::requests::RequestsState::new()),
         publisher: Arc::new(blyte_cli::requests::RealPublisher),
+        mcp,
         reconcile_lock: Mutex::new(()),
         reconcile_requested: AtomicBool::new(false),
     }

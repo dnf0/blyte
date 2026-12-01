@@ -725,6 +725,7 @@ pub struct AgentRunner {
     repl: crate::repl::ReplSession,
     approver: Arc<dyn blyte_agent::approval::Approver>,
     conversation_store: Option<crate::conversation_store::ConversationStore>,
+    mcp: Option<Arc<crate::mcp::McpManager>>,
 }
 
 impl AgentRunner {
@@ -753,6 +754,7 @@ impl AgentRunner {
             repl,
             approver,
             conversation_store,
+            mcp: None,
         })
     }
 
@@ -761,6 +763,10 @@ impl AgentRunner {
         conversation_store: crate::conversation_store::ConversationStore,
     ) {
         self.conversation_store = Some(conversation_store);
+    }
+
+    pub fn set_mcp_manager(&mut self, mcp: Arc<crate::mcp::McpManager>) {
+        self.mcp = Some(mcp);
     }
 
     pub fn new(
@@ -853,6 +859,11 @@ impl PromptRunner for AgentRunner {
             }
             _ => {}
         };
+        let _mcp_guard = self.mcp.as_ref().map(|mcp| {
+            let prev = blyte_agent::tools::mcp_tools();
+            blyte_agent::tools::set_mcp_tools(Some(mcp.tool_access(Some(self.approver.clone()))));
+            McpToolsGuard { prev }
+        });
         let run_result = crate::task_runner::run_task_with_approver(
             &task_config,
             &mut self.repl.state,
@@ -1869,6 +1880,16 @@ impl Session {
         });
         self.guard.shared.log_cv.notify_all();
         seq
+    }
+}
+
+struct McpToolsGuard {
+    prev: Option<Arc<dyn blyte_agent::tools::McpToolAccess>>,
+}
+
+impl Drop for McpToolsGuard {
+    fn drop(&mut self) {
+        blyte_agent::tools::set_mcp_tools(self.prev.take());
     }
 }
 

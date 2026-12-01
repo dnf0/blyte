@@ -181,6 +181,14 @@ one blyte combined from this surface's own verified runs, turns started by anoth
 refused, and nothing reaches the default branch without a person merging it. Set
 `[surface] publish = "ask"` in `blyte.toml` to require explicit user approval before every publish.
 
+## MCP integrations
+
+Surfaces can connect external tools over the Model Context Protocol (stdio or Streamable HTTP with OAuth 2.1 PKCE). Three safeguards apply by default:
+
+- **Untrusted `.mcp.json` protection:** Servers defined in a repository's `.mcp.json` are never spawned or connected automatically. They load in an `untrusted_project` state and require explicit user trust (**Trust & Connect** in the web surface Integrations panel). Approvals are fingerprinted against the server definition and saved in `~/.config/blyte/mcp-trust.json`, so any change to a project server's command, arguments, environment, URL, or headers invalidates prior trust until you approve it again.
+- **Approval policies:** Every MCP server defaults to `approval = "read_only"`, which only allows tools annotated as read-only (`readOnlyHint: true` and non-destructive) to execute without asking; mutating or unannotated tools require approval. Set `approval = "ask"` to require approval for every tool call on a server, or `approval = "auto"` only for integrations you want the model to invoke freely.
+- **Secret redaction and isolation:** Configured MCP HTTP header values, stdio environment values, and stored OAuth tokens (`~/.config/blyte/mcp-auth.json`, written `0600`) are included in blyte's redaction set so they are scrubbed from tool results, logs, and outgoing model requests, and are never returned by the surface's `/api/mcp/*` HTTP endpoints.
+
 ## Containers
 
 With `--container`, commands run inside that container and the host sandbox does not apply.

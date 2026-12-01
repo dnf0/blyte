@@ -173,7 +173,7 @@ fn read_request(stream: &mut TcpStream, port: u16) -> Result<Option<Request>, Re
         }
     }
 
-    if method != "GET" && method != "POST" {
+    if method != "GET" && method != "POST" && method != "DELETE" {
         return Err(Response::text(405, "method not allowed"));
     }
 
@@ -187,7 +187,7 @@ fn read_request(stream: &mut TcpStream, port: u16) -> Result<Option<Request>, Re
         _ => return Err(Response::text(400, "duplicate Host header")),
     }
 
-    if method == "POST" {
+    if method == "POST" || method == "DELETE" {
         for origin in &origin_values {
             if !is_allowed_origin(origin, port) {
                 return Err(Response::text(403, "forbidden Origin header"));

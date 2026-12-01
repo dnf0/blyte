@@ -3222,6 +3222,470 @@
         border-bottom: 1px solid var(--color-line);
       }
     }
+
+    .integrations-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 9px;
+      border-radius: 4px;
+      border: 1px solid var(--color-line-dark);
+      background: var(--color-page);
+      color: var(--color-strong);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    .integrations-btn:hover {
+      border-color: var(--brand-rust);
+    }
+
+    .integrations-btn.is-authorizing {
+      border-color: var(--amber);
+      background: var(--amber-soft);
+    }
+
+    .integrations-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 18px;
+      padding: 0 5px;
+      border-radius: 999px;
+      background: var(--lane);
+      border: 1px solid var(--color-line);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--color-strong);
+    }
+
+    .integrations-badge.has-connected {
+      background: var(--pass-soft);
+      border-color: var(--pass);
+      color: var(--pass);
+    }
+
+    .integrations-alert-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--amber);
+      flex-shrink: 0;
+    }
+
+    .integrations-alert-dot.is-error {
+      background: var(--status-red);
+    }
+
+    .integrations-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 19, 21, 0.42);
+      z-index: 60;
+    }
+
+    .integrations-panel {
+      position: fixed;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      width: min(520px, 100vw);
+      background: var(--color-card);
+      border-left: 1px solid var(--color-line-dark);
+      box-shadow: -8px 0 28px rgba(0, 0, 0, 0.22);
+      z-index: 61;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .integrations-panel-head {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--color-line);
+      background: var(--lane);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    .integrations-panel-title-wrap {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+    }
+
+    .integrations-panel-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--color-strong);
+    }
+
+    .integrations-summary {
+      font-size: 11px;
+      color: var(--color-muted);
+    }
+
+    .integrations-panel-head-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .integrations-error {
+      margin: 10px 16px 0;
+      padding: 8px 10px;
+      border-radius: 4px;
+      background: var(--fail-soft);
+      border: 1px solid var(--status-red);
+      color: var(--status-red);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      word-break: break-word;
+    }
+
+    .integrations-panel-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px 16px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .integrations-section {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .integrations-section-head {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--color-muted);
+    }
+
+    .integrations-presets {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    .integrations-preset-btn {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 2px;
+      padding: 8px 10px;
+      text-align: left;
+    }
+
+    .preset-name {
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--color-strong);
+    }
+
+    .preset-url {
+      font-size: 11px;
+      color: var(--color-muted);
+    }
+
+    .integrations-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .integrations-empty {
+      padding: 12px;
+      border-radius: 6px;
+      border: 1px dashed var(--color-line);
+      background: var(--color-page);
+      color: var(--color-muted);
+      font-size: 12px;
+    }
+
+    .mcp-server-card {
+      padding: 10px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--color-line);
+      background: var(--color-page);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .mcp-server-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .mcp-server-id {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex-wrap: wrap;
+    }
+
+    .mcp-server-name {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--color-strong);
+    }
+
+    .mcp-source-badge {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 1px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--color-line);
+      background: var(--color-card);
+      color: var(--color-muted);
+    }
+
+    .mcp-status-pill {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 1px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--color-line);
+      background: var(--color-card);
+      color: var(--color-muted);
+    }
+
+    .mcp-status-connected {
+      background: var(--pass-soft);
+      border-color: var(--pass);
+      color: var(--pass);
+    }
+
+    .mcp-status-needs_auth,
+    .mcp-status-auth_in_progress,
+    .mcp-status-untrusted_project {
+      background: var(--amber-soft);
+      border-color: var(--amber);
+      color: var(--amber);
+    }
+
+    .mcp-status-error {
+      background: var(--fail-soft);
+      border-color: var(--fail);
+      color: var(--fail);
+    }
+
+    .mcp-toggle-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--color-muted);
+      cursor: pointer;
+    }
+
+    .mcp-server-target {
+      font-size: 11.5px;
+      color: var(--color-muted);
+      word-break: break-all;
+    }
+
+    .mcp-server-error {
+      padding: 6px 8px;
+      border-radius: 4px;
+      background: var(--fail-soft);
+      border: 1px solid var(--status-red);
+      color: var(--status-red);
+      font-size: 11px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .mcp-auth-fallback {
+      padding: 6px 8px;
+      border-radius: 4px;
+      background: var(--amber-soft);
+      border: 1px solid var(--status-amber);
+      color: var(--color-strong);
+      font-size: 11.5px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .mcp-auth-link {
+      color: var(--brand-rust);
+      font-weight: 600;
+      text-decoration: underline;
+    }
+
+    .mcp-server-controls {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .mcp-approval-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--color-muted);
+    }
+
+    .mcp-server-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .mcp-tools-toggle {
+      align-self: flex-start;
+      padding: 3px 8px;
+      border-radius: 4px;
+      border: 1px solid var(--color-line);
+      background: var(--color-card);
+      color: var(--color-text);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      cursor: pointer;
+    }
+
+    .mcp-tools-toggle:hover {
+      border-color: var(--brand-rust);
+    }
+
+    .mcp-tools-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-top: 6px;
+      border-top: 1px solid var(--color-line);
+    }
+
+    .mcp-tool-row {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      padding: 5px 7px;
+      border-radius: 4px;
+      background: var(--color-card);
+      border: 1px solid var(--color-line);
+    }
+
+    .mcp-tool-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .mcp-tool-name {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--color-strong);
+    }
+
+    .mcp-tool-badge {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      border: 1px solid var(--color-line);
+    }
+
+    .mcp-tool-readonly {
+      background: var(--pass-soft);
+      border-color: var(--pass);
+      color: var(--pass);
+    }
+
+    .mcp-tool-approval {
+      background: var(--amber-soft);
+      border-color: var(--amber);
+      color: var(--amber);
+    }
+
+    .mcp-tool-desc {
+      font-size: 11.5px;
+      color: var(--color-muted);
+    }
+
+    .mcp-add-form {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--color-line);
+      background: var(--color-page);
+    }
+
+    .mcp-form-row {
+      display: grid;
+      grid-template-columns: 1.4fr 1fr 1fr;
+      gap: 8px;
+    }
+
+    .mcp-form-group {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .mcp-field {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 0;
+    }
+
+    .mcp-field-label {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--color-muted);
+    }
+
+    .mcp-field input,
+    .mcp-field select,
+    .mcp-field textarea {
+      width: 100%;
+      padding: 5px 7px;
+      border-radius: 4px;
+      border: 1px solid var(--color-line-dark);
+      background: var(--color-card);
+      color: var(--color-strong);
+      font-size: 12px;
+    }
+
+    .mcp-field textarea {
+      font-family: var(--font-mono);
+      resize: vertical;
+    }
+
+    .mcp-form-actions {
+      display: flex;
+      justify-content: flex-end;
+    }
   </style>
 </head>
 <body>
@@ -3268,10 +3732,101 @@
           <span id="header-error" class="inline-error" hidden></span>
           <div id="wip" class="metric nums"><span class="metric-label">wip</span><span class="metric-val">0 / 3</span></div>
           <div id="waiting" class="metric nums"><span class="metric-label">waiting</span><span class="metric-val">0 / 7</span></div>
+          <button id="integrations-btn" class="integrations-btn" type="button" aria-expanded="false" aria-controls="integrations-panel">
+            <span class="integrations-btn-label">Integrations</span>
+            <span id="integrations-badge" class="integrations-badge nums">0</span>
+            <span id="integrations-alert-dot" class="integrations-alert-dot" role="img" aria-label="integration needs attention" hidden></span>
+          </button>
           <a id="usage-link" class="usage-link" href="/usage">Usage</a>
         </div>
       </div>
     </header>
+
+    <div id="integrations-backdrop" class="integrations-backdrop" hidden></div>
+    <aside id="integrations-panel" class="integrations-panel" role="dialog" aria-label="Integrations" hidden>
+      <div class="integrations-panel-head">
+        <div class="integrations-panel-title-wrap">
+          <h2 class="integrations-panel-title">Integrations</h2>
+          <span id="integrations-summary" class="integrations-summary mono nums">0 connected</span>
+        </div>
+        <div class="integrations-panel-head-actions">
+          <button id="integrations-refresh" class="btn btn-ghost" type="button">Refresh</button>
+          <button id="integrations-close" class="btn btn-ghost" type="button" aria-label="Close integrations">Close</button>
+        </div>
+      </div>
+      <div id="integrations-error" class="integrations-error" role="alert" hidden></div>
+      <div class="integrations-panel-body">
+        <section class="integrations-section" aria-label="Quick add">
+          <div class="integrations-section-head">Quick add</div>
+          <div class="integrations-presets">
+            <button id="mcp-preset-notion" class="btn integrations-preset-btn" type="button" data-mcp-preset="notion">
+              <span class="preset-name">Notion</span>
+              <span class="preset-url mono">mcp.notion.com</span>
+            </button>
+            <button id="mcp-preset-slack" class="btn integrations-preset-btn" type="button" data-mcp-preset="slack">
+              <span class="preset-name">Slack</span>
+              <span class="preset-url mono">mcp.slack.com</span>
+            </button>
+          </div>
+        </section>
+
+        <section class="integrations-section" aria-label="Configured integrations">
+          <div class="integrations-section-head">Configured integrations</div>
+          <div id="integrations-list" class="integrations-list"></div>
+        </section>
+
+        <section class="integrations-section" aria-label="Add custom integration">
+          <div class="integrations-section-head">Add custom integration</div>
+          <form id="mcp-add-form" class="mcp-add-form">
+            <div class="mcp-form-row">
+              <label class="mcp-field">
+                <span class="mcp-field-label">Name</span>
+                <input id="mcp-add-name" type="text" placeholder="e.g. linear" required autocomplete="off">
+              </label>
+              <label class="mcp-field">
+                <span class="mcp-field-label">Transport</span>
+                <select id="mcp-add-transport">
+                  <option value="http">Remote HTTP</option>
+                  <option value="stdio">Local stdio</option>
+                </select>
+              </label>
+              <label class="mcp-field">
+                <span class="mcp-field-label">Approval</span>
+                <select id="mcp-add-approval">
+                  <option value="read_only">read_only</option>
+                  <option value="ask">ask</option>
+                  <option value="auto">auto</option>
+                </select>
+              </label>
+            </div>
+            <div id="mcp-add-http-fields" class="mcp-form-group">
+              <label class="mcp-field">
+                <span class="mcp-field-label">URL</span>
+                <input id="mcp-add-url" type="url" placeholder="https://example.com/mcp" autocomplete="off">
+              </label>
+              <label class="mcp-field">
+                <span class="mcp-field-label">Headers (optional, one Key: Value per line)</span>
+                <textarea id="mcp-add-headers" rows="2" placeholder="X-Api-Key: ${MY_API_KEY}" autocomplete="off"></textarea>
+              </label>
+            </div>
+            <div id="mcp-add-stdio-fields" class="mcp-form-group" hidden>
+              <label class="mcp-field">
+                <span class="mcp-field-label">Command</span>
+                <input id="mcp-add-command" type="text" placeholder="npx" autocomplete="off">
+              </label>
+              <label class="mcp-field">
+                <span class="mcp-field-label">Args (space-separated)</span>
+                <input id="mcp-add-args" type="text" placeholder="-y @modelcontextprotocol/server-filesystem /path" autocomplete="off">
+              </label>
+            </div>
+            <div id="mcp-add-error" class="inline-error" hidden></div>
+            <div class="mcp-form-actions">
+              <button id="mcp-add-submit" class="btn btn-primary" type="submit">Add integration</button>
+            </div>
+          </form>
+        </section>
+      </div>
+    </aside>
 
     <div class="workspace">
       <section class="pane-left" aria-label="Work surface">
@@ -3346,6 +3901,11 @@
     const RETRY_DELAYS_MS = [1000, 2000, 4000, 8000];
     const RUNS_POLL_MS = 5000;
     const SURFACES_POLL_MS = 15000;
+    const MCP_POLL_MS = 2000;
+    const MCP_PRESETS = {
+      notion: { name: "notion", url: "https://mcp.notion.com/mcp", label: "Notion" },
+      slack: { name: "slack", url: "https://mcp.slack.com/mcp", label: "Slack" },
+    };
     const RELOAD_POLL_MS = 250;
     const RELOAD_TIMEOUT_MS = 20000;
     const VALID_SURFACE_STATES = new Set(["idle", "working", "approval", "replied"]);
@@ -3371,6 +3931,15 @@
     let surfaceStartControls = null;
     let surfaceStopConfirming = false;
     let latestWaitingSurfaces = [];
+    let mcpServers = [];
+    let mcpPanelOpen = false;
+    let mcpError = "";
+    let mcpPollTimer = null;
+    let mcpFetchInFlight = false;
+    const openMcpToolLists = new Set();
+    const mcpBusyServers = new Set();
+    const mcpPendingAuthUrls = new Map();
+    let lastRenderedMcpListKey = null;
 
     const seenSeqs = new Set();
     const logEntries = [];
@@ -3695,17 +4264,20 @@
         clearInterval(surfacesPollTimer);
         surfacesPollTimer = null;
       }
+      if (mcpPollTimer !== null) {
+        clearInterval(mcpPollTimer);
+        mcpPollTimer = null;
+      }
     }
 
     async function fetchWithRetry(url, options) {
-      const isPost = Boolean(
-        options &&
-        typeof options.method === "string" &&
-        options.method.toUpperCase() === "POST"
-      );
+      const method = options && typeof options.method === "string"
+        ? options.method.toUpperCase()
+        : "GET";
+      const isMutation = method === "POST" || method === "DELETE";
       const isApi = typeof url === "string" && url.startsWith("/api/");
       let reqOptions = options;
-      if (isApi || isPost) {
+      if (isApi || isMutation) {
         const headers = Object.assign({}, (options && options.headers) || {});
         if (surfaceToken) {
           headers[TOKEN_HEADER] = surfaceToken;
@@ -3718,8 +4290,8 @@
           const wasLost = serverLost;
           const res = await fetch(url, reqOptions);
           setServerLost(false);
-          if (res.status === 403 && (isApi || isPost)) {
-            if (!isPost) {
+          if (res.status === 403 && (isApi || isMutation)) {
+            if (!isMutation) {
               stopAllPolling();
             }
             clearSurfaceToken();
@@ -9667,6 +10239,831 @@
           }
         });
       }
+
+      bindIntegrationsEvents();
+    }
+
+    function mcpStatusLabel(status) {
+      switch (status) {
+        case "connected":
+          return "connected";
+        case "needs_auth":
+          return "needs auth";
+        case "auth_in_progress":
+          return "authorizing…";
+        case "disabled":
+          return "disabled";
+        case "untrusted_project":
+          return "untrusted";
+        case "error":
+          return "error";
+        default:
+          return String(status || "unknown");
+      }
+    }
+
+    function shouldPollMcp() {
+      if (pollingStopped) return false;
+      if (mcpPanelOpen) return true;
+      return mcpServers.some(s => isPlainObject(s) && s.status === "auth_in_progress");
+    }
+
+    function syncMcpPolling() {
+      if (shouldPollMcp()) {
+        if (mcpPollTimer === null) {
+          mcpPollTimer = setInterval(fetchMcpServers, MCP_POLL_MS);
+        }
+      } else if (mcpPollTimer !== null) {
+        clearInterval(mcpPollTimer);
+        mcpPollTimer = null;
+      }
+    }
+
+    function setMcpError(msg) {
+      mcpError = msg || "";
+      const errEl = document.getElementById("integrations-error");
+      if (errEl) {
+        errEl.textContent = mcpError;
+        errEl.hidden = !mcpError;
+      }
+    }
+
+    function setMcpAddError(msg) {
+      const errEl = document.getElementById("mcp-add-error");
+      if (errEl) {
+        errEl.textContent = msg || "";
+        errEl.hidden = !msg;
+      }
+    }
+
+    function isSafeExternalUrl(url) {
+      return typeof url === "string" && (url.startsWith("https://") || url.startsWith("http://"));
+    }
+
+    function pruneMcpPendingAuthUrls() {
+      for (const name of Array.from(mcpPendingAuthUrls.keys())) {
+        const srv = mcpServers.find(s => isPlainObject(s) && s.name === name);
+        if (!srv || srv.status !== "auth_in_progress") {
+          mcpPendingAuthUrls.delete(name);
+        }
+      }
+    }
+
+    function upsertMcpServer(server) {
+      if (!isPlainObject(server) || typeof server.name !== "string") return;
+      const idx = mcpServers.findIndex(s => isPlainObject(s) && s.name === server.name);
+      if (idx === -1) {
+        mcpServers.push(server);
+      } else {
+        mcpServers[idx] = server;
+      }
+      mcpServers.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+      pruneMcpPendingAuthUrls();
+    }
+
+    function removeMcpServerFromState(name) {
+      mcpServers = mcpServers.filter(s => !isPlainObject(s) || s.name !== name);
+      openMcpToolLists.delete(name);
+      mcpBusyServers.delete(name);
+      mcpPendingAuthUrls.delete(name);
+    }
+
+    function renderIntegrationsButton() {
+      const connectedCount = mcpServers.filter(s => isPlainObject(s) && s.status === "connected").length;
+      const hasError = mcpServers.some(s => isPlainObject(s) && s.enabled && s.status === "error");
+      const hasAttention = mcpServers.some(
+        s => isPlainObject(s) && s.enabled && (s.status === "needs_auth" || s.status === "error" || s.status === "untrusted_project")
+      );
+      const hasAuthorizing = mcpServers.some(s => isPlainObject(s) && s.status === "auth_in_progress");
+
+      const btn = document.getElementById("integrations-btn");
+      if (btn) {
+        btn.setAttribute("aria-expanded", mcpPanelOpen ? "true" : "false");
+        btn.classList.toggle("is-authorizing", hasAuthorizing);
+      }
+      const badge = document.getElementById("integrations-badge");
+      if (badge) {
+        badge.textContent = String(connectedCount);
+        badge.classList.toggle("has-connected", connectedCount > 0);
+      }
+      const dot = document.getElementById("integrations-alert-dot");
+      if (dot) {
+        dot.hidden = !hasAttention;
+        dot.classList.toggle("is-error", hasError);
+      }
+      const summary = document.getElementById("integrations-summary");
+      if (summary) {
+        summary.textContent = connectedCount + " connected";
+      }
+    }
+
+    function buildMcpServerCard(srv) {
+      const busy = mcpBusyServers.has(srv.name);
+      const card = document.createElement("div");
+      card.className = "mcp-server-card";
+      card.setAttribute("data-mcp-server", srv.name);
+
+      const head = document.createElement("div");
+      head.className = "mcp-server-head";
+
+      const idWrap = document.createElement("div");
+      idWrap.className = "mcp-server-id";
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "mcp-server-name mono";
+      nameEl.textContent = srv.name;
+      idWrap.appendChild(nameEl);
+
+      const sourceEl = document.createElement("span");
+      sourceEl.className = "mcp-source-badge";
+      sourceEl.textContent = srv.source === "project" ? "project" : "user";
+      idWrap.appendChild(sourceEl);
+
+      const statusEl = document.createElement("span");
+      statusEl.className = "mcp-status-pill mcp-status-" + srv.status;
+      statusEl.textContent = mcpStatusLabel(srv.status);
+      idWrap.appendChild(statusEl);
+
+      const toggleLabel = document.createElement("label");
+      toggleLabel.className = "mcp-toggle-wrap";
+      const toggleInput = document.createElement("input");
+      toggleInput.type = "checkbox";
+      toggleInput.className = "mcp-toggle-input";
+      toggleInput.checked = Boolean(srv.enabled);
+      toggleInput.disabled = busy;
+      toggleInput.setAttribute("data-mcp-toggle", srv.name);
+      toggleInput.setAttribute("aria-label", "Enable " + srv.name);
+      toggleInput.addEventListener("change", () => {
+        toggleMcpServer(srv.name, Boolean(toggleInput.checked));
+      });
+      const toggleText = document.createElement("span");
+      toggleText.textContent = srv.enabled ? "on" : "off";
+      toggleLabel.appendChild(toggleInput);
+      toggleLabel.appendChild(toggleText);
+
+      head.appendChild(idWrap);
+      head.appendChild(toggleLabel);
+      card.appendChild(head);
+
+      const targetEl = document.createElement("div");
+      targetEl.className = "mcp-server-target mono";
+      targetEl.textContent = srv.target || "";
+      card.appendChild(targetEl);
+
+      if (srv.last_error) {
+        const errEl = document.createElement("div");
+        errEl.className = "mcp-server-error mono";
+        errEl.textContent = srv.last_error;
+        card.appendChild(errEl);
+      }
+
+      const pendingAuth = srv.status === "auth_in_progress" ? mcpPendingAuthUrls.get(srv.name) : null;
+      if (pendingAuth && isSafeExternalUrl(pendingAuth.url)) {
+        const authFallback = document.createElement("div");
+        authFallback.className = "mcp-auth-fallback";
+        authFallback.setAttribute("data-mcp-auth-fallback", srv.name);
+        const authMsg = document.createElement("span");
+        authMsg.textContent = pendingAuth.blocked
+          ? "Popup blocked. Complete sign-in here:"
+          : "Waiting for browser sign-in:";
+        const authLink = document.createElement("a");
+        authLink.className = "mcp-auth-link";
+        authLink.href = pendingAuth.url;
+        authLink.setAttribute("href", pendingAuth.url);
+        authLink.target = "_blank";
+        authLink.rel = "noopener noreferrer";
+        authLink.setAttribute("data-mcp-auth-link", srv.name);
+        authLink.textContent = "Open sign-in page";
+        authFallback.appendChild(authMsg);
+        authFallback.appendChild(authLink);
+        card.appendChild(authFallback);
+      }
+
+      const controls = document.createElement("div");
+      controls.className = "mcp-server-controls";
+
+      const approvalWrap = document.createElement("label");
+      approvalWrap.className = "mcp-approval-wrap";
+      const approvalText = document.createElement("span");
+      approvalText.textContent = "approval";
+      const approvalSelect = document.createElement("select");
+      approvalSelect.className = "ctrl-select mcp-approval-select";
+      approvalSelect.disabled = busy;
+      approvalSelect.setAttribute("data-mcp-approval", srv.name);
+      approvalSelect.setAttribute("aria-label", "Approval mode for " + srv.name);
+      for (const policy of ["read_only", "auto", "ask"]) {
+        const opt = document.createElement("option");
+        opt.value = policy;
+        opt.textContent = policy;
+        opt.selected = srv.approval === policy;
+        approvalSelect.appendChild(opt);
+      }
+      approvalSelect.value = srv.approval || "read_only";
+      approvalSelect.addEventListener("change", () => {
+        changeMcpApproval(srv.name, approvalSelect.value);
+      });
+      approvalWrap.appendChild(approvalText);
+      approvalWrap.appendChild(approvalSelect);
+      controls.appendChild(approvalWrap);
+
+      const actions = document.createElement("div");
+      actions.className = "mcp-server-actions";
+
+      if (srv.status === "untrusted_project") {
+        const trustBtn = document.createElement("button");
+        trustBtn.type = "button";
+        trustBtn.className = "btn btn-primary mcp-trust-btn";
+        trustBtn.textContent = "Trust & Connect";
+        trustBtn.disabled = busy;
+        trustBtn.setAttribute("data-mcp-action", "trust");
+        trustBtn.setAttribute("data-mcp-name", srv.name);
+        trustBtn.addEventListener("click", () => {
+          trustMcpServer(srv.name);
+        });
+        actions.appendChild(trustBtn);
+      }
+
+      if (srv.transport === "http" && srv.enabled && srv.trusted) {
+        if (srv.status === "needs_auth" || srv.status === "auth_in_progress") {
+          const authBtn = document.createElement("button");
+          authBtn.type = "button";
+          authBtn.className = "btn btn-primary mcp-connect-btn";
+          authBtn.textContent = srv.status === "auth_in_progress" ? "Authorizing…" : "Connect";
+          authBtn.disabled = busy || srv.status === "auth_in_progress";
+          authBtn.setAttribute("data-mcp-action", "auth");
+          authBtn.setAttribute("data-mcp-name", srv.name);
+          authBtn.addEventListener("click", () => {
+            startMcpAuth(srv.name);
+          });
+          actions.appendChild(authBtn);
+        } else if (srv.has_oauth_tokens || srv.status === "error") {
+          const reauthBtn = document.createElement("button");
+          reauthBtn.type = "button";
+          reauthBtn.className = "btn mcp-connect-btn";
+          reauthBtn.textContent = "Re-auth";
+          reauthBtn.disabled = busy;
+          reauthBtn.setAttribute("data-mcp-action", "auth");
+          reauthBtn.setAttribute("data-mcp-name", srv.name);
+          reauthBtn.addEventListener("click", () => {
+            startMcpAuth(srv.name);
+          });
+          actions.appendChild(reauthBtn);
+        }
+      }
+
+      if (srv.enabled && srv.trusted) {
+        const reconnectBtn = document.createElement("button");
+        reconnectBtn.type = "button";
+        reconnectBtn.className = "btn mcp-reconnect-btn";
+        reconnectBtn.textContent = "Reconnect";
+        reconnectBtn.disabled = busy;
+        reconnectBtn.setAttribute("data-mcp-action", "reconnect");
+        reconnectBtn.setAttribute("data-mcp-name", srv.name);
+        reconnectBtn.addEventListener("click", () => {
+          reconnectMcpServer(srv.name);
+        });
+        actions.appendChild(reconnectBtn);
+      }
+
+      if (srv.has_oauth_tokens) {
+        const logoutBtn = document.createElement("button");
+        logoutBtn.type = "button";
+        logoutBtn.className = "btn mcp-logout-btn";
+        logoutBtn.textContent = "Sign out";
+        logoutBtn.disabled = busy;
+        logoutBtn.setAttribute("data-mcp-action", "logout");
+        logoutBtn.setAttribute("data-mcp-name", srv.name);
+        logoutBtn.addEventListener("click", () => {
+          logoutMcpServer(srv.name);
+        });
+        actions.appendChild(logoutBtn);
+      }
+
+      if (srv.source === "user") {
+        const removeBtn = document.createElement("button");
+        removeBtn.type = "button";
+        removeBtn.className = "btn btn-danger mcp-remove-btn";
+        removeBtn.textContent = "Remove";
+        removeBtn.disabled = busy;
+        removeBtn.setAttribute("data-mcp-action", "remove");
+        removeBtn.setAttribute("data-mcp-name", srv.name);
+        removeBtn.addEventListener("click", () => {
+          removeMcpServer(srv.name);
+        });
+        actions.appendChild(removeBtn);
+      }
+
+      controls.appendChild(actions);
+      card.appendChild(controls);
+
+      const tools = Array.isArray(srv.tools) ? srv.tools : [];
+      const isToolsOpen = openMcpToolLists.has(srv.name);
+      const toolsToggle = document.createElement("button");
+      toolsToggle.type = "button";
+      toolsToggle.className = "mcp-tools-toggle";
+      toolsToggle.textContent = "Tools (" + tools.length + ")";
+      toolsToggle.setAttribute("data-mcp-tools-toggle", srv.name);
+      toolsToggle.setAttribute("aria-expanded", isToolsOpen ? "true" : "false");
+      toolsToggle.addEventListener("click", () => {
+        if (openMcpToolLists.has(srv.name)) {
+          openMcpToolLists.delete(srv.name);
+        } else {
+          openMcpToolLists.add(srv.name);
+        }
+        renderIntegrationsList();
+      });
+      card.appendChild(toolsToggle);
+
+      const toolsList = document.createElement("div");
+      toolsList.className = "mcp-tools-list";
+      toolsList.hidden = !isToolsOpen;
+      if (tools.length === 0) {
+        const emptyTools = document.createElement("div");
+        emptyTools.className = "mcp-tool-desc";
+        emptyTools.textContent = "No tools discovered.";
+        toolsList.appendChild(emptyTools);
+      } else {
+        for (const tool of tools) {
+          const row = document.createElement("div");
+          row.className = "mcp-tool-row";
+
+          const rowHead = document.createElement("div");
+          rowHead.className = "mcp-tool-head";
+
+          const tName = document.createElement("span");
+          tName.className = "mcp-tool-name mono";
+          tName.textContent = tool.name || "";
+          rowHead.appendChild(tName);
+
+          const tBadge = document.createElement("span");
+          const isReadOnly = Boolean(tool.read_only);
+          tBadge.className = "mcp-tool-badge " + (isReadOnly ? "mcp-tool-readonly" : "mcp-tool-approval");
+          tBadge.textContent = isReadOnly ? "read-only" : "approval required";
+          rowHead.appendChild(tBadge);
+
+          row.appendChild(rowHead);
+
+          if (tool.description) {
+            const tDesc = document.createElement("div");
+            tDesc.className = "mcp-tool-desc";
+            tDesc.textContent = tool.description;
+            row.appendChild(tDesc);
+          }
+          toolsList.appendChild(row);
+        }
+      }
+      card.appendChild(toolsList);
+
+      return card;
+    }
+
+    function computeMcpListRenderKey() {
+      return JSON.stringify({
+        servers: Array.isArray(mcpServers) ? mcpServers : [],
+        busy: Array.from(mcpBusyServers).sort(),
+        openTools: Array.from(openMcpToolLists).sort(),
+        authUrls: Array.from(mcpPendingAuthUrls.entries()).sort((a, b) => a[0].localeCompare(b[0])),
+      });
+    }
+
+    function renderIntegrationsList() {
+      const listEl = document.getElementById("integrations-list");
+      if (!listEl) return;
+      const renderKey = computeMcpListRenderKey();
+      if (renderKey === lastRenderedMcpListKey && listEl.children.length > 0) {
+        return;
+      }
+      lastRenderedMcpListKey = renderKey;
+      if (!Array.isArray(mcpServers) || mcpServers.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "integrations-empty";
+        empty.textContent = "No MCP integrations configured yet. Use a preset above or add a custom server.";
+        listEl.replaceChildren(empty);
+        return;
+      }
+      const cards = mcpServers.map(srv => buildMcpServerCard(srv));
+      listEl.replaceChildren(...cards);
+    }
+
+    function renderIntegrationsPanel() {
+      const panel = document.getElementById("integrations-panel");
+      const backdrop = document.getElementById("integrations-backdrop");
+      if (panel) panel.hidden = !mcpPanelOpen;
+      if (backdrop) backdrop.hidden = !mcpPanelOpen;
+      renderIntegrationsButton();
+      if (mcpPanelOpen) {
+        renderIntegrationsList();
+      }
+      const errEl = document.getElementById("integrations-error");
+      if (errEl) {
+        errEl.textContent = mcpError;
+        errEl.hidden = !mcpError;
+      }
+    }
+
+    async function openMcpPanel() {
+      mcpPanelOpen = true;
+      setMcpError("");
+      renderIntegrationsPanel();
+      syncMcpPolling();
+      await fetchMcpServers();
+    }
+
+    function closeMcpPanel() {
+      mcpPanelOpen = false;
+      renderIntegrationsPanel();
+      syncMcpPolling();
+    }
+
+    async function fetchMcpServers() {
+      if (mcpFetchInFlight || pollingStopped || typeof fetch !== "function") return;
+      mcpFetchInFlight = true;
+      try {
+        const headers = {};
+        if (surfaceToken) {
+          headers[TOKEN_HEADER] = surfaceToken;
+        }
+        let res;
+        try {
+          res = await fetch("/api/mcp/servers", { headers });
+        } catch (err) {
+          if (mcpPanelOpen) {
+            setMcpError("Failed to load integrations: " + (err && err.message ? err.message : String(err)));
+          }
+          return;
+        }
+        if (res.status === 403) {
+          stopAllPolling();
+          clearSurfaceToken();
+          return;
+        }
+        if (!res.ok) {
+          if (mcpPanelOpen) {
+            setMcpError(await parseErrorPayload(res, "/api/mcp/servers"));
+          }
+          return;
+        }
+        let data;
+        try {
+          data = await res.json();
+        } catch (err) {
+          if (mcpPanelOpen) {
+            setMcpError("/api/mcp/servers returned invalid JSON: " + (err && err.message ? err.message : String(err)));
+          }
+          return;
+        }
+        if (!isPlainObject(data) || !Array.isArray(data.servers)) {
+          if (mcpPanelOpen) {
+            setMcpError("/api/mcp/servers returned invalid payload");
+          }
+          return;
+        }
+        mcpServers = data.servers;
+        pruneMcpPendingAuthUrls();
+        setMcpError("");
+        renderIntegrationsPanel();
+        syncMcpPolling();
+      } finally {
+        mcpFetchInFlight = false;
+      }
+    }
+
+    async function loadMcpServers() {
+      await fetchMcpServers();
+    }
+
+    async function postMcpAction(name, route, body) {
+      if (!surfaceToken) {
+        setMcpError(MISSING_TOKEN_MSG);
+        return null;
+      }
+      setMcpError("");
+      if (name) mcpBusyServers.add(name);
+      renderIntegrationsPanel();
+      try {
+        let res;
+        try {
+          res = await fetchWithRetry(route, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body || {}),
+          });
+        } catch (err) {
+          setMcpError(route + " request failed: " + (err && err.message ? err.message : String(err)));
+          return null;
+        }
+        if (!res.ok) {
+          setMcpError(await parseErrorPayload(res, route));
+          return null;
+        }
+        let data;
+        try {
+          data = await res.json();
+        } catch (err) {
+          setMcpError(route + " returned invalid JSON: " + (err && err.message ? err.message : String(err)));
+          return null;
+        }
+        if (isPlainObject(data) && isPlainObject(data.server)) {
+          upsertMcpServer(data.server);
+        }
+        return data;
+      } finally {
+        if (name) mcpBusyServers.delete(name);
+        renderIntegrationsPanel();
+        syncMcpPolling();
+      }
+    }
+
+    async function toggleMcpServer(name, enabled) {
+      const route = "/api/mcp/servers/" + encodeURIComponent(name) + "/toggle";
+      await postMcpAction(name, route, { enabled: Boolean(enabled) });
+    }
+
+    async function changeMcpApproval(name, approval) {
+      const route = "/api/mcp/servers/" + encodeURIComponent(name) + "/approval";
+      await postMcpAction(name, route, { approval });
+    }
+
+    async function trustMcpServer(name) {
+      const route = "/api/mcp/servers/" + encodeURIComponent(name) + "/trust";
+      await postMcpAction(name, route, {});
+    }
+
+    async function reconnectMcpServer(name) {
+      const route = "/api/mcp/servers/" + encodeURIComponent(name) + "/reconnect";
+      await postMcpAction(name, route, {});
+    }
+
+    async function startMcpAuth(name) {
+      const route = "/api/mcp/servers/" + encodeURIComponent(name) + "/auth";
+      const data = await postMcpAction(name, route, {});
+      if (isPlainObject(data) && isSafeExternalUrl(data.authorize_url)) {
+        let popup = null;
+        if (typeof window !== "undefined" && typeof window.open === "function") {
+          popup = window.open(data.authorize_url, "_blank", "noopener,noreferrer");
+        }
+        mcpPendingAuthUrls.set(name, {
+          url: data.authorize_url,
+          blocked: !popup,
+        });
+        renderIntegrationsPanel();
+      }
+      return data;
+    }
+
+    async function logoutMcpServer(name) {
+      const route = "/api/mcp/servers/" + encodeURIComponent(name) + "/logout";
+      await postMcpAction(name, route, {});
+    }
+
+    async function removeMcpServer(name) {
+      const route = "/api/mcp/servers/" + encodeURIComponent(name) + "/remove";
+      const data = await postMcpAction(name, route, {});
+      if (data) {
+        removeMcpServerFromState(name);
+        renderIntegrationsPanel();
+        syncMcpPolling();
+      }
+    }
+
+    async function quickAddMcpPreset(presetKey) {
+      const preset = MCP_PRESETS[presetKey];
+      if (!preset) return;
+      if (!surfaceToken) {
+        setMcpError(MISSING_TOKEN_MSG);
+        return;
+      }
+      setMcpError("");
+      let server = mcpServers.find(s => isPlainObject(s) && s.name === preset.name);
+      if (!server) {
+        const added = await postMcpAction(preset.name, "/api/mcp/servers", {
+          name: preset.name,
+          url: preset.url,
+          approval: "read_only",
+        });
+        if (!added || !isPlainObject(added.server)) {
+          return;
+        }
+        server = added.server;
+      } else if (!server.enabled) {
+        const toggled = await postMcpAction(
+          preset.name,
+          "/api/mcp/servers/" + encodeURIComponent(preset.name) + "/toggle",
+          { enabled: true }
+        );
+        if (!toggled || !isPlainObject(toggled.server)) {
+          return;
+        }
+        server = toggled.server;
+      }
+      if (server.status !== "connected" && server.status !== "auth_in_progress") {
+        await startMcpAuth(preset.name);
+      }
+    }
+
+    function parseHeaderLines(raw) {
+      const headers = {};
+      if (typeof raw !== "string" || raw.trim() === "") {
+        return { headers, error: null };
+      }
+      const lines = raw.split(/\r\n|\r|\n/);
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const colon = line.indexOf(":");
+        if (colon <= 0) {
+          return { headers: null, error: "Each header must use 'Key: Value' format." };
+        }
+        const key = line.slice(0, colon).trim();
+        const value = line.slice(colon + 1).trim();
+        if (!key) {
+          return { headers: null, error: "Header name cannot be empty." };
+        }
+        headers[key] = value;
+      }
+      return { headers, error: null };
+    }
+
+    function parseArgsString(raw) {
+      if (typeof raw !== "string" || raw.trim() === "") return [];
+      const args = [];
+      let current = "";
+      let quote = null;
+      for (let i = 0; i < raw.length; i += 1) {
+        const ch = raw[i];
+        if (quote) {
+          if (ch === quote) {
+            quote = null;
+          } else {
+            current += ch;
+          }
+        } else if (ch === "\"" || ch === "'") {
+          quote = ch;
+        } else if (/\s/.test(ch)) {
+          if (current.length > 0) {
+            args.push(current);
+            current = "";
+          }
+        } else {
+          current += ch;
+        }
+      }
+      if (current.length > 0) {
+        args.push(current);
+      }
+      return args;
+    }
+
+    function updateMcpAddTransportFields() {
+      const transportEl = document.getElementById("mcp-add-transport");
+      const httpEl = document.getElementById("mcp-add-http-fields");
+      const stdioEl = document.getElementById("mcp-add-stdio-fields");
+      if (!transportEl) return;
+      const isStdio = transportEl.value === "stdio";
+      if (httpEl) httpEl.hidden = isStdio;
+      if (stdioEl) stdioEl.hidden = !isStdio;
+    }
+
+    async function submitAddMcpForm() {
+      setMcpAddError("");
+      if (!surfaceToken) {
+        setMcpAddError(MISSING_TOKEN_MSG);
+        return;
+      }
+      const nameEl = document.getElementById("mcp-add-name");
+      const transportEl = document.getElementById("mcp-add-transport");
+      const approvalEl = document.getElementById("mcp-add-approval");
+      const urlEl = document.getElementById("mcp-add-url");
+      const headersEl = document.getElementById("mcp-add-headers");
+      const commandEl = document.getElementById("mcp-add-command");
+      const argsEl = document.getElementById("mcp-add-args");
+
+      const name = nameEl ? nameEl.value.trim() : "";
+      if (!name) {
+        setMcpAddError("Server name is required.");
+        return;
+      }
+      const transport = transportEl ? transportEl.value : "http";
+      const approval = approvalEl ? approvalEl.value : "read_only";
+      const payload = { name, approval };
+
+      if (transport === "stdio") {
+        const command = commandEl ? commandEl.value.trim() : "";
+        if (!command) {
+          setMcpAddError("Command is required for local stdio servers.");
+          return;
+        }
+        payload.command = command;
+        payload.args = parseArgsString(argsEl ? argsEl.value : "");
+      } else {
+        const url = urlEl ? urlEl.value.trim() : "";
+        if (!url) {
+          setMcpAddError("URL is required for remote HTTP servers.");
+          return;
+        }
+        const parsed = parseHeaderLines(headersEl ? headersEl.value : "");
+        if (parsed.error) {
+          setMcpAddError(parsed.error);
+          return;
+        }
+        payload.url = url;
+        if (Object.keys(parsed.headers).length > 0) {
+          payload.headers = parsed.headers;
+        }
+      }
+
+      let res;
+      try {
+        res = await fetchWithRetry("/api/mcp/servers", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+      } catch (err) {
+        setMcpAddError("Failed to add integration: " + (err && err.message ? err.message : String(err)));
+        return;
+      }
+      if (!res.ok) {
+        setMcpAddError(await parseErrorPayload(res, "/api/mcp/servers"));
+        return;
+      }
+      let data;
+      try {
+        data = await res.json();
+      } catch (err) {
+        setMcpAddError("/api/mcp/servers returned invalid JSON: " + (err && err.message ? err.message : String(err)));
+        return;
+      }
+      if (isPlainObject(data) && isPlainObject(data.server)) {
+        upsertMcpServer(data.server);
+      }
+      if (nameEl) nameEl.value = "";
+      if (urlEl) urlEl.value = "";
+      if (headersEl) headersEl.value = "";
+      if (commandEl) commandEl.value = "";
+      if (argsEl) argsEl.value = "";
+      renderIntegrationsPanel();
+      syncMcpPolling();
+    }
+
+    function bindIntegrationsEvents() {
+      const openBtn = document.getElementById("integrations-btn");
+      if (openBtn) {
+        openBtn.addEventListener("click", () => {
+          if (mcpPanelOpen) {
+            closeMcpPanel();
+          } else {
+            openMcpPanel();
+          }
+        });
+      }
+      const closeBtn = document.getElementById("integrations-close");
+      if (closeBtn) {
+        closeBtn.addEventListener("click", () => {
+          closeMcpPanel();
+        });
+      }
+      const backdrop = document.getElementById("integrations-backdrop");
+      if (backdrop) {
+        backdrop.addEventListener("click", () => {
+          closeMcpPanel();
+        });
+      }
+      const refreshBtn = document.getElementById("integrations-refresh");
+      if (refreshBtn) {
+        refreshBtn.addEventListener("click", () => {
+          fetchMcpServers();
+        });
+      }
+      for (const presetKey of Object.keys(MCP_PRESETS)) {
+        const presetBtn = document.getElementById("mcp-preset-" + presetKey);
+        if (presetBtn) {
+          presetBtn.addEventListener("click", () => {
+            quickAddMcpPreset(presetKey);
+          });
+        }
+      }
+      const transportEl = document.getElementById("mcp-add-transport");
+      if (transportEl) {
+        transportEl.addEventListener("change", () => {
+          updateMcpAddTransportFields();
+        });
+        updateMcpAddTransportFields();
+      }
+      const addForm = document.getElementById("mcp-add-form");
+      if (addForm) {
+        addForm.addEventListener("submit", (e) => {
+          e.preventDefault();
+          submitAddMcpForm();
+        });
+      }
+      if (typeof document.addEventListener === "function") {
+        document.addEventListener("keydown", (e) => {
+          if (e.key === "Escape" && mcpPanelOpen) {
+            closeMcpPanel();
+          }
+        });
+      }
     }
 
     async function submitApprovalAnswer(id, answer) {
@@ -9968,6 +11365,7 @@
                 await loadInitialSession();
                 if (!pollingStopped) {
                   loadModels();
+                  loadMcpServers();
                   startPolling();
                 }
               }
@@ -10001,6 +11399,7 @@
         return;
       }
       loadModels();
+      loadMcpServers();
       startPolling();
     }
 

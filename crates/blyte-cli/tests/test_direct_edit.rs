@@ -978,6 +978,7 @@ fn make_idle_surface(root: PathBuf) -> Surface {
         .unwrap_or("repo")
         .to_string();
     let session = Session::start(Box::new(IdleRunner), "test-model".to_string());
+    let mcp = Arc::new(blyte_cli::mcp::McpManager::empty_in(&root));
     Surface {
         surface_id: "s00000000000000aa".to_string(),
         surface_name: repo.clone(),
@@ -993,6 +994,7 @@ fn make_idle_surface(root: PathBuf) -> Surface {
         open_codes: blyte_cli::serve::OpenCodes::new(),
         requests: Arc::new(RequestsState::new()),
         publisher: Arc::new(RealPublisher),
+        mcp,
         reconcile_lock: Mutex::new(()),
         reconcile_requested: std::sync::atomic::AtomicBool::new(false),
     }

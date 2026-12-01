@@ -295,6 +295,7 @@ fn make_surface(root: &Path, surface_id: &str, session: Session) -> Arc<Surface>
         open_codes: blyte_cli::serve::OpenCodes::new(),
         requests: Arc::new(RequestsState::new()),
         publisher: Arc::new(UnusedPublisher),
+        mcp: Arc::new(blyte_cli::mcp::McpManager::empty_in(root)),
         reconcile_lock: Mutex::new(()),
         reconcile_requested: AtomicBool::new(false),
     })

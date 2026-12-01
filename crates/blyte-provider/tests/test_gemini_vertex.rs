@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use blyte_provider::gemini::{vertex_url, Gemini};
 use blyte_provider::registry::{detect_provider_kind, ProviderKind};
 use blyte_provider::{
-    pricing, resolve_provider, Message, Provider, ProviderError, Request, Usage, UserPart,
+    pricing, pricing_on, resolve_provider, Message, Provider, ProviderError, Request, Usage,
+    UserPart,
 };
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -116,19 +117,28 @@ fn test_vertex_model_id() {
 
 #[test]
 fn test_vertex_pricing() {
-    let p = pricing("vertex/gemini-4-argon").expect("known price");
-    assert_eq!(p.input, 2.00);
-    assert_eq!(p.cached, 0.10);
-    assert_eq!(p.output, 10.00);
+    let intro = pricing_on("vertex/gemini-4-argon", (2026, 11, 30)).expect("known price");
+    assert_eq!(intro.input, 2.00);
+    assert_eq!(intro.cached, 0.10);
+    assert_eq!(intro.output, 10.00);
 
-    let cost = p.cost(&Usage {
+    let post_intro = pricing_on("vertex/gemini-4-argon", (2026, 12, 1)).expect("known price");
+    assert_eq!(post_intro.input, 4.00);
+    assert_eq!(post_intro.cached, 0.20);
+    assert_eq!(post_intro.output, 20.00);
+
+    let usage = Usage {
         input: 1_000_000,
         cached: 1_000_000,
         output: 1_000_000,
         thinking: 500_000,
-    });
-    // (1M * 2.00 + 1M * 0.10 + (1M + 0.5M) * 10.00) / 1e6 = (2 + 0.10 + 15) = 17.10
-    assert!((cost - 17.10).abs() < 1e-6);
+    };
+    assert!((intro.cost(&usage) - 17.10).abs() < 1e-6);
+    assert!((post_intro.cost(&usage) - 34.20).abs() < 1e-6);
+
+    let live = pricing("vertex/gemini-4-argon").expect("known price");
+    assert_eq!(live, pricing("gemini-4-argon").expect("known price"));
+    assert!(live == intro || live == post_intro);
 }
 
 #[test]

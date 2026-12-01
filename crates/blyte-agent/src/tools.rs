@@ -35,6 +35,11 @@ pub trait LandTool: Send + Sync {
     fn land(&self, request: &str) -> Result<String, String>;
 }
 
+pub trait McpToolAccess: Send + Sync {
+    fn tool_specs(&self) -> Vec<ToolSpec>;
+    fn execute(&self, name: &str, args: &Value, root: &Path) -> Option<ToolOutcome>;
+}
+
 pub const PUBLISH_TITLE_MAX_CHARS: usize = 200;
 pub const PUBLISH_BODY_MAX_BYTES: usize = 20_000;
 
@@ -55,6 +60,7 @@ static WRITE_SCOPE: std::sync::RwLock<Option<WriteScope>> = std::sync::RwLock::n
 thread_local! {
     static BLYTE_REQUEST: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static BLYTE_STARTED_BY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static MCP_TOOLS: std::cell::RefCell<Option<Arc<dyn McpToolAccess>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Absolute, canonical directories where `write` and `edit` may write without user approval.
@@ -330,6 +336,14 @@ pub fn land_tool() -> Option<Arc<dyn LandTool>> {
         .read()
         .map(|r| r.clone())
         .unwrap_or_else(|e| e.into_inner().clone())
+}
+
+pub fn set_mcp_tools(tools: Option<Arc<dyn McpToolAccess>>) {
+    MCP_TOOLS.with(|cell| *cell.borrow_mut() = tools);
+}
+
+pub fn mcp_tools() -> Option<Arc<dyn McpToolAccess>> {
+    MCP_TOOLS.with(|cell| cell.borrow().clone())
 }
 
 pub fn set_write_scope(scope: Option<WriteScope>) {
@@ -652,13 +666,13 @@ pub struct ToolOutcome {
 }
 
 impl ToolOutcome {
-    fn ok(s: impl Into<String>) -> Self {
+    pub fn ok(s: impl Into<String>) -> Self {
         Self {
             content: s.into(),
             is_error: false,
         }
     }
-    fn err(s: impl Into<String>) -> Self {
+    pub fn err(s: impl Into<String>) -> Self {
         Self {
             content: s.into(),
             is_error: true,
@@ -1074,6 +1088,10 @@ fn bash_description() -> String {
 }
 
 pub fn specs() -> Vec<ToolSpec> {
+    specs_for_mode(true)
+}
+
+pub fn specs_for_mode(include_mcp: bool) -> Vec<ToolSpec> {
     let mut tools = vec![
         ToolSpec {
             name: "read".into(),
@@ -1265,6 +1283,17 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         });
     }
+    if include_mcp {
+        if let Some(mcp) = mcp_tools() {
+            let mut seen: std::collections::HashSet<String> =
+                tools.iter().map(|t| t.name.clone()).collect();
+            for spec in mcp.tool_specs() {
+                if seen.insert(spec.name.clone()) {
+                    tools.push(spec);
+                }
+            }
+        }
+    }
     tools
 }
 
@@ -1332,8 +1361,21 @@ pub fn execute_with_timeout(
     args: &Value,
     timeout: Duration,
 ) -> ToolOutcome {
+    execute_with_timeout_for_mode(root, shell, fs, name, args, timeout, true)
+}
+
+pub fn execute_with_timeout_for_mode(
+    root: &Path,
+    shell: &dyn Shell,
+    fs: &dyn Fs,
+    name: &str,
+    args: &Value,
+    timeout: Duration,
+    allow_mcp: bool,
+) -> ToolOutcome {
     let ceiling = command_ceiling(name, args);
-    let mut outcome = execute_unbounded(root, shell, fs, name, args, ceiling.min(timeout));
+    let mut outcome =
+        execute_unbounded(root, shell, fs, name, args, ceiling.min(timeout), allow_mcp);
     outcome.content = if name == "read" {
         bound_output_with(&outcome.content, READ_LINE_BUDGET, READ_LINE_CHARS)
     } else if name == "grep" {
@@ -1358,6 +1400,7 @@ fn execute_unbounded(
     name: &str,
     args: &Value,
     command_timeout: Duration,
+    allow_mcp: bool,
 ) -> ToolOutcome {
     let s = |k: &str| {
         args.get(k)
@@ -2121,7 +2164,16 @@ fn execute_unbounded(
                 Err(text) => ToolOutcome::err(text),
             }
         }
-        other => ToolOutcome::err(format!("unknown tool: {other}")),
+        other => {
+            if allow_mcp {
+                if let Some(mcp) = mcp_tools() {
+                    if let Some(outcome) = mcp.execute(other, args, root) {
+                        return outcome;
+                    }
+                }
+            }
+            ToolOutcome::err(format!("unknown tool: {other}"))
+        }
     }
 }
 

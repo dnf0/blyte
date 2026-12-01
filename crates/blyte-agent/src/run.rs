@@ -1018,7 +1018,6 @@ impl<'a> Runner<'a> {
     ) -> (Outcome, RunReport) {
         let mut deadline = deadline;
         let mut report = RunReport::default();
-        let specs = tools::specs();
         let mut last_sent: Option<Vec<Message>> = None;
         let mut last_failed: Vec<String> = Vec::new();
         let mut last_fingerprint: Option<String> = None;
@@ -1231,10 +1230,11 @@ impl<'a> Runner<'a> {
             }
             prev_turn_start = Some(turn_start);
 
+            let is_converse = state.brief.instructions.is_some() && !self.research;
             let mut req = Request {
                 system: system.to_string(),
                 messages: self.context.build(state, history),
-                tools: specs.clone(),
+                tools: tools::specs_for_mode(is_converse),
                 max_output_tokens: None,
                 timeout: None,
             };
@@ -1512,13 +1512,14 @@ impl<'a> Runner<'a> {
                             // No run deadline: each tool's own ceiling applies (300 s for most,
                             // longer for `blyte edit-finish`, which runs the check).
                             .unwrap_or(Duration::MAX);
-                        tools::execute_with_timeout(
+                        tools::execute_with_timeout_for_mode(
                             &self.root,
                             self.shell,
                             self.fs,
                             &call.name,
                             &call.arguments,
                             tool_timeout,
+                            is_converse,
                         )
                     };
 

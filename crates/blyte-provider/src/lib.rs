@@ -500,15 +500,27 @@ mod tests {
 
     #[test]
     fn test_pricing_gemini_4_argon() {
+        let intro = Pricing {
+            input: 2.00,
+            cached: 0.10,
+            output: 10.00,
+        };
+        let post_intro = Pricing {
+            input: 4.00,
+            cached: 0.20,
+            output: 20.00,
+        };
+        let expected = if today_utc() <= (2026, 11, 30) {
+            intro
+        } else {
+            post_intro
+        };
+
         let p = pricing("vertex/gemini-4-argon").expect("known price");
-        assert_eq!(p.input, 2.00);
-        assert_eq!(p.cached, 0.10);
-        assert_eq!(p.output, 10.00);
+        assert_eq!(p, expected);
 
         let p2 = pricing("gemini-4-argon").expect("known price");
-        assert_eq!(p2.input, 2.00);
-        assert_eq!(p2.cached, 0.10);
-        assert_eq!(p2.output, 10.00);
+        assert_eq!(p2, expected);
     }
 
     #[test]

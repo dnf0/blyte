@@ -147,6 +147,7 @@ fn make_surface(root: PathBuf) -> (Surface, Arc<Mutex<Vec<String>>>) {
         .and_then(|s| s.to_str())
         .unwrap_or("repo")
         .to_string();
+    let mcp = Arc::new(blyte_cli::mcp::McpManager::empty_in(&root));
     let surface = Surface {
         surface_id: "s00000000000000aa".to_string(),
         surface_name: repo.clone(),
@@ -162,6 +163,7 @@ fn make_surface(root: PathBuf) -> (Surface, Arc<Mutex<Vec<String>>>) {
         open_codes: blyte_cli::serve::OpenCodes::new(),
         requests: Arc::new(RequestsState::new()),
         publisher: Arc::new(RealPublisher),
+        mcp,
         reconcile_lock: Mutex::new(()),
         reconcile_requested: std::sync::atomic::AtomicBool::new(false),
     };
