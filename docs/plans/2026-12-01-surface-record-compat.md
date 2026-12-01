@@ -94,3 +94,91 @@ read it, and requiring it made every surface stopped by an older blyte
 unreadable, so neither `blyte --resume` nor a bare `blyte` could start.
 The registry entry keeps and still requires the runtime.
 ```
+
+## Task S2: an unreadable stopped surface no longer blocks the folder
+
+**Depends on:** S1 (merged on this branch).
+
+**Problem.** `surface_dir::list_records_for_root` (and `list_records_in`) return `Err` as soon as one
+surface directory's `surface.json` cannot be read or parsed, and `surfaces_cmd::stopped_surfaces_for_root`
+returns `Err` as soon as one `entries.jsonl` has an invalid line. So one bad file stops `blyte` from
+starting in that folder (the picker, and surface start or resume in `serve.rs`), and also breaks
+`blyte surfaces --stopped`, `/api/surfaces` and `blyte clean`. The registry already handles this: it
+collects `surface_registry::UnreadableRecord { path, reason }` and `report_unreadable` prints
+`blyte: skipped surface record <path>: <reason>` on stderr. Do the same for surface records.
+
+**What to build.**
+- `crates/blyte-cli/src/surface_dir.rs`: add
+  `pub struct RecordListing { pub records: Vec<LocatedRecord>, pub unreadable: Vec<crate::surface_registry::UnreadableRecord> }`
+  (derive `Debug, Clone, Default, PartialEq, Eq`). `list_records_in` and `list_records_for_root` return
+  `Result<RecordListing, String>`. For a surface directory whose `surface.json` exists but cannot be read
+  (an I/O error other than NotFound) or fails `parse_record_text` (bad JSON, id mismatch, invalid name),
+  push an `UnreadableRecord` with `path` = that `surface.json` and `reason` = the error, and go on to
+  the next directory. The `reason` must not repeat the path (split `parse_record_text` so the path is
+  added only where an `Err` is still returned, or strip it). Everything that returns `Err` today for any
+  other reason still does: the directory cannot be read, a directory name that is not a valid surface
+  id, and so on. `list_records_for_root` merges both directories' `unreadable` lists.
+- `crates/blyte-cli/src/surfaces_cmd.rs`: add
+  `pub struct StoppedListing { pub surfaces: Vec<StoppedSurface>, pub unreadable: Vec<UnreadableRecord> }`.
+  `stopped_surfaces` and `stopped_surfaces_for_root` return `Result<StoppedListing, String>`; they carry
+  the record listing's `unreadable`, and when `scan_entries_summary` fails for a surface, they leave that
+  surface out and add `UnreadableRecord { path: <its entries.jsonl>, reason }`. `load_picker_candidates`
+  returns `(Vec<RegistryEntry>, Vec<StoppedSurface>, Vec<UnreadableRecord>)`.
+- Callers report the unreadable records and carry on:
+  - `run_stopped_surfaces` (`blyte surfaces --stopped`): `report_unreadable` to `err` before the
+    output; stdout (table or `--json`) is unchanged and the exit code is 0.
+  - `crates/blyte-cli/src/main.rs`, the picker call: `report_unreadable` to stderr, then go on.
+  - `serve.rs`, `handle_surfaces` (`/api/surfaces`): append the stopped listing's unreadable records to
+    the payload's existing `unreadable` array, in the same `{"path", "reason"}` shape.
+  - `serve.rs`, surface start/resume (the `list_records_for_root` call near line 2705):
+    `report_unreadable` to `err`, then use `records`.
+  - `crates/blyte-cli/src/clean.rs`, `clean_surfaces`: never remove an unreadable record's directory; add
+    the line `skipped surface record <path>: <reason>` to the returned lines for each, and go on.
+
+No fallbacks: an unreadable record is never parsed partly or given made-up values. It is left out and
+named, with its reason, every time a listing skips it.
+
+**Tests** (add to the existing test files named; follow the patterns already in them):
+1. `test_surface_dir.rs`, `list_records_skips_unreadable_record_and_names_it`: a folder with one valid
+   record and one directory `s00000000000000bb` whose `surface.json` is `not json`. Assert that
+   `list_records_for_root` is `Ok`, with `records` holding just the valid one, and `unreadable` holding one
+   entry whose `path` is that `surface.json` and whose `reason` is non-empty and does not contain the path.
+2. `test_surface_dir.rs`, `list_records_reports_id_mismatch_as_unreadable`: a valid record JSON written
+   into a directory with a different valid id appears in `unreadable` with a reason containing
+   `expected`, and not in `records`.
+3. `test_surfaces_stopped.rs`, `stopped_surfaces_skip_unreadable_record`: a valid stopped record and an
+   unreadable one. `stopped_surfaces` lists the valid one and reports the other in `unreadable`.
+4. `test_surfaces_stopped.rs`, `stopped_surfaces_skip_surface_with_invalid_entries`: a stopped surface
+   whose `entries.jsonl` has an invalid line followed by a valid line (so it is not a trailing partial
+   line) is left out of `surfaces`. `unreadable` has its `entries.jsonl` path.
+5. `test_surfaces_stopped.rs`, `picker_candidates_return_unreadable_records`: `load_picker_candidates`
+   on a folder with no running surfaces, one valid stopped surface and one unreadable record returns the
+   valid one as stopped and the unreadable one in the third element.
+6. `test_surfaces_cmd.rs` (next to `run_surfaces_lists_valid_surface_and_prints_skipped_line_on_stderr`):
+   `run_stopped_surfaces_lists_valid_surface_and_prints_skipped_line_on_stderr` returns 0, stdout names
+   the valid surface, and stderr contains `blyte: skipped surface record ` followed by the bad
+   `surface.json` path.
+7. `test_clean_surfaces.rs`: `clean_surfaces_keeps_unreadable_record` uses an unreadable record directory
+   older than the threshold (set its mtimes the way the neighbouring tests do). After
+   `clean_surfaces(.., dry_run=false, ..)`, the directory still exists, and the returned lines include
+   `skipped surface record <path>: `.
+8. Update every existing caller in tests of `list_records_in`, `list_records_for_root`,
+   `stopped_surfaces` and `load_picker_candidates` to the new return types (`.records`, `.surfaces`,
+   the third tuple element).
+
+Tests 1 to 7 fail on the current code.
+
+**Constraints.** The registry code and its tests are unchanged. No new comments. Apart from the files
+named above and the return-type updates in test 8, existing tests pass unmodified.
+
+**Commit message:**
+
+```
+fix(surface): skip an unreadable surface record instead of failing
+
+One surface.json that could not be parsed, or one bad entries.jsonl,
+made every listing of the folder's surfaces fail, so blyte could not
+start there. Listings now leave that surface out and name the file and
+the reason on stderr, as the registry already does; blyte clean never
+removes such a directory.
+```
