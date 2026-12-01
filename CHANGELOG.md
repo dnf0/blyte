@@ -1,3 +1,10 @@
+## v0.86.1 (2026-12-01)
+
+### Fix
+
+- **dispatch**: report a refused dispatch instead of the earlier run (#507)
+- **surface**: load pre-0.84 surface records and skip unreadable ones (#506)
+
 ## v0.86.0 (2026-12-01)
 
 ### Feat
