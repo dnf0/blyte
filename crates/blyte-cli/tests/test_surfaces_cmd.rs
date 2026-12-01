@@ -10,8 +10,9 @@ use std::thread;
 use std::time::Duration;
 
 use blyte_agent::sandbox::surface_token_path_for_id;
+use blyte_cli::surface_dir::{surface_dir, write_record_in, SurfaceRecord};
 use blyte_cli::surface_registry::{entry_path, write_entry, RegistryEntry, SurfaceState};
-use blyte_cli::surfaces_cmd::{run_open, run_surfaces};
+use blyte_cli::surfaces_cmd::{run_open, run_stopped_surfaces, run_surfaces};
 
 static ENV_MUTEX: Mutex<()> = Mutex::new(());
 
@@ -614,6 +615,55 @@ fn run_surfaces_lists_valid_surface_and_prints_skipped_line_on_stderr() {
     assert!(
         json_stderr.contains("missing field `state`"),
         "{json_stderr}"
+    );
+    assert!(bad_path.exists());
+}
+
+#[test]
+fn run_stopped_surfaces_lists_valid_surface_and_prints_skipped_line_on_stderr() {
+    let state = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(repo.path())
+        .status()
+        .unwrap()
+        .success());
+
+    let valid_id = "s00000000000000aa";
+    write_record_in(
+        &surface_dir(repo.path(), valid_id),
+        &SurfaceRecord {
+            id: valid_id.to_string(),
+            name: "alpha".to_string(),
+            pid: 999_999,
+            port: 0,
+            started_at: 1_700_000_100,
+            session_id: format!("sess-{valid_id}"),
+        },
+    )
+    .unwrap();
+
+    let bad_dir = surface_dir(repo.path(), "s00000000000000bb");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    let bad_path = bad_dir.join("surface.json");
+    std::fs::write(&bad_path, "not json").unwrap();
+    let canonical_bad_path = bad_path.canonicalize().unwrap();
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_stopped_surfaces(repo.path(), state.path(), false, &mut out, &mut err);
+    assert_eq!(code, 0);
+    let stdout = String::from_utf8(out).unwrap();
+    let stderr = String::from_utf8(err).unwrap();
+    assert!(stdout.contains("alpha"), "{stdout}");
+    let expected_prefix = format!(
+        "blyte: skipped surface record {}: ",
+        canonical_bad_path.display()
+    );
+    assert!(
+        stderr.contains(&expected_prefix),
+        "expected {expected_prefix:?} in stderr: {stderr}"
     );
     assert!(bad_path.exists());
 }

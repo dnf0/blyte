@@ -133,7 +133,6 @@ fn write_surface_files(repo_dir: &Path, home: &Path, surface_id: &str, port: u16
             port,
             session_id: format!("session-{surface_id}"),
             started_at: 1_700_000_000,
-            runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
         },
     )
     .unwrap();

@@ -743,11 +743,19 @@ fn load_picker_candidates_errors_when_stopped_surface_record_is_unreadable() {
     let bad_record = bad_surface_dir.join("surface.json");
     std::fs::write(&bad_record, "{not valid json").unwrap();
 
-    let err = load_picker_candidates(&reg_dir, &state_dir, &repo)
-        .expect_err("expected error when stopped surface record is corrupt");
+    let (running, stopped, unreadable) =
+        load_picker_candidates(&reg_dir, &state_dir, &repo).unwrap();
+    assert!(running.is_empty());
+    assert!(stopped.is_empty());
+    assert_eq!(unreadable.len(), 1);
     assert!(
-        err.contains("surface.json"),
-        "error should name the unreadable stopped surface record: {err}"
+        unreadable[0]
+            .path
+            .display()
+            .to_string()
+            .contains("surface.json"),
+        "expected unreadable path to name surface.json: {:?}",
+        unreadable[0]
     );
 }
 

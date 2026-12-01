@@ -573,17 +573,19 @@ fn main() {
             cli.foreground,
             cli.new,
         ) {
-            let (running, stopped) = match blyte_cli::surfaces_cmd::load_picker_candidates(
-                &reg_dir,
-                &state_dir,
-                &repl_config.repo_root,
-            ) {
-                Ok(candidates) => candidates,
-                Err(e) => {
-                    eprintln!("blyte: {e}");
-                    std::process::exit(1);
-                }
-            };
+            let (running, stopped, unreadable) =
+                match blyte_cli::surfaces_cmd::load_picker_candidates(
+                    &reg_dir,
+                    &state_dir,
+                    &repl_config.repo_root,
+                ) {
+                    Ok(candidates) => candidates,
+                    Err(e) => {
+                        eprintln!("blyte: {e}");
+                        std::process::exit(1);
+                    }
+                };
+            blyte_cli::surface_registry::report_unreadable(&unreadable, &mut std::io::stderr());
             if !running.is_empty() || !stopped.is_empty() {
                 let stdin = std::io::stdin();
                 let mut reader = stdin.lock();

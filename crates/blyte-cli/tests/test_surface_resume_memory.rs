@@ -754,7 +754,6 @@ fn clean_removes_conversation_file_for_old_stopped_surface() {
         port: unused_port,
         session_id: "sess-old".to_string(),
         started_at: now_secs - 20 * day_secs,
-        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
     };
     let sdir = surface_dir(&repo, id);
     surface_dir::write_record_in(&sdir, &record).unwrap();

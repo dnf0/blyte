@@ -2704,11 +2704,18 @@ pub fn clean_surfaces(
     }
 
     let state_dir = crate::surface_registry::state_dir()?;
-    let records = crate::surface_dir::list_records_for_root(main_checkout, Some(&state_dir))?;
+    let listing = crate::surface_dir::list_records_for_root(main_checkout, Some(&state_dir))?;
+    for record in &listing.unreadable {
+        lines.push(format!(
+            "skipped surface record {}: {}",
+            record.path.display(),
+            record.reason
+        ));
+    }
     let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now_secs);
     let max_age = std::time::Duration::from_secs(older_than_days.saturating_mul(86_400));
 
-    for located in records {
+    for located in listing.records {
         if crate::surface_dir::is_running(&located.record) {
             continue;
         }

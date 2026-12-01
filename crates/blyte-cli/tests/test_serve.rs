@@ -1367,7 +1367,7 @@ fn bare_blyte_starts_the_surface_without_a_terminal() {
         !repo.join(".wt/surface.json").exists(),
         "legacy .wt/surface.json must not be created"
     );
-    let records = list_records_in(&surfaces_dir(&repo)).unwrap();
+    let records = list_records_in(&surfaces_dir(&repo)).unwrap().records;
     assert_eq!(
         records.len(),
         1,
@@ -1858,7 +1858,10 @@ fn secret_never_leaks_and_origin_check_stays() {
     assert!(!wt_dir.join("surface.json").exists());
     assert!(!wt_dir.join("surface.token").exists());
     assert!(!wt_dir.join("sessions").exists());
-    assert_eq!(list_records_in(&surfaces_dir(&repo)).unwrap().len(), 1);
+    assert_eq!(
+        list_records_in(&surfaces_dir(&repo)).unwrap().records.len(),
+        1
+    );
     assert_no_file_under_contains(&wt_dir, &token);
 
     stop.store(true, Ordering::Relaxed);
@@ -2776,7 +2779,6 @@ fn a_runs_changed_post_combines_without_waiting_for_the_timer() {
             port: 0,
             session_id: "sess-init".to_string(),
             started_at: now,
-            runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
         },
     )
     .unwrap();
@@ -3694,7 +3696,10 @@ fn surface_keeps_token_out_of_wt_and_rejects_unauthenticated_actions() {
     assert!(!repo.join(".wt/surface.json").exists());
     assert!(!repo.join(".wt/surface.token").exists());
     assert!(!repo.join(".wt/sessions").exists());
-    assert_eq!(list_records_in(&surfaces_dir(&repo)).unwrap().len(), 1);
+    assert_eq!(
+        list_records_in(&surfaces_dir(&repo)).unwrap().records.len(),
+        1
+    );
     assert_no_file_under_contains(&repo.join(".wt"), &token);
 
     let token_dir = fake_home.join(".local/state/blyte/surface");
@@ -3888,7 +3893,7 @@ fn started_surface_writes_registry_entry_with_metadata_and_idle() {
         None,
     );
 
-    let records = list_records_in(&surfaces_dir(&repo)).unwrap();
+    let records = list_records_in(&surfaces_dir(&repo)).unwrap().records;
     assert_eq!(records.len(), 1);
     let rec = &records[0].record;
 
@@ -3923,7 +3928,7 @@ fn stopped_surface_removes_registry_entry_and_keeps_surface_record() {
         None,
     );
 
-    let records = list_records_in(&surfaces_dir(&repo)).unwrap();
+    let records = list_records_in(&surfaces_dir(&repo)).unwrap().records;
     assert_eq!(records.len(), 1);
     let surface_id = records[0].record.id.clone();
     assert!(entry_path(&reg_dir, &surface_id).exists());
@@ -3932,7 +3937,7 @@ fn stopped_surface_removes_registry_entry_and_keeps_surface_record() {
     assert_eq!(running.handle.join().unwrap(), 0);
 
     assert!(!entry_path(&reg_dir, &surface_id).exists());
-    let records_after = list_records_in(&surfaces_dir(&repo)).unwrap();
+    let records_after = list_records_in(&surfaces_dir(&repo)).unwrap().records;
     assert_eq!(records_after.len(), 1);
     assert_eq!(records_after[0].record.id, surface_id);
 }
@@ -4016,8 +4021,11 @@ fn explicit_name_used_in_different_repo_fails_and_writes_no_registry_entry() {
         err_text.contains("a running surface is already named reg-cross-repo-name"),
         "expected existing pick_name duplicate error, got: {err_text}"
     );
-    assert!(list_records_in(&surfaces_dir(&repo2)).unwrap().is_empty());
-    let first_records = list_records_in(&surfaces_dir(&repo1)).unwrap();
+    assert!(list_records_in(&surfaces_dir(&repo2))
+        .unwrap()
+        .records
+        .is_empty());
+    let first_records = list_records_in(&surfaces_dir(&repo1)).unwrap().records;
     assert_eq!(first_records.len(), 1);
     let first_id = &first_records[0].record.id;
     assert!(entry_path(&reg_dir, first_id).exists());
@@ -4195,7 +4203,7 @@ fn registry_doing_tracks_running_turn_first_line_and_returns_to_idle() {
         Box::new(runner),
     );
 
-    let records = list_records_in(&surfaces_dir(&repo)).unwrap();
+    let records = list_records_in(&surfaces_dir(&repo)).unwrap().records;
     assert_eq!(records.len(), 1);
     let surface_id = records[0].record.id.clone();
 
@@ -4309,7 +4317,7 @@ fn start_recording_surface(
         },
         Box::new(runner),
     );
-    let records = list_records_in(&surfaces_dir(repo)).unwrap();
+    let records = list_records_in(&surfaces_dir(repo)).unwrap().records;
     assert_eq!(records.len(), 1);
     let surface_id = records[0].record.id.clone();
     (running, surface_id, prompts)

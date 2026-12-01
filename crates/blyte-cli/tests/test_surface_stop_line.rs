@@ -361,17 +361,37 @@ fn api_surfaces_lists_stopped_surface_for_folder_and_excludes_running_surface() 
     );
 
     std::fs::write(&stopped_entries_path, "not valid json\n").unwrap();
-    let (err_status, err_body) = fetch_surfaces(running.port, &running.token);
+    let (bad_status, bad_body) = fetch_surfaces(running.port, &running.token);
     assert!(
-        err_status.starts_with("HTTP/1.1 500"),
-        "expected 500 on unreadable stopped entries, got {err_status:?} body={err_body}"
+        bad_status.starts_with("HTTP/1.1 200"),
+        "expected 200 OK on unreadable stopped entries, got {bad_status:?} body={bad_body}"
     );
     assert!(
-        err_body["error"]
+        bad_body["stopped"]
+            .as_array()
+            .expect("stopped array")
+            .is_empty(),
+        "unreadable stopped surface must be omitted: {bad_body}"
+    );
+    let unreadable = bad_body["unreadable"].as_array().expect("unreadable array");
+    assert_eq!(
+        unreadable.len(),
+        1,
+        "expected 1 unreadable record: {bad_body}"
+    );
+    assert_eq!(
+        unreadable[0]["path"].as_str().unwrap_or(""),
+        stopped_entries_path
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+    );
+    assert!(
+        unreadable[0]["reason"]
             .as_str()
             .unwrap_or("")
             .contains("invalid entry"),
-        "expected error detail in 500 response: {err_body}"
+        "expected invalid entry reason in unreadable record: {bad_body}"
     );
 
     let (running_code, _) = running.stop_and_join();

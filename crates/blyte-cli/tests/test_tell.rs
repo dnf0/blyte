@@ -175,7 +175,7 @@ fn start_surface(repo: &Path, name: &str) -> RunningSurface {
         std::thread::sleep(Duration::from_millis(5));
     };
 
-    let records = list_records_in(&surfaces_dir(repo)).unwrap();
+    let records = list_records_in(&surfaces_dir(repo)).unwrap().records;
     assert_eq!(records.len(), 1);
     let id = records[0].record.id.clone();
 

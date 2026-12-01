@@ -262,7 +262,7 @@ fn surface_runtime_info_generates_distinct_boot_ids_and_validates() {
 }
 
 #[test]
-fn surface_record_and_registry_entry_round_trip_runtime_and_reject_missing_fields() {
+fn surface_record_omits_runtime_and_registry_entry_requires_it() {
     let tmp = tempfile::tempdir().unwrap();
     let fake_bin = tmp.path().join("blyte");
     std::fs::write(&fake_bin, b"fake-blyte-binary").unwrap();
@@ -277,17 +277,13 @@ fn surface_record_and_registry_entry_round_trip_runtime_and_reject_missing_field
         port: 4321,
         session_id: "sess-1".to_string(),
         started_at: 1_700_000_000,
-        runtime: runtime.clone(),
     };
     write_record_in(&sdir, &record).unwrap();
     let raw_record: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(sdir.join("surface.json")).unwrap()).unwrap();
-    assert_eq!(raw_record["version"], "0.83.0 (abc1234)");
-    assert_eq!(raw_record["boot_id"], "boot-rt-1");
-    assert_eq!(
-        raw_record["binary_fingerprint"]["path"],
-        fake_bin.to_string_lossy().as_ref()
-    );
+    assert!(raw_record.get("version").is_none());
+    assert!(raw_record.get("boot_id").is_none());
+    assert!(raw_record.get("binary_fingerprint").is_none());
     let loaded_record = read_record_in(&sdir, &record.id).unwrap();
     assert_eq!(loaded_record, record);
 
@@ -298,11 +294,22 @@ fn surface_record_and_registry_entry_round_trip_runtime_and_reject_missing_field
         r#"{"id":"s00000000000000a2","name":"legacy","pid":123,"port":0,"session_id":"s","started_at":1}"#,
     )
     .unwrap();
-    let rec_err = read_record_in(&legacy_dir, "s00000000000000a2").unwrap_err();
-    assert!(
-        rec_err.contains("missing field"),
-        "expected missing field error for legacy surface.json, got: {rec_err}"
-    );
+    let legacy_record = read_record_in(&legacy_dir, "s00000000000000a2").unwrap();
+    assert_eq!(legacy_record.name, "legacy");
+    assert_eq!(legacy_record.pid, 123);
+    assert_eq!(legacy_record.session_id, "s");
+    assert_eq!(legacy_record.started_at, 1);
+
+    let newer_dir = tmp.path().join("s00000000000000a3");
+    std::fs::create_dir_all(&newer_dir).unwrap();
+    std::fs::write(
+        newer_dir.join("surface.json"),
+        r#"{"id":"s00000000000000a3","name":"newer","pid":7,"port":0,"session_id":"s3","started_at":2,"version":"0.85.0 (055df959)","binary_fingerprint":{"path":"/x/blyte","size":1,"modified_secs":1,"modified_nanos":0},"boot_id":"b"}"#,
+    )
+    .unwrap();
+    let newer_record = read_record_in(&newer_dir, "s00000000000000a3").unwrap();
+    assert_eq!(newer_record.name, "newer");
+    assert_eq!(newer_record.pid, 7);
 
     let reg_dir = tmp.path().join("registry");
     let entry = make_entry(
@@ -654,18 +661,18 @@ fn real_surface_startup_records_version_fingerprint_and_boot_id_everywhere() {
         .parse()
         .unwrap();
 
-    let records = list_records_in(&surfaces_dir(&repo)).unwrap();
+    let records = list_records_in(&surfaces_dir(&repo)).unwrap().records;
     assert_eq!(records.len(), 1);
     let rec = &records[0].record;
-    assert_eq!(rec.runtime.version, CURRENT_VERSION);
-    assert!(!rec.runtime.boot_id.is_empty());
-    assert!(!rec.runtime.is_stale().unwrap());
 
     let reg = read_entries(&state_dir.join("surfaces")).unwrap();
     assert!(reg.unreadable.is_empty(), "{:?}", reg.unreadable);
     assert_eq!(reg.entries.len(), 1);
     let entry = &reg.entries[0];
-    assert_eq!(entry.runtime, rec.runtime);
+    assert_eq!(entry.id, rec.id);
+    assert_eq!(entry.runtime.version, CURRENT_VERSION);
+    assert!(!entry.runtime.boot_id.is_empty());
+    assert!(!entry.runtime.is_stale().unwrap());
 
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
@@ -679,8 +686,8 @@ fn real_surface_startup_records_version_fingerprint_and_boot_id_everywhere() {
     stream.read_to_string(&mut raw).unwrap();
     let (_, resp_body) = raw.split_once("\r\n\r\n").unwrap();
     let session_json: serde_json::Value = serde_json::from_str(resp_body).unwrap();
-    assert_eq!(session_json["version"], rec.runtime.version);
-    assert_eq!(session_json["boot_id"], rec.runtime.boot_id);
+    assert_eq!(session_json["version"], entry.runtime.version);
+    assert_eq!(session_json["boot_id"], entry.runtime.boot_id);
     assert_eq!(session_json["stale"], false);
 
     let pid = guard.0.as_ref().unwrap().id().to_string();
