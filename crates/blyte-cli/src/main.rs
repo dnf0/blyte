@@ -119,6 +119,9 @@ fn main() {
             blyte_cli::cli::Command::Undo(args) => {
                 std::process::exit(blyte_cli::in_place_review::undo(&args));
             }
+            blyte_cli::cli::Command::Mcp(args) => {
+                std::process::exit(blyte_cli::mcp::cli::run(&args));
+            }
             blyte_cli::cli::Command::Clean(args) => {
                 std::process::exit(blyte_cli::clean::run(&args));
             }

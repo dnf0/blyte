@@ -1,0 +1,24 @@
+//! Core Model Context Protocol (MCP) configuration, transports, client, and CLI.
+
+pub mod cli;
+pub mod client;
+pub mod config;
+pub mod http;
+pub mod protocol;
+pub mod stdio;
+
+pub use client::{McpClient, McpTransport, DEFAULT_TIMEOUT};
+pub use config::{
+    add_user_server, expand_env_vars, load_config_file, load_configured_servers,
+    project_config_path, remove_user_server, save_config_file, trust_store_path, user_config_dir,
+    user_config_path, validate_server_name, ApprovalPolicy, ConfiguredServer, EnvLookup,
+    McpConfigError, McpConfigFile, ProjectTrustStore, ServerConfig, ServerSource, ServerTransport,
+    TransportKind,
+};
+pub use http::StreamableHttpTransport;
+pub use protocol::{
+    ContentBlock, ImplementationInfo, InitializeResult, JsonRpcErrorObject, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, McpError, ResourceContent, Tool, ToolAnnotations,
+    ToolCallResult, ToolsListResult, JSONRPC_VERSION, MCP_PROTOCOL_VERSION,
+};
+pub use stdio::StdioTransport;

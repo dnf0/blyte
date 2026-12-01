@@ -92,6 +92,58 @@ pub enum Command {
     Instructions(InstructionsArgs),
     /// Restore a folder to its state before an in-place run
     Undo(UndoArgs),
+    /// Manage Model Context Protocol (MCP) server configurations
+    Mcp(McpArgs),
+}
+
+#[derive(clap::Args, Debug, PartialEq, Clone)]
+pub struct McpArgs {
+    #[command(subcommand)]
+    pub action: McpAction,
+}
+
+#[derive(clap::Subcommand, Debug, PartialEq, Clone)]
+pub enum McpAction {
+    /// List configured MCP servers
+    List {
+        /// Output servers as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add an MCP server to user configuration
+    Add(McpAddArgs),
+    /// Remove an MCP server from user configuration
+    Remove {
+        /// Name of the MCP server to remove
+        name: String,
+    },
+}
+
+#[derive(clap::Args, Debug, PartialEq, Clone)]
+pub struct McpAddArgs {
+    /// Name for the MCP server
+    pub name: String,
+    /// Server URL (for HTTP) or command (for stdio)
+    #[arg(value_name = "URL_OR_COMMAND")]
+    pub target: String,
+    /// Transport type: 'http' or 'stdio' (inferred when omitted)
+    #[arg(long, value_enum)]
+    pub transport: Option<crate::mcp::config::TransportKind>,
+    /// HTTP header in KEY=VAL form (repeatable)
+    #[arg(long = "header", value_name = "KEY=VAL")]
+    pub headers: Vec<String>,
+    /// Environment variable in KEY=VAL form for stdio servers (repeatable)
+    #[arg(long = "env", value_name = "KEY=VAL")]
+    pub env: Vec<String>,
+    /// Tool approval policy: 'read_only' (default), 'auto', or 'ask'
+    #[arg(long, value_enum, default_value_t = crate::mcp::config::ApprovalPolicy::ReadOnly)]
+    pub approval: crate::mcp::config::ApprovalPolicy,
+    /// Overwrite an existing server with the same name
+    #[arg(long)]
+    pub replace: bool,
+    /// Arguments passed to a stdio server command (after `--`)
+    #[arg(last = true, value_name = "ARGS")]
+    pub args: Vec<String>,
 }
 
 #[derive(clap::Args, Debug, PartialEq, Clone)]
