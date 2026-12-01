@@ -129,6 +129,7 @@ struct MockOAuthState {
     dcr_calls: usize,
     refresh_calls: usize,
     initialize_calls: usize,
+    mcp_requests: usize,
     protected_resource_mode: ProtectedResourceMode,
     fail_tool_rpc_error: Option<String>,
 }
@@ -163,6 +164,7 @@ impl MockOAuthServer {
             dcr_calls: 0,
             refresh_calls: 0,
             initialize_calls: 0,
+            mcp_requests: 0,
             protected_resource_mode: ProtectedResourceMode::Normal,
             fail_tool_rpc_error: None,
         }));
@@ -550,6 +552,7 @@ fn handle_mock_http_conn(stream: &mut std::net::TcpStream, state: &Arc<Mutex<Moc
     }
 
     if path == "/mcp" {
+        st.mcp_requests += 1;
         let auth = headers.get("authorization").map(String::as_str);
         let authorized = !st.force_401
             && auth
@@ -2013,4 +2016,186 @@ fn serve_fails_startup_when_mcp_config_is_malformed() {
         stderr.contains("mcp.json"),
         "expected error naming mcp.json, got stderr: {stderr}"
     );
+}
+
+#[test]
+fn connect_server_during_inflight_oauth_clears_auth_in_progress() {
+    let mock = MockOAuthServer::start(None);
+    let td = tempfile::tempdir().unwrap();
+    let cfg_path = td.path().join("mcp.json");
+    let trust_path = td.path().join("mcp-trust.json");
+    let auth_path = td.path().join("mcp-auth.json");
+
+    let manager = Arc::new(
+        McpManager::new(
+            cfg_path,
+            Some(td.path().to_path_buf()),
+            trust_path,
+            auth_path,
+        )
+        .unwrap()
+        .with_timeouts(Duration::from_secs(5), Duration::from_secs(5)),
+    );
+
+    let snap = manager
+        .add_server(
+            "notion",
+            ServerConfig::http(&mock.mcp_url, BTreeMap::new(), ApprovalPolicy::ReadOnly),
+            false,
+        )
+        .unwrap();
+    assert_eq!(snap.status, ServerStatus::NeedsAuth);
+
+    let first_authorize_url = manager.start_oauth("notion").unwrap();
+    assert!(manager.get_server("notion").unwrap().auth_in_progress);
+
+    let reconnected = manager.connect_server("notion").unwrap();
+    assert_eq!(reconnected.status, ServerStatus::NeedsAuth);
+    assert!(
+        !reconnected.auth_in_progress,
+        "connect_server must clear auth_in_progress when superseding in-flight OAuth"
+    );
+
+    let _ = simulate_browser_authorize(&first_authorize_url);
+    thread::sleep(Duration::from_millis(80));
+    assert!(!manager.get_server("notion").unwrap().auth_in_progress);
+
+    let second_authorize_url = manager
+        .start_oauth("notion")
+        .expect("future start_oauth must not be blocked after connect_server");
+    assert!(manager.get_server("notion").unwrap().auth_in_progress);
+
+    let (status, _) = simulate_browser_authorize(&second_authorize_url);
+    assert_eq!(status, 200);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let current = manager.get_server("notion").unwrap();
+        if current.status == ServerStatus::Connected && !current.auth_in_progress {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "second OAuth flow did not complete cleanly: {current:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn reload_config_and_add_server_preserve_inflight_oauth_and_needs_auth_servers() {
+    let oauth_mock = MockOAuthServer::start(None);
+    let needs_auth_mock = MockOAuthServer::start(None);
+    let added_mock = MockOAuthServer::start(None);
+    added_mock
+        .state
+        .lock()
+        .unwrap()
+        .valid_access_tokens
+        .push("preseed-token".to_string());
+
+    let td = tempfile::tempdir().unwrap();
+    let cfg_path = td.path().join("mcp.json");
+    let trust_path = td.path().join("mcp-trust.json");
+    let auth_path = td.path().join("mcp-auth.json");
+
+    let mut cfg = McpConfigFile::default();
+    cfg.mcp_servers.insert(
+        "oauth_srv".to_string(),
+        ServerConfig::http(
+            &oauth_mock.mcp_url,
+            BTreeMap::new(),
+            ApprovalPolicy::ReadOnly,
+        ),
+    );
+    cfg.mcp_servers.insert(
+        "needs_auth_srv".to_string(),
+        ServerConfig::http(
+            &needs_auth_mock.mcp_url,
+            BTreeMap::new(),
+            ApprovalPolicy::ReadOnly,
+        ),
+    );
+    save_config_file(&cfg_path, &cfg).unwrap();
+
+    let manager = Arc::new(
+        McpManager::new(
+            cfg_path,
+            Some(td.path().to_path_buf()),
+            trust_path,
+            auth_path,
+        )
+        .unwrap()
+        .with_timeouts(Duration::from_secs(5), Duration::from_secs(5)),
+    );
+    manager.connect_all();
+
+    assert_eq!(
+        manager.get_server("oauth_srv").unwrap().status,
+        ServerStatus::NeedsAuth
+    );
+    assert_eq!(
+        manager.get_server("needs_auth_srv").unwrap().status,
+        ServerStatus::NeedsAuth
+    );
+    let needs_auth_requests_before = needs_auth_mock.state.lock().unwrap().mcp_requests;
+    assert_eq!(needs_auth_requests_before, 1);
+
+    let authorize_url = manager.start_oauth("oauth_srv").unwrap();
+    assert!(manager.get_server("oauth_srv").unwrap().auth_in_progress);
+
+    manager.reload_config().unwrap();
+    assert!(
+        manager.get_server("oauth_srv").unwrap().auth_in_progress,
+        "reload_config must preserve in-flight OAuth server state"
+    );
+    assert_eq!(
+        needs_auth_mock.state.lock().unwrap().mcp_requests,
+        needs_auth_requests_before,
+        "reload_config must not synchronously reconnect unchanged NeedsAuth servers"
+    );
+
+    let mut added_headers = BTreeMap::new();
+    added_headers.insert(
+        "Authorization".to_string(),
+        "Bearer preseed-token".to_string(),
+    );
+    let added_snap = manager
+        .add_server(
+            "added_srv",
+            ServerConfig::http(&added_mock.mcp_url, added_headers, ApprovalPolicy::ReadOnly),
+            false,
+        )
+        .unwrap();
+    assert_eq!(added_snap.status, ServerStatus::Connected);
+
+    assert!(
+        manager.get_server("oauth_srv").unwrap().auth_in_progress,
+        "add_server must preserve unrelated server with auth_in_progress"
+    );
+    assert_eq!(
+        manager.get_server("needs_auth_srv").unwrap().status,
+        ServerStatus::NeedsAuth
+    );
+    assert_eq!(
+        needs_auth_mock.state.lock().unwrap().mcp_requests,
+        needs_auth_requests_before,
+        "add_server must not synchronously reconnect unrelated NeedsAuth servers"
+    );
+
+    let (status, _) = simulate_browser_authorize(&authorize_url);
+    assert_eq!(status, 200);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let current = manager.get_server("oauth_srv").unwrap();
+        if current.status == ServerStatus::Connected && !current.auth_in_progress {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "in-flight OAuth flow was broken by reload_config/add_server: {current:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
 }

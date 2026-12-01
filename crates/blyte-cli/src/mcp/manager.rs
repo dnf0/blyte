@@ -208,7 +208,10 @@ impl McpManager {
     }
 
     pub fn redact_text(&self, text: &str, root: &Path) -> String {
-        let mut redacted = apply_all_redactors(text, root, &self.auth_store_path);
+        let mut redacted = match apply_all_redactors(text, root, &self.auth_store_path) {
+            Ok(redacted) => redacted,
+            Err(e) => return format!("[redacted: {e}]"),
+        };
         let mut extra_pairs = Vec::new();
         if let Ok(guard) = self.state.lock() {
             let lookup = self.resolve_env_lookup().ok();
@@ -310,18 +313,23 @@ impl McpManager {
                 return Err(format!("MCP server '{name}' not found"));
             };
             if !srv.configured.enabled {
+                srv.generation = srv.generation.wrapping_add(1);
+                srv.auth_in_progress = false;
                 srv.client = None;
                 srv.tools.clear();
                 srv.status = ServerStatus::Disabled;
                 return Ok(srv.snapshot());
             }
             if !srv.configured.trusted {
+                srv.generation = srv.generation.wrapping_add(1);
+                srv.auth_in_progress = false;
                 srv.client = None;
                 srv.tools.clear();
                 srv.status = ServerStatus::UntrustedProject;
                 return Ok(srv.snapshot());
             }
             srv.generation = srv.generation.wrapping_add(1);
+            srv.auth_in_progress = false;
             (srv.configured.clone(), srv.generation)
         };
 
@@ -561,11 +569,7 @@ impl McpManager {
                 let name = srv.name.clone();
                 let mut next_generation = 0u64;
                 if let Some(mut existing) = guard.servers.remove(&name) {
-                    let same_target = existing.configured.config == srv.config
-                        && existing.configured.trusted == srv.trusted
-                        && existing.configured.source == srv.source;
-                    if same_target && srv.enabled && srv.trusted && existing.client.is_some() {
-                        existing.configured = srv;
+                    if existing.configured == srv {
                         next.insert(name, existing);
                         continue;
                     }
@@ -1154,23 +1158,27 @@ fn format_tool_call_result(result: &ToolCallResult) -> ToolOutcome {
     }
 }
 
-fn apply_all_redactors(text: &str, root: &Path, auth_store_path: &Path) -> String {
-    let mut redacted = match Redactor::for_root(root) {
-        Ok(r) => r.apply(text),
-        Err(_) => Redactor::from_pairs(Vec::new()).apply(text),
-    };
+fn apply_all_redactors(text: &str, root: &Path, auth_store_path: &Path) -> Result<String, String> {
+    let mut redacted = Redactor::for_root(root)
+        .map_err(|e| format!("failed to initialize secret redactor: {e}"))?
+        .apply(text);
     if let Ok(store) = McpAuthStore::load(auth_store_path) {
         let pairs = store.secret_pairs();
         if !pairs.is_empty() {
             redacted = Redactor::from_pairs(pairs).apply(&redacted);
         }
     }
-    redacted
+    Ok(redacted)
 }
 
 fn redact_outcome(mut outcome: ToolOutcome, root: &Path, auth_store_path: &Path) -> ToolOutcome {
-    outcome.content = apply_all_redactors(&outcome.content, root, auth_store_path);
-    outcome
+    match apply_all_redactors(&outcome.content, root, auth_store_path) {
+        Ok(redacted) => {
+            outcome.content = redacted;
+            outcome
+        }
+        Err(e) => ToolOutcome::err(e),
+    }
 }
 
 fn format_args_for_approval<T: Serialize + ?Sized>(
@@ -1180,7 +1188,7 @@ fn format_args_for_approval<T: Serialize + ?Sized>(
 ) -> Result<String, String> {
     let compact = serde_json::to_string(args)
         .map_err(|e| format!("failed to serialize MCP tool arguments for approval: {e}"))?;
-    let redacted = apply_all_redactors(&compact, root, auth_store_path);
+    let redacted = apply_all_redactors(&compact, root, auth_store_path)?;
     if redacted.chars().count() <= APPROVAL_ARGS_DISPLAY_MAX_CHARS {
         Ok(redacted)
     } else {
@@ -1311,5 +1319,44 @@ mod tests {
             "expected poisoned client lock error, got: {}",
             outcome.content
         );
+    }
+
+    #[test]
+    fn apply_all_redactors_fails_closed_when_project_redactor_errors() {
+        let td = tempfile::tempdir().unwrap();
+        std::fs::create_dir(td.path().join(".env")).unwrap();
+        let auth_store = td.path().join("mcp-auth.json");
+        let secret = "super-sensitive-payload-12345";
+
+        let err = apply_all_redactors(secret, td.path(), &auth_store)
+            .expect_err("unreadable .env should fail closed");
+        assert!(
+            err.contains("secret redactor"),
+            "expected redactor error, got: {err}"
+        );
+        assert!(!err.contains(secret));
+
+        let outcome = redact_outcome(ToolOutcome::ok(secret), td.path(), &auth_store);
+        assert!(outcome.is_error);
+        assert!(!outcome.content.contains(secret));
+
+        let approval_err = format_args_for_approval(
+            &serde_json::json!({ "token": secret }),
+            td.path(),
+            &auth_store,
+        )
+        .expect_err("approval args formatting should fail closed");
+        assert!(!approval_err.contains(secret));
+
+        let manager = McpManager::new(
+            td.path().join("mcp.json"),
+            Some(td.path().to_path_buf()),
+            td.path().join("mcp-trust.json"),
+            auth_store,
+        )
+        .unwrap();
+        let redacted_text = manager.redact_text(secret, td.path());
+        assert!(!redacted_text.contains(secret));
+        assert!(redacted_text.contains("redacted"));
     }
 }

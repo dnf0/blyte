@@ -543,8 +543,15 @@ pub fn prepare_oauth_flow(
     let auth_meta = discover_authorization_server(&agent, &auth_server_url)?;
     let auth_server_id = auth_meta
         .issuer
-        .clone()
-        .unwrap_or_else(|| auth_server_url.clone());
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            McpOAuthError::Discovery(format!(
+                "authorization server metadata for {auth_server_url} is missing required 'issuer' field"
+            ))
+        })?;
 
     let store = McpAuthStore::load(auth_store_path)?;
     let cached = store
@@ -979,6 +986,7 @@ fn discover_authorization_server(
     candidates.push(format!("{origin}/.well-known/openid-configuration"));
 
     let mut seen = Vec::new();
+    let mut metadata_err = None;
     let mut last_err = None;
     for url in candidates {
         if seen.contains(&url) {
@@ -988,10 +996,26 @@ fn discover_authorization_server(
         match agent.get(&url).set("Accept", "application/json").call() {
             Ok(resp) if (200..300).contains(&resp.status()) => {
                 match resp.into_json::<AuthorizationServerMetadata>() {
-                    Ok(meta)
-                        if !meta.authorization_endpoint.is_empty()
-                            && !meta.token_endpoint.is_empty() =>
-                    {
+                    Ok(meta) => {
+                        let issuer = meta.issuer.as_deref().map(str::trim).unwrap_or("");
+                        if issuer.is_empty() {
+                            if metadata_err.is_none() {
+                                metadata_err = Some(format!(
+                                    "authorization server metadata at {url} is missing required 'issuer' field"
+                                ));
+                            }
+                            continue;
+                        }
+                        if meta.authorization_endpoint.trim().is_empty()
+                            || meta.token_endpoint.trim().is_empty()
+                        {
+                            if metadata_err.is_none() {
+                                metadata_err = Some(format!(
+                                    "metadata at {url} missing authorization_endpoint or token_endpoint"
+                                ));
+                            }
+                            continue;
+                        }
                         if let Some(ref methods) = meta.code_challenge_methods_supported {
                             if !methods.is_empty()
                                 && !methods.iter().any(|m| m.eq_ignore_ascii_case("S256"))
@@ -1004,13 +1028,10 @@ fn discover_authorization_server(
                         }
                         return Ok(meta);
                     }
-                    Ok(_) => {
-                        last_err = Some(format!(
-                            "metadata at {url} missing authorization_endpoint or token_endpoint"
-                        ));
-                    }
                     Err(e) => {
-                        last_err = Some(format!("invalid metadata JSON at {url}: {e}"));
+                        if metadata_err.is_none() {
+                            metadata_err = Some(format!("invalid metadata JSON at {url}: {e}"));
+                        }
                     }
                 }
             }
@@ -1025,9 +1046,11 @@ fn discover_authorization_server(
             }
         }
     }
-    Err(McpOAuthError::Discovery(last_err.unwrap_or_else(|| {
-        format!("could not discover OAuth authorization server metadata for {auth_server_url}")
-    })))
+    Err(McpOAuthError::Discovery(
+        metadata_err.or(last_err).unwrap_or_else(|| {
+            format!("could not discover OAuth authorization server metadata for {auth_server_url}")
+        }),
+    ))
 }
 
 fn obtain_client_and_listener(
@@ -1265,21 +1288,33 @@ fn wait_for_loopback_callback(
     }
 }
 
+const MAX_CALLBACK_REQUEST_BYTES: usize = 64 * 1024;
+
 fn read_http_request_target(stream: &mut TcpStream) -> Option<(String, String)> {
-    let mut buf = [0u8; 8192];
-    let mut total = 0usize;
-    loop {
-        let n = stream.read(&mut buf[total..]).ok()?;
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let mut found_header_end = false;
+    while buf.len() < MAX_CALLBACK_REQUEST_BYTES {
+        let remaining = MAX_CALLBACK_REQUEST_BYTES - buf.len();
+        let to_read = remaining.min(chunk.len());
+        let n = stream.read(&mut chunk[..to_read]).ok()?;
         if n == 0 {
             break;
         }
-        total += n;
-        if buf[..total].windows(2).any(|w| w == b"\r\n") || total == buf.len() {
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            found_header_end = true;
             break;
         }
     }
-    let header_str = std::str::from_utf8(&buf[..total]).ok()?;
-    let request_line = header_str.lines().next()?;
+    if !found_header_end && buf.len() >= MAX_CALLBACK_REQUEST_BYTES {
+        return None;
+    }
+    let line_end = buf
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .unwrap_or(buf.len());
+    let request_line = std::str::from_utf8(&buf[..line_end]).ok()?;
     let mut parts = request_line.split_whitespace();
     let method = parts.next()?;
     if method != "GET" {
@@ -1578,6 +1613,150 @@ mod tests {
             assert_eq!(
                 entry.refresh_token.as_deref(),
                 Some(format!("ref-{idx}-4").as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_callback_reads_multipacket_headers_through_crlf_crlf_before_replying() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let mut cb = wait_for_loopback_callback(&listener, Duration::from_secs(5)).unwrap();
+            send_html_response(&mut cb.stream, "200 OK", "Done", "Authenticated").unwrap();
+            cb.params
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_nodelay(true).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(80)))
+            .unwrap();
+
+        client
+            .write_all(b"GET /callback?code=abc123&state=xyz789 HTTP/1.1\r\n")
+            .unwrap();
+        client.flush().unwrap();
+        let mut probe = [0u8; 32];
+        let early1 = client.read(&mut probe);
+        assert!(
+            matches!(
+                early1,
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut
+            ),
+            "server replied before end of HTTP headers after request line: {early1:?}"
+        );
+
+        client
+            .write_all(b"Host: 127.0.0.1\r\nUser-Agent: multi-packet-browser\r\n")
+            .unwrap();
+        client.flush().unwrap();
+        let early2 = client.read(&mut probe);
+        assert!(
+            matches!(
+                early2,
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut
+            ),
+            "server replied before trailing CRLF CRLF: {early2:?}"
+        );
+
+        client.write_all(b"Accept: text/html\r\n\r\n").unwrap();
+        client.flush().unwrap();
+
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK"),
+            "unexpected HTTP response: {response}"
+        );
+        assert!(response.contains("Done"));
+
+        let params = server.join().unwrap();
+        assert_eq!(params.get("code").map(String::as_str), Some("abc123"));
+        assert_eq!(params.get("state").map(String::as_str), Some("xyz789"));
+    }
+
+    #[test]
+    fn discover_authorization_server_rejects_missing_or_empty_issuer() {
+        for body_fn in [
+            |base: &str| {
+                serde_json::json!({
+                    "authorization_endpoint": format!("{base}/authorize"),
+                    "token_endpoint": format!("{base}/token"),
+                    "code_challenge_methods_supported": ["S256"]
+                })
+                .to_string()
+            },
+            |base: &str| {
+                serde_json::json!({
+                    "issuer": "   ",
+                    "authorization_endpoint": format!("{base}/authorize"),
+                    "token_endpoint": format!("{base}/token"),
+                    "code_challenge_methods_supported": ["S256"]
+                })
+                .to_string()
+            },
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base = format!("http://{addr}");
+            let payload = body_fn(&base);
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_flag = std::sync::Arc::clone(&stop);
+            listener.set_nonblocking(true).unwrap();
+
+            let handle = std::thread::spawn(move || {
+                while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                            let mut buf = [0u8; 4096];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("");
+                            let resp = if path == "/.well-known/oauth-authorization-server" {
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    payload.len(),
+                                    payload
+                                )
+                            } else {
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    .to_string()
+                            };
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            let agent = build_http_agent(Duration::from_secs(2));
+            let err = discover_authorization_server(&agent, &base)
+                .expect_err("metadata missing required issuer must fail")
+                .to_string();
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = handle.join();
+
+            assert!(
+                err.contains("issuer"),
+                "expected clear error mentioning missing issuer, got: {err}"
             );
         }
     }
