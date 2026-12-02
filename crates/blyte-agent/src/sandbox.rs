@@ -973,7 +973,7 @@ fn main_checkout_root(root: &Path) -> PathBuf {
     root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
 }
 
-pub(crate) fn main_checkout_root_checked(root: &Path) -> Result<PathBuf, String> {
+fn main_checkout_root_checked(root: &Path) -> Result<PathBuf, String> {
     if let Some(common_dir) = git_common_dir(root) {
         if common_dir.file_name() == Some(std::ffi::OsStr::new(".git")) {
             if let Some(main_root) = common_dir.parent() {
@@ -1464,6 +1464,164 @@ pub fn conversation_profile_for_open_edits(
     network: bool,
 ) -> Result<Profile, String> {
     Ok(conversation_sandbox_for_open_edits(root, allow_read, network)?.profile)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ConversationProfileSnapshot {
+    root: PathBuf,
+    main_checkout: PathBuf,
+    open_edits: Vec<PathBuf>,
+    allow_read: Vec<PathBuf>,
+    network: bool,
+    main_wt_exists: bool,
+    home: Option<std::ffi::OsString>,
+    blyte_state_dir: Option<std::ffi::OsString>,
+    xdg_state_home: Option<std::ffi::OsString>,
+    tmpdir: Option<std::ffi::OsString>,
+    #[cfg(target_os = "macos")]
+    ssh_auth_sock: Option<std::ffi::OsString>,
+    #[cfg(target_os = "macos")]
+    pass_ssh_auth_sock: bool,
+    #[cfg(not(target_os = "macos"))]
+    home_cargo_is_dir: bool,
+    cwd: Option<PathBuf>,
+}
+
+impl ConversationProfileSnapshot {
+    fn capture(root: &Path, allow_read: &[PathBuf], network: bool) -> Result<Self, String> {
+        let main_checkout = main_checkout_root_checked(root)?;
+        let open_edits = open_edit_worktrees(&main_checkout)?;
+        let main_wt_exists = main_checkout.join(".wt").exists();
+        let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
+        let blyte_state_dir = std::env::var_os("BLYTE_STATE_DIR").filter(|v| !v.is_empty());
+        let xdg_state_home = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty());
+        let tmpdir = std::env::var_os("TMPDIR").filter(|v| !v.is_empty());
+        #[cfg(target_os = "macos")]
+        let ssh_auth_sock = std::env::var_os("SSH_AUTH_SOCK").filter(|v| !v.is_empty());
+        #[cfg(target_os = "macos")]
+        let pass_ssh_auth_sock = crate::shell::is_pass_env("SSH_AUTH_SOCK");
+        #[cfg(not(target_os = "macos"))]
+        let home_cargo_is_dir = home
+            .as_deref()
+            .is_some_and(|h| Path::new(h).join(".cargo").is_dir());
+
+        let mut needs_cwd = !root.is_absolute()
+            || allow_read.iter().any(|p| !p.is_absolute())
+            || [
+                home.as_deref(),
+                blyte_state_dir.as_deref(),
+                xdg_state_home.as_deref(),
+                tmpdir.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|p| !Path::new(p).is_absolute());
+        #[cfg(target_os = "macos")]
+        if ssh_auth_sock
+            .as_deref()
+            .is_some_and(|p| !Path::new(p).is_absolute())
+        {
+            needs_cwd = true;
+        }
+        let cwd = if needs_cwd {
+            Some(
+                std::env::current_dir()
+                    .map_err(|e| format!("cannot determine current directory: {e}"))?,
+            )
+        } else {
+            None
+        };
+
+        Ok(Self {
+            root: root.to_path_buf(),
+            main_checkout,
+            open_edits,
+            allow_read: allow_read.to_vec(),
+            network,
+            main_wt_exists,
+            home,
+            blyte_state_dir,
+            xdg_state_home,
+            tmpdir,
+            #[cfg(target_os = "macos")]
+            ssh_auth_sock,
+            #[cfg(target_os = "macos")]
+            pass_ssh_auth_sock,
+            #[cfg(not(target_os = "macos"))]
+            home_cargo_is_dir,
+            cwd,
+        })
+    }
+}
+
+/// Caches `--converse` sandbox profiles for open edits across calls until open edits or
+/// sandbox-affecting environment inputs change.
+pub struct ConversationProfileCache {
+    root: PathBuf,
+    allow_read: Vec<PathBuf>,
+    network: bool,
+    cached: Mutex<Option<(ConversationProfileSnapshot, Profile)>>,
+    builds: std::sync::atomic::AtomicUsize,
+}
+
+impl ConversationProfileCache {
+    /// Creates a cache for `conversation_profile_for_open_edits(root, allow_read, network)`.
+    pub fn new(root: PathBuf, allow_read: Vec<PathBuf>, network: bool) -> Self {
+        Self {
+            root,
+            allow_read,
+            network,
+            cached: Mutex::new(None),
+            builds: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Returns the cached profile if inputs are unchanged, or rebuilds and caches it.
+    pub fn get_or_build(&self) -> Result<Profile, String> {
+        let snapshot =
+            ConversationProfileSnapshot::capture(&self.root, &self.allow_read, self.network)?;
+        let mut guard = self
+            .cached
+            .lock()
+            .map_err(|_| "conversation profile cache lock poisoned".to_string())?;
+        if let Some((cached_snap, cached_profile)) = guard.as_ref() {
+            if *cached_snap == snapshot {
+                return Ok(cached_profile.clone());
+            }
+        }
+        let built = conversation_sandbox_with_edits(
+            &self.root,
+            &self.allow_read,
+            self.network,
+            &snapshot.open_edits,
+        )?
+        .profile;
+        self.builds
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *guard = Some((snapshot, built.clone()));
+        Ok(built)
+    }
+
+    /// Returns how many times the sandbox profile has been rebuilt.
+    pub fn build_count(&self) -> usize {
+        self.builds.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Returns a [`crate::shell::ProfileBuilder`] backed by this cache.
+    pub fn builder(self: &Arc<Self>) -> crate::shell::ProfileBuilder {
+        let cache = Arc::clone(self);
+        Arc::new(move || cache.get_or_build())
+    }
+}
+
+/// Returns a [`crate::shell::ProfileBuilder`] that memoizes
+/// [`conversation_profile_for_open_edits`] across unchanged open edits and sandbox environment.
+pub fn cached_conversation_profile_builder(
+    root: PathBuf,
+    allow_read: Vec<PathBuf>,
+    network: bool,
+) -> crate::shell::ProfileBuilder {
+    Arc::new(ConversationProfileCache::new(root, allow_read, network)).builder()
 }
 
 /// Returns the standard Unix socket paths used by Docker and container runtimes.

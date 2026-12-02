@@ -1309,9 +1309,15 @@ impl<'a> Runner<'a> {
                 Err(err) => return (Outcome::Error(err), report),
             };
             let current_folds = self.context.folds(history);
+            let mut messages = self.context.build(state, history);
+            if !self.context.history_only() {
+                for msg in &mut messages {
+                    redactor.redact_message_in_place(msg);
+                }
+            }
             let mut req = Request {
                 system: system.to_string(),
-                messages: self.context.build(state, history),
+                messages,
                 tools: tool_specs,
                 max_output_tokens: None,
                 timeout: None,

@@ -1177,35 +1177,9 @@ pub type ProfileBuilder = Arc<dyn Fn() -> Result<Profile, String> + Send + Sync>
 pub const SHELL_RESTART_NOTICE: &str =
     "blyte: the shell restarted because the open edits changed; exported variables were reset";
 
-#[derive(Clone, PartialEq, Eq)]
-struct ProfileSnapshot {
-    open_edits: Vec<PathBuf>,
-    home: Option<std::ffi::OsString>,
-    tokens_dir: Option<std::ffi::OsString>,
-}
-
-fn profile_snapshot_for_launcher(launcher: &Launcher) -> Result<Option<ProfileSnapshot>, String> {
-    let Launcher::Local { root, .. } = launcher else {
-        return Ok(None);
-    };
-    let main = crate::sandbox::main_checkout_root_checked(root)?;
-    let open_edits = crate::sandbox::open_edit_worktrees(&main)?;
-    Ok(Some(ProfileSnapshot {
-        open_edits,
-        home: std::env::var_os("HOME"),
-        tokens_dir: std::env::var_os("BLYTE_SURFACE_TOKENS_DIR"),
-    }))
-}
-
 struct UserSession {
     session: Session,
     profile: Option<Profile>,
-}
-
-#[derive(Default)]
-struct UserState {
-    session: Option<UserSession>,
-    cached_profile: Option<(ProfileSnapshot, Profile)>,
 }
 
 /// Commands through persistent sessions instead of a process each: one session for the
@@ -1220,7 +1194,7 @@ pub struct PersistentShell {
     launcher: Launcher,
     profile_builder: Option<ProfileBuilder>,
     harness: Mutex<Option<Session>>,
-    user: Mutex<UserState>,
+    user: Mutex<Option<UserSession>>,
     fallback: Box<dyn Shell>,
 }
 
@@ -1231,7 +1205,7 @@ impl PersistentShell {
             launcher,
             profile_builder: None,
             harness: Mutex::new(None),
-            user: Mutex::new(UserState::default()),
+            user: Mutex::new(None),
             fallback,
         }
     }
@@ -1357,26 +1331,8 @@ impl PersistentShell {
     }
 
     fn run_user(&self, command: &str, cwd: &Path, timeout: Duration) -> Result<Output, String> {
-        let mut restarted = false;
-        let mut g = self.user.lock().unwrap_or_else(|e| e.into_inner());
-
         let desired_profile = match &self.profile_builder {
-            Some(builder) => {
-                let current_snapshot = profile_snapshot_for_launcher(&self.launcher).ok().flatten();
-                let cached = match (&current_snapshot, &g.cached_profile) {
-                    (Some(snap), Some((cached_snap, cached_prof))) if cached_snap == snap => {
-                        Some(cached_prof.clone())
-                    }
-                    _ => None,
-                };
-                if let Some(profile) = cached {
-                    Some(profile)
-                } else {
-                    let built = builder()?;
-                    g.cached_profile = current_snapshot.map(|snap| (snap, built.clone()));
-                    Some(built)
-                }
-            }
+            Some(builder) => Some(builder()?),
             None => None,
         };
         let launcher = match &desired_profile {
@@ -1384,8 +1340,14 @@ impl PersistentShell {
             None => self.launcher.clone(),
         };
 
+        let mut restarted = false;
+        let mut g = self
+            .user
+            .lock()
+            .map_err(|_| "persistent user shell lock poisoned".to_string())?;
+
         let mut saved_cwd = None;
-        if let (Some(desired), Some(existing)) = (&desired_profile, g.session.as_mut()) {
+        if let (Some(desired), Some(existing)) = (&desired_profile, g.as_mut()) {
             if existing.profile.as_ref() != Some(desired) {
                 if let RunResult::Done(o) =
                     existing.session.run("pwd", None, Duration::from_secs(5))
@@ -1398,12 +1360,12 @@ impl PersistentShell {
                     }
                 }
                 existing.session.close();
-                g.session = None;
+                *g = None;
                 restarted = true;
             }
         }
 
-        if g.session.is_none() {
+        if g.is_none() {
             match Session::start_with_marker(&launcher, true) {
                 Ok(mut session) => {
                     if let Some(dir) = saved_cwd {
@@ -1413,7 +1375,7 @@ impl PersistentShell {
                             Duration::from_secs(5),
                         );
                     }
-                    g.session = Some(UserSession {
+                    *g = Some(UserSession {
                         session,
                         profile: desired_profile,
                     });
@@ -1433,17 +1395,17 @@ impl PersistentShell {
             }
         }
 
-        let user = g.session.as_mut().unwrap();
+        let user = g.as_mut().unwrap();
         let mut output = match user.session.run(command, None, timeout) {
             RunResult::Done(o) => o,
             RunResult::Failed(msg) => {
                 user.session.kill();
-                g.session = None;
+                *g = None;
                 return Err(msg);
             }
             RunResult::TimedOut { out, err } => {
                 user.session.kill();
-                g.session = None;
+                *g = None;
                 drop(g);
                 let fallback = if self.profile_builder.is_some() {
                     launcher.fallback()
@@ -1460,7 +1422,7 @@ impl PersistentShell {
             }
             RunResult::Died { out, err } => {
                 user.session.kill();
-                g.session = None;
+                *g = None;
                 drop(g);
                 let fallback = if self.profile_builder.is_some() {
                     launcher.fallback()
@@ -1517,13 +1479,7 @@ impl Drop for PersistentShell {
         {
             s.close();
         }
-        if let Some(mut u) = self
-            .user
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .session
-            .take()
-        {
+        if let Some(mut u) = self.user.lock().unwrap_or_else(|e| e.into_inner()).take() {
             u.session.close();
         }
     }
@@ -1532,6 +1488,26 @@ impl Drop for PersistentShell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_shell_poisoned_user_lock_returns_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shell = Arc::new(PersistentShell::local(tmp.path().to_path_buf()));
+        let shell_for_thread = Arc::clone(&shell);
+        let handle = std::thread::spawn(move || {
+            let _guard = shell_for_thread.user.lock().unwrap();
+            panic!("poison user shell lock");
+        });
+        assert!(handle.join().is_err());
+
+        let err = shell
+            .exec_user("echo hi", tmp.path(), Duration::from_secs(5))
+            .unwrap_err();
+        assert!(
+            err.contains("persistent user shell lock poisoned"),
+            "unexpected error: {err}"
+        );
+    }
 
     #[test]
     fn persistent_shell_profile_builder_error_fails_command() {

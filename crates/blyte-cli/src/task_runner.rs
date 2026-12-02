@@ -476,13 +476,11 @@ fn build_local_shell_with_tmpdir(
                 let allow_read = config.allow_read.clone();
                 let network = config.network == "on";
                 Ok((
-                    shell.with_profile_builder(Arc::new(move || {
-                        blyte_agent::sandbox::conversation_profile_for_open_edits(
-                            &root,
-                            &allow_read,
-                            network,
-                        )
-                    })),
+                    shell.with_profile_builder(
+                        blyte_agent::sandbox::cached_conversation_profile_builder(
+                            root, allow_read, network,
+                        ),
+                    ),
                     tmpdir,
                 ))
             } else {

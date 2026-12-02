@@ -1,9 +1,10 @@
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use blyte_agent::context::{Conversational, Folded};
+use blyte_agent::context::{ContextStrategy, Conversational, Folded};
 use blyte_agent::fs::{Fs, LocalFs};
 use blyte_agent::redact::Redactor;
 use blyte_agent::run::{BaseCheck, Budget, Event, Outcome, Runner};
@@ -16,6 +17,40 @@ use blyte_provider::{Message, Provider, ProviderError, Request, Response, ToolCa
 use serde_json::{json, Value};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let prev = std::env::var_os(key);
+        unsafe {
+            std::env::set_var(key, value);
+        }
+        Self { key, prev }
+    }
+
+    fn remove(key: &'static str) -> Self {
+        let prev = std::env::var_os(key);
+        unsafe {
+            std::env::remove_var(key);
+        }
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
 
 struct ScriptedProvider {
     script: Mutex<Vec<Response>>,
@@ -137,8 +172,15 @@ impl Fs for BarrierFs {
     }
 }
 
+#[derive(Clone)]
+struct RecordedCommand {
+    command: String,
+    exit_code: i32,
+    stdout: String,
+}
+
 struct RecordingShell {
-    commands: Mutex<Vec<String>>,
+    commands: Mutex<Vec<RecordedCommand>>,
 }
 
 impl RecordingShell {
@@ -148,15 +190,22 @@ impl RecordingShell {
         }
     }
 
-    fn commands(&self) -> Vec<String> {
+    fn recorded(&self) -> Vec<RecordedCommand> {
         self.commands.lock().unwrap().clone()
     }
 }
 
 impl Shell for RecordingShell {
     fn exec(&self, command: &str, cwd: &Path, timeout: Duration) -> Result<Output, String> {
-        self.commands.lock().unwrap().push(command.to_string());
-        LocalShell.exec(command, cwd, timeout)
+        let res = LocalShell.exec(command, cwd, timeout);
+        if let Ok(ref out) = res {
+            self.commands.lock().unwrap().push(RecordedCommand {
+                command: command.to_string(),
+                exit_code: out.exit_code,
+                stdout: out.stdout.clone(),
+            });
+        }
+        res
     }
 
     fn describe(&self) -> String {
@@ -611,10 +660,7 @@ fn search_preserves_protected_path_and_symlink_isolation_with_fast_traversal() {
     std::os::unix::fs::symlink(&ssh_dir, workspace.join("linked_ssh_dir")).unwrap();
     std::os::unix::fs::symlink(ssh_dir.join("id_rsa"), workspace.join("linked_key")).unwrap();
 
-    let prev_home = std::env::var_os("HOME");
-    unsafe {
-        std::env::set_var("HOME", &fake_home);
-    }
+    let _home_guard = EnvVarGuard::set("HOME", &fake_home);
 
     let grep_out = tools::execute(
         &workspace,
@@ -671,13 +717,6 @@ fn search_preserves_protected_path_and_symlink_isolation_with_fast_traversal() {
     );
     assert!(!ancestor_glob.contains("id_rsa"), "{ancestor_glob}");
     assert!(!ancestor_glob.contains(".env"), "{ancestor_glob}");
-
-    unsafe {
-        match prev_home {
-            Some(v) => std::env::set_var("HOME", v),
-            None => std::env::remove_var("HOME"),
-        }
-    }
 }
 
 #[test]
@@ -685,7 +724,7 @@ fn persistent_shell_skips_profile_rebuild_until_open_edits_change() {
     if !sandbox::available() {
         return;
     }
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = ENV_LOCK.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     let init = std::process::Command::new("git")
@@ -696,16 +735,15 @@ fn persistent_shell_skips_profile_rebuild_until_open_edits_change() {
     assert!(init.success());
 
     let conv = sandbox::conversation_sandbox_for_open_edits(&root, &[], true).unwrap();
-    let builds = Arc::new(AtomicUsize::new(0));
-    let builds_clone = builds.clone();
-    let root_clone = root.clone();
+    let cache = Arc::new(sandbox::ConversationProfileCache::new(
+        root.clone(),
+        Vec::new(),
+        true,
+    ));
 
     let shell = PersistentShell::local_sandboxed(root.clone(), conv.profile)
         .with_tmpdir(conv.tmpdir)
-        .with_profile_builder(Arc::new(move || {
-            builds_clone.fetch_add(1, Ordering::SeqCst);
-            sandbox::conversation_profile_for_open_edits(&root_clone, &[], true)
-        }));
+        .with_profile_builder(cache.builder());
 
     let timeout = Duration::from_secs(10);
     let r1 = shell.exec_user("echo $$", &root, timeout).unwrap();
@@ -713,7 +751,7 @@ fn persistent_shell_skips_profile_rebuild_until_open_edits_change() {
     if !nested_seatbelt {
         assert_eq!(r1.exit_code, 0, "{}", r1.merged());
     }
-    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    assert_eq!(cache.build_count(), 1);
 
     let r2 = shell.exec_user("echo $$", &root, timeout).unwrap();
     let r3 = shell.exec_user("echo $$", &root, timeout).unwrap();
@@ -723,7 +761,7 @@ fn persistent_shell_skips_profile_rebuild_until_open_edits_change() {
         assert_eq!(r1.stdout.trim(), r2.stdout.trim());
         assert_eq!(r2.stdout.trim(), r3.stdout.trim());
     }
-    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    assert_eq!(cache.build_count(), 1);
 
     let wt_dir = root.join(".wt");
     let edit_wt = wt_dir.join("TASK_A");
@@ -740,13 +778,13 @@ fn persistent_shell_skips_profile_rebuild_until_open_edits_change() {
             r4.merged()
         );
     }
-    assert_eq!(builds.load(Ordering::SeqCst), 2);
+    assert_eq!(cache.build_count(), 2);
 
     let r5 = shell.exec_user("echo $$", &root, timeout).unwrap();
     if !nested_seatbelt {
         assert_eq!(r5.exit_code, 0, "{}", r5.merged());
     }
-    assert_eq!(builds.load(Ordering::SeqCst), 2);
+    assert_eq!(cache.build_count(), 2);
 
     std::fs::write(wt_dir.join("TASK_A.json"), "{}\n").unwrap();
 
@@ -760,13 +798,245 @@ fn persistent_shell_skips_profile_rebuild_until_open_edits_change() {
             r6.merged()
         );
     }
-    assert_eq!(builds.load(Ordering::SeqCst), 3);
+    assert_eq!(cache.build_count(), 3);
 
     let r7 = shell.exec_user("echo $$", &root, timeout).unwrap();
     if !nested_seatbelt {
         assert_eq!(r7.exit_code, 0, "{}", r7.merged());
     }
-    assert_eq!(builds.load(Ordering::SeqCst), 3);
+    assert_eq!(cache.build_count(), 3);
+
+    let state_a = dir.path().join("state_a");
+    let state_b = dir.path().join("state_b");
+    let xdg_a = dir.path().join("xdg_a");
+    let xdg_b = dir.path().join("xdg_b");
+    std::fs::create_dir_all(&state_a).unwrap();
+    std::fs::create_dir_all(&state_b).unwrap();
+    std::fs::create_dir_all(&xdg_a).unwrap();
+    std::fs::create_dir_all(&xdg_b).unwrap();
+    {
+        let _state_guard = EnvVarGuard::set("BLYTE_STATE_DIR", &state_a);
+        let _ = shell.exec_user("echo $$", &root, timeout).unwrap();
+        assert_eq!(cache.build_count(), 4);
+        let _ = shell.exec_user("echo $$", &root, timeout).unwrap();
+        assert_eq!(cache.build_count(), 4);
+
+        let _state_guard_b = EnvVarGuard::set("BLYTE_STATE_DIR", &state_b);
+        let _ = shell.exec_user("echo $$", &root, timeout).unwrap();
+        assert_eq!(cache.build_count(), 5);
+    }
+    {
+        let _clear_state = EnvVarGuard::remove("BLYTE_STATE_DIR");
+        let _xdg_guard_a = EnvVarGuard::set("XDG_STATE_HOME", &xdg_a);
+        let _ = shell.exec_user("echo $$", &root, timeout).unwrap();
+        assert_eq!(cache.build_count(), 6);
+        let _ = shell.exec_user("echo $$", &root, timeout).unwrap();
+        assert_eq!(cache.build_count(), 6);
+
+        let _xdg_guard_b = EnvVarGuard::set("XDG_STATE_HOME", &xdg_b);
+        let _ = shell.exec_user("echo $$", &root, timeout).unwrap();
+        assert_eq!(cache.build_count(), 7);
+    }
+}
+
+#[test]
+fn persistent_shell_invokes_arbitrary_profile_builder_every_call() {
+    if !sandbox::available() {
+        return;
+    }
+    let _lock = ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&root)
+        .status()
+        .unwrap();
+    assert!(init.success());
+
+    let extra_dir = dir.path().join("extra_grant");
+    std::fs::create_dir_all(&extra_dir).unwrap();
+
+    let conv = sandbox::conversation_sandbox_for_open_edits(&root, &[], true).unwrap();
+    let extra_grants: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+    let extra_grants_for_builder = Arc::clone(&extra_grants);
+    let builds = Arc::new(AtomicUsize::new(0));
+    let builds_for_builder = Arc::clone(&builds);
+    let root_for_builder = root.clone();
+
+    let shell = PersistentShell::local_sandboxed(root.clone(), conv.profile)
+        .with_tmpdir(conv.tmpdir)
+        .with_profile_builder(Arc::new(move || {
+            builds_for_builder.fetch_add(1, Ordering::SeqCst);
+            let grants = extra_grants_for_builder.lock().unwrap().clone();
+            sandbox::conversation_profile_for_open_edits(&root_for_builder, &grants, true)
+        }));
+
+    let timeout = Duration::from_secs(10);
+    let r1 = shell.exec_user("echo $$", &root, timeout).unwrap();
+    let nested_seatbelt = r1.exit_code == 71 && r1.merged().contains("Operation not permitted");
+    if !nested_seatbelt {
+        assert_eq!(r1.exit_code, 0, "{}", r1.merged());
+    }
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+    extra_grants.lock().unwrap().push(extra_dir);
+
+    let r2 = shell.exec_user("echo $$", &root, timeout).unwrap();
+    assert_eq!(builds.load(Ordering::SeqCst), 2);
+    if !nested_seatbelt {
+        assert_eq!(r2.exit_code, 0, "{}", r2.merged());
+        assert!(
+            r2.merged()
+                .contains(blyte_agent::shell::SHELL_RESTART_NOTICE),
+            "{}",
+            r2.merged()
+        );
+    }
+}
+
+#[test]
+fn runner_redacts_folded_and_state_synthesizing_context_strategies() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = "sk_live_context_strategy_secret_4455667788";
+    std::fs::write(dir.path().join(".env"), format!("CTX_SECRET={secret}\n")).unwrap();
+    let long_body = format!("{} {secret} {}", "x".repeat(600), "y".repeat(600));
+    std::fs::write(dir.path().join("big.txt"), &long_body).unwrap();
+
+    let folded_provider = ScriptedProvider::new(vec![
+        Response {
+            text: format!("turn 1 {secret}"),
+            tool_calls: vec![ToolCall {
+                id: "f1".into(),
+                name: "read".into(),
+                arguments: json!({"path": "big.txt"}),
+                signature: None,
+            }],
+            ..Default::default()
+        },
+        Response {
+            text: format!("turn 2 {secret}"),
+            tool_calls: vec![ToolCall {
+                id: "f2".into(),
+                name: "read".into(),
+                arguments: json!({"path": "big.txt"}),
+                signature: None,
+            }],
+            ..Default::default()
+        },
+        Response {
+            text: format!("turn 3 {secret}"),
+            tool_calls: vec![ToolCall {
+                id: "f3".into(),
+                name: "read".into(),
+                arguments: json!({"path": "big.txt"}),
+                signature: None,
+            }],
+            ..Default::default()
+        },
+        Response {
+            text: "done".into(),
+            ..Default::default()
+        },
+    ]);
+    let folded_runner = Runner {
+        provider: &folded_provider,
+        shell: &LocalShell,
+        fs: &LocalFs,
+        context: &Folded { budget_tokens: 50 },
+        root: dir.path().to_path_buf(),
+        budget: Budget {
+            max_turns: 6,
+            max_gate_attempts: 1,
+            max_duration: None,
+        },
+        rollback: false,
+        on_event: None,
+        research: false,
+        claim_check: false,
+        base_check: BaseCheck::None,
+    };
+    let mut folded_state = State::new(format!("task with {secret}"), "true");
+    let (outcome, _report) = folded_runner.run(&mut folded_state);
+    assert_eq!(outcome, Outcome::Verified);
+
+    let placeholder = "[redacted CTX_SECRET]";
+    let folded_seen = folded_provider.seen.lock().unwrap();
+    let saw_fold = folded_seen.iter().any(|req| {
+        req.messages
+            .iter()
+            .any(|m| matches!(m, Message::User(s) if s.contains("Earlier turns, folded")))
+    });
+    assert!(
+        saw_fold,
+        "expected Folded strategy to produce a folded summary"
+    );
+    for (idx, req) in folded_seen.iter().enumerate() {
+        assert!(
+            !req.system.contains(secret),
+            "folded turn {idx} system leaked"
+        );
+        let serialized = serde_json::to_string(&req.messages).unwrap();
+        assert!(
+            !serialized.contains(secret),
+            "folded turn {idx} messages leaked: {serialized}"
+        );
+    }
+    let last_folded = serde_json::to_string(&folded_seen.last().unwrap().messages).unwrap();
+    assert!(last_folded.contains(placeholder));
+
+    struct StateSynthesizingContext;
+    impl ContextStrategy for StateSynthesizingContext {
+        fn build(&self, state: &State, history: &[Message]) -> Vec<Message> {
+            let mut out = vec![Message::User(format!(
+                "brief={} verify={}",
+                state.brief.goal, state.brief.verification_cmd
+            ))];
+            out.extend(history.iter().cloned());
+            out
+        }
+    }
+
+    let synth_provider = ScriptedProvider::new(vec![Response {
+        text: "done".into(),
+        ..Default::default()
+    }]);
+    let synth_runner = Runner {
+        provider: &synth_provider,
+        shell: &LocalShell,
+        fs: &LocalFs,
+        context: &StateSynthesizingContext,
+        root: dir.path().to_path_buf(),
+        budget: Budget {
+            max_turns: 4,
+            max_gate_attempts: 1,
+            max_duration: None,
+        },
+        rollback: false,
+        on_event: None,
+        research: false,
+        claim_check: false,
+        base_check: BaseCheck::None,
+    };
+    let mut synth_state = State::new(format!("fix {secret}"), format!("true # {secret}"));
+    let (synth_outcome, _) = synth_runner.run(&mut synth_state);
+    assert_eq!(synth_outcome, Outcome::Verified);
+
+    let synth_seen = synth_provider.seen.lock().unwrap();
+    assert_eq!(synth_seen.len(), 1);
+    let synth_msgs = serde_json::to_string(&synth_seen[0].messages).unwrap();
+    assert!(
+        !synth_msgs.contains(secret),
+        "synthesized context leaked secret: {synth_msgs}"
+    );
+    assert!(
+        synth_msgs.contains(&format!("brief=fix {placeholder}")),
+        "missing redacted brief.task: {synth_msgs}"
+    );
+    assert!(
+        synth_msgs.contains(&format!("verify=true # {placeholder}")),
+        "missing redacted brief.verification_cmd: {synth_msgs}"
+    );
 }
 
 #[test]
@@ -780,6 +1050,28 @@ fn fingerprint_is_skipped_on_read_only_turns_and_in_research_runs() {
         .status()
         .unwrap();
     assert!(init.success());
+    let add = std::process::Command::new("git")
+        .args(["add", "a.txt", "report.md"])
+        .current_dir(dir.path())
+        .status()
+        .unwrap();
+    assert!(add.success());
+    let commit = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+            "--no-gpg-sign",
+        ])
+        .current_dir(dir.path())
+        .status()
+        .unwrap();
+    assert!(commit.success());
 
     let shell = RecordingShell::new();
     let provider = ScriptedProvider::new(vec![
@@ -814,7 +1106,7 @@ fn fingerprint_is_skipped_on_read_only_turns_and_in_research_runs() {
             tool_calls: vec![ToolCall {
                 id: "b1".into(),
                 name: "bash".into(),
-                arguments: json!({"command": "echo hi"}),
+                arguments: json!({"command": "echo changed >> a.txt"}),
                 signature: None,
             }],
             ..Default::default()
@@ -860,16 +1152,33 @@ fn fingerprint_is_skipped_on_read_only_turns_and_in_research_runs() {
     assert_eq!(report.turn_usage.len(), 6);
     assert!(!report.turn_usage[0].appended);
     assert!(report.turn_usage[1..].iter().all(|t| t.appended));
+    assert_eq!(
+        report.peak_read_repeats, 0,
+        "workspace change after mutating bash should reset read-repeat tracking"
+    );
 
-    let fp_cmds: Vec<String> = shell
-        .commands()
+    let fp_cmds: Vec<RecordedCommand> = shell
+        .recorded()
         .into_iter()
-        .filter(|c| c.contains("git --no-optional-locks"))
+        .filter(|c| c.command.contains("git --no-optional-locks"))
         .collect();
     assert_eq!(
         fp_cmds.len(),
         2,
-        "expected only start_fp + one refresh after bash, got: {fp_cmds:?}"
+        "expected only start_fp + one refresh after bash, got: {}",
+        fp_cmds.len()
+    );
+    assert_eq!(fp_cmds[0].exit_code, 0, "initial fingerprint failed");
+    assert_eq!(fp_cmds[1].exit_code, 0, "refresh fingerprint failed");
+    assert!(!fp_cmds[0].stdout.trim().is_empty());
+    assert_ne!(
+        fp_cmds[0].stdout, fp_cmds[1].stdout,
+        "fingerprint did not detect workspace change after bash"
+    );
+    assert!(
+        fp_cmds[1].stdout.contains("a.txt"),
+        "refresh fingerprint missing modified a.txt: {}",
+        fp_cmds[1].stdout
     );
 
     let research_shell = RecordingShell::new();
@@ -908,13 +1217,14 @@ fn fingerprint_is_skipped_on_read_only_turns_and_in_research_runs() {
     let mut research_state = State::new("research fp", "true");
     let (r_outcome, _) = research_runner.run(&mut research_state);
     assert_eq!(r_outcome, Outcome::Verified);
-    let research_fp_cmds: Vec<String> = research_shell
-        .commands()
+    let research_fp_cmds: Vec<RecordedCommand> = research_shell
+        .recorded()
         .into_iter()
-        .filter(|c| c.contains("git --no-optional-locks"))
+        .filter(|c| c.command.contains("git --no-optional-locks"))
         .collect();
     assert!(
         research_fp_cmds.is_empty(),
-        "research run should not fingerprint, got: {research_fp_cmds:?}"
+        "research run should not fingerprint, got {} calls",
+        research_fp_cmds.len()
     );
 }
