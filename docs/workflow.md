@@ -35,6 +35,15 @@ The conversation model can also list and message peer surfaces using its `surfac
 
 The conversation model's own shell is sandboxed by default with outbound network `off`. Its writes are limited to `.wt/tasks`, temporary directories, and open direct-edit worktrees. Any unsandboxed shell command requires your approval. The model runs `blyte` subcommands through its `blyte` tool.
 
+### Direct shell commands (`! <command>`)
+
+In the web surface composer, prefix a line with `!` (for example `! git status` or `! cargo test`) to switch into shell mode. The composer highlights with a `$ shell` indicator and changes the submit button to **Run**.
+
+- The command runs directly via `sh -c` in the repository root with your host environment, without invoking the model or waiting for approval.
+- Output, exit code, and duration appear as a shell card in the transcript and persist across reload and resume.
+- A bounded, secret-redacted copy of the command, exit code, and output is added to conversation history so the model has that context on your next message.
+- Inter-surface `tell` messages never trigger shell execution, even if they start with `!`.
+
 ## Spec, plan, and `blyte plan`
 
 For a single, clear change, ask for it directly. The surface's default process sends a straightforward request straight to one implementer run without splitting it up. Evidence from paired runs showed that one direct run beats unnecessary upfront reading and splitting ([Evidence](evidence.md#the-orchestrator-default-process-corrections-and-no-orchestrator)).

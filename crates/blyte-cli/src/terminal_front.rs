@@ -106,6 +106,24 @@ pub fn render_entry(entry: &Entry) -> Option<String> {
         EntryBody::ApprovalAnswered {
             answer, command, ..
         } => Some(format!("approval {answer}: {command}")),
+        EntryBody::ShellCommand {
+            command,
+            exit_code,
+            output,
+            timed_out,
+            ..
+        } => {
+            let status = if *timed_out {
+                format!("exit {exit_code}, timed out")
+            } else {
+                format!("exit {exit_code}")
+            };
+            if output.is_empty() {
+                Some(format!("$ {command} [{status}]"))
+            } else {
+                Some(format!("$ {command} [{status}]\n{output}"))
+            }
+        }
     }
 }
 

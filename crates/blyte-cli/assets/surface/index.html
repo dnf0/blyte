@@ -1628,6 +1628,37 @@
       font-weight: 700;
     }
 
+    .composer-shell-indicator {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 16px;
+      background: var(--brand-rust-soft);
+      border-top: 2px solid var(--brand-rust);
+      color: var(--color-strong);
+      font-size: 12px;
+      flex-shrink: 0;
+    }
+
+    .composer-shell-indicator[hidden] {
+      display: none;
+    }
+
+    .composer-shell-badge {
+      font-family: var(--font-mono);
+      font-weight: 700;
+      color: var(--brand-rust);
+      background: var(--color-card);
+      border: 1px solid var(--brand-rust);
+      border-radius: 4px;
+      padding: 1px 6px;
+      font-size: 11px;
+    }
+
+    .composer-shell-note {
+      color: var(--color-text);
+    }
+
     .composer {
       border-top: 1px solid var(--color-line);
       background: var(--color-card);
@@ -1636,6 +1667,11 @@
       align-items: flex-end;
       gap: 8px;
       flex-shrink: 0;
+    }
+
+    .composer.shell-mode {
+      border-top: 1px solid var(--brand-rust);
+      background: var(--brand-rust-soft);
     }
 
     .composer textarea {
@@ -1652,6 +1688,103 @@
       resize: none;
       min-height: calc(3 * 1.45em + 20px);
       overflow-y: hidden;
+    }
+
+    .composer.shell-mode textarea {
+      border-color: var(--brand-rust);
+      box-shadow: 0 0 0 1px var(--brand-rust);
+      font-family: var(--font-mono);
+    }
+
+    .composer.shell-mode #conversation-send {
+      background: var(--brand-rust);
+      border-color: var(--brand-rust);
+    }
+
+    .entry-shell {
+      border: 1px solid var(--color-line);
+      border-left: 3px solid var(--brand-rust);
+      border-radius: 6px;
+      background: var(--color-card);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .shell-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .shell-cmd {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--color-strong);
+      word-break: break-word;
+    }
+
+    .shell-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .shell-exit-pill {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+    }
+
+    .shell-exit-ok {
+      background: var(--pass-soft);
+      color: var(--pass);
+    }
+
+    .shell-exit-err {
+      background: var(--fail-soft);
+      color: var(--fail);
+    }
+
+    .shell-duration {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--color-muted);
+    }
+
+    .shell-output {
+      margin: 0;
+      padding: 8px 10px;
+      border-radius: 4px;
+      border: 1px solid var(--color-line);
+      background: var(--color-page);
+      color: var(--color-text);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.45;
+      max-height: 280px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .shell-output-empty {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--color-muted);
+    }
+
+    .shell-truncated {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--amber);
     }
 
     .review-wrap {
@@ -3995,8 +4128,12 @@
           <div id="conversation-thread" class="thread"></div>
           <div id="attached-reports" class="attached-reports" hidden></div>
           <div id="composer-error" class="inline-error composer-error" hidden></div>
+          <div id="composer-shell-indicator" class="composer-shell-indicator" hidden>
+            <span class="composer-shell-badge">$ shell</span>
+            <span class="composer-shell-note">Runs directly in the repository root without invoking the model</span>
+          </div>
           <form id="conversation-form" class="composer">
-            <textarea id="conversation-input" rows="3" placeholder="Message the conversation model... (Shift+Return for a new line)" autocomplete="off"></textarea>
+            <textarea id="conversation-input" rows="3" placeholder="Message the conversation model... (Shift+Return for a new line, or start with ! to run a shell command)" autocomplete="off"></textarea>
             <button type="submit" id="conversation-send" class="btn btn-primary">Send</button>
           </form>
         </div>
@@ -5028,6 +5165,38 @@
       return liveRuns && Array.isArray(liveRuns.running) ? liveRuns.running.length : 0;
     }
 
+    function isShellModeValue(value) {
+      return typeof value === "string" && value.startsWith("!");
+    }
+
+    function parseShellCommand(value) {
+      if (!isShellModeValue(value)) return "";
+      return value.slice(1).trim();
+    }
+
+    function updateComposerMode() {
+      if (typeof document === "undefined") return;
+      const input = document.getElementById("conversation-input");
+      const form = document.getElementById("conversation-form");
+      const indicator = document.getElementById("composer-shell-indicator");
+      const sendBtn = document.getElementById("conversation-send");
+      const shellMode = Boolean(input && isShellModeValue(input.value));
+      if (form && form.classList && typeof form.classList.toggle === "function") {
+        form.classList.toggle("shell-mode", shellMode);
+      }
+      if (indicator) indicator.hidden = !shellMode;
+      if (sendBtn) sendBtn.textContent = shellMode ? "Run" : (sessionBusy ? "Queue" : "Send");
+    }
+
+    function formatShellDuration(ms) {
+      if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "0ms";
+      if (ms < 1000) return Math.round(ms) + "ms";
+      if (ms < 60000) return (ms / 1000).toFixed(1) + "s";
+      const mins = Math.floor(ms / 60000);
+      const secs = Math.round((ms % 60000) / 1000);
+      return mins + "m " + secs + "s";
+    }
+
     function updateWorkingState() {
       if (typeof document === "undefined") return;
       const workingEl = document.getElementById("working-indicator");
@@ -5036,8 +5205,7 @@
         workingEl.textContent = label || "working";
         workingEl.hidden = !label;
       }
-      const sendBtn = document.getElementById("conversation-send");
-      if (sendBtn) sendBtn.textContent = sessionBusy ? "Queue" : "Send";
+      updateComposerMode();
       updateDocumentTitle();
     }
 
@@ -6882,6 +7050,44 @@
             '</div>'
           );
         }
+        case "shell_command": {
+          if (typeof entry.command !== "string") {
+            return renderEntryError(entry.seq, "shell_command entry missing or invalid field command");
+          }
+          if (typeof entry.exit_code !== "number" || !Number.isFinite(entry.exit_code)) {
+            return renderEntryError(entry.seq, "shell_command entry missing or invalid field exit_code");
+          }
+          if (typeof entry.output !== "string") {
+            return renderEntryError(entry.seq, "shell_command entry missing or invalid field output");
+          }
+          if (typeof entry.duration_ms !== "number" || !Number.isFinite(entry.duration_ms)) {
+            return renderEntryError(entry.seq, "shell_command entry missing or invalid field duration_ms");
+          }
+          const ok = entry.exit_code === 0 && !entry.timed_out;
+          const exitClass = ok ? "shell-exit-ok" : "shell-exit-err";
+          const exitLabel = entry.timed_out
+            ? "timed out (exit " + String(entry.exit_code) + ")"
+            : "exit " + String(entry.exit_code);
+          const outputHtml = entry.output.length > 0
+            ? '<pre class="shell-output">' + escapeHtml(entry.output) + '</pre>'
+            : '<div class="shell-output-empty">(no output)</div>';
+          const truncatedHtml = entry.truncated
+            ? '<div class="shell-truncated">Output truncated</div>'
+            : "";
+          return (
+            '<div class="entry entry-shell" data-seq="' + seqAttr + '" data-exit-code="' + escapeHtml(String(entry.exit_code)) + '">' +
+              '<div class="shell-header">' +
+                '<span class="shell-cmd">$ ' + escapeHtml(entry.command) + '</span>' +
+                '<span class="shell-meta">' +
+                  '<span class="shell-exit-pill ' + exitClass + '">' + escapeHtml(exitLabel) + '</span>' +
+                  '<span class="shell-duration">' + escapeHtml(formatShellDuration(entry.duration_ms)) + '</span>' +
+                '</span>' +
+              '</div>' +
+              outputHtml +
+              truncatedHtml +
+            '</div>'
+          );
+        }
         default:
           return renderEntryError(entry.seq, "unknown entry kind " + entry.kind);
       }
@@ -8036,6 +8242,7 @@
       insertAtCursor(input, marker);
       pruneDeletedPastes(input.value);
       resizeComposer();
+      updateComposerMode();
     }
 
     function revokeMessageObjectUrl(seq) {
@@ -10356,6 +10563,7 @@
       convInput.addEventListener("input", () => {
         pruneDeletedPastes(convInput.value);
         resizeComposer();
+        updateComposerMode();
       });
 
       if (typeof document.addEventListener === "function") {
@@ -11967,11 +12175,50 @@
       }
       if (uploadsInFlight > 0) return;
       const input = document.getElementById("conversation-input");
-      const rawText = input.value.trim();
+      const rawInput = input.value;
+      const sendBtn = document.getElementById("conversation-send");
+      if (isShellModeValue(rawInput)) {
+        const command = parseShellCommand(rawInput);
+        if (!command) {
+          setComposerError("Enter a shell command after !");
+          return;
+        }
+        sendBtn.disabled = true;
+        try {
+          const res = await fetchWithRetry("/api/shell", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ command })
+          });
+          if (!res.ok) {
+            const errMsg = await parseErrorPayload(res, "/api/shell");
+            setComposerError(errMsg);
+            return;
+          }
+          let data;
+          try {
+            data = await res.json();
+          } catch (err) {
+            setComposerError("/api/shell returned invalid JSON: " + (err && err.message ? err.message : String(err)));
+            return;
+          }
+          if (!isPlainObject(data) || typeof data.seq !== "number" || !Number.isFinite(data.seq)) {
+            setComposerError("/api/shell: missing or invalid field seq");
+            return;
+          }
+          setComposerError("");
+          input.value = "";
+          resizeComposer();
+          updateComposerMode();
+        } finally {
+          sendBtn.disabled = !surfaceToken || uploadsInFlight > 0;
+        }
+        return;
+      }
+      const rawText = rawInput.trim();
       pruneDeletedPastes(rawText);
       if (!rawText && pendingAttachments.length === 0) return;
       const text = buildOutgoingMessageText(rawText, pendingAttachments);
-      const sendBtn = document.getElementById("conversation-send");
       const reports = attachedReports.map(r => r.id);
       const attachments = pendingAttachments.map(a => a.id);
       const pastes = Array.from(pendingPastes.values()).map(p => ({ n: p.n, text: p.text }));
@@ -12001,6 +12248,7 @@
         setComposerError("");
         input.value = "";
         resizeComposer();
+        updateComposerMode();
         attachedReports.length = 0;
         pendingAttachments.length = 0;
         pendingPastes.clear();
