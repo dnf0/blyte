@@ -1258,6 +1258,14 @@ struct McpToolApi {
 }
 
 #[derive(Serialize)]
+struct McpOAuthApi {
+    client_id: Option<String>,
+    has_client_secret: bool,
+    callback_port: Option<u16>,
+    scopes: Option<Vec<String>>,
+}
+
+#[derive(Serialize)]
 struct McpServerApi {
     name: String,
     transport: String,
@@ -1269,6 +1277,7 @@ struct McpServerApi {
     status: &'static str,
     last_error: Option<String>,
     has_oauth_tokens: bool,
+    oauth: Option<McpOAuthApi>,
     tools: Vec<McpToolApi>,
 }
 
@@ -1298,6 +1307,12 @@ fn mcp_server_to_api(
         }
     };
     let has_oauth_tokens = has_stored_oauth_tokens(auth_store, &snapshot.name);
+    let oauth = snapshot.oauth.map(|o| McpOAuthApi {
+        client_id: o.client_id,
+        has_client_secret: o.has_client_secret,
+        callback_port: o.callback_port,
+        scopes: o.scopes,
+    });
     let tools = snapshot
         .tools
         .into_iter()
@@ -1319,6 +1334,7 @@ fn mcp_server_to_api(
         status,
         last_error,
         has_oauth_tokens,
+        oauth,
         tools,
     }
 }
@@ -1419,6 +1435,169 @@ fn handle_mcp_list_servers(surface: &Surface) -> Response {
     }
 }
 
+fn parse_oauth_patch_object(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> Result<crate::mcp::OAuthConfigPatch, Response> {
+    let client_id = match map.get("client_id") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => return Err(json_error(400, "field oauth.client_id must be a string")),
+    };
+    let client_secret = match map.get("client_secret") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => {
+            return Err(json_error(
+                400,
+                "field oauth.client_secret must be a string",
+            ));
+        }
+    };
+    let clear_client_secret = match map.get("clear_client_secret") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(json_error(
+                400,
+                "field oauth.clear_client_secret must be a boolean",
+            ));
+        }
+    };
+    let callback_port = match map.get("callback_port") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Number(n)) => {
+            let Some(v) = n.as_u64() else {
+                return Err(json_error(
+                    400,
+                    "field oauth.callback_port must be an integer between 1 and 65535",
+                ));
+            };
+            if v == 0 || v > u16::MAX as u64 {
+                return Err(json_error(
+                    400,
+                    "field oauth.callback_port must be an integer between 1 and 65535",
+                ));
+            }
+            Some(v as u16)
+        }
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                match trimmed.parse::<u16>() {
+                    Ok(p) if p > 0 => Some(p),
+                    _ => {
+                        return Err(json_error(
+                            400,
+                            "field oauth.callback_port must be an integer between 1 and 65535",
+                        ));
+                    }
+                }
+            }
+        }
+        Some(_) => {
+            return Err(json_error(
+                400,
+                "field oauth.callback_port must be an integer between 1 and 65535",
+            ));
+        }
+    };
+    let scopes = match map.get("scopes") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return Err(json_error(
+                        400,
+                        "field oauth.scopes must be an array of strings",
+                    ));
+                };
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(out)
+            }
+        }
+        Some(serde_json::Value::String(s)) => {
+            let parsed: Vec<String> = s
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect();
+            if parsed.is_empty() {
+                None
+            } else {
+                Some(parsed)
+            }
+        }
+        Some(_) => {
+            return Err(json_error(
+                400,
+                "field oauth.scopes must be an array of strings",
+            ));
+        }
+    };
+    Ok(crate::mcp::OAuthConfigPatch {
+        client_id,
+        client_secret,
+        clear_client_secret,
+        callback_port,
+        scopes,
+    })
+}
+
+fn parse_optional_oauth_config(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<crate::mcp::OAuthClientConfig>, Response> {
+    let Some(val) = obj.get("oauth") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(map) = val.as_object() else {
+        return Err(json_error(400, "field oauth must be an object"));
+    };
+    let patch = parse_oauth_patch_object(map)?;
+    let cfg = crate::mcp::OAuthClientConfig {
+        client_id: patch.client_id,
+        client_secret: if patch.clear_client_secret {
+            None
+        } else {
+            patch.client_secret
+        },
+        callback_port: patch.callback_port,
+        scopes: patch.scopes,
+    };
+    if cfg.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(cfg))
+    }
+}
+
 fn handle_mcp_add_server(surface: &Surface, req: &Request) -> Response {
     let obj = match parse_json_object(&req.body) {
         Ok(o) => o,
@@ -1476,6 +1655,10 @@ fn handle_mcp_add_server(surface: &Surface, req: &Request) -> Response {
         Ok(m) => m,
         Err(resp) => return resp,
     };
+    let oauth = match parse_optional_oauth_config(&obj) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
     let approval = match obj.get("approval") {
         None | Some(serde_json::Value::Null) => crate::mcp::ApprovalPolicy::ReadOnly,
         Some(serde_json::Value::String(s)) => match parse_approval_policy(s) {
@@ -1490,8 +1673,20 @@ fn handle_mcp_add_server(surface: &Surface, req: &Request) -> Response {
         Some(_) => return json_error(400, "field replace must be a boolean"),
     };
     let config = match (url, command) {
-        (Some(url), None) => crate::mcp::ServerConfig::http(url, headers, approval),
-        (None, Some(command)) => crate::mcp::ServerConfig::stdio(command, args, env, approval),
+        (Some(url), None) => {
+            let mut cfg = crate::mcp::ServerConfig::http(url, headers, approval);
+            cfg.oauth = oauth;
+            cfg
+        }
+        (None, Some(command)) => {
+            if oauth.is_some() {
+                return json_error(
+                    400,
+                    "oauth settings can only be configured for HTTP servers",
+                );
+            }
+            crate::mcp::ServerConfig::stdio(command, args, env, approval)
+        }
         (Some(_), Some(_)) => {
             return json_error(400, "specify either url or command, not both");
         }
@@ -1500,6 +1695,38 @@ fn handle_mcp_add_server(surface: &Surface, req: &Request) -> Response {
         }
     };
     match surface.mcp.add_server(name, config, replace) {
+        Ok(snapshot) => mcp_server_response(surface, snapshot),
+        Err(err) => mcp_error_response(surface, err),
+    }
+}
+
+fn handle_mcp_oauth_server(surface: &Surface, name: &str, req: &Request) -> Response {
+    let obj = match parse_json_object(&req.body) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let patch_obj = match obj.get("oauth") {
+        Some(serde_json::Value::Object(inner)) => inner,
+        Some(serde_json::Value::Null) => {
+            return match surface.mcp.update_server_oauth(
+                name,
+                crate::mcp::OAuthConfigPatch {
+                    clear_client_secret: true,
+                    ..crate::mcp::OAuthConfigPatch::default()
+                },
+            ) {
+                Ok(snapshot) => mcp_server_response(surface, snapshot),
+                Err(err) => mcp_error_response(surface, err),
+            };
+        }
+        Some(_) => return json_error(400, "field oauth must be an object"),
+        None => &obj,
+    };
+    let patch = match parse_oauth_patch_object(patch_obj) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    match surface.mcp.update_server_oauth(name, patch) {
         Ok(snapshot) => mcp_server_response(surface, snapshot),
         Err(err) => mcp_error_response(surface, err),
     }
@@ -1860,6 +2087,7 @@ fn route_inner(
                             "remove" => handle_mcp_remove_server(surface, name),
                             "toggle" => handle_mcp_toggle_server(surface, name, req),
                             "approval" => handle_mcp_approval_server(surface, name, req),
+                            "oauth" => handle_mcp_oauth_server(surface, name, req),
                             "trust" => handle_mcp_trust_server(surface, name),
                             "reconnect" => handle_mcp_reconnect_server(surface, name),
                             "auth" => handle_mcp_auth_server(surface, name),
@@ -3023,6 +3251,15 @@ where
     mcp.connect_all_in_background();
     let entries_log_path = surface_record_dir.join("entries.jsonl");
     blyte_agent::tools::set_blyte_surface(Some(surface_id.clone()));
+    struct GlobalMcpToolsGuard {
+        prev: Option<Arc<dyn blyte_agent::tools::McpToolAccess>>,
+    }
+    impl Drop for GlobalMcpToolsGuard {
+        fn drop(&mut self) {
+            blyte_agent::tools::set_global_mcp_tools(self.prev.take());
+        }
+    }
+    let mut _global_mcp_guard: Option<GlobalMcpToolsGuard> = None;
     let mut _private_tmp_guard: Option<PrivateTmpDirGuard> = None;
     let mcp_for_session = Arc::clone(&mcp);
     let session = match Session::try_start_with_log_and_resume_io(
@@ -3051,6 +3288,7 @@ where
                 } else {
                     None
                 };
+                let approver_for_mcp = Arc::clone(&approver);
                 let mut runner = AgentRunner::try_new_with_conversation(
                     &config,
                     approver,
@@ -3067,6 +3305,11 @@ where
                         &loaded.messages,
                     )?;
                 }
+                let prev_global = blyte_agent::tools::global_mcp_tools()?;
+                blyte_agent::tools::set_global_mcp_tools(Some(
+                    mcp_for_session.tool_access(Some(approver_for_mcp)),
+                ));
+                _global_mcp_guard = Some(GlobalMcpToolsGuard { prev: prev_global });
                 runner.set_conversation_store(conversation_store);
                 runner.set_mcp_manager(Arc::clone(&mcp_for_session));
                 Ok(Box::new(runner) as Box<dyn crate::session::PromptRunner>)

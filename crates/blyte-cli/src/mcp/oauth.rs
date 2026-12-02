@@ -361,6 +361,8 @@ pub struct AuthorizationServerMetadata {
     pub code_challenge_methods_supported: Option<Vec<String>>,
     #[serde(default)]
     pub scopes_supported: Option<Vec<String>>,
+    #[serde(default)]
+    pub token_endpoint_auth_methods_supported: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -534,6 +536,24 @@ pub fn prepare_oauth_flow(
     www_authenticate: Option<&str>,
     http_timeout: Duration,
 ) -> Result<PendingOAuthFlow, McpOAuthError> {
+    prepare_oauth_flow_with_config(
+        auth_store_path,
+        server_name,
+        server_url,
+        www_authenticate,
+        None,
+        http_timeout,
+    )
+}
+
+pub fn prepare_oauth_flow_with_config(
+    auth_store_path: &Path,
+    server_name: &str,
+    server_url: &str,
+    www_authenticate: Option<&str>,
+    oauth_config: Option<&crate::mcp::config::ResolvedOAuthClientConfig>,
+    http_timeout: Duration,
+) -> Result<PendingOAuthFlow, McpOAuthError> {
     let agent = build_http_agent(http_timeout);
     let (discovered_www_auth, resource_meta) =
         discover_protected_resource(&agent, server_url, www_authenticate)?;
@@ -567,7 +587,7 @@ pub fn prepare_oauth_flow(
         .cloned();
 
     let (listener, redirect_uri, client_id, client_secret) =
-        obtain_client_and_listener(&agent, &auth_meta, cached.as_ref())?;
+        obtain_client_and_listener(&agent, &auth_meta, cached.as_ref(), oauth_config)?;
 
     McpAuthStore::modify(auth_store_path, |store| {
         let mut cached_entry = store
@@ -596,9 +616,15 @@ pub fn prepare_oauth_flow(
         .and_then(|m| m.resource.clone())
         .or_else(|| Some(server_url.to_string()));
 
-    let scope = discovered_www_auth
-        .as_deref()
-        .and_then(|h| parse_www_authenticate_param(h, "scope"))
+    let scope = oauth_config
+        .and_then(|cfg| cfg.scopes.as_ref())
+        .filter(|scopes| !scopes.is_empty())
+        .map(|scopes| scopes.join(" "))
+        .or_else(|| {
+            discovered_www_auth
+                .as_deref()
+                .and_then(|h| parse_www_authenticate_param(h, "scope"))
+        })
         .or_else(|| {
             resource_meta
                 .as_ref()
@@ -648,6 +674,24 @@ pub fn refresh_access_token(
     www_authenticate: Option<&str>,
     http_timeout: Duration,
 ) -> Result<StoredServerAuth, McpOAuthError> {
+    refresh_access_token_with_config(
+        auth_store_path,
+        server_name,
+        server_url,
+        www_authenticate,
+        None,
+        http_timeout,
+    )
+}
+
+pub fn refresh_access_token_with_config(
+    auth_store_path: &Path,
+    server_name: &str,
+    server_url: &str,
+    www_authenticate: Option<&str>,
+    oauth_config: Option<&crate::mcp::config::ResolvedOAuthClientConfig>,
+    http_timeout: Duration,
+) -> Result<StoredServerAuth, McpOAuthError> {
     let store = McpAuthStore::load(auth_store_path)?;
     let existing = store
         .get(server_name)
@@ -681,14 +725,21 @@ pub fn refresh_access_token(
         }
     };
 
+    let effective_client_id = oauth_config
+        .and_then(|cfg| cfg.client_id.clone())
+        .or(existing.client_id);
+    let effective_client_secret = oauth_config
+        .and_then(|cfg| cfg.client_secret.clone())
+        .or(existing.client_secret);
+
     let mut form: Vec<(&str, &str)> = vec![
         ("grant_type", "refresh_token"),
         ("refresh_token", &refresh_token),
     ];
-    if let Some(ref cid) = existing.client_id {
+    if let Some(ref cid) = effective_client_id {
         form.push(("client_id", cid));
     }
-    if let Some(ref secret) = existing.client_secret {
+    if let Some(ref secret) = effective_client_secret {
         form.push(("client_secret", secret));
     }
 
@@ -700,8 +751,8 @@ pub fn refresh_access_token(
         server_url: existing.server_url,
         authorization_server: existing.authorization_server,
         token_endpoint: Some(token_endpoint),
-        client_id: existing.client_id,
-        client_secret: existing.client_secret,
+        client_id: effective_client_id,
+        client_secret: effective_client_secret,
         redirect_uri: existing.redirect_uri,
         access_token: Some(token.access_token),
         refresh_token: token.refresh_token.or(Some(refresh_token)),
@@ -723,10 +774,21 @@ pub fn resolve_bearer_token(
     server_url: &str,
     http_timeout: Duration,
 ) -> Result<Option<String>, McpOAuthError> {
-    resolve_bearer_token_at(
+    resolve_bearer_token_with_config(auth_store_path, server_name, server_url, None, http_timeout)
+}
+
+pub fn resolve_bearer_token_with_config(
+    auth_store_path: &Path,
+    server_name: &str,
+    server_url: &str,
+    oauth_config: Option<&crate::mcp::config::ResolvedOAuthClientConfig>,
+    http_timeout: Duration,
+) -> Result<Option<String>, McpOAuthError> {
+    resolve_bearer_token_at_with_config(
         auth_store_path,
         server_name,
         server_url,
+        oauth_config,
         http_timeout,
         now_unix_secs()?,
     )
@@ -736,6 +798,24 @@ pub fn resolve_bearer_token_at(
     auth_store_path: &Path,
     server_name: &str,
     server_url: &str,
+    http_timeout: Duration,
+    now_secs: u64,
+) -> Result<Option<String>, McpOAuthError> {
+    resolve_bearer_token_at_with_config(
+        auth_store_path,
+        server_name,
+        server_url,
+        None,
+        http_timeout,
+        now_secs,
+    )
+}
+
+pub fn resolve_bearer_token_at_with_config(
+    auth_store_path: &Path,
+    server_name: &str,
+    server_url: &str,
+    oauth_config: Option<&crate::mcp::config::ResolvedOAuthClientConfig>,
     http_timeout: Duration,
     now_secs: u64,
 ) -> Result<Option<String>, McpOAuthError> {
@@ -758,7 +838,14 @@ pub fn resolve_bearer_token_at(
         .as_deref()
         .is_some_and(|t| !t.is_empty())
     {
-        match refresh_access_token(auth_store_path, server_name, server_url, None, http_timeout) {
+        match refresh_access_token_with_config(
+            auth_store_path,
+            server_name,
+            server_url,
+            None,
+            oauth_config,
+            http_timeout,
+        ) {
             Ok(refreshed) => return Ok(refreshed.access_token),
             Err(_) => return Ok(None),
         }
@@ -1057,7 +1144,59 @@ fn obtain_client_and_listener(
     agent: &ureq::Agent,
     auth_meta: &AuthorizationServerMetadata,
     cached: Option<&StoredServerAuth>,
+    oauth_config: Option<&crate::mcp::config::ResolvedOAuthClientConfig>,
 ) -> Result<(TcpListener, String, String, Option<String>), McpOAuthError> {
+    let configured_port = oauth_config.and_then(|cfg| cfg.callback_port);
+
+    if let Some(configured_client_id) = oauth_config.and_then(|cfg| cfg.client_id.as_deref()) {
+        let configured_secret = oauth_config.and_then(|cfg| cfg.client_secret.clone());
+        let (listener, redirect_uri) = if let Some(port) = configured_port {
+            bind_loopback_port(port)?
+        } else if let Some((listener, uri)) = cached
+            .filter(|entry| entry.client_id.as_deref() == Some(configured_client_id))
+            .and_then(|entry| entry.redirect_uri.as_deref())
+            .and_then(|uri| {
+                let port = extract_loopback_port(uri)?;
+                TcpListener::bind(("127.0.0.1", port))
+                    .ok()
+                    .map(|l| (l, uri.to_string()))
+            })
+        {
+            (listener, uri)
+        } else {
+            bind_loopback_ephemeral_with_uri()?
+        };
+        return Ok((
+            listener,
+            redirect_uri,
+            configured_client_id.to_string(),
+            configured_secret,
+        ));
+    }
+
+    if let Some(port) = configured_port {
+        let (listener, redirect_uri) = bind_loopback_port(port)?;
+        if let Some(entry) = cached {
+            if let Some(ref cid) = entry.client_id {
+                if entry.redirect_uri.as_deref() == Some(redirect_uri.as_str())
+                    || auth_meta.registration_endpoint.is_none()
+                {
+                    return Ok((
+                        listener,
+                        redirect_uri,
+                        cid.clone(),
+                        entry.client_secret.clone(),
+                    ));
+                }
+            }
+        }
+        let Some(ref reg_endpoint) = auth_meta.registration_endpoint else {
+            return Err(missing_dcr_error());
+        };
+        let reg = register_dynamic_client(agent, reg_endpoint, &redirect_uri)?;
+        return Ok((listener, redirect_uri, reg.client_id, reg.client_secret));
+    }
+
     if let Some(entry) = cached {
         if let Some(ref cid) = entry.client_id {
             if let Some(ref cached_uri) = entry.redirect_uri {
@@ -1073,12 +1212,7 @@ fn obtain_client_and_listener(
                 }
             }
             if auth_meta.registration_endpoint.is_none() {
-                let listener = bind_loopback_ephemeral()?;
-                let port = listener
-                    .local_addr()
-                    .map_err(|e| McpOAuthError::Io(e.to_string()))?
-                    .port();
-                let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+                let (listener, redirect_uri) = bind_loopback_ephemeral_with_uri()?;
                 return Ok((
                     listener,
                     redirect_uri,
@@ -1089,22 +1223,44 @@ fn obtain_client_and_listener(
         }
     }
 
+    let (listener, redirect_uri) = bind_loopback_ephemeral_with_uri()?;
+
+    let Some(ref reg_endpoint) = auth_meta.registration_endpoint else {
+        return Err(missing_dcr_error());
+    };
+
+    let reg = register_dynamic_client(agent, reg_endpoint, &redirect_uri)?;
+    Ok((listener, redirect_uri, reg.client_id, reg.client_secret))
+}
+
+fn missing_dcr_error() -> McpOAuthError {
+    McpOAuthError::Registration(
+        "authorization server does not support Dynamic Client Registration and no OAuth client_id is configured; configure client_id (and client_secret / callback_port) or use a Bearer token Authorization header"
+            .to_string(),
+    )
+}
+
+fn bind_loopback_port(port: u16) -> Result<(TcpListener, String), McpOAuthError> {
+    if port == 0 {
+        return Err(McpOAuthError::Config(
+            "OAuth callback_port must be between 1 and 65535".to_string(),
+        ));
+    }
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).map_err(|e| {
+        McpOAuthError::Io(format!(
+            "cannot bind OAuth callback listener on 127.0.0.1:{port} (port may already be in use): {e}"
+        ))
+    })?;
+    Ok((listener, format!("http://127.0.0.1:{port}/callback")))
+}
+
+fn bind_loopback_ephemeral_with_uri() -> Result<(TcpListener, String), McpOAuthError> {
     let listener = bind_loopback_ephemeral()?;
     let port = listener
         .local_addr()
         .map_err(|e| McpOAuthError::Io(e.to_string()))?
         .port();
-    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
-
-    let Some(ref reg_endpoint) = auth_meta.registration_endpoint else {
-        return Err(McpOAuthError::Registration(
-            "authorization server does not support Dynamic Client Registration and no client_id is cached"
-                .to_string(),
-        ));
-    };
-
-    let reg = register_dynamic_client(agent, reg_endpoint, &redirect_uri)?;
-    Ok((listener, redirect_uri, reg.client_id, reg.client_secret))
+    Ok((listener, format!("http://127.0.0.1:{port}/callback")))
 }
 
 fn bind_loopback_ephemeral() -> Result<TcpListener, McpOAuthError> {
@@ -1198,15 +1354,10 @@ fn post_token_form(
         .send_form(form)
     {
         Ok(resp) if (200..300).contains(&resp.status()) => {
-            let parsed: TokenEndpointResponse = resp.into_json().map_err(|e| {
+            let value: serde_json::Value = resp.into_json().map_err(|e| {
                 McpOAuthError::TokenExchange(format!("invalid token response JSON: {e}"))
             })?;
-            if parsed.access_token.is_empty() {
-                return Err(McpOAuthError::TokenExchange(
-                    "token endpoint returned empty access_token".to_string(),
-                ));
-            }
-            Ok(parsed)
+            parse_token_response_value(&value)
         }
         Ok(resp) => Err(McpOAuthError::TokenExchange(format!(
             "token endpoint returned HTTP {}",
@@ -1220,6 +1371,84 @@ fn post_token_form(
             "cannot reach token endpoint: {t}"
         ))),
     }
+}
+
+fn parse_token_response_value(
+    value: &serde_json::Value,
+) -> Result<TokenEndpointResponse, McpOAuthError> {
+    let obj = value.as_object().ok_or_else(|| {
+        McpOAuthError::TokenExchange("invalid token response JSON: expected object".to_string())
+    })?;
+
+    if obj.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        let err = obj
+            .get("error")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown_error");
+        let desc = obj
+            .get("error_description")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        let detail = match desc {
+            Some(d) => format!("{err}: {d}"),
+            None => err.to_string(),
+        };
+        return Err(McpOAuthError::TokenExchange(format!(
+            "token endpoint returned error ({detail})"
+        )));
+    }
+
+    let authed_user = obj.get("authed_user").and_then(|v| v.as_object());
+    let source = if authed_user
+        .and_then(|au| au.get("access_token"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty())
+    {
+        authed_user.unwrap()
+    } else {
+        obj
+    };
+
+    let access_token = source
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if access_token.is_empty() {
+        return Err(McpOAuthError::TokenExchange(
+            "token endpoint returned empty access_token".to_string(),
+        ));
+    }
+
+    let token_type = source
+        .get("token_type")
+        .or_else(|| obj.get("token_type"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let expires_in = source
+        .get("expires_in")
+        .or_else(|| obj.get("expires_in"))
+        .and_then(|v| v.as_u64());
+    let refresh_token = source
+        .get("refresh_token")
+        .or_else(|| obj.get("refresh_token"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let scope = source
+        .get("scope")
+        .or_else(|| obj.get("scope"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    Ok(TokenEndpointResponse {
+        access_token,
+        token_type,
+        expires_in,
+        refresh_token,
+        scope,
+    })
 }
 
 fn extract_oauth_error_detail(resp: ureq::Response) -> String {

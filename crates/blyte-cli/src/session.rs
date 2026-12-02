@@ -860,7 +860,7 @@ impl PromptRunner for AgentRunner {
             _ => {}
         };
         let _mcp_guard = self.mcp.as_ref().map(|mcp| {
-            let prev = blyte_agent::tools::mcp_tools();
+            let prev = blyte_agent::tools::mcp_tools_override();
             blyte_agent::tools::set_mcp_tools(Some(mcp.tool_access(Some(self.approver.clone()))));
             McpToolsGuard { prev }
         });
@@ -1884,12 +1884,12 @@ impl Session {
 }
 
 struct McpToolsGuard {
-    prev: Option<Arc<dyn blyte_agent::tools::McpToolAccess>>,
+    prev: Option<Option<Arc<dyn blyte_agent::tools::McpToolAccess>>>,
 }
 
 impl Drop for McpToolsGuard {
     fn drop(&mut self) {
-        blyte_agent::tools::set_mcp_tools(self.prev.take());
+        blyte_agent::tools::restore_mcp_tools_override(self.prev.take());
     }
 }
 

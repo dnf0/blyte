@@ -1231,10 +1231,14 @@ impl<'a> Runner<'a> {
             prev_turn_start = Some(turn_start);
 
             let is_converse = state.brief.instructions.is_some() && !self.research;
+            let tool_specs = match tools::specs_for_mode(is_converse) {
+                Ok(specs) => specs,
+                Err(err) => return (Outcome::Error(err), report),
+            };
             let mut req = Request {
                 system: system.to_string(),
                 messages: self.context.build(state, history),
-                tools: tools::specs_for_mode(is_converse),
+                tools: tool_specs,
                 max_output_tokens: None,
                 timeout: None,
             };

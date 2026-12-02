@@ -18,8 +18,9 @@ use blyte_agent::state::State;
 use blyte_agent::tools;
 use blyte_cli::mcp::{
     compute_code_challenge_s256, parse_www_authenticate_param, prepare_oauth_flow,
-    refresh_access_token, save_config_file, ApprovalPolicy, McpAuthStore, McpConfigFile,
-    McpManager, McpOAuthError, ProjectTrustStore, ServerConfig, ServerStatus, StoredServerAuth,
+    refresh_access_token, refresh_access_token_with_config, save_config_file, ApprovalPolicy,
+    McpAuthStore, McpConfigFile, McpManager, McpOAuthError, OAuthConfigPatch, ProjectTrustStore,
+    ResolvedOAuthClientConfig, ServerConfig, ServerStatus, StoredServerAuth,
 };
 use blyte_cli::session::{ApprovalAnswer, EntryBody, PromptRunner, Session};
 use blyte_provider::{Message, Provider, ProviderError, Request, Response, ToolCall, Usage};
@@ -1059,13 +1060,13 @@ fn surface_conversation_model_mcp_tools_approval_redaction_and_isolation() {
     let approver = Arc::new(RecordingApprover::new(Approval::Approved));
     tools::set_mcp_tools(Some(manager.tool_access(Some(approver.clone()))));
 
-    let specs_converse = tools::specs_for_mode(true);
+    let specs_converse = tools::specs_for_mode(true).unwrap();
     let exposed_names: Vec<&str> = specs_converse.iter().map(|s| s.name.as_str()).collect();
     assert!(exposed_names.contains(&"mcp__notion_docs__search_pages"));
     assert!(exposed_names.contains(&"mcp__notion_docs__create_page"));
     assert!(exposed_names.contains(&"mcp__notion_docs__unannotated_op"));
 
-    let specs_impl = tools::specs_for_mode(false);
+    let specs_impl = tools::specs_for_mode(false).unwrap();
     assert!(!specs_impl.iter().any(|s| s.name.starts_with("mcp__")));
 
     let (provider, seen_reqs) = ScriptedProvider::new(vec![
@@ -2198,4 +2199,922 @@ fn reload_config_and_add_server_preserve_inflight_oauth_and_needs_auth_servers()
         );
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+struct MockNonDcrSlackState {
+    base_url: String,
+    expected_client_id: String,
+    expected_client_secret: String,
+    pending_codes: HashMap<String, (String, String, String)>,
+    valid_access_tokens: Vec<String>,
+    valid_refresh_tokens: Vec<String>,
+    token_counter: usize,
+    token_post_bodies: Vec<HashMap<String, String>>,
+    authorize_scopes: Vec<String>,
+    authorize_redirects: Vec<String>,
+    dcr_hits: usize,
+    fail_refresh_slack_error: Option<String>,
+    called_tools: Vec<(String, Value)>,
+}
+
+struct MockNonDcrSlackServer {
+    mcp_url: String,
+    state: Arc<Mutex<MockNonDcrSlackState>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockNonDcrSlackServer {
+    fn start(client_id: &str, client_secret: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let mcp_url = format!("{base_url}/mcp");
+        listener.set_nonblocking(true).unwrap();
+
+        let state = Arc::new(Mutex::new(MockNonDcrSlackState {
+            base_url: base_url.clone(),
+            expected_client_id: client_id.to_string(),
+            expected_client_secret: client_secret.to_string(),
+            pending_codes: HashMap::new(),
+            valid_access_tokens: Vec::new(),
+            valid_refresh_tokens: Vec::new(),
+            token_counter: 0,
+            token_post_bodies: Vec::new(),
+            authorize_scopes: Vec::new(),
+            authorize_redirects: Vec::new(),
+            dcr_hits: 0,
+            fail_refresh_slack_error: None,
+            called_tools: Vec::new(),
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let bg_state = Arc::clone(&state);
+        let bg_stop = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            while !bg_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        handle_non_dcr_slack_conn(&mut stream, &bg_state);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            mcp_url,
+            state,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for MockNonDcrSlackServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn handle_non_dcr_slack_conn(
+    stream: &mut std::net::TcpStream,
+    state: &Arc<Mutex<MockNonDcrSlackState>>,
+) {
+    let Ok(cloned) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(cloned);
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return;
+    }
+    let method = parts[0];
+    let target = parts[1];
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (target, ""),
+    };
+
+    let mut headers = HashMap::new();
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "content-length" {
+                content_length = val.parse().unwrap_or(0);
+            }
+            headers.insert(key, val);
+        }
+    }
+
+    let mut body_bytes = vec![0u8; content_length];
+    if content_length > 0 && reader.read_exact(&mut body_bytes).is_err() {
+        return;
+    }
+    let body = String::from_utf8_lossy(&body_bytes).into_owned();
+
+    let mut st = state.lock().unwrap();
+    let base = st.base_url.clone();
+
+    if method == "GET" && path == "/.well-known/oauth-protected-resource" {
+        let payload = json!({
+            "resource": format!("{base}/mcp"),
+            "authorization_servers": [base],
+            "scopes_supported": ["default:read"]
+        })
+        .to_string();
+        write_http_response(
+            stream,
+            200,
+            "OK",
+            &[("Content-Type", "application/json".to_string())],
+            &payload,
+        );
+        return;
+    }
+
+    if method == "GET" && path == "/.well-known/oauth-authorization-server" {
+        let payload = json!({
+            "issuer": base,
+            "authorization_endpoint": format!("{base}/oauth/v2_user/authorize"),
+            "token_endpoint": format!("{base}/api/oauth.v2.user.access"),
+            "token_endpoint_auth_methods_supported": ["client_secret_post"],
+            "code_challenge_methods_supported": ["S256"]
+        })
+        .to_string();
+        write_http_response(
+            stream,
+            200,
+            "OK",
+            &[("Content-Type", "application/json".to_string())],
+            &payload,
+        );
+        return;
+    }
+
+    if method == "POST" && path == "/register" {
+        st.dcr_hits += 1;
+        write_http_response(stream, 404, "Not Found", &[], "no dcr");
+        return;
+    }
+
+    if method == "GET" && path == "/oauth/v2_user/authorize" {
+        let params = parse_query_map(query);
+        let client_id = params.get("client_id").cloned().unwrap_or_default();
+        let redirect_uri = params.get("redirect_uri").cloned().unwrap_or_default();
+        let code_challenge = params.get("code_challenge").cloned().unwrap_or_default();
+        let method_param = params
+            .get("code_challenge_method")
+            .cloned()
+            .unwrap_or_default();
+        let state_param = params.get("state").cloned().unwrap_or_default();
+        let scope_param = params.get("scope").cloned().unwrap_or_default();
+
+        if client_id != st.expected_client_id || method_param != "S256" {
+            write_http_response(stream, 400, "Bad Request", &[], "invalid client or pkce");
+            return;
+        }
+        st.authorize_scopes.push(scope_param);
+        st.authorize_redirects.push(redirect_uri.clone());
+
+        let code = format!("slack-code-{}", st.pending_codes.len() + 1);
+        st.pending_codes.insert(
+            code.clone(),
+            (client_id, code_challenge, redirect_uri.clone()),
+        );
+        let location = format!(
+            "{redirect_uri}?code={}&state={}",
+            percent_encode(&code),
+            percent_encode(&state_param)
+        );
+        write_http_response(
+            stream,
+            302,
+            "Found",
+            &[("Location", location)],
+            "redirecting",
+        );
+        return;
+    }
+
+    if method == "POST" && path == "/api/oauth.v2.user.access" {
+        let params = parse_query_map(&body);
+        st.token_post_bodies.push(params.clone());
+        let client_id = params.get("client_id").cloned().unwrap_or_default();
+        let client_secret = params.get("client_secret").cloned().unwrap_or_default();
+        if client_id != st.expected_client_id || client_secret != st.expected_client_secret {
+            let err_payload = json!({
+                "ok": false,
+                "error": "invalid_client_credentials"
+            })
+            .to_string();
+            write_http_response(
+                stream,
+                200,
+                "OK",
+                &[("Content-Type", "application/json".to_string())],
+                &err_payload,
+            );
+            return;
+        }
+
+        let grant_type = params.get("grant_type").map(String::as_str).unwrap_or("");
+        if grant_type == "authorization_code" {
+            let code = params.get("code").cloned().unwrap_or_default();
+            let verifier = params.get("code_verifier").cloned().unwrap_or_default();
+            let redirect_uri = params.get("redirect_uri").cloned().unwrap_or_default();
+            let Some((expected_client, expected_challenge, expected_redirect)) =
+                st.pending_codes.remove(&code)
+            else {
+                let err_payload = json!({ "ok": false, "error": "invalid_code" }).to_string();
+                write_http_response(
+                    stream,
+                    200,
+                    "OK",
+                    &[("Content-Type", "application/json".to_string())],
+                    &err_payload,
+                );
+                return;
+            };
+            if expected_client != client_id
+                || expected_redirect != redirect_uri
+                || compute_code_challenge_s256(&verifier) != expected_challenge
+            {
+                let err_payload =
+                    json!({ "ok": false, "error": "pkce_or_redirect_mismatch" }).to_string();
+                write_http_response(
+                    stream,
+                    200,
+                    "OK",
+                    &[("Content-Type", "application/json".to_string())],
+                    &err_payload,
+                );
+                return;
+            }
+            st.token_counter += 1;
+            let access = format!("slack-user-access-tok-{}", st.token_counter);
+            let refresh = format!("slack-user-refresh-tok-{}", st.token_counter);
+            st.valid_access_tokens.push(access.clone());
+            st.valid_refresh_tokens.push(refresh.clone());
+            let payload = json!({
+                "ok": true,
+                "authed_user": {
+                    "id": "U12345",
+                    "scope": "channels:read,users:read",
+                    "access_token": access,
+                    "refresh_token": refresh,
+                    "token_type": "user",
+                    "expires_in": 3600
+                }
+            })
+            .to_string();
+            write_http_response(
+                stream,
+                200,
+                "OK",
+                &[("Content-Type", "application/json".to_string())],
+                &payload,
+            );
+            return;
+        }
+
+        if grant_type == "refresh_token" {
+            if let Some(err_code) = st.fail_refresh_slack_error.clone() {
+                let err_payload = json!({ "ok": false, "error": err_code }).to_string();
+                write_http_response(
+                    stream,
+                    200,
+                    "OK",
+                    &[("Content-Type", "application/json".to_string())],
+                    &err_payload,
+                );
+                return;
+            }
+            let refresh_in = params.get("refresh_token").cloned().unwrap_or_default();
+            if !st.valid_refresh_tokens.contains(&refresh_in) {
+                let err_payload =
+                    json!({ "ok": false, "error": "invalid_refresh_token" }).to_string();
+                write_http_response(
+                    stream,
+                    200,
+                    "OK",
+                    &[("Content-Type", "application/json".to_string())],
+                    &err_payload,
+                );
+                return;
+            }
+            st.token_counter += 1;
+            let access = format!("slack-user-access-tok-{}", st.token_counter);
+            let refresh = format!("slack-user-refresh-tok-{}", st.token_counter);
+            st.valid_access_tokens.push(access.clone());
+            st.valid_refresh_tokens.push(refresh.clone());
+            let payload = json!({
+                "ok": true,
+                "authed_user": {
+                    "access_token": access,
+                    "refresh_token": refresh,
+                    "token_type": "user",
+                    "expires_in": 3600
+                }
+            })
+            .to_string();
+            write_http_response(
+                stream,
+                200,
+                "OK",
+                &[("Content-Type", "application/json".to_string())],
+                &payload,
+            );
+            return;
+        }
+    }
+
+    if method == "POST" && path == "/mcp" {
+        let auth_ok = headers
+            .get("authorization")
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(|tok| st.valid_access_tokens.iter().any(|t| t == tok))
+            .unwrap_or(false);
+        if !auth_ok {
+            let www = format!(
+                r#"Bearer resource_metadata="{base}/.well-known/oauth-protected-resource""#
+            );
+            write_http_response(
+                stream,
+                401,
+                "Unauthorized",
+                &[("WWW-Authenticate", www)],
+                "unauthorized",
+            );
+            return;
+        }
+
+        let rpc: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let id = rpc.get("id").cloned().unwrap_or(Value::Null);
+        let rpc_method = rpc.get("method").and_then(Value::as_str).unwrap_or("");
+        if id.is_null() {
+            write_http_response(stream, 202, "Accepted", &[], "");
+            return;
+        }
+        let resp = match rpc_method {
+            "initialize" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "mock-slack-mcp", "version": "1.0.0" }
+                }
+            }),
+            "tools/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": [
+                        {
+                            "name": "slack_read_user_profile",
+                            "description": "Read a Slack user profile",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": { "user_id": { "type": "string" } },
+                                "required": ["user_id"]
+                            },
+                            "annotations": { "readOnlyHint": true }
+                        }
+                    ]
+                }
+            }),
+            "tools/call" => {
+                let name = rpc["params"]["name"].as_str().unwrap_or("").to_string();
+                let args = rpc["params"]["arguments"].clone();
+                st.called_tools.push((name.clone(), args.clone()));
+                let user_id = args["user_id"].as_str().unwrap_or("unknown");
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": format!("profile for {user_id}") }],
+                        "isError": false
+                    }
+                })
+            }
+            _ => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": "method not found" }
+            }),
+        };
+        let payload = resp.to_string();
+        write_http_response(
+            stream,
+            200,
+            "OK",
+            &[("Content-Type", "application/json".to_string())],
+            &payload,
+        );
+        return;
+    }
+
+    write_http_response(stream, 404, "Not Found", &[], "not found");
+}
+
+#[test]
+fn non_dcr_oauth_end_to_end_client_secret_post_slack_shape_and_redaction() {
+    let _guard = GLOBAL_TOOL_LOCK.lock().unwrap();
+    let secret_env_name = "BLYTE_TEST_SLACK_OAUTH_CLIENT_SECRET_E2E";
+    let secret_value = "slack-pre-registered-secret-value-98765";
+    std::env::set_var(secret_env_name, secret_value);
+
+    let mock = MockNonDcrSlackServer::start("slack-app-client-42", secret_value);
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let xdg_dir = td.path().join("xdg");
+    let cfg_dir = xdg_dir.join("blyte");
+    let user_config_path = cfg_dir.join("mcp.json");
+    let trust_store_path = cfg_dir.join("mcp-trust.json");
+    let auth_store_path = cfg_dir.join("mcp-auth.json");
+
+    let manager = Arc::new(
+        McpManager::new(
+            user_config_path.clone(),
+            Some(root.clone()),
+            trust_store_path,
+            auth_store_path.clone(),
+        )
+        .unwrap()
+        .with_timeouts(Duration::from_secs(5), Duration::from_secs(5)),
+    );
+
+    let added_no_oauth = manager
+        .add_server(
+            "slack",
+            ServerConfig::http(&mock.mcp_url, BTreeMap::new(), ApprovalPolicy::ReadOnly),
+            false,
+        )
+        .unwrap();
+    assert_eq!(added_no_oauth.status, ServerStatus::NeedsAuth);
+
+    let no_dcr_err = manager
+        .start_oauth("slack")
+        .expect_err("non-DCR server without client_id must fail with actionable message");
+    assert!(
+        no_dcr_err.contains("Dynamic Client Registration")
+            && no_dcr_err.contains("client_id")
+            && no_dcr_err.contains("Bearer"),
+        "unexpected non-DCR error: {no_dcr_err}"
+    );
+    assert_eq!(mock.state.lock().unwrap().dcr_hits, 0);
+
+    let busy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy_port = busy_listener.local_addr().unwrap().port();
+    manager
+        .update_server_oauth(
+            "slack",
+            OAuthConfigPatch {
+                client_id: Some("slack-app-client-42".to_string()),
+                client_secret: Some(format!("${{{secret_env_name}}}")),
+                clear_client_secret: false,
+                callback_port: Some(busy_port),
+                scopes: Some(vec!["channels:read".to_string(), "users:read".to_string()]),
+            },
+        )
+        .unwrap();
+
+    let port_in_use_err = manager
+        .start_oauth("slack")
+        .expect_err("occupied callback_port must fail clearly");
+    assert!(
+        port_in_use_err.contains(&busy_port.to_string()) && port_in_use_err.contains("in use"),
+        "unexpected port-in-use error: {port_in_use_err}"
+    );
+    drop(busy_listener);
+
+    let free_port = {
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    manager
+        .update_server_oauth(
+            "slack",
+            OAuthConfigPatch {
+                client_id: Some("slack-app-client-42".to_string()),
+                client_secret: Some(format!("${{{secret_env_name}}}")),
+                clear_client_secret: false,
+                callback_port: Some(free_port),
+                scopes: Some(vec!["channels:read".to_string(), "users:read".to_string()]),
+            },
+        )
+        .unwrap();
+
+    let authorize_url = manager.start_oauth("slack").unwrap();
+    assert!(authorize_url.contains("client_id=slack-app-client-42"));
+    assert!(authorize_url.contains(&format!(
+        "redirect_uri={}",
+        percent_encode(&format!("http://127.0.0.1:{free_port}/callback"))
+    )));
+
+    let (cb_status, _cb_body) = simulate_browser_authorize(&authorize_url);
+    assert_eq!(cb_status, 200);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = manager.get_server("slack").unwrap();
+        if snap.status == ServerStatus::Connected && !snap.auth_in_progress {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "non-DCR Slack OAuth flow did not connect: {snap:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    {
+        let st = mock.state.lock().unwrap();
+        assert_eq!(st.dcr_hits, 0);
+        assert_eq!(
+            st.authorize_redirects,
+            vec![format!("http://127.0.0.1:{free_port}/callback")]
+        );
+        assert_eq!(st.authorize_scopes, vec!["channels:read users:read"]);
+        assert_eq!(st.token_post_bodies.len(), 1);
+        assert_eq!(
+            st.token_post_bodies[0]
+                .get("grant_type")
+                .map(String::as_str),
+            Some("authorization_code")
+        );
+        assert_eq!(
+            st.token_post_bodies[0].get("client_id").map(String::as_str),
+            Some("slack-app-client-42")
+        );
+        assert_eq!(
+            st.token_post_bodies[0]
+                .get("client_secret")
+                .map(String::as_str),
+            Some(secret_value)
+        );
+    }
+
+    let first_call = manager
+        .execute_exposed_tool(
+            "mcp__slack__slack_read_user_profile",
+            &json!({"user_id": "U42"}),
+            &root,
+            None,
+        )
+        .unwrap();
+    assert!(!first_call.is_error, "call failed: {}", first_call.content);
+    assert!(first_call.content.contains("profile for U42"));
+
+    mock.state.lock().unwrap().valid_access_tokens.clear();
+    let refreshed_call = manager
+        .execute_exposed_tool(
+            "mcp__slack__slack_read_user_profile",
+            &json!({"user_id": "U99"}),
+            &root,
+            None,
+        )
+        .unwrap();
+    assert!(
+        !refreshed_call.is_error,
+        "refreshed call failed: {}",
+        refreshed_call.content
+    );
+    assert!(refreshed_call.content.contains("profile for U99"));
+
+    {
+        let st = mock.state.lock().unwrap();
+        assert_eq!(st.token_post_bodies.len(), 2);
+        assert_eq!(
+            st.token_post_bodies[1]
+                .get("grant_type")
+                .map(String::as_str),
+            Some("refresh_token")
+        );
+        assert_eq!(
+            st.token_post_bodies[1].get("client_id").map(String::as_str),
+            Some("slack-app-client-42")
+        );
+        assert_eq!(
+            st.token_post_bodies[1]
+                .get("client_secret")
+                .map(String::as_str),
+            Some(secret_value)
+        );
+    }
+
+    let placeholder = format!("${{{secret_env_name}}}");
+    let redacted_by_mgr =
+        manager.redact_text(&format!("leak={secret_value} ref={placeholder}"), &root);
+    assert!(!redacted_by_mgr.contains(secret_value));
+    assert!(
+        redacted_by_mgr.contains(&placeholder),
+        "unexpanded env var placeholder must not be redacted: {redacted_by_mgr}"
+    );
+
+    let _xdg_guard = XdgConfigGuard::set(&xdg_dir);
+    let redactor = Redactor::for_root(&root).unwrap();
+    let redacted_by_agent = redactor.apply(&format!("cfg_secret={secret_value}"));
+    assert!(
+        !redacted_by_agent.contains(secret_value),
+        "Redactor must redact mcp.json oauth.client_secret: {redacted_by_agent}"
+    );
+    assert!(redacted_by_agent.contains("[redacted MCP_CLIENT_SECRET_slack]"));
+
+    {
+        let mut st = mock.state.lock().unwrap();
+        st.valid_access_tokens.clear();
+        st.fail_refresh_slack_error = Some("token_revoked".to_string());
+    }
+    let revoked_err = refresh_access_token_with_config(
+        &auth_store_path,
+        "slack",
+        &mock.mcp_url,
+        None,
+        Some(&ResolvedOAuthClientConfig {
+            client_id: Some("slack-app-client-42".to_string()),
+            client_secret: Some(secret_value.to_string()),
+            callback_port: Some(free_port),
+            scopes: None,
+        }),
+        Duration::from_secs(5),
+    )
+    .expect_err("Slack ok:false response must fail clearly");
+    assert!(
+        revoked_err.to_string().contains("token_revoked"),
+        "expected Slack error code in failure: {revoked_err}"
+    );
+
+    std::env::remove_var(secret_env_name);
+}
+
+#[test]
+fn mcp_tools_consistency_specs_execute_across_threads_and_needs_auth_never_leaks() {
+    let _guard = GLOBAL_TOOL_LOCK.lock().unwrap();
+    let mock = MockNonDcrSlackServer::start("slack-app-consistency", "slack-secret-consistency");
+    mock.state
+        .lock()
+        .unwrap()
+        .valid_access_tokens
+        .push("live-token-1".to_string());
+
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let cfg_dir = td.path().join("cfg");
+    let user_config_path = cfg_dir.join("mcp.json");
+    let trust_store_path = cfg_dir.join("mcp-trust.json");
+    let auth_store_path = cfg_dir.join("mcp-auth.json");
+
+    let mut auth_store = McpAuthStore::default();
+    auth_store.upsert(
+        "slack",
+        StoredServerAuth {
+            server_url: mock.mcp_url.clone(),
+            access_token: Some("live-token-1".to_string()),
+            expires_at: Some(u64::MAX / 2),
+            ..StoredServerAuth::default()
+        },
+    );
+    auth_store.save(&auth_store_path).unwrap();
+
+    let manager = Arc::new(
+        McpManager::new(
+            user_config_path,
+            Some(root.clone()),
+            trust_store_path,
+            auth_store_path,
+        )
+        .unwrap()
+        .with_timeouts(Duration::from_secs(5), Duration::from_secs(5)),
+    );
+
+    let added = manager
+        .add_server(
+            "slack",
+            ServerConfig::http(&mock.mcp_url, BTreeMap::new(), ApprovalPolicy::ReadOnly),
+            false,
+        )
+        .unwrap();
+    assert_eq!(added.status, ServerStatus::Connected);
+    assert_eq!(added.tools.len(), 1);
+
+    let prev_global = tools::global_mcp_tools().unwrap();
+    let prev_local = tools::mcp_tools_override();
+    tools::set_global_mcp_tools(Some(manager.tool_access(None)));
+    tools::restore_mcp_tools_override(None);
+
+    let advertised: Vec<String> = tools::specs_for_mode(true)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(
+        advertised
+            .iter()
+            .any(|n| n == "mcp__slack__slack_read_user_profile"),
+        "connected MCP tool must appear in specs_for_mode(true): {advertised:?}"
+    );
+    assert!(
+        !tools::specs_for_mode(false)
+            .unwrap()
+            .iter()
+            .any(|s| s.name.starts_with("mcp__")),
+        "worker mode must not advertise MCP tools"
+    );
+
+    let direct_outcome = tools::execute_with_timeout_for_mode(
+        &root,
+        &NoopShell,
+        &LocalFs,
+        "mcp__slack__slack_read_user_profile",
+        &json!({"user_id": "U100"}),
+        Duration::from_secs(5),
+        true,
+    );
+    assert!(
+        !direct_outcome.is_error,
+        "same-thread execution failed: {}",
+        direct_outcome.content
+    );
+    assert!(direct_outcome.content.contains("profile for U100"));
+
+    let root_for_child = root.clone();
+    let child_outcome = thread::spawn(move || {
+        tools::execute_with_timeout_for_mode(
+            &root_for_child,
+            &NoopShell,
+            &LocalFs,
+            "mcp__slack__slack_read_user_profile",
+            &json!({"user_id": "U200"}),
+            Duration::from_secs(5),
+            true,
+        )
+    })
+    .join()
+    .unwrap();
+    assert!(
+        !child_outcome.is_error,
+        "cross-thread execution must not fail with unknown tool: {}",
+        child_outcome.content
+    );
+    assert!(child_outcome.content.contains("profile for U200"));
+
+    mock.state.lock().unwrap().valid_access_tokens.clear();
+    let after_revoke = manager.connect_server("slack").unwrap();
+    assert_eq!(after_revoke.status, ServerStatus::NeedsAuth);
+    assert!(after_revoke.tools.is_empty());
+
+    let specs_after_needs_auth: Vec<String> = tools::specs_for_mode(true)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(
+        !specs_after_needs_auth
+            .iter()
+            .any(|n| n.starts_with("mcp__slack__")),
+        "needs_auth server must never advertise stale tools: {specs_after_needs_auth:?}"
+    );
+
+    let needs_auth_exec = tools::execute_with_timeout_for_mode(
+        &root,
+        &NoopShell,
+        &LocalFs,
+        "mcp__slack__slack_read_user_profile",
+        &json!({"user_id": "U300"}),
+        Duration::from_secs(5),
+        true,
+    );
+    assert!(needs_auth_exec.is_error);
+    assert!(
+        !needs_auth_exec.content.contains("unknown tool"),
+        "needs_auth server should return actionable auth error instead of unknown tool: {}",
+        needs_auth_exec.content
+    );
+    assert!(needs_auth_exec.content.contains("requires authentication"));
+
+    manager.set_enabled("slack", false).unwrap();
+    let specs_after_disable: Vec<String> = tools::specs_for_mode(true)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(
+        !specs_after_disable
+            .iter()
+            .any(|n| n.starts_with("mcp__slack__")),
+        "disabled server must never advertise stale tools"
+    );
+    let disabled_exec = tools::execute_with_timeout_for_mode(
+        &root,
+        &NoopShell,
+        &LocalFs,
+        "mcp__slack__slack_read_user_profile",
+        &json!({"user_id": "U400"}),
+        Duration::from_secs(5),
+        true,
+    );
+    assert!(disabled_exec.is_error);
+    assert!(disabled_exec.content.contains("disabled"));
+
+    tools::set_global_mcp_tools(prev_global);
+    tools::restore_mcp_tools_override(prev_local);
+}
+
+#[test]
+fn update_server_oauth_clear_client_secret_logs_out_cached_auth_secret() {
+    let mock = MockNonDcrSlackServer::start("slack-cid-same", "cached-oauth-secret-val");
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let cfg_dir = td.path().join("cfg");
+    let user_config_path = cfg_dir.join("mcp.json");
+    let trust_store_path = cfg_dir.join("mcp-trust.json");
+    let auth_store_path = cfg_dir.join("mcp-auth.json");
+
+    let mut auth_store = McpAuthStore::default();
+    auth_store.upsert(
+        "slack",
+        StoredServerAuth {
+            server_url: mock.mcp_url.clone(),
+            client_id: Some("slack-cid-same".to_string()),
+            client_secret: Some("cached-oauth-secret-val".to_string()),
+            access_token: Some("old-access-token".to_string()),
+            refresh_token: Some("old-refresh-token".to_string()),
+            expires_at: Some(1),
+            ..StoredServerAuth::default()
+        },
+    );
+    auth_store.save(&auth_store_path).unwrap();
+
+    let manager = Arc::new(
+        McpManager::new(
+            user_config_path,
+            Some(root),
+            trust_store_path,
+            auth_store_path.clone(),
+        )
+        .unwrap()
+        .with_timeouts(Duration::from_secs(5), Duration::from_secs(5)),
+    );
+
+    let mut cfg = ServerConfig::http(&mock.mcp_url, BTreeMap::new(), ApprovalPolicy::ReadOnly);
+    cfg.oauth = Some(blyte_cli::mcp::OAuthClientConfig {
+        client_id: Some("slack-cid-same".to_string()),
+        client_secret: Some("cached-oauth-secret-val".to_string()),
+        callback_port: None,
+        scopes: None,
+    });
+    manager.add_server("slack", cfg, false).unwrap();
+    manager.set_enabled("slack", false).unwrap();
+
+    let updated = manager
+        .update_server_oauth(
+            "slack",
+            OAuthConfigPatch {
+                client_id: Some("slack-cid-same".to_string()),
+                clear_client_secret: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        updated.oauth.as_ref().and_then(|o| o.client_id.as_deref()),
+        Some("slack-cid-same")
+    );
+    assert_eq!(
+        updated.oauth.as_ref().map(|o| o.has_client_secret),
+        Some(false)
+    );
+
+    let after_store = McpAuthStore::load(&auth_store_path).unwrap();
+    assert!(
+        after_store.get("slack").is_none(),
+        "clearing client_secret must purge cached auth entry including client_secret from mcp-auth.json"
+    );
 }

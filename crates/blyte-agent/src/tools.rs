@@ -57,10 +57,12 @@ static PEER_TOOLS: std::sync::RwLock<Option<Arc<dyn PeerTools>>> = std::sync::Rw
 static PUBLISH_TOOL: std::sync::RwLock<Option<Arc<dyn PublishTool>>> = std::sync::RwLock::new(None);
 static LAND_TOOL: std::sync::RwLock<Option<Arc<dyn LandTool>>> = std::sync::RwLock::new(None);
 static WRITE_SCOPE: std::sync::RwLock<Option<WriteScope>> = std::sync::RwLock::new(None);
+static GLOBAL_MCP_TOOLS: std::sync::RwLock<Option<Arc<dyn McpToolAccess>>> =
+    std::sync::RwLock::new(None);
 thread_local! {
     static BLYTE_REQUEST: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static BLYTE_STARTED_BY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-    static MCP_TOOLS: std::cell::RefCell<Option<Arc<dyn McpToolAccess>>> = const { std::cell::RefCell::new(None) };
+    static MCP_TOOLS: std::cell::RefCell<Option<Option<Arc<dyn McpToolAccess>>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Absolute, canonical directories where `write` and `edit` may write without user approval.
@@ -338,12 +340,42 @@ pub fn land_tool() -> Option<Arc<dyn LandTool>> {
         .unwrap_or_else(|e| e.into_inner().clone())
 }
 
-pub fn set_mcp_tools(tools: Option<Arc<dyn McpToolAccess>>) {
-    MCP_TOOLS.with(|cell| *cell.borrow_mut() = tools);
+pub fn set_global_mcp_tools(tools: Option<Arc<dyn McpToolAccess>>) {
+    match GLOBAL_MCP_TOOLS.write() {
+        Ok(mut lock) => *lock = tools,
+        Err(poisoned) => *poisoned.into_inner() = tools,
+    }
 }
 
-pub fn mcp_tools() -> Option<Arc<dyn McpToolAccess>> {
+fn read_global_mcp_tools(
+    lock: &std::sync::RwLock<Option<Arc<dyn McpToolAccess>>>,
+) -> Result<Option<Arc<dyn McpToolAccess>>, String> {
+    lock.read()
+        .map(|r| r.clone())
+        .map_err(|e| format!("global MCP tools lock is poisoned: {e}"))
+}
+
+pub fn global_mcp_tools() -> Result<Option<Arc<dyn McpToolAccess>>, String> {
+    read_global_mcp_tools(&GLOBAL_MCP_TOOLS)
+}
+
+pub fn set_mcp_tools(tools: Option<Arc<dyn McpToolAccess>>) {
+    MCP_TOOLS.with(|cell| *cell.borrow_mut() = Some(tools));
+}
+
+pub fn mcp_tools_override() -> Option<Option<Arc<dyn McpToolAccess>>> {
     MCP_TOOLS.with(|cell| cell.borrow().clone())
+}
+
+pub fn restore_mcp_tools_override(prev: Option<Option<Arc<dyn McpToolAccess>>>) {
+    MCP_TOOLS.with(|cell| *cell.borrow_mut() = prev);
+}
+
+pub fn mcp_tools() -> Result<Option<Arc<dyn McpToolAccess>>, String> {
+    if let Some(local) = MCP_TOOLS.with(|cell| cell.borrow().clone()) {
+        return Ok(local);
+    }
+    global_mcp_tools()
 }
 
 pub fn set_write_scope(scope: Option<WriteScope>) {
@@ -1088,10 +1120,13 @@ fn bash_description() -> String {
 }
 
 pub fn specs() -> Vec<ToolSpec> {
-    specs_for_mode(true)
+    match specs_for_mode(true) {
+        Ok(tools) => tools,
+        Err(err) => panic!("{err}"),
+    }
 }
 
-pub fn specs_for_mode(include_mcp: bool) -> Vec<ToolSpec> {
+pub fn specs_for_mode(include_mcp: bool) -> Result<Vec<ToolSpec>, String> {
     let mut tools = vec![
         ToolSpec {
             name: "read".into(),
@@ -1284,7 +1319,7 @@ pub fn specs_for_mode(include_mcp: bool) -> Vec<ToolSpec> {
         });
     }
     if include_mcp {
-        if let Some(mcp) = mcp_tools() {
+        if let Some(mcp) = mcp_tools()? {
             let mut seen: std::collections::HashSet<String> =
                 tools.iter().map(|t| t.name.clone()).collect();
             for spec in mcp.tool_specs() {
@@ -1294,7 +1329,7 @@ pub fn specs_for_mode(include_mcp: bool) -> Vec<ToolSpec> {
             }
         }
     }
-    tools
+    Ok(tools)
 }
 
 /// The search command. ripgrep honours .gitignore, which keeps dependency and build trees out of
@@ -2166,10 +2201,14 @@ fn execute_unbounded(
         }
         other => {
             if allow_mcp {
-                if let Some(mcp) = mcp_tools() {
-                    if let Some(outcome) = mcp.execute(other, args, root) {
-                        return outcome;
+                match mcp_tools() {
+                    Ok(Some(mcp)) => {
+                        if let Some(outcome) = mcp.execute(other, args, root) {
+                            return outcome;
+                        }
                     }
+                    Ok(None) => {}
+                    Err(err) => return ToolOutcome::err(err),
                 }
             }
             ToolOutcome::err(format!("unknown tool: {other}"))
@@ -2650,5 +2689,129 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(err.contains("poisoned"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn read_global_mcp_tools_returns_error_when_lock_is_poisoned() {
+        struct DummyMcp;
+        impl McpToolAccess for DummyMcp {
+            fn tool_specs(&self) -> Vec<ToolSpec> {
+                Vec::new()
+            }
+            fn execute(
+                &self,
+                _exposed_name: &str,
+                _args: &Value,
+                _cwd: &Path,
+            ) -> Option<ToolOutcome> {
+                None
+            }
+        }
+
+        let lock: std::sync::RwLock<Option<Arc<dyn McpToolAccess>>> = std::sync::RwLock::new(None);
+        assert!(read_global_mcp_tools(&lock).unwrap().is_none());
+
+        *lock.write().unwrap() = Some(Arc::new(DummyMcp));
+        assert!(read_global_mcp_tools(&lock).unwrap().is_some());
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = lock.write().unwrap();
+            panic!("poison global MCP tools lock");
+        }));
+
+        let err = match read_global_mcp_tools(&lock) {
+            Ok(_) => panic!("expected poisoned lock error"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("global MCP tools lock"),
+            "unexpected error: {err}"
+        );
+        assert!(err.contains("poisoned"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn execute_with_timeout_for_mode_propagates_thread_local_mcp_tools_to_worker_thread() {
+        struct StubShell;
+        impl Shell for StubShell {
+            fn exec(
+                &self,
+                _command: &str,
+                _cwd: &Path,
+                _timeout: Duration,
+            ) -> Result<crate::shell::Output, String> {
+                Ok(crate::shell::Output {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+
+            fn describe(&self) -> String {
+                "stub".to_string()
+            }
+        }
+
+        struct StubMcpAccess;
+        impl McpToolAccess for StubMcpAccess {
+            fn tool_specs(&self) -> Vec<ToolSpec> {
+                vec![ToolSpec {
+                    name: "mcp__slack__slack_read_user_profile".to_string(),
+                    description: "Read a Slack user profile".to_string(),
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": { "user_id": { "type": "string" } }
+                    }),
+                }]
+            }
+
+            fn execute(
+                &self,
+                exposed_name: &str,
+                args: &Value,
+                _cwd: &Path,
+            ) -> Option<ToolOutcome> {
+                if exposed_name == "mcp__slack__slack_read_user_profile" {
+                    let uid = args["user_id"].as_str().unwrap_or("missing");
+                    Some(ToolOutcome::ok(format!("profile:{uid}")))
+                } else {
+                    None
+                }
+            }
+        }
+
+        let prev_global = global_mcp_tools().unwrap();
+        let prev_local = mcp_tools_override();
+        set_global_mcp_tools(None);
+        set_mcp_tools(Some(Arc::new(StubMcpAccess)));
+
+        let advertised: Vec<String> = specs_for_mode(true)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(advertised
+            .iter()
+            .any(|n| n == "mcp__slack__slack_read_user_profile"));
+
+        let root = tempfile::tempdir().unwrap();
+        let outcome = execute_with_timeout_for_mode(
+            root.path(),
+            &StubShell,
+            &crate::fs::LocalFs,
+            "mcp__slack__slack_read_user_profile",
+            &serde_json::json!({"user_id": "U77"}),
+            Duration::from_secs(5),
+            true,
+        );
+        set_global_mcp_tools(prev_global);
+        restore_mcp_tools_override(prev_local);
+
+        assert!(
+            !outcome.is_error,
+            "execute_with_timeout_for_mode must not lose MCP_TOOLS on its spawned thread: {}",
+            outcome.content
+        );
+        assert_eq!(outcome.content, "profile:U77");
     }
 }

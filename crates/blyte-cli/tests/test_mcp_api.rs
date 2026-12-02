@@ -1184,3 +1184,198 @@ fn mcp_api_percent_encoded_server_names_route_over_http_server() {
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();
 }
+
+#[test]
+fn mcp_api_oauth_config_add_update_and_never_leaks_client_secret() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, mcp) = make_isolated_mcp(&tmp);
+    let mock = MockMcpHttpServer::start(true);
+    let surface = make_surface_with_mcp(root, mcp);
+
+    let raw_secret = "super-secret-oauth-client-value-777";
+    let add_resp = dispatch(
+        &surface,
+        &req(
+            "POST",
+            "/api/mcp/servers",
+            Some(&surface.token),
+            Some(json!({
+                "name": "slack",
+                "url": mock.mcp_url,
+                "approval": "read_only",
+                "oauth": {
+                    "client_id": "slack-client-1",
+                    "client_secret": raw_secret,
+                    "callback_port": 8765,
+                    "scopes": ["channels:read", "users:read"]
+                }
+            })),
+        ),
+    );
+    assert_eq!(add_resp.status, 200);
+    let raw_add_body = String::from_utf8_lossy(&add_resp.body);
+    assert!(
+        !raw_add_body.contains(raw_secret),
+        "POST /api/mcp/servers must never leak client_secret"
+    );
+    let added = parse_json(&add_resp);
+    assert_eq!(added["server"]["oauth"]["client_id"], "slack-client-1");
+    assert_eq!(added["server"]["oauth"]["has_client_secret"], true);
+    assert_eq!(added["server"]["oauth"]["callback_port"], 8765);
+    assert_eq!(
+        added["server"]["oauth"]["scopes"],
+        json!(["channels:read", "users:read"])
+    );
+    assert!(added["server"]["oauth"].get("client_secret").is_none());
+
+    let list_resp = dispatch(
+        &surface,
+        &req("GET", "/api/mcp/servers", Some(&surface.token), None),
+    );
+    assert_eq!(list_resp.status, 200);
+    let raw_list_body = String::from_utf8_lossy(&list_resp.body);
+    assert!(
+        !raw_list_body.contains(raw_secret),
+        "GET /api/mcp/servers must never leak client_secret"
+    );
+    let listed = parse_json(&list_resp);
+    assert_eq!(listed["servers"][0]["oauth"]["client_id"], "slack-client-1");
+    assert_eq!(listed["servers"][0]["oauth"]["has_client_secret"], true);
+    assert_eq!(listed["servers"][0]["oauth"]["callback_port"], 8765);
+    assert!(listed["servers"][0]["oauth"].get("client_secret").is_none());
+
+    let unauth_update = dispatch(
+        &surface,
+        &req(
+            "POST",
+            "/api/mcp/servers/slack/oauth",
+            None,
+            Some(json!({ "client_id": "hijack" })),
+        ),
+    );
+    assert_eq!(unauth_update.status, 403);
+
+    let keep_secret_update = dispatch(
+        &surface,
+        &req(
+            "POST",
+            "/api/mcp/servers/slack/oauth",
+            Some(&surface.token),
+            Some(json!({
+                "client_id": "slack-client-2",
+                "callback_port": 8766,
+                "scopes": ["chat:write"]
+            })),
+        ),
+    );
+    assert_eq!(keep_secret_update.status, 200);
+    let raw_keep = String::from_utf8_lossy(&keep_secret_update.body);
+    assert!(!raw_keep.contains(raw_secret));
+    let kept = parse_json(&keep_secret_update);
+    assert_eq!(kept["server"]["oauth"]["client_id"], "slack-client-2");
+    assert_eq!(kept["server"]["oauth"]["has_client_secret"], true);
+    assert_eq!(kept["server"]["oauth"]["callback_port"], 8766);
+    assert_eq!(kept["server"]["oauth"]["scopes"], json!(["chat:write"]));
+
+    let new_secret = "rotated-oauth-client-secret-888";
+    let rotate_secret_update = dispatch(
+        &surface,
+        &req(
+            "POST",
+            "/api/mcp/servers/slack/oauth",
+            Some(&surface.token),
+            Some(json!({
+                "client_id": "slack-client-2",
+                "client_secret": new_secret,
+                "callback_port": 8766
+            })),
+        ),
+    );
+    assert_eq!(rotate_secret_update.status, 200);
+    assert!(!String::from_utf8_lossy(&rotate_secret_update.body).contains(new_secret));
+    assert_eq!(
+        parse_json(&rotate_secret_update)["server"]["oauth"]["has_client_secret"],
+        true
+    );
+
+    let clear_secret_update = dispatch(
+        &surface,
+        &req(
+            "POST",
+            "/api/mcp/servers/slack/oauth",
+            Some(&surface.token),
+            Some(json!({
+                "client_id": "slack-client-2",
+                "clear_client_secret": true
+            })),
+        ),
+    );
+    assert_eq!(clear_secret_update.status, 200);
+    let cleared = parse_json(&clear_secret_update);
+    assert_eq!(cleared["server"]["oauth"]["client_id"], "slack-client-2");
+    assert_eq!(cleared["server"]["oauth"]["has_client_secret"], false);
+
+    let restore_secret_update = dispatch(
+        &surface,
+        &req(
+            "POST",
+            "/api/mcp/servers/slack/oauth",
+            Some(&surface.token),
+            Some(json!({
+                "client_id": "slack-client-3",
+                "client_secret": "secret-before-null-clear"
+            })),
+        ),
+    );
+    assert_eq!(restore_secret_update.status, 200);
+    assert_eq!(
+        parse_json(&restore_secret_update)["server"]["oauth"]["has_client_secret"],
+        true
+    );
+
+    let null_oauth_update = dispatch(
+        &surface,
+        &req(
+            "POST",
+            "/api/mcp/servers/slack/oauth",
+            Some(&surface.token),
+            Some(json!({ "oauth": null })),
+        ),
+    );
+    assert_eq!(null_oauth_update.status, 200);
+    let cleared_all = parse_json(&null_oauth_update);
+    assert!(
+        cleared_all["server"]["oauth"].is_null(),
+        "explicit null oauth must clear saved client_secret and oauth config: {cleared_all}"
+    );
+    let list_after_null = parse_json(&dispatch(
+        &surface,
+        &req("GET", "/api/mcp/servers", Some(&surface.token), None),
+    ));
+    assert!(list_after_null["servers"][0]["oauth"].is_null());
+
+    let add_stdio = dispatch(
+        &surface,
+        &req(
+            "POST",
+            "/api/mcp/servers",
+            Some(&surface.token),
+            Some(json!({
+                "name": "local_cmd",
+                "command": "nonexistent-binary",
+                "approval": "ask"
+            })),
+        ),
+    );
+    assert_eq!(add_stdio.status, 200);
+    let stdio_oauth = dispatch(
+        &surface,
+        &req(
+            "POST",
+            "/api/mcp/servers/local_cmd/oauth",
+            Some(&surface.token),
+            Some(json!({ "client_id": "cid" })),
+        ),
+    );
+    assert_eq!(stdio_oauth.status, 400);
+}

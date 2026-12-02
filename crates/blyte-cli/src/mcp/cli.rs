@@ -11,10 +11,11 @@ use crate::cli::{McpAction, McpAddArgs, McpArgs};
 use crate::mcp::client::McpClient;
 use crate::mcp::config::{
     add_user_server, load_configured_servers, remove_user_server, trust_store_path,
-    user_config_path, ConfiguredServer, EnvLookup, ServerConfig, ServerTransport, TransportKind,
+    user_config_path, ConfiguredServer, EnvLookup, OAuthClientConfig, ServerConfig,
+    ServerTransport, TransportKind,
 };
 use crate::mcp::oauth::{
-    logout_server, prepare_oauth_flow, McpAuthStore, DEFAULT_CALLBACK_TIMEOUT,
+    logout_server, prepare_oauth_flow_with_config, McpAuthStore, DEFAULT_CALLBACK_TIMEOUT,
     DEFAULT_OAUTH_HTTP_TIMEOUT,
 };
 use crate::mcp::protocol::McpError;
@@ -197,6 +198,14 @@ pub fn run_auth(
         }
     };
 
+    let resolved_oauth = match server.resolve_oauth(&lookup) {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = writeln!(err, "error: {e}");
+            return 1;
+        }
+    };
+
     let mut initial_www_authenticate = None;
     match McpClient::connect_server(&server, &lookup, None, http_timeout) {
         Ok((mut client, _)) => {
@@ -217,11 +226,12 @@ pub fn run_auth(
         Err(_) => {}
     }
 
-    let pending = match prepare_oauth_flow(
+    let pending = match prepare_oauth_flow_with_config(
         auth_path,
         name,
         &server_url,
         initial_www_authenticate.as_deref(),
+        resolved_oauth.as_ref(),
         http_timeout,
     ) {
         Ok(p) => p,
@@ -484,11 +494,52 @@ fn run_add(user_path: &Path, args: &McpAddArgs, out: &mut impl Write, err: &mut 
                     return 2;
                 }
             };
-            ServerConfig::http(args.target.clone(), headers, args.approval)
+            let mut cfg = ServerConfig::http(args.target.clone(), headers, args.approval);
+            let scopes: Vec<String> = args
+                .scopes
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let oauth_candidate = OAuthClientConfig {
+                client_id: args
+                    .client_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                client_secret: args
+                    .client_secret
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                callback_port: args.callback_port,
+                scopes: if scopes.is_empty() {
+                    None
+                } else {
+                    Some(scopes)
+                },
+            };
+            if !oauth_candidate.is_empty() {
+                cfg.oauth = Some(oauth_candidate);
+            }
+            cfg
         }
         TransportKind::Stdio => {
             if !args.headers.is_empty() {
                 let _ = writeln!(err, "error: --header can only be used with http servers");
+                return 2;
+            }
+            if args.client_id.is_some()
+                || args.client_secret.is_some()
+                || args.callback_port.is_some()
+                || !args.scopes.is_empty()
+            {
+                let _ = writeln!(
+                    err,
+                    "error: --client-id, --client-secret, --callback-port, and --scope can only be used with http servers"
+                );
                 return 2;
             }
             let env = match parse_key_values(&args.env, "env") {

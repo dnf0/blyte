@@ -188,6 +188,7 @@ impl Redactor {
             }
         }
         read_mcp_auth_secrets(&mut pairs);
+        read_mcp_config_secrets(&mut pairs, root, main_checkout.as_deref());
         Ok(Redactor::from_pairs(pairs))
     }
 
@@ -374,19 +375,93 @@ fn resolve_main_checkout(root: &Path) -> Result<Option<PathBuf>, String> {
     Ok(None)
 }
 
-fn mcp_auth_file_path() -> Option<PathBuf> {
+fn mcp_config_dir() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("blyte").join("mcp-auth.json"));
+            return Some(PathBuf::from(xdg).join("blyte"));
         }
     }
     let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
-    Some(
-        PathBuf::from(home)
-            .join(".config")
-            .join("blyte")
-            .join("mcp-auth.json"),
-    )
+    Some(PathBuf::from(home).join(".config").join("blyte"))
+}
+
+fn mcp_auth_file_path() -> Option<PathBuf> {
+    Some(mcp_config_dir()?.join("mcp-auth.json"))
+}
+
+fn read_mcp_config_secrets(
+    pairs: &mut Vec<(String, String)>,
+    root: &Path,
+    main_checkout: Option<&Path>,
+) {
+    let mut config_paths = Vec::new();
+    let mut blyte_env = std::collections::BTreeMap::new();
+    if let Some(dir) = mcp_config_dir() {
+        if let Ok(text) = std::fs::read_to_string(dir.join("env")) {
+            for (k, v) in parse_env_file(&text) {
+                blyte_env.insert(k, v);
+            }
+        }
+        config_paths.push(dir.join("mcp.json"));
+    }
+    config_paths.push(root.join(".mcp.json"));
+    if let Some(main_root) = main_checkout {
+        if !same_path(main_root, root) {
+            config_paths.push(main_root.join(".mcp.json"));
+        }
+    }
+    for path in config_paths {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(servers) = doc.get("mcpServers").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for (server_name, entry) in servers {
+            let Some(secret_raw) = entry
+                .get("oauth")
+                .and_then(|v| v.get("client_secret"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let label = format!("MCP_CLIENT_SECRET_{server_name}");
+            if let Some(expanded) = expand_simple_env_vars(secret_raw, &blyte_env) {
+                if !expanded.is_empty() {
+                    pairs.push((label.clone(), expanded));
+                }
+            }
+            if !secret_raw.contains("${") {
+                pairs.push((label, secret_raw.to_string()));
+            }
+        }
+    }
+}
+
+fn expand_simple_env_vars(
+    input: &str,
+    fallback_env: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find("${") {
+        out.push_str(&rest[..idx]);
+        let after_open = &rest[idx + 2..];
+        let end = after_open.find('}')?;
+        let var_name = &after_open[..end];
+        let val = std::env::var(var_name)
+            .ok()
+            .or_else(|| fallback_env.get(var_name).cloned())?;
+        out.push_str(&val);
+        rest = &after_open[end + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 fn read_mcp_auth_secrets(pairs: &mut Vec<(String, String)>) {
