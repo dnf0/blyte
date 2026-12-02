@@ -1,3 +1,9 @@
+## v0.88.2 (2026-12-02)
+
+### Perf
+
+- **mcp**: defer large MCP tool schemas behind on-demand mcp_load_tools (#520)
+
 ## v0.88.1 (2026-12-02)
 
 ### Perf
