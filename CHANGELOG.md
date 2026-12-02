@@ -1,3 +1,9 @@
+## v0.88.1 (2026-12-02)
+
+### Perf
+
+- **land**: reuse shared CARGO_TARGET_DIR and speed up parallel test runner (#516)
+
 ## v0.88.0 (2026-12-02)
 
 ### Feat
