@@ -1,3 +1,9 @@
+## v0.88.0 (2026-12-02)
+
+### Feat
+
+- **surface**: render clickable links for bare URLs and markdown links (#512)
+
 ## v0.87.0 (2026-12-02)
 
 ### Feat
