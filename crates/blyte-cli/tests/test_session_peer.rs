@@ -70,6 +70,13 @@ impl PromptRunner for RecordingRunner {
             input_tokens: 0,
             output_tokens: 0,
             cost_usd: None,
+            cached_tokens: None,
+            thinking_tokens: None,
+            first_event_ms: None,
+            first_output_ms: None,
+            total_ms: None,
+            retries: None,
+            retry_wait_ms: None,
         });
         Ok(())
     }
@@ -414,6 +421,13 @@ impl PromptRunner for StartedByRunner {
             input_tokens: 1,
             output_tokens: 1,
             cost_usd: None,
+            cached_tokens: None,
+            thinking_tokens: None,
+            first_event_ms: None,
+            first_output_ms: None,
+            total_ms: None,
+            retries: None,
+            retry_wait_ms: None,
         });
         Ok(())
     }

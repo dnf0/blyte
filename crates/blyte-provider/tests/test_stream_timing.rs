@@ -149,3 +149,25 @@ fn parse_stream_matches_parse_stream_timed() {
     assert_eq!(plain, timed);
     assert_eq!(timing.data_events, 2);
 }
+
+#[test]
+fn first_output_ms_skips_thought_parts() {
+    let thought = Step {
+        pause_ms: 30,
+        result: Ok(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hmm\",\"thought\":true}]}}]}\n\n"
+                .as_bytes()
+                .to_vec(),
+        ),
+    };
+    let answer = after(40, data("hello"));
+    let (result, timing) = timed(vec![thought, answer]);
+    result.unwrap();
+    let first_data = timing.first_data_ms.expect("first data seen");
+    let first_output = timing.first_output_ms.expect("first output seen");
+    assert!(first_data >= 30, "first_data_ms {first_data}");
+    assert!(
+        first_output >= first_data + 35,
+        "first_output_ms {first_output} should follow thought chunk at {first_data}"
+    );
+}

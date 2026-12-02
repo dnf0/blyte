@@ -12,6 +12,7 @@ fn parse_models_list_filters_generate_content_and_strips_prefix() {
                 "name": "models/gemini-3.8-flash",
                 "displayName": "Gemini 3.8 Flash",
                 "description": "Next generation multimodal model",
+                "inputTokenLimit": 1048576,
                 "supportedGenerationMethods": ["generateContent", "countTokens"]
             },
             {
@@ -31,6 +32,7 @@ fn parse_models_list_filters_generate_content_and_strips_prefix() {
             display_name: "Gemini 3.8 Flash".into(),
             description: Some("Next generation multimodal model".into()),
             provider: "gemini".into(),
+            input_token_limit: Some(1_048_576),
         }
     );
 }
@@ -54,6 +56,7 @@ fn parse_models_list_handles_missing_display_name_or_description() {
             display_name: "gemini-pro-custom".into(),
             description: None,
             provider: "gemini".into(),
+            input_token_limit: None,
         }
     );
 }

@@ -7387,3 +7387,155 @@ const assert = require("assert");
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn turn_footer_renders_timing_cache_retries_and_preserves_legacy_entries() {
+    let harness = r##"
+const assert = require("assert");
+
+const legacyTurn = {
+  seq: 1,
+  ts: 1700000001,
+  kind: "turn",
+  n: 1,
+  text: "hi",
+  input_tokens: 1000,
+  output_tokens: 50,
+  cost_usd: 0.01,
+};
+assert.strictEqual(isValidTurnEntry(legacyTurn), true);
+assert.strictEqual(formatTurnFooter(legacyTurn), "conversation model · turn 1");
+
+const timedTurn = {
+  seq: 2,
+  ts: 1700000002,
+  kind: "turn",
+  n: 2,
+  text: "done",
+  input_tokens: 245000,
+  output_tokens: 800,
+  cost_usd: 0.12,
+  cached_tokens: 230000,
+  thinking_tokens: 400,
+  first_event_ms: 1500,
+  first_output_ms: 18200,
+  total_ms: 24000,
+  retries: 0,
+  retry_wait_ms: 0,
+};
+assert.strictEqual(isValidTurnEntry(timedTurn), true);
+assert.strictEqual(
+  formatTurnFooter(timedTurn),
+  "conversation model · turn 2 · 24 s (first output 18 s) · 245k in, 230k cached"
+);
+
+const retriedTurn = Object.assign({}, timedTurn, { n: 3, retries: 2, retry_wait_ms: 3000 });
+assert.strictEqual(
+  formatTurnFooter(retriedTurn),
+  "conversation model · turn 3 · 24 s (first output 18 s) · 2 retries · 245k in, 230k cached"
+);
+const html = renderTurnActivityLabel(retriedTurn);
+assert.ok(html.includes("2 retries"), html);
+assert.ok(html.includes("245k in, 230k cached"), html);
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn context_ring_covers_empty_known_unknown_thresholds_and_model_switch() {
+    let html = load_surface_html();
+    assert!(
+        html.contains("id=\"context-ring\""),
+        "missing context-ring element"
+    );
+
+    let harness = r##"
+const assert = require("assert");
+
+const ringAttrs = new Map();
+const fillAttrs = new Map();
+const fillEl = {
+  setAttribute(k, v) { fillAttrs.set(k, String(v)); },
+  getAttribute(k) { return fillAttrs.get(k) || null; },
+};
+const ringEl = {
+  setAttribute(k, v) { ringAttrs.set(k, String(v)); },
+  getAttribute(k) { return ringAttrs.get(k) || null; },
+  querySelector(sel) { return sel === ".context-ring-fill" ? fillEl : null; },
+};
+
+global.document = {
+  getElementById(id) {
+    if (id === "context-ring") return ringEl;
+    return null;
+  },
+};
+
+renderContextRing();
+assert.strictEqual(ringAttrs.get("data-state"), "empty");
+assert.strictEqual(ringAttrs.get("aria-label"), "Context: no model call yet");
+assert.strictEqual(ringAttrs.get("title"), "Context: no model call yet");
+
+sessionState = { model: "gemini-2.5-pro", effort: null, effort_supported: true };
+modelsList = [
+  { id: "gemini-2.5-pro", effort_supported: true, input_token_limit: 1048576 },
+  { id: "claude-sonnet-4-6", effort_supported: true, input_token_limit: null },
+  { id: "gemini-small", effort_supported: true, input_token_limit: 200000 },
+];
+
+lastTurnContext = { inputTokens: 246000, model: "gemini-2.5-pro" };
+renderContextRing();
+assert.strictEqual(ringAttrs.get("data-state"), "known");
+assert.strictEqual(ringAttrs.get("data-level"), "normal");
+assert.strictEqual(
+  ringAttrs.get("aria-label"),
+  "Context: 246k of 1,049k tokens (23%), last model call"
+);
+assert.strictEqual(ringAttrs.get("title"), ringAttrs.get("aria-label"));
+const offset23 = parseFloat(fillAttrs.get("stroke-dashoffset"));
+assert.ok(offset23 > 30 && offset23 < 36, "expected ~76.5% remaining dashoffset, got " + offset23);
+
+lastTurnContext = { inputTokens: 780000, model: "gemini-2.5-pro" };
+renderContextRing();
+assert.strictEqual(ringAttrs.get("data-level"), "warning");
+
+lastTurnContext = { inputTokens: 960000, model: "gemini-2.5-pro" };
+renderContextRing();
+assert.strictEqual(ringAttrs.get("data-level"), "danger");
+
+sessionState.model = "gemini-small";
+renderContextRing();
+assert.strictEqual(
+  ringAttrs.get("aria-label"),
+  "Context: 960k of 1,049k tokens (92%), last model call"
+);
+
+lastTurnContext = { inputTokens: 100000, model: sessionState.model };
+renderContextRing();
+assert.strictEqual(ringAttrs.get("data-state"), "known");
+assert.strictEqual(ringAttrs.get("data-level"), "normal");
+assert.strictEqual(
+  ringAttrs.get("aria-label"),
+  "Context: 100k of 200k tokens (50%), last model call"
+);
+
+lastTurnContext = { inputTokens: 246000, model: "claude-sonnet-4-6" };
+renderContextRing();
+assert.strictEqual(ringAttrs.get("data-state"), "unknown");
+assert.strictEqual(
+  ringAttrs.get("aria-label"),
+  "Context: 246k tokens (limit unknown for claude-sonnet-4-6)"
+);
+
+modelsList = [];
+modelsLoadError = "no models available: gemini: HTTP 502";
+lastTurnContext = { inputTokens: 246000, model: "gemini-2.5-pro" };
+renderContextRing();
+assert.strictEqual(ringAttrs.get("data-state"), "unknown");
+assert.strictEqual(
+  ringAttrs.get("aria-label"),
+  "Context: 246k tokens (limit unknown: no models available: gemini: HTTP 502)"
+);
+"##;
+    run_surface_script(harness);
+}

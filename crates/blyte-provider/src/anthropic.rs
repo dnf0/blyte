@@ -349,6 +349,7 @@ impl Anthropic {
                     display_name,
                     description,
                     provider: "anthropic".to_string(),
+                    input_token_limit: None,
                 });
             }
         }
@@ -361,6 +362,7 @@ impl Anthropic {
                     display_name: alias_name.to_string(),
                     description: None,
                     provider: "anthropic".to_string(),
+                    input_token_limit: None,
                 });
             }
         }

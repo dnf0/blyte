@@ -236,6 +236,51 @@
       cursor: pointer;
     }
 
+    .context-ring {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 18px;
+      height: 18px;
+      flex-shrink: 0;
+      color: var(--color-strong);
+    }
+
+    .context-ring svg {
+      display: block;
+    }
+
+    .context-ring-track {
+      stroke: var(--color-line-dark);
+    }
+
+    .context-ring-fill {
+      stroke: currentColor;
+      stroke-linecap: butt;
+    }
+
+    .context-ring[data-state="empty"] .context-ring-fill,
+    .context-ring[data-state="unknown"] .context-ring-fill {
+      display: none;
+    }
+
+    .context-ring[data-state="unknown"] .context-ring-track {
+      stroke: var(--color-muted);
+      stroke-dasharray: 3 2.5;
+    }
+
+    .context-ring[data-level="normal"] {
+      color: var(--color-strong);
+    }
+
+    .context-ring[data-level="warning"] {
+      color: var(--status-amber);
+    }
+
+    .context-ring[data-level="danger"] {
+      color: var(--status-red);
+    }
+
     .lost-server {
       background: var(--status-red);
       color: #FFFFFF;
@@ -3801,6 +3846,12 @@
 
         <div class="bar-group">
           <select id="model-select" class="ctrl-select" aria-label="Model"></select>
+          <span id="context-ring" class="context-ring" role="img" aria-label="Context: no model call yet" title="Context: no model call yet" data-state="empty">
+            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+              <circle class="context-ring-track" cx="10" cy="10" r="7" fill="none" stroke-width="2.5"></circle>
+              <circle class="context-ring-fill" cx="10" cy="10" r="7" fill="none" stroke-width="2.5" stroke-dasharray="43.982" stroke-dashoffset="43.982" transform="rotate(-90 10 10)"></circle>
+            </svg>
+          </span>
           <select id="effort-select" class="ctrl-select" aria-label="Effort">
             <option value="">effort: default</option>
             <option value="low">low</option>
@@ -4017,6 +4068,11 @@
     let surfaceReloading = false;
     let pageReloadTriggered = false;
     let modelsList = [];
+    let modelsLoadError = null;
+    let modelsUnavailable = [];
+    let lastTurnContext = null;
+    const CONTEXT_RING_RADIUS = 7;
+    const CONTEXT_RING_CIRCUMFERENCE = 2 * Math.PI * CONTEXT_RING_RADIUS;
     let sessionBusy = false;
     let waitingReplyUnseen = false;
     let pendingApprovalFromSession = false;
@@ -4671,6 +4727,9 @@
         const m = data.models[i];
         if (!isPlainObject(m) || typeof m.id !== "string" || typeof m.effort_supported !== "boolean") {
           return "/api/models: invalid models[" + i + "]";
+        }
+        if (hasOwn(m, "input_token_limit") && m.input_token_limit !== null && (typeof m.input_token_limit !== "number" || !Number.isFinite(m.input_token_limit) || m.input_token_limit <= 0)) {
+          return "/api/models: invalid input_token_limit at models[" + i + "]";
         }
       }
       return null;
@@ -6084,7 +6143,11 @@
       if (typeof data.surface_name === "string" && data.surface_name) {
         updateDocumentTitle(data.surface_name);
       }
+      if (lastTurnContext && !lastTurnContext.model && data.model) {
+        lastTurnContext.model = data.model;
+      }
       renderModelsSelect();
+      renderContextRing();
       const effortEl = document.getElementById("effort-select");
       if (effortEl) {
         effortEl.value = data.effort === null ? "" : data.effort;
@@ -6109,18 +6172,140 @@
         escapeHtml(msg) + '</div>';
     }
 
+    function formatWithCommas(n) {
+      return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+    }
+
+    function formatShortTokens(tokens) {
+      if (tokens < 1000) return String(Math.round(tokens));
+      return formatWithCommas(Math.round(tokens / 1000)) + "k";
+    }
+
+    function formatDurationSec(ms) {
+      if (ms >= 10000) return Math.round(ms / 1000) + " s";
+      return (ms / 1000).toFixed(1).replace(/\.0$/, "") + " s";
+    }
+
+    function lookupModelInputTokenLimit(modelId) {
+      if (!modelId) return { limit: null, reason: modelsLoadError };
+      const found = modelsList.find(m => m.id === modelId);
+      if (found) {
+        if (typeof found.input_token_limit === "number" && Number.isFinite(found.input_token_limit) && found.input_token_limit > 0) {
+          return { limit: found.input_token_limit, reason: null };
+        }
+        return { limit: null, reason: null };
+      }
+      if (modelsLoadError) {
+        return { limit: null, reason: modelsLoadError };
+      }
+      return { limit: null, reason: null };
+    }
+
+    function computeContextRingState() {
+      if (!lastTurnContext) {
+        return {
+          state: "empty",
+          level: "normal",
+          ratio: 0,
+          dashOffset: CONTEXT_RING_CIRCUMFERENCE,
+          label: "Context: no model call yet",
+        };
+      }
+      const tokens = lastTurnContext.inputTokens;
+      const modelId = lastTurnContext.model || (sessionState && sessionState.model ? sessionState.model : "");
+      const info = lookupModelInputTokenLimit(modelId);
+      if (info.limit !== null) {
+        const rawRatio = tokens / info.limit;
+        const ratio = Math.min(1, Math.max(0, rawRatio));
+        const pct = Math.round(rawRatio * 100);
+        let level = "normal";
+        if (rawRatio >= 0.9) {
+          level = "danger";
+        } else if (rawRatio >= 0.7) {
+          level = "warning";
+        }
+        return {
+          state: "known",
+          level,
+          ratio,
+          dashOffset: CONTEXT_RING_CIRCUMFERENCE * (1 - ratio),
+          label: "Context: " + formatShortTokens(tokens) + " of " + formatShortTokens(info.limit) + " tokens (" + pct + "%), last model call",
+        };
+      }
+      const suffix = info.reason
+        ? "limit unknown: " + info.reason
+        : "limit unknown for " + (modelId || "unknown model");
+      return {
+        state: "unknown",
+        level: "normal",
+        ratio: 0,
+        dashOffset: CONTEXT_RING_CIRCUMFERENCE,
+        label: "Context: " + formatShortTokens(tokens) + " tokens (" + suffix + ")",
+      };
+    }
+
+    function renderContextRing() {
+      if (typeof document === "undefined") return;
+      const el = document.getElementById("context-ring");
+      if (!el) return;
+      const ring = computeContextRingState();
+      el.setAttribute("data-state", ring.state);
+      el.setAttribute("data-level", ring.level);
+      el.setAttribute("aria-label", ring.label);
+      el.setAttribute("title", ring.label);
+      const fillEl = typeof el.querySelector === "function" ? el.querySelector(".context-ring-fill") : null;
+      if (fillEl) {
+        fillEl.setAttribute("stroke-dasharray", CONTEXT_RING_CIRCUMFERENCE.toFixed(3));
+        fillEl.setAttribute("stroke-dashoffset", ring.dashOffset.toFixed(3));
+      }
+    }
+
+    function isOptionalNonNegativeNumber(entry, field) {
+      if (!hasOwn(entry, field) || entry[field] === null || entry[field] === undefined) return true;
+      return typeof entry[field] === "number" && Number.isFinite(entry[field]) && entry[field] >= 0;
+    }
+
     function isValidTurnEntry(entry) {
       if (typeof entry.n !== "number" || !Number.isFinite(entry.n)) return false;
       if (typeof entry.text !== "string") return false;
       if (typeof entry.input_tokens !== "number" || !Number.isFinite(entry.input_tokens)) return false;
       if (typeof entry.output_tokens !== "number" || !Number.isFinite(entry.output_tokens)) return false;
       if (!hasOwn(entry, "cost_usd") || (entry.cost_usd !== null && (typeof entry.cost_usd !== "number" || !Number.isFinite(entry.cost_usd)))) return false;
+      for (const f of ["cached_tokens", "thinking_tokens", "first_event_ms", "first_output_ms", "total_ms", "retries", "retry_wait_ms"]) {
+        if (!isOptionalNonNegativeNumber(entry, f)) return false;
+      }
       return true;
+    }
+
+    function formatTurnFooter(entry) {
+      let line = "conversation model · turn " + String(entry.n);
+      const hasTotalMs = hasOwn(entry, "total_ms") && typeof entry.total_ms === "number" && Number.isFinite(entry.total_ms);
+      if (!hasTotalMs) {
+        return line;
+      }
+      let timingPart = formatDurationSec(entry.total_ms);
+      if (hasOwn(entry, "first_output_ms") && typeof entry.first_output_ms === "number" && Number.isFinite(entry.first_output_ms)) {
+        timingPart += " (first output " + formatDurationSec(entry.first_output_ms) + ")";
+      }
+      line += " · " + timingPart;
+      if (hasOwn(entry, "retries") && typeof entry.retries === "number" && entry.retries > 0) {
+        line += " · " + entry.retries + (entry.retries === 1 ? " retry" : " retries");
+      }
+      const totalIn = entry.input_tokens;
+      const hasCached = hasOwn(entry, "cached_tokens") && typeof entry.cached_tokens === "number" && Number.isFinite(entry.cached_tokens);
+      if (totalIn > 0 || (hasCached && entry.cached_tokens > 0)) {
+        let tokPart = formatShortTokens(totalIn) + " in";
+        if (hasCached && entry.cached_tokens > 0) {
+          tokPart += ", " + formatShortTokens(entry.cached_tokens) + " cached";
+        }
+        line += " · " + tokPart;
+      }
+      return line;
     }
 
     function renderTurnActivityLabel(entry) {
       return '<div class="entry activity-turn-label msg-meta" data-seq="' + escapeHtml(String(entry.seq)) + '">' +
-        'conversation model · turn ' + escapeHtml(String(entry.n)) +
+        escapeHtml(formatTurnFooter(entry)) +
         '</div>';
     }
 
@@ -7031,6 +7216,11 @@
         }
 
         if (isPlainObject(entry) && entry.kind === "turn" && isValidTurnEntry(entry) && hasValidSeq && isTimestamp(entry.ts)) {
+          lastTurnContext = {
+            inputTokens: entry.input_tokens,
+            model: sessionState && sessionState.model ? sessionState.model : null,
+          };
+          renderContextRing();
           const reply = ensureActiveReply(entry.ts);
           ensureActivityHeading(activityEl, reply, entry.seq);
           insertEntryHtml(activityEl, entry.seq, renderTurnActivityLabel(entry));
@@ -11921,28 +12111,48 @@
     }
 
     async function loadModels() {
-      const res = await fetchWithRetry("/api/models");
+      let res;
+      try {
+        res = await fetchWithRetry("/api/models");
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        modelsLoadError = msg;
+        setHeaderError("/api/models failed: " + msg);
+        renderContextRing();
+        return;
+      }
       if (res.status === 403) {
         return;
       }
       if (!res.ok) {
-        setHeaderError(await parseErrorPayload(res, "/api/models"));
+        const errMsg = await parseErrorPayload(res, "/api/models");
+        modelsLoadError = errMsg;
+        setHeaderError(errMsg);
+        renderContextRing();
         return;
       }
       let data;
       try {
         data = await res.json();
       } catch (err) {
-        setHeaderError("/api/models returned invalid JSON: " + (err && err.message ? err.message : String(err)));
+        const errMsg = "/api/models returned invalid JSON: " + (err && err.message ? err.message : String(err));
+        modelsLoadError = errMsg;
+        setHeaderError(errMsg);
+        renderContextRing();
         return;
       }
       const err = validateModels(data);
       if (err) {
+        modelsLoadError = err;
         setHeaderError(err);
+        renderContextRing();
         return;
       }
+      modelsLoadError = null;
       modelsList = data.models;
+      modelsUnavailable = Array.isArray(data.unavailable) ? data.unavailable : [];
       renderModelsSelect();
+      renderContextRing();
     }
 
     function startPolling() {

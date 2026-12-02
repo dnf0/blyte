@@ -185,6 +185,16 @@ pub struct RunReport {
     pub base_check_passed: Option<bool>,
 }
 
+/// Wall-clock timing of one main-loop model call, measured with a monotonic clock.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TurnTiming {
+    pub first_event_ms: Option<u64>,
+    pub first_output_ms: Option<u64>,
+    pub total_ms: u64,
+    pub retries: u32,
+    pub retry_wait_ms: u64,
+}
+
 /// What happened on one turn, emitted as it happens.
 ///
 /// A harness whose selling point is observability printed nothing until the run finished, so a
@@ -200,6 +210,7 @@ pub enum Event<'e> {
         n: u32,
         text: &'e str,
         usage: Usage,
+        timing: TurnTiming,
     },
     /// Emitted immediately before a tool call executes, with the same abbreviated `input` as `Tool`.
     ToolStart {
@@ -1259,7 +1270,9 @@ impl<'a> Runner<'a> {
             // waited out, but never past the deadline: a run that cannot finish in time reports.
             let mut sent_req = redactor.redact_request(&req);
             let model_start = now();
+            let turn_call_start = std::time::Instant::now();
             let mut attempt = 0;
+            let mut retry_wait_ms: u64 = 0;
             let mut failed_attempts: Vec<FailedAttempt> = Vec::new();
             let (resp, call_start) = loop {
                 if let Some(d) = deadline {
@@ -1349,7 +1362,11 @@ impl<'a> Runner<'a> {
                                 wait_ms: wait.as_millis() as u64,
                                 reason,
                             });
+                            let wait_start = std::time::Instant::now();
                             sleep(wait);
+                            retry_wait_ms = retry_wait_ms.saturating_add(
+                                u64::try_from(wait_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            );
                         } else {
                             let err_msg = match quota_exhausted(&e) {
                                 Some(msg) => format!("{msg}: {e}"),
@@ -1395,11 +1412,20 @@ impl<'a> Runner<'a> {
                 }
             }
 
+            let total_ms = u64::try_from(turn_call_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let turn_timing = TurnTiming {
+                first_event_ms: timing.first_data_ms,
+                first_output_ms: timing.first_output_ms,
+                total_ms,
+                retries: attempt,
+                retry_wait_ms,
+            };
             let trimmed = resp.text.trim();
             self.emit(Event::Turn {
                 n: turn,
                 text: trimmed,
                 usage: resp.usage,
+                timing: turn_timing,
             });
             if truncated(resp.finish_reason.as_deref()) {
                 last_turn_called_tools = false;

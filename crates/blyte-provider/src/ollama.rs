@@ -426,6 +426,7 @@ impl Ollama {
                     display_name: name.to_string(),
                     description,
                     provider: "ollama".to_string(),
+                    input_token_limit: None,
                 });
             }
         }

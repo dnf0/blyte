@@ -679,8 +679,9 @@ fn handle_post_peer_message(surface: &Surface, req: &Request) -> Response {
     }
 }
 
-fn handle_models() -> Response {
-    let discovered = blyte_provider::discover_all_models();
+pub fn build_models_response(
+    discovered: &[(String, Result<Vec<blyte_provider::ModelInfo>, String>)],
+) -> Response {
     let mut models = Vec::new();
     let mut unavailable = Vec::new();
     let mut error_parts = Vec::new();
@@ -692,12 +693,13 @@ fn handle_models() -> Response {
                     let effort_supported = crate::session::model_supports_effort(&m.id);
                     models.push(serde_json::json!({
                         "id": m.id,
+                        "provider": m.provider,
                         "effort_supported": effort_supported,
+                        "input_token_limit": m.input_token_limit,
                     }));
                 }
             }
-            Err(e) => {
-                let err_text = e.to_string();
+            Err(err_text) => {
                 error_parts.push(format!("{provider}: {err_text}"));
                 unavailable.push(serde_json::json!({
                     "provider": provider,
@@ -723,6 +725,13 @@ fn handle_models() -> Response {
             "unavailable": unavailable,
         }),
     )
+}
+
+fn handle_models(surface: &Surface) -> Response {
+    let discovered = surface
+        .session
+        .discovered_models_cached(blyte_provider::discover_all_models);
+    build_models_response(&discovered)
 }
 
 fn handle_post_model(surface: &Surface, req: &Request) -> Response {
@@ -1976,7 +1985,7 @@ fn route_inner(
             return match handler {
                 ApiGetHandler::Session => session_response(surface),
                 ApiGetHandler::Events => handle_events(surface, req),
-                ApiGetHandler::Models => handle_models(),
+                ApiGetHandler::Models => handle_models(surface),
                 ApiGetHandler::Runs => handle_runs(surface, now),
                 ApiGetHandler::Requests => handle_requests(surface),
                 ApiGetHandler::Map => handle_map(surface),
