@@ -1,3 +1,9 @@
+## v0.91.0 (2026-12-02)
+
+### Feat
+
+- **surface**: navigate past composer messages with Up and Down arrows (#529)
+
 ## v0.90.2 (2026-12-02)
 
 ### Fix
