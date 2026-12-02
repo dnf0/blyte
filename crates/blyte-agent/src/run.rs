@@ -836,13 +836,21 @@ impl<'a> Runner<'a> {
         self.run_with_clock(state, &std::time::Instant::now)
     }
 
+    pub fn run_with_cancel(
+        &self,
+        state: &mut State,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> (Outcome, RunReport) {
+        self.run_until(state, &std::time::Instant::now, &std::thread::sleep, cancel)
+    }
+
     /// Like [`run`](Self::run), reading the current time from `now`.
     pub fn run_with_clock(
         &self,
         state: &mut State,
         now: &(dyn Fn() -> std::time::Instant + Sync),
     ) -> (Outcome, RunReport) {
-        self.run_until(state, now, &std::thread::sleep)
+        self.run_until(state, now, &std::thread::sleep, None)
     }
 
     /// Like [`run_with_clock`](Self::run_with_clock), using `sleep` for retry waits.
@@ -852,7 +860,7 @@ impl<'a> Runner<'a> {
         now: &(dyn Fn() -> std::time::Instant + Sync),
         sleep: &(dyn Fn(std::time::Duration) + Sync),
     ) -> (Outcome, RunReport) {
-        self.run_until(state, now, sleep)
+        self.run_until(state, now, sleep, None)
     }
 
     fn run_until(
@@ -860,6 +868,7 @@ impl<'a> Runner<'a> {
         state: &mut State,
         now: &(dyn Fn() -> std::time::Instant + Sync),
         sleep: &(dyn Fn(std::time::Duration) + Sync),
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> (Outcome, RunReport) {
         if state.runtime.conversation.is_some()
             && state.runtime.conversation_goal.is_none()
@@ -962,6 +971,7 @@ impl<'a> Runner<'a> {
             deadline,
             now,
             sleep,
+            cancel,
         );
         if let BaseCheck::Polled(handle) = self.base_check {
             if outcome != Outcome::Verified && report.base_check_passed.is_none() {
@@ -1027,6 +1037,7 @@ impl<'a> Runner<'a> {
         claim_deadline: Option<std::time::Instant>,
         now: &(dyn Fn() -> std::time::Instant + Sync),
         sleep: &(dyn Fn(std::time::Duration) + Sync),
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> (Outcome, RunReport) {
         let mut deadline = deadline;
         let mut report = RunReport::default();
@@ -1073,6 +1084,9 @@ impl<'a> Runner<'a> {
         }
 
         for turn in 1..=self.budget.max_turns {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                return (Outcome::Finished, report);
+            }
             if read_loop_turn.is_some_and(|t| turn > t + READ_LOOP_GRACE_TURNS) {
                 return (Outcome::BudgetExhausted, report);
             }
@@ -1275,6 +1289,9 @@ impl<'a> Runner<'a> {
             let mut attempt = 0;
             let mut failed_attempts: Vec<FailedAttempt> = Vec::new();
             let (resp, call_start) = loop {
+                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                    return (Outcome::Finished, report);
+                }
                 if let Some(d) = deadline {
                     let time_left = d.saturating_duration_since(now());
                     if time_left.is_zero() {
@@ -1362,7 +1379,19 @@ impl<'a> Runner<'a> {
                                 wait_ms: wait.as_millis() as u64,
                                 reason,
                             });
-                            sleep(wait);
+                            if let Some(flag) = cancel {
+                                let mut remaining = wait;
+                                while !remaining.is_zero() {
+                                    if flag.load(std::sync::atomic::Ordering::Acquire) {
+                                        return (Outcome::Finished, report);
+                                    }
+                                    let step = remaining.min(Duration::from_millis(50));
+                                    sleep(step);
+                                    remaining = remaining.saturating_sub(step);
+                                }
+                            } else {
+                                sleep(wait);
+                            }
                         } else {
                             let err_msg = match quota_exhausted(&e) {
                                 Some(msg) => format!("{msg}: {e}"),
@@ -1476,7 +1505,20 @@ impl<'a> Runner<'a> {
                     read_warn_sent = false;
                     change_fp = current_fp;
                 }
+                let mut interrupted_during_tools = false;
                 for call in &resp.tool_calls {
+                    if interrupted_during_tools
+                        || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+                    {
+                        interrupted_during_tools = true;
+                        history.push(Message::ToolResult {
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            content: "interrupted by user".to_string(),
+                            is_error: true,
+                        });
+                        continue;
+                    }
                     if deadline.is_some_and(|d| now() >= d) {
                         report.turn_usage.last_mut().unwrap().tools_ms =
                             now().saturating_duration_since(tools_start).as_millis() as u64;
@@ -1635,6 +1677,9 @@ impl<'a> Runner<'a> {
                 }
                 report.turn_usage.last_mut().unwrap().tools_ms =
                     now().saturating_duration_since(tools_start).as_millis() as u64;
+                if interrupted_during_tools {
+                    return (Outcome::Finished, report);
+                }
                 continue;
             }
 

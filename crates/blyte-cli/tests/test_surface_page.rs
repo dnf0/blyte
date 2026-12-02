@@ -4095,7 +4095,23 @@ const assert = require("node:assert");
     { prevented: false, submits: 0 }
   );
   assert.deepStrictEqual(
-    fireKeydown({ key: "Enter", ctrlKey: true }),
+    fireKeydown({ key: "Enter", ctrlKey: true, shiftKey: true }),
+    { prevented: false, submits: 0 }
+  );
+  assert.deepStrictEqual(
+    fireKeydown({ key: "Enter", ctrlKey: true, metaKey: true }),
+    { prevented: false, submits: 0 }
+  );
+  assert.deepStrictEqual(
+    fireKeydown({ key: "Enter", ctrlKey: true, altKey: true }),
+    { prevented: false, submits: 0 }
+  );
+  assert.deepStrictEqual(
+    fireKeydown({ key: "Enter", ctrlKey: true, isComposing: true }),
+    { prevented: false, submits: 0 }
+  );
+  assert.deepStrictEqual(
+    fireKeydown({ key: "Enter", ctrlKey: true, keyCode: 229 }),
     { prevented: false, submits: 0 }
   );
   assert.deepStrictEqual(
@@ -4171,6 +4187,139 @@ const assert = require("node:assert");
     () => resizeComposer(),
     /missing #conversation-input/
   );
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+    run_surface_script(harness);
+}
+
+#[test]
+fn composer_ctrl_enter_submits_with_interrupt_and_plain_enter_defaults() {
+    let harness = r#"
+const assert = require("node:assert");
+
+(async () => {
+  const elements = {};
+  function makeStub(id) {
+    const classes = new Set();
+    return {
+      id,
+      value: "",
+      textContent: "",
+      disabled: false,
+      scrollHeight: 40,
+      style: { height: "", overflowY: "" },
+      classList: {
+        add(...xs) { xs.forEach(x => classes.add(x)); },
+        remove(...xs) { xs.forEach(x => classes.delete(x)); },
+        toggle(x, f) { if (f === undefined) { classes.has(x) ? classes.delete(x) : classes.add(x); } else if (f) { classes.add(x); } else { classes.delete(x); } },
+        contains(x) { return classes.has(x); },
+      },
+      focus() {},
+      requestSubmit() {
+        submitMessage();
+      },
+    };
+  }
+  for (const id of [
+    "conversation-input",
+    "conversation-form",
+    "conversation-send",
+    "composer-error",
+    "composer-shell-hint",
+    "conversation-attachments",
+  ]) {
+    elements[id] = makeStub(id);
+  }
+  global.document = {
+    getElementById(id) { return elements[id] || null; },
+    querySelectorAll() { return []; },
+  };
+  global.window = { innerHeight: 900 };
+
+  const calls = [];
+  global.fetch = async (url, options) => {
+    calls.push({ url, options });
+    return {
+      ok: true,
+      status: 200,
+      async json() { return { seq: 1 }; },
+    };
+  };
+  surfaceToken = "test-token";
+
+  function fireKeydown(event) {
+    let prevented = false;
+    handleComposerKeydown({
+      shiftKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      isComposing: false,
+      keyCode: 13,
+      preventDefault() { prevented = true; },
+      ...event,
+    });
+    return prevented;
+  }
+
+  elements["conversation-input"].value = "interrupt now";
+  const ctrlPrevented = fireKeydown({ key: "Enter", ctrlKey: true });
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(ctrlPrevented, true);
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].url, "/api/session/messages");
+  assert.strictEqual(calls[0].options.method, "POST");
+  const ctrlBody = JSON.parse(calls[0].options.body);
+  assert.strictEqual(ctrlBody.text, "interrupt now");
+  assert.strictEqual(ctrlBody.interrupt, true);
+  assert.strictEqual(elements["conversation-input"].value, "");
+  assert.strictEqual(composerHistoryIndex, -1);
+  assert.deepStrictEqual(composerHistory, ["interrupt now"]);
+
+  const arrowUpPrevented = fireKeydown({ key: "ArrowUp" });
+  assert.strictEqual(arrowUpPrevented, true);
+  assert.strictEqual(elements["conversation-input"].value, "interrupt now");
+  assert.strictEqual(composerHistoryIndex, 0);
+
+  calls.length = 0;
+  elements["conversation-input"].value = "interrupt again";
+  const ctrlAgainPrevented = fireKeydown({ key: "Enter", ctrlKey: true });
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(ctrlAgainPrevented, true);
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(JSON.parse(calls[0].options.body).interrupt, true);
+  assert.strictEqual(composerHistoryIndex, -1);
+  assert.deepStrictEqual(composerHistory, ["interrupt now", "interrupt again"]);
+
+  calls.length = 0;
+  elements["conversation-input"].value = "normal send";
+  const enterPrevented = fireKeydown({ key: "Enter" });
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(enterPrevented, true);
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].url, "/api/session/messages");
+  const enterBody = JSON.parse(calls[0].options.body);
+  assert.strictEqual(enterBody.text, "normal send");
+  assert.notStrictEqual(enterBody.interrupt, true);
+
+  calls.length = 0;
+  elements["conversation-input"].value = "keep newline";
+  const shiftPrevented = fireKeydown({ key: "Enter", shiftKey: true });
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(shiftPrevented, false);
+  assert.strictEqual(calls.length, 0);
+
+  calls.length = 0;
+  elements["conversation-input"].value = "! echo hi";
+  const shellPrevented = fireKeydown({ key: "Enter", ctrlKey: true });
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(shellPrevented, true);
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].url, "/api/shell");
+  assert.strictEqual(JSON.parse(calls[0].options.body).command, "echo hi");
 })().catch(err => {
   console.error(err);
   process.exit(1);
