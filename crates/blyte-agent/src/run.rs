@@ -1364,9 +1364,22 @@ impl<'a> Runner<'a> {
                             });
                             let wait_start = std::time::Instant::now();
                             sleep(wait);
-                            retry_wait_ms = retry_wait_ms.saturating_add(
-                                u64::try_from(wait_start.elapsed().as_millis()).unwrap_or(u64::MAX),
-                            );
+                            let wait_ms =
+                                match duration_ms_u64(wait_start.elapsed(), "retry_wait_ms") {
+                                    Ok(ms) => ms,
+                                    Err(err) => return (Outcome::Error(err), report),
+                                };
+                            retry_wait_ms = match retry_wait_ms.checked_add(wait_ms) {
+                                Some(total) => total,
+                                None => {
+                                    return (
+                                        Outcome::Error(format!(
+                                            "retry_wait_ms overflow adding {wait_ms} ms to {retry_wait_ms} ms"
+                                        )),
+                                        report,
+                                    );
+                                }
+                            };
                         } else {
                             let err_msg = match quota_exhausted(&e) {
                                 Some(msg) => format!("{msg}: {e}"),
@@ -1412,7 +1425,10 @@ impl<'a> Runner<'a> {
                 }
             }
 
-            let total_ms = u64::try_from(turn_call_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let total_ms = match duration_ms_u64(turn_call_start.elapsed(), "total_ms") {
+                Ok(ms) => ms,
+                Err(err) => return (Outcome::Error(err), report),
+            };
             let turn_timing = TurnTiming {
                 first_event_ms: timing.first_data_ms,
                 first_output_ms: timing.first_output_ms,
@@ -2524,5 +2540,27 @@ pub fn extract_action_summary(tool: &str, content: &str, is_error: bool) -> Stri
             let first = content.lines().next().unwrap_or("");
             first.chars().take(80).collect()
         }
+    }
+}
+
+fn duration_ms_u64(duration: Duration, label: &str) -> Result<u64, String> {
+    let millis = duration.as_millis();
+    u64::try_from(millis).map_err(|_| format!("{label} duration {millis} ms exceeds u64::MAX"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duration_ms_u64_errors_when_millis_exceeds_u64_max() {
+        assert_eq!(
+            duration_ms_u64(Duration::from_millis(42), "total_ms"),
+            Ok(42)
+        );
+        let huge = Duration::from_secs(u64::MAX);
+        let err = duration_ms_u64(huge, "retry_wait_ms").unwrap_err();
+        assert!(err.contains("retry_wait_ms"), "unexpected error: {err}");
+        assert!(err.contains("u64::MAX"), "unexpected error: {err}");
     }
 }

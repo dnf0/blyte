@@ -209,3 +209,19 @@ fn user_parts_wire_shape() {
         })
     );
 }
+
+#[test]
+fn parse_models_list_filters_zero_context_length_to_none() {
+    let payload = json!({
+        "data": [
+            { "id": "gpt-positive", "context_length": 128000 },
+            { "id": "gpt-zero", "context_length": 0 },
+            { "id": "gpt-missing" }
+        ]
+    });
+    let models = provider().parse_models_list(&payload).unwrap();
+    assert_eq!(models.len(), 3);
+    assert_eq!(models[0].input_token_limit, Some(128_000));
+    assert_eq!(models[1].input_token_limit, None);
+    assert_eq!(models[2].input_token_limit, None);
+}

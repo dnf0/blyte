@@ -71,6 +71,23 @@ fn parse_models_list_handles_empty_or_missing_models() {
 }
 
 #[test]
+fn parse_models_list_treats_zero_input_token_limit_as_none() {
+    let v = json!({
+        "models": [
+            {
+                "name": "models/gemini-zero-limit",
+                "displayName": "Gemini Zero Limit",
+                "inputTokenLimit": 0,
+                "supportedGenerationMethods": ["generateContent"]
+            }
+        ]
+    });
+    let models = Gemini::parse_models_list(&v).expect("parsing should succeed");
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].input_token_limit, None);
+}
+
+#[test]
 fn default_model_is_gemini_3_8_flash() {
     std::env::remove_var("BLYTE_MODEL");
     std::env::set_var("GEMINI_API_KEY", "test-key");

@@ -728,10 +728,13 @@ pub fn build_models_response(
 }
 
 fn handle_models(surface: &Surface) -> Response {
-    let discovered = surface
+    match surface
         .session
-        .discovered_models_cached(blyte_provider::discover_all_models);
-    build_models_response(&discovered)
+        .discovered_models_cached(blyte_provider::discover_all_models)
+    {
+        Ok(discovered) => build_models_response(&discovered),
+        Err(e) => json_error(500, e),
+    }
 }
 
 fn handle_post_model(surface: &Surface, req: &Request) -> Response {

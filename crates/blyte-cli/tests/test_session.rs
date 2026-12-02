@@ -2395,40 +2395,44 @@ fn session_caches_model_discovery_and_exposes_input_token_limit() {
     let session = Session::start(Box::new(runner), "gemini-2.5-pro".into());
     let calls = std::sync::atomic::AtomicUsize::new(0);
 
-    let first = session.discovered_models_cached(|| {
-        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        vec![
-            (
-                "gemini".to_string(),
-                Ok(vec![blyte_provider::ModelInfo {
-                    id: "gemini-2.5-pro".to_string(),
-                    display_name: "Gemini 2.5 Pro".to_string(),
-                    description: None,
-                    provider: "gemini".to_string(),
-                    input_token_limit: Some(1_048_576),
-                }]),
-            ),
-            (
-                "anthropic".to_string(),
-                Ok(vec![blyte_provider::ModelInfo {
-                    id: "claude-sonnet-4-6".to_string(),
-                    display_name: "Claude Sonnet 4.6".to_string(),
-                    description: None,
-                    provider: "anthropic".to_string(),
-                    input_token_limit: None,
-                }]),
-            ),
-            (
-                "openai".to_string(),
-                Err(blyte_provider::ProviderError::Auth("missing key".into())),
-            ),
-        ]
-    });
+    let first = session
+        .discovered_models_cached(|| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            vec![
+                (
+                    "gemini".to_string(),
+                    Ok(vec![blyte_provider::ModelInfo {
+                        id: "gemini-2.5-pro".to_string(),
+                        display_name: "Gemini 2.5 Pro".to_string(),
+                        description: None,
+                        provider: "gemini".to_string(),
+                        input_token_limit: Some(1_048_576),
+                    }]),
+                ),
+                (
+                    "anthropic".to_string(),
+                    Ok(vec![blyte_provider::ModelInfo {
+                        id: "claude-sonnet-4-6".to_string(),
+                        display_name: "Claude Sonnet 4.6".to_string(),
+                        description: None,
+                        provider: "anthropic".to_string(),
+                        input_token_limit: None,
+                    }]),
+                ),
+                (
+                    "openai".to_string(),
+                    Err(blyte_provider::ProviderError::Auth("missing key".into())),
+                ),
+            ]
+        })
+        .unwrap();
 
-    let second = session.discovered_models_cached(|| {
-        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Vec::new()
-    });
+    let second = session
+        .discovered_models_cached(|| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Vec::new()
+        })
+        .unwrap();
 
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(first.len(), second.len());
@@ -2445,4 +2449,23 @@ fn session_caches_model_discovery_and_exposes_input_token_limit() {
     let unavailable = body["unavailable"].as_array().unwrap();
     assert_eq!(unavailable.len(), 1);
     assert_eq!(unavailable[0]["provider"], "openai");
+}
+
+#[test]
+fn session_discovered_models_cached_errors_when_cache_mutex_is_poisoned() {
+    let (runner, _calls) = ScriptedRunner::new(Vec::new());
+    let session = Session::start(Box::new(runner), "gemini-2.5-pro".into());
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = session.discovered_models_cached(|| panic!("simulated discovery panic"));
+    }));
+    assert!(panicked.is_err());
+
+    let err = session
+        .discovered_models_cached(Vec::new)
+        .expect_err("poisoned models cache must return error");
+    assert!(
+        err.contains("models cache mutex is poisoned"),
+        "unexpected error: {err}"
+    );
 }

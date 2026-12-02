@@ -1285,7 +1285,7 @@ impl SessionState {
 
 type ActivityHook = Arc<dyn Fn(Option<&str>, SurfaceState) + Send + Sync>;
 
-type CachedModelsDiscovery = Vec<(String, Result<Vec<blyte_provider::ModelInfo>, String>)>;
+pub type CachedModelsDiscovery = Vec<(String, Result<Vec<blyte_provider::ModelInfo>, String>)>;
 
 struct Shared {
     state: Mutex<SessionState>,
@@ -1465,10 +1465,7 @@ fn lock_turn_totals(
 }
 
 impl Session {
-    pub fn discovered_models_cached<F>(
-        &self,
-        discover: F,
-    ) -> Vec<(String, Result<Vec<blyte_provider::ModelInfo>, String>)>
+    pub fn discovered_models_cached<F>(&self, discover: F) -> Result<CachedModelsDiscovery, String>
     where
         F: FnOnce() -> Vec<(
             String,
@@ -1480,16 +1477,16 @@ impl Session {
             .shared
             .models_cache
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .map_err(|_| "models cache mutex is poisoned".to_string())?;
         if let Some(ref cached) = *slot {
-            return cached.clone();
+            return Ok(cached.clone());
         }
         let discovered: CachedModelsDiscovery = discover()
             .into_iter()
             .map(|(provider, res)| (provider, res.map_err(|e| e.to_string())))
             .collect();
         *slot = Some(discovered.clone());
-        discovered
+        Ok(discovered)
     }
 
     #[allow(clippy::type_complexity)]

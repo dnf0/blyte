@@ -988,7 +988,10 @@ impl Gemini {
                     .and_then(|d| d.as_str())
                     .map(String::from);
 
-                let input_token_limit = m.get("inputTokenLimit").and_then(|v| v.as_u64());
+                let input_token_limit = m
+                    .get("inputTokenLimit")
+                    .and_then(|v| v.as_u64())
+                    .filter(|&n| n > 0);
 
                 out.push(ModelInfo {
                     id,
