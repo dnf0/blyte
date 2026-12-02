@@ -745,3 +745,247 @@ fn check_is_not_given_the_harness_keys_or_blyte_variables() {
         "key=[] probe=[] session=[land-check-session]\n"
     );
 }
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates/ directory")
+        .parent()
+        .expect("repository root")
+        .to_path_buf()
+}
+
+struct LandShFixture {
+    _tmp: tempfile::TempDir,
+    main_root: PathBuf,
+    wt_dir: PathBuf,
+    bin_dir: PathBuf,
+    log_file: PathBuf,
+}
+
+fn setup_land_sh_fixture() -> LandShFixture {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let main_root = base.join("repo");
+    let bin_dir = base.join("bin");
+    let log_file = base.join("cargo_env.log");
+    let pass_script = base.join("pass_test.sh");
+
+    std::fs::create_dir_all(main_root.join("scripts")).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    let real_root = repo_root();
+    std::fs::copy(
+        real_root.join("scripts/land.sh"),
+        main_root.join("scripts/land.sh"),
+    )
+    .unwrap();
+    std::fs::copy(
+        real_root.join("scripts/test-parallel.py"),
+        main_root.join("scripts/test-parallel.py"),
+    )
+    .unwrap();
+    let mut land_perms = std::fs::metadata(main_root.join("scripts/land.sh"))
+        .unwrap()
+        .permissions();
+    land_perms.set_mode(0o755);
+    std::fs::set_permissions(main_root.join("scripts/land.sh"), land_perms).unwrap();
+
+    std::fs::write(main_root.join(".gitignore"), ".wt/\n").unwrap();
+    std::fs::write(main_root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+
+    git(&main_root, &["init", "-b", "main"]);
+    git(&main_root, &["config", "user.email", "test@example.com"]);
+    git(&main_root, &["config", "user.name", "Test User"]);
+    git(&main_root, &["add", "."]);
+    git(&main_root, &["commit", "--no-gpg-sign", "-m", "initial"]);
+    let head_sha = git(&main_root, &["rev-parse", "HEAD"]);
+
+    let wt_dir = main_root.join(".wt/land-42");
+    git(
+        &main_root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_dir.to_str().unwrap(),
+            &head_sha,
+        ],
+    );
+
+    write_executable(
+        &pass_script,
+        "#!/bin/sh\necho 'test result: ok. 1 passed'\n",
+    );
+
+    let gh_json = format!(
+        r#"{{"state":"OPEN","isDraft":false,"title":"feat: test land","headRefName":"feat/test","headRefOid":"{head_sha}","baseRefName":"main","mergeable":"MERGEABLE"}}"#
+    );
+    write_executable(
+        &bin_dir.join("gh"),
+        &format!("#!/bin/sh\nprintf '%s\\n' '{gh_json}'\n"),
+    );
+    write_executable(
+        &bin_dir.join("jq"),
+        "#!/bin/sh\nexec python3 -c 'import json, sys; data = json.load(sys.stdin); key = sys.argv[2].lstrip(\".\"); val = data[key]; print(str(val).lower() if isinstance(val, bool) else val)' \"$@\"\n",
+    );
+    write_executable(&bin_dir.join("cargo-deny"), "#!/bin/sh\nexit 0\n");
+    write_executable(&bin_dir.join("mkdocs"), "#!/bin/sh\nexit 0\n");
+
+    let artifact_json = format!(
+        r#"{{"reason":"compiler-artifact","executable":"{}","profile":{{"test":true}},"manifest_path":"{}"}}"#,
+        pass_script.display(),
+        wt_dir.join("Cargo.toml").display()
+    );
+    let cargo_stub = format!(
+        "#!/bin/sh\nset -eu\nprintf '%s\\t%s\\n' \"$1\" \"${{CARGO_TARGET_DIR:-}}\" >> '{}'\nif [ \"$1\" = \"clippy\" ] && [ -n \"${{CARGO_TARGET_DIR:-}}\" ]; then\n  mkdir -p \"$CARGO_TARGET_DIR\"\n  printf 'warm\\n' > \"$CARGO_TARGET_DIR/warm.marker\"\nfi\nif [ \"$1\" = \"test\" ]; then\n  printf '%s\\n' '{}'\n  printf '%s\\n' '{{\"reason\":\"build-finished\",\"success\":true}}'\nfi\nexit 0\n",
+        log_file.display(),
+        artifact_json
+    );
+    write_executable(&bin_dir.join("cargo"), &cargo_stub);
+
+    LandShFixture {
+        _tmp: tmp,
+        main_root,
+        wt_dir,
+        bin_dir,
+        log_file,
+    }
+}
+
+fn run_land_sh_check(
+    fixture: &LandShFixture,
+    cwd: &Path,
+    cargo_target_dir: Option<&str>,
+) -> std::process::Output {
+    let current_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![fixture.bin_dir.clone()];
+    paths.extend(std::env::split_paths(&current_path));
+    let joined_path = std::env::join_paths(paths).expect("join PATH");
+
+    let mut cmd = Command::new("bash");
+    cmd.args(["scripts/land.sh", "--check", "42"])
+        .current_dir(cwd)
+        .env("PATH", joined_path)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    match cargo_target_dir {
+        Some(val) => {
+            cmd.env("CARGO_TARGET_DIR", val);
+        }
+        None => {
+            cmd.env_remove("CARGO_TARGET_DIR");
+        }
+    }
+    cmd.output().expect("run scripts/land.sh")
+}
+
+fn read_cargo_env_log(path: &Path) -> Vec<(String, String)> {
+    std::fs::read_to_string(path)
+        .expect("read cargo_env.log")
+        .lines()
+        .map(|line| {
+            let (cmd, target) = line.split_once('\t').expect("tab-delimited cargo log");
+            (cmd.to_string(), target.to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn land_sh_defaults_cargo_target_dir_when_unset_or_empty() {
+    let fixture = setup_land_sh_fixture();
+    let expected_target = fixture
+        .main_root
+        .join(".wt/land-target")
+        .to_string_lossy()
+        .into_owned();
+
+    let out = run_land_sh_check(&fixture, &fixture.wt_dir, None);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let entries = read_cargo_env_log(&fixture.log_file);
+    let cmds: Vec<&str> = entries.iter().map(|(c, _)| c.as_str()).collect();
+    assert_eq!(cmds, vec!["deny", "fmt", "clippy", "test", "doc"]);
+    for (cmd, target) in &entries {
+        assert_eq!(
+            target, &expected_target,
+            "unexpected CARGO_TARGET_DIR for cargo {cmd}"
+        );
+    }
+    assert!(fixture
+        .main_root
+        .join(".wt/land-target/warm.marker")
+        .exists());
+
+    std::fs::remove_file(&fixture.log_file).unwrap();
+    let empty_out = run_land_sh_check(&fixture, &fixture.wt_dir, Some(""));
+    let empty_stdout = String::from_utf8_lossy(&empty_out.stdout);
+    let empty_stderr = String::from_utf8_lossy(&empty_out.stderr);
+    assert_eq!(
+        empty_out.status.code(),
+        Some(0),
+        "stdout: {empty_stdout}\nstderr: {empty_stderr}"
+    );
+    let empty_entries = read_cargo_env_log(&fixture.log_file);
+    assert_eq!(
+        empty_entries
+            .iter()
+            .map(|(c, _)| c.as_str())
+            .collect::<Vec<_>>(),
+        vec!["deny", "fmt", "clippy", "test", "doc"]
+    );
+    for (cmd, target) in &empty_entries {
+        assert_eq!(
+            target, &expected_target,
+            "unexpected CARGO_TARGET_DIR with empty env for cargo {cmd}"
+        );
+    }
+
+    std::fs::remove_file(&fixture.log_file).unwrap();
+    let main_out = run_land_sh_check(&fixture, &fixture.main_root, None);
+    let main_stdout = String::from_utf8_lossy(&main_out.stdout);
+    let main_stderr = String::from_utf8_lossy(&main_out.stderr);
+    assert_eq!(
+        main_out.status.code(),
+        Some(0),
+        "stdout: {main_stdout}\nstderr: {main_stderr}"
+    );
+}
+
+#[test]
+fn land_sh_preserves_explicit_cargo_target_dir() {
+    let fixture = setup_land_sh_fixture();
+    let custom_dir = fixture
+        .main_root
+        .parent()
+        .unwrap()
+        .join("custom-cargo-target");
+    let custom_str = custom_dir.to_string_lossy().into_owned();
+
+    let out = run_land_sh_check(&fixture, &fixture.wt_dir, Some(&custom_str));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let entries = read_cargo_env_log(&fixture.log_file);
+    let cmds: Vec<&str> = entries.iter().map(|(c, _)| c.as_str()).collect();
+    assert_eq!(cmds, vec!["deny", "fmt", "clippy", "test", "doc"]);
+    for (cmd, target) in &entries {
+        assert_eq!(
+            target, &custom_str,
+            "expected explicit CARGO_TARGET_DIR for cargo {cmd}"
+        );
+    }
+    assert!(custom_dir.join("warm.marker").exists());
+    assert!(!fixture.main_root.join(".wt/land-target").exists());
+}

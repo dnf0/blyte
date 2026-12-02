@@ -358,6 +358,22 @@ fn a_binary_past_the_timeout_is_killed_and_reported_failed() {
     );
 }
 
+fn run_parallel_with_path(args: &[&str], bin_dir: &Path) -> Output {
+    let script = script_path();
+    let current_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![bin_dir.to_path_buf()];
+    paths.extend(std::env::split_paths(&current_path));
+    let joined_path = std::env::join_paths(paths).expect("join PATH");
+    Command::new("python3")
+        .arg(&script)
+        .args(args)
+        .env("PATH", joined_path)
+        .env_remove("FOO")
+        .env_remove("EMPTY")
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {}: {e}", script.display()))
+}
+
 #[test]
 fn a_timeout_below_one_is_an_error() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -383,5 +399,228 @@ fn a_timeout_below_one_is_an_error() {
     assert!(
         stderr.contains("--timeout") || stdout.contains("--timeout"),
         "expected error naming --timeout\nstdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
+#[test]
+fn build_and_discover_uses_single_json_render_diagnostics_pass() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&bin_dir).expect("create bin_dir");
+    let pkg_dir = root.join("pkg");
+    fs::create_dir_all(&pkg_dir).expect("create pkg_dir");
+    let manifest = pkg_dir.join("Cargo.toml");
+    fs::write(&manifest, "[package]\nname = \"demo\"\n").expect("write Cargo.toml");
+
+    let passing = write_sh(root, "passing_test.sh", "echo 'test result: ok. 2 passed'");
+    let log_file = root.join("cargo_invocations.log");
+
+    let non_test_json = format!(
+        r#"{{"reason":"compiler-artifact","executable":null,"profile":{{"test":false}},"manifest_path":"{}"}}"#,
+        manifest.display()
+    );
+    let test_json = format!(
+        r#"{{"reason":"compiler-artifact","executable":"{}","profile":{{"test":true}},"manifest_path":"{}"}}"#,
+        passing.display(),
+        manifest.display()
+    );
+    let cargo_body = format!(
+        "printf '%s\\n' \"$*\" >> '{}'\necho 'Compiling demo v0.1.0' >&2\nprintf '%s\\n' '{}'\nprintf '%s\\n' '{}'\nprintf '%s\\n' '{}'\nprintf '%s\\n' '{{\"reason\":\"build-finished\",\"success\":true}}'\n",
+        log_file.display(),
+        non_test_json,
+        test_json,
+        test_json,
+    );
+    write_sh(&bin_dir, "cargo", &cargo_body);
+
+    let out = run_parallel_with_path(
+        &[
+            "--root",
+            root.to_str().unwrap(),
+            "--",
+            "--workspace",
+            "--all-targets",
+        ],
+        &bin_dir,
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let invocations_raw = fs::read_to_string(&log_file).expect("read cargo log");
+    let invocations: Vec<&str> = invocations_raw.lines().collect();
+    assert_eq!(
+        invocations.len(),
+        1,
+        "expected a single cargo invocation, got: {invocations:?}"
+    );
+    assert_eq!(
+        invocations[0],
+        "test --workspace --all-targets --no-run --message-format=json-render-diagnostics"
+    );
+    assert!(
+        stderr.contains("Compiling demo v0.1.0"),
+        "expected cargo stderr diagnostics in stderr:\n{stderr}"
+    );
+    assert!(
+        stdout.lines().any(|line| line.starts_with("ok ")
+            && line.contains("passing_test.sh")
+            && line.contains("test result: ok. 2 passed")),
+        "missing ok line for passing_test.sh in:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("summary: 1 binaries, 0 failed"),
+        "expected deduplicated single binary in summary:\n{stdout}"
+    );
+}
+
+#[test]
+fn build_and_discover_compile_failure_shows_diagnostics_in_single_pass() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&bin_dir).expect("create bin_dir");
+    let log_file = root.join("cargo_fail_invocations.log");
+
+    let cargo_body = format!(
+        "printf '%s\\n' \"$*\" >> '{}'\necho 'error[E0425]: cannot find value missing in this scope' >&2\necho 'error: could not compile demo' >&2\nprintf '%s\\n' '{{\"reason\":\"build-finished\",\"success\":false}}'\nexit 101\n",
+        log_file.display(),
+    );
+    write_sh(&bin_dir, "cargo", &cargo_body);
+
+    let out = run_parallel_with_path(
+        &["--root", root.to_str().unwrap(), "--", "--workspace"],
+        &bin_dir,
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(101),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let invocations_raw = fs::read_to_string(&log_file).expect("read cargo fail log");
+    let invocations: Vec<&str> = invocations_raw.lines().collect();
+    assert_eq!(
+        invocations.len(),
+        1,
+        "expected a single cargo invocation on failure, got: {invocations:?}"
+    );
+    assert_eq!(
+        invocations[0],
+        "test --workspace --no-run --message-format=json-render-diagnostics"
+    );
+    assert!(
+        stderr.contains("error[E0425]") && stderr.contains("could not compile demo"),
+        "expected compiler diagnostics on stderr:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("build-finished"),
+        "unexpected raw cargo JSON on stdout:\n{stdout}"
+    );
+    assert!(
+        !stderr.contains("failed to parse cargo JSON output"),
+        "unexpected JSON parse error on compile failure:\n{stderr}"
+    );
+}
+
+#[test]
+fn default_jobs_scales_with_cpu_count_and_explicit_jobs_overrides() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let passing = write_sh(root, "ok.sh", "echo 'test result: ok. 1 passed'");
+    let list = write_list(root, &[(&passing, root)]);
+
+    let py_check = r#"
+import importlib.util
+import sys
+
+script_path, root_dir, list_path = sys.argv[1], sys.argv[2], sys.argv[3]
+spec = importlib.util.spec_from_file_location("test_parallel", script_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+assert mod.default_jobs(1) == 1
+assert mod.default_jobs(2) == 2
+assert mod.default_jobs(4) == 4
+assert mod.default_jobs(8) == min(8, mod.MAX_DEFAULT_JOBS)
+assert mod.default_jobs(64) == mod.MAX_DEFAULT_JOBS
+assert mod.default_jobs(0) == 1
+
+orig_cpu_count = mod.os.cpu_count
+orig_pool = mod.ThreadPoolExecutor
+recorded = []
+
+class RecordingPool(orig_pool):
+    def __init__(self, max_workers=None, *args, **kwargs):
+        recorded.append(max_workers)
+        super().__init__(max_workers=max_workers, *args, **kwargs)
+
+try:
+    mod.os.cpu_count = lambda: None
+    assert mod.default_jobs() == 4
+
+    mod.ThreadPoolExecutor = RecordingPool
+
+    mod.os.cpu_count = lambda: 6
+    assert mod.main(["--root", root_dir, "--executables-from", list_path]) == 0
+    assert recorded[-1] == min(6, mod.MAX_DEFAULT_JOBS)
+
+    mod.os.cpu_count = lambda: 32
+    assert mod.main(["--root", root_dir, "--executables-from", list_path]) == 0
+    assert recorded[-1] == mod.MAX_DEFAULT_JOBS
+
+    assert mod.main(["--jobs", "2", "--root", root_dir, "--executables-from", list_path]) == 0
+    assert recorded[-1] == 2
+
+    assert mod.main(["--jobs", "11", "--root", root_dir, "--executables-from", list_path]) == 0
+    assert recorded[-1] == 11
+finally:
+    mod.os.cpu_count = orig_cpu_count
+    mod.ThreadPoolExecutor = orig_pool
+"#;
+
+    let out = Command::new("python3")
+        .arg("-B")
+        .arg("-c")
+        .arg(py_check)
+        .arg(script_path())
+        .arg(root)
+        .arg(&list)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .expect("run python3 check");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let bad = run_parallel(&[
+        "--jobs",
+        "0",
+        "--root",
+        root.to_str().unwrap(),
+        "--executables-from",
+        list.to_str().unwrap(),
+    ]);
+    let bad_stdout = String::from_utf8_lossy(&bad.stdout);
+    let bad_stderr = String::from_utf8_lossy(&bad.stderr);
+    assert_eq!(
+        bad.status.code(),
+        Some(2),
+        "stdout: {bad_stdout}\nstderr: {bad_stderr}"
+    );
+    assert!(
+        bad_stderr.contains("--jobs") || bad_stdout.contains("--jobs"),
+        "expected error naming --jobs\nstdout: {bad_stdout}\nstderr: {bad_stderr}"
     );
 }

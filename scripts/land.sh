@@ -62,6 +62,11 @@ cd "$here"
     die "this checkout is at $(git rev-parse --short HEAD), but #$pr is at ${head_sha:0:8}: check out $head here and push it"
 [ -z "$(git status --porcelain)" ] || die "this checkout has uncommitted changes; the checks would not test what is merged"
 
+main_root="$(git worktree list --porcelain | sed -n '1s/^worktree //p')"
+if [ -z "${CARGO_TARGET_DIR:-}" ] && [ -n "$main_root" ]; then
+    export CARGO_TARGET_DIR="$main_root/.wt/land-target"
+fi
+
 echo "land: #$pr $title ($head -> $base) at ${head_sha:0:8}"
 
 step() {
@@ -107,7 +112,6 @@ git fetch --quiet origin "$base"
 echo "land: #$pr is merged; origin/$base is fetched"
 
 # Tidy up. The main checkout is the first worktree git lists.
-main_root="$(git worktree list --porcelain | sed -n '1s/^worktree //p')"
 if [ "$here" = "$main_root" ]; then
     echo "land: $head is checked out in the main checkout; switch branch and delete it yourself"
     exit 0
