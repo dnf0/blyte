@@ -1,3 +1,9 @@
+## v0.89.0 (2026-12-02)
+
+### Feat
+
+- **surface**: model-call timing, cache figures and context-size ring (#519)
+
 ## v0.88.2 (2026-12-02)
 
 ### Perf
