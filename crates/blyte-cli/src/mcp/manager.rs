@@ -1346,6 +1346,29 @@ impl McpManager {
         self.redact_outcome(ToolOutcome::ok(lines.join("\n")), root)
     }
 
+    pub fn is_exposed_tool_parallel_safe(&self, exposed_name: &str) -> bool {
+        if exposed_name == MCP_LOAD_TOOLS_NAME {
+            return false;
+        }
+        let Ok(guard) = self.lock_state() else {
+            return false;
+        };
+        for srv in guard.servers.values() {
+            if !srv.is_live_connected() || srv.client.is_none() {
+                continue;
+            }
+            if let Some(tool) = srv.tools.iter().find(|t| t.exposed_name == exposed_name) {
+                let requires_approval = match srv.configured.approval {
+                    ApprovalPolicy::Auto => false,
+                    ApprovalPolicy::ReadOnly => tool.read_only_hint != Some(true),
+                    ApprovalPolicy::Ask => true,
+                };
+                return !requires_approval && tool.read_only_hint == Some(true);
+            }
+        }
+        false
+    }
+
     pub fn execute_exposed_tool(
         &self,
         exposed_name: &str,
@@ -1637,6 +1660,10 @@ impl McpToolAccess for SurfaceMcpTools {
     fn execute(&self, name: &str, args: &Value, root: &Path) -> Option<ToolOutcome> {
         self.manager
             .execute_exposed_tool(name, args, root, self.approver.as_ref())
+    }
+
+    fn is_parallel_safe(&self, name: &str) -> bool {
+        self.manager.is_exposed_tool_parallel_safe(name)
     }
 }
 

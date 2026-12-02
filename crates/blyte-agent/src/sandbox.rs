@@ -21,7 +21,9 @@
 
 pub mod grants;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Sandbox profile restricting command execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -402,7 +404,7 @@ impl From<std::path::Component<'_>> for PathPart {
     }
 }
 
-fn resolve_real_path(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn resolve_real_path(path: &Path) -> Result<PathBuf, String> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -533,8 +535,50 @@ fn resolve_protected_prefix(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// Returns the paths denied for reading by the sandbox profile, resolved on their existing prefix.
-pub fn protected_read_paths() -> Result<Vec<PathBuf>, String> {
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ProtectedPathsKey {
+    home: Option<std::ffi::OsString>,
+    blyte_state_dir: Option<std::ffi::OsString>,
+    xdg_state_home: Option<std::ffi::OsString>,
+    cwd: Option<PathBuf>,
+}
+
+impl ProtectedPathsKey {
+    fn current() -> Result<Self, String> {
+        let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
+        let blyte_state_dir = std::env::var_os("BLYTE_STATE_DIR").filter(|d| !d.is_empty());
+        let xdg_state_home = std::env::var_os("XDG_STATE_HOME").filter(|d| !d.is_empty());
+        let needs_cwd = [
+            home.as_deref(),
+            blyte_state_dir.as_deref(),
+            xdg_state_home.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|p| !Path::new(p).is_absolute());
+        let cwd = if needs_cwd {
+            Some(
+                std::env::current_dir()
+                    .map_err(|e| format!("cannot determine current directory: {e}"))?,
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            home,
+            blyte_state_dir,
+            xdg_state_home,
+            cwd,
+        })
+    }
+}
+
+fn protected_read_paths_cache() -> &'static Mutex<HashMap<ProtectedPathsKey, Arc<Vec<PathBuf>>>> {
+    static CACHE: OnceLock<Mutex<HashMap<ProtectedPathsKey, Arc<Vec<PathBuf>>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn compute_protected_read_paths() -> Result<Vec<PathBuf>, String> {
     let mut raw = Vec::new();
     if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
         let home_path = Path::new(&home);
@@ -559,6 +603,28 @@ pub fn protected_read_paths() -> Result<Vec<PathBuf>, String> {
     Ok(out)
 }
 
+pub(crate) fn protected_read_paths_cached() -> Result<Arc<Vec<PathBuf>>, String> {
+    let key = ProtectedPathsKey::current()?;
+    if let Ok(guard) = protected_read_paths_cache().lock() {
+        if let Some(cached) = guard.get(&key) {
+            return Ok(Arc::clone(cached));
+        }
+    }
+    let computed = Arc::new(compute_protected_read_paths()?);
+    if let Ok(mut guard) = protected_read_paths_cache().lock() {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&computed));
+    }
+    Ok(computed)
+}
+
+/// Returns the paths denied for reading by the sandbox profile, resolved on their existing prefix.
+pub fn protected_read_paths() -> Result<Vec<PathBuf>, String> {
+    protected_read_paths_cached().map(|p| (*p).clone())
+}
+
 pub(crate) fn is_protected_read_with(path: &Path, protected: &[PathBuf]) -> Result<bool, String> {
     let real = resolve_real_path(path)?;
     let dot_env = std::ffi::OsStr::new(".env");
@@ -570,7 +636,7 @@ pub(crate) fn is_protected_read_with(path: &Path, protected: &[PathBuf]) -> Resu
 
 /// Reports whether `path` resolves to a credential path or `.env` file denied for reading.
 pub fn is_protected_read(path: &Path) -> Result<bool, String> {
-    let protected = protected_read_paths()?;
+    let protected = protected_read_paths_cached()?;
     is_protected_read_with(path, &protected)
 }
 
@@ -784,7 +850,56 @@ pub fn default_allowed(root: &Path) -> Vec<PathBuf> {
     allowed
 }
 
-fn git_common_dir(root: &Path) -> Option<PathBuf> {
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct DotGitFingerprint {
+    path: PathBuf,
+    is_dir: bool,
+    is_symlink: bool,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct GitCommonDirKey {
+    root: PathBuf,
+    dot_git: Option<DotGitFingerprint>,
+}
+
+fn find_dot_git_fingerprint(root: &Path) -> Option<DotGitFingerprint> {
+    for dir in root.ancestors() {
+        let candidate = dir.join(".git");
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+            #[cfg(unix)]
+            let (dev, ino) = {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino())
+            };
+            return Some(DotGitFingerprint {
+                path: candidate,
+                is_dir: meta.is_dir(),
+                is_symlink: meta.file_type().is_symlink(),
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                #[cfg(unix)]
+                dev,
+                #[cfg(unix)]
+                ino,
+            });
+        }
+    }
+    None
+}
+
+fn git_common_dir_cache() -> &'static Mutex<HashMap<GitCommonDirKey, Option<PathBuf>>> {
+    static CACHE: OnceLock<Mutex<HashMap<GitCommonDirKey, Option<PathBuf>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn git_common_dir_uncached(root: &Path) -> Option<PathBuf> {
     let output = std::process::Command::new("git")
         .args(["-C"])
         .arg(root)
@@ -797,6 +912,39 @@ fn git_common_dir(root: &Path) -> Option<PathBuf> {
     let text = String::from_utf8_lossy(&output.stdout);
     let line = text.lines().map(str::trim).find(|s| !s.is_empty())?;
     Some(PathBuf::from(line))
+}
+
+fn git_common_dir(root: &Path) -> Option<PathBuf> {
+    let has_git_env = std::env::var_os("GIT_DIR").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("GIT_COMMON_DIR").is_some_and(|v| !v.is_empty());
+    if has_git_env {
+        return git_common_dir_uncached(root);
+    }
+    let abs_root = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(root),
+            Err(_) => return git_common_dir_uncached(root),
+        }
+    };
+    let key = GitCommonDirKey {
+        dot_git: find_dot_git_fingerprint(&abs_root),
+        root: abs_root,
+    };
+    if let Ok(guard) = git_common_dir_cache().lock() {
+        if let Some(cached) = guard.get(&key) {
+            return cached.clone();
+        }
+    }
+    let computed = git_common_dir_uncached(root);
+    if let Ok(mut guard) = git_common_dir_cache().lock() {
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(key, computed.clone());
+    }
+    computed
 }
 
 /// Returns whether `root` is inside a git repository.
@@ -825,7 +973,7 @@ fn main_checkout_root(root: &Path) -> PathBuf {
     root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
 }
 
-fn main_checkout_root_checked(root: &Path) -> Result<PathBuf, String> {
+pub(crate) fn main_checkout_root_checked(root: &Path) -> Result<PathBuf, String> {
     if let Some(common_dir) = git_common_dir(root) {
         if common_dir.file_name() == Some(std::ffi::OsStr::new(".git")) {
             if let Some(main_root) = common_dir.parent() {

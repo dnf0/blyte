@@ -206,7 +206,7 @@ impl Redactor {
         }
     }
 
-    fn redact_message(&self, msg: &Message) -> Message {
+    pub fn redact_message(&self, msg: &Message) -> Message {
         match msg {
             Message::User(text) => Message::User(self.apply(text)),
             Message::UserParts(parts) => Message::UserParts(
@@ -244,6 +244,44 @@ impl Redactor {
                 content: self.apply(content),
                 is_error: *is_error,
             },
+        }
+    }
+
+    pub fn redact_message_in_place(&self, msg: &mut Message) {
+        match msg {
+            Message::User(text) | Message::Assistant(text) => {
+                *text = self.apply(text);
+            }
+            Message::UserParts(parts) => {
+                for p in parts {
+                    if let UserPart::Text(t) = p {
+                        *t = self.apply(t);
+                    }
+                }
+            }
+            Message::ToolCall { arguments, .. } => {
+                self.redact_json_in_place(arguments);
+            }
+            Message::ToolResult { content, .. } => {
+                *content = self.apply(content);
+            }
+        }
+    }
+
+    fn redact_json_in_place(&self, val: &mut serde_json::Value) {
+        match val {
+            serde_json::Value::String(s) => *s = self.apply(s),
+            serde_json::Value::Array(items) => {
+                for v in items {
+                    self.redact_json_in_place(v);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for v in map.values_mut() {
+                    self.redact_json_in_place(v);
+                }
+            }
+            _ => {}
         }
     }
 
