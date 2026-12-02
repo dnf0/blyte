@@ -2011,6 +2011,7 @@ mod tests {
                 while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
                             let mut buf = [0u8; 4096];
                             let n = stream.read(&mut buf).unwrap_or(0);
