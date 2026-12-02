@@ -1672,8 +1672,7 @@ fn build_load_tools_spec(state: &ManagerState) -> ToolSpec {
                     "type": "string",
                     "description": "Optional MCP server name filter (e.g. 'notion' or 'slack')."
                 }
-            },
-            "additionalProperties": false
+            }
         }),
     }
 }
@@ -2047,6 +2046,22 @@ fn format_args_for_approval_with_extra<T: Serialize + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gemini's `functionDeclarations[].parameters` is an OpenAPI subset: it rejects the whole
+    /// request with 400 "Unknown name \"additionalProperties\"" if the schema carries that key.
+    #[test]
+    fn load_tools_schema_has_no_additional_properties() {
+        let state = ManagerState {
+            servers: BTreeMap::new(),
+            loaded_tools: Vec::new(),
+        };
+        let spec = build_load_tools_spec(&state);
+        let text = serde_json::to_string(&spec.parameters).unwrap();
+        assert!(
+            !text.contains("additionalProperties"),
+            "mcp_load_tools parameters must not use additionalProperties: {text}"
+        );
+    }
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
     struct FailingSerialize;
