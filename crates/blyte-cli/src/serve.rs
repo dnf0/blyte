@@ -512,10 +512,25 @@ fn handle_usage(req: &Request, now: u64) -> Response {
     }
 }
 
+#[derive(serde::Deserialize, Default)]
+struct PostMessageOptions {
+    #[serde(default)]
+    interrupt: bool,
+}
+
 fn handle_post_message(surface: &Surface, req: &Request) -> Response {
     let obj = match parse_json_object(&req.body) {
         Ok(o) => o,
         Err(resp) => return resp,
+    };
+    let interrupt = match obj.get("interrupt") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(_) => match serde_json::from_value::<PostMessageOptions>(serde_json::Value::Object(
+            obj.clone(),
+        )) {
+            Ok(opts) => opts.interrupt,
+            Err(_) => return json_error(400, "field interrupt must be a boolean"),
+        },
     };
     let attachment_ids: Vec<String> = match obj.get("attachments") {
         None | Some(serde_json::Value::Null) => Vec::new(),
@@ -609,11 +624,12 @@ fn handle_post_message(surface: &Surface, req: &Request) -> Response {
         }
     }
 
-    match surface.session.submit_with_attachments(
+    match surface.session.submit_with_attachments_and_interrupt(
         &text,
         report_attachments,
         file_attachments,
         pastes,
+        interrupt,
     ) {
         Ok(seq) => Response::json(200, &serde_json::json!({ "seq": seq })),
         Err(e) => json_error(400, e),

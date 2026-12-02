@@ -700,7 +700,9 @@ pub fn run_task_with_state_and_events(
     on_event: &(dyn Fn(&blyte_agent::run::Event<'_>) + Sync),
 ) -> Result<(blyte_agent::run::Outcome, blyte_agent::run::RunReport), String> {
     let max_duration = config.max_seconds.map(std::time::Duration::from_secs);
-    run_task_with_event_callback(config, state, None, max_duration, &|event| on_event(event))
+    run_task_with_event_callback(config, state, None, max_duration, None, &|event| {
+        on_event(event)
+    })
 }
 
 pub fn run_task_with_state_and_max_duration(
@@ -709,7 +711,9 @@ pub fn run_task_with_state_and_max_duration(
     max_duration: Option<std::time::Duration>,
     on_event: &(dyn Fn(&blyte_agent::run::Event<'_>) + Sync),
 ) -> Result<(blyte_agent::run::Outcome, blyte_agent::run::RunReport), String> {
-    run_task_with_event_callback(config, state, None, max_duration, &|event| on_event(event))
+    run_task_with_event_callback(config, state, None, max_duration, None, &|event| {
+        on_event(event)
+    })
 }
 
 /// Executes an autonomous solver run with an explicit approver override (used by the surface).
@@ -719,8 +723,18 @@ pub fn run_task_with_approver(
     approver: Option<Arc<dyn blyte_agent::approval::Approver>>,
     on_event: &(dyn Fn(&blyte_agent::run::Event<'_>) + Sync),
 ) -> Result<(blyte_agent::run::Outcome, blyte_agent::run::RunReport), String> {
+    run_task_with_approver_and_cancel(config, state, approver, None, on_event)
+}
+
+pub fn run_task_with_approver_and_cancel(
+    config: &TaskConfig,
+    state: &mut blyte_agent::state::State,
+    approver: Option<Arc<dyn blyte_agent::approval::Approver>>,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    on_event: &(dyn Fn(&blyte_agent::run::Event<'_>) + Sync),
+) -> Result<(blyte_agent::run::Outcome, blyte_agent::run::RunReport), String> {
     let max_duration = config.max_seconds.map(std::time::Duration::from_secs);
-    run_task_with_event_callback(config, state, approver, max_duration, &|event| {
+    run_task_with_event_callback(config, state, approver, max_duration, cancel, &|event| {
         on_event(event)
     })
 }
@@ -770,7 +784,7 @@ pub fn run_task_with_state_writer_and_progress<W: Write>(
         }
     };
     let max_duration = config.max_seconds.map(std::time::Duration::from_secs);
-    run_task_with_event_callback(config, state, None, max_duration, &on_event)
+    run_task_with_event_callback(config, state, None, max_duration, None, &on_event)
 }
 
 fn build_usage_entry(
@@ -894,6 +908,7 @@ fn run_task_with_event_callback(
     state: &mut blyte_agent::state::State,
     approver: Option<Arc<dyn blyte_agent::approval::Approver>>,
     max_duration: Option<std::time::Duration>,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     on_event: &dyn Fn(&blyte_agent::run::Event<'_>),
 ) -> Result<(blyte_agent::run::Outcome, blyte_agent::run::RunReport), String> {
     check_network_mode(config)?;
@@ -1114,7 +1129,7 @@ fn run_task_with_event_callback(
         base_check,
     };
 
-    let (mut outcome, report) = runner.run(state);
+    let (mut outcome, report) = runner.run_with_cancel(state, cancel.as_deref());
     if config.in_place.is_some()
         && state.brief.verification_cmd.trim().is_empty()
         && matches!(outcome, blyte_agent::run::Outcome::Verified)
