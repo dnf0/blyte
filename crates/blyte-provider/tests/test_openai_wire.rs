@@ -210,6 +210,115 @@ fn user_parts_wire_shape() {
     );
 }
 
+fn openrouter_provider(model: &str) -> OpenAi {
+    let _g = ENV_LOCK.lock().unwrap();
+    clear_env();
+    std::env::set_var("OPENROUTER_API_KEY", "test-key-not-real");
+    let p = OpenAi::openrouter_from_env().unwrap().with_model(model);
+    clear_env();
+    p
+}
+
+#[test]
+fn openrouter_claude_attaches_cache_control_breakpoints() {
+    let req = Request {
+        system: "you are helpful".into(),
+        messages: vec![
+            Message::User("first".into()),
+            Message::ToolCall {
+                id: "c1".into(),
+                name: "read".into(),
+                arguments: json!({"path": "a.rs"}),
+                signature: None,
+            },
+            Message::ToolCall {
+                id: "c2".into(),
+                name: "bash".into(),
+                arguments: json!({"command": "ls"}),
+                signature: None,
+            },
+            Message::ToolResult {
+                id: "c1".into(),
+                name: "read".into(),
+                content: "A".into(),
+                is_error: false,
+            },
+            Message::ToolResult {
+                id: "c2".into(),
+                name: "bash".into(),
+                content: "B".into(),
+                is_error: false,
+            },
+        ],
+        tools: vec![
+            ToolSpec {
+                name: "read".into(),
+                description: "Read".into(),
+                parameters: json!({"type": "object"}),
+            },
+            ToolSpec {
+                name: "bash".into(),
+                description: "Bash".into(),
+                parameters: json!({"type": "object"}),
+            },
+        ],
+        max_output_tokens: None,
+        timeout: None,
+    };
+
+    let b = openrouter_provider("anthropic/claude-sonnet-4").body(&req);
+    assert_eq!(
+        b["messages"][0],
+        json!({
+            "role": "system",
+            "content": [{
+                "type": "text",
+                "text": "you are helpful",
+                "cache_control": {"type": "ephemeral"},
+            }],
+        })
+    );
+    assert_eq!(
+        b["messages"][1]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+    assert!(b["messages"][3]["content"].is_string());
+    assert_eq!(
+        b["messages"][4]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+    assert!(b["tools"][0].get("cache_control").is_none());
+    assert_eq!(b["tools"][1]["cache_control"]["type"], "ephemeral");
+    assert_eq!(b.to_string().matches("\"cache_control\"").count(), 4, "{b}");
+}
+
+#[test]
+fn non_anthropic_openai_and_openrouter_do_not_attach_cache_control() {
+    let req = Request {
+        system: "you are helpful".into(),
+        messages: vec![
+            Message::User("first".into()),
+            Message::Assistant("ok".into()),
+            Message::User("second".into()),
+        ],
+        tools: vec![ToolSpec {
+            name: "read".into(),
+            description: "Read".into(),
+            parameters: json!({"type": "object"}),
+        }],
+        max_output_tokens: None,
+        timeout: None,
+    };
+
+    let direct = provider().body(&req);
+    assert_eq!(direct["messages"][0]["content"], "you are helpful");
+    assert_eq!(direct.to_string().matches("\"cache_control\"").count(), 0);
+
+    let or_gpt = openrouter_provider("openai/gpt-5.5").body(&req);
+    assert_eq!(or_gpt["messages"][0]["content"], "you are helpful");
+    assert_eq!(or_gpt.to_string().matches("\"cache_control\"").count(), 0);
+}
+
 #[test]
 fn parse_models_list_filters_zero_context_length_to_none() {
     let payload = json!({

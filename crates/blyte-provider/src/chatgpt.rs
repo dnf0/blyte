@@ -276,24 +276,67 @@ impl ChatGpt {
         body
     }
 
-    /// Parses an SSE text payload into a normalised [`Response`].
-    pub fn parse_sse(text: &str) -> Result<Response, ProviderError> {
+    /// Parses an SSE response stream line-by-line into a normalised [`Response`], enforcing
+    /// stream cap deadlines and skipping JSON deserialization for ignored delta events.
+    pub fn parse_sse_reader<R: std::io::Read>(
+        reader: R,
+        idle: std::time::Duration,
+        cap: std::time::Duration,
+        deadline: std::time::Instant,
+    ) -> Result<Response, ProviderError> {
+        use std::io::BufRead;
+
+        let mut buf = std::io::BufReader::new(reader);
+        let mut line = String::new();
         let mut tool_calls = Vec::new();
         let mut response_text = String::new();
         let mut usage = Usage::default();
         let mut finish_reason = None;
-        let mut is_error_event = false;
+        let mut current_event: Option<String> = None;
 
-        for line in text.lines() {
+        loop {
+            if std::time::Instant::now() >= deadline {
+                return Err(ProviderError::Transport(format!(
+                    "timed out: stream exceeded {cap:?}"
+                )));
+            }
+            line.clear();
+            let n = match buf.read_line(&mut line) {
+                Ok(n) => n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(ProviderError::Transport(format!(
+                            "timed out: stream exceeded {cap:?}"
+                        )));
+                    }
+                    return Err(ProviderError::Transport(format!(
+                        "timed out: stream idle for {idle:?}"
+                    )));
+                }
+                Err(e) => {
+                    return Err(ProviderError::Transport(format!("stream read error: {e}")));
+                }
+            };
+            if n == 0 {
+                break;
+            }
+
             let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with(':') {
+            if trimmed.is_empty() {
+                current_event = None;
+                continue;
+            }
+            if trimmed.starts_with(':') {
                 continue;
             }
 
             if let Some(ev) = trimmed.strip_prefix("event:") {
-                if ev.trim() == "error" {
-                    is_error_event = true;
-                }
+                current_event = Some(ev.trim().to_string());
                 continue;
             }
 
@@ -303,10 +346,14 @@ impl ChatGpt {
                     continue;
                 }
 
+                if !should_parse_sse_event(current_event.as_deref()) {
+                    continue;
+                }
+
                 let v: Value = serde_json::from_str(data)
                     .map_err(|e| ProviderError::Parse(format!("failed to parse SSE data: {e}")))?;
 
-                if is_error_event {
+                if current_event.as_deref() == Some("error") {
                     let msg = v
                         .get("message")
                         .and_then(|m| m.as_str())
@@ -436,33 +483,69 @@ impl ChatGpt {
             finish_reason,
         })
     }
+
+    /// Parses an SSE text payload into a normalised [`Response`].
+    pub fn parse_sse(text: &str) -> Result<Response, ProviderError> {
+        let cap = std::time::Duration::from_secs(3600);
+        let deadline = std::time::Instant::now() + cap;
+        Self::parse_sse_reader(std::io::Cursor::new(text.as_bytes()), cap, cap, deadline)
+    }
+}
+
+fn should_parse_sse_event(event_name: Option<&str>) -> bool {
+    match event_name {
+        None => true,
+        Some(ev) if ev.ends_with(".delta") => false,
+        Some(
+            "response.created"
+            | "response.in_progress"
+            | "response.output_item.added"
+            | "response.content_part.added"
+            | "response.content_part.done"
+            | "response.output_text.done"
+            | "response.function_call_arguments.done"
+            | "response.reasoning_summary_part.added"
+            | "response.reasoning_summary_part.done"
+            | "response.reasoning_summary_text.done",
+        ) => false,
+        Some(_) => true,
+    }
 }
 
 impl Provider for ChatGpt {
     /// Executes a synchronous streaming Responses API request and aggregates the SSE body.
     fn complete(&self, req: &Request) -> Result<Response, ProviderError> {
         let url = format!("{}/responses", self.base_url);
-        let agent = crate::http_client_for(req.timeout);
+        let agent = crate::streaming_http_client();
+        let base_idle = std::time::Duration::from_secs(crate::model_idle_timeout_secs());
+        let base_cap = std::time::Duration::from_secs(crate::model_stream_cap_secs());
+        let idle = req.timeout.map_or(base_idle, |t| base_idle.min(t));
+        let cap = req.timeout.map_or(base_cap, |t| base_cap.min(t));
         let started = std::time::Instant::now();
+        let deadline = started
+            .checked_add(cap)
+            .unwrap_or_else(|| started + std::time::Duration::from_secs(365 * 24 * 3600));
         let user_agent = format!("blyte/{}", env!("CARGO_PKG_VERSION"));
 
-        let resp = agent
+        let mut req_builder = agent
             .post(&url)
             .set("Authorization", &format!("Bearer {}", self.access_token))
             .set("ChatGPT-Account-ID", &self.account_id)
             .set("Accept", "text/event-stream")
             .set("Content-Type", "application/json")
             .set("originator", "blyte")
-            .set("User-Agent", &user_agent)
-            .send_json(self.body(req));
+            .set("User-Agent", &user_agent);
+        if let Some(t) = req.timeout {
+            let capped = base_cap.min(t);
+            if capped < base_idle {
+                req_builder = req_builder.timeout(capped);
+            }
+        }
+        let resp = req_builder.send_json(self.body(req));
 
         match resp {
-            Ok(r) => {
-                let text = r
-                    .into_string()
-                    .map_err(|e| crate::body_read_error(e, req.timeout, started))?;
-                Self::parse_sse(&text)
-            }
+            Ok(r) => Self::parse_sse_reader(r.into_reader(), idle, cap, deadline)
+                .map_err(|e| crate::with_request_timeout_message(e, req.timeout, started)),
             Err(ureq::Error::Status(status, r)) => Err(ProviderError::Api {
                 status,
                 body: r.into_string().unwrap_or_default(),

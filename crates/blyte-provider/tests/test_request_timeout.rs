@@ -712,3 +712,93 @@ fn vertex_fresh_connection_stalling_before_headers_times_out() {
         "expected Vertex Authorization Bearer header on request"
     );
 }
+
+#[test]
+fn timed_requests_reuse_pooled_tcp_connection_and_enforce_timeout() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_bg = Arc::clone(&accepted);
+
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            accepted_bg.fetch_add(1, Ordering::SeqCst);
+            let mut req_idx = 0usize;
+            loop {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                let mut eof = false;
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(0) | Err(_) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(_) => head.push(byte[0]),
+                    }
+                }
+                if eof {
+                    break;
+                }
+                let head_str = String::from_utf8_lossy(&head);
+                let content_len = head_str
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let mut body_buf = vec![0u8; content_len];
+                if content_len > 0 && stream.read_exact(&mut body_buf).is_err() {
+                    break;
+                }
+                req_idx += 1;
+                if req_idx <= 2 {
+                    let body = r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    if stream.write_all(resp.as_bytes()).is_err() {
+                        break;
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_secs(10));
+                    break;
+                }
+            }
+        }
+    });
+
+    let p = OpenAi::new("k")
+        .with_base_url(format!("http://{addr}"))
+        .with_model("m");
+    let r1 = p
+        .complete(&req_with_timeout(Duration::from_secs(5)))
+        .unwrap();
+    let r2 = p
+        .complete(&req_with_timeout(Duration::from_secs(5)))
+        .unwrap();
+    assert_eq!(r1.text, "ok");
+    assert_eq!(r2.text, "ok");
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "timed requests should reuse the pooled keep-alive TCP connection"
+    );
+
+    let err = p
+        .complete(&req_with_timeout(Duration::from_millis(200)))
+        .expect_err("slow third timed request should time out");
+    assert!(err.is_timeout(), "expected timeout error, got {err:?}");
+    assert!(
+        err.to_string().contains("request's time limit"),
+        "expected request timeout message, got {err}"
+    );
+}

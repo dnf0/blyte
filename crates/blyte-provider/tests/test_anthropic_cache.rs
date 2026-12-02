@@ -54,10 +54,73 @@ fn the_newest_message_block_is_a_cache_breakpoint() {
         },
     ]));
     let msgs = b["messages"].as_array().unwrap();
+    let first = msgs[0]["content"].as_array().unwrap();
     let last = msgs.last().unwrap()["content"].as_array().unwrap();
+    assert_eq!(first.last().unwrap()["cache_control"]["type"], EPHEMERAL);
     assert_eq!(last.last().unwrap()["cache_control"]["type"], EPHEMERAL);
-    // Exactly two breakpoints in the whole body: the last tool and the newest block.
+    assert_eq!(b["system"][0]["cache_control"]["type"], EPHEMERAL);
+    assert_eq!(b.to_string().matches("\"cache_control\"").count(), 4, "{b}");
+}
+
+#[test]
+fn system_prompt_is_cached_as_content_block_array() {
+    let b = anthropic().body(&Request {
+        system: "sys prompt".into(),
+        messages: vec![Message::User("hi".into())],
+        tools: vec![],
+        max_output_tokens: None,
+        timeout: None,
+    });
+    assert_eq!(
+        b["system"],
+        json!([{
+            "type": "text",
+            "text": "sys prompt",
+            "cache_control": {"type": "ephemeral"},
+        }])
+    );
     assert_eq!(b.to_string().matches("\"cache_control\"").count(), 2, "{b}");
+}
+
+#[test]
+fn rolling_breakpoints_stay_within_four_limit_for_large_tool_turns() {
+    let mut messages = vec![Message::User("start".into())];
+    for i in 0..25 {
+        messages.push(Message::ToolCall {
+            id: format!("t{i}"),
+            name: "read".into(),
+            arguments: json!({"path": format!("f{i}")}),
+            signature: None,
+        });
+    }
+    for i in 0..25 {
+        messages.push(Message::ToolResult {
+            id: format!("t{i}"),
+            name: "read".into(),
+            content: format!("content-{i}"),
+            is_error: false,
+        });
+    }
+    messages.push(Message::Assistant("analyzed".into()));
+    messages.push(Message::User("next step".into()));
+
+    let b = anthropic().body(&req(messages));
+    let msgs = b["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 5);
+    assert!(msgs[0]["content"][0].get("cache_control").is_none());
+    let prior_turn = msgs[2]["content"].as_array().unwrap();
+    assert_eq!(
+        prior_turn.last().unwrap()["cache_control"]["type"],
+        EPHEMERAL
+    );
+    let newest_turn = msgs[4]["content"].as_array().unwrap();
+    assert_eq!(
+        newest_turn.last().unwrap()["cache_control"]["type"],
+        EPHEMERAL
+    );
+    assert_eq!(b["system"][0]["cache_control"]["type"], EPHEMERAL);
+    assert_eq!(b["tools"][1]["cache_control"]["type"], EPHEMERAL);
+    assert_eq!(b.to_string().matches("\"cache_control\"").count(), 4, "{b}");
 }
 
 #[test]

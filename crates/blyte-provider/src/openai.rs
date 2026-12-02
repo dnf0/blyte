@@ -138,15 +138,36 @@ impl OpenAi {
         self.api_key.as_deref()
     }
 
+    fn uses_openrouter_anthropic_cache(&self) -> bool {
+        if self.prefix != "openrouter" {
+            return false;
+        }
+        let lower = self.model.to_ascii_lowercase();
+        lower.starts_with("anthropic/") || lower.contains("claude")
+    }
+
     /// Serializes a normalised [`Request`] into an OpenAI Chat Completions JSON body.
     pub fn body(&self, req: &Request) -> Value {
+        let openrouter_anthropic_cache = self.uses_openrouter_anthropic_cache();
         let mut messages: Vec<Value> = Vec::new();
+        let has_system = !req.system.trim().is_empty();
 
-        if !req.system.trim().is_empty() {
-            messages.push(json!({
-                "role": "system",
-                "content": req.system,
-            }));
+        if has_system {
+            if openrouter_anthropic_cache {
+                messages.push(json!({
+                    "role": "system",
+                    "content": [{
+                        "type": "text",
+                        "text": req.system,
+                        "cache_control": {"type": "ephemeral"},
+                    }],
+                }));
+            } else {
+                messages.push(json!({
+                    "role": "system",
+                    "content": req.system,
+                }));
+            }
         }
 
         let mut iter = req.messages.iter().peekable();
@@ -241,13 +262,18 @@ impl OpenAi {
             }
         }
 
+        if openrouter_anthropic_cache {
+            let convo_start = usize::from(has_system);
+            apply_openrouter_message_cache(&mut messages[convo_start..]);
+        }
+
         let mut body = json!({
             "model": self.model,
             "messages": messages,
         });
 
         if !req.tools.is_empty() {
-            let tools_json: Vec<Value> = req
+            let mut tools_json: Vec<Value> = req
                 .tools
                 .iter()
                 .map(|t| {
@@ -261,6 +287,11 @@ impl OpenAi {
                     })
                 })
                 .collect();
+            if openrouter_anthropic_cache {
+                if let Some(last_tool) = tools_json.last_mut() {
+                    last_tool["cache_control"] = json!({"type": "ephemeral"});
+                }
+            }
             body["tools"] = json!(tools_json);
         }
 
@@ -418,13 +449,89 @@ impl OpenAi {
     }
 }
 
+fn is_openrouter_message_cacheable(msg: &Value) -> bool {
+    match msg.get("content") {
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(parts)) => !parts.is_empty(),
+        _ => false,
+    }
+}
+
+fn mark_openrouter_message_cache(msg: &mut Value) -> bool {
+    match msg.get_mut("content") {
+        Some(Value::String(s)) if !s.is_empty() => {
+            let text = std::mem::take(s);
+            msg["content"] = json!([{
+                "type": "text",
+                "text": text,
+                "cache_control": {"type": "ephemeral"},
+            }]);
+            true
+        }
+        Some(Value::Array(parts)) if !parts.is_empty() => {
+            let idx = parts
+                .iter()
+                .rposition(|part| {
+                    part.get("type").and_then(|t| t.as_str()) != Some("text")
+                        || part
+                            .get("text")
+                            .and_then(|t| t.as_str())
+                            .is_some_and(|s| !s.is_empty())
+                })
+                .unwrap_or(parts.len() - 1);
+            parts[idx]["cache_control"] = json!({"type": "ephemeral"});
+            true
+        }
+        _ => false,
+    }
+}
+
+fn is_user_or_tool_role(msg: &Value) -> bool {
+    matches!(
+        msg.get("role").and_then(|r| r.as_str()),
+        Some("user") | Some("tool")
+    )
+}
+
+fn apply_openrouter_message_cache(convo: &mut [Value]) {
+    let Some(last_idx) = convo.iter().rposition(is_openrouter_message_cacheable) else {
+        return;
+    };
+    mark_openrouter_message_cache(&mut convo[last_idx]);
+
+    let last_is_user_side = is_user_or_tool_role(&convo[last_idx]);
+    let mut idx = last_idx;
+    while idx > 0 && is_user_or_tool_role(&convo[idx - 1]) == last_is_user_side {
+        idx -= 1;
+    }
+    if idx == 0 {
+        return;
+    }
+    let opposite_side = !last_is_user_side;
+    while idx > 0 && is_user_or_tool_role(&convo[idx - 1]) == opposite_side {
+        idx -= 1;
+    }
+    if idx == 0 {
+        return;
+    }
+    if let Some(prev_idx) = convo[..idx]
+        .iter()
+        .rposition(is_openrouter_message_cacheable)
+    {
+        mark_openrouter_message_cache(&mut convo[prev_idx]);
+    }
+}
+
 impl Provider for OpenAi {
     /// Executes a synchronous completion request to `{base}/chat/completions`.
     fn complete(&self, req: &Request) -> Result<Response, ProviderError> {
         let url = format!("{}/chat/completions", self.base_url);
-        let agent = crate::http_client_for(req.timeout);
+        let agent = crate::http_client();
         let started = std::time::Instant::now();
-        let mut req_builder = agent.post(&url).set("content-type", "application/json");
+        let mut req_builder = crate::apply_request_timeout(
+            agent.post(&url).set("content-type", "application/json"),
+            req.timeout,
+        );
 
         if let Some(ref key) = self.api_key {
             req_builder = req_builder.set("Authorization", &format!("Bearer {key}"));
@@ -458,9 +565,16 @@ impl Provider for OpenAi {
 
     /// Discovers available models by querying `GET /models`.
     fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        self.list_models_with_timeout(crate::DISCOVERY_TIMEOUT)
+    }
+
+    fn list_models_with_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<ModelInfo>, ProviderError> {
         let url = format!("{}/models", self.base_url);
         let agent = crate::http_client();
-        let mut req_builder = agent.get(&url);
+        let mut req_builder = agent.get(&url).timeout(timeout);
 
         if let Some(ref key) = self.api_key {
             req_builder = req_builder.set("Authorization", &format!("Bearer {key}"));
