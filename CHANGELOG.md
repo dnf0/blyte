@@ -1,3 +1,9 @@
+## v0.87.0 (2026-12-02)
+
+### Feat
+
+- **mcp**: support pre-registered OAuth clients and fix MCP tool execution consistency (#510)
+
 ## v0.86.1 (2026-12-01)
 
 ### Fix
