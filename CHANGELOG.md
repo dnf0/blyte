@@ -1,3 +1,10 @@
+## v0.90.2 (2026-12-02)
+
+### Fix
+
+- **gemini**: send tool schemas as parametersJsonSchema (#509)
+- **land**: delete the checkout's own branch after merging (#525)
+
 ## v0.90.1 (2026-12-02)
 
 ### Fix
