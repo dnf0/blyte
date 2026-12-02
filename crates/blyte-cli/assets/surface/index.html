@@ -4298,6 +4298,8 @@
     let openReportKey = null;
     let lastReportReaderKey = null;
     let reportReaderError = "";
+    const optimisticMarkReadKeys = new Map();
+    let markReadHeaderError = "";
     const attachedReports = [];
     const pendingAttachments = [];
     const pendingPastes = new Map();
@@ -5007,6 +5009,7 @@
     }
 
     function isUndecided(run) {
+      if (optimisticMarkReadKeys.has(run.key)) return false;
       return run.verdict === null && !(run.combined && run.card === "clean" && run.hold === null);
     }
 
@@ -10216,6 +10219,13 @@
         runsError = "";
         setQueueError("");
         liveRuns = data;
+        if (!runsRefetchNeeded) {
+          for (const [k, status] of optimisticMarkReadKeys.entries()) {
+            if (status === "settled") {
+              optimisticMarkReadKeys.delete(k);
+            }
+          }
+        }
         allGroups = computeGroups();
         if (focusedGroup !== null && !allGroups.includes(focusedGroup)) {
           focusedGroup = null;
@@ -10374,6 +10384,15 @@
       }
     }
 
+    function clearMarkReadHeaderError() {
+      if (!markReadHeaderError) return;
+      const el = typeof document !== "undefined" ? document.getElementById("header-error") : null;
+      if (el && el.textContent === markReadHeaderError) {
+        setHeaderError("");
+      }
+      markReadHeaderError = "";
+    }
+
     async function postDecision(runKey, action, note, shouldRefresh) {
       const run = findRunByKey(runKey);
       if (!run) {
@@ -10395,6 +10414,44 @@
         renderAll(true);
         return false;
       }
+      const isOptimisticMarkRead = action === "mark_read";
+      if (isOptimisticMarkRead) {
+        if (optimisticMarkReadKeys.get(runKey) === "pending") {
+          return false;
+        }
+        optimisticMarkReadKeys.set(runKey, "pending");
+        pendingNoteAction.delete(runKey);
+        noteDrafts.delete(runKey);
+        noteErrors.delete(runKey);
+        cardErrors.delete(runKey);
+        clearMarkReadHeaderError();
+        allGroups = computeGroups();
+        if (focusedGroup !== null && !allGroups.includes(focusedGroup)) {
+          focusedGroup = null;
+        }
+        if (openReportKey === runKey) {
+          closeReport();
+        } else {
+          renderAll(true);
+        }
+      }
+      const failDecision = async (errMsg) => {
+        if (isOptimisticMarkRead) {
+          optimisticMarkReadKeys.delete(runKey);
+          allGroups = computeGroups();
+          markReadHeaderError = errMsg;
+          setHeaderError(errMsg);
+        }
+        cardErrors.set(runKey, errMsg);
+        if (openReportKey === runKey) {
+          reportReaderError = errMsg;
+        }
+        renderAll(true);
+        if (isOptimisticMarkRead && shouldRefresh) {
+          await fetchRuns();
+        }
+        return false;
+      };
       const url = "/api/runs/" + encodeURIComponent(run.id) + "/decision";
       const res = await fetchWithRetry(url, {
         method: "POST",
@@ -10403,29 +10460,18 @@
       });
       if (!res.ok) {
         const errMsg = await parseErrorPayload(res, url);
-        cardErrors.set(runKey, errMsg);
-        if (openReportKey === runKey) {
-          reportReaderError = errMsg;
-        }
-        renderAll(true);
-        return false;
+        return await failDecision(errMsg);
       }
       let data;
       try {
         data = await res.json();
       } catch (err) {
         const msg = url + " returned invalid JSON: " + (err && err.message ? err.message : String(err));
-        cardErrors.set(runKey, msg);
-        if (openReportKey === runKey) reportReaderError = msg;
-        renderAll(true);
-        return false;
+        return await failDecision(msg);
       }
       const validationErr = validateDecisionResponse(data);
       if (validationErr) {
-        cardErrors.set(runKey, validationErr);
-        if (openReportKey === runKey) reportReaderError = validationErr;
-        renderAll(true);
-        return false;
+        return await failDecision(validationErr);
       }
       pendingNoteAction.delete(runKey);
       noteDrafts.delete(runKey);
@@ -10434,7 +10480,22 @@
       if (openReportKey === runKey) {
         reportReaderError = "";
       }
-      if (shouldRefresh) {
+      if (isOptimisticMarkRead) {
+        clearMarkReadHeaderError();
+        const currentRun = findRunByKey(runKey);
+        if (currentRun) {
+          currentRun.verdict = "accepted";
+        }
+        if (shouldRefresh) {
+          optimisticMarkReadKeys.set(runKey, "settled");
+          await fetchRuns();
+          if (!runsFetchInFlight && !runsRefetchNeeded) {
+            optimisticMarkReadKeys.delete(runKey);
+          }
+        } else {
+          optimisticMarkReadKeys.delete(runKey);
+        }
+      } else if (shouldRefresh) {
         await fetchRuns();
       }
       return true;
