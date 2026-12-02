@@ -556,6 +556,8 @@ Every MCP server has an `approval` policy controlling how the conversation model
 | `auto` | All tools exposed by the server run without per-call approval. |
 | `ask` | Every tool call on the server requires explicit approval. |
 
+When connected MCP servers expose a large tool catalog (more than 10 tools or more than 16 KB of serialized tool schemas), Blyte automatically switches to deferred schema loading: instead of sending every MCP tool's full JSON schema on every turn, the conversation model sees a compact `mcp_load_tools` catalog tool and activates full schemas on demand (up to 16 active tools with LRU eviction).
+
 ### Web surface Integrations panel
 
 Running surfaces expose an **Integrations** button in the top bar displaying the number of connected MCP servers (and an attention dot when an enabled integration needs OAuth, is untrusted, or has an error). Clicking **Integrations** opens a drawer where you can:
