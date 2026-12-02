@@ -1,3 +1,9 @@
+## v0.92.0 (2026-12-02)
+
+### Feat
+
+- **surface**: show most recent activity at the top of the activity feed (#533)
+
 ## v0.91.1 (2026-12-02)
 
 ### Fix
