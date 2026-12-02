@@ -850,6 +850,8 @@ pub trait PromptRunner: Send + 'static {
 
     fn set_pending_user_parts(&mut self, _parts: Vec<blyte_provider::UserPart>) {}
 
+    fn set_cancel_flag(&mut self, _cancel: Arc<std::sync::atomic::AtomicBool>) {}
+
     fn record_shell_command(&mut self, _record: &ShellCommandRecord<'_>) -> Result<(), String> {
         Ok(())
     }
@@ -860,6 +862,7 @@ pub struct AgentRunner {
     approver: Arc<dyn blyte_agent::approval::Approver>,
     conversation_store: Option<crate::conversation_store::ConversationStore>,
     mcp: Option<Arc<crate::mcp::McpManager>>,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl AgentRunner {
@@ -889,6 +892,7 @@ impl AgentRunner {
             approver,
             conversation_store,
             mcp: None,
+            cancel: None,
         })
     }
 
@@ -922,6 +926,10 @@ impl AgentRunner {
 impl PromptRunner for AgentRunner {
     fn set_pending_user_parts(&mut self, parts: Vec<blyte_provider::UserPart>) {
         self.repl.state.runtime.pending_user_parts = parts;
+    }
+
+    fn set_cancel_flag(&mut self, cancel: Arc<std::sync::atomic::AtomicBool>) {
+        self.cancel = Some(cancel);
     }
 
     fn run(
@@ -1010,10 +1018,11 @@ impl PromptRunner for AgentRunner {
             blyte_agent::tools::set_mcp_tools(Some(mcp.tool_access(Some(self.approver.clone()))));
             McpToolsGuard { prev }
         });
-        let run_result = crate::task_runner::run_task_with_approver(
+        let run_result = crate::task_runner::run_task_with_approver_and_cancel(
             &task_config,
             &mut self.repl.state,
             Some(self.approver.clone()),
+            self.cancel.clone(),
             &on_event,
         );
         let prompt_result = match run_result {
@@ -1342,6 +1351,7 @@ struct SessionState {
     model: String,
     effort: Option<String>,
     busy: bool,
+    current_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     reloading: bool,
     closed: bool,
     approvals: HashMap<String, ApprovalRecord>,
@@ -1414,6 +1424,23 @@ impl SessionState {
     fn next_request_id(&mut self) -> String {
         self.request_seq += 1;
         format!("{}-{}", self.session_prefix, self.request_seq)
+    }
+
+    fn cancel_active_turn(&mut self) -> (bool, bool) {
+        if let Some(cancel) = &self.current_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let denied = self.deny_all_pending();
+        let sync_needed = if denied
+            && !self.has_pending_approval()
+            && self.surface_state == SurfaceState::Approval
+        {
+            self.surface_state = SurfaceState::Working;
+            true
+        } else {
+            false
+        };
+        (denied, sync_needed)
     }
 
     fn effective_model(&self) -> String {
@@ -1500,6 +1527,7 @@ impl Shared {
                 model,
                 effort,
                 busy: false,
+                current_cancel: None,
                 reloading: false,
                 closed: false,
                 approvals: HashMap::new(),
@@ -1563,6 +1591,7 @@ impl Shared {
             model,
             effort,
             busy: false,
+            current_cancel: None,
             reloading: false,
             closed: false,
             approvals: HashMap::new(),
@@ -1859,17 +1888,7 @@ impl Session {
     pub fn stop_run(&self) {
         let (denied, sync_needed) = {
             let mut state = self.guard.shared.lock_state();
-            let denied = state.deny_all_pending();
-            let sync_needed = if denied
-                && !state.has_pending_approval()
-                && state.surface_state == SurfaceState::Approval
-            {
-                state.surface_state = SurfaceState::Working;
-                true
-            } else {
-                false
-            };
-            (denied, sync_needed)
+            state.cancel_active_turn()
         };
         if sync_needed {
             sync_activity_hook(&self.guard.shared);
@@ -1917,30 +1936,57 @@ impl Session {
         file_attachments: Vec<QueuedAttachment>,
         pastes: Vec<Paste>,
     ) -> Result<u64, String> {
+        self.submit_with_attachments_and_interrupt(text, reports, file_attachments, pastes, false)
+    }
+
+    pub fn submit_with_attachments_and_interrupt(
+        &self,
+        text: &str,
+        reports: Vec<Attachment>,
+        file_attachments: Vec<QueuedAttachment>,
+        pastes: Vec<Paste>,
+        interrupt: bool,
+    ) -> Result<u64, String> {
         if text.trim().is_empty() && file_attachments.is_empty() {
             return Err("a message needs text".to_string());
         }
         validate_and_expand_pastes(text, &pastes)?;
         let report_ids = reports.iter().map(|a| a.run.clone()).collect();
         let metas = file_attachments.iter().map(|a| a.meta.clone()).collect();
-        let mut state = self.guard.shared.lock_state();
-        let queued = state.busy || !state.queue.is_empty();
-        let seq = state.push_entry(EntryBody::UserMessage {
-            text: text.to_string(),
-            reports: report_ids,
-            queued,
-            attachments: metas,
-            pastes: pastes.clone(),
-        });
-        let request_id = state.next_request_id();
-        state.queue.push_back(QueuedMessage {
-            request_id,
-            prompt: text.to_string(),
-            reports,
-            attachments: file_attachments,
-            pastes,
-            peer: None,
-        });
+        let (seq, denied, sync_needed) = {
+            let mut state = self.guard.shared.lock_state();
+            let queued = state.busy || !state.queue.is_empty();
+            let seq = state.push_entry(EntryBody::UserMessage {
+                text: text.to_string(),
+                reports: report_ids,
+                queued,
+                attachments: metas,
+                pastes: pastes.clone(),
+            });
+            let request_id = state.next_request_id();
+            let item = QueuedMessage {
+                request_id,
+                prompt: text.to_string(),
+                reports,
+                attachments: file_attachments,
+                pastes,
+                peer: None,
+            };
+            let (denied, sync_needed) = if interrupt && state.busy {
+                state.queue.push_front(item);
+                state.cancel_active_turn()
+            } else {
+                state.queue.push_back(item);
+                (false, false)
+            };
+            (seq, denied, sync_needed)
+        };
+        if sync_needed {
+            sync_activity_hook(&self.guard.shared);
+        }
+        if denied {
+            self.guard.shared.approval_cv.notify_all();
+        }
         self.guard.shared.work_cv.notify_one();
         self.guard.shared.log_cv.notify_all();
         Ok(seq)
@@ -2286,6 +2332,7 @@ enum WorkerJob {
         msg: QueuedMessage,
         effective_model: String,
         started: Instant,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
     },
     Shell {
         req: PendingShellRequest,
@@ -2309,13 +2356,16 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                     };
                 }
                 if let Some(msg) = state.take_next_runnable() {
+                    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     state.busy = true;
+                    state.current_cancel = Some(Arc::clone(&cancel));
                     state.surface_state = SurfaceState::Working;
                     let effective_model = state.effective_model();
                     break WorkerJob::Message {
                         msg,
                         effective_model,
                         started: Instant::now(),
+                        cancel,
                     };
                 }
                 state = shared
@@ -2325,7 +2375,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
             }
         };
 
-        let (msg, effective_model, started) = match job {
+        let (msg, effective_model, started, cancel) = match job {
             WorkerJob::Shell {
                 req,
                 effective_model,
@@ -2415,7 +2465,8 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                 msg,
                 effective_model,
                 started,
-            } => (msg, effective_model, started),
+                cancel,
+            } => (msg, effective_model, started, cancel),
         };
 
         let prepared = prepare_queued_message(&msg);
@@ -2473,6 +2524,10 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
         let outcome = match prepared {
             Ok((model_prompt, image_parts)) => catch_unwind(AssertUnwindSafe(|| {
                 let _req_guard = RequestGuard::enter(msg.request_id, msg.peer);
+                runner.set_cancel_flag(Arc::clone(&cancel));
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Ok(());
+                }
                 runner.set_pending_user_parts(image_parts);
                 runner.run_with_first_output(
                     &model_prompt,
@@ -2529,6 +2584,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                 seconds,
                 first_output_seconds,
             });
+            state.current_cancel = None;
             state.busy = false;
         }
         shared.log_cv.notify_all();

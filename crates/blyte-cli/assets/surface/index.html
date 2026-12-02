@@ -8209,8 +8209,13 @@
 
     function handleComposerKeydown(e) {
       if (e.key !== "Enter") return;
-      if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.isComposing || e.keyCode === 229) return;
+      if (e.ctrlKey && !e.shiftKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        submitMessage({ interrupt: true });
+        return;
+      }
+      if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
       e.preventDefault();
       const form = document.getElementById("conversation-form");
       if (!form) {
@@ -12168,7 +12173,8 @@
       markApprovalCardAnswered(threadEl, id, answer);
     }
 
-    async function submitMessage() {
+    async function submitMessage(options) {
+      const interrupt = Boolean(options && options.interrupt);
       if (!surfaceToken) {
         setComposerError(MISSING_TOKEN_MSG);
         return;
@@ -12222,12 +12228,16 @@
       const reports = attachedReports.map(r => r.id);
       const attachments = pendingAttachments.map(a => a.id);
       const pastes = Array.from(pendingPastes.values()).map(p => ({ n: p.n, text: p.text }));
+      const payload = { text, reports, attachments, pastes };
+      if (interrupt) {
+        payload.interrupt = true;
+      }
       sendBtn.disabled = true;
       try {
         const res = await fetchWithRetry("/api/session/messages", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text, reports, attachments, pastes })
+          body: JSON.stringify(payload)
         });
         if (!res.ok) {
           const errMsg = await parseErrorPayload(res, "/api/session/messages");
