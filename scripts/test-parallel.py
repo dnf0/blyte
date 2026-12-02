@@ -22,8 +22,15 @@ class ScriptError(Exception):
     pass
 
 
-DEFAULT_JOBS = 4
+MAX_DEFAULT_JOBS = 8
 DEFAULT_TIMEOUT = 1200
+
+
+def default_jobs(cpu_count: int | None = None) -> int:
+    count = os.cpu_count() if cpu_count is None else cpu_count
+    if count is None:
+        return 4
+    return max(1, min(count, MAX_DEFAULT_JOBS))
 
 
 def load_cargo_env(root: Path) -> dict[str, str]:
@@ -75,34 +82,29 @@ def load_executables_from(path_str: str) -> list[tuple[str, str]]:
 def build_and_discover(
     root: Path, cargo_args: list[str]
 ) -> tuple[int, list[tuple[str, str]]]:
-    build_cmd = ["cargo", "test", *cargo_args, "--no-run"]
+    cmd = [
+        "cargo",
+        "test",
+        *cargo_args,
+        "--no-run",
+        "--message-format=json-render-diagnostics",
+    ]
     try:
-        build_proc = subprocess.run(build_cmd, cwd=root, check=False)
-    except OSError as exc:
-        raise ScriptError(f"failed to run {' '.join(build_cmd)}: {exc}") from exc
-    if build_proc.returncode != 0:
-        return build_proc.returncode, []
-
-    json_cmd = ["cargo", "test", *cargo_args, "--no-run", "--message-format=json"]
-    try:
-        json_proc = subprocess.run(
-            json_cmd,
+        proc = subprocess.run(
+            cmd,
             cwd=root,
-            capture_output=True,
+            stdout=subprocess.PIPE,
             text=True,
             check=False,
         )
     except OSError as exc:
-        raise ScriptError(f"failed to run {' '.join(json_cmd)}: {exc}") from exc
-    if json_proc.returncode != 0:
-        if json_proc.stderr:
-            sys.stderr.write(json_proc.stderr)
-            sys.stderr.flush()
-        return json_proc.returncode, []
+        raise ScriptError(f"failed to run {' '.join(cmd)}: {exc}") from exc
+    if proc.returncode != 0:
+        return proc.returncode, []
 
     entries: list[tuple[str, str]] = []
     seen: set[str] = set()
-    for line in json_proc.stdout.splitlines():
+    for line in proc.stdout.splitlines():
         stripped = line.strip()
         if not stripped:
             continue
@@ -139,7 +141,12 @@ def run_one(
     env = dict(os.environ)
     # Tests give the binary a scratch HOME; a state or config directory inherited from the
     # developer's shell would take precedence over it and send test writes to the real one.
-    for name in ("BLYTE_STATE_DIR", "XDG_STATE_HOME", "XDG_CONFIG_HOME"):
+    for name in (
+        "BLYTE_STATE_DIR",
+        "XDG_STATE_HOME",
+        "XDG_CONFIG_HOME",
+        "CARGO_TARGET_DIR",
+    ):
         env.pop(name, None)
     env["CARGO_MANIFEST_DIR"] = manifest_dir
     env.update(cargo_env)
@@ -200,8 +207,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--jobs",
         type=int,
-        default=DEFAULT_JOBS,
-        help="Number of test binaries to run at a time (default: 4).",
+        default=None,
+        help=f"Number of test binaries to run at a time (default: CPU count, capped at {MAX_DEFAULT_JOBS}).",
     )
     parser.add_argument(
         "--timeout",
@@ -224,7 +231,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if args.jobs < 1:
+    jobs = default_jobs() if args.jobs is None else args.jobs
+    if jobs < 1:
         print("error: --jobs must be at least 1", file=sys.stderr)
         return 2
 
@@ -260,7 +268,7 @@ def main(argv: list[str] | None = None) -> int:
     total_start = time.monotonic()
     failed: list[str] = []
 
-    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
         futures = [
             pool.submit(run_one, executable, manifest_dir, cargo_env, args.timeout)
             for executable, manifest_dir in entries
