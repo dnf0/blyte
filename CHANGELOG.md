@@ -1,3 +1,9 @@
+## v0.90.0 (2026-12-02)
+
+### Feat
+
+- **surface**: add ! bash mode for direct shell commands in composer (#523)
+
 ## v0.89.0 (2026-12-02)
 
 ### Feat
