@@ -1696,6 +1696,242 @@ fn a_held_combined_run_stays_in_review() {
 }
 
 #[test]
+fn marking_report_read_closes_immediately_and_reconciles_errors() {
+    let script = format!(
+        r##"{}
+const listenersByEl = new Map();
+function ensureListeners(el) {{
+  if (!listenersByEl.has(el.id)) listenersByEl.set(el.id, new Map());
+  return listenersByEl.get(el.id);
+}}
+const baseGetElementById = global.document.getElementById;
+global.document.getElementById = (id) => {{
+  const el = baseGetElementById(id);
+  if (!el.addEventListener) {{
+    el.addEventListener = (type, fn) => {{
+      const map = ensureListeners(el);
+      if (!map.has(type)) map.set(type, []);
+      map.get(type).push(fn);
+    }};
+  }}
+  return el;
+}};
+global.document.addEventListener = () => {{}};
+global.window = {{
+  addEventListener() {{}},
+  location: {{ origin: "http://127.0.0.1:0", href: "http://127.0.0.1:0/" }},
+}};
+
+function clickMarkReadInReader(runKey) {{
+  const readerEl = document.getElementById("report-reader");
+  const handlers = ensureListeners(readerEl).get("click") || [];
+  assert.ok(handlers.length > 0, "report-reader must have click listener");
+  const fakeTarget = {{
+    closest(sel) {{
+      if (sel === "[data-action][data-run-key]") {{
+        return {{ dataset: {{ action: "mark_read", runKey }} }};
+      }}
+      return null;
+    }},
+  }};
+  for (const h of handlers) {{
+    h({{ target: fakeTarget }});
+  }}
+}}
+
+(async () => {{
+  surfaceToken = "test-token";
+  document.getElementById("header-error").hidden = true;
+  bindEvents();
+
+  let serverRuns = [
+    makeRun("R1", {{
+      research: true,
+      card: "research",
+      group: null,
+      report: "# Findings\nAll checks passed.",
+      verdict: null,
+      hold: null,
+    }}),
+  ];
+
+  let decisionCalls = [];
+  let runsFetchCount = 0;
+  let resolveDecision = null;
+
+  global.fetch = (url, options) => {{
+    if (url === "/api/runs") {{
+      runsFetchCount += 1;
+      const snapshot = JSON.parse(JSON.stringify(serverRuns));
+      return Promise.resolve({{
+        ok: true,
+        status: 200,
+        async json() {{
+          return {{
+            generated_at: 1020 + runsFetchCount,
+            repo: "demo",
+            running: [],
+            runs: snapshot,
+            skipped: [],
+          }};
+        }},
+      }});
+    }}
+    if (url.endsWith("/decision")) {{
+      decisionCalls.push({{ url, options }});
+      return new Promise((resolve) => {{
+        resolveDecision = resolve;
+      }});
+    }}
+    throw new Error("unexpected fetch url: " + url);
+  }};
+
+  await fetchRuns();
+  switchMode("review");
+  assert.strictEqual(document.getElementById("mode-review").textContent, "Review (1)");
+  assert.ok(document.getElementById("queue").innerHTML.includes("Task R1"));
+
+  openReport("R1");
+  assert.strictEqual(openReportKey, "R1");
+  const readerEl = document.getElementById("report-reader");
+  assert.strictEqual(readerEl.hidden, false);
+  assert.ok(readerEl.innerHTML.includes('data-action="mark_read"'), readerEl.innerHTML);
+
+  clickMarkReadInReader("R1");
+
+  assert.strictEqual(openReportKey, null, "report must close synchronously before fetch resolves");
+  assert.strictEqual(readerEl.hidden, true, "report-reader must be hidden immediately");
+  assert.strictEqual(readerEl.innerHTML, "", "report-reader content must be cleared immediately");
+  assert.strictEqual(document.getElementById("map").hidden, false, "map must reappear immediately");
+  assert.strictEqual(document.getElementById("mode-review").textContent, "Review (0)");
+  assert.ok(!document.getElementById("queue").innerHTML.includes("Task R1"));
+  assert.strictEqual(decisionCalls.length, 1, "mark_read request must still be sent");
+  assert.strictEqual(decisionCalls[0].url, "/api/runs/R1/decision");
+  assert.strictEqual(decisionCalls[0].options.method, "POST");
+  assert.deepStrictEqual(JSON.parse(decisionCalls[0].options.body), {{
+    action: "mark_read",
+    note: "",
+  }});
+
+  await fetchRuns();
+  assert.strictEqual(document.getElementById("mode-review").textContent, "Review (0)");
+
+  serverRuns[0].verdict = "accepted";
+  serverRuns[0].verdict_notes = "read";
+  resolveDecision({{
+    ok: true,
+    status: 200,
+    async json() {{
+      return {{
+        seq: 1,
+        decision: {{
+          run: "R1",
+          action: "mark_read",
+          note: null,
+          conversation_message: null,
+        }},
+      }};
+    }},
+  }});
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.strictEqual(openReportKey, null);
+  assert.strictEqual(document.getElementById("mode-review").textContent, "Review (0)");
+  assert.strictEqual(document.getElementById("header-error").hidden, true);
+
+  serverRuns = [
+    makeRun("R2", {{
+      research: true,
+      card: "research",
+      group: null,
+      report: "# Report Two\nNeeds attention.",
+      verdict: null,
+      hold: null,
+    }}),
+  ];
+  await fetchRuns();
+  assert.strictEqual(document.getElementById("mode-review").textContent, "Review (1)");
+
+  openReport("R2");
+  assert.strictEqual(openReportKey, "R2");
+  assert.strictEqual(readerEl.hidden, false);
+
+  const runsFetchesBeforeFail = runsFetchCount;
+  clickMarkReadInReader("R2");
+
+  assert.strictEqual(openReportKey, null);
+  assert.strictEqual(readerEl.hidden, true);
+  assert.strictEqual(document.getElementById("mode-review").textContent, "Review (0)");
+  assert.strictEqual(decisionCalls.length, 2);
+  assert.strictEqual(decisionCalls[1].url, "/api/runs/R2/decision");
+
+  resolveDecision({{
+    ok: false,
+    status: 500,
+    async text() {{
+      return JSON.stringify({{ error: "failed to persist verdict" }});
+    }},
+  }});
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.ok(
+    runsFetchCount > runsFetchesBeforeFail,
+    "failure must reconcile read state via /api/runs"
+  );
+  const headerErr = document.getElementById("header-error");
+  assert.strictEqual(headerErr.hidden, false, "header error indicator must be shown on failure");
+  assert.ok(
+    headerErr.textContent.includes("failed to persist verdict"),
+    headerErr.textContent
+  );
+  assert.strictEqual(
+    document.getElementById("mode-review").textContent,
+    "Review (1)",
+    "failed mark_read must restore unread count"
+  );
+  const queueHtml = document.getElementById("queue").innerHTML;
+  assert.ok(queueHtml.includes("Task R2"), queueHtml);
+  assert.ok(
+    queueHtml.includes("failed to persist verdict"),
+    queueHtml
+  );
+
+  openReport("R2");
+  clickMarkReadInReader("R2");
+  assert.strictEqual(openReportKey, null);
+  assert.strictEqual(headerErr.hidden, true, "retrying mark_read must clear previous mark_read header error");
+  assert.strictEqual(headerErr.textContent, "");
+  serverRuns[0].verdict = "accepted";
+  serverRuns[0].verdict_notes = "read";
+  resolveDecision({{
+    ok: true,
+    status: 200,
+    async json() {{
+      return {{
+        seq: 2,
+        decision: {{
+          run: "R2",
+          action: "mark_read",
+          note: null,
+          conversation_message: null,
+        }},
+      }};
+    }},
+  }});
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(document.getElementById("mode-review").textContent, "Review (0)");
+  assert.strictEqual(headerErr.hidden, true);
+}})().catch(err => {{
+  console.error(err);
+  process.exit(1);
+}});
+"##,
+        review_queue_test_prelude()
+    );
+    run_surface_script(&script);
+}
+
+#[test]
 fn a_runs_payload_without_combined_is_an_error() {
     let script = format!(
         r#"{}
