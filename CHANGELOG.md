@@ -1,3 +1,9 @@
+## v0.90.1 (2026-12-02)
+
+### Fix
+
+- **mcp**: drop additionalProperties from the mcp_load_tools schema (#526)
+
 ## v0.90.0 (2026-12-02)
 
 ### Feat
