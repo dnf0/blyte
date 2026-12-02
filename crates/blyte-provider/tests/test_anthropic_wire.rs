@@ -35,7 +35,14 @@ fn system_instruction_is_placed_in_top_level_system_field() {
         ..Default::default()
     };
     let b = anthropic().body(&req);
-    assert_eq!(b["system"], "You are an assistant.");
+    assert_eq!(
+        b["system"],
+        json!([{
+            "type": "text",
+            "text": "You are an assistant.",
+            "cache_control": {"type": "ephemeral"},
+        }])
+    );
     assert_eq!(
         b["messages"].as_array().unwrap().len(),
         1,

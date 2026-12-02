@@ -181,6 +181,11 @@ pub fn resolve_provider(model: Option<&str>) -> Result<Box<dyn Provider>, Provid
     }
 }
 
+type DiscoveryProbe = (
+    &'static str,
+    Result<Box<dyn Provider + Send>, ProviderError>,
+);
+
 /// Probes all supported providers in the current environment and lists available models.
 ///
 /// Each provider is queried using its environment credentials. Providers with missing keys
@@ -191,33 +196,77 @@ pub fn resolve_provider(model: Option<&str>) -> Result<Box<dyn Provider>, Provid
 /// A vector of tuples containing human-friendly provider labels and either the list of
 /// discovered [`ModelInfo`] records or the error encountered while querying.
 pub fn discover_all_models() -> Vec<(String, Result<Vec<ModelInfo>, ProviderError>)> {
-    // Query each provider adapter sequentially, collecting successful models or failure errors
-    vec![
-        match crate::gemini::Gemini::from_env() {
-            Ok(p) => ("Google Gemini".to_string(), p.list_models()),
-            Err(e) => ("Google Gemini".to_string(), Err(e)),
-        },
-        match crate::anthropic::Anthropic::from_env() {
-            Ok(p) => ("Anthropic Claude".to_string(), p.list_models()),
-            Err(e) => ("Anthropic Claude".to_string(), Err(e)),
-        },
-        match crate::ollama::Ollama::from_env() {
-            Ok(p) => ("Ollama Cloud".to_string(), p.list_models()),
-            Err(e) => ("Ollama Cloud".to_string(), Err(e)),
-        },
-        match crate::openai::OpenAi::openai_from_env() {
-            Ok(p) => ("OpenAI".to_string(), p.list_models()),
-            Err(e) => ("OpenAI".to_string(), Err(e)),
-        },
-        match crate::openai::OpenAi::openrouter_from_env() {
-            Ok(p) => ("OpenRouter".to_string(), p.list_models()),
-            Err(e) => ("OpenRouter".to_string(), Err(e)),
-        },
-        match crate::chatgpt::ChatGpt::from_env() {
-            Ok(p) => ("ChatGPT".to_string(), p.list_models()),
-            Err(e) => ("ChatGPT".to_string(), Err(e)),
-        },
-    ]
+    let probes: Vec<DiscoveryProbe> = vec![
+        (
+            "Google Gemini",
+            crate::gemini::Gemini::from_env().map(|p| Box::new(p) as Box<dyn Provider + Send>),
+        ),
+        (
+            "Anthropic Claude",
+            crate::anthropic::Anthropic::from_env()
+                .map(|p| Box::new(p) as Box<dyn Provider + Send>),
+        ),
+        (
+            "Ollama Cloud",
+            crate::ollama::Ollama::from_env().map(|p| Box::new(p) as Box<dyn Provider + Send>),
+        ),
+        (
+            "OpenAI",
+            crate::openai::OpenAi::openai_from_env()
+                .map(|p| Box::new(p) as Box<dyn Provider + Send>),
+        ),
+        (
+            "OpenRouter",
+            crate::openai::OpenAi::openrouter_from_env()
+                .map(|p| Box::new(p) as Box<dyn Provider + Send>),
+        ),
+        (
+            "ChatGPT",
+            crate::chatgpt::ChatGpt::from_env().map(|p| Box::new(p) as Box<dyn Provider + Send>),
+        ),
+    ];
+    discover_models_concurrently(probes, crate::DISCOVERY_TIMEOUT)
+}
+
+pub(crate) fn discover_models_concurrently(
+    probes: Vec<DiscoveryProbe>,
+    timeout: std::time::Duration,
+) -> Vec<(String, Result<Vec<ModelInfo>, ProviderError>)> {
+    std::thread::scope(|scope| {
+        enum ProbeSlot<'a> {
+            Pending(
+                &'static str,
+                std::thread::ScopedJoinHandle<'a, Result<Vec<ModelInfo>, ProviderError>>,
+            ),
+            Ready(&'static str, Result<Vec<ModelInfo>, ProviderError>),
+        }
+
+        let slots: Vec<ProbeSlot<'_>> = probes
+            .into_iter()
+            .map(|(label, probe)| match probe {
+                Ok(provider) => {
+                    let handle = scope.spawn(move || provider.list_models_with_timeout(timeout));
+                    ProbeSlot::Pending(label, handle)
+                }
+                Err(e) => ProbeSlot::Ready(label, Err(e)),
+            })
+            .collect();
+
+        slots
+            .into_iter()
+            .map(|slot| match slot {
+                ProbeSlot::Pending(label, handle) => {
+                    let res = handle.join().unwrap_or_else(|_| {
+                        Err(ProviderError::Transport(
+                            "model discovery thread panicked".into(),
+                        ))
+                    });
+                    (label.to_string(), res)
+                }
+                ProbeSlot::Ready(label, res) => (label.to_string(), res),
+            })
+            .collect()
+    })
 }
 
 #[cfg(test)]
@@ -231,5 +280,93 @@ mod tests {
             ProviderKind::Gemini
         );
         assert_eq!(detect_provider_kind(Some("vertex")), ProviderKind::Gemini);
+    }
+
+    #[test]
+    fn test_discover_models_concurrently_runs_in_parallel_and_preserves_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        struct SlowMockProvider {
+            name: &'static str,
+            delay: Duration,
+            observed_timeout: Arc<std::sync::Mutex<Option<Duration>>>,
+            in_flight: Arc<AtomicUsize>,
+            max_in_flight: Arc<AtomicUsize>,
+        }
+
+        impl Provider for SlowMockProvider {
+            fn complete(&self, _req: &crate::Request) -> Result<crate::Response, ProviderError> {
+                unreachable!()
+            }
+
+            fn model_id(&self) -> String {
+                self.name.to_string()
+            }
+
+            fn list_models_with_timeout(
+                &self,
+                timeout: Duration,
+            ) -> Result<Vec<ModelInfo>, ProviderError> {
+                *self.observed_timeout.lock().unwrap() = Some(timeout);
+                let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                std::thread::sleep(self.delay);
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(vec![ModelInfo {
+                    id: self.name.to_string(),
+                    display_name: self.name.to_string(),
+                    description: None,
+                    provider: "mock".to_string(),
+                    input_token_limit: None,
+                }])
+            }
+        }
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let mut observed = Vec::new();
+        let mut probes: Vec<DiscoveryProbe> = Vec::new();
+        for label in ["P1", "P2", "P3", "P4"] {
+            let obs = Arc::new(std::sync::Mutex::new(None));
+            observed.push(Arc::clone(&obs));
+            probes.push((
+                label,
+                Ok(Box::new(SlowMockProvider {
+                    name: label,
+                    delay: Duration::from_millis(120),
+                    observed_timeout: obs,
+                    in_flight: Arc::clone(&in_flight),
+                    max_in_flight: Arc::clone(&max_in_flight),
+                })),
+            ));
+        }
+        probes.push(("Missing", Err(ProviderError::MissingKey("TEST_KEY"))));
+
+        let started = Instant::now();
+        let timeout = Duration::from_secs(7);
+        let results = discover_models_concurrently(probes, timeout);
+        let elapsed = started.elapsed();
+
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) >= 2,
+            "expected concurrent provider probing"
+        );
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "expected parallel probing, took {elapsed:?}"
+        );
+        let labels: Vec<&str> = results.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(labels, vec!["P1", "P2", "P3", "P4", "Missing"]);
+        for (i, (_, res)) in results.iter().take(4).enumerate() {
+            let models = res.as_ref().unwrap();
+            assert_eq!(models[0].id, format!("P{}", i + 1));
+            assert_eq!(*observed[i].lock().unwrap(), Some(timeout));
+        }
+        assert!(matches!(
+            results[4].1,
+            Err(ProviderError::MissingKey("TEST_KEY"))
+        ));
     }
 }

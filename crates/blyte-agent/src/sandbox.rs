@@ -21,7 +21,9 @@
 
 pub mod grants;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Sandbox profile restricting command execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -402,7 +404,7 @@ impl From<std::path::Component<'_>> for PathPart {
     }
 }
 
-fn resolve_real_path(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn resolve_real_path(path: &Path) -> Result<PathBuf, String> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -533,8 +535,50 @@ fn resolve_protected_prefix(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// Returns the paths denied for reading by the sandbox profile, resolved on their existing prefix.
-pub fn protected_read_paths() -> Result<Vec<PathBuf>, String> {
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ProtectedPathsKey {
+    home: Option<std::ffi::OsString>,
+    blyte_state_dir: Option<std::ffi::OsString>,
+    xdg_state_home: Option<std::ffi::OsString>,
+    cwd: Option<PathBuf>,
+}
+
+impl ProtectedPathsKey {
+    fn current() -> Result<Self, String> {
+        let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
+        let blyte_state_dir = std::env::var_os("BLYTE_STATE_DIR").filter(|d| !d.is_empty());
+        let xdg_state_home = std::env::var_os("XDG_STATE_HOME").filter(|d| !d.is_empty());
+        let needs_cwd = [
+            home.as_deref(),
+            blyte_state_dir.as_deref(),
+            xdg_state_home.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|p| !Path::new(p).is_absolute());
+        let cwd = if needs_cwd {
+            Some(
+                std::env::current_dir()
+                    .map_err(|e| format!("cannot determine current directory: {e}"))?,
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            home,
+            blyte_state_dir,
+            xdg_state_home,
+            cwd,
+        })
+    }
+}
+
+fn protected_read_paths_cache() -> &'static Mutex<HashMap<ProtectedPathsKey, Arc<Vec<PathBuf>>>> {
+    static CACHE: OnceLock<Mutex<HashMap<ProtectedPathsKey, Arc<Vec<PathBuf>>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn compute_protected_read_paths() -> Result<Vec<PathBuf>, String> {
     let mut raw = Vec::new();
     if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
         let home_path = Path::new(&home);
@@ -559,6 +603,28 @@ pub fn protected_read_paths() -> Result<Vec<PathBuf>, String> {
     Ok(out)
 }
 
+pub(crate) fn protected_read_paths_cached() -> Result<Arc<Vec<PathBuf>>, String> {
+    let key = ProtectedPathsKey::current()?;
+    if let Ok(guard) = protected_read_paths_cache().lock() {
+        if let Some(cached) = guard.get(&key) {
+            return Ok(Arc::clone(cached));
+        }
+    }
+    let computed = Arc::new(compute_protected_read_paths()?);
+    if let Ok(mut guard) = protected_read_paths_cache().lock() {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&computed));
+    }
+    Ok(computed)
+}
+
+/// Returns the paths denied for reading by the sandbox profile, resolved on their existing prefix.
+pub fn protected_read_paths() -> Result<Vec<PathBuf>, String> {
+    protected_read_paths_cached().map(|p| (*p).clone())
+}
+
 pub(crate) fn is_protected_read_with(path: &Path, protected: &[PathBuf]) -> Result<bool, String> {
     let real = resolve_real_path(path)?;
     let dot_env = std::ffi::OsStr::new(".env");
@@ -570,7 +636,7 @@ pub(crate) fn is_protected_read_with(path: &Path, protected: &[PathBuf]) -> Resu
 
 /// Reports whether `path` resolves to a credential path or `.env` file denied for reading.
 pub fn is_protected_read(path: &Path) -> Result<bool, String> {
-    let protected = protected_read_paths()?;
+    let protected = protected_read_paths_cached()?;
     is_protected_read_with(path, &protected)
 }
 
@@ -784,7 +850,56 @@ pub fn default_allowed(root: &Path) -> Vec<PathBuf> {
     allowed
 }
 
-fn git_common_dir(root: &Path) -> Option<PathBuf> {
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct DotGitFingerprint {
+    path: PathBuf,
+    is_dir: bool,
+    is_symlink: bool,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct GitCommonDirKey {
+    root: PathBuf,
+    dot_git: Option<DotGitFingerprint>,
+}
+
+fn find_dot_git_fingerprint(root: &Path) -> Option<DotGitFingerprint> {
+    for dir in root.ancestors() {
+        let candidate = dir.join(".git");
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+            #[cfg(unix)]
+            let (dev, ino) = {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino())
+            };
+            return Some(DotGitFingerprint {
+                path: candidate,
+                is_dir: meta.is_dir(),
+                is_symlink: meta.file_type().is_symlink(),
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                #[cfg(unix)]
+                dev,
+                #[cfg(unix)]
+                ino,
+            });
+        }
+    }
+    None
+}
+
+fn git_common_dir_cache() -> &'static Mutex<HashMap<GitCommonDirKey, Option<PathBuf>>> {
+    static CACHE: OnceLock<Mutex<HashMap<GitCommonDirKey, Option<PathBuf>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn git_common_dir_uncached(root: &Path) -> Option<PathBuf> {
     let output = std::process::Command::new("git")
         .args(["-C"])
         .arg(root)
@@ -797,6 +912,39 @@ fn git_common_dir(root: &Path) -> Option<PathBuf> {
     let text = String::from_utf8_lossy(&output.stdout);
     let line = text.lines().map(str::trim).find(|s| !s.is_empty())?;
     Some(PathBuf::from(line))
+}
+
+fn git_common_dir(root: &Path) -> Option<PathBuf> {
+    let has_git_env = std::env::var_os("GIT_DIR").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("GIT_COMMON_DIR").is_some_and(|v| !v.is_empty());
+    if has_git_env {
+        return git_common_dir_uncached(root);
+    }
+    let abs_root = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(root),
+            Err(_) => return git_common_dir_uncached(root),
+        }
+    };
+    let key = GitCommonDirKey {
+        dot_git: find_dot_git_fingerprint(&abs_root),
+        root: abs_root,
+    };
+    if let Ok(guard) = git_common_dir_cache().lock() {
+        if let Some(cached) = guard.get(&key) {
+            return cached.clone();
+        }
+    }
+    let computed = git_common_dir_uncached(root);
+    if let Ok(mut guard) = git_common_dir_cache().lock() {
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(key, computed.clone());
+    }
+    computed
 }
 
 /// Returns whether `root` is inside a git repository.
@@ -1316,6 +1464,164 @@ pub fn conversation_profile_for_open_edits(
     network: bool,
 ) -> Result<Profile, String> {
     Ok(conversation_sandbox_for_open_edits(root, allow_read, network)?.profile)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ConversationProfileSnapshot {
+    root: PathBuf,
+    main_checkout: PathBuf,
+    open_edits: Vec<PathBuf>,
+    allow_read: Vec<PathBuf>,
+    network: bool,
+    main_wt_exists: bool,
+    home: Option<std::ffi::OsString>,
+    blyte_state_dir: Option<std::ffi::OsString>,
+    xdg_state_home: Option<std::ffi::OsString>,
+    tmpdir: Option<std::ffi::OsString>,
+    #[cfg(target_os = "macos")]
+    ssh_auth_sock: Option<std::ffi::OsString>,
+    #[cfg(target_os = "macos")]
+    pass_ssh_auth_sock: bool,
+    #[cfg(not(target_os = "macos"))]
+    home_cargo_is_dir: bool,
+    cwd: Option<PathBuf>,
+}
+
+impl ConversationProfileSnapshot {
+    fn capture(root: &Path, allow_read: &[PathBuf], network: bool) -> Result<Self, String> {
+        let main_checkout = main_checkout_root_checked(root)?;
+        let open_edits = open_edit_worktrees(&main_checkout)?;
+        let main_wt_exists = main_checkout.join(".wt").exists();
+        let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
+        let blyte_state_dir = std::env::var_os("BLYTE_STATE_DIR").filter(|v| !v.is_empty());
+        let xdg_state_home = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty());
+        let tmpdir = std::env::var_os("TMPDIR").filter(|v| !v.is_empty());
+        #[cfg(target_os = "macos")]
+        let ssh_auth_sock = std::env::var_os("SSH_AUTH_SOCK").filter(|v| !v.is_empty());
+        #[cfg(target_os = "macos")]
+        let pass_ssh_auth_sock = crate::shell::is_pass_env("SSH_AUTH_SOCK");
+        #[cfg(not(target_os = "macos"))]
+        let home_cargo_is_dir = home
+            .as_deref()
+            .is_some_and(|h| Path::new(h).join(".cargo").is_dir());
+
+        let mut needs_cwd = !root.is_absolute()
+            || allow_read.iter().any(|p| !p.is_absolute())
+            || [
+                home.as_deref(),
+                blyte_state_dir.as_deref(),
+                xdg_state_home.as_deref(),
+                tmpdir.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|p| !Path::new(p).is_absolute());
+        #[cfg(target_os = "macos")]
+        if ssh_auth_sock
+            .as_deref()
+            .is_some_and(|p| !Path::new(p).is_absolute())
+        {
+            needs_cwd = true;
+        }
+        let cwd = if needs_cwd {
+            Some(
+                std::env::current_dir()
+                    .map_err(|e| format!("cannot determine current directory: {e}"))?,
+            )
+        } else {
+            None
+        };
+
+        Ok(Self {
+            root: root.to_path_buf(),
+            main_checkout,
+            open_edits,
+            allow_read: allow_read.to_vec(),
+            network,
+            main_wt_exists,
+            home,
+            blyte_state_dir,
+            xdg_state_home,
+            tmpdir,
+            #[cfg(target_os = "macos")]
+            ssh_auth_sock,
+            #[cfg(target_os = "macos")]
+            pass_ssh_auth_sock,
+            #[cfg(not(target_os = "macos"))]
+            home_cargo_is_dir,
+            cwd,
+        })
+    }
+}
+
+/// Caches `--converse` sandbox profiles for open edits across calls until open edits or
+/// sandbox-affecting environment inputs change.
+pub struct ConversationProfileCache {
+    root: PathBuf,
+    allow_read: Vec<PathBuf>,
+    network: bool,
+    cached: Mutex<Option<(ConversationProfileSnapshot, Profile)>>,
+    builds: std::sync::atomic::AtomicUsize,
+}
+
+impl ConversationProfileCache {
+    /// Creates a cache for `conversation_profile_for_open_edits(root, allow_read, network)`.
+    pub fn new(root: PathBuf, allow_read: Vec<PathBuf>, network: bool) -> Self {
+        Self {
+            root,
+            allow_read,
+            network,
+            cached: Mutex::new(None),
+            builds: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Returns the cached profile if inputs are unchanged, or rebuilds and caches it.
+    pub fn get_or_build(&self) -> Result<Profile, String> {
+        let snapshot =
+            ConversationProfileSnapshot::capture(&self.root, &self.allow_read, self.network)?;
+        let mut guard = self
+            .cached
+            .lock()
+            .map_err(|_| "conversation profile cache lock poisoned".to_string())?;
+        if let Some((cached_snap, cached_profile)) = guard.as_ref() {
+            if *cached_snap == snapshot {
+                return Ok(cached_profile.clone());
+            }
+        }
+        let built = conversation_sandbox_with_edits(
+            &self.root,
+            &self.allow_read,
+            self.network,
+            &snapshot.open_edits,
+        )?
+        .profile;
+        self.builds
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *guard = Some((snapshot, built.clone()));
+        Ok(built)
+    }
+
+    /// Returns how many times the sandbox profile has been rebuilt.
+    pub fn build_count(&self) -> usize {
+        self.builds.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Returns a [`crate::shell::ProfileBuilder`] backed by this cache.
+    pub fn builder(self: &Arc<Self>) -> crate::shell::ProfileBuilder {
+        let cache = Arc::clone(self);
+        Arc::new(move || cache.get_or_build())
+    }
+}
+
+/// Returns a [`crate::shell::ProfileBuilder`] that memoizes
+/// [`conversation_profile_for_open_edits`] across unchanged open edits and sandbox environment.
+pub fn cached_conversation_profile_builder(
+    root: PathBuf,
+    allow_read: Vec<PathBuf>,
+    network: bool,
+) -> crate::shell::ProfileBuilder {
+    Arc::new(ConversationProfileCache::new(root, allow_read, network)).builder()
 }
 
 /// Returns the standard Unix socket paths used by Docker and container runtimes.

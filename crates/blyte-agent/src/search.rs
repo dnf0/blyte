@@ -4,7 +4,7 @@
 //! sorted by path, so the same search always returns the same text. No process is spawned: two
 //! spawns per grep cost about 110 ms locally and 345 ms in a container (harness_bench).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -17,6 +17,67 @@ use ignore::WalkBuilder;
 pub(crate) struct SearchOutput {
     pub(crate) hits: Vec<String>,
     pub(crate) skipped: usize,
+}
+
+fn path_prefix_may_match(path: &Path, prefix: &Path) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let mut pi = path.components();
+        let mut pr = prefix.components();
+        loop {
+            match (pi.next(), pr.next()) {
+                (_, None) => return true,
+                (None, Some(_)) => return false,
+                (Some(a), Some(b)) => {
+                    if !a.as_os_str().eq_ignore_ascii_case(b.as_os_str()) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        path.starts_with(prefix)
+    }
+}
+
+fn path_may_overlap_protected(real_path: &Path, protected: &[PathBuf]) -> bool {
+    protected
+        .iter()
+        .any(|p| path_prefix_may_match(real_path, p) || path_prefix_may_match(p, real_path))
+}
+
+fn is_entry_protected(
+    entry: &ignore::DirEntry,
+    walk_base: &Path,
+    real_base: &Path,
+    base_overlaps: bool,
+    protected: &[PathBuf],
+) -> Result<bool, String> {
+    if entry.file_name() == std::ffi::OsStr::new(".env") {
+        return Ok(true);
+    }
+    if entry.path_is_symlink() || entry.file_type().is_none() {
+        return crate::sandbox::is_protected_read_with(entry.path(), protected);
+    }
+    if !base_overlaps {
+        return Ok(false);
+    }
+    match entry.path().strip_prefix(walk_base) {
+        Ok(rel) => {
+            let candidate = real_base.join(rel);
+            if protected
+                .iter()
+                .any(|p| path_prefix_may_match(&candidate, p))
+            {
+                crate::sandbox::is_protected_read_with(entry.path(), protected)
+            } else {
+                Ok(false)
+            }
+        }
+        Err(_) => crate::sandbox::is_protected_read_with(entry.path(), protected),
+    }
 }
 
 /// Matching lines for `pattern` under `root.join(sub)`, at most `max`, filtered by `glob` (rg
@@ -38,10 +99,21 @@ pub(crate) fn grep_lines_checked(
     glob: &str,
     max: usize,
 ) -> Result<SearchOutput, String> {
+    let protected = crate::sandbox::protected_read_paths_cached()?;
+    grep_lines_checked_with(root, sub, pattern, glob, max, protected)
+}
+
+pub(crate) fn grep_lines_checked_with(
+    root: &Path,
+    sub: &str,
+    pattern: &str,
+    glob: &str,
+    max: usize,
+    protected: Arc<Vec<PathBuf>>,
+) -> Result<SearchOutput, String> {
     let matcher =
         RegexMatcher::new_line_matcher(pattern).map_err(|e| format!("invalid pattern: {e}"))?;
     let base = root.join(sub);
-    let protected = Arc::new(crate::sandbox::protected_read_paths()?);
     let mut searcher = SearcherBuilder::new()
         .line_number(true)
         .binary_detection(BinaryDetection::quit(b'\x00'))
@@ -69,6 +141,11 @@ pub(crate) fn grep_lines_checked(
         });
     }
 
+    let real_base = crate::sandbox::resolve_real_path(&base)?;
+    let base_overlaps = path_may_overlap_protected(&real_base, &protected);
+    let walk_base_filter = base.clone();
+    let real_base_filter = real_base;
+
     let skipped = Arc::new(AtomicUsize::new(0));
     let walk_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let protected_filter = Arc::clone(&protected);
@@ -85,7 +162,9 @@ pub(crate) fn grep_lines_checked(
     } else {
         None
     };
-    walk.hidden(false).sort_by_file_path(|a, b| a.cmp(b));
+    walk.hidden(false)
+        .follow_links(false)
+        .sort_by_file_path(|a, b| a.cmp(b));
     walk.filter_entry(move |e| {
         if e.depth() == 0 {
             return true;
@@ -97,7 +176,13 @@ pub(crate) fn grep_lines_checked(
         {
             return false;
         }
-        match crate::sandbox::is_protected_read_with(e.path(), &protected_filter) {
+        match is_entry_protected(
+            e,
+            &walk_base_filter,
+            &real_base_filter,
+            base_overlaps,
+            &protected_filter,
+        ) {
             Ok(true) => {
                 skipped_filter.fetch_add(1, Ordering::Relaxed);
                 return false;
@@ -201,10 +286,19 @@ pub(crate) fn glob_paths_checked(
     pattern: &str,
     max: usize,
 ) -> Result<Option<SearchOutput>, String> {
+    let protected = crate::sandbox::protected_read_paths_cached()?;
+    glob_paths_checked_with(root, pattern, max, protected)
+}
+
+pub(crate) fn glob_paths_checked_with(
+    root: &Path,
+    pattern: &str,
+    max: usize,
+    protected: Arc<Vec<PathBuf>>,
+) -> Result<Option<SearchOutput>, String> {
     let Some(matcher) = glob_matcher(pattern) else {
         return Ok(None);
     };
-    let protected = Arc::new(crate::sandbox::protected_read_paths()?);
     if !is_meta(pattern) {
         let candidate = root.join(pattern);
         match std::fs::symlink_metadata(&candidate) {
@@ -272,6 +366,11 @@ pub(crate) fn glob_paths_checked(
             skipped: 0,
         }));
     }
+    let real_base = crate::sandbox::resolve_real_path(&base)?;
+    let base_overlaps = path_may_overlap_protected(&real_base, &protected);
+    let walk_base_filter = base.clone();
+    let real_base_filter = real_base;
+
     let skipped = Arc::new(AtomicUsize::new(0));
     let walk_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let protected_filter = Arc::clone(&protected);
@@ -295,7 +394,13 @@ pub(crate) fn glob_paths_checked(
             {
                 return false;
             }
-            match crate::sandbox::is_protected_read_with(e.path(), &protected_filter) {
+            match is_entry_protected(
+                e,
+                &walk_base_filter,
+                &real_base_filter,
+                base_overlaps,
+                &protected_filter,
+            ) {
                 Ok(true) => {
                     skipped_filter.fetch_add(1, Ordering::Relaxed);
                     false

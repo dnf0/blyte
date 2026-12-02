@@ -1,6 +1,5 @@
-//! A read from line 1 of a file that fits the read budget returns the whole file: a shadow run
-//! read a 700-line file as L1-L200, L201-L400, ... six calls where one would do. Ranges that
-//! start later are deliberate (a re-read after an edit) and are honoured.
+//! Explicit `end_line` ranges are honoured even when reading from line 1, while omitting
+//! `end_line` returns the whole file up to the read budget.
 
 use blyte_agent::fs::LocalFs;
 use blyte_agent::shell::LocalShell;
@@ -17,23 +16,33 @@ fn read(d: &tempfile::TempDir, args: serde_json::Value) -> String {
 }
 
 #[test]
-fn a_range_from_line_one_of_a_file_that_fits_returns_the_whole_file() {
+fn explicit_end_line_from_line_one_is_honoured() {
     let d = tempfile::tempdir().unwrap();
     file(&d, "run.rs", 700);
     let o = read(
         &d,
         json!({"path": "run.rs", "start_line": 1, "end_line": 200}),
     );
-    assert_eq!(o.lines().count(), 700);
-    assert!(o.ends_with("00000700"));
+    assert_eq!(o.lines().count(), 200);
+    assert!(o.contains("00000001") && o.ends_with("00000200"));
 }
 
 #[test]
-fn an_end_line_alone_counts_as_a_read_from_the_top() {
+fn explicit_end_line_alone_is_honoured_from_line_one() {
     let d = tempfile::tempdir().unwrap();
     file(&d, "run.rs", 700);
     let o = read(&d, json!({"path": "run.rs", "end_line": 50}));
+    assert_eq!(o.lines().count(), 50);
+    assert!(o.contains("00000001") && o.ends_with("00000050"));
+}
+
+#[test]
+fn omitted_end_line_returns_whole_file_up_to_budget() {
+    let d = tempfile::tempdir().unwrap();
+    file(&d, "run.rs", 700);
+    let o = read(&d, json!({"path": "run.rs"}));
     assert_eq!(o.lines().count(), 700);
+    assert!(o.ends_with("00000700"));
 }
 
 #[test]

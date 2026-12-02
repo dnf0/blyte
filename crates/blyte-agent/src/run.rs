@@ -585,8 +585,9 @@ impl<'a> Runner<'a> {
         last_failed: &[String],
         deadline: &mut Option<std::time::Instant>,
         now: &(dyn Fn() -> std::time::Instant + Sync),
+        redactor: &crate::redact::Redactor,
     ) -> (bool, String, u64, Vec<String>) {
-        let result = run_gate_steps(
+        let result = run_gate_steps_with_redactor(
             self.shell,
             &state.brief.verification_cmd,
             &self.root,
@@ -594,6 +595,7 @@ impl<'a> Runner<'a> {
             deadline,
             |ms| self.emit(Event::GateSlotWait { ms }),
             now,
+            redactor,
         );
         let failed = result.failures.into_iter().map(|f| f.step).collect();
         (result.passed, result.output, result.wait_ms, failed)
@@ -605,33 +607,45 @@ impl<'a> Runner<'a> {
         dir: &Path,
         deadline: Option<std::time::Instant>,
         now: &(dyn Fn() -> std::time::Instant + Sync),
+        redactor: &crate::redact::Redactor,
     ) -> (bool, String) {
-        run_gate_step(self.shell, cmd, dir, deadline, now)
+        run_gate_step_with_redactor(self.shell, cmd, dir, deadline, now, redactor)
     }
 
     fn fingerprint(&self) -> Option<String> {
-        let head = self
-            .shell
-            .exec("git rev-parse HEAD", &self.root, Duration::from_secs(30))
-            .ok()?;
-        if head.exit_code != 0 {
-            return None;
-        }
-        let status = self
+        let out = self
             .shell
             .exec(
-                "git status --porcelain",
+                "git --no-optional-locks rev-parse HEAD && git --no-optional-locks status --porcelain",
                 &self.root,
                 Duration::from_secs(30),
             )
             .ok()?;
-        if status.exit_code != 0 {
-            return None;
+        if out.exit_code == 0 {
+            return Some(out.stdout);
         }
-        Some(format!("{}\n{}", head.stdout, status.stdout))
+        if out.stderr.contains("unknown option") {
+            let fallback = self
+                .shell
+                .exec(
+                    "git rev-parse HEAD && git status --porcelain",
+                    &self.root,
+                    Duration::from_secs(30),
+                )
+                .ok()?;
+            if fallback.exit_code == 0 {
+                return Some(fallback.stdout);
+            }
+        }
+        None
     }
 
-    fn check_blocked_at_base(&self, base_commit: &str, failing_steps: &[String]) -> bool {
+    fn check_blocked_at_base(
+        &self,
+        base_commit: &str,
+        failing_steps: &[String],
+        redactor: &crate::redact::Redactor,
+    ) -> bool {
         if failing_steps.is_empty() {
             return false;
         }
@@ -686,7 +700,8 @@ impl<'a> Runner<'a> {
 
         let mut all_failed = true;
         for step in failing_steps {
-            let (passed, _) = self.run_step_in(step, &wt_path, None, &std::time::Instant::now);
+            let (passed, _) =
+                self.run_step_in(step, &wt_path, None, &std::time::Instant::now, redactor);
             if passed {
                 all_failed = false;
             }
@@ -930,6 +945,10 @@ impl<'a> Runner<'a> {
                 return (Outcome::Error(err), RunReport::default());
             }
         };
+        let system = redactor.apply(&system);
+        for msg in &mut history {
+            redactor.redact_message_in_place(msg);
+        }
 
         let mut seen_names = HashSet::new();
         if self.research {
@@ -947,7 +966,11 @@ impl<'a> Runner<'a> {
         }
 
         let baseline = self.checkpoint();
-        let start_fp = self.fingerprint();
+        let start_fp = if self.research {
+            None
+        } else {
+            self.fingerprint()
+        };
         let deadline = self.budget.max_duration.map(|d| now() + d);
 
         let loop_deadline = match (
@@ -1041,7 +1064,7 @@ impl<'a> Runner<'a> {
     ) -> (Outcome, RunReport) {
         let mut deadline = deadline;
         let mut report = RunReport::default();
-        let mut last_sent: Option<Vec<Message>> = None;
+        let mut last_sent: Option<LastSentMeta> = None;
         let mut last_failed: Vec<String> = Vec::new();
         let mut last_fingerprint: Option<String> = None;
         let mut call_counts: HashMap<String, u32> = HashMap::new();
@@ -1049,6 +1072,7 @@ impl<'a> Runner<'a> {
         let mut read_warn_sent = false;
         let mut read_loop_turn: Option<u32> = None;
         let mut change_fp = start_fp.clone();
+        let mut fp_dirty = false;
         let mut progressed = false;
         let mut nudge_turn: Option<u32> = None;
         let mut last_call_sent = false;
@@ -1071,7 +1095,7 @@ impl<'a> Runner<'a> {
         {
             let bc_start = now();
             let (passed, output, _wait_ms, failing_steps) =
-                self.run_gate(state, &[], &mut deadline, now);
+                self.run_gate(state, &[], &mut deadline, now, redactor);
             report.base_check_seconds =
                 Some(now().saturating_duration_since(bc_start).as_secs_f64());
             report.base_check_passed = Some(passed);
@@ -1176,14 +1200,40 @@ impl<'a> Runner<'a> {
                 && !progressed
             {
                 let elapsed = self.elapsed_fraction(deadline, now);
+                let refresh_fp = |fp_dirty: &mut bool,
+                                  progressed: &mut bool,
+                                  change_fp: &mut Option<String>,
+                                  call_counts: &mut HashMap<String, u32>,
+                                  repeats: &mut u32,
+                                  read_warn_sent: &mut bool| {
+                    if *fp_dirty {
+                        let current_fp = self.fingerprint();
+                        *fp_dirty = false;
+                        if current_fp != start_fp {
+                            *progressed = true;
+                        }
+                        if current_fp != *change_fp {
+                            call_counts.clear();
+                            *repeats = 0;
+                            *read_warn_sent = false;
+                            *change_fp = current_fp;
+                        }
+                    }
+                    *progressed
+                };
                 if nudge_turn.is_none()
                     && (turn > NO_PROGRESS_TURNS
                         || (turn > NO_PROGRESS_MIN_TURNS
                             && elapsed.is_some_and(|f| f >= NO_PROGRESS_TIME_FRACTION)))
                 {
-                    if self.fingerprint() != start_fp {
-                        progressed = true;
-                    } else {
+                    if !refresh_fp(
+                        &mut fp_dirty,
+                        &mut progressed,
+                        &mut change_fp,
+                        &mut call_counts,
+                        &mut repeats,
+                        &mut read_warn_sent,
+                    ) {
                         let n = turn - 1;
                         history.push(Message::User(format!(
                             "[blyte] You have spent {n} turns without changing any file or running the gate. Stop exploring and decide now: make the change the task asks for, or, if the task needs no code change or the problem cannot be reproduced, stop calling tools and explain why in your reply."
@@ -1195,22 +1245,33 @@ impl<'a> Runner<'a> {
                         && (turn >= t + LAST_CALL_TURNS
                             || elapsed.is_some_and(|f| f >= LAST_CALL_TIME_FRACTION))
                     {
-                        if self.fingerprint() != start_fp {
-                            progressed = true;
-                        } else {
+                        if !refresh_fp(
+                            &mut fp_dirty,
+                            &mut progressed,
+                            &mut change_fp,
+                            &mut call_counts,
+                            &mut repeats,
+                            &mut read_warn_sent,
+                        ) {
                             history.push(Message::User(
                                 "[blyte] Still no change after the last reminder. Reply now with your conclusion and why, and do not call any tools: the run stops if this reply calls a tool without changing anything."
                                     .to_string(),
                             ));
                             last_call_sent = true;
                         }
-                    } else if last_call_sent && last_turn_called_tools {
-                        if self.fingerprint() != start_fp {
-                            progressed = true;
-                        } else {
-                            report.stalled = true;
-                            return (Outcome::BudgetExhausted, report);
-                        }
+                    } else if last_call_sent
+                        && last_turn_called_tools
+                        && !refresh_fp(
+                            &mut fp_dirty,
+                            &mut progressed,
+                            &mut change_fp,
+                            &mut call_counts,
+                            &mut repeats,
+                            &mut read_warn_sent,
+                        )
+                    {
+                        report.stalled = true;
+                        return (Outcome::BudgetExhausted, report);
                     }
                 }
             }
@@ -1261,29 +1322,47 @@ impl<'a> Runner<'a> {
                 Ok(specs) => specs,
                 Err(err) => return (Outcome::Error(err), report),
             };
+            let current_folds = self.context.folds(history);
+            let mut messages = self.context.build(state, history);
+            if !self.context.history_only() {
+                for msg in &mut messages {
+                    redactor.redact_message_in_place(msg);
+                }
+            }
             let mut req = Request {
                 system: system.to_string(),
-                messages: self.context.build(state, history),
+                messages,
                 tools: tool_specs,
                 max_output_tokens: None,
                 timeout: None,
             };
             let (appended, new_chars) = match &last_sent {
                 Some(prev)
-                    if req.messages.len() >= prev.len()
-                        && req.messages[..prev.len()] == prev[..] =>
+                    if req.messages.len() >= prev.msg_count
+                        && current_folds == prev.folds
+                        && (prev.msg_count == 0
+                            || (req.messages.first().map(hash_message) == prev.first_hash
+                                && req.messages.get(prev.msg_count - 1).map(hash_message)
+                                    == prev.last_hash)) =>
                 {
                     (
                         true,
-                        req.messages[prev.len()..].iter().map(message_chars).sum(),
+                        req.messages[prev.msg_count..]
+                            .iter()
+                            .map(message_chars)
+                            .sum(),
                     )
                 }
                 _ => (false, req.messages.iter().map(message_chars).sum()),
             };
-            last_sent = Some(req.messages.clone());
+            last_sent = Some(LastSentMeta {
+                msg_count: req.messages.len(),
+                folds: current_folds,
+                first_hash: req.messages.first().map(hash_message),
+                last_hash: req.messages.last().map(hash_message),
+            });
             // A burst rate limit ended a run after 28 calls (2026-09-23). Transient failures are
             // waited out, but never past the deadline: a run that cannot finish in time reports.
-            let mut sent_req = redactor.redact_request(&req);
             let model_start = now();
             let turn_call_start = std::time::Instant::now();
             let mut attempt = 0;
@@ -1298,10 +1377,9 @@ impl<'a> Runner<'a> {
                         return (Outcome::BudgetExhausted, report);
                     }
                     req.timeout = Some(time_left);
-                    sent_req.timeout = Some(time_left);
                 }
                 let call_start = std::time::Instant::now();
-                match self.provider.complete(&sent_req) {
+                match self.provider.complete(&req) {
                     Ok(r) => break (r, call_start),
                     Err(e) => {
                         let (u_in, u_cached, u_out, u_think) = match &e {
@@ -1476,7 +1554,7 @@ impl<'a> Runner<'a> {
             }
             if !trimmed.is_empty() {
                 report.final_message = Some(trimmed.to_string());
-                history.push(Message::Assistant(resp.text.clone()));
+                push_redacted(history, redactor, Message::Assistant(resp.text.clone()));
             }
 
             // --- the model is still working -------------------------------------------------
@@ -1488,189 +1566,327 @@ impl<'a> Runner<'a> {
                 // carrying their results; interleaving them split a parallel batch into turns
                 // Gemini rejects (it signs only the first call of a batch).
                 for call in &resp.tool_calls {
-                    history.push(Message::ToolCall {
-                        id: call.id.clone(),
-                        name: call.name.clone(),
-                        arguments: call.arguments.clone(),
-                        signature: call.signature.clone(),
-                    });
+                    push_redacted(
+                        history,
+                        redactor,
+                        Message::ToolCall {
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            arguments: call.arguments.clone(),
+                            signature: call.signature.clone(),
+                        },
+                    );
                 }
-                let current_fp = self.fingerprint();
-                if current_fp != start_fp {
-                    progressed = true;
-                }
-                if current_fp != change_fp {
-                    call_counts.clear();
-                    repeats = 0;
-                    read_warn_sent = false;
-                    change_fp = current_fp;
+                if !self.research && fp_dirty {
+                    let current_fp = self.fingerprint();
+                    fp_dirty = false;
+                    if current_fp != start_fp {
+                        progressed = true;
+                    }
+                    if current_fp != change_fp {
+                        call_counts.clear();
+                        repeats = 0;
+                        read_warn_sent = false;
+                        change_fp = current_fp;
+                    }
                 }
                 let mut interrupted_during_tools = false;
-                for call in &resp.tool_calls {
+                for (range, parallel_eligible) in partition_tool_runs(&resp.tool_calls, is_converse)
+                {
                     if interrupted_during_tools
                         || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
                     {
                         interrupted_during_tools = true;
-                        history.push(Message::ToolResult {
-                            id: call.id.clone(),
-                            name: call.name.clone(),
-                            content: "interrupted by user".to_string(),
-                            is_error: true,
-                        });
+                        for call in &resp.tool_calls[range] {
+                            history.push(Message::ToolResult {
+                                id: call.id.clone(),
+                                name: call.name.clone(),
+                                content: "interrupted by user".to_string(),
+                                is_error: true,
+                            });
+                        }
                         continue;
                     }
-                    if deadline.is_some_and(|d| now() >= d) {
-                        report.turn_usage.last_mut().unwrap().tools_ms =
-                            now().saturating_duration_since(tools_start).as_millis() as u64;
-                        return (Outcome::BudgetExhausted, report);
-                    }
-                    report.tool_calls += 1;
-                    *report.tool_counts.entry(call.name.clone()).or_default() += 1;
+                    let can_run_parallel = parallel_eligible
+                        && range.len() > 1
+                        && !wrap_up_tools_closed
+                        && read_loop_turn.is_none()
+                        && repeats.saturating_add(range.len() as u32) < READ_LOOP_LIMIT;
 
-                    if wrap_up_tools_closed
-                        && self
-                            .fs
-                            .read(&self.root.join("report.md"))
-                            .ok()
-                            .is_some_and(|s| {
-                                !s.is_empty() && Some(s.as_str()) != wrap_up_report.as_deref()
-                            })
-                    {
-                        wrap_up_tools_closed = false;
-                    }
-                    let read_closed = read_loop_turn.is_some()
-                        && matches!(call.name.as_str(), "read" | "grep" | "glob");
-                    let wrap_up_closed =
-                        wrap_up_tools_closed && !matches!(call.name.as_str(), "write" | "edit");
-                    let tool_closed = read_closed || wrap_up_closed;
-                    let input = if call.name == "read" {
-                        extract_action_target(&call.name, &call.arguments)
-                            .chars()
-                            .take(100)
-                            .collect()
-                    } else {
-                        let clean = |s: &str| s.trim_end().replace('\n', " ↵ ");
-                        let text = if call.name == "blyte" {
-                            format_blyte_tool_input(&call.arguments)
-                                .map(|s| clean(&s))
-                                .unwrap_or_else(|| clean(&call.arguments.to_string()))
-                        } else {
-                            call.arguments
-                                .get("command")
-                                .or_else(|| call.arguments.get("pattern"))
-                                .or_else(|| call.arguments.get("path"))
-                                .and_then(|v| v.as_str())
-                                .map(clean)
-                                .unwrap_or_else(|| clean(&call.arguments.to_string()))
-                        };
-                        if text.chars().count() > 2000 {
-                            let mut cut: String = text.chars().take(2000).collect();
-                            cut.push('…');
-                            cut
-                        } else {
-                            text
-                        }
-                    };
-                    self.emit(Event::ToolStart {
-                        name: &call.name,
-                        input: input.clone(),
-                    });
-                    let mut outcome = if read_closed {
-                        tools::ToolOutcome {
-                            content: "[blyte] reading is closed; write report.md now from what you have found.".to_string(),
-                            is_error: true,
-                        }
-                    } else if wrap_up_closed {
-                        tools::ToolOutcome {
-                            content: "[blyte] almost out of budget: write report.md now (write or edit). Other tools are closed until report.md has changed.".to_string(),
-                            is_error: true,
-                        }
-                    } else {
-                        let tool_timeout = deadline
-                            .map(|d| d.saturating_duration_since(now()))
-                            // No run deadline: each tool's own ceiling applies (300 s for most,
-                            // longer for `blyte edit-finish`, which runs the check).
-                            .unwrap_or(Duration::MAX);
-                        tools::execute_with_timeout_for_mode(
-                            &self.root,
-                            self.shell,
-                            self.fs,
-                            &call.name,
-                            &call.arguments,
-                            tool_timeout,
-                            is_converse,
-                        )
-                    };
-
-                    let summary = outcome
-                        .content
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .chars()
-                        .take(90)
-                        .collect::<String>();
-                    self.emit(Event::Tool {
-                        name: &call.name,
-                        input,
-                        summary,
-                        is_error: outcome.is_error,
-                    });
-
-                    if self.research && !tool_closed {
-                        seen_names.extend(
-                            research_check::identifiers(&outcome.content).map(str::to_owned),
-                        );
-                    }
-                    if !outcome.is_error && matches!(call.name.as_str(), "edit" | "write") {
-                        progressed = true;
-                        call_counts.clear();
-                        repeats = 0;
-                        read_warn_sent = false;
-                    } else if !tool_closed && matches!(call.name.as_str(), "read" | "grep" | "glob")
-                    {
-                        let key = format!("{}:{}", call.name, call.arguments);
-                        let n = call_counts.entry(key).or_insert(0);
-                        *n += 1;
-                        let n = *n;
-                        if n >= 2 {
-                            repeats += 1;
-                            report.peak_read_repeats = report.peak_read_repeats.max(repeats);
-                        }
-                        if n >= 3 {
-                            let tail = if self.research {
-                                "write what you need into report.md"
-                            } else {
-                                "and make your change"
-                            };
-                            outcome.content.push_str(&format!(
-                                "\n\n[blyte] You have made this exact call {n} times since the workspace last changed; earlier results were dropped from your context to save space. Do not read it again: note what you need from it in your reply, read only the lines you need, {tail}."
-                            ));
-                        }
-                        if self.research && !read_warn_sent && repeats >= READ_LOOP_WARN {
-                            read_warn_sent = true;
-                            outcome.content.push_str(&format!(
-                                "\n\n[blyte] You have re-read {READ_LOOP_WARN} files or searches since the workspace last changed; earlier results were dropped to save space. Write what you need into report.md now; reading stops at {READ_LOOP_LIMIT}."
-                            ));
-                        }
-                    }
-                    history.push(Message::ToolResult {
-                        id: call.id.clone(),
-                        name: call.name.clone(),
-                        content: outcome.content,
-                        is_error: outcome.is_error,
-                    });
-                    if repeats >= READ_LOOP_LIMIT && read_loop_turn.is_none() {
-                        report.read_loop = true;
-                        if !self.research {
+                    if can_run_parallel {
+                        if deadline.is_some_and(|d| now() >= d) {
                             report.turn_usage.last_mut().unwrap().tools_ms =
                                 now().saturating_duration_since(tools_start).as_millis() as u64;
                             return (Outcome::BudgetExhausted, report);
                         }
-                        read_loop_turn = Some(turn);
+                        let batch = &resp.tool_calls[range];
+                        let inputs: Vec<String> = batch.iter().map(format_tool_input).collect();
+                        for (call, input) in batch.iter().zip(inputs.iter()) {
+                            self.emit(Event::ToolStart {
+                                name: &call.name,
+                                input: input.clone(),
+                            });
+                        }
+                        let tool_timeout = deadline
+                            .map(|d| d.saturating_duration_since(now()))
+                            .unwrap_or(Duration::MAX);
+                        let mcp_override = tools::mcp_tools_override();
+                        let blyte_req = tools::blyte_request();
+                        let blyte_started = tools::blyte_started_by();
+                        let root = self.root.as_path();
+                        let shell = self.shell;
+                        let fs = self.fs;
+                        let outcomes: Vec<tools::ToolOutcome> = std::thread::scope(|scope| {
+                            let handles: Vec<_> = batch
+                                .iter()
+                                .map(|call| {
+                                    let mcp_override = mcp_override.clone();
+                                    let blyte_req = blyte_req.clone();
+                                    let blyte_started = blyte_started.clone();
+                                    scope.spawn(move || {
+                                        tools::restore_mcp_tools_override(mcp_override);
+                                        tools::set_blyte_request(blyte_req);
+                                        tools::set_blyte_started_by(blyte_started);
+                                        tools::execute_with_timeout_for_mode_and_redactor(
+                                            root,
+                                            shell,
+                                            fs,
+                                            &call.name,
+                                            &call.arguments,
+                                            tool_timeout,
+                                            is_converse,
+                                            redactor,
+                                        )
+                                    })
+                                })
+                                .collect();
+                            handles
+                                .into_iter()
+                                .map(|h| match h.join() {
+                                    Ok(outcome) => outcome,
+                                    Err(_) => tools::ToolOutcome {
+                                        content: "error: tool worker thread panicked".to_string(),
+                                        is_error: true,
+                                    },
+                                })
+                                .collect()
+                        });
+                        for ((call, input), mut outcome) in batch.iter().zip(inputs).zip(outcomes) {
+                            report.tool_calls += 1;
+                            *report.tool_counts.entry(call.name.clone()).or_default() += 1;
+                            if !matches!(call.name.as_str(), "read" | "grep" | "glob") {
+                                fp_dirty = true;
+                            }
+                            let summary = outcome
+                                .content
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .chars()
+                                .take(90)
+                                .collect::<String>();
+                            self.emit(Event::Tool {
+                                name: &call.name,
+                                input,
+                                summary,
+                                is_error: outcome.is_error,
+                            });
+                            if self.research {
+                                seen_names.extend(
+                                    research_check::identifiers(&outcome.content)
+                                        .map(str::to_owned),
+                                );
+                            }
+                            if matches!(call.name.as_str(), "read" | "grep" | "glob") {
+                                let key = format!("{}:{}", call.name, call.arguments);
+                                let n = call_counts.entry(key).or_insert(0);
+                                *n += 1;
+                                let n = *n;
+                                if n >= 2 {
+                                    repeats += 1;
+                                    report.peak_read_repeats =
+                                        report.peak_read_repeats.max(repeats);
+                                }
+                                if n >= 3 {
+                                    let tail = if self.research {
+                                        "write what you need into report.md"
+                                    } else {
+                                        "and make your change"
+                                    };
+                                    outcome.content.push_str(&format!(
+                                        "\n\n[blyte] You have made this exact call {n} times since the workspace last changed; earlier results were dropped from your context to save space. Do not read it again: note what you need from it in your reply, read only the lines you need, {tail}."
+                                    ));
+                                }
+                                if self.research && !read_warn_sent && repeats >= READ_LOOP_WARN {
+                                    read_warn_sent = true;
+                                    outcome.content.push_str(&format!(
+                                        "\n\n[blyte] You have re-read {READ_LOOP_WARN} files or searches since the workspace last changed; earlier results were dropped to save space. Write what you need into report.md now; reading stops at {READ_LOOP_LIMIT}."
+                                    ));
+                                }
+                            }
+                            history.push(Message::ToolResult {
+                                id: call.id.clone(),
+                                name: call.name.clone(),
+                                content: outcome.content,
+                                is_error: outcome.is_error,
+                            });
+                            if repeats >= READ_LOOP_LIMIT && read_loop_turn.is_none() {
+                                report.read_loop = true;
+                                if !self.research {
+                                    report.turn_usage.last_mut().unwrap().tools_ms =
+                                        now().saturating_duration_since(tools_start).as_millis()
+                                            as u64;
+                                    return (Outcome::BudgetExhausted, report);
+                                }
+                                read_loop_turn = Some(turn);
+                            }
+                        }
+                        continue;
+                    }
+
+                    for call in &resp.tool_calls[range] {
+                        if interrupted_during_tools
+                            || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+                        {
+                            interrupted_during_tools = true;
+                            history.push(Message::ToolResult {
+                                id: call.id.clone(),
+                                name: call.name.clone(),
+                                content: "interrupted by user".to_string(),
+                                is_error: true,
+                            });
+                            continue;
+                        }
+                        if deadline.is_some_and(|d| now() >= d) {
+                            report.turn_usage.last_mut().unwrap().tools_ms =
+                                now().saturating_duration_since(tools_start).as_millis() as u64;
+                            return (Outcome::BudgetExhausted, report);
+                        }
+                        report.tool_calls += 1;
+                        *report.tool_counts.entry(call.name.clone()).or_default() += 1;
+
+                        if wrap_up_tools_closed
+                            && self
+                                .fs
+                                .read(&self.root.join("report.md"))
+                                .ok()
+                                .is_some_and(|s| {
+                                    !s.is_empty() && Some(s.as_str()) != wrap_up_report.as_deref()
+                                })
+                        {
+                            wrap_up_tools_closed = false;
+                        }
+                        let read_closed = read_loop_turn.is_some()
+                            && matches!(call.name.as_str(), "read" | "grep" | "glob");
+                        let wrap_up_closed =
+                            wrap_up_tools_closed && !matches!(call.name.as_str(), "write" | "edit");
+                        let tool_closed = read_closed || wrap_up_closed;
+                        let input = format_tool_input(call);
+                        self.emit(Event::ToolStart {
+                            name: &call.name,
+                            input: input.clone(),
+                        });
+                        let mut outcome = if read_closed {
+                            tools::ToolOutcome {
+                                content: "[blyte] reading is closed; write report.md now from what you have found.".to_string(),
+                                is_error: true,
+                            }
+                        } else if wrap_up_closed {
+                            tools::ToolOutcome {
+                                content: "[blyte] almost out of budget: write report.md now (write or edit). Other tools are closed until report.md has changed.".to_string(),
+                                is_error: true,
+                            }
+                        } else {
+                            let tool_timeout = deadline
+                                .map(|d| d.saturating_duration_since(now()))
+                                .unwrap_or(Duration::MAX);
+                            tools::execute_with_timeout_for_mode_and_redactor(
+                                &self.root,
+                                self.shell,
+                                self.fs,
+                                &call.name,
+                                &call.arguments,
+                                tool_timeout,
+                                is_converse,
+                                redactor,
+                            )
+                        };
+
+                        if !tool_closed && !matches!(call.name.as_str(), "read" | "grep" | "glob") {
+                            fp_dirty = true;
+                        }
+
+                        let summary = outcome
+                            .content
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .take(90)
+                            .collect::<String>();
+                        self.emit(Event::Tool {
+                            name: &call.name,
+                            input,
+                            summary,
+                            is_error: outcome.is_error,
+                        });
+
+                        if self.research && !tool_closed {
+                            seen_names.extend(
+                                research_check::identifiers(&outcome.content).map(str::to_owned),
+                            );
+                        }
+                        if !outcome.is_error && matches!(call.name.as_str(), "edit" | "write") {
+                            progressed = true;
+                            call_counts.clear();
+                            repeats = 0;
+                            read_warn_sent = false;
+                        } else if !tool_closed
+                            && matches!(call.name.as_str(), "read" | "grep" | "glob")
+                        {
+                            let key = format!("{}:{}", call.name, call.arguments);
+                            let n = call_counts.entry(key).or_insert(0);
+                            *n += 1;
+                            let n = *n;
+                            if n >= 2 {
+                                repeats += 1;
+                                report.peak_read_repeats = report.peak_read_repeats.max(repeats);
+                            }
+                            if n >= 3 {
+                                let tail = if self.research {
+                                    "write what you need into report.md"
+                                } else {
+                                    "and make your change"
+                                };
+                                outcome.content.push_str(&format!(
+                                    "\n\n[blyte] You have made this exact call {n} times since the workspace last changed; earlier results were dropped from your context to save space. Do not read it again: note what you need from it in your reply, read only the lines you need, {tail}."
+                                ));
+                            }
+                            if self.research && !read_warn_sent && repeats >= READ_LOOP_WARN {
+                                read_warn_sent = true;
+                                outcome.content.push_str(&format!(
+                                    "\n\n[blyte] You have re-read {READ_LOOP_WARN} files or searches since the workspace last changed; earlier results were dropped to save space. Write what you need into report.md now; reading stops at {READ_LOOP_LIMIT}."
+                                ));
+                            }
+                        }
+                        history.push(Message::ToolResult {
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            content: outcome.content,
+                            is_error: outcome.is_error,
+                        });
+                        if repeats >= READ_LOOP_LIMIT && read_loop_turn.is_none() {
+                            report.read_loop = true;
+                            if !self.research {
+                                report.turn_usage.last_mut().unwrap().tools_ms =
+                                    now().saturating_duration_since(tools_start).as_millis() as u64;
+                                return (Outcome::BudgetExhausted, report);
+                            }
+                            read_loop_turn = Some(turn);
+                        }
                     }
                 }
-                if read_loop_turn == Some(turn) {
+                if !interrupted_during_tools && read_loop_turn == Some(turn) {
                     history.push(Message::User(
                         "[blyte] Stop reading; write report.md now from what you have found, mark what you could not confirm as open questions, then stop calling tools.".to_string(),
                     ));
@@ -1690,10 +1906,24 @@ impl<'a> Runner<'a> {
                     .iter()
                     .any(|&p| resp.text.to_lowercase().contains(p))
             {
+                let curr_fp = if fp_dirty {
+                    let fp = self.fingerprint();
+                    fp_dirty = false;
+                    if fp != change_fp {
+                        call_counts.clear();
+                        repeats = 0;
+                        read_warn_sent = false;
+                        change_fp = fp.clone();
+                    }
+                    fp
+                } else {
+                    change_fp.clone()
+                };
                 if let (Some(last_fp), Some(curr_fp), Some(base_commit)) =
-                    (&last_fingerprint, self.fingerprint(), &baseline)
+                    (&last_fingerprint, curr_fp, &baseline)
                 {
-                    if *last_fp == curr_fp && self.check_blocked_at_base(base_commit, &last_failed)
+                    if *last_fp == curr_fp
+                        && self.check_blocked_at_base(base_commit, &last_failed, redactor)
                     {
                         let steps = last_failed.join("; ");
                         let text: String = resp.text.chars().take(300).collect();
@@ -1723,7 +1953,7 @@ impl<'a> Runner<'a> {
             });
             let gate_start = now();
             let (mut passed, mut output, wait_ms, failing) =
-                self.run_gate(state, &last_failed, &mut deadline, now);
+                self.run_gate(state, &last_failed, &mut deadline, now, redactor);
             last_failed = failing;
             if passed && self.research {
                 let mut problems = self.check_report_quotes(seen_names);
@@ -1781,7 +2011,19 @@ impl<'a> Runner<'a> {
                 return (Outcome::BudgetExhausted, report);
             }
 
-            last_fingerprint = self.fingerprint();
+            last_fingerprint = if self.research {
+                None
+            } else {
+                let fp = self.fingerprint();
+                fp_dirty = false;
+                if fp != change_fp {
+                    call_counts.clear();
+                    repeats = 0;
+                    read_warn_sent = false;
+                    change_fp = fp.clone();
+                }
+                fp
+            };
             if last_fingerprint != start_fp {
                 progressed = true;
             }
@@ -1791,6 +2033,7 @@ impl<'a> Runner<'a> {
                     if let Err(msg) = self.reset_to(base) {
                         return (Outcome::Error(msg), report);
                     }
+                    fp_dirty = true;
                     state.runtime.rollbacks += 1;
                     let short_sha = &base[..base.len().min(8)];
                     self.emit(Event::RolledBack { to: short_sha });
@@ -1816,9 +2059,13 @@ impl<'a> Runner<'a> {
                  If it is not caused by your change (disk space, network, a missing service), \
                  say so and stop."
             };
-            history.push(Message::User(format!(
-                "Verification did not pass.\n\n{output}\n\n{advice}{reset_note}"
-            )));
+            push_redacted(
+                history,
+                redactor,
+                Message::User(format!(
+                    "Verification did not pass.\n\n{output}\n\n{advice}{reset_note}"
+                )),
+            );
         }
         (Outcome::BudgetExhausted, report)
     }
@@ -1914,8 +2161,129 @@ pub struct GateRunResult {
     pub failures: Vec<GateStepFailure>,
 }
 
-/// Run one gate step in `dir` through `shell`, returning `(passed, bounded_output)`.
-pub fn run_gate_step(
+#[derive(Debug)]
+struct LastSentMeta {
+    msg_count: usize,
+    folds: Vec<(usize, usize)>,
+    first_hash: Option<u64>,
+    last_hash: Option<u64>,
+}
+
+fn hash_message(msg: &Message) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    match msg {
+        Message::User(s) => {
+            0u8.hash(&mut h);
+            s.hash(&mut h);
+        }
+        Message::UserParts(parts) => {
+            1u8.hash(&mut h);
+            parts.len().hash(&mut h);
+            for p in parts {
+                match p {
+                    blyte_provider::UserPart::Text(t) => {
+                        0u8.hash(&mut h);
+                        t.hash(&mut h);
+                    }
+                    blyte_provider::UserPart::Image { mime_type, data } => {
+                        1u8.hash(&mut h);
+                        mime_type.hash(&mut h);
+                        data.hash(&mut h);
+                    }
+                }
+            }
+        }
+        Message::Assistant(s) => {
+            2u8.hash(&mut h);
+            s.hash(&mut h);
+        }
+        Message::ToolCall {
+            id,
+            name,
+            arguments,
+            signature,
+        } => {
+            3u8.hash(&mut h);
+            id.hash(&mut h);
+            name.hash(&mut h);
+            arguments.to_string().hash(&mut h);
+            signature.hash(&mut h);
+        }
+        Message::ToolResult {
+            id,
+            name,
+            content,
+            is_error,
+        } => {
+            4u8.hash(&mut h);
+            id.hash(&mut h);
+            name.hash(&mut h);
+            content.hash(&mut h);
+            is_error.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn push_redacted(history: &mut Vec<Message>, redactor: &crate::redact::Redactor, mut msg: Message) {
+    redactor.redact_message_in_place(&mut msg);
+    history.push(msg);
+}
+
+fn format_tool_input(call: &blyte_provider::ToolCall) -> String {
+    if call.name == "read" {
+        extract_action_target(&call.name, &call.arguments)
+            .chars()
+            .take(100)
+            .collect()
+    } else {
+        let clean = |s: &str| s.trim_end().replace('\n', " ↵ ");
+        let text = if call.name == "blyte" {
+            format_blyte_tool_input(&call.arguments)
+                .map(|s| clean(&s))
+                .unwrap_or_else(|| clean(&call.arguments.to_string()))
+        } else {
+            call.arguments
+                .get("command")
+                .or_else(|| call.arguments.get("pattern"))
+                .or_else(|| call.arguments.get("path"))
+                .and_then(|v| v.as_str())
+                .map(clean)
+                .unwrap_or_else(|| clean(&call.arguments.to_string()))
+        };
+        if text.chars().count() > 2000 {
+            let mut cut: String = text.chars().take(2000).collect();
+            cut.push('…');
+            cut
+        } else {
+            text
+        }
+    }
+}
+
+fn partition_tool_runs(
+    calls: &[blyte_provider::ToolCall],
+    allow_mcp: bool,
+) -> Vec<(std::ops::Range<usize>, bool)> {
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < calls.len() {
+        if tools::is_parallel_safe_tool(&calls[i].name, allow_mcp) {
+            let start = i;
+            while i < calls.len() && tools::is_parallel_safe_tool(&calls[i].name, allow_mcp) {
+                i += 1;
+            }
+            runs.push((start..i, true));
+        } else {
+            runs.push((i..i + 1, false));
+            i += 1;
+        }
+    }
+    runs
+}
+
+fn run_gate_step_raw(
     shell: &dyn Shell,
     cmd: &str,
     dir: &Path,
@@ -1933,7 +2301,7 @@ pub fn run_gate_step(
         None => Duration::from_secs(1800),
     };
     let wrapped = format!("(export {}=1\n{cmd}\n)", gate_slots::IN_GATE_ENV);
-    let (passed, output) = match shell.exec(&wrapped, dir, timeout) {
+    match shell.exec(&wrapped, dir, timeout) {
         Ok(o) => {
             let merged = o.merged();
             let raw = merged.trim_end();
@@ -1976,7 +2344,31 @@ pub fn run_gate_step(
             };
             (false, text)
         }
-    };
+    }
+}
+
+/// Run one gate step in `dir` through `shell`, redacting output with `redactor`.
+pub fn run_gate_step_with_redactor(
+    shell: &dyn Shell,
+    cmd: &str,
+    dir: &Path,
+    deadline: Option<std::time::Instant>,
+    now: &(dyn Fn() -> std::time::Instant + Sync),
+    redactor: &crate::redact::Redactor,
+) -> (bool, String) {
+    let (passed, output) = run_gate_step_raw(shell, cmd, dir, deadline, now);
+    (passed, redactor.apply(&output))
+}
+
+/// Run one gate step in `dir` through `shell`, returning `(passed, bounded_output)`.
+pub fn run_gate_step(
+    shell: &dyn Shell,
+    cmd: &str,
+    dir: &Path,
+    deadline: Option<std::time::Instant>,
+    now: &(dyn Fn() -> std::time::Instant + Sync),
+) -> (bool, String) {
+    let (passed, output) = run_gate_step_raw(shell, cmd, dir, deadline, now);
     match crate::redact::Redactor::for_root(dir) {
         Ok(redactor) => (passed, redactor.apply(&output)),
         Err(e) => (false, e),
@@ -2005,6 +2397,31 @@ pub fn run_gate_steps(
     )
 }
 
+/// Run a multi-line verification gate in `dir` through `shell` reusing `redactor`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_gate_steps_with_redactor(
+    shell: &dyn Shell,
+    gate: &str,
+    dir: &Path,
+    last_failed: &[String],
+    deadline: &mut Option<std::time::Instant>,
+    on_slot_wait: impl FnOnce(u64),
+    now: &(dyn Fn() -> std::time::Instant + Sync),
+    redactor: &crate::redact::Redactor,
+) -> GateRunResult {
+    run_gate_steps_cancellable_with_redactor(
+        shell,
+        gate,
+        dir,
+        last_failed,
+        deadline,
+        on_slot_wait,
+        now,
+        None,
+        redactor,
+    )
+}
+
 /// Run a multi-line verification gate in `dir` through `shell`, stopping early if `cancel` is triggered.
 #[allow(clippy::too_many_arguments)]
 pub fn run_gate_steps_cancellable(
@@ -2016,6 +2433,43 @@ pub fn run_gate_steps_cancellable(
     on_slot_wait: impl FnOnce(u64),
     now: &(dyn Fn() -> std::time::Instant + Sync),
     cancel: Option<&crate::shell::CancelHandle>,
+) -> GateRunResult {
+    let redactor = match crate::redact::Redactor::for_root(dir) {
+        Ok(r) => r,
+        Err(e) => {
+            return GateRunResult {
+                passed: false,
+                output: e,
+                wait_ms: 0,
+                failures: Vec::new(),
+            };
+        }
+    };
+    run_gate_steps_cancellable_with_redactor(
+        shell,
+        gate,
+        dir,
+        last_failed,
+        deadline,
+        on_slot_wait,
+        now,
+        cancel,
+        &redactor,
+    )
+}
+
+/// Run a multi-line verification gate in `dir` through `shell` reusing `redactor` and stopping early if `cancel` is triggered.
+#[allow(clippy::too_many_arguments)]
+pub fn run_gate_steps_cancellable_with_redactor(
+    shell: &dyn Shell,
+    gate: &str,
+    dir: &Path,
+    last_failed: &[String],
+    deadline: &mut Option<std::time::Instant>,
+    on_slot_wait: impl FnOnce(u64),
+    now: &(dyn Fn() -> std::time::Instant + Sync),
+    cancel: Option<&crate::shell::CancelHandle>,
+    redactor: &crate::redact::Redactor,
 ) -> GateRunResult {
     let (_guard, wait_ms) = if gate_slots::enabled() && !gate_slots::nested() {
         let max_slots = gate_slots::slots();
@@ -2069,7 +2523,8 @@ pub fn run_gate_steps_cancellable(
     let steps = gate_steps(gate);
     if steps.len() <= 1 {
         let step_cmd = steps.first().copied().unwrap_or(gate);
-        let (passed, output) = run_gate_step(shell, step_cmd, dir, *deadline, now);
+        let (passed, output) =
+            run_gate_step_with_redactor(shell, step_cmd, dir, *deadline, now, redactor);
         let failures = if passed {
             Vec::new()
         } else {
@@ -2101,7 +2556,8 @@ pub fn run_gate_steps_cancellable(
         if cancel.is_some_and(crate::shell::CancelHandle::is_cancelled) {
             break;
         }
-        let (passed, output) = run_gate_step(shell, step, dir, *deadline, now);
+        let (passed, output) =
+            run_gate_step_with_redactor(shell, step, dir, *deadline, now, redactor);
         if !passed {
             formatted_failures.push(format!("$ {step}\n{output}"));
             failures.push(GateStepFailure {
@@ -2145,7 +2601,8 @@ pub fn run_gate_steps_cancellable(
         if cancel.is_some_and(crate::shell::CancelHandle::is_cancelled) {
             break;
         }
-        let (passed, output) = run_gate_step(shell, step, dir, *deadline, now);
+        let (passed, output) =
+            run_gate_step_with_redactor(shell, step, dir, *deadline, now, redactor);
         if !passed {
             formatted_failures.push(format!("$ {step}\n{output}"));
             failures.push(GateStepFailure {
