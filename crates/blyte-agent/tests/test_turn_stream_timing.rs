@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use blyte_agent::context::Conversational;
 use blyte_agent::fs::LocalFs;
-use blyte_agent::run::{Budget, FailedAttempt, Outcome, Runner, TurnUsage};
+use blyte_agent::run::{Budget, Event, FailedAttempt, Outcome, Runner, TurnTiming, TurnUsage};
 use blyte_agent::shell::{Output, Shell};
 use blyte_agent::state::State;
 use blyte_provider::{Provider, ProviderError, Request, Response, StreamTiming};
@@ -127,6 +127,7 @@ fn turn_usage_carries_the_calls_stream_timing() {
         done(),
         StreamTiming {
             first_data_ms: Some(7),
+            first_output_ms: None,
             max_gap_ms: 9,
             data_events: 2,
         },
@@ -146,6 +147,7 @@ fn a_retried_timeout_is_recorded_as_a_failed_attempt() {
             Err(ProviderError::Transport("timed out: read".into())),
             StreamTiming {
                 first_data_ms: None,
+                first_output_ms: None,
                 max_gap_ms: 300_000,
                 data_events: 0,
             },
@@ -154,6 +156,7 @@ fn a_retried_timeout_is_recorded_as_a_failed_attempt() {
             done(),
             StreamTiming {
                 first_data_ms: Some(5),
+                first_output_ms: None,
                 max_gap_ms: 6,
                 data_events: 1,
             },
@@ -198,4 +201,125 @@ fn old_reports_still_parse() {
 
     let json = serde_json::to_value(&turn).unwrap();
     assert!(json.get("failed_attempts").is_none());
+}
+
+struct DelayedContentProvider {
+    fail_first: Mutex<bool>,
+    first_event_delay: Duration,
+    first_content_extra_delay: Duration,
+    tail_delay: Duration,
+    last: Mutex<Option<StreamTiming>>,
+}
+
+impl Provider for DelayedContentProvider {
+    fn complete(&self, _req: &Request) -> Result<Response, ProviderError> {
+        let mut fail = self.fail_first.lock().unwrap();
+        if *fail {
+            *fail = false;
+            *self.last.lock().unwrap() = Some(StreamTiming {
+                first_data_ms: None,
+                first_output_ms: None,
+                max_gap_ms: 5,
+                data_events: 0,
+            });
+            return Err(ProviderError::Api {
+                status: 503,
+                body: "overloaded".into(),
+            });
+        }
+        let started = Instant::now();
+        std::thread::sleep(self.first_event_delay);
+        let first_data_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        std::thread::sleep(self.first_content_extra_delay);
+        let first_output_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        std::thread::sleep(self.tail_delay);
+        *self.last.lock().unwrap() = Some(StreamTiming {
+            first_data_ms: Some(first_data_ms),
+            first_output_ms: Some(first_output_ms),
+            max_gap_ms: first_output_ms.saturating_sub(first_data_ms),
+            data_events: 2,
+        });
+        done()
+    }
+
+    fn model_id(&self) -> String {
+        "delayed".into()
+    }
+
+    fn last_stream_timing(&self) -> Option<StreamTiming> {
+        *self.last.lock().unwrap()
+    }
+}
+
+#[test]
+fn event_turn_carries_ordered_timing_and_retries() {
+    let run_case = |fail_first: bool| -> TurnTiming {
+        let provider = DelayedContentProvider {
+            fail_first: Mutex::new(fail_first),
+            first_event_delay: Duration::from_millis(20),
+            first_content_extra_delay: Duration::from_millis(25),
+            tail_delay: Duration::from_millis(15),
+            last: Mutex::new(None),
+        };
+        let captured = Mutex::new(Vec::<TurnTiming>::new());
+        let dir = tempfile::tempdir().unwrap();
+        let on_event = |event: Event<'_>| {
+            if let Event::Turn { timing, .. } = event {
+                captured.lock().unwrap().push(timing);
+            }
+        };
+        let runner = Runner {
+            provider: &provider,
+            shell: &StubShell,
+            fs: &LocalFs,
+            context: &Conversational,
+            root: dir.path().to_path_buf(),
+            budget: Budget {
+                max_turns: 5,
+                max_gate_attempts: 1,
+                max_duration: None::<Duration>,
+            },
+            rollback: false,
+            on_event: Some(&on_event),
+            research: false,
+            claim_check: false,
+            base_check: blyte_agent::run::BaseCheck::None,
+        };
+        let mut state = State::new("g", "true");
+        let (outcome, _) = runner.run_with_clock_and_sleep(&mut state, &Instant::now, &|_| {
+            std::thread::sleep(Duration::from_millis(10));
+        });
+        assert_eq!(outcome, Outcome::Verified);
+        let timings = captured.into_inner().unwrap();
+        assert_eq!(timings.len(), 1);
+        timings[0]
+    };
+
+    let clean = run_case(false);
+    let first_event = clean.first_event_ms.expect("first_event_ms present");
+    let first_output = clean.first_output_ms.expect("first_output_ms present");
+    assert!(
+        first_event <= first_output && first_output <= clean.total_ms,
+        "expected {first_event} <= {first_output} <= {}",
+        clean.total_ms
+    );
+    assert!(first_event >= 20, "first_event_ms {first_event}");
+    assert!(first_output >= 45, "first_output_ms {first_output}");
+    assert_eq!(clean.retries, 0);
+    assert_eq!(clean.retry_wait_ms, 0);
+
+    let retried = run_case(true);
+    let r_first_event = retried.first_event_ms.expect("first_event_ms present");
+    let r_first_output = retried.first_output_ms.expect("first_output_ms present");
+    assert!(
+        r_first_event <= r_first_output && r_first_output <= retried.total_ms,
+        "expected {r_first_event} <= {r_first_output} <= {}",
+        retried.total_ms
+    );
+    assert_eq!(retried.retries, 1);
+    assert!(
+        retried.retry_wait_ms >= 10,
+        "retry_wait_ms {}",
+        retried.retry_wait_ms
+    );
 }

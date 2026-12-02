@@ -156,6 +156,13 @@ fn entries_are_numbered_without_gaps() {
             input_tokens: 120,
             output_tokens: 45,
             cost_usd: Some(0.01),
+            cached_tokens: None,
+            thinking_tokens: None,
+            first_event_ms: None,
+            first_output_ms: None,
+            total_ms: None,
+            retries: None,
+            retry_wait_ms: None,
         },
         EntryBody::ToolStarted {
             name: "read".into(),
@@ -211,6 +218,13 @@ fn entry_json_shape() {
             input_tokens: 300,
             output_tokens: 50,
             cost_usd: Some(0.0025),
+            cached_tokens: None,
+            thinking_tokens: None,
+            first_event_ms: None,
+            first_output_ms: None,
+            total_ms: None,
+            retries: None,
+            retry_wait_ms: None,
         },
     };
     let val = serde_json::to_value(&entry).unwrap();
@@ -371,6 +385,13 @@ fn runner_error_becomes_error_then_idle() {
             input_tokens: 10,
             output_tokens: 5,
             cost_usd: Some(0.005),
+            cached_tokens: None,
+            thinking_tokens: None,
+            first_event_ms: None,
+            first_output_ms: None,
+            total_ms: None,
+            retries: None,
+            retry_wait_ms: None,
         }],
         message: "provider returned 503".into(),
     }]);
@@ -410,6 +431,13 @@ fn runner_panic_becomes_error_then_idle_and_the_next_prompt_runs() {
             input_tokens: 20,
             output_tokens: 10,
             cost_usd: Some(0.002),
+            cached_tokens: None,
+            thinking_tokens: None,
+            first_event_ms: None,
+            first_output_ms: None,
+            total_ms: None,
+            retries: None,
+            retry_wait_ms: None,
         }]),
     ]);
 
@@ -502,6 +530,13 @@ fn idle_sums_turn_costs() {
             input_tokens: 100,
             output_tokens: 50,
             cost_usd: Some(0.0125),
+            cached_tokens: None,
+            thinking_tokens: None,
+            first_event_ms: None,
+            first_output_ms: None,
+            total_ms: None,
+            retries: None,
+            retry_wait_ms: None,
         },
         EntryBody::Turn {
             n: 2,
@@ -509,6 +544,13 @@ fn idle_sums_turn_costs() {
             input_tokens: 200,
             output_tokens: 75,
             cost_usd: Some(0.0275),
+            cached_tokens: None,
+            thinking_tokens: None,
+            first_event_ms: None,
+            first_output_ms: None,
+            total_ms: None,
+            retries: None,
+            retry_wait_ms: None,
         },
     ])]);
 
@@ -538,6 +580,13 @@ fn idle_cost_is_none_when_a_turn_has_no_price() {
             input_tokens: 100,
             output_tokens: 50,
             cost_usd: Some(0.01),
+            cached_tokens: None,
+            thinking_tokens: None,
+            first_event_ms: None,
+            first_output_ms: None,
+            total_ms: None,
+            retries: None,
+            retry_wait_ms: None,
         },
         EntryBody::Turn {
             n: 2,
@@ -545,6 +594,13 @@ fn idle_cost_is_none_when_a_turn_has_no_price() {
             input_tokens: 100,
             output_tokens: 50,
             cost_usd: None,
+            cached_tokens: None,
+            thinking_tokens: None,
+            first_event_ms: None,
+            first_output_ms: None,
+            total_ms: None,
+            retries: None,
+            retry_wait_ms: None,
         },
     ])]);
 
@@ -1254,6 +1310,13 @@ fn entries_are_written_as_they_are_pushed() {
             input_tokens: 100,
             output_tokens: 40,
             cost_usd: Some(0.004),
+            cached_tokens: None,
+            thinking_tokens: None,
+            first_event_ms: None,
+            first_output_ms: None,
+            total_ms: None,
+            retries: None,
+            retry_wait_ms: None,
         },
         EntryBody::ToolStarted {
             name: "read".into(),
@@ -1326,6 +1389,13 @@ fn a_restart_loads_entries_and_continues_numbering() {
         input_tokens: 50,
         output_tokens: 20,
         cost_usd: Some(0.001),
+        cached_tokens: None,
+        thinking_tokens: None,
+        first_event_ms: None,
+        first_output_ms: None,
+        total_ms: None,
+        retries: None,
+        retry_wait_ms: None,
     }])]);
     let session1 = Session::start_with_log("gemini-4-neon".into(), Some(log_path.clone()), |_| {
         Box::new(runner1)
@@ -1345,6 +1415,13 @@ fn a_restart_loads_entries_and_continues_numbering() {
         input_tokens: 60,
         output_tokens: 25,
         cost_usd: Some(0.002),
+        cached_tokens: None,
+        thinking_tokens: None,
+        first_event_ms: None,
+        first_output_ms: None,
+        total_ms: None,
+        retries: None,
+        retry_wait_ms: None,
     }])]);
     let session2 = Session::start_with_log("gemini-4-neon".into(), Some(log_path.clone()), |_| {
         Box::new(runner2)
@@ -1563,6 +1640,13 @@ fn a_loaded_approval_request_is_not_live() {
         input_tokens: 10,
         output_tokens: 5,
         cost_usd: Some(0.001),
+        cached_tokens: None,
+        thinking_tokens: None,
+        first_event_ms: None,
+        first_output_ms: None,
+        total_ms: None,
+        retries: None,
+        retry_wait_ms: None,
     }])]);
     let session =
         Session::start_with_log("gemini-4-neon".into(), Some(log_path), |_| Box::new(runner))
@@ -2107,6 +2191,13 @@ fn idle_entry_records_how_long_the_reply_took() {
                     input_tokens: 100,
                     output_tokens: 50,
                     cost_usd: Some(0.01),
+                    cached_tokens: None,
+                    thinking_tokens: None,
+                    first_event_ms: None,
+                    first_output_ms: None,
+                    total_ms: None,
+                    retries: None,
+                    retry_wait_ms: None,
                 }],
             },
             TimedStep::ErrorWithoutOutput {
@@ -2170,6 +2261,13 @@ fn idle_entry_records_first_output_on_tool_started() {
                     input_tokens: 100,
                     output_tokens: 40,
                     cost_usd: Some(0.01),
+                    cached_tokens: None,
+                    thinking_tokens: None,
+                    first_event_ms: None,
+                    first_output_ms: None,
+                    total_ms: None,
+                    retries: None,
+                    retry_wait_ms: None,
                 },
             ],
         }]),
@@ -2224,4 +2322,150 @@ fn surface_page_shows_reply_time() {
     let html = include_str!("../assets/surface/index.html");
     assert!(html.contains("first_output_seconds"));
     assert!(html.contains("first output"));
+}
+
+#[test]
+fn turn_entry_without_metrics_still_parses_and_new_fields_round_trip() {
+    let legacy_line = r#"{"seq":2,"ts":1700000001,"kind":"turn","n":1,"text":"hello","input_tokens":1200,"output_tokens":300,"cost_usd":0.02}"#;
+    let legacy: Entry = serde_json::from_str(legacy_line).unwrap();
+    assert_eq!(
+        legacy,
+        Entry {
+            seq: 2,
+            ts: 1_700_000_001,
+            body: EntryBody::Turn {
+                n: 1,
+                text: "hello".to_string(),
+                input_tokens: 1200,
+                output_tokens: 300,
+                cost_usd: Some(0.02),
+                cached_tokens: None,
+                thinking_tokens: None,
+                first_event_ms: None,
+                first_output_ms: None,
+                total_ms: None,
+                retries: None,
+                retry_wait_ms: None,
+            },
+        }
+    );
+    let legacy_val = serde_json::to_value(&legacy).unwrap();
+    let legacy_obj = legacy_val.as_object().unwrap();
+    for omitted in [
+        "cached_tokens",
+        "thinking_tokens",
+        "first_event_ms",
+        "first_output_ms",
+        "total_ms",
+        "retries",
+        "retry_wait_ms",
+    ] {
+        assert!(
+            !legacy_obj.contains_key(omitted),
+            "expected legacy turn without {omitted} to omit it: {legacy_val}"
+        );
+    }
+
+    let full = Entry {
+        seq: 3,
+        ts: 1_700_000_002,
+        body: EntryBody::Turn {
+            n: 2,
+            text: "done".to_string(),
+            input_tokens: 245_000,
+            output_tokens: 1_400,
+            cost_usd: Some(0.15),
+            cached_tokens: Some(230_000),
+            thinking_tokens: Some(600),
+            first_event_ms: Some(1_250),
+            first_output_ms: Some(18_200),
+            total_ms: Some(24_000),
+            retries: Some(1),
+            retry_wait_ms: Some(2_000),
+        },
+    };
+    let serialized = serde_json::to_string(&full).unwrap();
+    let round_tripped: Entry = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(round_tripped, full);
+}
+
+#[test]
+fn session_caches_model_discovery_and_exposes_input_token_limit() {
+    let (runner, _calls) = ScriptedRunner::new(Vec::new());
+    let session = Session::start(Box::new(runner), "gemini-2.5-pro".into());
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+
+    let first = session
+        .discovered_models_cached(|| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            vec![
+                (
+                    "gemini".to_string(),
+                    Ok(vec![blyte_provider::ModelInfo {
+                        id: "gemini-2.5-pro".to_string(),
+                        display_name: "Gemini 2.5 Pro".to_string(),
+                        description: None,
+                        provider: "gemini".to_string(),
+                        input_token_limit: Some(1_048_576),
+                    }]),
+                ),
+                (
+                    "anthropic".to_string(),
+                    Ok(vec![blyte_provider::ModelInfo {
+                        id: "claude-sonnet-4-6".to_string(),
+                        display_name: "Claude Sonnet 4.6".to_string(),
+                        description: None,
+                        provider: "anthropic".to_string(),
+                        input_token_limit: None,
+                    }]),
+                ),
+                (
+                    "openai".to_string(),
+                    Err(blyte_provider::ProviderError::Auth("missing key".into())),
+                ),
+            ]
+        })
+        .unwrap();
+
+    let second = session
+        .discovered_models_cached(|| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Vec::new()
+        })
+        .unwrap();
+
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(first.len(), second.len());
+
+    let response = blyte_cli::serve::build_models_response(&second);
+    assert_eq!(response.status, 200);
+    let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    let models = body["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0]["id"], "gemini-2.5-pro");
+    assert_eq!(models[0]["input_token_limit"], 1_048_576);
+    assert_eq!(models[1]["id"], "claude-sonnet-4-6");
+    assert!(models[1]["input_token_limit"].is_null());
+    let unavailable = body["unavailable"].as_array().unwrap();
+    assert_eq!(unavailable.len(), 1);
+    assert_eq!(unavailable[0]["provider"], "openai");
+}
+
+#[test]
+fn session_discovered_models_cached_errors_when_cache_mutex_is_poisoned() {
+    let (runner, _calls) = ScriptedRunner::new(Vec::new());
+    let session = Session::start(Box::new(runner), "gemini-2.5-pro".into());
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = session.discovered_models_cached(|| panic!("simulated discovery panic"));
+    }));
+    assert!(panicked.is_err());
+
+    let err = session
+        .discovered_models_cached(Vec::new)
+        .expect_err("poisoned models cache must return error");
+    assert!(
+        err.contains("models cache mutex is poisoned"),
+        "unexpected error: {err}"
+    );
 }

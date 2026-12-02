@@ -411,6 +411,13 @@ fn message_then_events() {
                 input_tokens: 100,
                 output_tokens: 40,
                 cost_usd: Some(0.005),
+                cached_tokens: None,
+                thinking_tokens: None,
+                first_event_ms: None,
+                first_output_ms: None,
+                total_ms: None,
+                retries: None,
+                retry_wait_ms: None,
             },
             EntryBody::ToolStarted {
                 name: "read".into(),
@@ -3849,6 +3856,13 @@ impl PromptRunner for DoingBlockingRunner {
             input_tokens: 0,
             output_tokens: 0,
             cost_usd: None,
+            cached_tokens: None,
+            thinking_tokens: None,
+            first_event_ms: None,
+            first_output_ms: None,
+            total_ms: None,
+            retries: None,
+            retry_wait_ms: None,
         });
         Ok(())
     }
@@ -4295,6 +4309,13 @@ impl PromptRunner for PeerRecordingRunner {
             input_tokens: 1,
             output_tokens: 1,
             cost_usd: None,
+            cached_tokens: None,
+            thinking_tokens: None,
+            first_event_ms: None,
+            first_output_ms: None,
+            total_ms: None,
+            retries: None,
+            retry_wait_ms: None,
         });
         Ok(())
     }

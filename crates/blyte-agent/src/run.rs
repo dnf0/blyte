@@ -185,6 +185,17 @@ pub struct RunReport {
     pub base_check_passed: Option<bool>,
 }
 
+/// Wall-clock timing of one main-loop model call, measured with a monotonic clock.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TurnTiming {
+    pub first_event_ms: Option<u64>,
+    pub first_output_ms: Option<u64>,
+    pub total_ms: u64,
+    pub retries: u32,
+    /// Time spent before the successful attempt started: failed attempts plus backoff.
+    pub retry_wait_ms: u64,
+}
+
 /// What happened on one turn, emitted as it happens.
 ///
 /// A harness whose selling point is observability printed nothing until the run finished, so a
@@ -200,6 +211,7 @@ pub enum Event<'e> {
         n: u32,
         text: &'e str,
         usage: Usage,
+        timing: TurnTiming,
     },
     /// Emitted immediately before a tool call executes, with the same abbreviated `input` as `Tool`.
     ToolStart {
@@ -1259,6 +1271,7 @@ impl<'a> Runner<'a> {
             // waited out, but never past the deadline: a run that cannot finish in time reports.
             let mut sent_req = redactor.redact_request(&req);
             let model_start = now();
+            let turn_call_start = std::time::Instant::now();
             let mut attempt = 0;
             let mut failed_attempts: Vec<FailedAttempt> = Vec::new();
             let (resp, call_start) = loop {
@@ -1395,11 +1408,31 @@ impl<'a> Runner<'a> {
                 }
             }
 
+            let total_ms = match duration_ms_u64(turn_call_start.elapsed(), "total_ms") {
+                Ok(ms) => ms,
+                Err(err) => return (Outcome::Error(err), report),
+            };
+            // Failed attempts and their backoff: everything before the attempt that succeeded.
+            let retry_wait_ms = match duration_ms_u64(
+                call_start.saturating_duration_since(turn_call_start),
+                "retry_wait_ms",
+            ) {
+                Ok(ms) => ms,
+                Err(err) => return (Outcome::Error(err), report),
+            };
+            let turn_timing = TurnTiming {
+                first_event_ms: timing.first_data_ms,
+                first_output_ms: timing.first_output_ms,
+                total_ms,
+                retries: attempt,
+                retry_wait_ms,
+            };
             let trimmed = resp.text.trim();
             self.emit(Event::Turn {
                 n: turn,
                 text: trimmed,
                 usage: resp.usage,
+                timing: turn_timing,
             });
             if truncated(resp.finish_reason.as_deref()) {
                 last_turn_called_tools = false;
@@ -2498,5 +2531,27 @@ pub fn extract_action_summary(tool: &str, content: &str, is_error: bool) -> Stri
             let first = content.lines().next().unwrap_or("");
             first.chars().take(80).collect()
         }
+    }
+}
+
+fn duration_ms_u64(duration: Duration, label: &str) -> Result<u64, String> {
+    let millis = duration.as_millis();
+    u64::try_from(millis).map_err(|_| format!("{label} duration {millis} ms exceeds u64::MAX"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duration_ms_u64_errors_when_millis_exceeds_u64_max() {
+        assert_eq!(
+            duration_ms_u64(Duration::from_millis(42), "total_ms"),
+            Ok(42)
+        );
+        let huge = Duration::from_secs(u64::MAX);
+        let err = duration_ms_u64(huge, "retry_wait_ms").unwrap_err();
+        assert!(err.contains("retry_wait_ms"), "unexpected error: {err}");
+        assert!(err.contains("u64::MAX"), "unexpected error: {err}");
     }
 }

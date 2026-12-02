@@ -7387,3 +7387,342 @@ const assert = require("assert");
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn turn_footer_renders_timing_cache_retries_and_preserves_legacy_entries() {
+    let harness = r##"
+const assert = require("assert");
+
+const legacyTurn = {
+  seq: 1,
+  ts: 1700000001,
+  kind: "turn",
+  n: 1,
+  text: "hi",
+  input_tokens: 1000,
+  output_tokens: 50,
+  cost_usd: 0.01,
+};
+assert.strictEqual(isValidTurnEntry(legacyTurn), true);
+assert.strictEqual(formatTurnFooter(legacyTurn), "conversation model · turn 1");
+
+const timedTurn = {
+  seq: 2,
+  ts: 1700000002,
+  kind: "turn",
+  n: 2,
+  text: "done",
+  input_tokens: 245000,
+  output_tokens: 800,
+  cost_usd: 0.12,
+  cached_tokens: 230000,
+  thinking_tokens: 400,
+  first_event_ms: 1500,
+  first_output_ms: 18200,
+  total_ms: 24000,
+  retries: 0,
+  retry_wait_ms: 0,
+};
+assert.strictEqual(isValidTurnEntry(timedTurn), true);
+assert.strictEqual(
+  formatTurnFooter(timedTurn),
+  "conversation model · turn 2 · 24 s (first output 18 s) · 245k in, 230k cached"
+);
+
+const retriedTurn = Object.assign({}, timedTurn, { n: 3, retries: 2, retry_wait_ms: 3000 });
+assert.strictEqual(
+  formatTurnFooter(retriedTurn),
+  "conversation model · turn 3 · 24 s (first output 18 s) · 2 retries · 245k in, 230k cached"
+);
+const html = renderTurnActivityLabel(retriedTurn);
+assert.ok(html.includes("2 retries"), html);
+assert.ok(html.includes("245k in, 230k cached"), html);
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn context_ring_covers_empty_known_unknown_thresholds_and_model_switch() {
+    let html = load_surface_html();
+    assert!(
+        html.contains("id=\"context-ring\""),
+        "missing context-ring element"
+    );
+
+    let harness = r##"
+const assert = require("assert");
+
+const ringAttrs = new Map();
+const fillAttrs = new Map();
+const fillEl = {
+  setAttribute(k, v) { fillAttrs.set(k, String(v)); },
+  getAttribute(k) { return fillAttrs.get(k) || null; },
+};
+const ringEl = {
+  setAttribute(k, v) { ringAttrs.set(k, String(v)); },
+  getAttribute(k) { return ringAttrs.get(k) || null; },
+  querySelector(sel) { return sel === ".context-ring-fill" ? fillEl : null; },
+};
+
+function makeNode(html) {
+  const seqMatch = html.match(/data-seq="([^"]+)"/);
+  const replyMatch = html.match(/data-activity-reply="([^"]+)"/);
+  const classes = new Set();
+  const classMatch = html.match(/class="([^"]+)"/);
+  if (classMatch) classMatch[1].split(/\s+/).filter(Boolean).forEach(c => classes.add(c));
+  return {
+    html,
+    seq: seqMatch ? seqMatch[1] : null,
+    replyId: replyMatch ? replyMatch[1] : null,
+    textContent: "",
+    classList: {
+      toggle(name, force) { if (force) classes.add(name); else classes.delete(name); },
+      add(name) { classes.add(name); },
+      remove(name) { classes.delete(name); },
+      contains(name) { return classes.has(name); },
+    },
+    hasAttribute(name) {
+      if (name === "data-seq") return this.seq !== null;
+      if (name === "data-activity-reply") return this.replyId !== null;
+      return false;
+    },
+    getAttribute(name) {
+      if (name === "data-seq") return this.seq;
+      if (name === "data-activity-reply") return this.replyId;
+      return null;
+    },
+    querySelector() { return null; },
+    scrollIntoView() {},
+  };
+}
+
+function makePane(id) {
+  const attrs = new Map();
+  const classes = new Set();
+  return {
+    id,
+    children: [],
+    hidden: false,
+    disabled: false,
+    value: "",
+    innerHTML: "",
+    textContent: "",
+    scrollHeight: 0,
+    scrollTop: 0,
+    clientHeight: 100,
+    style: {},
+    dataset: {},
+    classList: {
+      toggle(name, force) { if (force) classes.add(name); else classes.delete(name); },
+      add(name) { classes.add(name); },
+      remove(name) { classes.delete(name); },
+      contains(name) { return classes.has(name); },
+    },
+    setAttribute(name, val) { attrs.set(name, String(val)); },
+    getAttribute(name) { return attrs.has(name) ? attrs.get(name) : null; },
+    appendChild(node) { this.children.push(node); },
+    insertBefore(node, ref) {
+      const idx = this.children.indexOf(ref);
+      if (idx === -1) this.children.push(node);
+      else this.children.splice(idx, 0, node);
+    },
+    querySelector(sel) {
+      if (sel === ".metric-val") return { textContent: "" };
+      const seqM = sel.match(/^\[data-seq="([^"]+)"\]$/);
+      if (seqM) return this.children.find(c => c.seq === seqM[1]) || null;
+      const replyM = sel.match(/^\[data-activity-reply="([^"]+)"\]$/);
+      if (replyM) return this.children.find(c => c.replyId === replyM[1]) || null;
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+}
+
+const elements = {};
+global.document = {
+  getElementById(id) {
+    if (id === "context-ring") return ringEl;
+    if (!elements[id]) elements[id] = makePane(id);
+    return elements[id];
+  },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  createElement(tag) {
+    if (tag === "template") {
+      return {
+        _inner: "",
+        set innerHTML(v) { this._inner = v; },
+        get content() { return { firstElementChild: makeNode(this._inner) }; },
+      };
+    }
+    return makePane(tag);
+  },
+};
+
+let nextModelsResponse = null;
+global.fetch = async (url) => {
+  if (url === "/api/models") {
+    return nextModelsResponse();
+  }
+  throw new Error("unexpected fetch url: " + url);
+};
+
+const ts = 1700000000;
+
+(async () => {
+  renderContextRing();
+  assert.strictEqual(ringAttrs.get("data-state"), "empty");
+  assert.strictEqual(ringAttrs.get("aria-label"), "Context: no model call yet");
+  assert.strictEqual(ringAttrs.get("title"), "Context: no model call yet");
+
+  applyLogEntries([
+    { seq: 1, ts, kind: "turn", n: 1, text: "reloaded turn", input_tokens: 246000, output_tokens: 100, cost_usd: 0.01 },
+  ]);
+  assert.strictEqual(ringAttrs.get("data-state"), "unknown");
+
+  applySessionState({
+    session_id: "s1",
+    repo: "demo",
+    model: "gemini-2.5-pro",
+    started_at: ts,
+    effort: null,
+    effort_supported: true,
+    busy: false,
+    queued: 0,
+    last_seq: 1,
+  }, true);
+
+  nextModelsResponse = () => ({
+    ok: true,
+    status: 200,
+    async json() {
+      return {
+        models: [
+          { id: "gemini-2.5-pro", effort_supported: true, input_token_limit: 1048576 },
+          { id: "claude-sonnet-4-6", effort_supported: true, input_token_limit: null },
+          { id: "gemini-small", effort_supported: true, input_token_limit: 200000 },
+          { id: "zero-limit-model", effort_supported: false, input_token_limit: 0 },
+        ],
+        unavailable: [],
+      };
+    },
+  });
+  await loadModels();
+
+  assert.strictEqual(ringAttrs.get("data-state"), "known");
+  assert.strictEqual(ringAttrs.get("data-level"), "normal");
+  assert.strictEqual(
+    ringAttrs.get("aria-label"),
+    "Context: 246k of 1,049k tokens (23%), last model call"
+  );
+  assert.strictEqual(ringAttrs.get("title"), ringAttrs.get("aria-label"));
+  const offset23 = parseFloat(fillAttrs.get("stroke-dashoffset"));
+  assert.ok(offset23 > 30 && offset23 < 36, "expected ~76.5% remaining dashoffset, got " + offset23);
+
+  applyLogEntries([
+    { seq: 2, ts: ts + 1, kind: "turn", n: 2, text: "warning turn", input_tokens: 780000, output_tokens: 100, cost_usd: 0.02 },
+  ]);
+  assert.strictEqual(ringAttrs.get("data-level"), "warning");
+
+  applyLogEntries([
+    { seq: 3, ts: ts + 2, kind: "turn", n: 3, text: "danger turn", input_tokens: 960000, output_tokens: 100, cost_usd: 0.03 },
+  ]);
+  assert.strictEqual(ringAttrs.get("data-level"), "danger");
+
+  applyLogEntries([
+    { seq: 4, ts: ts + 3, kind: "model_changed", model: "gemini-small" },
+  ]);
+  assert.strictEqual(
+    ringAttrs.get("aria-label"),
+    "Context: 960k of 1,049k tokens (92%), last model call"
+  );
+
+  applyLogEntries([
+    { seq: 5, ts: ts + 4, kind: "turn", n: 4, text: "small turn", input_tokens: 100000, output_tokens: 100, cost_usd: 0.04 },
+  ]);
+  assert.strictEqual(ringAttrs.get("data-state"), "known");
+  assert.strictEqual(ringAttrs.get("data-level"), "normal");
+  assert.strictEqual(
+    ringAttrs.get("aria-label"),
+    "Context: 100k of 200k tokens (50%), last model call"
+  );
+
+  applyLogEntries([
+    { seq: 6, ts: ts + 5, kind: "model_changed", model: "claude-sonnet-4-6" },
+    { seq: 7, ts: ts + 6, kind: "turn", n: 5, text: "unknown limit", input_tokens: 246000, output_tokens: 100, cost_usd: 0.05 },
+  ]);
+  assert.strictEqual(ringAttrs.get("data-state"), "unknown");
+  assert.strictEqual(
+    ringAttrs.get("aria-label"),
+    "Context: 246k tokens (limit unknown for claude-sonnet-4-6)"
+  );
+
+  applyLogEntries([
+    { seq: 8, ts: ts + 7, kind: "model_changed", model: "zero-limit-model" },
+    { seq: 9, ts: ts + 8, kind: "turn", n: 6, text: "zero limit", input_tokens: 12000, output_tokens: 100, cost_usd: 0.06 },
+  ]);
+  assert.strictEqual(ringAttrs.get("data-state"), "unknown");
+  assert.strictEqual(
+    ringAttrs.get("aria-label"),
+    "Context: 12k tokens (limit unknown for zero-limit-model)"
+  );
+
+  applyLogEntries([
+    { seq: 10, ts: ts + 9, kind: "model_changed", model: "gemini-2.5-pro" },
+    { seq: 11, ts: ts + 10, kind: "turn", n: 7, text: "partial failure", input_tokens: 246000, output_tokens: 100, cost_usd: 0.07 },
+  ]);
+  nextModelsResponse = () => ({
+    ok: true,
+    status: 200,
+    async json() {
+      return {
+        models: [
+          { id: "gpt-5.5", provider: "chatgpt", effort_supported: true, input_token_limit: null },
+        ],
+        unavailable: [
+          { provider: "Google Gemini", error: "provider returned 502: bad gateway" },
+        ],
+      };
+    },
+  });
+  await loadModels();
+  assert.strictEqual(ringAttrs.get("data-state"), "unknown");
+  assert.strictEqual(
+    ringAttrs.get("aria-label"),
+    "Context: 246k tokens (limit unknown: Google Gemini: provider returned 502: bad gateway)"
+  );
+
+  applyLogEntries([
+    { seq: 12, ts: ts + 11, kind: "model_changed", model: "gpt-5.5" },
+    { seq: 13, ts: ts + 12, kind: "turn", n: 8, text: "chatgpt turn", input_tokens: 50000, output_tokens: 100, cost_usd: 0.08 },
+  ]);
+  assert.strictEqual(ringAttrs.get("data-state"), "unknown");
+  assert.strictEqual(
+    ringAttrs.get("aria-label"),
+    "Context: 50k tokens (limit unknown for gpt-5.5)"
+  );
+
+  applyLogEntries([
+    { seq: 14, ts: ts + 13, kind: "model_changed", model: "gemini-2.5-pro" },
+    { seq: 15, ts: ts + 14, kind: "turn", n: 9, text: "full failure", input_tokens: 246000, output_tokens: 100, cost_usd: 0.09 },
+  ]);
+  nextModelsResponse = () => ({
+    ok: false,
+    status: 502,
+    async json() {
+      return { error: "no models available: gemini: HTTP 502" };
+    },
+  });
+  await loadModels();
+  assert.strictEqual(ringAttrs.get("data-state"), "unknown");
+  assert.strictEqual(
+    ringAttrs.get("aria-label"),
+    "Context: 246k tokens (limit unknown: no models available: gemini: HTTP 502)"
+  );
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}

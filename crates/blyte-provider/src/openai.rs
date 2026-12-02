@@ -399,11 +399,16 @@ impl OpenAi {
                     if id.is_empty() {
                         continue;
                     }
+                    let input_token_limit = m
+                        .get("context_length")
+                        .and_then(|v| v.as_u64())
+                        .filter(|&n| n > 0);
                     out.push(ModelInfo {
                         id: id.to_string(),
                         display_name: id.to_string(),
                         description: None,
                         provider: self.prefix.clone(),
+                        input_token_limit,
                     });
                 }
             }

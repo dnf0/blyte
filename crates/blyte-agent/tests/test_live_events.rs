@@ -342,6 +342,7 @@ impl Provider for DelayedStreamProvider {
     fn last_stream_timing(&self) -> Option<blyte_provider::StreamTiming> {
         Some(blyte_provider::StreamTiming {
             first_data_ms: Some(self.first_data_ms),
+            first_output_ms: None,
             max_gap_ms: 10,
             data_events: 2,
         })

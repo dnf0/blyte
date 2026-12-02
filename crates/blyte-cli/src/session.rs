@@ -73,6 +73,13 @@ pub enum EntryBody {
         input_tokens: u64,
         output_tokens: u64,
         cost_usd: Option<f64>,
+        cached_tokens: Option<u64>,
+        thinking_tokens: Option<u64>,
+        first_event_ms: Option<u64>,
+        first_output_ms: Option<u64>,
+        total_ms: Option<u64>,
+        retries: Option<u32>,
+        retry_wait_ms: Option<u64>,
     },
     ToolStarted {
         name: String,
@@ -158,6 +165,20 @@ enum EntryBodyWire {
         input_tokens: u64,
         output_tokens: u64,
         cost_usd: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cached_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_event_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_output_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retries: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_wait_ms: Option<u64>,
     },
     ToolStarted {
         name: String,
@@ -241,12 +262,26 @@ impl From<EntryBody> for EntryBodyWire {
                 input_tokens,
                 output_tokens,
                 cost_usd,
+                cached_tokens,
+                thinking_tokens,
+                first_event_ms,
+                first_output_ms,
+                total_ms,
+                retries,
+                retry_wait_ms,
             } => EntryBodyWire::Turn {
                 n,
                 text,
                 input_tokens,
                 output_tokens,
                 cost_usd,
+                cached_tokens,
+                thinking_tokens,
+                first_event_ms,
+                first_output_ms,
+                total_ms,
+                retries,
+                retry_wait_ms,
             },
             EntryBody::ToolStarted { name, input } => EntryBodyWire::ToolStarted { name, input },
             EntryBody::ToolFinished {
@@ -371,12 +406,26 @@ impl TryFrom<EntryBodyWire> for EntryBody {
                 input_tokens,
                 output_tokens,
                 cost_usd,
+                cached_tokens,
+                thinking_tokens,
+                first_event_ms,
+                first_output_ms,
+                total_ms,
+                retries,
+                retry_wait_ms,
             } => EntryBody::Turn {
                 n,
                 text,
                 input_tokens,
                 output_tokens,
                 cost_usd,
+                cached_tokens,
+                thinking_tokens,
+                first_event_ms,
+                first_output_ms,
+                total_ms,
+                retries,
+                retry_wait_ms,
             },
             EntryBodyWire::ToolStarted { name, input } => EntryBody::ToolStarted { name, input },
             EntryBodyWire::ToolFinished {
@@ -817,13 +866,25 @@ impl PromptRunner for AgentRunner {
             blyte_agent::run::Event::FirstOutput { at } => {
                 on_first_output(*at);
             }
-            blyte_agent::run::Event::Turn { n, text, usage } => {
+            blyte_agent::run::Event::Turn {
+                n,
+                text,
+                usage,
+                timing,
+            } => {
                 emit(EntryBody::Turn {
                     n: *n,
                     text: (*text).to_string(),
                     input_tokens: usage.input + usage.cached,
                     output_tokens: usage.output + usage.thinking,
                     cost_usd: pricing.map(|p| p.cost(usage)),
+                    cached_tokens: Some(usage.cached),
+                    thinking_tokens: Some(usage.thinking),
+                    first_event_ms: timing.first_event_ms,
+                    first_output_ms: timing.first_output_ms,
+                    total_ms: Some(timing.total_ms),
+                    retries: Some(timing.retries),
+                    retry_wait_ms: Some(timing.retry_wait_ms),
                 });
             }
             blyte_agent::run::Event::ToolStart { name, input } => {
@@ -1224,10 +1285,13 @@ impl SessionState {
 
 type ActivityHook = Arc<dyn Fn(Option<&str>, SurfaceState) + Send + Sync>;
 
+pub type CachedModelsDiscovery = Vec<(String, Result<Vec<blyte_provider::ModelInfo>, String>)>;
+
 struct Shared {
     state: Mutex<SessionState>,
     activity_hook: Mutex<Option<ActivityHook>>,
     hook_run_lock: Mutex<()>,
+    models_cache: Mutex<Option<CachedModelsDiscovery>>,
     log_cv: Condvar,
     work_cv: Condvar,
     approval_cv: Condvar,
@@ -1272,6 +1336,7 @@ impl Shared {
             }),
             activity_hook: Mutex::new(None),
             hook_run_lock: Mutex::new(()),
+            models_cache: Mutex::new(None),
             log_cv: Condvar::new(),
             work_cv: Condvar::new(),
             approval_cv: Condvar::new(),
@@ -1343,6 +1408,7 @@ impl Shared {
             state: Mutex::new(state),
             activity_hook: Mutex::new(None),
             hook_run_lock: Mutex::new(()),
+            models_cache: Mutex::new(None),
             log_cv: Condvar::new(),
             work_cv: Condvar::new(),
             approval_cv: Condvar::new(),
@@ -1399,6 +1465,30 @@ fn lock_turn_totals(
 }
 
 impl Session {
+    pub fn discovered_models_cached<F>(&self, discover: F) -> Result<CachedModelsDiscovery, String>
+    where
+        F: FnOnce() -> Vec<(
+            String,
+            Result<Vec<blyte_provider::ModelInfo>, blyte_provider::ProviderError>,
+        )>,
+    {
+        let mut slot = self
+            .guard
+            .shared
+            .models_cache
+            .lock()
+            .map_err(|_| "models cache mutex is poisoned".to_string())?;
+        if let Some(ref cached) = *slot {
+            return Ok(cached.clone());
+        }
+        let discovered: CachedModelsDiscovery = discover()
+            .into_iter()
+            .map(|(provider, res)| (provider, res.map_err(|e| e.to_string())))
+            .collect();
+        *slot = Some(discovered.clone());
+        Ok(discovered)
+    }
+
     #[allow(clippy::type_complexity)]
     pub fn set_activity_hook(&self, hook: Box<dyn Fn(Option<&str>, SurfaceState) + Send + Sync>) {
         let mut slot = self

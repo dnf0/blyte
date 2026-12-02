@@ -386,6 +386,9 @@ pub struct ToolCall {
 pub struct StreamTiming {
     /// Milliseconds from the start of the call to its first data event; `None` if none arrived.
     pub first_data_ms: Option<u64>,
+    /// Milliseconds from the start of the call to its first non-thought output (text or tool call); `None` if none arrived.
+    #[serde(default)]
+    pub first_output_ms: Option<u64>,
     /// The longest wait for data, in milliseconds: from the start of the call to the first
     /// data event, between consecutive data events, or from the last data event to the end
     /// of the stream (its end, an error, or a timeout).
@@ -602,6 +605,9 @@ pub struct ModelInfo {
     pub description: Option<String>,
     /// Provider identifier (e.g. `gemini`).
     pub provider: String,
+    /// Maximum input tokens accepted by the model, when reported by the provider.
+    #[serde(default)]
+    pub input_token_limit: Option<u64>,
 }
 
 pub trait Provider {

@@ -288,6 +288,7 @@ fn duration_ms(d: Duration) -> u64 {
 fn no_data_timing(started: Instant) -> StreamTiming {
     StreamTiming {
         first_data_ms: None,
+        first_output_ms: None,
         max_gap_ms: duration_ms(started.elapsed()),
         data_events: 0,
     }
@@ -862,6 +863,18 @@ impl Gemini {
                             .and_then(|b| b.as_bool())
                             .unwrap_or(false);
 
+                        let has_non_thought_output = part.get("functionCall").is_some()
+                            || (!thought_flag
+                                && part
+                                    .get("text")
+                                    .and_then(|t| t.as_str())
+                                    .is_some_and(|s| !s.is_empty()));
+                        if has_non_thought_output {
+                            timing.first_output_ms = timing
+                                .first_output_ms
+                                .or(Some(duration_ms(now.duration_since(started))));
+                        }
+
                         let can_concat = is_text_only
                             && merged_parts.last().is_some_and(|prev| {
                                 prev.get("text").and_then(|t| t.as_str()).is_some()
@@ -975,11 +988,17 @@ impl Gemini {
                     .and_then(|d| d.as_str())
                     .map(String::from);
 
+                let input_token_limit = m
+                    .get("inputTokenLimit")
+                    .and_then(|v| v.as_u64())
+                    .filter(|&n| n > 0);
+
                 out.push(ModelInfo {
                     id,
                     display_name,
                     description,
                     provider: "gemini".to_string(),
+                    input_token_limit,
                 });
             }
         }

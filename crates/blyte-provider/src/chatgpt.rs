@@ -487,6 +487,7 @@ impl Provider for ChatGpt {
             display_name: "gpt-5.5".to_string(),
             description: None,
             provider: "chatgpt".to_string(),
+            input_token_limit: None,
         }])
     }
 }

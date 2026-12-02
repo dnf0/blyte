@@ -204,12 +204,79 @@ impl ReplSession {
     }
 }
 
+fn format_tokens_short(tokens: u64) -> String {
+    if tokens < 1_000 {
+        return tokens.to_string();
+    }
+    let k = (tokens + 500) / 1_000;
+    let digits = k.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+    for (idx, ch) in digits.chars().enumerate() {
+        let remaining = digits.len() - idx;
+        if idx > 0 && remaining.is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.push('k');
+    out
+}
+
+pub fn format_turn_metrics(
+    usage: &blyte_provider::Usage,
+    timing: &blyte_agent::run::TurnTiming,
+) -> Option<String> {
+    let total_in = usage.input + usage.cached;
+    if timing.total_ms == 0
+        && timing.first_output_ms.is_none()
+        && total_in == 0
+        && timing.retries == 0
+    {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if let Some(first_output_ms) = timing.first_output_ms {
+        parts.push(format!(
+            "first output {:.1} s",
+            first_output_ms as f64 / 1_000.0
+        ));
+    }
+    parts.push(format!("total {:.1} s", timing.total_ms as f64 / 1_000.0));
+    if timing.retries > 0 {
+        let label = if timing.retries == 1 {
+            "retry"
+        } else {
+            "retries"
+        };
+        parts.push(format!("{} {label}", timing.retries));
+    }
+    if total_in > 0 {
+        if usage.cached > 0 {
+            parts.push(format!(
+                "{} in ({} cached)",
+                format_tokens_short(total_in),
+                format_tokens_short(usage.cached)
+            ));
+        } else {
+            parts.push(format!("{} in", format_tokens_short(total_in)));
+        }
+    }
+    Some(parts.join(" · "))
+}
+
 /// Formats a runtime event emitted during agent turn or gate execution.
 pub fn format_event(event: &blyte_agent::run::Event<'_>) -> String {
     match event {
-        blyte_agent::run::Event::Turn { n, text, .. } => {
-            format!("[Turn {}] {}", n, text)
-        }
+        blyte_agent::run::Event::Turn {
+            n,
+            text,
+            usage,
+            timing,
+        } => match format_turn_metrics(usage, timing) {
+            Some(metrics) if text.is_empty() => format!("[Turn {n}] {metrics}"),
+            Some(metrics) => format!("[Turn {n}] {metrics}\n{text}"),
+            None => format!("[Turn {n}] {text}"),
+        },
         blyte_agent::run::Event::Tool {
             name,
             input,
@@ -270,6 +337,7 @@ mod tests {
             n: 1,
             text: "Thinking about plan",
             usage: Default::default(),
+            timing: Default::default(),
         };
         let s1 = format_event(&e1);
         assert!(s1.contains('1') && s1.contains("Thinking about plan"));
@@ -320,6 +388,7 @@ mod tests {
             n: 3,
             text: &text,
             usage: Default::default(),
+            timing: Default::default(),
         };
         let formatted = format_event(&event);
         assert_eq!(formatted, format!("[Turn 3] {text}"));
@@ -334,6 +403,7 @@ mod tests {
             n: 1,
             text,
             usage: Default::default(),
+            timing: Default::default(),
         };
         assert_eq!(
             format_event(&event),
@@ -348,9 +418,35 @@ mod tests {
             n: 1,
             text: &text,
             usage: Default::default(),
+            timing: Default::default(),
         };
         let formatted = format_event(&event);
         assert_eq!(formatted.chars().count(), "[Turn 1] ".len() + 100);
+    }
+
+    #[test]
+    fn test_format_event_turn_with_timing_and_cache() {
+        let event = Event::Turn {
+            n: 2,
+            text: "",
+            usage: blyte_provider::Usage {
+                input: 15_000,
+                cached: 230_000,
+                output: 500,
+                thinking: 200,
+            },
+            timing: blyte_agent::run::TurnTiming {
+                first_event_ms: Some(2_000),
+                first_output_ms: Some(18_200),
+                total_ms: 24_000,
+                retries: 0,
+                retry_wait_ms: 0,
+            },
+        };
+        assert_eq!(
+            format_event(&event),
+            "[Turn 2] first output 18.2 s · total 24.0 s · 245k in (230k cached)"
+        );
     }
 
     #[test]

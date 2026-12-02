@@ -12,6 +12,7 @@ fn parse_models_list_filters_generate_content_and_strips_prefix() {
                 "name": "models/gemini-3.8-flash",
                 "displayName": "Gemini 3.8 Flash",
                 "description": "Next generation multimodal model",
+                "inputTokenLimit": 1048576,
                 "supportedGenerationMethods": ["generateContent", "countTokens"]
             },
             {
@@ -31,6 +32,7 @@ fn parse_models_list_filters_generate_content_and_strips_prefix() {
             display_name: "Gemini 3.8 Flash".into(),
             description: Some("Next generation multimodal model".into()),
             provider: "gemini".into(),
+            input_token_limit: Some(1_048_576),
         }
     );
 }
@@ -54,6 +56,7 @@ fn parse_models_list_handles_missing_display_name_or_description() {
             display_name: "gemini-pro-custom".into(),
             description: None,
             provider: "gemini".into(),
+            input_token_limit: None,
         }
     );
 }
@@ -65,6 +68,23 @@ fn parse_models_list_handles_empty_or_missing_models() {
 
     let missing = json!({});
     assert_eq!(Gemini::parse_models_list(&missing).unwrap(), Vec::new());
+}
+
+#[test]
+fn parse_models_list_treats_zero_input_token_limit_as_none() {
+    let v = json!({
+        "models": [
+            {
+                "name": "models/gemini-zero-limit",
+                "displayName": "Gemini Zero Limit",
+                "inputTokenLimit": 0,
+                "supportedGenerationMethods": ["generateContent"]
+            }
+        ]
+    });
+    let models = Gemini::parse_models_list(&v).expect("parsing should succeed");
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].input_token_limit, None);
 }
 
 #[test]
