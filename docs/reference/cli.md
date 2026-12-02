@@ -481,7 +481,7 @@ Options:
 ### Subcommands
 
 - `blyte mcp list [--json]` — lists every configured MCP server from `~/.config/blyte/mcp.json` and the current repository's `.mcp.json` (showing transport/target, source, enabled/trusted status, and approval mode). Secrets are never printed.
-- `blyte mcp add <NAME> <URL_OR_COMMAND> [--transport <http|stdio>] [--header KEY=VAL]... [--env KEY=VAL]... [--approval <read_only|auto|ask>] [--replace] [-- <ARGS>...]` — adds a server to `~/.config/blyte/mcp.json`. Transport is inferred (`http://` or `https://` for Streamable HTTP, otherwise stdio) when `--transport` is omitted.
+- `blyte mcp add <NAME> <URL_OR_COMMAND> [--transport <http|stdio>] [--header KEY=VAL]... [--env KEY=VAL]... [--client-id ID] [--client-secret SECRET] [--callback-port PORT] [--scope SCOPE]... [--approval <read_only|auto|ask>] [--replace] [-- <ARGS>...]` — adds a server to `~/.config/blyte/mcp.json`. Transport is inferred (`http://` or `https://` for Streamable HTTP, otherwise stdio) when `--transport` is omitted. The `--client-id`, `--client-secret`, `--callback-port`, and repeatable `--scope` options configure pre-registered OAuth 2.1 client credentials for remote HTTP servers that do not support Dynamic Client Registration. `${ENV_VAR}` placeholders are supported in `--client-id` and `--client-secret`.
 - `blyte mcp remove <NAME>` — removes a user-level server from `~/.config/blyte/mcp.json`.
 - `blyte mcp auth <NAME> [--no-open]` — runs an OAuth 2.1 PKCE browser flow against a remote HTTP MCP server using a loopback redirect listener, saves the resulting tokens in `~/.config/blyte/mcp-auth.json`, and verifies the connection. Pass `--no-open` to print the authorization URL instead of opening a browser window.
 - `blyte mcp logout <NAME>` — removes stored OAuth tokens for `<NAME>` from `~/.config/blyte/mcp-auth.json`.
@@ -497,6 +497,16 @@ User-level servers live in `$XDG_CONFIG_HOME/blyte/mcp.json` (default `~/.config
       "url": "https://mcp.notion.com/mcp",
       "approval": "read_only"
     },
+    "slack": {
+      "url": "https://mcp.slack.com/mcp",
+      "approval": "read_only",
+      "oauth": {
+        "client_id": "${SLACK_CLIENT_ID}",
+        "client_secret": "${SLACK_CLIENT_SECRET}",
+        "callback_port": 8765,
+        "scopes": ["search:read.public", "channels:history"]
+      }
+    },
     "filesystem": {
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
@@ -510,15 +520,31 @@ Repositories can also ship a project-level `.mcp.json` using the same schema. Pr
 
 ### OAuth 2.1 examples (Notion and Slack)
 
+Servers that support Dynamic Client Registration (such as Notion) can be added with just their URL:
+
 ```bash
 blyte mcp add notion https://mcp.notion.com/mcp
 blyte mcp auth notion
+```
 
-blyte mcp add slack https://mcp.slack.com/mcp
+Servers that do not expose a `registration_endpoint` and require a pre-registered OAuth app (such as Slack at `https://mcp.slack.com/mcp`) need `client_id` (and usually `client_secret` and a fixed `callback_port`):
+
+1. Register `http://127.0.0.1:8765/callback` (matching your chosen `--callback-port`) as an OAuth Redirect URL on your Slack / OAuth App.
+2. Add the server with your app's credentials (using `${ENV_VAR}` references so secrets stay out of `mcp.json`) and run `blyte mcp auth`:
+
+```bash
+blyte mcp add slack https://mcp.slack.com/mcp \
+  --client-id '${SLACK_CLIENT_ID}' \
+  --client-secret '${SLACK_CLIENT_SECRET}' \
+  --callback-port 8765 \
+  --scope search:read.public \
+  --scope channels:history
 blyte mcp auth slack
 ```
 
-When the remote server advertises OAuth 2.1 Protected Resource Metadata (`RFC 9728`) and Authorization Server Metadata (`RFC 8414`), `blyte mcp auth` performs Dynamic Client Registration if needed, opens the PKCE authorization URL in your browser, exchanges the callback code on a local loopback port, and stores the access/refresh tokens in `~/.config/blyte/mcp-auth.json`.
+You can also configure or update `Client ID`, `Client Secret`, `Callback Port`, and `Scopes` directly from the web surface's **Integrations** panel (either in the **Add custom integration** form or via the **OAuth config** section on an HTTP server card).
+
+When the remote server advertises OAuth 2.1 Protected Resource Metadata (`RFC 9728`) and Authorization Server Metadata (`RFC 8414`), `blyte mcp auth` uses the configured `oauth.client_id` (skipping Dynamic Client Registration) or performs Dynamic Client Registration if supported, opens the PKCE authorization URL in your browser, listens on `127.0.0.1:<callback_port>` (or an ephemeral loopback port when unset), exchanges the callback code using `client_secret_post` when a `client_secret` is configured, and stores the access/refresh tokens in `~/.config/blyte/mcp-auth.json`. Configured `client_secret` values are redacted from logs, model output, and API responses.
 
 ### Approval modes
 

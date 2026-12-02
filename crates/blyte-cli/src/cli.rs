@@ -154,6 +154,18 @@ pub struct McpAddArgs {
     /// Overwrite an existing server with the same name
     #[arg(long)]
     pub replace: bool,
+    /// Pre-registered OAuth client ID for non-DCR HTTP servers (supports ${ENV_VAR})
+    #[arg(long = "client-id", value_name = "ID")]
+    pub client_id: Option<String>,
+    /// Pre-registered OAuth client secret for HTTP servers (supports ${ENV_VAR})
+    #[arg(long = "client-secret", value_name = "SECRET")]
+    pub client_secret: Option<String>,
+    /// Fixed localhost callback port for OAuth redirect URI http://127.0.0.1:<PORT>/callback
+    #[arg(long = "callback-port", value_name = "PORT")]
+    pub callback_port: Option<u16>,
+    /// Explicit OAuth scope to request (repeatable)
+    #[arg(long = "scope", value_name = "SCOPE")]
+    pub scopes: Vec<String>,
     /// Arguments passed to a stdio server command (after `--`)
     #[arg(last = true, value_name = "ARGS")]
     pub args: Vec<String>,

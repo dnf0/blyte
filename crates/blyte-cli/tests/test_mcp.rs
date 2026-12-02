@@ -1014,3 +1014,94 @@ fn cli_mcp_add_list_and_remove_workflow() {
     assert!(saved.mcp_servers.contains_key("github"));
     assert!(!saved.mcp_servers.contains_key("localfs"));
 }
+
+#[test]
+fn cli_mcp_add_with_oauth_client_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let xdg = dir.path().join("xdg");
+    let work = dir.path().join("project");
+    std::fs::create_dir_all(&work).unwrap();
+
+    let add_slack = run_cli(
+        &xdg,
+        &work,
+        &[
+            "mcp",
+            "add",
+            "slack",
+            "https://mcp.slack.com/mcp",
+            "--client-id",
+            "slack-client-123",
+            "--client-secret",
+            "raw-secret-never-shown",
+            "--callback-port",
+            "8765",
+            "--scope",
+            "channels:read",
+            "--scope",
+            "users:read",
+            "--approval",
+            "read_only",
+        ],
+    );
+    assert!(
+        add_slack.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&add_slack.stderr)
+    );
+
+    let mcp_json_path = xdg.join("blyte").join("mcp.json");
+    let saved = load_config_file(&mcp_json_path).unwrap();
+    let entry = saved
+        .mcp_servers
+        .get("slack")
+        .expect("slack server should be saved");
+    let oauth = entry.oauth.as_ref().expect("oauth config should be saved");
+    assert_eq!(oauth.client_id.as_deref(), Some("slack-client-123"));
+    assert_eq!(
+        oauth.client_secret.as_deref(),
+        Some("raw-secret-never-shown")
+    );
+    assert_eq!(oauth.callback_port, Some(8765));
+    assert_eq!(
+        oauth.scopes,
+        Some(vec!["channels:read".to_string(), "users:read".to_string()])
+    );
+
+    let list_json = run_cli(&xdg, &work, &["mcp", "list", "--json"]);
+    assert!(list_json.status.success());
+    let list_stdout = String::from_utf8_lossy(&list_json.stdout);
+    assert!(!list_stdout.contains("raw-secret-never-shown"));
+
+    let stdio_rejected = run_cli(
+        &xdg,
+        &work,
+        &[
+            "mcp",
+            "add",
+            "bad_stdio",
+            "echo",
+            "--transport",
+            "stdio",
+            "--client-id",
+            "cid",
+        ],
+    );
+    assert!(!stdio_rejected.status.success());
+    assert!(String::from_utf8_lossy(&stdio_rejected.stderr).contains("http servers"));
+
+    let zero_port_rejected = run_cli(
+        &xdg,
+        &work,
+        &[
+            "mcp",
+            "add",
+            "bad_port",
+            "https://mcp.slack.com/mcp",
+            "--callback-port",
+            "0",
+        ],
+    );
+    assert!(!zero_port_rejected.status.success());
+    assert!(String::from_utf8_lossy(&zero_port_rejected.stderr).contains("callback_port"));
+}

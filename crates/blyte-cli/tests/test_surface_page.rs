@@ -6681,3 +6681,278 @@ fn integrations_panel_poll_preserves_dom_popup_fallback_and_mutation_errors() {
 "#;
     run_surface_script(harness);
 }
+
+#[test]
+fn integrations_panel_oauth_config_add_form_and_server_card_update() {
+    let harness = r#"
+(async () => {
+  const assert = require("assert");
+
+  function makeNode(tag) {
+    const listeners = {};
+    const attrs = {};
+    const node = {
+      tagName: String(tag || "DIV").toUpperCase(),
+      type: "",
+      className: "",
+      textContent: "",
+      value: "",
+      placeholder: "",
+      href: "",
+      target: "",
+      rel: "",
+      checked: false,
+      disabled: false,
+      hidden: false,
+      open: false,
+      style: {},
+      dataset: {},
+      children: [],
+      attributes: attrs,
+      replaceCount: 0,
+      classList: {
+        _set: new Set(),
+        add(c) { this._set.add(c); node.className = Array.from(this._set).join(" "); },
+        remove(c) { this._set.delete(c); node.className = Array.from(this._set).join(" "); },
+        toggle(c, force) {
+          const on = force === undefined ? !this._set.has(c) : !!force;
+          if (on) this._set.add(c); else this._set.delete(c);
+          node.className = Array.from(this._set).join(" ");
+          return on;
+        },
+        contains(c) { return this._set.has(c); },
+      },
+      appendChild(child) { this.children.push(child); return child; },
+      replaceChildren(...items) { this.replaceCount += 1; this.children = items.slice(); },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+      addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+      async trigger(ev, eventObj) {
+        const evt = Object.assign({
+          preventDefault() {},
+          stopPropagation() {},
+          target: node,
+        }, eventObj || {});
+        for (const fn of (listeners[ev] || [])) {
+          await fn(evt);
+        }
+        await new Promise(r => setTimeout(r, 0));
+      },
+      focus() {},
+    };
+    return node;
+  }
+
+  const elements = {};
+  function getEl(id) {
+    if (!elements[id]) {
+      elements[id] = makeNode("div");
+      elements[id].id = id;
+    }
+    return elements[id];
+  }
+
+  getEl("integrations-panel").hidden = false;
+  getEl("integrations-backdrop").hidden = false;
+  getEl("integrations-alert-dot").hidden = true;
+  getEl("integrations-error").hidden = true;
+  getEl("mcp-add-error").hidden = true;
+  getEl("mcp-add-transport").value = "http";
+  getEl("mcp-add-approval").value = "read_only";
+
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    createElement(tag) { return makeNode(tag); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+
+  global.window = {
+    open() { return null; },
+    addEventListener() {},
+  };
+
+  let servers = [];
+  const recordedRequests = [];
+
+  global.fetch = async (url, opts) => {
+    opts = opts || {};
+    const method = opts.method || "GET";
+    const parsedBody = opts.body ? JSON.parse(opts.body) : null;
+    recordedRequests.push({ url, method, headers: opts.headers || {}, body: parsedBody });
+
+    if (url === "/api/mcp/servers" && method === "GET") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { servers: JSON.parse(JSON.stringify(servers)) };
+        },
+      };
+    }
+
+    if (url === "/api/mcp/servers" && method === "POST") {
+      const oauthMeta = parsedBody.oauth ? {
+        client_id: parsedBody.oauth.client_id || null,
+        has_client_secret: !!parsedBody.oauth.client_secret,
+        callback_port: parsedBody.oauth.callback_port || null,
+        scopes: parsedBody.oauth.scopes || null,
+      } : null;
+      const created = {
+        name: parsedBody.name,
+        transport: "http",
+        target: parsedBody.url,
+        source: "user",
+        trusted: true,
+        enabled: true,
+        approval: parsedBody.approval || "read_only",
+        status: "needs_auth",
+        last_error: null,
+        has_oauth_tokens: false,
+        oauth: oauthMeta,
+        tools: [],
+      };
+      servers = [created];
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { server: JSON.parse(JSON.stringify(created)) };
+        },
+      };
+    }
+
+    if (url === "/api/mcp/servers/slack/oauth" && method === "POST") {
+      const existing = servers[0];
+      const hasSecret = parsedBody.clear_client_secret
+        ? false
+        : (parsedBody.client_secret ? true : !!(existing.oauth && existing.oauth.has_client_secret));
+      const updatedOauth = {
+        client_id: parsedBody.client_id || null,
+        has_client_secret: hasSecret,
+        callback_port: parsedBody.callback_port || null,
+        scopes: parsedBody.scopes || null,
+      };
+      servers = [Object.assign({}, existing, { oauth: updatedOauth })];
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { server: JSON.parse(JSON.stringify(servers[0])) };
+        },
+      };
+    }
+
+    throw new Error("unexpected fetch: " + method + " " + url);
+  };
+
+  function collectAll(node, pred, out) {
+    out = out || [];
+    if (!node) return out;
+    if (pred(node)) out.push(node);
+    for (const c of (node.children || [])) collectAll(c, pred, out);
+    return out;
+  }
+
+  surfaceToken = "tok-oauth-ui";
+  pollingStopped = false;
+  mcpPanelOpen = true;
+
+  getEl("mcp-add-name").value = "slack";
+  getEl("mcp-add-transport").value = "http";
+  getEl("mcp-add-url").value = "https://mcp.slack.com/mcp";
+  getEl("mcp-add-oauth-client-id").value = "slack-cid-1";
+  getEl("mcp-add-oauth-client-secret").value = "${SLACK_CLIENT_SECRET}";
+  getEl("mcp-add-oauth-callback-port").value = "8765";
+  getEl("mcp-add-oauth-scopes").value = "channels:read, users:read";
+
+  updateMcpAddOAuthHint();
+  assert.ok(
+    getEl("mcp-add-oauth-callback-hint").textContent.includes("http://127.0.0.1:8765/callback"),
+    "add form callback hint must show fixed loopback callback URL"
+  );
+
+  await submitAddMcpForm();
+  const addReq = recordedRequests.find(r => r.url === "/api/mcp/servers" && r.method === "POST");
+  assert.ok(addReq, "expected POST /api/mcp/servers");
+  assert.deepStrictEqual(addReq.body.oauth, {
+    client_id: "slack-cid-1",
+    client_secret: "${SLACK_CLIENT_SECRET}",
+    callback_port: 8765,
+    scopes: ["channels:read", "users:read"],
+  });
+
+  const listEl = getEl("integrations-list");
+  const oauthToggleBtn = collectAll(
+    listEl,
+    n => n.tagName === "BUTTON" && n.getAttribute("data-mcp-oauth-toggle") === "slack"
+  )[0];
+  assert.ok(oauthToggleBtn, "HTTP server card in needs_auth must render OAuth config button");
+
+  const oauthPanelBefore = collectAll(
+    listEl,
+    n => n.getAttribute("data-mcp-oauth-form") === "slack"
+  )[0];
+  assert.ok(oauthPanelBefore, "OAuth config form must exist on needs_auth HTTP server card");
+  assert.strictEqual(oauthPanelBefore.hidden, true, "OAuth config form starts collapsed");
+
+  await oauthToggleBtn.trigger("click");
+  const oauthPanel = collectAll(
+    listEl,
+    n => n.getAttribute("data-mcp-oauth-form") === "slack"
+  )[0];
+  assert.ok(oauthPanel, "clicking OAuth config must render inline OAuth config form");
+  assert.strictEqual(oauthPanel.hidden, false, "clicking OAuth config must reveal form");
+
+  const cidInput = collectAll(oauthPanel, n => n.getAttribute("data-mcp-oauth-client-id") === "slack")[0];
+  const secretInput = collectAll(oauthPanel, n => n.getAttribute("data-mcp-oauth-client-secret") === "slack")[0];
+  const portInput = collectAll(oauthPanel, n => n.getAttribute("data-mcp-oauth-callback-port") === "slack")[0];
+  const scopesInput = collectAll(oauthPanel, n => n.getAttribute("data-mcp-oauth-scopes") === "slack")[0];
+  const hintEl = collectAll(oauthPanel, n => n.getAttribute("data-mcp-oauth-hint") === "slack")[0];
+  const saveBtn = collectAll(
+    oauthPanel,
+    n => n.getAttribute("data-mcp-action") === "save-oauth" && n.getAttribute("data-mcp-name") === "slack"
+  )[0];
+
+  assert.strictEqual(cidInput.value, "slack-cid-1");
+  assert.strictEqual(secretInput.value, "");
+  assert.ok(secretInput.placeholder.includes("keep saved secret"));
+  assert.strictEqual(portInput.value, "8765");
+  assert.strictEqual(scopesInput.value, "channels:read users:read");
+  assert.ok(hintEl.textContent.includes("http://127.0.0.1:8765/callback"));
+
+  cidInput.value = "slack-cid-2";
+  await cidInput.trigger("input");
+  portInput.value = "9090";
+  await portInput.trigger("input");
+  assert.ok(hintEl.textContent.includes("http://127.0.0.1:9090/callback"));
+  scopesInput.value = "search:read, users:read";
+  await scopesInput.trigger("input");
+
+  await saveBtn.trigger("click");
+  await new Promise(resolve => setImmediate(resolve));
+  const updateReq = recordedRequests.find(
+    r => r.url === "/api/mcp/servers/slack/oauth" && r.method === "POST"
+  );
+  assert.ok(updateReq, "expected POST /api/mcp/servers/slack/oauth");
+  assert.strictEqual(updateReq.headers["X-Blyte-Token"], "tok-oauth-ui");
+  assert.deepStrictEqual(updateReq.body, {
+    client_id: "slack-cid-2",
+    callback_port: 9090,
+    scopes: ["search:read", "users:read"],
+  });
+  assert.strictEqual(servers[0].oauth.client_id, "slack-cid-2");
+  assert.strictEqual(servers[0].oauth.has_client_secret, true);
+  assert.strictEqual(servers[0].oauth.callback_port, 9090);
+
+  stopAllPolling();
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+    run_surface_script(harness);
+}

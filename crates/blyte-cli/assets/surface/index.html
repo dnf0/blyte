@@ -3573,6 +3573,50 @@
       border-color: var(--brand-rust);
     }
 
+    .mcp-oauth-box {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px;
+      border-radius: 4px;
+      background: var(--color-card);
+      border: 1px solid var(--color-line);
+    }
+
+    .mcp-oauth-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 6px;
+    }
+
+    .mcp-oauth-hint {
+      font-size: 11px;
+      color: var(--color-muted);
+      word-break: break-all;
+    }
+
+    .mcp-oauth-clear-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      color: var(--color-muted);
+    }
+
+    .mcp-oauth-actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 6px;
+    }
+
+    .mcp-card-toggles {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
     .mcp-tools-list {
       display: flex;
       flex-direction: column;
@@ -3808,6 +3852,28 @@
                 <span class="mcp-field-label">Headers (optional, one Key: Value per line)</span>
                 <textarea id="mcp-add-headers" rows="2" placeholder="X-Api-Key: ${MY_API_KEY}" autocomplete="off"></textarea>
               </label>
+              <div class="mcp-oauth-box" id="mcp-add-oauth-fields">
+                <div class="mcp-field-label">OAuth client (optional, for non-DCR servers like Slack)</div>
+                <div class="mcp-oauth-grid">
+                  <label class="mcp-field">
+                    <span class="mcp-field-label">Client ID</span>
+                    <input id="mcp-add-oauth-client-id" type="text" placeholder="e.g. 12345.67890 or ${CLIENT_ID}" autocomplete="off">
+                  </label>
+                  <label class="mcp-field">
+                    <span class="mcp-field-label">Client Secret</span>
+                    <input id="mcp-add-oauth-client-secret" type="password" placeholder="optional or ${CLIENT_SECRET}" autocomplete="off">
+                  </label>
+                  <label class="mcp-field">
+                    <span class="mcp-field-label">Callback Port</span>
+                    <input id="mcp-add-oauth-callback-port" type="number" min="1" max="65535" placeholder="e.g. 8765" autocomplete="off">
+                  </label>
+                  <label class="mcp-field">
+                    <span class="mcp-field-label">Scopes (space-separated)</span>
+                    <input id="mcp-add-oauth-scopes" type="text" placeholder="e.g. search:read channels:read" autocomplete="off">
+                  </label>
+                </div>
+                <div id="mcp-add-oauth-callback-hint" class="mcp-oauth-hint mono">Callback URL: http://127.0.0.1:&lt;port&gt;/callback</div>
+              </div>
             </div>
             <div id="mcp-add-stdio-fields" class="mcp-form-group" hidden>
               <label class="mcp-field">
@@ -3937,6 +4003,8 @@
     let mcpPollTimer = null;
     let mcpFetchInFlight = false;
     const openMcpToolLists = new Set();
+    const openMcpOAuthEditors = new Set();
+    const mcpOAuthDrafts = new Map();
     const mcpBusyServers = new Set();
     const mcpPendingAuthUrls = new Map();
     let lastRenderedMcpListKey = null;
@@ -10324,8 +10392,60 @@
     function removeMcpServerFromState(name) {
       mcpServers = mcpServers.filter(s => !isPlainObject(s) || s.name !== name);
       openMcpToolLists.delete(name);
+      openMcpOAuthEditors.delete(name);
+      mcpOAuthDrafts.delete(name);
       mcpBusyServers.delete(name);
       mcpPendingAuthUrls.delete(name);
+    }
+
+    function formatMcpOAuthCallbackHint(portRaw) {
+      const trimmed = typeof portRaw === "string" ? portRaw.trim() : (portRaw != null ? String(portRaw).trim() : "");
+      if (trimmed) {
+        return "Callback URL: http://127.0.0.1:" + trimmed + "/callback";
+      }
+      return "Callback URL: http://127.0.0.1:<port>/callback";
+    }
+
+    function parseMcpOAuthFields(rawClientId, rawClientSecret, rawCallbackPort, rawScopes, clearClientSecret) {
+      const clientId = typeof rawClientId === "string" ? rawClientId.trim() : "";
+      const clientSecret = typeof rawClientSecret === "string" ? rawClientSecret.trim() : "";
+      const portText = typeof rawCallbackPort === "string" ? rawCallbackPort.trim() : (rawCallbackPort != null ? String(rawCallbackPort).trim() : "");
+      const scopesText = typeof rawScopes === "string" ? rawScopes.trim() : "";
+
+      let callbackPort = null;
+      if (portText) {
+        const parsed = Number(portText);
+        if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+          return { oauth: null, error: "Callback port must be an integer between 1 and 65535." };
+        }
+        callbackPort = parsed;
+      }
+
+      const scopes = scopesText
+        ? scopesText.split(/[\s,]+/).map(s => s.trim()).filter(Boolean)
+        : [];
+
+      const oauth = {
+        client_id: clientId || null,
+        callback_port: callbackPort,
+        scopes: scopes.length > 0 ? scopes : null,
+      };
+      if (clearClientSecret) {
+        oauth.clear_client_secret = true;
+      } else if (clientSecret) {
+        oauth.client_secret = clientSecret;
+      }
+
+      const hasAny = Boolean(clientId || clientSecret || clearClientSecret || callbackPort !== null || scopes.length > 0);
+      return { oauth: hasAny ? oauth : null, payload: oauth, error: null };
+    }
+
+    function updateMcpAddOAuthHint() {
+      const portEl = document.getElementById("mcp-add-oauth-callback-port");
+      const hintEl = document.getElementById("mcp-add-oauth-callback-hint");
+      if (hintEl) {
+        hintEl.textContent = formatMcpOAuthCallbackHint(portEl ? portEl.value : "");
+      }
     }
 
     function renderIntegrationsButton() {
@@ -10558,6 +10678,18 @@
 
       const tools = Array.isArray(srv.tools) ? srv.tools : [];
       const isToolsOpen = openMcpToolLists.has(srv.name);
+      const canConfigureOAuth = srv.transport === "http" && srv.source === "user";
+      const showOAuthToggle = canConfigureOAuth && (
+        srv.status === "needs_auth"
+        || srv.status === "error"
+        || Boolean(srv.oauth)
+        || openMcpOAuthEditors.has(srv.name)
+      );
+      const isOAuthOpen = showOAuthToggle && openMcpOAuthEditors.has(srv.name);
+
+      const togglesRow = document.createElement("div");
+      togglesRow.className = "mcp-card-toggles";
+
       const toolsToggle = document.createElement("button");
       toolsToggle.type = "button";
       toolsToggle.className = "mcp-tools-toggle";
@@ -10572,7 +10704,182 @@
         }
         renderIntegrationsList();
       });
-      card.appendChild(toolsToggle);
+      togglesRow.appendChild(toolsToggle);
+
+      if (showOAuthToggle) {
+        const oauthToggle = document.createElement("button");
+        oauthToggle.type = "button";
+        oauthToggle.className = "btn mcp-oauth-toggle";
+        oauthToggle.textContent = srv.oauth && srv.oauth.client_id ? "OAuth config (configured)" : "OAuth config";
+        oauthToggle.disabled = busy;
+        oauthToggle.setAttribute("data-mcp-oauth-toggle", srv.name);
+        oauthToggle.setAttribute("aria-expanded", isOAuthOpen ? "true" : "false");
+        oauthToggle.addEventListener("click", () => {
+          if (openMcpOAuthEditors.has(srv.name)) {
+            openMcpOAuthEditors.delete(srv.name);
+          } else {
+            openMcpOAuthEditors.add(srv.name);
+          }
+          renderIntegrationsList();
+        });
+        togglesRow.appendChild(oauthToggle);
+      }
+
+      card.appendChild(togglesRow);
+
+      if (showOAuthToggle) {
+        const existingOAuth = isPlainObject(srv.oauth) ? srv.oauth : {};
+        const draft = mcpOAuthDrafts.get(srv.name) || {
+          clientId: typeof existingOAuth.client_id === "string" ? existingOAuth.client_id : "",
+          clientSecret: "",
+          clearClientSecret: false,
+          callbackPort: existingOAuth.callback_port != null ? String(existingOAuth.callback_port) : "",
+          scopes: Array.isArray(existingOAuth.scopes) ? existingOAuth.scopes.join(" ") : "",
+        };
+
+        const oauthForm = document.createElement("div");
+        oauthForm.className = "mcp-oauth-box";
+        oauthForm.hidden = !isOAuthOpen;
+        oauthForm.setAttribute("data-mcp-oauth-form", srv.name);
+
+        const oauthGrid = document.createElement("div");
+        oauthGrid.className = "mcp-oauth-grid";
+
+        const cidLabel = document.createElement("label");
+        cidLabel.className = "mcp-field";
+        const cidSpan = document.createElement("span");
+        cidSpan.className = "mcp-field-label";
+        cidSpan.textContent = "Client ID";
+        const cidInput = document.createElement("input");
+        cidInput.type = "text";
+        cidInput.value = draft.clientId;
+        cidInput.placeholder = "Pre-registered client ID or ${CLIENT_ID}";
+        cidInput.disabled = busy;
+        cidInput.setAttribute("data-mcp-oauth-client-id", srv.name);
+        cidInput.addEventListener("input", () => {
+          const cur = mcpOAuthDrafts.get(srv.name) || { ...draft };
+          cur.clientId = cidInput.value;
+          mcpOAuthDrafts.set(srv.name, cur);
+        });
+        cidLabel.appendChild(cidSpan);
+        cidLabel.appendChild(cidInput);
+        oauthGrid.appendChild(cidLabel);
+
+        const secLabel = document.createElement("label");
+        secLabel.className = "mcp-field";
+        const secSpan = document.createElement("span");
+        secSpan.className = "mcp-field-label";
+        secSpan.textContent = existingOAuth.has_client_secret ? "Client Secret (saved)" : "Client Secret";
+        const secInput = document.createElement("input");
+        secInput.type = "password";
+        secInput.value = draft.clientSecret;
+        secInput.placeholder = existingOAuth.has_client_secret
+          ? "Leave blank to keep saved secret"
+          : "Optional secret or ${CLIENT_SECRET}";
+        secInput.disabled = busy;
+        secInput.setAttribute("data-mcp-oauth-client-secret", srv.name);
+        secInput.addEventListener("input", () => {
+          const cur = mcpOAuthDrafts.get(srv.name) || { ...draft };
+          cur.clientSecret = secInput.value;
+          mcpOAuthDrafts.set(srv.name, cur);
+        });
+        secLabel.appendChild(secSpan);
+        secLabel.appendChild(secInput);
+        oauthGrid.appendChild(secLabel);
+
+        const portLabel = document.createElement("label");
+        portLabel.className = "mcp-field";
+        const portSpan = document.createElement("span");
+        portSpan.className = "mcp-field-label";
+        portSpan.textContent = "Callback Port";
+        const portInput = document.createElement("input");
+        portInput.type = "number";
+        portInput.value = draft.callbackPort;
+        portInput.placeholder = "e.g. 8765";
+        portInput.disabled = busy;
+        portInput.setAttribute("data-mcp-oauth-callback-port", srv.name);
+        portLabel.appendChild(portSpan);
+        portLabel.appendChild(portInput);
+        oauthGrid.appendChild(portLabel);
+
+        const scopesLabel = document.createElement("label");
+        scopesLabel.className = "mcp-field";
+        const scopesSpan = document.createElement("span");
+        scopesSpan.className = "mcp-field-label";
+        scopesSpan.textContent = "Scopes";
+        const scopesInput = document.createElement("input");
+        scopesInput.type = "text";
+        scopesInput.value = draft.scopes;
+        scopesInput.placeholder = "e.g. search:read channels:read";
+        scopesInput.disabled = busy;
+        scopesInput.setAttribute("data-mcp-oauth-scopes", srv.name);
+        scopesInput.addEventListener("input", () => {
+          const cur = mcpOAuthDrafts.get(srv.name) || { ...draft };
+          cur.scopes = scopesInput.value;
+          mcpOAuthDrafts.set(srv.name, cur);
+        });
+        scopesLabel.appendChild(scopesSpan);
+        scopesLabel.appendChild(scopesInput);
+        oauthGrid.appendChild(scopesLabel);
+
+        oauthForm.appendChild(oauthGrid);
+
+        const hintEl = document.createElement("div");
+        hintEl.className = "mcp-oauth-hint mono";
+        hintEl.setAttribute("data-mcp-oauth-hint", srv.name);
+        hintEl.textContent = formatMcpOAuthCallbackHint(draft.callbackPort);
+        portInput.addEventListener("input", () => {
+          const cur = mcpOAuthDrafts.get(srv.name) || { ...draft };
+          cur.callbackPort = portInput.value;
+          mcpOAuthDrafts.set(srv.name, cur);
+          hintEl.textContent = formatMcpOAuthCallbackHint(portInput.value);
+        });
+        oauthForm.appendChild(hintEl);
+
+        let clearSecretInput = null;
+        if (existingOAuth.has_client_secret) {
+          const clearWrap = document.createElement("label");
+          clearWrap.className = "mcp-oauth-clear-wrap";
+          clearSecretInput = document.createElement("input");
+          clearSecretInput.type = "checkbox";
+          clearSecretInput.checked = Boolean(draft.clearClientSecret);
+          clearSecretInput.disabled = busy;
+          clearSecretInput.setAttribute("data-mcp-oauth-clear-secret", srv.name);
+          clearSecretInput.addEventListener("change", () => {
+            const cur = mcpOAuthDrafts.get(srv.name) || { ...draft };
+            cur.clearClientSecret = Boolean(clearSecretInput.checked);
+            mcpOAuthDrafts.set(srv.name, cur);
+          });
+          const clearText = document.createElement("span");
+          clearText.textContent = "Clear saved client secret";
+          clearWrap.appendChild(clearSecretInput);
+          clearWrap.appendChild(clearText);
+          oauthForm.appendChild(clearWrap);
+        }
+
+        const oauthActions = document.createElement("div");
+        oauthActions.className = "mcp-oauth-actions";
+        const saveOAuthBtn = document.createElement("button");
+        saveOAuthBtn.type = "button";
+        saveOAuthBtn.className = "btn btn-primary mcp-save-oauth-btn";
+        saveOAuthBtn.textContent = "Save OAuth config";
+        saveOAuthBtn.disabled = busy;
+        saveOAuthBtn.setAttribute("data-mcp-action", "save-oauth");
+        saveOAuthBtn.setAttribute("data-mcp-name", srv.name);
+        saveOAuthBtn.addEventListener("click", () => {
+          saveMcpOAuthConfig(srv.name, {
+            clientId: cidInput.value,
+            clientSecret: secInput.value,
+            callbackPort: portInput.value,
+            scopes: scopesInput.value,
+            clearClientSecret: clearSecretInput ? Boolean(clearSecretInput.checked) : false,
+          });
+        });
+        oauthActions.appendChild(saveOAuthBtn);
+        oauthForm.appendChild(oauthActions);
+
+        card.appendChild(oauthForm);
+      }
 
       const toolsList = document.createElement("div");
       toolsList.className = "mcp-tools-list";
@@ -10622,6 +10929,7 @@
         servers: Array.isArray(mcpServers) ? mcpServers : [],
         busy: Array.from(mcpBusyServers).sort(),
         openTools: Array.from(openMcpToolLists).sort(),
+        openOAuth: Array.from(openMcpOAuthEditors).sort(),
         authUrls: Array.from(mcpPendingAuthUrls.entries()).sort((a, b) => a[0].localeCompare(b[0])),
       });
     }
@@ -10784,6 +11092,28 @@
       await postMcpAction(name, route, { approval });
     }
 
+    async function saveMcpOAuthConfig(name, fields) {
+      const parsed = parseMcpOAuthFields(
+        fields && fields.clientId,
+        fields && fields.clientSecret,
+        fields && fields.callbackPort,
+        fields && fields.scopes,
+        Boolean(fields && fields.clearClientSecret)
+      );
+      if (parsed.error) {
+        setMcpError(parsed.error);
+        renderIntegrationsPanel();
+        return null;
+      }
+      const route = "/api/mcp/servers/" + encodeURIComponent(name) + "/oauth";
+      const data = await postMcpAction(name, route, parsed.payload);
+      if (data && isPlainObject(data.server)) {
+        mcpOAuthDrafts.delete(name);
+        renderIntegrationsPanel();
+      }
+      return data;
+    }
+
     async function trustMcpServer(name) {
       const route = "/api/mcp/servers/" + encodeURIComponent(name) + "/trust";
       await postMcpAction(name, route, {});
@@ -10935,6 +11265,10 @@
       const approvalEl = document.getElementById("mcp-add-approval");
       const urlEl = document.getElementById("mcp-add-url");
       const headersEl = document.getElementById("mcp-add-headers");
+      const oauthClientIdEl = document.getElementById("mcp-add-oauth-client-id");
+      const oauthClientSecretEl = document.getElementById("mcp-add-oauth-client-secret");
+      const oauthCallbackPortEl = document.getElementById("mcp-add-oauth-callback-port");
+      const oauthScopesEl = document.getElementById("mcp-add-oauth-scopes");
       const commandEl = document.getElementById("mcp-add-command");
       const argsEl = document.getElementById("mcp-add-args");
 
@@ -10966,9 +11300,23 @@
           setMcpAddError(parsed.error);
           return;
         }
+        const parsedOAuth = parseMcpOAuthFields(
+          oauthClientIdEl ? oauthClientIdEl.value : "",
+          oauthClientSecretEl ? oauthClientSecretEl.value : "",
+          oauthCallbackPortEl ? oauthCallbackPortEl.value : "",
+          oauthScopesEl ? oauthScopesEl.value : "",
+          false
+        );
+        if (parsedOAuth.error) {
+          setMcpAddError(parsedOAuth.error);
+          return;
+        }
         payload.url = url;
         if (Object.keys(parsed.headers).length > 0) {
           payload.headers = parsed.headers;
+        }
+        if (parsedOAuth.oauth) {
+          payload.oauth = parsedOAuth.oauth;
         }
       }
 
@@ -11000,6 +11348,11 @@
       if (nameEl) nameEl.value = "";
       if (urlEl) urlEl.value = "";
       if (headersEl) headersEl.value = "";
+      if (oauthClientIdEl) oauthClientIdEl.value = "";
+      if (oauthClientSecretEl) oauthClientSecretEl.value = "";
+      if (oauthCallbackPortEl) oauthCallbackPortEl.value = "";
+      if (oauthScopesEl) oauthScopesEl.value = "";
+      updateMcpAddOAuthHint();
       if (commandEl) commandEl.value = "";
       if (argsEl) argsEl.value = "";
       renderIntegrationsPanel();
@@ -11049,6 +11402,13 @@
           updateMcpAddTransportFields();
         });
         updateMcpAddTransportFields();
+      }
+      const addOAuthPortEl = document.getElementById("mcp-add-oauth-callback-port");
+      if (addOAuthPortEl) {
+        addOAuthPortEl.addEventListener("input", () => {
+          updateMcpAddOAuthHint();
+        });
+        updateMcpAddOAuthHint();
       }
       const addForm = document.getElementById("mcp-add-form");
       if (addForm) {

@@ -89,6 +89,190 @@ fn default_enabled() -> bool {
     true
 }
 
+/// Optional pre-registered OAuth 2.1 client settings for a remote HTTP MCP server.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthClientConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
+}
+
+impl fmt::Debug for OAuthClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthClientConfig")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("callback_port", &self.callback_port)
+            .field("scopes", &self.scopes)
+            .finish()
+    }
+}
+
+/// Environment-expanded OAuth 2.1 client settings ready for an OAuth flow.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ResolvedOAuthClientConfig {
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub callback_port: Option<u16>,
+    pub scopes: Option<Vec<String>>,
+}
+
+impl fmt::Debug for ResolvedOAuthClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedOAuthClientConfig")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("callback_port", &self.callback_port)
+            .field("scopes", &self.scopes)
+            .finish()
+    }
+}
+
+impl OAuthClientConfig {
+    /// Returns true when no OAuth client fields are set.
+    pub fn is_empty(&self) -> bool {
+        self.client_id
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+            && self
+                .client_secret
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            && self.callback_port.is_none()
+            && self
+                .scopes
+                .as_ref()
+                .is_none_or(|scopes| scopes.iter().all(|s| s.trim().is_empty()))
+    }
+
+    /// Trims string fields and drops empty entries; returns `None` when nothing remains.
+    pub fn normalized(self) -> Option<Self> {
+        let client_id = self
+            .client_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let client_secret = self
+            .client_secret
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let scopes = self
+            .scopes
+            .map(|items| {
+                let mut seen = std::collections::BTreeSet::new();
+                let mut cleaned = Vec::new();
+                for item in items {
+                    let trimmed = item.trim();
+                    if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                        cleaned.push(trimmed.to_string());
+                    }
+                }
+                cleaned
+            })
+            .filter(|items| !items.is_empty());
+        let out = Self {
+            client_id,
+            client_secret,
+            callback_port: self.callback_port,
+            scopes,
+        };
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+
+    /// Validates OAuth client settings for `server_name`.
+    pub fn validate(&self, server_name: &str) -> Result<(), McpConfigError> {
+        if self.callback_port == Some(0) {
+            return Err(McpConfigError::InvalidServer {
+                name: server_name.to_string(),
+                reason: "oauth.callback_port must be between 1 and 65535".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Returns whether a non-empty `client_secret` value is configured.
+    pub fn has_client_secret(&self) -> bool {
+        self.client_secret
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    /// Expands `${ENV_VAR}` references in `client_id` and `client_secret`.
+    pub fn resolve(
+        &self,
+        server_name: &str,
+        env_lookup: &EnvLookup,
+    ) -> Result<ResolvedOAuthClientConfig, McpConfigError> {
+        let client_id = match self.client_id.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                let expanded = expand_env_vars(raw.trim(), env_lookup)
+                    .map_err(|err| err.with_context(server_name, "oauth.client_id"))?;
+                let trimmed = expanded.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            _ => None,
+        };
+        let client_secret = match self.client_secret.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                let expanded = expand_env_vars(raw.trim(), env_lookup)
+                    .map_err(|err| err.with_context(server_name, "oauth.client_secret"))?;
+                let trimmed = expanded.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            _ => None,
+        };
+        let scopes = self
+            .scopes
+            .as_ref()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|items| !items.is_empty());
+        Ok(ResolvedOAuthClientConfig {
+            client_id,
+            client_secret,
+            callback_port: self.callback_port,
+            scopes,
+        })
+    }
+
+    /// Expands `${ENV_VAR}` references using process environment and blyte's env file.
+    pub fn resolve_from_system(
+        &self,
+        server_name: &str,
+    ) -> Result<ResolvedOAuthClientConfig, McpConfigError> {
+        let lookup = EnvLookup::from_system()?;
+        self.resolve(server_name, &lookup)
+    }
+}
+
 /// Standard `mcpServers.<name>` entry compatible with Claude Code / Cursor configs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerConfig {
@@ -104,6 +288,8 @@ pub struct ServerConfig {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<OAuthClientConfig>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
     #[serde(default)]
@@ -125,6 +311,7 @@ impl ServerConfig {
             env,
             url: None,
             headers: BTreeMap::new(),
+            oauth: None,
             enabled: true,
             approval,
         }
@@ -143,9 +330,16 @@ impl ServerConfig {
             env: BTreeMap::new(),
             url: Some(url.into()),
             headers,
+            oauth: None,
             enabled: true,
             approval,
         }
+    }
+
+    /// Attaches optional OAuth client settings to this server configuration.
+    pub fn with_oauth(mut self, oauth: Option<OAuthClientConfig>) -> Self {
+        self.oauth = oauth.and_then(OAuthClientConfig::normalized);
+        self
     }
 
     /// Infers and validates the transport kind for this server entry.
@@ -216,6 +410,19 @@ impl ServerConfig {
                     reason: format!("http server url must start with http:// or https://: {url}"),
                 });
             }
+            if let Some(oauth) = &self.oauth {
+                if oauth.callback_port == Some(0) {
+                    return Err(McpConfigError::InvalidServer {
+                        name: server_name.to_string(),
+                        reason: "oauth.callback_port must be between 1 and 65535".to_string(),
+                    });
+                }
+            }
+        } else if self.oauth.as_ref().is_some_and(|o| !o.is_empty()) {
+            return Err(McpConfigError::InvalidServer {
+                name: server_name.to_string(),
+                reason: "stdio server cannot specify 'oauth'".to_string(),
+            });
         }
 
         Ok(kind)
@@ -254,6 +461,30 @@ impl ServerConfig {
             update_str(&mut hasher, v);
         }
         update_str(&mut hasher, self.approval.as_str());
+        if let Some(oauth) = &self.oauth {
+            if !oauth.is_empty() {
+                hasher.update([1u8]);
+                update_opt_str(&mut hasher, oauth.client_id.as_deref());
+                update_opt_str(&mut hasher, oauth.client_secret.as_deref());
+                match oauth.callback_port {
+                    Some(port) => {
+                        hasher.update([1u8]);
+                        hasher.update(port.to_be_bytes());
+                    }
+                    None => hasher.update([0u8]),
+                }
+                match &oauth.scopes {
+                    Some(scopes) => {
+                        hasher.update([1u8]);
+                        hasher.update((scopes.len() as u64).to_be_bytes());
+                        for scope in scopes {
+                            update_str(&mut hasher, scope);
+                        }
+                    }
+                    None => hasher.update([0u8]),
+                }
+            }
+        }
 
         let digest = hasher.finalize();
         format!("{digest:x}")
@@ -363,6 +594,25 @@ impl ConfiguredServer {
     pub fn resolve_transport_from_system(&self) -> Result<ServerTransport, McpConfigError> {
         let lookup = EnvLookup::from_system()?;
         self.resolve_transport(&lookup)
+    }
+
+    /// Expands `${ENV_VAR}` references in configured OAuth client settings, if any.
+    pub fn resolve_oauth(
+        &self,
+        env_lookup: &EnvLookup,
+    ) -> Result<Option<ResolvedOAuthClientConfig>, McpConfigError> {
+        match &self.config.oauth {
+            Some(oauth) if !oauth.is_empty() => Ok(Some(oauth.resolve(&self.name, env_lookup)?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Expands `${ENV_VAR}` references in configured OAuth client settings using system env.
+    pub fn resolve_oauth_from_system(
+        &self,
+    ) -> Result<Option<ResolvedOAuthClientConfig>, McpConfigError> {
+        let lookup = EnvLookup::from_system()?;
+        self.resolve_oauth(&lookup)
     }
 }
 
