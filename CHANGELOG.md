@@ -1,3 +1,9 @@
+## v0.93.0 (2026-12-02)
+
+### Feat
+
+- **surface**: force-send composer message with Ctrl+Enter to interrupt busy turn (#536)
+
 ## v0.92.0 (2026-12-02)
 
 ### Feat
