@@ -7946,3 +7946,777 @@ const assert = require("assert");
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn composer_history_navigates_sent_messages_and_restores_draft() {
+    let harness = r##"
+const assert = require("node:assert");
+
+(async () => {
+  function makeNode(id, tag) {
+    const classes = new Set();
+    const listeners = new Map();
+    const heightLog = [];
+    let heightVal = "";
+    const node = {
+      id,
+      tagName: tag || "DIV",
+      value: "",
+      textContent: "",
+      innerHTML: "",
+      hidden: false,
+      disabled: false,
+      scrollHeight: 60,
+      selectionStart: 0,
+      selectionEnd: 0,
+      style: {
+        overflowY: "",
+        get height() { return heightVal; },
+        set height(v) {
+          heightVal = v;
+          heightLog.push(v);
+        },
+      },
+      _heightLog: heightLog,
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, force) {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+      },
+      setSelectionRange(start, end) {
+        this.selectionStart = start;
+        this.selectionEnd = end;
+      },
+      setAttribute() {},
+      getAttribute() { return null; },
+      removeAttribute() {},
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      async trigger(type, evt) {
+        let prevented = false;
+        const event = Object.assign({
+          preventDefault() { prevented = true; },
+          stopPropagation() {},
+          target: this,
+        }, evt || {});
+        for (const fn of listeners.get(type) || []) {
+          await fn(event);
+        }
+        await new Promise(r => setTimeout(r, 0));
+        return { prevented };
+      },
+      focus() {},
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    };
+    return node;
+  }
+
+  const elements = Object.create(null);
+  function getEl(id) {
+    if (!elements[id]) {
+      const tag = id === "conversation-input"
+        ? "TEXTAREA"
+        : id === "conversation-form"
+          ? "FORM"
+          : id === "conversation-send"
+            ? "BUTTON"
+            : "DIV";
+      elements[id] = makeNode(id, tag);
+    }
+    return elements[id];
+  }
+
+  global.window = {
+    innerHeight: 1000,
+    addEventListener() {},
+  };
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    addEventListener() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+
+  let nextSeq = 1;
+  global.fetch = async (url) => {
+    const seq = nextSeq++;
+    if (url === "/api/shell" || url === "/api/session/messages") {
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { seq }; },
+      };
+    }
+    throw new Error("unexpected fetch: " + url);
+  };
+
+  bindEvents();
+  surfaceToken = "tok-history-nav";
+  sessionBusy = false;
+
+  const input = getEl("conversation-input");
+  const form = getEl("conversation-form");
+  const indicator = getEl("composer-shell-indicator");
+  const sendBtn = getEl("conversation-send");
+
+  let res = await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(res.prevented, false);
+  res = await input.trigger("keydown", { key: "ArrowDown" });
+  assert.strictEqual(res.prevented, false);
+
+  input.value = "first message";
+  await submitMessage();
+  input.value = "!  git status  ";
+  await submitMessage();
+  input.value = "third message";
+  await submitMessage();
+
+  input.value = "unsent draft";
+  input.setSelectionRange(12, 12);
+  input._heightLog.length = 0;
+
+  res = await input.trigger("keydown", { key: "ArrowDown" });
+  assert.strictEqual(res.prevented, false);
+  assert.strictEqual(input.value, "unsent draft");
+
+  res = await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(res.prevented, true);
+  assert.strictEqual(input.value, "third message");
+  assert.strictEqual(input.selectionStart, 0);
+  assert.strictEqual(input.selectionEnd, 0);
+  assert.strictEqual(form.classList.contains("shell-mode"), false);
+  assert.strictEqual(indicator.hidden, true);
+  assert.strictEqual(sendBtn.textContent, "Send");
+  assert.ok(input._heightLog.length >= 2);
+
+  res = await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(res.prevented, true);
+  assert.strictEqual(input.value, "! git status");
+  assert.strictEqual(input.selectionStart, 0);
+  assert.strictEqual(input.selectionEnd, 0);
+  assert.strictEqual(form.classList.contains("shell-mode"), true);
+  assert.strictEqual(indicator.hidden, false);
+  assert.strictEqual(sendBtn.textContent, "Run");
+
+  res = await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(res.prevented, true);
+  assert.strictEqual(input.value, "first message");
+  assert.strictEqual(input.selectionStart, 0);
+  assert.strictEqual(input.selectionEnd, 0);
+  assert.strictEqual(form.classList.contains("shell-mode"), false);
+  assert.strictEqual(indicator.hidden, true);
+  assert.strictEqual(sendBtn.textContent, "Send");
+
+  res = await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(res.prevented, true);
+  assert.strictEqual(input.value, "first message");
+  assert.strictEqual(input.selectionStart, 0);
+
+  res = await input.trigger("keydown", { key: "ArrowDown" });
+  assert.strictEqual(res.prevented, true);
+  assert.strictEqual(input.value, "! git status");
+  assert.strictEqual(input.selectionStart, "! git status".length);
+  assert.strictEqual(input.selectionEnd, "! git status".length);
+  assert.strictEqual(form.classList.contains("shell-mode"), true);
+  assert.strictEqual(indicator.hidden, false);
+  assert.strictEqual(sendBtn.textContent, "Run");
+
+  res = await input.trigger("keydown", { key: "ArrowDown" });
+  assert.strictEqual(res.prevented, true);
+  assert.strictEqual(input.value, "third message");
+  assert.strictEqual(input.selectionStart, "third message".length);
+  assert.strictEqual(form.classList.contains("shell-mode"), false);
+  assert.strictEqual(indicator.hidden, true);
+  assert.strictEqual(sendBtn.textContent, "Send");
+
+  res = await input.trigger("keydown", { key: "ArrowDown" });
+  assert.strictEqual(res.prevented, true);
+  assert.strictEqual(input.value, "unsent draft");
+  assert.strictEqual(input.selectionStart, "unsent draft".length);
+  assert.strictEqual(input.selectionEnd, "unsent draft".length);
+  assert.strictEqual(form.classList.contains("shell-mode"), false);
+
+  res = await input.trigger("keydown", { key: "ArrowDown" });
+  assert.strictEqual(res.prevented, false);
+  assert.strictEqual(input.value, "unsent draft");
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn composer_history_seeds_from_transcript_and_toggles_shell_mode() {
+    let harness = r##"
+const assert = require("node:assert");
+
+(async () => {
+  function makeNode(id, tag) {
+    const classes = new Set();
+    const listeners = new Map();
+    const children = [];
+    return {
+      id,
+      tagName: tag || "DIV",
+      value: "",
+      textContent: "",
+      innerHTML: "",
+      hidden: false,
+      disabled: false,
+      scrollHeight: 60,
+      scrollTop: 0,
+      clientHeight: 600,
+      selectionStart: 0,
+      selectionEnd: 0,
+      style: { height: "", overflowY: "" },
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, force) {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+      },
+      setSelectionRange(start, end) {
+        this.selectionStart = start;
+        this.selectionEnd = end;
+      },
+      children,
+      appendChild(child) { children.push(child); return child; },
+      insertBefore(child, ref) {
+        const idx = children.indexOf(ref);
+        if (idx === -1) children.push(child); else children.splice(idx, 0, child);
+        return child;
+      },
+      setAttribute() {},
+      getAttribute() { return null; },
+      hasAttribute() { return false; },
+      removeAttribute() {},
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      async trigger(type, evt) {
+        let prevented = false;
+        const event = Object.assign({
+          preventDefault() { prevented = true; },
+          stopPropagation() {},
+          target: this,
+        }, evt || {});
+        for (const fn of listeners.get(type) || []) {
+          await fn(event);
+        }
+        await new Promise(r => setTimeout(r, 0));
+        return { prevented };
+      },
+      focus() {},
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    };
+  }
+
+  const elements = Object.create(null);
+  function getEl(id) {
+    if (!elements[id]) {
+      const tag = id === "conversation-input"
+        ? "TEXTAREA"
+        : id === "conversation-form"
+          ? "FORM"
+          : id === "conversation-send"
+            ? "BUTTON"
+            : "DIV";
+      elements[id] = makeNode(id, tag);
+    }
+    return elements[id];
+  }
+
+  global.window = {
+    innerHeight: 1000,
+    addEventListener() {},
+  };
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    createElement(tag) {
+      const child = {
+        dataset: {},
+        getAttribute() { return null; },
+        hasAttribute() { return false; },
+        querySelector() { return null; },
+        querySelectorAll() { return []; },
+      };
+      return {
+        tagName: String(tag || "DIV").toUpperCase(),
+        innerHTML: "",
+        content: { firstElementChild: child },
+        firstElementChild: child,
+      };
+    },
+    addEventListener() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+
+  bindEvents();
+
+  const ts = "2026-01-01T00:00:00Z";
+  applyLogEntries([
+    { seq: 1, ts, kind: "user_message", text: "hello from transcript", reports: [], queued: false },
+    { seq: 2, ts, kind: "user_message", text: "   ", reports: [], queued: false },
+    { seq: 3, ts, kind: "peer_message", from_name: "api", from_repository: "shop", text: "from peer", queued: false, held: false },
+    { seq: 4, ts, kind: "user_message", text: "peer flagged", peer: true, reports: [], queued: false },
+    { seq: 5, ts, kind: "shell_command", command: "cargo test", exit_code: 0, output: "ok", duration_ms: 12, truncated: false, timed_out: false },
+    { seq: 6, ts, kind: "shell_command", command: "   ", exit_code: 0, output: "", duration_ms: 1, truncated: false, timed_out: false },
+    { seq: 7, ts, kind: "user_message", text: "follow up question", reports: [], queued: false },
+    { seq: 8, ts, kind: "idle", turns: 1, cost_usd: null, seconds: null, first_output_seconds: null },
+  ], { isReplay: true });
+
+  const input = getEl("conversation-input");
+  const form = getEl("conversation-form");
+  const indicator = getEl("composer-shell-indicator");
+  const sendBtn = getEl("conversation-send");
+
+  input.value = "! draft shell";
+  input.setSelectionRange(0, 0);
+  updateComposerMode();
+  assert.strictEqual(form.classList.contains("shell-mode"), true);
+
+  let res = await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(res.prevented, true);
+  assert.strictEqual(input.value, "follow up question");
+  assert.strictEqual(form.classList.contains("shell-mode"), false);
+  assert.strictEqual(indicator.hidden, true);
+  assert.strictEqual(sendBtn.textContent, "Send");
+
+  res = await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(res.prevented, true);
+  assert.strictEqual(input.value, "! cargo test");
+  assert.strictEqual(form.classList.contains("shell-mode"), true);
+  assert.strictEqual(indicator.hidden, false);
+  assert.strictEqual(sendBtn.textContent, "Run");
+
+  res = await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(res.prevented, true);
+  assert.strictEqual(input.value, "hello from transcript");
+  assert.strictEqual(form.classList.contains("shell-mode"), false);
+  assert.strictEqual(indicator.hidden, true);
+  assert.strictEqual(sendBtn.textContent, "Send");
+
+  res = await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(res.prevented, true);
+  assert.strictEqual(input.value, "hello from transcript");
+
+  await input.trigger("keydown", { key: "ArrowDown" });
+  assert.strictEqual(input.value, "! cargo test");
+  assert.strictEqual(form.classList.contains("shell-mode"), true);
+
+  await input.trigger("keydown", { key: "ArrowDown" });
+  assert.strictEqual(input.value, "follow up question");
+  assert.strictEqual(form.classList.contains("shell-mode"), false);
+
+  await input.trigger("keydown", { key: "ArrowDown" });
+  assert.strictEqual(input.value, "! draft shell");
+  assert.strictEqual(form.classList.contains("shell-mode"), true);
+  assert.strictEqual(indicator.hidden, false);
+  assert.strictEqual(sendBtn.textContent, "Run");
+
+  surfaceToken = "tok-no-dup";
+  let nextSeq = 100;
+  global.fetch = async () => ({
+    ok: true,
+    status: 200,
+    async json() { return { seq: nextSeq++ }; },
+  });
+
+  input.value = "queued one";
+  await submitMessage();
+  input.value = "queued two";
+  await submitMessage();
+
+  applyLogEntries([
+    { seq: 100, ts, kind: "user_message", text: "queued one", reports: [], queued: false },
+    { seq: 101, ts, kind: "user_message", text: "queued two", reports: [], queued: true },
+  ], { isReplay: false });
+
+  input.value = "";
+  input.setSelectionRange(0, 0);
+  await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(input.value, "queued two");
+  await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(input.value, "queued one");
+  await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(input.value, "follow up question");
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn composer_history_multiline_caret_and_selection_rules() {
+    let harness = r##"
+const assert = require("node:assert");
+
+(async () => {
+  function makeNode(id, tag) {
+    const classes = new Set();
+    const listeners = new Map();
+    return {
+      id,
+      tagName: tag || "DIV",
+      value: "",
+      textContent: "",
+      innerHTML: "",
+      hidden: false,
+      disabled: false,
+      scrollHeight: 80,
+      selectionStart: 0,
+      selectionEnd: 0,
+      style: { height: "", overflowY: "" },
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, force) {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+      },
+      setSelectionRange(start, end) {
+        this.selectionStart = start;
+        this.selectionEnd = end;
+      },
+      setAttribute() {},
+      getAttribute() { return null; },
+      removeAttribute() {},
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      async trigger(type, evt) {
+        let prevented = false;
+        const event = Object.assign({
+          preventDefault() { prevented = true; },
+          stopPropagation() {},
+          target: this,
+        }, evt || {});
+        for (const fn of listeners.get(type) || []) {
+          await fn(event);
+        }
+        await new Promise(r => setTimeout(r, 0));
+        return { prevented };
+      },
+      focus() {},
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    };
+  }
+
+  const elements = Object.create(null);
+  function getEl(id) {
+    if (!elements[id]) {
+      elements[id] = makeNode(id, id === "conversation-input" ? "TEXTAREA" : "DIV");
+    }
+    return elements[id];
+  }
+
+  global.window = {
+    innerHeight: 1000,
+    addEventListener() {},
+  };
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    addEventListener() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+
+  let nextSeq = 1;
+  global.fetch = async () => ({
+    ok: true,
+    status: 200,
+    async json() { return { seq: nextSeq++ }; },
+  });
+
+  bindEvents();
+  surfaceToken = "tok-multiline";
+
+  const input = getEl("conversation-input");
+
+  input.value = "oldest single";
+  await submitMessage();
+  input.value = "multi A line 1\nmulti A line 2";
+  await submitMessage();
+  input.value = "multi B line 1\nmulti B line 2\nmulti B line 3";
+  await submitMessage();
+
+  input.value = "draft line 1\ndraft line 2";
+  input.setSelectionRange(input.value.length, input.value.length);
+  let res = await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(res.prevented, false);
+  assert.strictEqual(input.value, "draft line 1\ndraft line 2");
+
+  const line2Start = "draft line 1\n".length;
+  input.setSelectionRange(line2Start, line2Start);
+  res = await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(res.prevented, false);
+  assert.strictEqual(input.value, "draft line 1\ndraft line 2");
+
+  input.setSelectionRange(0, 5);
+  res = await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(res.prevented, false);
+  assert.strictEqual(input.value, "draft line 1\ndraft line 2");
+
+  input.setSelectionRange(5, 5);
+  res = await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(res.prevented, true);
+  assert.strictEqual(input.value, "multi B line 1\nmulti B line 2\nmulti B line 3");
+  assert.strictEqual(input.selectionStart, 0);
+  assert.strictEqual(input.selectionEnd, 0);
+
+  res = await input.trigger("keydown", { key: "ArrowDown" });
+  assert.strictEqual(res.prevented, false);
+  assert.strictEqual(input.value, "multi B line 1\nmulti B line 2\nmulti B line 3");
+
+  res = await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(res.prevented, true);
+  assert.strictEqual(input.value, "multi A line 1\nmulti A line 2");
+  assert.strictEqual(input.selectionStart, 0);
+  assert.strictEqual(input.selectionEnd, 0);
+
+  res = await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(res.prevented, true);
+  assert.strictEqual(input.value, "oldest single");
+  assert.strictEqual(input.selectionStart, 0);
+  assert.strictEqual(input.selectionEnd, 0);
+
+  res = await input.trigger("keydown", { key: "ArrowDown" });
+  assert.strictEqual(res.prevented, true);
+  assert.strictEqual(input.value, "multi A line 1\nmulti A line 2");
+  assert.strictEqual(input.selectionStart, input.value.length);
+  assert.strictEqual(input.selectionEnd, input.value.length);
+
+  res = await input.trigger("keydown", { key: "ArrowDown" });
+  assert.strictEqual(res.prevented, true);
+  assert.strictEqual(input.value, "multi B line 1\nmulti B line 2\nmulti B line 3");
+  assert.strictEqual(input.selectionStart, input.value.length);
+  assert.strictEqual(input.selectionEnd, input.value.length);
+
+  input.setSelectionRange(input.value.length - 3, input.value.length);
+  res = await input.trigger("keydown", { key: "ArrowDown" });
+  assert.strictEqual(res.prevented, false);
+
+  input.setSelectionRange(input.value.length, input.value.length);
+  res = await input.trigger("keydown", { key: "ArrowDown" });
+  assert.strictEqual(res.prevented, true);
+  assert.strictEqual(input.value, "draft line 1\ndraft line 2");
+  assert.strictEqual(input.selectionStart, input.value.length);
+  assert.strictEqual(input.selectionEnd, input.value.length);
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn composer_history_dedup_reset_and_modifier_guards() {
+    let harness = r##"
+const assert = require("node:assert");
+
+(async () => {
+  function makeNode(id, tag) {
+    const classes = new Set();
+    const listeners = new Map();
+    return {
+      id,
+      tagName: tag || "DIV",
+      value: "",
+      textContent: "",
+      innerHTML: "",
+      hidden: false,
+      disabled: false,
+      scrollHeight: 60,
+      selectionStart: 0,
+      selectionEnd: 0,
+      style: { height: "", overflowY: "" },
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, force) {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+      },
+      setSelectionRange(start, end) {
+        this.selectionStart = start;
+        this.selectionEnd = end;
+      },
+      setAttribute() {},
+      getAttribute() { return null; },
+      removeAttribute() {},
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      async trigger(type, evt) {
+        let prevented = false;
+        const event = Object.assign({
+          preventDefault() { prevented = true; },
+          stopPropagation() {},
+          target: this,
+        }, evt || {});
+        for (const fn of listeners.get(type) || []) {
+          await fn(event);
+        }
+        await new Promise(r => setTimeout(r, 0));
+        return { prevented };
+      },
+      focus() {},
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    };
+  }
+
+  const elements = Object.create(null);
+  function getEl(id) {
+    if (!elements[id]) {
+      elements[id] = makeNode(id, id === "conversation-input" ? "TEXTAREA" : "DIV");
+    }
+    return elements[id];
+  }
+
+  global.window = {
+    innerHeight: 1000,
+    addEventListener() {},
+  };
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    addEventListener() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+
+  let nextSeq = 1;
+  global.fetch = async () => ({
+    ok: true,
+    status: 200,
+    async json() { return { seq: nextSeq++ }; },
+  });
+
+  bindEvents();
+  surfaceToken = "tok-guards";
+
+  const input = getEl("conversation-input");
+
+  input.value = "alpha";
+  await submitMessage();
+  input.value = "alpha";
+  await submitMessage();
+  input.value = "beta";
+  await submitMessage();
+  input.value = "beta";
+  await submitMessage();
+  input.value = "alpha";
+  await submitMessage();
+
+  const ignoredEvents = [
+    { key: "ArrowUp", shiftKey: true },
+    { key: "ArrowUp", ctrlKey: true },
+    { key: "ArrowUp", altKey: true },
+    { key: "ArrowUp", metaKey: true },
+    { key: "ArrowUp", isComposing: true },
+    { key: "ArrowUp", keyCode: 229 },
+  ];
+  input.value = "live";
+  input.setSelectionRange(0, 0);
+  for (const evt of ignoredEvents) {
+    const res = await input.trigger("keydown", evt);
+    assert.strictEqual(res.prevented, false);
+    assert.strictEqual(input.value, "live");
+  }
+
+  await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(input.value, "alpha");
+  await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(input.value, "beta");
+  await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(input.value, "alpha");
+  await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(input.value, "alpha");
+
+  const ignoredDown = [
+    { key: "ArrowDown", shiftKey: true },
+    { key: "ArrowDown", ctrlKey: true },
+    { key: "ArrowDown", altKey: true },
+    { key: "ArrowDown", metaKey: true },
+    { key: "ArrowDown", isComposing: true },
+    { key: "ArrowDown", keyCode: 229 },
+  ];
+  for (const evt of ignoredDown) {
+    const res = await input.trigger("keydown", evt);
+    assert.strictEqual(res.prevented, false);
+    assert.strictEqual(input.value, "alpha");
+  }
+
+  input.value = "alpha edited";
+  input.setSelectionRange(input.value.length, input.value.length);
+  await input.trigger("input");
+
+  let res = await input.trigger("keydown", { key: "ArrowDown" });
+  assert.strictEqual(res.prevented, false);
+  assert.strictEqual(input.value, "alpha edited");
+
+  res = await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(res.prevented, true);
+  assert.strictEqual(input.value, "alpha");
+
+  res = await input.trigger("keydown", { key: "ArrowDown" });
+  assert.strictEqual(res.prevented, true);
+  assert.strictEqual(input.value, "alpha edited");
+
+  input.value = "stale draft";
+  input.setSelectionRange(0, 0);
+  await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(input.value, "alpha");
+  input.value = "submitted entry";
+  await submitMessage();
+  assert.strictEqual(input.value, "");
+
+  input.setSelectionRange(0, 0);
+  await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(input.value, "submitted entry");
+  await input.trigger("keydown", { key: "ArrowDown" });
+  assert.strictEqual(input.value, "");
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}

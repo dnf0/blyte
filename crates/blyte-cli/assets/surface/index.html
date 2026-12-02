@@ -4238,6 +4238,10 @@
 
     const seenSeqs = new Set();
     const logEntries = [];
+    const composerHistory = [];
+    const composerHistorySeqs = new Set();
+    let composerHistoryIndex = -1;
+    let composerHistoryDraft = "";
     const queuedUserSeqs = [];
     const openToolsByName = new Map();
     const approvalsById = new Map();
@@ -7555,6 +7559,10 @@
           isValidOptionalPastes(entry) &&
           isTimestamp(entry.ts)
         ) {
+          if (isHumanUserMessageEntry(entry) && !(hasValidSeq && composerHistorySeqs.has(entry.seq))) {
+            pushComposerHistory(entry.text);
+            if (hasValidSeq) composerHistorySeqs.add(entry.seq);
+          }
           const nextReply = createReply(entry.text, entry.ts, hasValidSeq ? entry.seq : null);
           if (entry.queued) {
             if (hasValidSeq) queuedUserSeqs.push(entry.seq);
@@ -7591,6 +7599,23 @@
             }
             sessionBusy = true;
             updateWorkingState();
+          }
+        } else if (
+          entry.kind === "shell_command" &&
+          typeof entry.command === "string" &&
+          typeof entry.exit_code === "number" && Number.isFinite(entry.exit_code) &&
+          typeof entry.output === "string" &&
+          typeof entry.duration_ms === "number" && Number.isFinite(entry.duration_ms) &&
+          typeof entry.truncated === "boolean" &&
+          typeof entry.timed_out === "boolean" &&
+          isTimestamp(entry.ts)
+        ) {
+          if (!(hasValidSeq && composerHistorySeqs.has(entry.seq))) {
+            const cmd = entry.command.trim();
+            if (cmd.length > 0) {
+              pushComposerHistory("! " + cmd);
+            }
+            if (hasValidSeq) composerHistorySeqs.add(entry.seq);
           }
         } else if (entry.kind === "error" && typeof entry.message === "string") {
           finalizeReply(threadEl, activeReply);
@@ -8207,16 +8232,117 @@
       input.style.overflowY = scrollHeight > cap ? "auto" : "hidden";
     }
 
-    function handleComposerKeydown(e) {
-      if (e.key !== "Enter") return;
-      if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
-      if (e.isComposing || e.keyCode === 229) return;
-      e.preventDefault();
-      const form = document.getElementById("conversation-form");
-      if (!form) {
-        throw new Error("missing #conversation-form");
+    function pushComposerHistory(text) {
+      if (typeof text !== "string") return;
+      if (text.trim().length === 0) return;
+      if (composerHistory.length > 0 && composerHistory[composerHistory.length - 1] === text) {
+        return;
       }
-      form.requestSubmit();
+      composerHistory.push(text);
+    }
+
+    function resetComposerHistoryNavigation(clearDraft) {
+      composerHistoryIndex = -1;
+      if (clearDraft) {
+        composerHistoryDraft = "";
+      }
+    }
+
+    function isHumanUserMessageEntry(entry) {
+      if (!isPlainObject(entry) || entry.kind !== "user_message") return false;
+      if (entry.peer === true) return false;
+      if (entry.source === "peer" || entry.origin === "peer" || entry.role === "peer") return false;
+      if (typeof entry.from_name === "string" && entry.from_name.length > 0) return false;
+      if (entry.human === false) return false;
+      return true;
+    }
+
+    function setComposerSelection(input, pos) {
+      if (typeof input.setSelectionRange === "function") {
+        try {
+          input.setSelectionRange(pos, pos);
+        } catch (_) {}
+      } else {
+        input.selectionStart = pos;
+        input.selectionEnd = pos;
+      }
+    }
+
+    function applyComposerHistoryValue(input, nextValue, caretPos) {
+      input.value = nextValue;
+      setComposerSelection(input, caretPos);
+      pruneDeletedPastes(input.value);
+      resizeComposer();
+      updateComposerMode();
+    }
+
+    function handleComposerHistoryKeydown(e) {
+      const input = document.getElementById("conversation-input");
+      if (!input) {
+        throw new Error("missing #conversation-input");
+      }
+      const value = typeof input.value === "string" ? input.value : "";
+      const start = typeof input.selectionStart === "number" ? input.selectionStart : value.length;
+      const end = typeof input.selectionEnd === "number" ? input.selectionEnd : start;
+      if (start !== end) return;
+
+      if (e.key === "ArrowUp") {
+        if (composerHistory.length === 0) return;
+        if (value.slice(0, start).indexOf("\n") !== -1) return;
+        e.preventDefault();
+        if (composerHistoryIndex === -1) {
+          composerHistoryDraft = value;
+          composerHistoryIndex = composerHistory.length - 1;
+        } else if (composerHistoryIndex > 0) {
+          composerHistoryIndex -= 1;
+        }
+        applyComposerHistoryValue(input, composerHistory[composerHistoryIndex], 0);
+        return;
+      }
+
+      if (e.key === "ArrowDown") {
+        if (composerHistoryIndex < 0) return;
+        if (value.indexOf("\n", end) !== -1) return;
+        e.preventDefault();
+        if (composerHistoryIndex < composerHistory.length - 1) {
+          composerHistoryIndex += 1;
+          const nextValue = composerHistory[composerHistoryIndex];
+          applyComposerHistoryValue(input, nextValue, nextValue.length);
+        } else {
+          composerHistoryIndex = -1;
+          const nextValue = composerHistoryDraft;
+          applyComposerHistoryValue(input, nextValue, nextValue.length);
+        }
+      }
+    }
+
+    function handleComposerInput() {
+      const input = document.getElementById("conversation-input");
+      if (!input) {
+        throw new Error("missing #conversation-input");
+      }
+      resetComposerHistoryNavigation(false);
+      pruneDeletedPastes(input.value);
+      resizeComposer();
+      updateComposerMode();
+    }
+
+    function handleComposerKeydown(e) {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter") {
+        if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+        e.preventDefault();
+        const form = document.getElementById("conversation-form");
+        if (!form) {
+          throw new Error("missing #conversation-form");
+        }
+        form.requestSubmit();
+        return;
+      }
+      if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+        if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+        handleComposerHistoryKeydown(e);
+      }
     }
 
     function handleComposerPaste(e) {
@@ -8240,6 +8366,7 @@
         throw new Error("missing #conversation-input");
       }
       insertAtCursor(input, marker);
+      resetComposerHistoryNavigation(false);
       pruneDeletedPastes(input.value);
       resizeComposer();
       updateComposerMode();
@@ -10560,11 +10687,7 @@
       }
       convInput.addEventListener("keydown", handleComposerKeydown);
       convInput.addEventListener("paste", handleComposerPaste);
-      convInput.addEventListener("input", () => {
-        pruneDeletedPastes(convInput.value);
-        resizeComposer();
-        updateComposerMode();
-      });
+      convInput.addEventListener("input", handleComposerInput);
 
       if (typeof document.addEventListener === "function") {
         document.addEventListener("dragenter", (e) => {
@@ -12206,6 +12329,9 @@
             setComposerError("/api/shell: missing or invalid field seq");
             return;
           }
+          composerHistorySeqs.add(data.seq);
+          pushComposerHistory("! " + command);
+          resetComposerHistoryNavigation(true);
           setComposerError("");
           input.value = "";
           resizeComposer();
@@ -12245,6 +12371,9 @@
           setComposerError("/api/session/messages: missing or invalid field seq");
           return;
         }
+        composerHistorySeqs.add(data.seq);
+        pushComposerHistory(rawText);
+        resetComposerHistoryNavigation(true);
         setComposerError("");
         input.value = "";
         resizeComposer();
