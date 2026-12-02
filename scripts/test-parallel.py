@@ -141,7 +141,12 @@ def run_one(
     env = dict(os.environ)
     # Tests give the binary a scratch HOME; a state or config directory inherited from the
     # developer's shell would take precedence over it and send test writes to the real one.
-    for name in ("BLYTE_STATE_DIR", "XDG_STATE_HOME", "XDG_CONFIG_HOME"):
+    for name in (
+        "BLYTE_STATE_DIR",
+        "XDG_STATE_HOME",
+        "XDG_CONFIG_HOME",
+        "CARGO_TARGET_DIR",
+    ):
         env.pop(name, None)
     env["CARGO_MANIFEST_DIR"] = manifest_dir
     env.update(cargo_env)

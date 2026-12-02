@@ -624,3 +624,80 @@ finally:
         "expected error naming --jobs\nstdout: {bad_stdout}\nstderr: {bad_stderr}"
     );
 }
+
+#[test]
+fn cargo_target_dir_reaches_build_but_is_stripped_from_test_binaries() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&bin_dir).expect("create bin_dir");
+    let pkg_dir = root.join("pkg");
+    fs::create_dir_all(&pkg_dir).expect("create pkg_dir");
+    let manifest = pkg_dir.join("Cargo.toml");
+    fs::write(&manifest, "[package]\nname = \"demo\"\n").expect("write Cargo.toml");
+
+    let shared_target = root.join("shared-target");
+    let cargo_env_log = root.join("cargo_target_dir.log");
+    let test_env_log = root.join("test_target_dir.log");
+
+    let test_bin = write_sh(
+        root,
+        "check_target_dir.sh",
+        &format!(
+            "printf '%s\\n' \"${{CARGO_TARGET_DIR-UNSET}}\" > '{}'\n[ -z \"${{CARGO_TARGET_DIR+set}}\" ]\necho 'test result: ok. 1 passed'",
+            test_env_log.display(),
+        ),
+    );
+
+    let test_json = format!(
+        r#"{{"reason":"compiler-artifact","executable":"{}","profile":{{"test":true}},"manifest_path":"{}"}}"#,
+        test_bin.display(),
+        manifest.display()
+    );
+    let cargo_body = format!(
+        "printf '%s\\n' \"${{CARGO_TARGET_DIR-UNSET}}\" > '{}'\nprintf '%s\\n' '{}'\nprintf '%s\\n' '{{\"reason\":\"build-finished\",\"success\":true}}'\n",
+        cargo_env_log.display(),
+        test_json,
+    );
+    write_sh(&bin_dir, "cargo", &cargo_body);
+
+    let current_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![bin_dir];
+    paths.extend(std::env::split_paths(&current_path));
+    let joined_path = std::env::join_paths(paths).expect("join PATH");
+
+    let script = script_path();
+    let out = Command::new("python3")
+        .arg(&script)
+        .args(["--root", root.to_str().unwrap(), "--", "--workspace"])
+        .env("PATH", joined_path)
+        .env("CARGO_TARGET_DIR", &shared_target)
+        .env_remove("FOO")
+        .env_remove("EMPTY")
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {}: {e}", script.display()));
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let recorded_cargo_target =
+        fs::read_to_string(&cargo_env_log).expect("read cargo target dir log");
+    assert_eq!(
+        recorded_cargo_target.trim(),
+        shared_target.to_str().unwrap(),
+        "expected CARGO_TARGET_DIR to be passed to cargo test --no-run"
+    );
+
+    let recorded_test_target =
+        fs::read_to_string(&test_env_log).expect("read test binary target dir log");
+    assert_eq!(
+        recorded_test_target.trim(),
+        "UNSET",
+        "expected CARGO_TARGET_DIR to be stripped from test binary environment"
+    );
+}
