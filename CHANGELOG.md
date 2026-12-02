@@ -1,3 +1,9 @@
+## v0.91.1 (2026-12-02)
+
+### Fix
+
+- **surface**: close report immediately when clicking mark as read (#531)
+
 ## v0.91.0 (2026-12-02)
 
 ### Feat
