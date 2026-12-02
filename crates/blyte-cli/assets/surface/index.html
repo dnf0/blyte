@@ -7294,6 +7294,7 @@
         ts,
         sourceSeq,
         headingInserted: false,
+        headingEl: null,
         summaryEl: null,
         summarySeq: null,
         firstTurnSeq: null,
@@ -7333,7 +7334,12 @@
       const headingSeq = typeof entrySeq === "number" && Number.isFinite(entrySeq)
         ? entrySeq - 0.5
         : null;
-      insertEntryHtml(activityEl, headingSeq, renderActivityHeading(reply, headingSeq == null ? "" : headingSeq));
+      reply.headingEl = insertActivityEntryHtml(
+        activityEl,
+        headingSeq,
+        renderActivityHeading(reply, headingSeq == null ? "" : headingSeq),
+        null
+      );
     }
 
     function syncReplySummary(threadEl, reply, entrySeq) {
@@ -7396,6 +7402,46 @@
       return node;
     }
 
+    function insertActivityEntryHtml(activityEl, seq, html, reply) {
+      if (!activityEl) return null;
+      const emptyEl = activityEl.querySelector(".thread-empty");
+      if (emptyEl) emptyEl.remove();
+      const tpl = document.createElement("template");
+      tpl.innerHTML = html.trim();
+      const node = tpl.content.firstElementChild;
+      if (!node) return null;
+      const children = activityEl.children;
+      let startIndex = 0;
+      if (reply && reply.headingEl) {
+        const headingIdx = Array.prototype.indexOf.call(children, reply.headingEl);
+        if (headingIdx !== -1) {
+          startIndex = headingIdx + 1;
+        }
+      }
+      if (typeof seq === "number" && Number.isFinite(seq)) {
+        for (let i = startIndex; i < children.length; i++) {
+          if (reply && reply.headingEl && children[i].hasAttribute && children[i].hasAttribute("data-activity-reply")) {
+            activityEl.insertBefore(node, children[i]);
+            return node;
+          }
+          const rawSeq = children[i].getAttribute("data-seq");
+          const existingSeq = rawSeq !== null && rawSeq !== "" ? Number(rawSeq) : NaN;
+          if (Number.isFinite(existingSeq) && existingSeq <= seq) {
+            activityEl.insertBefore(node, children[i]);
+            return node;
+          }
+        }
+        activityEl.appendChild(node);
+        return node;
+      }
+      if (startIndex < children.length) {
+        activityEl.insertBefore(node, children[startIndex]);
+        return node;
+      }
+      activityEl.appendChild(node);
+      return node;
+    }
+
     function applyLogEntries(entries, options) {
       const isReplay = Boolean(options && options.isReplay);
       const wasBusyBeforeReplay = isReplay && sessionBusy;
@@ -7404,9 +7450,7 @@
       const atBottom = threadEl
         ? threadEl.scrollHeight - threadEl.scrollTop - threadEl.clientHeight < 40
         : false;
-      const activityAtBottom = activityEl
-        ? activityEl.scrollHeight - activityEl.scrollTop - activityEl.clientHeight < 40
-        : false;
+      const activityAtTop = activityEl ? activityEl.scrollTop < 40 : false;
       const sorted = entries.slice().sort((a, b) => {
         const sa = isPlainObject(a) && typeof a.seq === "number" ? a.seq : Number.MAX_SAFE_INTEGER;
         const sb = isPlainObject(b) && typeof b.seq === "number" ? b.seq : Number.MAX_SAFE_INTEGER;
@@ -7414,6 +7458,7 @@
       });
       let sawDecision = false;
       let sawPendingApproval = false;
+      let sawActivityEntry = false;
       for (const entry of sorted) {
         const hasValidSeq = isPlainObject(entry) && typeof entry.seq === "number" && Number.isFinite(entry.seq);
         if (hasValidSeq) {
@@ -7428,7 +7473,8 @@
           ensureActivityHeading(activityEl, reply, entry.seq);
           if (!openToolsByName.has(entry.name)) openToolsByName.set(entry.name, []);
           openToolsByName.get(entry.name).push({ seq: entry.seq, input: entry.input, reply });
-          insertEntryHtml(activityEl, entry.seq, renderEntry(entry));
+          insertActivityEntryHtml(activityEl, entry.seq, renderEntry(entry), reply);
+          sawActivityEntry = true;
           reply.toolEntries.push(entry);
           reply.latestToolLabel = formatWorkingToolLabel(entry);
           syncReplySummary(threadEl, reply, entry.seq);
@@ -7450,7 +7496,8 @@
                 }
               }
             }
-            insertEntryHtml(activityEl, entry.seq, renderEntry(entry, { matched: true }));
+            insertActivityEntryHtml(activityEl, entry.seq, renderEntry(entry, { matched: true }), started.reply);
+            sawActivityEntry = true;
             if (started.reply) {
               started.reply.toolEntries.push(entry);
               syncReplySummary(threadEl, started.reply, entry.seq);
@@ -7459,7 +7506,8 @@
           }
           const reply = ensureActiveReply(entry.ts);
           ensureActivityHeading(activityEl, reply, entry.seq);
-          insertEntryHtml(activityEl, entry.seq, renderEntry(entry));
+          insertActivityEntryHtml(activityEl, entry.seq, renderEntry(entry), reply);
+          sawActivityEntry = true;
           reply.toolEntries.push(entry);
           reply.latestToolLabel = formatWorkingToolLabel(entry);
           syncReplySummary(threadEl, reply, entry.seq);
@@ -7474,7 +7522,8 @@
           renderContextRing();
           const reply = ensureActiveReply(entry.ts);
           ensureActivityHeading(activityEl, reply, entry.seq);
-          insertEntryHtml(activityEl, entry.seq, renderTurnActivityLabel(entry));
+          insertActivityEntryHtml(activityEl, entry.seq, renderTurnActivityLabel(entry), reply);
+          sawActivityEntry = true;
           if (entry.text.trim().length > 0) {
             if (reply.firstTurnSeq === null) reply.firstTurnSeq = entry.seq;
             insertEntryHtml(threadEl, entry.seq, renderTurn(entry));
@@ -7485,12 +7534,15 @@
         if (isPlainObject(entry) && entry.kind === "retry" && typeof entry.attempt === "number" && Number.isFinite(entry.attempt) && typeof entry.max === "number" && Number.isFinite(entry.max) && typeof entry.wait_ms === "number" && Number.isFinite(entry.wait_ms) && typeof entry.reason === "string" && hasValidSeq && isTimestamp(entry.ts)) {
           const reply = ensureActiveReply(entry.ts);
           ensureActivityHeading(activityEl, reply, entry.seq);
-          insertEntryHtml(activityEl, entry.seq, renderEntry(entry));
+          insertActivityEntryHtml(activityEl, entry.seq, renderEntry(entry), reply);
+          sawActivityEntry = true;
           continue;
         }
 
         if (isPlainObject(entry) && entry.kind === "model_changed" && typeof entry.model === "string" && hasValidSeq && isTimestamp(entry.ts)) {
-          insertEntryHtml(activityEl, entry.seq, renderEntry(entry));
+          const reply = activeReply && activeReply.running && activeReply.headingInserted ? activeReply : null;
+          insertActivityEntryHtml(activityEl, entry.seq, renderEntry(entry), reply);
+          sawActivityEntry = true;
           if (sessionState) {
             sessionState.model = entry.model;
             const found = modelsList.find(m => m.id === entry.model);
@@ -7501,7 +7553,9 @@
         }
 
         if (isPlainObject(entry) && entry.kind === "effort_changed" && hasOwn(entry, "effort") && (entry.effort === null || typeof entry.effort === "string") && hasValidSeq && isTimestamp(entry.ts)) {
-          insertEntryHtml(activityEl, entry.seq, renderEntry(entry));
+          const reply = activeReply && activeReply.running && activeReply.headingInserted ? activeReply : null;
+          insertActivityEntryHtml(activityEl, entry.seq, renderEntry(entry), reply);
+          sawActivityEntry = true;
           if (sessionState) {
             sessionState.effort = entry.effort;
             applySessionState(sessionState, false);
@@ -7510,7 +7564,9 @@
         }
 
         if (isPlainObject(entry) && entry.kind === "decision" && typeof entry.run === "string" && typeof entry.action === "string" && hasOwn(entry, "note") && (entry.note === null || typeof entry.note === "string") && hasValidSeq && isTimestamp(entry.ts)) {
-          insertEntryHtml(activityEl, entry.seq, renderEntry(entry));
+          const reply = activeReply && activeReply.running && activeReply.headingInserted ? activeReply : null;
+          insertActivityEntryHtml(activityEl, entry.seq, renderEntry(entry), reply);
+          sawActivityEntry = true;
           sawDecision = true;
           continue;
         }
@@ -7649,8 +7705,8 @@
         if (activityEl.children.length === 0) {
           activityEl.innerHTML = '<div class="thread-empty">Model activity will appear here.</div>';
         }
-        if (activityAtBottom) {
-          activityEl.scrollTop = activityEl.scrollHeight;
+        if (activityAtTop && sawActivityEntry) {
+          activityEl.scrollTop = 0;
         }
       }
       if (sawDecision && initialEventsLoaded) {

@@ -2661,6 +2661,213 @@ applyLogEntries([
 }
 
 #[test]
+fn activity_feed_orders_most_recent_at_top_on_initial_load_and_live_updates() {
+    let harness = r#"
+const assert = require("assert");
+const ts = 1700000000;
+
+function makeNode(html) {
+  const seqMatch = html.match(/data-seq="([^"]*)"/);
+  const replyMatch = html.match(/data-activity-reply="([^"]*)"/);
+  const clsMatch = html.match(/class="([^"]*)"/);
+  const classes = new Set(clsMatch ? clsMatch[1].split(/\s+/).filter(Boolean) : []);
+  const statusMatch = html.match(/<span class="([^"]*tool-status[^"]*)">([^<]*)<\/span>/);
+  const statusEl = statusMatch ? { className: statusMatch[1], textContent: statusMatch[2] } : null;
+  const textMatch = html.match(/>([^<]*)<\/button>$/);
+  return {
+    html,
+    seq: seqMatch ? seqMatch[1] : null,
+    replyId: replyMatch ? replyMatch[1] : null,
+    statusEl,
+    textContent: textMatch ? textMatch[1] : "",
+    scrolled: false,
+    classList: {
+      toggle(name, force) {
+        if (force) classes.add(name);
+        else classes.delete(name);
+      },
+      add(name) { classes.add(name); },
+      remove(name) { classes.delete(name); },
+      contains(name) { return classes.has(name); },
+    },
+    hasAttribute(name) {
+      if (name === "data-seq") return this.seq !== null;
+      if (name === "data-activity-reply") return this.replyId !== null;
+      return false;
+    },
+    getAttribute(name) {
+      if (name === "data-seq") return this.seq;
+      if (name === "data-activity-reply") return this.replyId;
+      return null;
+    },
+    querySelector(sel) {
+      if (sel === ".tool-status") return this.statusEl;
+      return null;
+    },
+    scrollIntoView() { this.scrolled = true; },
+  };
+}
+
+function makePane(id) {
+  const classes = new Set();
+  const attrs = new Map();
+  return {
+    id,
+    hidden: id === "activity",
+    children: [],
+    scrollHeight: 600,
+    scrollTop: 0,
+    clientHeight: 100,
+    style: {},
+    dataset: {},
+    classList: {
+      toggle(name, force) {
+        if (force) classes.add(name);
+        else classes.delete(name);
+      },
+      add(name) { classes.add(name); },
+      remove(name) { classes.delete(name); },
+      contains(name) { return classes.has(name); },
+    },
+    setAttribute(name, val) { attrs.set(name, String(val)); },
+    getAttribute(name) { return attrs.has(name) ? attrs.get(name) : null; },
+    appendChild(node) { this.children.push(node); },
+    insertBefore(node, ref) {
+      const idx = this.children.indexOf(ref);
+      if (idx === -1) this.children.push(node);
+      else this.children.splice(idx, 0, node);
+    },
+    querySelector(sel) {
+      if (sel === ".thread-empty") return null;
+      if (sel === ".metric-val") return { textContent: "" };
+      const seqM = sel.match(/^\[data-seq="([^"]+)"\]$/);
+      if (seqM) return this.children.find(c => c.seq === seqM[1]) || null;
+      const replyM = sel.match(/^\[data-activity-reply="([^"]+)"\]$/);
+      if (replyM) return this.children.find(c => c.replyId === replyM[1]) || null;
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+}
+
+const elements = {};
+global.document = {
+  getElementById(id) {
+    if (!elements[id]) elements[id] = makePane(id);
+    return elements[id];
+  },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  createElement(tag) {
+    if (tag === "template") {
+      return {
+        _inner: "",
+        set innerHTML(v) { this._inner = v; },
+        get content() { return { firstElementChild: makeNode(this._inner) }; },
+      };
+    }
+    return makePane(tag);
+  },
+};
+
+const activityEl = document.getElementById("activity");
+
+function visibleActivityNodes() {
+  return activityEl.children.filter(c => !c.classList.contains("entry-tool-matched"));
+}
+
+function visibleNonHeadingSeqs() {
+  return visibleActivityNodes()
+    .filter(c => !c.classList.contains("activity-heading"))
+    .map(c => Number(c.seq));
+}
+
+applyLogEntries([
+  { seq: 1, ts, kind: "user_message", text: "First prompt", reports: [], queued: false },
+  { seq: 2, ts, kind: "turn", n: 1, text: "", input_tokens: 10, output_tokens: 5, cost_usd: 0.01 },
+  { seq: 3, ts, kind: "tool_started", name: "bash", input: "echo first" },
+  { seq: 4, ts, kind: "tool_finished", name: "bash", summary: "ok", is_error: false },
+  { seq: 5, ts, kind: "tool_started", name: "read", input: "src/first.rs" },
+  { seq: 6, ts, kind: "tool_finished", name: "read", summary: "10 lines", is_error: false },
+  { seq: 7, ts, kind: "turn", n: 2, text: "First answer", input_tokens: 12, output_tokens: 8, cost_usd: 0.01 },
+  { seq: 8, ts, kind: "idle", turns: 2, cost_usd: 0.02, seconds: 1.0 },
+  { seq: 9, ts, kind: "model_changed", model: "claude-opus" },
+  { seq: 10, ts, kind: "decision", run: "T1", action: "accept", note: null },
+  { seq: 11, ts, kind: "user_message", text: "Second prompt", reports: [], queued: false },
+  { seq: 12, ts, kind: "turn", n: 1, text: "", input_tokens: 15, output_tokens: 5, cost_usd: 0.01 },
+  { seq: 13, ts, kind: "tool_started", name: "bash", input: "cargo test" },
+  { seq: 14, ts, kind: "tool_finished", name: "bash", summary: "passed", is_error: false },
+  { seq: 15, ts, kind: "idle", turns: 1, cost_usd: 0.01, seconds: 0.8 },
+], { isReplay: true });
+
+assert.strictEqual(activityEl.scrollTop, 0, "initial activity load must stay at top, not scroll to bottom");
+
+const initialVisible = visibleActivityNodes();
+assert.ok(initialVisible[0].classList.contains("activity-heading"));
+assert.ok(initialVisible[0].html.includes("Second prompt"), initialVisible[0].html);
+assert.strictEqual(initialVisible[1].seq, "13");
+assert.ok(initialVisible[1].html.includes("cargo test"));
+assert.strictEqual(initialVisible[1].statusEl.textContent, "passed");
+assert.strictEqual(initialVisible[2].seq, "12");
+assert.strictEqual(initialVisible[3].seq, "10");
+assert.ok(initialVisible[3].html.includes("decision on T1: accept"));
+assert.strictEqual(initialVisible[4].seq, "9");
+assert.ok(initialVisible[4].html.includes("model changed to claude-opus"));
+assert.ok(initialVisible[5].classList.contains("activity-heading"));
+assert.ok(initialVisible[5].html.includes("First prompt"), initialVisible[5].html);
+assert.strictEqual(initialVisible[6].seq, "7");
+assert.strictEqual(initialVisible[7].seq, "5");
+assert.strictEqual(initialVisible[8].seq, "3");
+assert.strictEqual(initialVisible[9].seq, "2");
+assert.deepStrictEqual(visibleNonHeadingSeqs(), [13, 12, 10, 9, 7, 5, 3, 2]);
+
+activityEl.scrollTop = 20;
+activityEl.scrollHeight = 800;
+applyLogEntries([
+  { seq: 16, ts, kind: "effort_changed", effort: "high" },
+]);
+assert.strictEqual(activityEl.scrollTop, 0, "near-top activity view should snap to top on live arrival");
+assert.strictEqual(visibleActivityNodes()[0].seq, "16");
+assert.ok(visibleActivityNodes()[0].html.includes("effort changed to high"));
+
+activityEl.scrollTop = 240;
+activityEl.scrollHeight = 900;
+applyLogEntries([
+  { seq: 17, ts, kind: "user_message", text: "Third prompt", reports: [], queued: false },
+  { seq: 18, ts, kind: "turn", n: 1, text: "", input_tokens: 10, output_tokens: 4, cost_usd: 0.01 },
+  { seq: 19, ts, kind: "tool_started", name: "bash", input: "git status" },
+]);
+assert.strictEqual(activityEl.scrollTop, 240, "scrolled-down activity view must not force-scroll on live arrival");
+
+const afterThirdStart = visibleActivityNodes();
+assert.ok(afterThirdStart[0].classList.contains("activity-heading"));
+assert.ok(afterThirdStart[0].html.includes("Third prompt"), afterThirdStart[0].html);
+assert.strictEqual(afterThirdStart[1].seq, "19");
+assert.ok(afterThirdStart[1].html.includes("git status"));
+assert.strictEqual(afterThirdStart[2].seq, "18");
+assert.strictEqual(afterThirdStart[3].seq, "16");
+
+applyLogEntries([
+  { seq: 20, ts, kind: "tool_finished", name: "bash", summary: "clean", is_error: false },
+  { seq: 21, ts, kind: "decision", run: "T2", action: "reject", note: null },
+  { seq: 22, ts, kind: "tool_started", name: "read", input: "README.md" },
+]);
+
+const afterMoreLive = visibleActivityNodes();
+assert.ok(afterMoreLive[0].classList.contains("activity-heading"));
+assert.ok(afterMoreLive[0].html.includes("Third prompt"));
+assert.strictEqual(afterMoreLive[1].seq, "22");
+assert.ok(afterMoreLive[1].html.includes("README.md"));
+assert.strictEqual(afterMoreLive[2].seq, "21");
+assert.ok(afterMoreLive[2].html.includes("decision on T2: reject"));
+assert.strictEqual(afterMoreLive[3].seq, "19");
+assert.strictEqual(afterMoreLive[3].statusEl.textContent, "clean");
+assert.deepStrictEqual(visibleNonHeadingSeqs(), [22, 21, 19, 18, 16, 13, 12, 10, 9, 7, 5, 3, 2]);
+"#;
+    run_surface_script(harness);
+}
+
+#[test]
 fn undo_button_renders_only_for_finished_not_undone_in_place_run_with_changed_files() {
     let html = load_surface_html();
     assert!(
