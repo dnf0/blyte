@@ -116,10 +116,16 @@ if [ "$here" = "$main_root" ]; then
     echo "land: $head is checked out in the main checkout; switch branch and delete it yourself"
     exit 0
 fi
+# The local branch can have a different name from the pull request's (e.g. wip/<id> pushed as feat/x).
+local_branch="$(git branch --show-current)"
 cd "$main_root"
 # The checkout was clean when the checks finished; git refuses to remove it if that changed.
 git worktree remove "$here"
 echo "land: removed worktree $here"
+if [ -z "$local_branch" ]; then
+    echo "land: the checkout had no branch (detached HEAD); nothing to delete"
+    exit 0
+fi
 # A squash merge leaves the branch unmerged in git's eyes, so the delete is forced.
-git branch -D "$head" >/dev/null
-echo "land: deleted local branch $head"
+git branch -D "$local_branch" >/dev/null
+echo "land: deleted local branch $local_branch"
