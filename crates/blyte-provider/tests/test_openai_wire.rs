@@ -334,3 +334,53 @@ fn parse_models_list_filters_zero_context_length_to_none() {
     assert_eq!(models[1].input_token_limit, None);
     assert_eq!(models[2].input_token_limit, None);
 }
+
+#[test]
+fn openrouter_claude_skips_empty_text_only_content_arrays() {
+    let req_last_empty = Request {
+        system: "you are helpful".into(),
+        messages: vec![
+            Message::User("first".into()),
+            Message::Assistant("r1".into()),
+            Message::User("second".into()),
+            Message::Assistant("r2".into()),
+            Message::UserParts(vec![
+                UserPart::Text(String::new()),
+                UserPart::Text(String::new()),
+            ]),
+        ],
+        tools: vec![],
+        max_output_tokens: None,
+        timeout: None,
+    };
+
+    let b = openrouter_provider("anthropic/claude-sonnet-4").body(&req_last_empty);
+    let msgs = b["messages"].as_array().unwrap();
+    let last_parts = msgs[5]["content"].as_array().unwrap();
+    assert!(last_parts.iter().all(|p| p.get("cache_control").is_none()));
+    assert_eq!(msgs[4]["content"][0]["cache_control"]["type"], "ephemeral");
+    assert_eq!(msgs[2]["content"][0]["cache_control"]["type"], "ephemeral");
+
+    let req_prior_empty = Request {
+        system: "you are helpful".into(),
+        messages: vec![
+            Message::User("first".into()),
+            Message::Assistant("r1".into()),
+            Message::UserParts(vec![UserPart::Text(String::new())]),
+            Message::Assistant("r2".into()),
+            Message::User("last".into()),
+        ],
+        tools: vec![],
+        max_output_tokens: None,
+        timeout: None,
+    };
+
+    let b2 = openrouter_provider("anthropic/claude-sonnet-4").body(&req_prior_empty);
+    let msgs2 = b2["messages"].as_array().unwrap();
+    let prior_empty_parts = msgs2[3]["content"].as_array().unwrap();
+    assert!(prior_empty_parts
+        .iter()
+        .all(|p| p.get("cache_control").is_none()));
+    assert_eq!(msgs2[5]["content"][0]["cache_control"]["type"], "ephemeral");
+    assert_eq!(msgs2[2]["content"][0]["cache_control"]["type"], "ephemeral");
+}

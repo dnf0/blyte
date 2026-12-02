@@ -151,3 +151,49 @@ fn cache_writes_count_as_input() {
     assert_eq!(r.usage.cached, 12000);
     assert_eq!(r.usage.output, 20);
 }
+
+#[test]
+fn empty_text_only_messages_are_skipped_for_cache_control() {
+    let b = anthropic().body(&req(vec![
+        Message::User("first".into()),
+        Message::Assistant("r1".into()),
+        Message::User(String::new()),
+        Message::Assistant("r2".into()),
+        Message::User("last".into()),
+    ]));
+    let msgs = b["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 5);
+    assert!(msgs[2]["content"][0].get("cache_control").is_none());
+    assert_eq!(msgs[1]["content"][0]["cache_control"]["type"], EPHEMERAL);
+    assert_eq!(msgs[4]["content"][0]["cache_control"]["type"], EPHEMERAL);
+    assert_eq!(b.to_string().matches("\"cache_control\"").count(), 4, "{b}");
+
+    let b_last_empty = anthropic().body(&req(vec![
+        Message::User("first".into()),
+        Message::Assistant("r1".into()),
+        Message::User(String::new()),
+    ]));
+    let msgs_last_empty = b_last_empty["messages"].as_array().unwrap();
+    assert!(msgs_last_empty[2]["content"][0]
+        .get("cache_control")
+        .is_none());
+    assert_eq!(
+        msgs_last_empty[1]["content"][0]["cache_control"]["type"],
+        EPHEMERAL
+    );
+
+    let b_all_empty = anthropic().body(&Request {
+        system: String::new(),
+        messages: vec![Message::User(String::new())],
+        tools: vec![],
+        max_output_tokens: None,
+        timeout: None,
+    });
+    assert!(b_all_empty["messages"][0]["content"][0]
+        .get("cache_control")
+        .is_none());
+    assert_eq!(
+        b_all_empty.to_string().matches("\"cache_control\"").count(),
+        0
+    );
+}

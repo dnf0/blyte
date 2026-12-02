@@ -229,17 +229,30 @@ impl VertexCacheKey {
 }
 
 type SharedTokenSlot = Arc<Mutex<Option<(String, Instant)>>>;
+type SharedTokenMap = Mutex<std::collections::HashMap<VertexCacheKey, SharedTokenSlot>>;
 
-fn shared_vertex_token_slot(key: VertexCacheKey) -> SharedTokenSlot {
-    static CACHE: std::sync::OnceLock<
-        Mutex<std::collections::HashMap<VertexCacheKey, SharedTokenSlot>>,
-    > = std::sync::OnceLock::new();
-    let map = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    guard
+enum TokenCacheSlot {
+    Shared(VertexCacheKey),
+    Local(SharedTokenSlot),
+}
+
+fn shared_vertex_token_slot_from(
+    map: &SharedTokenMap,
+    key: VertexCacheKey,
+) -> Result<SharedTokenSlot, ProviderError> {
+    let mut guard = map.lock().map_err(|_| {
+        ProviderError::Auth("Vertex AI shared token cache lock is poisoned".to_string())
+    })?;
+    Ok(guard
         .entry(key)
         .or_insert_with(|| Arc::new(Mutex::new(None)))
-        .clone()
+        .clone())
+}
+
+fn shared_vertex_token_slot(key: VertexCacheKey) -> Result<SharedTokenSlot, ProviderError> {
+    static CACHE: std::sync::OnceLock<SharedTokenMap> = std::sync::OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    shared_vertex_token_slot_from(map, key)
 }
 
 /// Vertex AI authentication settings and access token cache.
@@ -249,21 +262,28 @@ pub struct VertexAuth {
     token_source: Arc<dyn TokenSource>,
     token_ttl: Duration,
     clock: Arc<dyn Fn() -> Instant + Send + Sync>,
-    cached_token: SharedTokenSlot,
+    cached_token: TokenCacheSlot,
 }
 
 impl VertexAuth {
     pub fn new(project: impl Into<String>, location: impl Into<String>) -> Self {
         let project = project.into();
         let location = location.into();
-        let cached_token = shared_vertex_token_slot(VertexCacheKey::from_env(&project, &location));
+        let cache_key = VertexCacheKey::from_env(&project, &location);
         Self {
             project,
             location,
             token_source: Arc::new(GcloudTokenSource),
             token_ttl: Duration::from_secs(45 * 60),
             clock: Arc::new(Instant::now),
-            cached_token,
+            cached_token: TokenCacheSlot::Shared(cache_key),
+        }
+    }
+
+    fn token_slot(&self) -> Result<SharedTokenSlot, ProviderError> {
+        match &self.cached_token {
+            TokenCacheSlot::Shared(key) => shared_vertex_token_slot(key.clone()),
+            TokenCacheSlot::Local(slot) => Ok(Arc::clone(slot)),
         }
     }
 
@@ -272,7 +292,10 @@ impl VertexAuth {
     }
 
     pub(crate) fn get_token_with_timeout(&self, limit: Duration) -> Result<String, ProviderError> {
-        let mut lock = self.cached_token.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = self.token_slot()?;
+        let mut lock = slot.lock().map_err(|_| {
+            ProviderError::Auth("Vertex AI cached token lock is poisoned".to_string())
+        })?;
         let now = (self.clock)();
         if let Some((ref token, fetched_at)) = *lock {
             if let Some(elapsed) = now.checked_duration_since(fetched_at) {
@@ -288,8 +311,11 @@ impl VertexAuth {
     }
 
     pub fn invalidate_token(&self) {
-        let mut lock = self.cached_token.lock().unwrap_or_else(|e| e.into_inner());
-        *lock = None;
+        if let Ok(slot) = self.token_slot() {
+            if let Ok(mut lock) = slot.lock() {
+                *lock = None;
+            }
+        }
     }
 }
 
@@ -475,7 +501,7 @@ impl Gemini {
     pub fn with_token_source(mut self, source: impl TokenSource + 'static) -> Self {
         if let Auth::Vertex(ref mut v) = self.auth {
             v.token_source = Arc::new(source);
-            v.cached_token = Arc::new(Mutex::new(None));
+            v.cached_token = TokenCacheSlot::Local(Arc::new(Mutex::new(None)));
         }
         self
     }
@@ -483,7 +509,7 @@ impl Gemini {
     pub fn with_clock(mut self, clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
         if let Auth::Vertex(ref mut v) = self.auth {
             v.clock = Arc::new(clock);
-            v.cached_token = Arc::new(Mutex::new(None));
+            v.cached_token = TokenCacheSlot::Local(Arc::new(Mutex::new(None)));
         }
         self
     }
@@ -1581,5 +1607,45 @@ mod tests {
         a4.invalidate_token();
         assert_eq!(a1.get_token().unwrap(), "shared-tok-1");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_shared_vertex_token_cache_poisoned_lock_returns_error() {
+        let map: Arc<SharedTokenMap> = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let map_clone = Arc::clone(&map);
+        let _ = std::thread::spawn(move || {
+            let _guard = map_clone.lock().unwrap();
+            panic!("poison shared token cache map");
+        })
+        .join();
+
+        let key = VertexCacheKey::from_env("poison-proj", "global");
+        match shared_vertex_token_slot_from(&map, key) {
+            Err(ProviderError::Auth(msg)) => {
+                assert!(msg.contains("shared token cache lock is poisoned"), "{msg}");
+            }
+            Err(other) => panic!("expected Auth error, got {other:?}"),
+            Ok(_) => panic!("expected poisoned shared cache lock to fail"),
+        }
+    }
+
+    #[test]
+    fn test_vertex_cached_token_poisoned_lock_returns_error() {
+        let g = Gemini::new_vertex("poison-token-proj", "global").with_token_source(|| {
+            panic!("poison cached token lock");
+        });
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = g.get_token();
+        }));
+        assert!(panicked.is_err());
+
+        match g.get_token() {
+            Err(ProviderError::Auth(msg)) => {
+                assert!(msg.contains("cached token lock is poisoned"), "{msg}");
+            }
+            Err(other) => panic!("expected Auth error, got {other:?}"),
+            Ok(tok) => panic!("expected poisoned cached token lock to fail, got {tok}"),
+        }
     }
 }

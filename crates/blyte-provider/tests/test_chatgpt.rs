@@ -291,3 +291,139 @@ fn chatgpt_streams_sse_line_by_line_over_http_without_10mb_cap() {
     assert_eq!(r.text, "beyond-10mb");
     assert_eq!(r.finish_reason.as_deref(), Some("completed"));
 }
+
+#[test]
+fn chatgpt_deadline_overflow_returns_error() {
+    use blyte_provider::Provider;
+    use std::time::Duration;
+
+    let h = home(json!({"tokens": {"access_token": jwt(NOW + 3600, "a"), "account_id": "a"}}));
+    let p = ChatGpt::from_codex_home(h.path(), NOW)
+        .unwrap()
+        .with_model("gpt-5.5")
+        .with_base_url("http://127.0.0.1:1")
+        .with_stream_timeouts(Duration::from_secs(1), Duration::MAX);
+
+    match p.complete(&Request {
+        messages: vec![Message::User("hi".into())],
+        ..Default::default()
+    }) {
+        Err(ProviderError::Transport(msg)) => {
+            assert!(msg.contains("deadline overflow"), "{msg}");
+        }
+        Err(other) => panic!("expected Transport deadline overflow error, got {other:?}"),
+        Ok(_) => panic!("expected deadline overflow to fail"),
+    }
+}
+
+#[test]
+fn chatgpt_enforces_deadline_when_timeout_exceeds_idle_and_server_stalls_near_deadline() {
+    use blyte_provider::Provider;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                if stream.read(&mut b).unwrap_or(0) == 0 {
+                    break;
+                }
+                head.push(b[0]);
+            }
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(headers.as_bytes());
+            let delta = "event: response.output_text.delta\ndata: {\"delta\":\"a\"}\n\n";
+            let chunk = format!("{:x}\r\n{}\r\n", delta.len(), delta);
+            let _ = stream.write_all(chunk.as_bytes());
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_millis(350));
+            let _ = stream.write_all(chunk.as_bytes());
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_secs(10));
+        }
+    });
+
+    let h = home(json!({"tokens": {"access_token": jwt(NOW + 3600, "a"), "account_id": "a"}}));
+    let p = ChatGpt::from_codex_home(h.path(), NOW)
+        .unwrap()
+        .with_model("gpt-5.5")
+        .with_base_url(format!("http://{addr}"))
+        .with_stream_timeouts(Duration::from_millis(400), Duration::from_secs(10));
+
+    let started = Instant::now();
+    let err = p
+        .complete(&Request {
+            messages: vec![Message::User("hi".into())],
+            timeout: Some(Duration::from_millis(450)),
+            ..Default::default()
+        })
+        .expect_err("stalled stream past request timeout should fail");
+    let elapsed = started.elapsed();
+    assert!(err.is_timeout(), "expected timeout error, got {err:?}");
+    assert!(
+        elapsed < Duration::from_millis(750),
+        "expected stream to stop near 450ms deadline rather than blocking for base_idle, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn chatgpt_enforces_base_cap_when_no_request_timeout_and_server_stalls_near_cap() {
+    use blyte_provider::Provider;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                if stream.read(&mut b).unwrap_or(0) == 0 {
+                    break;
+                }
+                head.push(b[0]);
+            }
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(headers.as_bytes());
+            let delta = "event: response.output_text.delta\ndata: {\"delta\":\"a\"}\n\n";
+            let chunk = format!("{:x}\r\n{}\r\n", delta.len(), delta);
+            let _ = stream.write_all(chunk.as_bytes());
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_millis(250));
+            let _ = stream.write_all(chunk.as_bytes());
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_secs(10));
+        }
+    });
+
+    let h = home(json!({"tokens": {"access_token": jwt(NOW + 3600, "a"), "account_id": "a"}}));
+    let p = ChatGpt::from_codex_home(h.path(), NOW)
+        .unwrap()
+        .with_model("gpt-5.5")
+        .with_base_url(format!("http://{addr}"))
+        .with_stream_timeouts(Duration::from_secs(5), Duration::from_millis(350));
+
+    let started = Instant::now();
+    let err = p
+        .complete(&Request {
+            messages: vec![Message::User("hi".into())],
+            timeout: None,
+            ..Default::default()
+        })
+        .expect_err("stalled stream past base_cap should fail");
+    let elapsed = started.elapsed();
+    assert!(err.is_timeout(), "expected timeout error, got {err:?}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "expected stream to stop near 350ms base_cap rather than blocking for 5s base_idle, took {elapsed:?}"
+    );
+}

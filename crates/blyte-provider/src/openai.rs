@@ -449,10 +449,18 @@ impl OpenAi {
     }
 }
 
+fn is_openrouter_part_cacheable(part: &Value) -> bool {
+    part.get("type").and_then(|t| t.as_str()) != Some("text")
+        || part
+            .get("text")
+            .and_then(|t| t.as_str())
+            .is_some_and(|s| !s.is_empty())
+}
+
 fn is_openrouter_message_cacheable(msg: &Value) -> bool {
     match msg.get("content") {
         Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(parts)) => !parts.is_empty(),
+        Some(Value::Array(parts)) => parts.iter().any(is_openrouter_part_cacheable),
         _ => false,
     }
 }
@@ -468,17 +476,10 @@ fn mark_openrouter_message_cache(msg: &mut Value) -> bool {
             }]);
             true
         }
-        Some(Value::Array(parts)) if !parts.is_empty() => {
-            let idx = parts
-                .iter()
-                .rposition(|part| {
-                    part.get("type").and_then(|t| t.as_str()) != Some("text")
-                        || part
-                            .get("text")
-                            .and_then(|t| t.as_str())
-                            .is_some_and(|s| !s.is_empty())
-                })
-                .unwrap_or(parts.len() - 1);
+        Some(Value::Array(parts)) => {
+            let Some(idx) = parts.iter().rposition(is_openrouter_part_cacheable) else {
+                return false;
+            };
             parts[idx]["cache_control"] = json!({"type": "ephemeral"});
             true
         }

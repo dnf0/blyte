@@ -196,14 +196,20 @@ impl Anthropic {
             }
         }
 
-        if let Some(last_msg) = messages.last_mut() {
-            mark_last_cacheable_block(last_msg);
+        let mut last_marked_idx = None;
+        for (i, msg) in messages.iter_mut().enumerate().rev() {
+            if mark_last_cacheable_block(msg) {
+                last_marked_idx = Some(i);
+                break;
+            }
         }
-        if messages.len() >= 3 {
-            let prior_end = messages.len() - 2;
-            for msg in messages[..prior_end].iter_mut().rev() {
-                if mark_last_cacheable_block(msg) {
-                    break;
+        if let Some(last_idx) = last_marked_idx {
+            if last_idx >= 2 {
+                let prior_end = last_idx - 1;
+                for msg in messages[..prior_end].iter_mut().rev() {
+                    if mark_last_cacheable_block(msg) {
+                        break;
+                    }
                 }
             }
         }
@@ -382,19 +388,15 @@ fn mark_last_cacheable_block(msg: &mut Value) -> bool {
     let Some(content) = msg.get_mut("content").and_then(|c| c.as_array_mut()) else {
         return false;
     };
-    if content.is_empty() {
+    let Some(idx) = content.iter().rposition(|block| {
+        block.get("type").and_then(|t| t.as_str()) != Some("text")
+            || block
+                .get("text")
+                .and_then(|t| t.as_str())
+                .is_some_and(|s| !s.is_empty())
+    }) else {
         return false;
-    }
-    let idx = content
-        .iter()
-        .rposition(|block| {
-            block.get("type").and_then(|t| t.as_str()) != Some("text")
-                || block
-                    .get("text")
-                    .and_then(|t| t.as_str())
-                    .is_some_and(|s| !s.is_empty())
-        })
-        .unwrap_or(content.len() - 1);
+    };
     content[idx]["cache_control"] = json!({"type": "ephemeral"});
     true
 }
