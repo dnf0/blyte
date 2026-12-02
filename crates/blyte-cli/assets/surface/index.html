@@ -2904,6 +2904,40 @@
       word-break: break-all;
     }
 
+    .msg-link {
+      color: var(--brand-rust);
+      text-decoration: none;
+      text-underline-offset: 2px;
+      word-break: break-word;
+      overflow-wrap: anywhere;
+      cursor: pointer;
+    }
+
+    .msg-link:hover,
+    .msg-link:focus-visible {
+      text-decoration: underline;
+    }
+
+    .msg-link:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 1px;
+      border-radius: 2px;
+    }
+
+    .msg-line.user .msg-link {
+      color: var(--color-strong);
+      text-decoration: underline;
+    }
+
+    .msg-line.user .msg-link:hover,
+    .msg-line.user .msg-link:focus-visible {
+      color: var(--brand-rust);
+    }
+
+    .report-body a.msg-link code {
+      color: inherit;
+    }
+
     .report-missing {
       padding: 10px 12px;
       border-radius: 6px;
@@ -4159,6 +4193,190 @@
         .replace(/'/g, "&#39;");
     }
 
+    function isSafeLinkUrl(url) {
+      if (typeof url !== "string") return false;
+      if (!/^https?:\/\/[^\s/?#]+[^\s]*$/i.test(url)) return false;
+      if (/[\u0000-\u001f\u007f<>]/.test(url)) return false;
+      return true;
+    }
+
+    function isClosingUnmatched(str, openCh, closeCh) {
+      let depth = 0;
+      for (let k = str.length - 1; k >= 0; k--) {
+        if (str[k] === closeCh) depth += 1;
+        else if (str[k] === openCh) {
+          depth -= 1;
+          if (depth === 0) return false;
+        }
+      }
+      return true;
+    }
+
+    function trimTrailingUrlPunctuation(candidate) {
+      let url = candidate;
+      while (url.length > 0) {
+        const last = url[url.length - 1];
+        if (
+          last === "." ||
+          last === "," ||
+          last === ";" ||
+          last === ":" ||
+          last === "!" ||
+          last === "?" ||
+          last === "'"
+        ) {
+          url = url.slice(0, -1);
+          continue;
+        }
+        if (last === ")" && isClosingUnmatched(url, "(", ")")) {
+          url = url.slice(0, -1);
+          continue;
+        }
+        if (last === "]" && isClosingUnmatched(url, "[", "]")) {
+          url = url.slice(0, -1);
+          continue;
+        }
+        if (last === "}" && isClosingUnmatched(url, "{", "}")) {
+          url = url.slice(0, -1);
+          continue;
+        }
+        break;
+      }
+      return url;
+    }
+
+    function renderExternalLink(url, labelHtml) {
+      return '<a class="msg-link" href="' + escapeHtml(url) + '" target="_blank" rel="noopener noreferrer">' + labelHtml + "</a>";
+    }
+
+    function matchMarkdownLink(raw, startIdx) {
+      if (raw[startIdx] !== "[" || (startIdx > 0 && raw[startIdx - 1] === "!")) {
+        return null;
+      }
+      const closeBracket = raw.indexOf("]", startIdx + 1);
+      if (closeBracket <= startIdx + 1 || raw[closeBracket + 1] !== "(") {
+        return null;
+      }
+      let depth = 1;
+      let p = closeBracket + 2;
+      while (p < raw.length && depth > 0) {
+        if (raw[p] === "(") depth += 1;
+        else if (raw[p] === ")") depth -= 1;
+        if (depth > 0) p += 1;
+      }
+      const closeParen = depth === 0 ? p : -1;
+      if (closeParen <= closeBracket + 2) {
+        return null;
+      }
+      const label = raw.slice(startIdx + 1, closeBracket);
+      let url = raw.slice(closeBracket + 2, closeParen).trim();
+      if (url.length === 0 || label.includes("[")) {
+        return null;
+      }
+      if (url.startsWith("<") && url.endsWith(">") && url.length > 2) {
+        url = url.slice(1, -1).trim();
+      }
+      return { label, url, nextIdx: closeParen + 1 };
+    }
+
+    function matchAngleAutolink(raw, startIdx) {
+      if (raw[startIdx] !== "<") return null;
+      const closeAngle = raw.indexOf(">", startIdx + 1);
+      if (closeAngle <= startIdx + 1) return null;
+      const candidate = raw.slice(startIdx + 1, closeAngle);
+      if (!isSafeLinkUrl(candidate)) return null;
+      return { url: candidate, nextIdx: closeAngle + 1 };
+    }
+
+    function matchBareUrl(raw, startIdx) {
+      if (startIdx > 0 && /[A-Za-z0-9_]/.test(raw[startIdx - 1])) {
+        return null;
+      }
+      const slice = raw.slice(startIdx);
+      const m = /^https?:\/\/[^\s<>"`]+/i.exec(slice);
+      if (!m) return null;
+      const url = trimTrailingUrlPunctuation(m[0]);
+      if (!isSafeLinkUrl(url)) return null;
+      return { url, nextIdx: startIdx + url.length };
+    }
+
+    function linkifyPlainText(raw) {
+      let out = "";
+      let plain = "";
+      const flush = () => {
+        if (plain.length > 0) {
+          out += escapeHtml(plain);
+          plain = "";
+        }
+      };
+      let i = 0;
+      while (i < raw.length) {
+        if ((i === 0 || raw[i - 1] === "\n") && raw.startsWith("```", i)) {
+          const lineEnd = raw.indexOf("\n", i + 3);
+          if (lineEnd !== -1) {
+            let closeStart = -1;
+            let scan = lineEnd + 1;
+            while (scan < raw.length) {
+              const nextNl = raw.indexOf("\n", scan);
+              const segEnd = nextNl === -1 ? raw.length : nextNl;
+              if (/^```\s*$/.test(raw.slice(scan, segEnd))) {
+                closeStart = segEnd;
+                break;
+              }
+              if (nextNl === -1) break;
+              scan = nextNl + 1;
+            }
+            const endIdx = closeStart === -1 ? raw.length : closeStart;
+            flush();
+            out += escapeHtml(raw.slice(i, endIdx));
+            i = endIdx;
+            continue;
+          }
+        }
+        if (raw[i] === "`") {
+          let tickEnd = i;
+          while (tickEnd < raw.length && raw[tickEnd] === "`") tickEnd += 1;
+          const fence = raw.slice(i, tickEnd);
+          const closeIdx = raw.indexOf(fence, tickEnd);
+          if (closeIdx > tickEnd) {
+            flush();
+            out += escapeHtml(raw.slice(i, closeIdx + fence.length));
+            i = closeIdx + fence.length;
+            continue;
+          }
+        }
+        const mdLink = matchMarkdownLink(raw, i);
+        if (mdLink) {
+          flush();
+          if (isSafeLinkUrl(mdLink.url)) {
+            out += renderExternalLink(mdLink.url, escapeHtml(mdLink.label));
+          } else {
+            out += escapeHtml(raw.slice(i, mdLink.nextIdx));
+          }
+          i = mdLink.nextIdx;
+          continue;
+        }
+        const autoLink = matchAngleAutolink(raw, i);
+        if (autoLink) {
+          flush();
+          out += renderExternalLink(autoLink.url, escapeHtml(autoLink.url));
+          i = autoLink.nextIdx;
+          continue;
+        }
+        const bareLink = matchBareUrl(raw, i);
+        if (bareLink) {
+          flush();
+          out += renderExternalLink(bareLink.url, escapeHtml(bareLink.url));
+          i = bareLink.nextIdx;
+          continue;
+        }
+        plain += raw[i];
+        i += 1;
+      }
+      flush();
+      return out;
+    }
+
     function isPlainObject(v) {
       return v !== null && typeof v === "object" && !Array.isArray(v);
     }
@@ -5144,8 +5362,25 @@
       }, 1400);
     }
 
+    function isLinkNode(node) {
+      let cur = node;
+      while (cur) {
+        const tag = typeof cur.tagName === "string" ? cur.tagName.toUpperCase() : "";
+        if (tag === "A") {
+          return true;
+        }
+        if (typeof cur.closest === "function") {
+          if (cur.closest("a[href]")) {
+            return true;
+          }
+        }
+        cur = cur.parentNode || cur.parentElement || null;
+      }
+      return false;
+    }
+
     function handleChatSelectionCopy(e) {
-      if (e && e.target && isEditableNode(e.target)) return;
+      if (e && e.target && (isEditableNode(e.target) || isLinkNode(e.target))) return;
       const thread = document.getElementById("conversation-thread");
       if (!thread) return;
       const sel =
@@ -6007,21 +6242,29 @@
       const usedFileCounts = new Map();
       const renderedAttachmentIds = new Set();
       let out = "";
+      let plainBuf = "";
+      const flushPlain = () => {
+        if (plainBuf.length > 0) {
+          out += linkifyPlainText(plainBuf);
+          plainBuf = "";
+        }
+      };
       let pos = 0;
       while (pos < text.length) {
         const bracket = text.indexOf("[", pos);
         if (bracket === -1) {
-          out += escapeHtml(text.slice(pos));
+          plainBuf += text.slice(pos);
           break;
         }
         if (bracket > pos) {
-          out += escapeHtml(text.slice(pos, bracket));
+          plainBuf += text.slice(pos, bracket);
         }
         const rest = text.slice(bracket);
         const pasteMatch = /^\[Pasted text #(\d+) \+(\d+) lines\]/.exec(rest);
         if (pasteMatch) {
           const n = Number(pasteMatch[1]);
           if (lookup.pastesByN.has(n)) {
+            flushPlain();
             out += '<button type="button" class="msg-marker-btn msg-marker-paste" data-msg-seq="' + seqAttr +
               '" data-marker-kind="paste" data-paste-n="' + escapeHtml(String(n)) +
               '" aria-expanded="false">' + escapeHtml(pasteMatch[0]) + '</button>';
@@ -6035,6 +6278,7 @@
           const att = lookup.imagesByN.get(n);
           if (att) {
             renderedAttachmentIds.add(att.id);
+            flushPlain();
             out += '<button type="button" class="msg-marker-btn msg-marker-image" data-msg-seq="' + seqAttr +
               '" data-marker-kind="image" data-attachment-id="' + escapeHtml(att.id) +
               '" data-image-n="' + escapeHtml(String(n)) +
@@ -6052,6 +6296,7 @@
             const att = list[Math.min(idx, list.length - 1)];
             usedFileCounts.set(name, idx + 1);
             renderedAttachmentIds.add(att.id);
+            flushPlain();
             out += '<button type="button" class="msg-marker-btn msg-marker-file" data-msg-seq="' + seqAttr +
               '" data-marker-kind="file" data-attachment-id="' + escapeHtml(att.id) +
               '" aria-expanded="false">' + escapeHtml(fileMatch[0]) + '</button>';
@@ -6059,9 +6304,10 @@
             continue;
           }
         }
-        out += escapeHtml("[");
+        plainBuf += "[";
         pos = bracket + 1;
       }
+      flushPlain();
 
       let extraMarkers = "";
       let imgIdx = 0;
@@ -6127,7 +6373,7 @@
             userMessageDataBySeq.set(entry.seq, lookup);
             bodyHtml = renderUserMessageBody(entry.seq, entry.text, lookup);
           } else {
-            bodyHtml = '<div>' + escapeHtml(entry.text) + '</div>';
+            bodyHtml = '<div>' + linkifyPlainText(entry.text) + '</div>';
           }
           return '<div class="entry msg-line user" data-seq="' + seqAttr + '">' +
             '<div class="msg-meta">you' + queuedBadge + '</div>' +
@@ -6159,7 +6405,7 @@
           const heading = "from surface " + entry.from_name + " (" + entry.from_repository + ")";
           return '<div class="entry msg-line peer" data-seq="' + seqAttr + '">' +
             '<div class="msg-meta">' + escapeHtml(heading) + queuedBadge + '</div>' +
-            '<div>' + escapeHtml(entry.text) + '</div>' +
+            '<div>' + linkifyPlainText(entry.text) + '</div>' +
             heldHtml +
             '</div>';
         }
@@ -6972,7 +7218,7 @@
     }
 
     function renderReportMarkdown(text) {
-      const renderInline = (raw) => {
+      const renderInline = (raw, allowLinks = true) => {
         let out = "";
         let plain = "";
         const flush = () => {
@@ -6984,11 +7230,14 @@
         let i = 0;
         while (i < raw.length) {
           if (raw[i] === "`") {
-            const end = raw.indexOf("`", i + 1);
-            if (end > i + 1) {
+            let tickEnd = i;
+            while (tickEnd < raw.length && raw[tickEnd] === "`") tickEnd += 1;
+            const fence = raw.slice(i, tickEnd);
+            const closeIdx = raw.indexOf(fence, tickEnd);
+            if (closeIdx > tickEnd) {
               flush();
-              out += "<code>" + escapeHtml(raw.slice(i + 1, end)) + "</code>";
-              i = end + 1;
+              out += "<code>" + escapeHtml(raw.slice(tickEnd, closeIdx)) + "</code>";
+              i = closeIdx + fence.length;
               continue;
             }
           }
@@ -6996,32 +7245,36 @@
             const end = raw.indexOf("**", i + 2);
             if (end > i + 2) {
               flush();
-              out += "<strong>" + renderInline(raw.slice(i + 2, end)) + "</strong>";
+              out += "<strong>" + renderInline(raw.slice(i + 2, end), allowLinks) + "</strong>";
               i = end + 2;
               continue;
             }
           }
-          if (raw[i] === "[" && (i === 0 || raw[i - 1] !== "!")) {
-            const closeBracket = raw.indexOf("]", i + 1);
-            if (closeBracket > i + 1 && raw[closeBracket + 1] === "(") {
-              let depth = 1;
-              let p = closeBracket + 2;
-              while (p < raw.length && depth > 0) {
-                if (raw[p] === "(") depth += 1;
-                else if (raw[p] === ")") depth -= 1;
-                if (depth > 0) p += 1;
-              }
-              const closeParen = depth === 0 ? p : -1;
-              if (closeParen > closeBracket + 2) {
-                const linkText = raw.slice(i + 1, closeBracket);
-                const linkUrl = raw.slice(closeBracket + 2, closeParen).trim();
-                if (linkUrl.length > 0 && !linkText.includes("[")) {
-                  flush();
-                  out += renderInline(linkText) + ' <span class="report-link-url">(' + escapeHtml(linkUrl) + ")</span>";
-                  i = closeParen + 1;
-                  continue;
-                }
-              }
+          const mdLink = matchMarkdownLink(raw, i);
+          if (mdLink) {
+            flush();
+            if (allowLinks && isSafeLinkUrl(mdLink.url)) {
+              out += renderExternalLink(mdLink.url, renderInline(mdLink.label, false));
+            } else {
+              out += renderInline(mdLink.label, false) + ' <span class="report-link-url">(' + escapeHtml(mdLink.url) + ")</span>";
+            }
+            i = mdLink.nextIdx;
+            continue;
+          }
+          if (allowLinks) {
+            const autoLink = matchAngleAutolink(raw, i);
+            if (autoLink) {
+              flush();
+              out += renderExternalLink(autoLink.url, escapeHtml(autoLink.url));
+              i = autoLink.nextIdx;
+              continue;
+            }
+            const bareLink = matchBareUrl(raw, i);
+            if (bareLink) {
+              flush();
+              out += renderExternalLink(bareLink.url, escapeHtml(bareLink.url));
+              i = bareLink.nextIdx;
+              continue;
             }
           }
           plain += raw[i];
@@ -9901,6 +10154,9 @@
       }
 
       document.getElementById("conversation-thread").addEventListener("click", (e) => {
+        if (e.target && typeof e.target.closest === "function" && e.target.closest("a[href]")) {
+          return;
+        }
         const markerBtn = e.target.closest(".msg-marker-btn[data-marker-kind]");
         if (markerBtn) {
           handleMessageMarkerClick(markerBtn);

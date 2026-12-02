@@ -7023,3 +7023,367 @@ fn integrations_panel_oauth_config_add_form_and_server_card_update() {
 "#;
     run_surface_script(harness);
 }
+
+#[test]
+fn surface_messages_render_clickable_bare_urls_markdown_and_autolinks() {
+    let html = load_surface_html();
+    assert!(
+        html.contains(".msg-link {"),
+        "surface page must define .msg-link CSS rule"
+    );
+    assert!(
+        html.contains(".msg-link:hover"),
+        "surface page must define .msg-link:hover CSS rule"
+    );
+
+    let harness = r##"
+const assert = require("assert");
+
+const bareSimple = renderReportMarkdown("Visit https://api.slack.com/apps or https://github.com/dnf0/blyte/pull/510 now");
+assert.strictEqual(
+  bareSimple,
+  '<p>Visit <a class="msg-link" href="https://api.slack.com/apps" target="_blank" rel="noopener noreferrer">https://api.slack.com/apps</a> or <a class="msg-link" href="https://github.com/dnf0/blyte/pull/510" target="_blank" rel="noopener noreferrer">https://github.com/dnf0/blyte/pull/510</a> now</p>'
+);
+
+const bareTrailing = renderReportMarkdown(
+  "Period https://api.slack.com/apps. Comma https://api.slack.com/apps, semi https://api.slack.com/apps; colon https://api.slack.com/apps: bang https://api.slack.com/apps! quest https://api.slack.com/apps? parens (https://api.slack.com/apps) brackets [https://api.slack.com/apps] braces {https://api.slack.com/apps}."
+);
+assert.ok(bareTrailing.includes('href="https://api.slack.com/apps" target="_blank" rel="noopener noreferrer">https://api.slack.com/apps</a>. Comma '), bareTrailing);
+assert.ok(bareTrailing.includes('>https://api.slack.com/apps</a>, semi '), bareTrailing);
+assert.ok(bareTrailing.includes('>https://api.slack.com/apps</a>; colon '), bareTrailing);
+assert.ok(bareTrailing.includes('>https://api.slack.com/apps</a>: bang '), bareTrailing);
+assert.ok(bareTrailing.includes('>https://api.slack.com/apps</a>! quest '), bareTrailing);
+assert.ok(bareTrailing.includes('>https://api.slack.com/apps</a>? parens (<a class="msg-link" href="https://api.slack.com/apps"'), bareTrailing);
+assert.ok(bareTrailing.includes('>https://api.slack.com/apps</a>) brackets [<a class="msg-link" href="https://api.slack.com/apps"'), bareTrailing);
+assert.ok(bareTrailing.includes('>https://api.slack.com/apps</a>] braces {<a class="msg-link" href="https://api.slack.com/apps"'), bareTrailing);
+assert.ok(bareTrailing.includes('>https://api.slack.com/apps</a>}.</p>'), bareTrailing);
+
+const balancedParens = renderReportMarkdown(
+  "See https://en.wikipedia.org/wiki/Rust_(programming_language) and (https://en.wikipedia.org/wiki/Rust_(programming_language))."
+);
+const wikiHref = 'href="https://en.wikipedia.org/wiki/Rust_(programming_language)" target="_blank" rel="noopener noreferrer">https://en.wikipedia.org/wiki/Rust_(programming_language)</a>';
+assert.strictEqual(
+  balancedParens,
+  '<p>See <a class="msg-link" ' + wikiHref + ' and (<a class="msg-link" ' + wikiHref + ').</p>'
+);
+
+const mdLinks = renderReportMarkdown(
+  'Check [Slack Apps](https://api.slack.com/apps), [Local](http://localhost:3000/status?a=1&b=2), [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)), and [**Docs** <v2>](https://example.com/?x="1"&y=2).'
+);
+assert.ok(
+  mdLinks.includes('<a class="msg-link" href="https://api.slack.com/apps" target="_blank" rel="noopener noreferrer">Slack Apps</a>'),
+  mdLinks
+);
+assert.ok(
+  mdLinks.includes('<a class="msg-link" href="http://localhost:3000/status?a=1&amp;b=2" target="_blank" rel="noopener noreferrer">Local</a>'),
+  mdLinks
+);
+assert.ok(
+  mdLinks.includes('<a class="msg-link" href="https://en.wikipedia.org/wiki/Rust_(programming_language)" target="_blank" rel="noopener noreferrer">Rust</a>'),
+  mdLinks
+);
+assert.ok(
+  mdLinks.includes('<a class="msg-link" href="https://example.com/?x=&quot;1&quot;&amp;y=2" target="_blank" rel="noopener noreferrer"><strong>Docs</strong> &lt;v2&gt;</a>'),
+  mdLinks
+);
+
+const noNestedAnchor = renderReportMarkdown("[Visit https://api.slack.com/apps](https://api.slack.com/apps)");
+assert.strictEqual((noNestedAnchor.match(/<a\b/g) || []).length, 1, noNestedAnchor);
+assert.strictEqual((noNestedAnchor.match(/<\/a>/g) || []).length, 1, noNestedAnchor);
+
+const autoLinks = renderReportMarkdown("Use <https://api.slack.com/apps> and <http://example.com/path?a=1&b=2>.");
+assert.strictEqual(
+  autoLinks,
+  '<p>Use <a class="msg-link" href="https://api.slack.com/apps" target="_blank" rel="noopener noreferrer">https://api.slack.com/apps</a> and <a class="msg-link" href="http://example.com/path?a=1&amp;b=2" target="_blank" rel="noopener noreferrer">http://example.com/path?a=1&amp;b=2</a>.</p>'
+);
+
+const turnHtml = renderEntry({
+  seq: 1,
+  ts: "2026-01-01T00:00:00Z",
+  kind: "turn",
+  n: 1,
+  text: "Open https://api.slack.com/apps or [PR](https://github.com/dnf0/blyte/pull/510).",
+  input_tokens: 10,
+  output_tokens: 20,
+  cost_usd: 0.01,
+});
+assert.ok(
+  turnHtml.includes('<a class="msg-link" href="https://api.slack.com/apps" target="_blank" rel="noopener noreferrer">https://api.slack.com/apps</a>'),
+  turnHtml
+);
+assert.ok(
+  turnHtml.includes('<a class="msg-link" href="https://github.com/dnf0/blyte/pull/510" target="_blank" rel="noopener noreferrer">PR</a>'),
+  turnHtml
+);
+
+const userHtml = renderEntry({
+  seq: 2,
+  ts: "2026-01-01T00:00:01Z",
+  kind: "user_message",
+  text: "Look at https://api.slack.com/apps.\nAnd [PR](https://github.com/dnf0/blyte/pull/510) and <https://example.com>.",
+  reports: [],
+  queued: false,
+});
+assert.ok(
+  userHtml.includes('<a class="msg-link" href="https://api.slack.com/apps" target="_blank" rel="noopener noreferrer">https://api.slack.com/apps</a>.'),
+  userHtml
+);
+assert.ok(
+  userHtml.includes('<a class="msg-link" href="https://github.com/dnf0/blyte/pull/510" target="_blank" rel="noopener noreferrer">PR</a>'),
+  userHtml
+);
+assert.ok(
+  userHtml.includes('<a class="msg-link" href="https://example.com" target="_blank" rel="noopener noreferrer">https://example.com</a>.'),
+  userHtml
+);
+
+const userWithMarkerHtml = renderEntry({
+  seq: 4,
+  ts: "2026-01-01T00:00:03Z",
+  kind: "user_message",
+  text: "[Image #1] see https://api.slack.com/apps and [PR](https://github.com/dnf0/blyte/pull/510).",
+  reports: [],
+  queued: false,
+  attachments: [{ id: "att-1", name: "shot.png", mime_type: "image/png", size: 123, image: true }],
+  pastes: [],
+});
+assert.ok(userWithMarkerHtml.includes("msg-marker-image"), userWithMarkerHtml);
+assert.ok(
+  userWithMarkerHtml.includes('<a class="msg-link" href="https://api.slack.com/apps" target="_blank" rel="noopener noreferrer">https://api.slack.com/apps</a>'),
+  userWithMarkerHtml
+);
+assert.ok(
+  userWithMarkerHtml.includes('<a class="msg-link" href="https://github.com/dnf0/blyte/pull/510" target="_blank" rel="noopener noreferrer">PR</a>.'),
+  userWithMarkerHtml
+);
+
+const peerHtml = renderEntry({
+  seq: 5,
+  ts: "2026-01-01T00:00:04Z",
+  kind: "peer_message",
+  from_name: "api",
+  from_repository: "shop",
+  text: "See https://github.com/dnf0/blyte/pull/510.",
+  queued: false,
+  held: false,
+});
+assert.ok(
+  peerHtml.includes('<a class="msg-link" href="https://github.com/dnf0/blyte/pull/510" target="_blank" rel="noopener noreferrer">https://github.com/dnf0/blyte/pull/510</a>.'),
+  peerHtml
+);
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn surface_messages_do_not_linkify_code_or_unsafe_schemes() {
+    let harness = r##"
+const assert = require("assert");
+
+const inlineCode = renderReportMarkdown(
+  "Run `curl https://api.slack.com/apps` and `[Slack](https://api.slack.com/apps)` and `<https://api.slack.com/apps>` and ``https://example.com``."
+);
+assert.ok(!inlineCode.includes("<a"), inlineCode);
+assert.ok(inlineCode.includes("<code>curl https://api.slack.com/apps</code>"), inlineCode);
+assert.ok(inlineCode.includes("<code>[Slack](https://api.slack.com/apps)</code>"), inlineCode);
+assert.ok(inlineCode.includes("<code>&lt;https://api.slack.com/apps&gt;</code>"), inlineCode);
+assert.ok(inlineCode.includes("<code>https://example.com</code>"), inlineCode);
+
+const fencedCode = renderReportMarkdown([
+  "```bash",
+  "curl https://api.slack.com/apps",
+  "[Slack](https://api.slack.com/apps)",
+  "<https://github.com/dnf0/blyte/pull/510>",
+  "```",
+].join("\n"));
+assert.ok(!fencedCode.includes("<a"), fencedCode);
+assert.ok(fencedCode.includes('<pre class="report-code"><code>'), fencedCode);
+assert.ok(fencedCode.includes("curl https://api.slack.com/apps"), fencedCode);
+
+const unsafeSchemes = renderReportMarkdown(
+  "Try [js](javascript:alert(1)), [data](data:text/html,<script>alert(1)</script>), [vb](vbscript:msgbox(1)), <javascript:alert(1)>, <data:text/html,hi>, javascript:alert(1), and data:text/html,hello."
+);
+assert.ok(!unsafeSchemes.includes("<a"), unsafeSchemes);
+assert.ok(!unsafeSchemes.includes("href="), unsafeSchemes);
+assert.ok(!unsafeSchemes.includes("<script>"), unsafeSchemes);
+assert.ok(unsafeSchemes.includes("&lt;script&gt;"), unsafeSchemes);
+
+const userCodeAndUnsafe = renderEntry({
+  seq: 3,
+  ts: "2026-01-01T00:00:02Z",
+  kind: "user_message",
+  text: [
+    "Inline `https://api.slack.com/apps`",
+    "```",
+    "https://github.com/dnf0/blyte/pull/510",
+    "```",
+    "[bad](javascript:alert(1)) [data](data:text/html,<script>1</script>) <javascript:alert(1)>",
+  ].join("\n"),
+  reports: [],
+  queued: false,
+});
+assert.ok(!userCodeAndUnsafe.includes("<a"), userCodeAndUnsafe);
+assert.ok(!userCodeAndUnsafe.includes("href="), userCodeAndUnsafe);
+assert.ok(!userCodeAndUnsafe.includes("<script>"), userCodeAndUnsafe);
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn clicking_link_in_chat_does_not_trigger_selection_copy_or_swallow_click() {
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  const elements = {};
+  const docListeners = new Map();
+  const threadListeners = new Map();
+
+  function makeNode(id, tagName, parentNode) {
+    const classes = new Set();
+    const attrs = new Map();
+    const el = {
+      id,
+      tagName: tagName || "DIV",
+      parentNode: parentNode || null,
+      textContent: "",
+      innerHTML: "",
+      value: "",
+      hidden: id === "copy-indicator",
+      disabled: false,
+      dataset: {},
+      style: {},
+      children: [],
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === el) return true;
+          cur = cur.parentNode || cur.parentElement || null;
+        }
+        return false;
+      },
+      closest(sel) {
+        let cur = el;
+        while (cur) {
+          const t = (cur.tagName || "").toLowerCase();
+          if (sel.includes("a[href]") && t === "a" && cur.getAttribute("href")) return cur;
+          if (sel.includes("textarea") && t === "textarea") return cur;
+          if (sel.includes("input") && t === "input") return cur;
+          if (sel.includes("#conversation-form") && cur.id === "conversation-form") return cur;
+          if (sel.includes("[contenteditable]") && cur.isContentEditable) return cur;
+          cur = cur.parentNode || null;
+        }
+        return null;
+      },
+      classList: {
+        toggle(name, force) {
+          if (force) classes.add(name);
+          else classes.delete(name);
+        },
+        add(name) { classes.add(name); },
+        remove(name) { classes.delete(name); },
+        contains(name) { return classes.has(name); },
+      },
+      setAttribute(name, val) { attrs.set(name, String(val)); },
+      getAttribute(name) { return attrs.has(name) ? attrs.get(name) : null; },
+      removeAttribute(name) { attrs.delete(name); },
+      addEventListener(type, fn) {
+        if (id === "conversation-thread") {
+          if (!threadListeners.has(type)) threadListeners.set(type, []);
+          threadListeners.get(type).push(fn);
+        }
+      },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    };
+    return el;
+  }
+
+  let currentSelection = null;
+  global.window = {
+    innerHeight: 900,
+    addEventListener() {},
+    getSelection() { return currentSelection; },
+  };
+  global.document = {
+    getElementById(id) {
+      if (!elements[id]) {
+        const tag = id === "conversation-input" ? "TEXTAREA" : id === "conversation-form" ? "FORM" : "DIV";
+        elements[id] = makeNode(id, tag, null);
+      }
+      return elements[id];
+    },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+
+  const copied = [];
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      clipboard: {
+        writeText(text) {
+          copied.push(text);
+          return Promise.resolve();
+        },
+      },
+    },
+  });
+
+  bindEvents();
+
+  const thread = document.getElementById("conversation-thread");
+  const msgNode = makeNode("msg-1", "P", thread);
+  const linkNode = makeNode("link-1", "A", msgNode);
+  linkNode.setAttribute("href", "https://api.slack.com/apps");
+  const linkChildNode = makeNode("link-strong", "STRONG", linkNode);
+  const msgTextNode = { nodeType: 3, parentNode: msgNode };
+  const indicator = document.getElementById("copy-indicator");
+
+  currentSelection = {
+    isCollapsed: false,
+    anchorNode: msgTextNode,
+    focusNode: msgTextNode,
+    toString() { return "previously selected text"; },
+  };
+
+  const mouseupHandlers = docListeners.get("mouseup") || [];
+  for (const fn of mouseupHandlers) fn({ target: linkNode });
+  for (const fn of mouseupHandlers) fn({ target: linkChildNode });
+  await new Promise(r => setTimeout(r, 0));
+  assert.deepStrictEqual(copied, []);
+  assert.strictEqual(indicator.hidden, true);
+
+  let defaultPrevented = false;
+  let propagationStopped = false;
+  const clickHandlers = threadListeners.get("click") || [];
+  assert.ok(clickHandlers.length > 0, "expected click handler on #conversation-thread");
+  for (const fn of clickHandlers) {
+    fn({
+      target: linkChildNode,
+      preventDefault() { defaultPrevented = true; },
+      stopPropagation() { propagationStopped = true; },
+    });
+  }
+  assert.strictEqual(defaultPrevented, false);
+  assert.strictEqual(propagationStopped, false);
+
+  for (const fn of mouseupHandlers) fn({ target: msgNode });
+  await new Promise(r => setTimeout(r, 0));
+  assert.deepStrictEqual(copied, ["previously selected text"]);
+  assert.strictEqual(indicator.hidden, false);
+
+  if (copyIndicatorTimer !== null) {
+    clearTimeout(copyIndicatorTimer);
+  }
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
