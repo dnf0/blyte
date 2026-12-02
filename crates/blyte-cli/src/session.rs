@@ -1,8 +1,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -10,6 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::surface_registry::SurfaceState;
 
 const SEEN_GRACE_WINDOW: Duration = Duration::from_secs(2);
+pub const SHELL_TIMEOUT: Duration = Duration::from_secs(300);
+pub const SHELL_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+pub const SHELL_CONTEXT_MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
 pub const RESTART_NOTICE_TEXT: &str =
     "blyte restarted: the entries above are from before; the model does not remember them";
@@ -145,6 +149,14 @@ pub enum EntryBody {
         queued: bool,
         held: bool,
     },
+    ShellCommand {
+        command: String,
+        exit_code: i32,
+        output: String,
+        duration_ms: u64,
+        truncated: bool,
+        timed_out: bool,
+    },
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -237,6 +249,16 @@ enum EntryBodyWire {
         text: String,
         queued: bool,
         held: bool,
+    },
+    ShellCommand {
+        command: String,
+        exit_code: i32,
+        output: String,
+        duration_ms: u64,
+        #[serde(default)]
+        truncated: bool,
+        #[serde(default)]
+        timed_out: bool,
     },
 }
 
@@ -377,6 +399,21 @@ impl From<EntryBody> for EntryBodyWire {
                 text,
                 queued,
                 held,
+            },
+            EntryBody::ShellCommand {
+                command,
+                exit_code,
+                output,
+                duration_ms,
+                truncated,
+                timed_out,
+            } => EntryBodyWire::ShellCommand {
+                command,
+                exit_code,
+                output,
+                duration_ms,
+                truncated,
+                timed_out,
             },
         }
     }
@@ -528,6 +565,21 @@ impl TryFrom<EntryBodyWire> for EntryBody {
                 text,
                 queued,
                 held,
+            },
+            EntryBodyWire::ShellCommand {
+                command,
+                exit_code,
+                output,
+                duration_ms,
+                truncated,
+                timed_out,
+            } => EntryBody::ShellCommand {
+                command,
+                exit_code,
+                output,
+                duration_ms,
+                truncated,
+                timed_out,
             },
         };
         Ok(body)
@@ -749,6 +801,35 @@ pub struct SessionInfo {
     pub state: SurfaceState,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ShellCommandResult {
+    pub seq: u64,
+    pub command: String,
+    pub exit_code: i32,
+    pub output: String,
+    pub duration_ms: u64,
+    pub truncated: bool,
+    pub timed_out: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShellRunError {
+    EmptyCommand,
+    Conflict(String),
+    Failed(String),
+}
+
+pub struct ShellCommandRecord<'a> {
+    pub root: &'a Path,
+    pub command: &'a str,
+    pub exit_code: i32,
+    pub output: &'a str,
+    pub truncated: bool,
+    pub timed_out: bool,
+    pub model: &'a str,
+    pub mcp: Option<&'a crate::mcp::McpManager>,
+}
+
 pub trait PromptRunner: Send + 'static {
     fn run(
         &mut self,
@@ -768,6 +849,10 @@ pub trait PromptRunner: Send + 'static {
     }
 
     fn set_pending_user_parts(&mut self, _parts: Vec<blyte_provider::UserPart>) {}
+
+    fn record_shell_command(&mut self, _record: &ShellCommandRecord<'_>) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 pub struct AgentRunner {
@@ -959,6 +1044,92 @@ impl PromptRunner for AgentRunner {
         }
         prompt_result
     }
+
+    fn record_shell_command(&mut self, record: &ShellCommandRecord<'_>) -> Result<(), String> {
+        let context = build_redacted_shell_context(
+            record.root,
+            record.command,
+            record.exit_code,
+            record.output,
+            record.truncated,
+            record.timed_out,
+            self.mcp.as_deref(),
+            record.mcp,
+        )?;
+        self.repl
+            .state
+            .runtime
+            .conversation
+            .get_or_insert_with(Vec::new)
+            .push(blyte_provider::Message::User(context));
+        if let Some(ref mut store) = self.conversation_store {
+            let messages = self
+                .repl
+                .state
+                .runtime
+                .conversation
+                .as_deref()
+                .unwrap_or(&[]);
+            let goal = self.repl.state.runtime.conversation_goal.as_deref();
+            store.save(record.model, goal, messages)?;
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_redacted_shell_context(
+    root: &Path,
+    command: &str,
+    exit_code: i32,
+    output: &str,
+    truncated: bool,
+    timed_out: bool,
+    runner_mcp: Option<&crate::mcp::McpManager>,
+    surface_mcp: Option<&crate::mcp::McpManager>,
+) -> Result<String, String> {
+    let redactor = blyte_agent::redact::Redactor::for_root(root)?;
+    let (bounded_output, context_truncated) =
+        truncate_utf8_bytes(output, SHELL_CONTEXT_MAX_OUTPUT_BYTES);
+    let mut raw =
+        format!("[User ran shell command in repository root]\n$ {command}\nexit code: {exit_code}");
+    if timed_out {
+        raw.push_str(" (timed out)");
+    }
+    if !bounded_output.is_empty() {
+        raw.push_str("\noutput:\n");
+        raw.push_str(bounded_output);
+    }
+    if truncated || context_truncated {
+        raw.push_str("\n[output truncated]");
+    }
+    let mut redacted = redactor.apply(&raw);
+    if let Some(mcp) = runner_mcp {
+        redacted = mcp.redact_text(&redacted, root);
+    }
+    if let Some(mcp) = surface_mcp {
+        redacted = mcp.redact_text(&redacted, root);
+    }
+    Ok(redacted)
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> (&str, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], true)
+}
+
+struct PendingShellRequest {
+    root: PathBuf,
+    command: String,
+    timeout: Duration,
+    mcp: Option<Arc<crate::mcp::McpManager>>,
+    reply: std::sync::mpsc::Sender<Result<ShellCommandResult, ShellRunError>>,
 }
 
 struct ApprovalRecord {
@@ -1165,11 +1336,13 @@ struct SessionState {
     attachments_root: Option<PathBuf>,
     write_failure_noticed: bool,
     queue: VecDeque<QueuedMessage>,
+    pending_shell: Option<PendingShellRequest>,
     session_prefix: String,
     request_seq: u64,
     model: String,
     effort: Option<String>,
     busy: bool,
+    reloading: bool,
     closed: bool,
     approvals: HashMap<String, ApprovalRecord>,
     next_approval_id: u64,
@@ -1321,11 +1494,13 @@ impl Shared {
                 attachments_root: None,
                 write_failure_noticed: false,
                 queue: VecDeque::new(),
+                pending_shell: None,
                 session_prefix: new_session_prefix(),
                 request_seq: 0,
                 model,
                 effort,
                 busy: false,
+                reloading: false,
                 closed: false,
                 approvals: HashMap::new(),
                 next_approval_id: 0,
@@ -1372,7 +1547,9 @@ impl Shared {
             Some(idx) => &entries[idx + 1..],
             None => &entries[..],
         };
-        let interrupted = trailing_entries.iter().any(|e| !is_restart_notice(&e.body));
+        let interrupted = trailing_entries.iter().any(|e| {
+            !is_restart_notice(&e.body) && !matches!(e.body, EntryBody::ShellCommand { .. })
+        });
         let mut state = SessionState {
             entries,
             last_seq,
@@ -1380,11 +1557,13 @@ impl Shared {
             attachments_root,
             write_failure_noticed: false,
             queue: VecDeque::new(),
+            pending_shell: None,
             session_prefix: new_session_prefix(),
             request_seq: 0,
             model,
             effort,
             busy: false,
+            reloading: false,
             closed: false,
             approvals: HashMap::new(),
             next_approval_id,
@@ -1805,6 +1984,75 @@ impl Session {
         })
     }
 
+    pub fn try_begin_reload(&self) -> Result<(), &'static str> {
+        let mut state = self.guard.shared.lock_state();
+        if state.busy || !state.queue.is_empty() || state.pending_shell.is_some() {
+            return Err("cannot reload while a turn is in progress");
+        }
+        if state.reloading {
+            return Err("reload is already in progress");
+        }
+        state.reloading = true;
+        Ok(())
+    }
+
+    pub fn is_reloading(&self) -> bool {
+        self.guard.shared.lock_state().reloading
+    }
+
+    pub fn run_shell(
+        &self,
+        root: PathBuf,
+        command: &str,
+        mcp: Option<Arc<crate::mcp::McpManager>>,
+    ) -> Result<ShellCommandResult, ShellRunError> {
+        self.run_shell_with_timeout(root, command, SHELL_TIMEOUT, mcp)
+    }
+
+    pub fn run_shell_with_timeout(
+        &self,
+        root: PathBuf,
+        command: &str,
+        timeout: Duration,
+        mcp: Option<Arc<crate::mcp::McpManager>>,
+    ) -> Result<ShellCommandResult, ShellRunError> {
+        let trimmed = command.trim();
+        if trimmed.is_empty() {
+            return Err(ShellRunError::EmptyCommand);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let mut state = self.guard.shared.lock_state();
+            if state.closed {
+                return Err(ShellRunError::Failed("session is closed".to_string()));
+            }
+            if state.reloading {
+                return Err(ShellRunError::Conflict(
+                    "cannot run a shell command while reload is in progress".to_string(),
+                ));
+            }
+            if state.busy || !state.queue.is_empty() || state.pending_shell.is_some() {
+                return Err(ShellRunError::Conflict(
+                    "cannot run a shell command while a turn or shell command is in progress"
+                        .to_string(),
+                ));
+            }
+            state.busy = true;
+            state.surface_state = SurfaceState::Working;
+            state.current_doing = Some(format!("! {trimmed}"));
+            state.pending_shell = Some(PendingShellRequest {
+                root,
+                command: trimmed.to_string(),
+                timeout,
+                mcp,
+                reply: tx,
+            });
+            self.guard.shared.work_cv.notify_one();
+        }
+        rx.recv()
+            .map_err(|_| ShellRunError::Failed("session worker stopped".to_string()))?
+    }
+
     pub fn entries_after(&self, after: u64, wait: Duration) -> Vec<Entry> {
         let mut state = self.guard.shared.lock_state();
         if state.last_seq <= after && !wait.is_zero() {
@@ -2033,25 +2281,141 @@ fn sync_activity_hook(shared: &Shared) {
     }
 }
 
+enum WorkerJob {
+    Message {
+        msg: QueuedMessage,
+        effective_model: String,
+        started: Instant,
+    },
+    Shell {
+        req: PendingShellRequest,
+        effective_model: String,
+    },
+}
+
 fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
     loop {
-        let (msg, effective_model, started) = {
+        let job = {
             let mut state = shared.lock_state();
             loop {
                 if state.closed {
                     return;
                 }
+                if let Some(req) = state.pending_shell.take() {
+                    let effective_model = state.effective_model();
+                    break WorkerJob::Shell {
+                        req,
+                        effective_model,
+                    };
+                }
                 if let Some(msg) = state.take_next_runnable() {
                     state.busy = true;
                     state.surface_state = SurfaceState::Working;
-                    let model = state.effective_model();
-                    break (msg, model, Instant::now());
+                    let effective_model = state.effective_model();
+                    break WorkerJob::Message {
+                        msg,
+                        effective_model,
+                        started: Instant::now(),
+                    };
                 }
                 state = shared
                     .work_cv
                     .wait(state)
                     .unwrap_or_else(|e| e.into_inner());
             }
+        };
+
+        let (msg, effective_model, started) = match job {
+            WorkerJob::Shell {
+                req,
+                effective_model,
+            } => {
+                sync_activity_hook(&shared);
+                let exec = execute_direct_shell_command(
+                    &req.root,
+                    &req.command,
+                    req.timeout,
+                    SHELL_MAX_OUTPUT_BYTES,
+                );
+                let response = match exec {
+                    Ok(out) => {
+                        let record = ShellCommandRecord {
+                            root: &req.root,
+                            command: &req.command,
+                            exit_code: out.exit_code,
+                            output: &out.output,
+                            truncated: out.truncated,
+                            timed_out: out.timed_out,
+                            model: &effective_model,
+                            mcp: req.mcp.as_deref(),
+                        };
+                        let record_outcome =
+                            catch_unwind(AssertUnwindSafe(|| runner.record_shell_command(&record)));
+                        let seq = {
+                            let mut state = shared.lock_state();
+                            let seq = state.push_entry(EntryBody::ShellCommand {
+                                command: req.command.clone(),
+                                exit_code: out.exit_code,
+                                output: out.output.clone(),
+                                duration_ms: out.duration_ms,
+                                truncated: out.truncated,
+                                timed_out: out.timed_out,
+                            });
+                            match record_outcome {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => {
+                                    state.push_entry(EntryBody::Error {
+                                        message: format!(
+                                            "blyte: could not add shell output to conversation context: {err}"
+                                        ),
+                                    });
+                                }
+                                Err(payload) => {
+                                    let msg = panic_message(payload);
+                                    state.push_entry(EntryBody::Error {
+                                        message: format!(
+                                            "blyte: could not add shell output to conversation context: {msg}"
+                                        ),
+                                    });
+                                }
+                            }
+                            state.surface_state = SurfaceState::Idle;
+                            state.current_doing = None;
+                            state.busy = false;
+                            seq
+                        };
+                        sync_activity_hook(&shared);
+                        shared.log_cv.notify_all();
+                        Ok(ShellCommandResult {
+                            seq,
+                            command: req.command,
+                            exit_code: out.exit_code,
+                            output: out.output,
+                            duration_ms: out.duration_ms,
+                            truncated: out.truncated,
+                            timed_out: out.timed_out,
+                        })
+                    }
+                    Err(err) => {
+                        {
+                            let mut state = shared.lock_state();
+                            state.surface_state = SurfaceState::Idle;
+                            state.current_doing = None;
+                            state.busy = false;
+                        }
+                        sync_activity_hook(&shared);
+                        shared.log_cv.notify_all();
+                        Err(ShellRunError::Failed(err))
+                    }
+                };
+                let _ = req.reply.send(response);
+                continue;
+            }
+            WorkerJob::Message {
+                msg,
+                effective_model,
+                started,
+            } => (msg, effective_model, started),
         };
 
         let prepared = prepare_queued_message(&msg);
@@ -2169,6 +2533,187 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
         }
         shared.log_cv.notify_all();
     }
+}
+
+struct DirectShellOutput {
+    exit_code: i32,
+    output: String,
+    duration_ms: u64,
+    truncated: bool,
+    timed_out: bool,
+}
+
+struct BoundedBuffer {
+    bytes: Vec<u8>,
+    max_bytes: usize,
+    truncated: bool,
+}
+
+impl BoundedBuffer {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            max_bytes,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        if self.bytes.len() >= self.max_bytes {
+            if !chunk.is_empty() {
+                self.truncated = true;
+            }
+            return;
+        }
+        let remaining = self.max_bytes - self.bytes.len();
+        if chunk.len() <= remaining {
+            self.bytes.extend_from_slice(chunk);
+        } else {
+            self.bytes.extend_from_slice(&chunk[..remaining]);
+            self.truncated = true;
+        }
+    }
+}
+
+fn spawn_pipe_drainer<R: Read + Send + 'static>(
+    mut reader: R,
+    sink: Arc<Mutex<BoundedBuffer>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.push(&buf[..n]);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    })
+}
+
+#[cfg(unix)]
+fn status_exit_code(status: &std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    status
+        .code()
+        .unwrap_or_else(|| status.signal().map(|sig| 128 + sig).unwrap_or(1))
+}
+
+#[cfg(not(unix))]
+fn status_exit_code(status: &std::process::ExitStatus) -> i32 {
+    status.code().unwrap_or(1)
+}
+
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    unsafe {
+        libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_pid: u32) {}
+
+fn execute_direct_shell_command(
+    root: &Path,
+    command: &str,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> Result<DirectShellOutput, String> {
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(command)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+    }
+
+    let started = Instant::now();
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn shell command: {e}"))?;
+    let pid = child.id();
+
+    let sink = Arc::new(Mutex::new(BoundedBuffer::new(max_output_bytes)));
+    let out_handle = child
+        .stdout
+        .take()
+        .map(|out| spawn_pipe_drainer(out, Arc::clone(&sink)));
+    let err_handle = child
+        .stderr
+        .take()
+        .map(|err| spawn_pipe_drainer(err, Arc::clone(&sink)));
+
+    let deadline = started + timeout;
+    let mut poll = Duration::from_millis(5);
+    let mut timed_out = false;
+    let exit_code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status_exit_code(&status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    timed_out = true;
+                    kill_process_group(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break 124;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(poll.min(remaining));
+                poll = (poll * 2).min(Duration::from_millis(50));
+            }
+            Err(e) => {
+                kill_process_group(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = out_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = err_handle {
+                    let _ = h.join();
+                }
+                return Err(format!("failed waiting on shell command: {e}"));
+            }
+        }
+    };
+
+    if let Some(h) = out_handle {
+        let _ = h.join();
+    }
+    if let Some(h) = err_handle {
+        let _ = h.join();
+    }
+
+    let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    let (bytes, truncated) = {
+        let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+        (std::mem::take(&mut guard.bytes), guard.truncated)
+    };
+    let output = String::from_utf8_lossy(&bytes).into_owned();
+
+    Ok(DirectShellOutput {
+        exit_code,
+        output,
+        duration_ms,
+        truncated,
+        timed_out,
+    })
 }
 
 fn prepare_queued_message(

@@ -337,6 +337,9 @@ fn handle_post_reload(surface: &Surface, reload_trigger: Option<&ReloadTrigger>)
     if let Err(e) = surface.runtime.verify_executable() {
         return json_error(500, e);
     }
+    if let Err(reason) = surface.session.try_begin_reload() {
+        return json_error(409, reason);
+    }
     if let Some(trigger) = reload_trigger {
         if trigger.requested.swap(true, Ordering::SeqCst) {
             return json_error(409, "reload is already in progress");
@@ -348,6 +351,50 @@ fn handle_post_reload(surface: &Surface, reload_trigger: Option<&ReloadTrigger>)
         });
     }
     Response::json(200, &serde_json::json!({ "reloading": true }))
+}
+
+fn handle_post_shell(
+    surface: &Surface,
+    req: &Request,
+    reload_trigger: Option<&ReloadTrigger>,
+) -> Response {
+    let body_text = match std::str::from_utf8(&req.body) {
+        Ok(text) => text,
+        Err(_) => return json_error(400, "request body must be valid UTF-8"),
+    };
+    let parsed: serde_json::Value = match serde_json::from_str(body_text) {
+        Ok(v) => v,
+        Err(_) => return json_error(400, "invalid JSON body"),
+    };
+    let Some(command) = parsed.get("command").and_then(|v| v.as_str()) else {
+        return json_error(400, "missing string field `command`");
+    };
+    if command.trim().is_empty() {
+        return json_error(400, "command cannot be blank");
+    }
+    if reload_trigger.is_some_and(|t| t.requested.load(Ordering::SeqCst))
+        || surface.session.is_reloading()
+    {
+        return json_error(
+            409,
+            "cannot run a shell command while reload is in progress",
+        );
+    }
+    match surface.session.run_shell(
+        surface.root.clone(),
+        command,
+        Some(Arc::clone(&surface.mcp)),
+    ) {
+        Ok(result) => match serde_json::to_value(&result) {
+            Ok(value) => Response::json(200, &value),
+            Err(err) => json_error(500, format!("failed to serialize shell result: {err}")),
+        },
+        Err(crate::session::ShellRunError::EmptyCommand) => {
+            json_error(400, "command cannot be blank")
+        }
+        Err(crate::session::ShellRunError::Conflict(reason)) => json_error(409, reason),
+        Err(crate::session::ShellRunError::Failed(reason)) => json_error(500, reason),
+    }
 }
 
 fn health_response(surface: &Surface) -> Response {
@@ -2034,6 +2081,12 @@ fn route_inner(
                 return method_not_allowed(req);
             }
             handle_post_reload(surface, reload_trigger)
+        }
+        "/api/shell" => {
+            if req.method != "POST" {
+                return method_not_allowed(req);
+            }
+            handle_post_shell(surface, req, reload_trigger)
         }
         "/api/session/open-codes" => {
             if req.method != "POST" {

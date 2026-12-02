@@ -44,6 +44,7 @@ fn page_calls_every_route() {
         "/api/session",
         "/api/session/events",
         "/api/session/messages",
+        "/api/shell",
         "/api/session/approvals/",
         "/api/models",
         "/api/session/model",
@@ -77,6 +78,7 @@ fn page_handles_every_entry_kind() {
         "decision",
         "approval_requested",
         "approval_answered",
+        "shell_command",
     ] {
         let double_quoted = format!("\"{kind}\"");
         let single_quoted = format!("'{kind}'");
@@ -7719,6 +7721,224 @@ const ts = 1700000000;
     ringAttrs.get("aria-label"),
     "Context: 246k tokens (limit unknown: no models available: gemini: HTTP 502)"
   );
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn composer_shell_mode_toggle_routing_and_card_rendering() {
+    let html = load_surface_html();
+    assert!(
+        html.contains(".composer.shell-mode"),
+        "surface page must style .composer.shell-mode"
+    );
+    assert!(
+        html.contains("id=\"composer-shell-indicator\""),
+        "surface page must include #composer-shell-indicator"
+    );
+    assert!(
+        html.contains(".entry-shell"),
+        "surface page must style .entry-shell"
+    );
+
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  function makeNode(id, tag) {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    return {
+      id,
+      tagName: (tag || "DIV").toUpperCase(),
+      textContent: "",
+      innerHTML: "",
+      value: "",
+      hidden: id === "composer-shell-indicator" || id === "composer-error",
+      disabled: false,
+      style: {},
+      scrollHeight: 40,
+      children: [],
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, force) {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      async trigger(type, evt) {
+        const event = Object.assign({
+          preventDefault() {},
+          stopPropagation() {},
+          target: this,
+        }, evt || {});
+        for (const fn of listeners.get(type) || []) {
+          await fn(event);
+        }
+        await new Promise(r => setTimeout(r, 0));
+      },
+      focus() {},
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    };
+  }
+
+  const elements = Object.create(null);
+  function getEl(id) {
+    if (!elements[id]) {
+      const tag = id === "conversation-input"
+        ? "TEXTAREA"
+        : id === "conversation-form"
+          ? "FORM"
+          : id === "conversation-send"
+            ? "BUTTON"
+            : "DIV";
+      elements[id] = makeNode(id, tag);
+    }
+    return elements[id];
+  }
+
+  global.window = {
+    innerHeight: 900,
+    addEventListener() {},
+  };
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    addEventListener() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+
+  bindEvents();
+
+  const input = getEl("conversation-input");
+  const sendBtn = getEl("conversation-send");
+  const indicator = getEl("composer-shell-indicator");
+  const errorEl = getEl("composer-error");
+  const form = getEl("conversation-form");
+
+  surfaceToken = "tok-shell-ui";
+  sessionBusy = false;
+
+  assert.strictEqual(isShellModeValue("!git status"), true);
+  assert.strictEqual(isShellModeValue("git status"), false);
+  assert.strictEqual(isShellModeValue(""), false);
+  assert.strictEqual(parseShellCommand("!  git status  "), "git status");
+
+  input.value = "!git status";
+  await input.trigger("input");
+  assert.strictEqual(form.classList.contains("shell-mode"), true);
+  assert.strictEqual(indicator.hidden, false);
+  assert.strictEqual(sendBtn.textContent, "Run");
+
+  input.value = "normal question";
+  await input.trigger("input");
+  assert.strictEqual(form.classList.contains("shell-mode"), false);
+  assert.strictEqual(indicator.hidden, true);
+  assert.strictEqual(sendBtn.textContent, "Send");
+
+  const calls = [];
+  global.fetch = async (url, opts) => {
+    calls.push({ url, opts });
+    if (url === "/api/shell") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            seq: 10,
+            command: "git status",
+            exit_code: 0,
+            output: "On branch main\n",
+            truncated: false,
+            timed_out: false,
+            duration_ms: 42,
+          };
+        },
+      };
+    }
+    throw new Error("unexpected fetch: " + url);
+  };
+
+  input.value = "!   ";
+  await input.trigger("input");
+  assert.strictEqual(form.classList.contains("shell-mode"), true);
+  await form.trigger("submit");
+  assert.strictEqual(calls.length, 0, "blank ! command must be rejected inline without fetching");
+  assert.strictEqual(errorEl.hidden, false);
+  assert.ok(errorEl.textContent.toLowerCase().includes("command"), errorEl.textContent);
+
+  input.value = "!   git status  ";
+  await input.trigger("input");
+  await form.trigger("submit");
+  const shellCalls = calls.filter(c => c.url === "/api/shell");
+  assert.strictEqual(shellCalls.length, 1, "expected exactly one POST /api/shell");
+  assert.strictEqual(shellCalls[0].opts.method, "POST");
+  assert.strictEqual(shellCalls[0].opts.headers["X-Blyte-Token"], "tok-shell-ui");
+  assert.deepStrictEqual(JSON.parse(shellCalls[0].opts.body), { command: "git status" });
+  assert.strictEqual(
+    calls.some(c => c.url === "/api/message" || c.url === "/api/session/messages"),
+    false,
+    "shell mode must not post to /api/message or /api/session/messages"
+  );
+  assert.strictEqual(input.value, "");
+  assert.strictEqual(form.classList.contains("shell-mode"), false);
+  assert.strictEqual(indicator.hidden, true);
+  assert.strictEqual(sendBtn.textContent, "Send");
+
+  const okCard = renderEntry({
+    seq: 10,
+    ts: "2026-01-01T00:00:00Z",
+    kind: "shell_command",
+    command: "echo <ok>",
+    exit_code: 0,
+    output: "hello <world>\n",
+    truncated: false,
+    timed_out: false,
+    duration_ms: 42,
+  });
+  assert.ok(okCard.includes("entry-shell"), okCard);
+  assert.ok(okCard.includes("$ echo &lt;ok&gt;"), okCard);
+  assert.ok(okCard.includes("shell-exit-ok"), okCard);
+  assert.ok(okCard.includes("exit 0"), okCard);
+  assert.ok(okCard.includes("42ms"), okCard);
+  assert.ok(okCard.includes("hello &lt;world&gt;"), okCard);
+  assert.ok(!okCard.includes("Output truncated"), okCard);
+
+  const errCard = renderEntry({
+    seq: 11,
+    ts: "2026-01-01T00:00:01Z",
+    kind: "shell_command",
+    command: "false",
+    exit_code: 1,
+    output: "boom",
+    truncated: true,
+    timed_out: false,
+    duration_ms: 1500,
+  });
+  assert.ok(errCard.includes("entry-shell"), errCard);
+  assert.ok(errCard.includes("shell-exit-err"), errCard);
+  assert.ok(errCard.includes("exit 1"), errCard);
+  assert.ok(errCard.includes("1.5s"), errCard);
+  assert.ok(errCard.includes("Output truncated"), errCard);
+  assert.ok(errCard.includes("boom"), errCard);
 })().catch(err => {
   console.error(err);
   process.exit(1);
