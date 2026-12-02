@@ -1315,6 +1315,45 @@ fn mcp_api_oauth_config_add_update_and_never_leaks_client_secret() {
     assert_eq!(cleared["server"]["oauth"]["client_id"], "slack-client-2");
     assert_eq!(cleared["server"]["oauth"]["has_client_secret"], false);
 
+    let restore_secret_update = dispatch(
+        &surface,
+        &req(
+            "POST",
+            "/api/mcp/servers/slack/oauth",
+            Some(&surface.token),
+            Some(json!({
+                "client_id": "slack-client-3",
+                "client_secret": "secret-before-null-clear"
+            })),
+        ),
+    );
+    assert_eq!(restore_secret_update.status, 200);
+    assert_eq!(
+        parse_json(&restore_secret_update)["server"]["oauth"]["has_client_secret"],
+        true
+    );
+
+    let null_oauth_update = dispatch(
+        &surface,
+        &req(
+            "POST",
+            "/api/mcp/servers/slack/oauth",
+            Some(&surface.token),
+            Some(json!({ "oauth": null })),
+        ),
+    );
+    assert_eq!(null_oauth_update.status, 200);
+    let cleared_all = parse_json(&null_oauth_update);
+    assert!(
+        cleared_all["server"]["oauth"].is_null(),
+        "explicit null oauth must clear saved client_secret and oauth config: {cleared_all}"
+    );
+    let list_after_null = parse_json(&dispatch(
+        &surface,
+        &req("GET", "/api/mcp/servers", Some(&surface.token), None),
+    ));
+    assert!(list_after_null["servers"][0]["oauth"].is_null());
+
     let add_stdio = dispatch(
         &surface,
         &req(

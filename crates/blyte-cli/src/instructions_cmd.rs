@@ -73,7 +73,7 @@ pub fn render_with_sandbox(
     } else {
         blyte_agent::tools::set_approval(None);
     }
-    let specs = blyte_agent::tools::specs();
+    let specs = blyte_agent::tools::specs_for_mode(true)?;
     blyte_agent::tools::set_approval(prev_approval);
     for tool in specs {
         out.push_str(&format!("### {}\n{}\n", tool.name, tool.description));

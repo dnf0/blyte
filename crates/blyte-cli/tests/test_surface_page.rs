@@ -6948,6 +6948,73 @@ fn integrations_panel_oauth_config_add_form_and_server_card_update() {
   assert.strictEqual(servers[0].oauth.has_client_secret, true);
   assert.strictEqual(servers[0].oauth.callback_port, 9090);
 
+  const oauthPanelAfterFirstSave = collectAll(
+    listEl,
+    n => n.getAttribute("data-mcp-oauth-form") === "slack"
+  )[0];
+  const secretInput2 = collectAll(
+    oauthPanelAfterFirstSave,
+    n => n.getAttribute("data-mcp-oauth-client-secret") === "slack"
+  )[0];
+  const saveBtn2 = collectAll(
+    oauthPanelAfterFirstSave,
+    n => n.getAttribute("data-mcp-action") === "save-oauth" && n.getAttribute("data-mcp-name") === "slack"
+  )[0];
+  secretInput2.value = "fresh-client-secret-999";
+  await secretInput2.trigger("input");
+  await saveBtn2.trigger("click");
+  await new Promise(resolve => setImmediate(resolve));
+
+  const oauthReqsAfterSecret = recordedRequests.filter(
+    r => r.url === "/api/mcp/servers/slack/oauth" && r.method === "POST"
+  );
+  assert.strictEqual(oauthReqsAfterSecret.length, 2);
+  assert.strictEqual(oauthReqsAfterSecret[1].body.client_secret, "fresh-client-secret-999");
+
+  const oauthPanelAfterSecretSave = collectAll(
+    listEl,
+    n => n.getAttribute("data-mcp-oauth-form") === "slack"
+  )[0];
+  const secretInputReset = collectAll(
+    oauthPanelAfterSecretSave,
+    n => n.getAttribute("data-mcp-oauth-client-secret") === "slack"
+  )[0];
+  assert.strictEqual(
+    secretInputReset.value,
+    "",
+    "newly typed client secret input must reset in the DOM after saving"
+  );
+
+  const clearSecretCheckbox = collectAll(
+    oauthPanelAfterSecretSave,
+    n => n.getAttribute("data-mcp-oauth-clear-secret") === "slack"
+  )[0];
+  assert.ok(clearSecretCheckbox, "clear-secret checkbox must appear when has_client_secret is true");
+  clearSecretCheckbox.checked = true;
+  await clearSecretCheckbox.trigger("change");
+  const saveBtn3 = collectAll(
+    oauthPanelAfterSecretSave,
+    n => n.getAttribute("data-mcp-action") === "save-oauth" && n.getAttribute("data-mcp-name") === "slack"
+  )[0];
+  await saveBtn3.trigger("click");
+  await new Promise(resolve => setImmediate(resolve));
+
+  const oauthReqsAfterClear = recordedRequests.filter(
+    r => r.url === "/api/mcp/servers/slack/oauth" && r.method === "POST"
+  );
+  assert.strictEqual(oauthReqsAfterClear.length, 3);
+  assert.strictEqual(oauthReqsAfterClear[2].body.clear_client_secret, true);
+  assert.strictEqual(servers[0].oauth.has_client_secret, false);
+  const clearCheckboxAfterClear = collectAll(
+    listEl,
+    n => n.getAttribute("data-mcp-oauth-clear-secret") === "slack"
+  )[0];
+  assert.strictEqual(
+    clearCheckboxAfterClear,
+    undefined,
+    "clear-secret checkbox must disappear after clearing saved secret"
+  );
+
   stopAllPolling();
 })().catch(err => {
   console.error(err);

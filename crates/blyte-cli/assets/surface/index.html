@@ -11109,6 +11109,7 @@
       const data = await postMcpAction(name, route, parsed.payload);
       if (data && isPlainObject(data.server)) {
         mcpOAuthDrafts.delete(name);
+        lastRenderedMcpListKey = null;
         renderIntegrationsPanel();
       }
       return data;

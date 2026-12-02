@@ -1708,10 +1708,13 @@ fn handle_mcp_oauth_server(surface: &Surface, name: &str, req: &Request) -> Resp
     let patch_obj = match obj.get("oauth") {
         Some(serde_json::Value::Object(inner)) => inner,
         Some(serde_json::Value::Null) => {
-            return match surface
-                .mcp
-                .update_server_oauth(name, crate::mcp::OAuthConfigPatch::default())
-            {
+            return match surface.mcp.update_server_oauth(
+                name,
+                crate::mcp::OAuthConfigPatch {
+                    clear_client_secret: true,
+                    ..crate::mcp::OAuthConfigPatch::default()
+                },
+            ) {
                 Ok(snapshot) => mcp_server_response(surface, snapshot),
                 Err(err) => mcp_error_response(surface, err),
             };
@@ -3302,7 +3305,7 @@ where
                         &loaded.messages,
                     )?;
                 }
-                let prev_global = blyte_agent::tools::global_mcp_tools();
+                let prev_global = blyte_agent::tools::global_mcp_tools()?;
                 blyte_agent::tools::set_global_mcp_tools(Some(
                     mcp_for_session.tool_access(Some(approver_for_mcp)),
                 ));

@@ -296,7 +296,7 @@ impl McpManager {
                     .as_ref()
                     .and_then(|o| o.client_secret.as_deref())
                 {
-                    if !secret.is_empty() {
+                    if !secret.is_empty() && !secret.contains("${") {
                         extra_pairs.push((format!("MCP_OAUTH_SECRET_{name}"), secret.to_string()));
                     }
                     if let Some(ref env_lookup) = lookup {
@@ -690,7 +690,7 @@ impl McpManager {
         name: &str,
         patch: OAuthConfigPatch,
     ) -> Result<McpServerSnapshot, String> {
-        let (old_client, should_connect, client_id_changed) = {
+        let (old_client, should_connect, should_logout) = {
             let mut guard = self.lock_state()?;
             let Some(srv) = guard.servers.get_mut(name) else {
                 return Err(format!("MCP server '{name}' not found"));
@@ -761,18 +761,18 @@ impl McpManager {
             entry.oauth = next_oauth.clone();
             save_config_file(&self.user_config_path, &file).map_err(|e| e.to_string())?;
 
-            let client_id_changed = existing_client_id != next_client_id;
+            let should_logout = existing_client_id != next_client_id || patch.clear_client_secret;
             srv.configured.config.oauth = next_oauth;
             srv.generation = srv.generation.wrapping_add(1);
             srv.auth_in_progress = false;
             let next_status = initial_status(&srv.configured);
             let old = srv.clear_connection(next_status);
             let should_connect = srv.configured.enabled && srv.configured.trusted;
-            (old, should_connect, client_id_changed)
+            (old, should_connect, should_logout)
         };
         drop(old_client);
 
-        if client_id_changed {
+        if should_logout {
             oauth_logout_server(&self.auth_store_path, name).map_err(|e| e.to_string())?;
         }
 

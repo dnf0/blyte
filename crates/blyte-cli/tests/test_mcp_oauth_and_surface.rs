@@ -1060,13 +1060,13 @@ fn surface_conversation_model_mcp_tools_approval_redaction_and_isolation() {
     let approver = Arc::new(RecordingApprover::new(Approval::Approved));
     tools::set_mcp_tools(Some(manager.tool_access(Some(approver.clone()))));
 
-    let specs_converse = tools::specs_for_mode(true);
+    let specs_converse = tools::specs_for_mode(true).unwrap();
     let exposed_names: Vec<&str> = specs_converse.iter().map(|s| s.name.as_str()).collect();
     assert!(exposed_names.contains(&"mcp__notion_docs__search_pages"));
     assert!(exposed_names.contains(&"mcp__notion_docs__create_page"));
     assert!(exposed_names.contains(&"mcp__notion_docs__unannotated_op"));
 
-    let specs_impl = tools::specs_for_mode(false);
+    let specs_impl = tools::specs_for_mode(false).unwrap();
     assert!(!specs_impl.iter().any(|s| s.name.starts_with("mcp__")));
 
     let (provider, seen_reqs) = ScriptedProvider::new(vec![
@@ -2827,8 +2827,14 @@ fn non_dcr_oauth_end_to_end_client_secret_post_slack_shape_and_redaction() {
         );
     }
 
-    let redacted_by_mgr = manager.redact_text(&format!("leak={secret_value}"), &root);
+    let placeholder = format!("${{{secret_env_name}}}");
+    let redacted_by_mgr =
+        manager.redact_text(&format!("leak={secret_value} ref={placeholder}"), &root);
     assert!(!redacted_by_mgr.contains(secret_value));
+    assert!(
+        redacted_by_mgr.contains(&placeholder),
+        "unexpanded env var placeholder must not be redacted: {redacted_by_mgr}"
+    );
 
     let _xdg_guard = XdgConfigGuard::set(&xdg_dir);
     let redactor = Redactor::for_root(&root).unwrap();
@@ -2917,12 +2923,13 @@ fn mcp_tools_consistency_specs_execute_across_threads_and_needs_auth_never_leaks
     assert_eq!(added.status, ServerStatus::Connected);
     assert_eq!(added.tools.len(), 1);
 
-    let prev_global = tools::global_mcp_tools();
+    let prev_global = tools::global_mcp_tools().unwrap();
     let prev_local = tools::mcp_tools_override();
     tools::set_global_mcp_tools(Some(manager.tool_access(None)));
     tools::restore_mcp_tools_override(None);
 
     let advertised: Vec<String> = tools::specs_for_mode(true)
+        .unwrap()
         .into_iter()
         .map(|s| s.name)
         .collect();
@@ -2934,6 +2941,7 @@ fn mcp_tools_consistency_specs_execute_across_threads_and_needs_auth_never_leaks
     );
     assert!(
         !tools::specs_for_mode(false)
+            .unwrap()
             .iter()
             .any(|s| s.name.starts_with("mcp__")),
         "worker mode must not advertise MCP tools"
@@ -2982,6 +2990,7 @@ fn mcp_tools_consistency_specs_execute_across_threads_and_needs_auth_never_leaks
     assert!(after_revoke.tools.is_empty());
 
     let specs_after_needs_auth: Vec<String> = tools::specs_for_mode(true)
+        .unwrap()
         .into_iter()
         .map(|s| s.name)
         .collect();
@@ -3011,6 +3020,7 @@ fn mcp_tools_consistency_specs_execute_across_threads_and_needs_auth_never_leaks
 
     manager.set_enabled("slack", false).unwrap();
     let specs_after_disable: Vec<String> = tools::specs_for_mode(true)
+        .unwrap()
         .into_iter()
         .map(|s| s.name)
         .collect();
@@ -3034,4 +3044,77 @@ fn mcp_tools_consistency_specs_execute_across_threads_and_needs_auth_never_leaks
 
     tools::set_global_mcp_tools(prev_global);
     tools::restore_mcp_tools_override(prev_local);
+}
+
+#[test]
+fn update_server_oauth_clear_client_secret_logs_out_cached_auth_secret() {
+    let mock = MockNonDcrSlackServer::start("slack-cid-same", "cached-oauth-secret-val");
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let cfg_dir = td.path().join("cfg");
+    let user_config_path = cfg_dir.join("mcp.json");
+    let trust_store_path = cfg_dir.join("mcp-trust.json");
+    let auth_store_path = cfg_dir.join("mcp-auth.json");
+
+    let mut auth_store = McpAuthStore::default();
+    auth_store.upsert(
+        "slack",
+        StoredServerAuth {
+            server_url: mock.mcp_url.clone(),
+            client_id: Some("slack-cid-same".to_string()),
+            client_secret: Some("cached-oauth-secret-val".to_string()),
+            access_token: Some("old-access-token".to_string()),
+            refresh_token: Some("old-refresh-token".to_string()),
+            expires_at: Some(1),
+            ..StoredServerAuth::default()
+        },
+    );
+    auth_store.save(&auth_store_path).unwrap();
+
+    let manager = Arc::new(
+        McpManager::new(
+            user_config_path,
+            Some(root),
+            trust_store_path,
+            auth_store_path.clone(),
+        )
+        .unwrap()
+        .with_timeouts(Duration::from_secs(5), Duration::from_secs(5)),
+    );
+
+    let mut cfg = ServerConfig::http(&mock.mcp_url, BTreeMap::new(), ApprovalPolicy::ReadOnly);
+    cfg.oauth = Some(blyte_cli::mcp::OAuthClientConfig {
+        client_id: Some("slack-cid-same".to_string()),
+        client_secret: Some("cached-oauth-secret-val".to_string()),
+        callback_port: None,
+        scopes: None,
+    });
+    manager.add_server("slack", cfg, false).unwrap();
+    manager.set_enabled("slack", false).unwrap();
+
+    let updated = manager
+        .update_server_oauth(
+            "slack",
+            OAuthConfigPatch {
+                client_id: Some("slack-cid-same".to_string()),
+                clear_client_secret: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        updated.oauth.as_ref().and_then(|o| o.client_id.as_deref()),
+        Some("slack-cid-same")
+    );
+    assert_eq!(
+        updated.oauth.as_ref().map(|o| o.has_client_secret),
+        Some(false)
+    );
+
+    let after_store = McpAuthStore::load(&auth_store_path).unwrap();
+    assert!(
+        after_store.get("slack").is_none(),
+        "clearing client_secret must purge cached auth entry including client_secret from mcp-auth.json"
+    );
 }
