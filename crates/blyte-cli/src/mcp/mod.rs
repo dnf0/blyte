@@ -21,6 +21,8 @@ pub use http::StreamableHttpTransport;
 pub use manager::{
     format_exposed_tool_name, sanitize_name_segment, McpManager, McpOAuthSnapshot,
     McpServerSnapshot, McpToolInfo, OAuthConfigPatch, ServerStatus,
+    DEFERRED_SCHEMA_BYTES_THRESHOLD, DEFERRED_TOOL_COUNT_THRESHOLD, MAX_LOADED_DEFERRED_TOOLS,
+    MAX_QUERY_ACTIVATIONS, MCP_LOAD_TOOLS_NAME,
 };
 pub use oauth::{
     compute_code_challenge_s256, generate_code_verifier, generate_state, logout_server,

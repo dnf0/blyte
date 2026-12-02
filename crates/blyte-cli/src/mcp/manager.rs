@@ -25,9 +25,28 @@ use super::oauth::{
 use super::protocol::{McpError, Tool, ToolCallResult};
 
 const BUILTIN_TOOL_NAMES: &[&str] = &[
-    "read", "write", "edit", "bash", "glob", "grep", "blyte", "surfaces", "tell", "publish",
-    "land", "dispatch",
+    "read",
+    "write",
+    "edit",
+    "bash",
+    "glob",
+    "grep",
+    "blyte",
+    "surfaces",
+    "tell",
+    "publish",
+    "land",
+    "dispatch",
+    MCP_LOAD_TOOLS_NAME,
 ];
+
+pub const MCP_LOAD_TOOLS_NAME: &str = "mcp_load_tools";
+pub const DEFERRED_TOOL_COUNT_THRESHOLD: usize = 10;
+pub const DEFERRED_SCHEMA_BYTES_THRESHOLD: usize = 16 * 1024;
+pub const MAX_LOADED_DEFERRED_TOOLS: usize = 16;
+pub const MAX_QUERY_ACTIVATIONS: usize = 8;
+const MAX_CATALOG_CHARS: usize = 6 * 1024;
+const SUMMARY_DESC_MAX_CHARS: usize = 140;
 
 const APPROVAL_ARGS_DISPLAY_MAX_CHARS: usize = 1024;
 
@@ -168,6 +187,50 @@ fn initial_status(configured: &ConfiguredServer) -> ServerStatus {
 
 struct ManagerState {
     servers: BTreeMap<String, ManagedServer>,
+    loaded_tools: Vec<String>,
+}
+
+impl ManagerState {
+    fn live_tool_stats(&self) -> (usize, usize) {
+        let mut count = 0usize;
+        let mut bytes = 0usize;
+        for srv in self.servers.values() {
+            if !srv.is_live_connected() {
+                continue;
+            }
+            for tool in &srv.tools {
+                count += 1;
+                bytes += tool.description.as_deref().map_or(0, str::len);
+                bytes += serde_json::to_vec(&tool.input_schema).map_or(0, |v| v.len());
+            }
+        }
+        (count, bytes)
+    }
+
+    fn should_defer_tools(&self) -> bool {
+        let (count, bytes) = self.live_tool_stats();
+        count > DEFERRED_TOOL_COUNT_THRESHOLD || bytes > DEFERRED_SCHEMA_BYTES_THRESHOLD
+    }
+
+    fn prune_loaded_tools(&mut self) {
+        let live: HashSet<&str> = self
+            .servers
+            .values()
+            .filter(|srv| srv.is_live_connected())
+            .flat_map(|srv| srv.tools.iter().map(|t| t.exposed_name.as_str()))
+            .collect();
+        self.loaded_tools
+            .retain(|name| live.contains(name.as_str()));
+    }
+
+    fn activate_loaded_tool(&mut self, exposed_name: &str) {
+        self.loaded_tools
+            .retain(|existing| existing != exposed_name);
+        self.loaded_tools.push(exposed_name.to_string());
+        while self.loaded_tools.len() > MAX_LOADED_DEFERRED_TOOLS {
+            self.loaded_tools.remove(0);
+        }
+    }
 }
 
 pub struct McpManager {
@@ -206,7 +269,10 @@ impl McpManager {
             env_lookup: None,
             http_timeout: DEFAULT_OAUTH_HTTP_TIMEOUT,
             callback_timeout: DEFAULT_CALLBACK_TIMEOUT,
-            state: Mutex::new(ManagerState { servers }),
+            state: Mutex::new(ManagerState {
+                servers,
+                loaded_tools: Vec::new(),
+            }),
         })
     }
 
@@ -233,6 +299,7 @@ impl McpManager {
             callback_timeout: DEFAULT_CALLBACK_TIMEOUT,
             state: Mutex::new(ManagerState {
                 servers: BTreeMap::new(),
+                loaded_tools: Vec::new(),
             }),
         }
     }
@@ -397,7 +464,9 @@ impl McpManager {
                 srv.client = None;
                 srv.tools.clear();
                 srv.status = ServerStatus::Disabled;
-                return Ok(srv.snapshot());
+                let snapshot = srv.snapshot();
+                guard.prune_loaded_tools();
+                return Ok(snapshot);
             }
             if !srv.configured.trusted {
                 srv.generation = srv.generation.wrapping_add(1);
@@ -405,7 +474,9 @@ impl McpManager {
                 srv.client = None;
                 srv.tools.clear();
                 srv.status = ServerStatus::UntrustedProject;
-                return Ok(srv.snapshot());
+                let snapshot = srv.snapshot();
+                guard.prune_loaded_tools();
+                return Ok(snapshot);
             }
             srv.generation = srv.generation.wrapping_add(1);
             srv.auth_in_progress = false;
@@ -442,7 +513,9 @@ impl McpManager {
                 srv.status = ServerStatus::Error(msg);
             }
         }
-        Ok(srv.snapshot())
+        let snapshot = srv.snapshot();
+        guard.prune_loaded_tools();
+        Ok(snapshot)
     }
 
     pub fn reconnect_server(&self, name: &str) -> Result<McpServerSnapshot, String> {
@@ -467,7 +540,9 @@ impl McpManager {
             } else {
                 ServerStatus::Error("disconnected".to_string())
             };
-            (old, srv.snapshot())
+            let snapshot = srv.snapshot();
+            guard.prune_loaded_tools();
+            (old, snapshot)
         };
         drop(old_client);
         Ok(snapshot)
@@ -588,7 +663,9 @@ impl McpManager {
         let _ = oauth_logout_server(&self.auth_store_path, name);
         let old_client = {
             let mut guard = self.lock_state()?;
-            guard.servers.remove(name).and_then(|s| s.client)
+            let old = guard.servers.remove(name).and_then(|s| s.client);
+            guard.prune_loaded_tools();
+            old
         };
         drop(old_client);
         Ok(())
@@ -624,7 +701,9 @@ impl McpManager {
             } else {
                 ServerStatus::NeedsAuth
             };
-            (old, srv.snapshot())
+            let snapshot = srv.snapshot();
+            guard.prune_loaded_tools();
+            (old, snapshot)
         };
         drop(old_client);
         Ok(snapshot)
@@ -671,6 +750,7 @@ impl McpManager {
                 }
             }
             guard.servers = next;
+            guard.prune_loaded_tools();
         }
         drop(old_clients);
 
@@ -768,6 +848,7 @@ impl McpManager {
             let next_status = initial_status(&srv.configured);
             let old = srv.clear_connection(next_status);
             let should_connect = srv.configured.enabled && srv.configured.trusted;
+            guard.prune_loaded_tools();
             (old, should_connect, should_logout)
         };
         drop(old_client);
@@ -876,6 +957,7 @@ impl McpManager {
                         } else {
                             None
                         };
+                        guard.prune_loaded_tools();
                         (true, old)
                     }
                     _ => (false, None),
@@ -975,28 +1057,293 @@ impl McpManager {
         }
     }
 
+    pub fn is_deferred_mode(&self) -> bool {
+        let guard = self.lock_state().unwrap_or_else(|e| panic!("{e}"));
+        guard.should_defer_tools()
+    }
+
+    pub fn loaded_tool_names(&self) -> Vec<String> {
+        let guard = self.lock_state().unwrap_or_else(|e| panic!("{e}"));
+        let mut names = guard.loaded_tools.clone();
+        names.sort();
+        names
+    }
+
     pub fn tool_specs(&self) -> Vec<ToolSpec> {
         let guard = self.lock_state().unwrap_or_else(|e| panic!("{e}"));
-        let mut specs = Vec::new();
+        if !guard.should_defer_tools() {
+            let mut specs = Vec::new();
+            for srv in guard.servers.values() {
+                if !srv.is_live_connected() {
+                    continue;
+                }
+                for tool in &srv.tools {
+                    specs.push(build_mcp_tool_spec(tool));
+                }
+            }
+            specs.sort_by(|a, b| a.name.cmp(&b.name));
+            return specs;
+        }
+
+        let mut specs = Vec::with_capacity(1 + guard.loaded_tools.len());
+        specs.push(build_load_tools_spec(&guard));
+
+        let loaded: HashSet<&str> = guard.loaded_tools.iter().map(String::as_str).collect();
+        let mut loaded_specs = Vec::new();
         for srv in guard.servers.values() {
             if !srv.is_live_connected() {
                 continue;
             }
             for tool in &srv.tools {
-                let mut desc = tool.description.clone().unwrap_or_default();
-                if desc.is_empty() {
-                    desc = format!("MCP tool '{}' from server '{}'.", tool.name, tool.server);
-                } else {
-                    desc = format!("[MCP: {}] {}", tool.server, desc);
+                if loaded.contains(tool.exposed_name.as_str()) {
+                    loaded_specs.push(build_mcp_tool_spec(tool));
                 }
-                specs.push(ToolSpec {
-                    name: tool.exposed_name.clone(),
-                    description: desc,
-                    parameters: tool.input_schema.clone(),
-                });
             }
         }
+        loaded_specs.sort_by(|a, b| a.name.cmp(&b.name));
+        specs.extend(loaded_specs);
         specs
+    }
+
+    fn execute_load_tools(&self, args: &Value, root: &Path) -> ToolOutcome {
+        let empty_map = serde_json::Map::new();
+        let obj = match args {
+            Value::Object(map) => map,
+            Value::Null => &empty_map,
+            _ => return ToolOutcome::err("mcp_load_tools expects a JSON object"),
+        };
+
+        let server_filter = match obj.get("server") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            Some(_) => return ToolOutcome::err("mcp_load_tools: 'server' must be a string"),
+        };
+
+        let mut requested_names: Vec<String> = Vec::new();
+        match obj.get("names") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) => {
+                for item in items {
+                    let Some(s) = item.as_str() else {
+                        return ToolOutcome::err(
+                            "mcp_load_tools: 'names' must be an array of strings",
+                        );
+                    };
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        requested_names.push(trimmed.to_string());
+                    }
+                }
+            }
+            Some(_) => {
+                return ToolOutcome::err("mcp_load_tools: 'names' must be an array of strings");
+            }
+        }
+
+        let raw_query = match obj.get("query") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.trim().to_string(),
+            Some(_) => return ToolOutcome::err("mcp_load_tools: 'query' must be a string"),
+        };
+        let query_terms: Vec<String> = raw_query
+            .split_whitespace()
+            .map(|term| term.to_ascii_lowercase())
+            .collect();
+
+        if requested_names.is_empty() && query_terms.is_empty() && server_filter.is_none() {
+            return ToolOutcome::err(
+                "mcp_load_tools requires at least one of 'names', 'query', or 'server'",
+            );
+        }
+
+        let mut guard = match self.lock_state() {
+            Ok(g) => g,
+            Err(e) => return ToolOutcome::err(e),
+        };
+        guard.prune_loaded_tools();
+
+        let connected_servers: Vec<String> = guard
+            .servers
+            .values()
+            .filter(|srv| srv.is_live_connected())
+            .map(|srv| srv.configured.name.clone())
+            .collect();
+
+        if connected_servers.is_empty() {
+            return ToolOutcome::ok("No connected MCP servers are available.");
+        }
+
+        if let Some(ref filter) = server_filter {
+            let has_live_match = connected_servers
+                .iter()
+                .any(|name| server_matches_filter(name, filter));
+            if !has_live_match {
+                if let Some(srv) = guard
+                    .servers
+                    .values()
+                    .find(|srv| server_matches_filter(&srv.configured.name, filter))
+                {
+                    let msg = unavailable_server_message(srv);
+                    drop(guard);
+                    return self.redact_outcome(ToolOutcome::err(msg), root);
+                }
+                return ToolOutcome::err(format!(
+                    "MCP server '{filter}' is not connected. Connected servers: {}",
+                    connected_servers.join(", ")
+                ));
+            }
+        }
+
+        let mut candidates: Vec<(McpToolInfo, ApprovalPolicy)> = Vec::new();
+        for srv in guard.servers.values() {
+            if !srv.is_live_connected() {
+                continue;
+            }
+            if let Some(ref filter) = server_filter {
+                if !server_matches_filter(&srv.configured.name, filter) {
+                    continue;
+                }
+            }
+            for tool in &srv.tools {
+                candidates.push((tool.clone(), srv.configured.approval));
+            }
+        }
+        candidates.sort_by(|a, b| a.0.exposed_name.cmp(&b.0.exposed_name));
+
+        let mut selected: Vec<(McpToolInfo, ApprovalPolicy)> = Vec::new();
+        let mut selected_names: HashSet<String> = HashSet::new();
+        let mut not_found: Vec<String> = Vec::new();
+
+        for req_name in &requested_names {
+            let matched_indices = find_matching_tools_by_name(&candidates, req_name);
+            if matched_indices.is_empty() {
+                not_found.push(req_name.clone());
+            } else {
+                for idx in matched_indices {
+                    let (ref tool, policy) = candidates[idx];
+                    if selected_names.insert(tool.exposed_name.clone()) {
+                        selected.push((tool.clone(), policy));
+                    }
+                }
+            }
+        }
+
+        let mut truncated_matches = 0usize;
+        if !query_terms.is_empty() || (requested_names.is_empty() && server_filter.is_some()) {
+            let mut scored: Vec<(u8, usize)> = Vec::new();
+            for (idx, (tool, _)) in candidates.iter().enumerate() {
+                if selected_names.contains(&tool.exposed_name) {
+                    continue;
+                }
+                if query_terms.is_empty() {
+                    scored.push((0, idx));
+                    continue;
+                }
+                let name_haystack = format!("{} {} {}", tool.server, tool.exposed_name, tool.name)
+                    .to_ascii_lowercase();
+                let full_haystack = format!(
+                    "{} {}",
+                    name_haystack,
+                    tool.description
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                );
+                if query_terms.iter().all(|t| full_haystack.contains(t)) {
+                    let rank = if tool.exposed_name.eq_ignore_ascii_case(&raw_query)
+                        || tool.name.eq_ignore_ascii_case(&raw_query)
+                    {
+                        0
+                    } else if query_terms.iter().all(|t| name_haystack.contains(t)) {
+                        1
+                    } else {
+                        2
+                    };
+                    scored.push((rank, idx));
+                }
+            }
+            scored.sort_by(|a, b| {
+                a.0.cmp(&b.0).then_with(|| {
+                    candidates[a.1]
+                        .0
+                        .exposed_name
+                        .cmp(&candidates[b.1].0.exposed_name)
+                })
+            });
+            truncated_matches = scored.len().saturating_sub(MAX_QUERY_ACTIVATIONS);
+            for (_, idx) in scored.into_iter().take(MAX_QUERY_ACTIVATIONS) {
+                let (ref tool, policy) = candidates[idx];
+                if selected_names.insert(tool.exposed_name.clone()) {
+                    selected.push((tool.clone(), policy));
+                }
+            }
+        }
+
+        let prev_loaded = guard.loaded_tools.clone();
+        for (tool, _) in &selected {
+            guard.activate_loaded_tool(&tool.exposed_name);
+        }
+        let active_set: HashSet<&str> = guard.loaded_tools.iter().map(String::as_str).collect();
+        let evicted: Vec<String> = prev_loaded
+            .into_iter()
+            .filter(|name| !active_set.contains(name.as_str()))
+            .collect();
+        let active_count = guard.loaded_tools.len();
+        let active_selected: Vec<(McpToolInfo, ApprovalPolicy)> = selected
+            .into_iter()
+            .filter(|(tool, _)| active_set.contains(tool.exposed_name.as_str()))
+            .collect();
+        let dropped_from_request = selected_names.len().saturating_sub(active_selected.len());
+        drop(guard);
+
+        let mut lines = Vec::new();
+        if active_selected.is_empty() {
+            lines.push("No MCP tools were activated.".to_string());
+        } else {
+            lines.push(format!("Activated {} MCP tool(s):", active_selected.len()));
+            let mut sorted_summary = active_selected;
+            sorted_summary.sort_by(|a, b| a.0.exposed_name.cmp(&b.0.exposed_name));
+            for (tool, policy) in &sorted_summary {
+                lines.push(format!(
+                    "- {} (server: {}, {}): {}",
+                    tool.exposed_name,
+                    tool.server,
+                    approval_note(*policy, tool.read_only_hint),
+                    first_line_summary(tool.description.as_deref())
+                ));
+            }
+        }
+        if !not_found.is_empty() {
+            lines.push(format!("Not found: {}", not_found.join(", ")));
+        }
+        if truncated_matches > 0 {
+            lines.push(format!(
+                "Additional matches truncated: {truncated_matches} more tool(s) matched (limit is {MAX_QUERY_ACTIVATIONS} per search). Refine 'query' or pass exact 'names'."
+            ));
+        }
+        if dropped_from_request > 0 {
+            lines.push(format!(
+                "LRU cap reached ({MAX_LOADED_DEFERRED_TOOLS} active tools max): {dropped_from_request} earlier requested tool(s) were evicted."
+            ));
+        }
+        if !evicted.is_empty() {
+            lines.push(format!(
+                "Evicted from active set (LRU): {}",
+                evicted.join(", ")
+            ));
+        }
+        lines.push(format!(
+            "Active deferred MCP tools: {active_count}/{MAX_LOADED_DEFERRED_TOOLS}. Full schemas are available on the next step."
+        ));
+
+        self.redact_outcome(ToolOutcome::ok(lines.join("\n")), root)
     }
 
     pub fn execute_exposed_tool(
@@ -1006,6 +1353,10 @@ impl McpManager {
         root: &Path,
         approver: Option<&Arc<dyn Approver>>,
     ) -> Option<ToolOutcome> {
+        if exposed_name == MCP_LOAD_TOOLS_NAME {
+            return Some(self.execute_load_tools(args, root));
+        }
+
         enum ExposedLookup {
             Connected(
                 Box<ConfiguredServer>,
@@ -1050,28 +1401,9 @@ impl McpManager {
                         if sanitize_name_segment(&srv.configured.name) == server_seg
                             && !srv.is_live_connected()
                         {
-                            let msg = match &srv.status {
-                                ServerStatus::NeedsAuth => format!(
-                                    "MCP server '{}' requires authentication; run `blyte mcp auth {}` or authenticate in Integrations",
-                                    srv.configured.name, srv.configured.name
-                                ),
-                                ServerStatus::Disabled => {
-                                    format!("MCP server '{}' is disabled", srv.configured.name)
-                                }
-                                ServerStatus::UntrustedProject => format!(
-                                    "MCP server '{}' is an untrusted project server; trust it in Integrations or via `blyte mcp trust {}`",
-                                    srv.configured.name, srv.configured.name
-                                ),
-                                ServerStatus::Error(err) => format!(
-                                    "MCP server '{}' is not connected: {err}",
-                                    srv.configured.name
-                                ),
-                                ServerStatus::Connected => format!(
-                                    "MCP server '{}' is not connected",
-                                    srv.configured.name
-                                ),
-                            };
-                            hit = ExposedLookup::Unavailable(ToolOutcome::err(msg));
+                            hit = ExposedLookup::Unavailable(ToolOutcome::err(
+                                unavailable_server_message(srv),
+                            ));
                             break;
                         }
                     }
@@ -1236,6 +1568,7 @@ impl McpManager {
                                                         retry_www_auth.clone();
                                                 }
                                             }
+                                            guard.prune_loaded_tools();
                                             return Err(McpError::NeedsAuth {
                                                 www_authenticate: retry_www_auth,
                                                 status,
@@ -1277,6 +1610,7 @@ impl McpManager {
                 srv.last_www_authenticate = www_authenticate.clone();
             }
         }
+        guard.prune_loaded_tools();
         Err(McpError::NeedsAuth {
             www_authenticate,
             status: 401,
@@ -1303,6 +1637,217 @@ impl McpToolAccess for SurfaceMcpTools {
     fn execute(&self, name: &str, args: &Value, root: &Path) -> Option<ToolOutcome> {
         self.manager
             .execute_exposed_tool(name, args, root, self.approver.as_ref())
+    }
+}
+
+fn build_mcp_tool_spec(tool: &McpToolInfo) -> ToolSpec {
+    let desc = match tool.description.as_deref() {
+        Some(text) if !text.is_empty() => format!("[MCP: {}] {text}", tool.server),
+        _ => format!("MCP tool '{}' from server '{}'.", tool.name, tool.server),
+    };
+    ToolSpec {
+        name: tool.exposed_name.clone(),
+        description: desc,
+        parameters: tool.input_schema.clone(),
+    }
+}
+
+fn build_load_tools_spec(state: &ManagerState) -> ToolSpec {
+    ToolSpec {
+        name: MCP_LOAD_TOOLS_NAME.to_string(),
+        description: build_compact_catalog(state),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "names": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Exact exposed MCP tool names (e.g. 'mcp__slack__slack_send_message') or short tool names (e.g. 'slack_send_message') to activate."
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Case-insensitive whitespace-separated search terms matched against server name, exposed name, raw tool name, and description."
+                },
+                "server": {
+                    "type": "string",
+                    "description": "Optional MCP server name filter (e.g. 'notion' or 'slack')."
+                }
+            },
+            "additionalProperties": false
+        }),
+    }
+}
+
+fn build_compact_catalog(state: &ManagerState) -> String {
+    let mut live_servers: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut total_tools = 0usize;
+    for srv in state.servers.values() {
+        if !srv.is_live_connected() {
+            continue;
+        }
+        let mut names: Vec<&str> = srv.tools.iter().map(|t| t.exposed_name.as_str()).collect();
+        names.sort_unstable();
+        total_tools += names.len();
+        live_servers.push((srv.configured.name.as_str(), names));
+    }
+
+    let server_word = if live_servers.len() == 1 {
+        "server"
+    } else {
+        "servers"
+    };
+    let tool_word = if total_tools == 1 { "tool" } else { "tools" };
+    let mut out = format!(
+        "Load full JSON schemas for deferred MCP tools so they can be called in the next step. \
+         Pass `names` (exact exposed names or short tool names), `query` (search terms), and/or \
+         `server` to activate matching tools (up to {MAX_QUERY_ACTIVATIONS} per search, \
+         {MAX_LOADED_DEFERRED_TOOLS} active at once).\n\n\
+         Available MCP servers ({} {server_word}, {total_tools} {tool_word}):",
+        live_servers.len()
+    );
+
+    let mut remaining_budget = MAX_CATALOG_CHARS.saturating_sub(out.len());
+    for (idx, (server_name, tool_names)) in live_servers.iter().enumerate() {
+        let servers_left = live_servers.len() - idx;
+        let server_budget = remaining_budget / servers_left;
+        let count = tool_names.len();
+        let count_word = if count == 1 { "tool" } else { "tools" };
+        let mut line = format!("\n- {server_name} ({count} {count_word})");
+        if !tool_names.is_empty() {
+            line.push_str(": ");
+            let mut shown = 0usize;
+            for (i, name) in tool_names.iter().enumerate() {
+                let sep = if shown == 0 { "" } else { ", " };
+                let remaining_after = tool_names.len() - (i + 1);
+                let reserve = if remaining_after > 0 {
+                    format!(", ... (+{remaining_after} more; search with server=\"{server_name}\")")
+                        .len()
+                } else {
+                    0
+                };
+                if line.len() + sep.len() + name.len() + reserve <= server_budget {
+                    line.push_str(sep);
+                    line.push_str(name);
+                    shown += 1;
+                } else {
+                    break;
+                }
+            }
+            if shown < tool_names.len() {
+                let omitted = tool_names.len() - shown;
+                if shown > 0 {
+                    line.push_str(&format!(
+                        ", ... (+{omitted} more; search with server=\"{server_name}\")"
+                    ));
+                } else {
+                    line.push_str(&format!(
+                        "(+{omitted} tools; search with server=\"{server_name}\")"
+                    ));
+                }
+            }
+        }
+        remaining_budget = remaining_budget.saturating_sub(line.len());
+        out.push_str(&line);
+    }
+
+    out
+}
+
+fn unavailable_server_message(srv: &ManagedServer) -> String {
+    match &srv.status {
+        ServerStatus::NeedsAuth => format!(
+            "MCP server '{}' requires authentication; run `blyte mcp auth {}` or authenticate in Integrations",
+            srv.configured.name, srv.configured.name
+        ),
+        ServerStatus::Disabled => format!("MCP server '{}' is disabled", srv.configured.name),
+        ServerStatus::UntrustedProject => format!(
+            "MCP server '{}' is an untrusted project server; trust it in Integrations or via `blyte mcp trust {}`",
+            srv.configured.name, srv.configured.name
+        ),
+        ServerStatus::Error(err) => {
+            format!("MCP server '{}' is not connected: {err}", srv.configured.name)
+        }
+        ServerStatus::Connected => {
+            format!("MCP server '{}' is not connected", srv.configured.name)
+        }
+    }
+}
+
+fn server_matches_filter(server_name: &str, filter: &str) -> bool {
+    server_name.eq_ignore_ascii_case(filter)
+        || sanitize_name_segment(server_name).eq_ignore_ascii_case(filter)
+}
+
+fn find_matching_tools_by_name(
+    candidates: &[(McpToolInfo, ApprovalPolicy)],
+    req_name: &str,
+) -> Vec<usize> {
+    let exact_exposed: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, (tool, _))| tool.exposed_name == req_name)
+        .map(|(i, _)| i)
+        .collect();
+    if !exact_exposed.is_empty() {
+        return exact_exposed;
+    }
+
+    let ci_exposed: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, (tool, _))| tool.exposed_name.eq_ignore_ascii_case(req_name))
+        .map(|(i, _)| i)
+        .collect();
+    if !ci_exposed.is_empty() {
+        return ci_exposed;
+    }
+
+    let exact_raw: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, (tool, _))| tool.name == req_name)
+        .map(|(i, _)| i)
+        .collect();
+    if !exact_raw.is_empty() {
+        return exact_raw;
+    }
+
+    candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, (tool, _))| {
+            tool.name.eq_ignore_ascii_case(req_name)
+                || sanitize_name_segment(&tool.name).eq_ignore_ascii_case(req_name)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn approval_note(policy: ApprovalPolicy, read_only_hint: Option<bool>) -> &'static str {
+    let requires_approval = match policy {
+        ApprovalPolicy::Auto => false,
+        ApprovalPolicy::ReadOnly => read_only_hint != Some(true),
+        ApprovalPolicy::Ask => true,
+    };
+    if requires_approval {
+        "requires approval"
+    } else if read_only_hint == Some(true) {
+        "read-only, auto-run"
+    } else {
+        "auto-run"
+    }
+}
+
+fn first_line_summary(description: Option<&str>) -> String {
+    let Some(line) = description.and_then(|d| d.lines().map(str::trim).find(|l| !l.is_empty()))
+    else {
+        return "No description.".to_string();
+    };
+    if line.chars().count() <= SUMMARY_DESC_MAX_CHARS {
+        line.to_string()
+    } else {
+        let prefix: String = line.chars().take(SUMMARY_DESC_MAX_CHARS - 3).collect();
+        format!("{prefix}...")
     }
 }
 
