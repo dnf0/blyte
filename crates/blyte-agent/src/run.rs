@@ -192,6 +192,7 @@ pub struct TurnTiming {
     pub first_output_ms: Option<u64>,
     pub total_ms: u64,
     pub retries: u32,
+    /// Time spent before the successful attempt started: failed attempts plus backoff.
     pub retry_wait_ms: u64,
 }
 
@@ -1272,7 +1273,6 @@ impl<'a> Runner<'a> {
             let model_start = now();
             let turn_call_start = std::time::Instant::now();
             let mut attempt = 0;
-            let mut retry_wait_ms: u64 = 0;
             let mut failed_attempts: Vec<FailedAttempt> = Vec::new();
             let (resp, call_start) = loop {
                 if let Some(d) = deadline {
@@ -1362,24 +1362,7 @@ impl<'a> Runner<'a> {
                                 wait_ms: wait.as_millis() as u64,
                                 reason,
                             });
-                            let wait_start = std::time::Instant::now();
                             sleep(wait);
-                            let wait_ms =
-                                match duration_ms_u64(wait_start.elapsed(), "retry_wait_ms") {
-                                    Ok(ms) => ms,
-                                    Err(err) => return (Outcome::Error(err), report),
-                                };
-                            retry_wait_ms = match retry_wait_ms.checked_add(wait_ms) {
-                                Some(total) => total,
-                                None => {
-                                    return (
-                                        Outcome::Error(format!(
-                                            "retry_wait_ms overflow adding {wait_ms} ms to {retry_wait_ms} ms"
-                                        )),
-                                        report,
-                                    );
-                                }
-                            };
                         } else {
                             let err_msg = match quota_exhausted(&e) {
                                 Some(msg) => format!("{msg}: {e}"),
@@ -1426,6 +1409,14 @@ impl<'a> Runner<'a> {
             }
 
             let total_ms = match duration_ms_u64(turn_call_start.elapsed(), "total_ms") {
+                Ok(ms) => ms,
+                Err(err) => return (Outcome::Error(err), report),
+            };
+            // Failed attempts and their backoff: everything before the attempt that succeeded.
+            let retry_wait_ms = match duration_ms_u64(
+                call_start.saturating_duration_since(turn_call_start),
+                "retry_wait_ms",
+            ) {
                 Ok(ms) => ms,
                 Err(err) => return (Outcome::Error(err), report),
             };
