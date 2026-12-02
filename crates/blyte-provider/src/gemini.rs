@@ -578,7 +578,7 @@ impl Gemini {
                     json!({
                         "name": t.name,
                         "description": t.description,
-                        "parameters": t.parameters
+                        "parametersJsonSchema": t.parameters
                     })
                 })
                 .collect();

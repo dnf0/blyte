@@ -108,6 +108,38 @@ fn a_tool_call_round_trip_has_the_shape_gemini_expects() {
 }
 
 #[test]
+fn tool_schemas_go_in_parameters_json_schema_unchanged() {
+    // MCP servers send full JSON Schema ($schema, $ref, $defs, additionalProperties).
+    // Gemini's `parameters` field takes only its OpenAPI subset and rejects the whole request
+    // with a 400 on any of those keys; `parametersJsonSchema` accepts them, on AI Studio and
+    // Vertex alike (checked against both on 2026-12-01).
+    let schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "$defs": {"Ch": {"type": "string"}},
+        "properties": {
+            "channel": {"$ref": "#/$defs/Ch"},
+            "limit": {"type": "integer", "exclusiveMinimum": 0},
+            "meta": {"type": "object", "propertyNames": {"maxLength": 10}}
+        },
+        "required": ["channel"]
+    });
+    let b = gemini().body(&Request {
+        messages: vec![Message::User("hi".into())],
+        tools: vec![ToolSpec {
+            name: "slack_send".into(),
+            description: "Send".into(),
+            parameters: schema.clone(),
+        }],
+        ..Default::default()
+    });
+    let decl = &b["tools"][0]["functionDeclarations"][0];
+    assert_eq!(decl["parametersJsonSchema"], schema);
+    assert!(decl.get("parameters").is_none(), "{decl}");
+}
+
+#[test]
 fn tools_are_omitted_entirely_when_there_are_none() {
     // An empty `tools` array is not the same as no tools; some providers reject it.
     let b = gemini().body(&Request {
