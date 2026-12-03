@@ -820,6 +820,11 @@ fn run_git_numstat(repo_root: &Path, args: &[&str]) -> Option<(u64, u64)> {
     Some(parse_numstat(&text))
 }
 
+fn is_hex_commit_sha(s: &str) -> bool {
+    let len = s.len();
+    (7..=40).contains(&len) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn compute_git_diffstat_uncached(
     repo_root: &Path,
     base_sha: Option<&str>,
@@ -833,7 +838,7 @@ fn compute_git_diffstat_uncached(
     if tip.is_empty() || first.is_empty() {
         return None;
     }
-    if let Some(base) = base_sha.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(base) = base_sha.map(str::trim).filter(|s| is_hex_commit_sha(s)) {
         let range = format!("{base}..{tip}");
         if let Some(stat) = run_git_numstat(repo_root, &["diff", "--numstat", &range]) {
             return Some(stat);
@@ -864,14 +869,22 @@ pub(crate) fn cached_git_diffstat(
     if tip.is_empty() {
         return None;
     }
+    let valid_base = base_sha.map(str::trim).filter(|s| is_hex_commit_sha(s));
+    let cache_tag = match valid_base {
+        Some(base) => format!("{base}..{tip}"),
+        None => {
+            let first = commits.first().map(|c| c.sha.trim()).unwrap_or("");
+            format!("{first}..{tip}")
+        }
+    };
     let cache = DIFFSTAT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = (repo_root.to_path_buf(), tip.to_string());
+    let key = (repo_root.to_path_buf(), cache_tag);
     if let Ok(guard) = cache.lock() {
         if let Some(&cached) = guard.get(&key) {
             return cached;
         }
     }
-    let computed = compute_git_diffstat_uncached(repo_root, base_sha, commits);
+    let computed = compute_git_diffstat_uncached(repo_root, valid_base, commits);
     if let Ok(mut guard) = cache.lock() {
         guard.insert(key, computed);
     }
@@ -1479,11 +1492,13 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
                         .and_then(|v| {
                             v.get("base_sha")
                                 .and_then(|b| b.as_str())
-                                .filter(|s| !s.is_empty())
+                                .map(str::trim)
+                                .filter(|s| is_hex_commit_sha(s))
                                 .or_else(|| {
                                     v.get("base")
                                         .and_then(|b| b.as_str())
-                                        .filter(|s| !s.is_empty())
+                                        .map(str::trim)
+                                        .filter(|s| is_hex_commit_sha(s))
                                 })
                         })
                         .map(|s| s.to_string());
