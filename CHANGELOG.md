@@ -1,3 +1,9 @@
+## v0.93.1 (2026-12-03)
+
+### Perf
+
+- **agent,provider**: parallelize read-only tools, preserve pooling, and fix prompt caching (#539)
+
 ## v0.93.0 (2026-12-02)
 
 ### Feat
