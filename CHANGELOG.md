@@ -1,3 +1,9 @@
+## v0.93.2 (2026-12-03)
+
+### Perf
+
+- **mcp**: cache redactors and tool stats, fix lock hygiene, and parallelize HTTP RPCs (#541)
+
 ## v0.93.1 (2026-12-03)
 
 ### Perf
