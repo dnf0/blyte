@@ -339,9 +339,8 @@ fn runner_reuses_redactor_across_tools_and_gate_and_redacts_incrementally() {
     let gate_cmd = format!(
         "if [ -f .gate_once ]; then exit 0; else touch .gate_once; echo gate_saw_{secret}; exit 1; fi"
     );
-    std::fs::create_dir_all(dir.path().join(".claude")).unwrap();
     std::fs::write(
-        dir.path().join(".claude/agy-rules.md"),
+        dir.path().join("AGENTS.md"),
         format!("repository rule mentioning {secret}\n"),
     )
     .unwrap();

@@ -37,9 +37,6 @@ fn run_instructions(dir: &Path, xdg: &Path, args: &[&str]) -> Output {
 fn default_process_flag_prints_the_file_exactly() {
     let dir = tempfile::tempdir().unwrap();
     let xdg = tempfile::tempdir().unwrap();
-    let user_file = xdg.path().join("blyte").join("process.md");
-    std::fs::create_dir_all(user_file.parent().unwrap()).unwrap();
-    std::fs::write(&user_file, "x".repeat(MAX_RULES_CHARS + 100)).unwrap();
 
     let out = run_instructions(dir.path(), xdg.path(), &["--default-process"]);
     assert!(
@@ -78,7 +75,7 @@ fn prints_start_lines_then_the_reference_and_the_default_process() {
 
     assert!(
         stdout.starts_with(
-            "process: default (built in)\nrepository rules: none\nsandbox: on (a command leaves it only with your approval; 0 allowed in advance)\n\n"
+            "user rules: none\nrepository rules: none\nsandbox: on (a command leaves it only with your approval; 0 allowed in advance)\n\n"
         ),
         "unexpected prefix:\n{stdout}"
     );
@@ -113,13 +110,13 @@ fn prints_start_lines_then_the_reference_and_the_default_process() {
 }
 
 #[test]
-fn a_user_file_is_named_and_replaces_the_default() {
+fn user_agents_md_is_named_and_appended_after_default_process() {
     let repo_dir = tempfile::tempdir().unwrap();
     init_git_repo(repo_dir.path());
     let xdg = tempfile::tempdir().unwrap();
-    let user_file = xdg.path().join("blyte").join("process.md");
+    let user_file = xdg.path().join("blyte").join("AGENTS.md");
     std::fs::create_dir_all(user_file.parent().unwrap()).unwrap();
-    std::fs::write(&user_file, "Custom process body.\n").unwrap();
+    std::fs::write(&user_file, "Custom user rule.\n").unwrap();
 
     let out = run_instructions(repo_dir.path(), xdg.path(), &[]);
     assert!(
@@ -130,25 +127,30 @@ fn a_user_file_is_named_and_replaces_the_default() {
     let stdout = String::from_utf8_lossy(&out.stdout);
 
     let expected_prefix = format!(
-        "process: {}\nrepository rules: none\nsandbox: on (a command leaves it only with your approval; 0 allowed in advance)\n\n",
+        "user rules: {}\nrepository rules: none\nsandbox: on (a command leaves it only with your approval; 0 allowed in advance)\n\n",
         user_file.display()
     );
     assert!(
         stdout.starts_with(&expected_prefix),
         "expected prefix {expected_prefix:?}, got:\n{stdout}"
     );
-    assert!(stdout.contains("Custom process body."));
-    assert!(!stdout.contains(DEFAULT_PROCESS.trim()));
+    let proc_pos = stdout
+        .find(DEFAULT_PROCESS.trim())
+        .expect("default process");
+    let user_pos = stdout.find("Custom user rule.").expect("user rule");
+    assert!(proc_pos < user_pos);
 }
 
 #[test]
-fn a_repository_file_is_named_and_included() {
+fn repo_agents_md_is_named_and_included_after_user_rules() {
     let repo_dir = tempfile::tempdir().unwrap();
     let repo_root = init_git_repo(repo_dir.path());
     let xdg = tempfile::tempdir().unwrap();
-    let repo_file = repo_root.join(".blyte").join("process.md");
-    std::fs::create_dir_all(repo_file.parent().unwrap()).unwrap();
-    std::fs::write(&repo_file, "Repository-specific conversation model rule.\n").unwrap();
+    let user_file = xdg.path().join("blyte").join("AGENTS.md");
+    std::fs::create_dir_all(user_file.parent().unwrap()).unwrap();
+    std::fs::write(&user_file, "Personal rule.\n").unwrap();
+    let repo_file = repo_root.join("AGENTS.md");
+    std::fs::write(&repo_file, "Repository-specific rule.\n").unwrap();
 
     let out = run_instructions(repo_dir.path(), xdg.path(), &[]);
     assert!(
@@ -163,7 +165,9 @@ fn a_repository_file_is_named_and_included() {
         stdout.contains(&expected_line),
         "expected {expected_line:?} in stdout:\n{stdout}"
     );
-    assert!(stdout.contains("Repository-specific conversation model rule."));
+    let user_pos = stdout.find("Personal rule.").expect("user rule");
+    let repo_pos = stdout.find("Repository-specific rule.").expect("repo rule");
+    assert!(user_pos < repo_pos);
 }
 
 #[test]
@@ -185,7 +189,7 @@ fn one_shot_says_nobody_will_answer() {
 }
 
 #[test]
-fn dispatch_tool_prints_the_tool_reference_and_process_none() {
+fn dispatch_tool_prints_the_tool_reference_and_no_process() {
     let repo_dir = tempfile::tempdir().unwrap();
     init_git_repo(repo_dir.path());
     let xdg = tempfile::tempdir().unwrap();
@@ -200,7 +204,7 @@ fn dispatch_tool_prints_the_tool_reference_and_process_none() {
 
     assert!(
         stdout.starts_with(
-            "process: none\nrepository rules: none\nsandbox: on (a command leaves it only with your approval; 0 allowed in advance)\n\n"
+            "user rules: none\nrepository rules: none\nsandbox: on (a command leaves it only with your approval; 0 allowed in advance)\n\n"
         ),
         "unexpected prefix:\n{stdout}"
     );
@@ -235,24 +239,26 @@ fn lists_every_tool_description() {
 }
 
 #[test]
-fn an_oversized_user_file_exits_1_and_names_it() {
+fn an_oversized_user_agents_md_is_truncated_cleanly() {
     let repo_dir = tempfile::tempdir().unwrap();
     init_git_repo(repo_dir.path());
     let xdg = tempfile::tempdir().unwrap();
-    let user_file = xdg.path().join("blyte").join("process.md");
+    let user_file = xdg.path().join("blyte").join("AGENTS.md");
     std::fs::create_dir_all(user_file.parent().unwrap()).unwrap();
-    std::fs::write(&user_file, "x".repeat(MAX_RULES_CHARS + 1)).unwrap();
+    std::fs::write(&user_file, "x".repeat(MAX_RULES_CHARS + 100)).unwrap();
 
     let out = run_instructions(repo_dir.path(), xdg.path(), &[]);
-    assert_eq!(out.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.starts_with("error: "),
-        "expected error prefix, got: {stderr}"
+        out.status.success(),
+        "expected exit 0, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
+    let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stderr.contains(&user_file.display().to_string()),
-        "expected user file path in stderr, got: {stderr}"
+        stdout.contains(&format!(
+            "[cut at {MAX_RULES_CHARS} characters; the rest is in "
+        )),
+        "expected truncation note in stdout"
     );
 }
 

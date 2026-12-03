@@ -105,6 +105,54 @@ fn the_task_is_wrapped_with_the_rules() {
 }
 
 #[test]
+fn no_gpgsign_env_disables_commit_signing_even_when_configured() {
+    let r = repo();
+    assert!(Command::new("git")
+        .args(["config", "commit.gpgsign", "true"])
+        .current_dir(r.path())
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["config", "gpg.program", "/nonexistent-gpg-binary"])
+        .current_dir(r.path())
+        .status()
+        .unwrap()
+        .success());
+
+    std::fs::write(r.path().join("f.txt"), "changed\n").unwrap();
+    assert!(Command::new("git")
+        .args(["add", "f.txt"])
+        .current_dir(r.path())
+        .status()
+        .unwrap()
+        .success());
+
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-qm",
+        "unsigned via env",
+    ])
+    .current_dir(r.path());
+    let (k, v) = blyte_cli::dispatch::no_gpgsign_env(None);
+    cmd.env(k, &v);
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "commit should succeed without gpg: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (k2, v2) = blyte_cli::dispatch::no_gpgsign_env(Some("'user.name=alice'"));
+    assert_eq!(k2, "GIT_CONFIG_PARAMETERS");
+    assert_eq!(v2, "'user.name=alice' 'commit.gpgsign=false'");
+}
+
+#[test]
 fn a_dispatch_makes_a_worktree_and_reports_json_even_when_the_run_fails() {
     let r = repo();
     std::fs::write(r.path().join("task.md"), "Append b to f.txt.\n").unwrap();

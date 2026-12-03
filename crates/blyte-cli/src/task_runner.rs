@@ -1036,7 +1036,10 @@ fn run_task_with_event_callback(
         ),
         None => {
             blyte_agent::shell::set_pass_env(config.pass_env.clone());
-            if !config.converse {
+            if !config.converse && !config.research {
+                if let Some(u) = blyte_agent::rules::load_user() {
+                    eprintln!("blyte: user rules from {}", u.source.display());
+                }
                 if let Some(r) = blyte_agent::rules::load(&config.root) {
                     eprintln!("blyte: repository rules from {}", r.source.display());
                 }

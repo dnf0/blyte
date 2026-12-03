@@ -6,6 +6,7 @@ use std::sync::{Mutex, MutexGuard};
 use blyte_agent::context::Conversational;
 use blyte_agent::conversation::Answers;
 use blyte_agent::fs::LocalFs;
+use blyte_agent::rules::MAX_RULES_CHARS;
 use blyte_agent::run::{Budget, Runner, CONVERSATION_FIXED};
 use blyte_agent::shell::LocalShell;
 use blyte_agent::state::State;
@@ -79,7 +80,7 @@ fn shell_mode_gives_the_reference_and_the_default_process() {
         "{}",
         built.instructions
     );
-    assert_eq!(built.start_lines[0], "process: default (built in)");
+    assert_eq!(built.start_lines[0], "user rules: none");
     assert_eq!(built.start_lines[1], "repository rules: none");
 }
 
@@ -101,7 +102,7 @@ fn tool_mode_gives_the_tool_reference_and_no_process() {
         "{}",
         built.instructions
     );
-    assert_eq!(built.start_lines[0], "process: none");
+    assert_eq!(built.start_lines[0], "user rules: none");
     assert_eq!(built.start_lines[1], "repository rules: none");
 }
 
@@ -135,42 +136,67 @@ fn instructions_do_not_contain_the_skill_or_the_old_preamble() {
 }
 
 #[test]
-fn an_empty_user_file_stops_the_start() {
+fn empty_and_legacy_files_are_skipped_and_oversized_rules_are_truncated() {
     let root = tempfile::tempdir().unwrap();
     let xdg = tempfile::tempdir().unwrap();
-    let user_file = xdg.path().join("blyte").join("process.md");
-    std::fs::create_dir_all(user_file.parent().unwrap()).unwrap();
-    std::fs::write(&user_file, "   \n").unwrap();
 
-    let err = {
+    let legacy_user = xdg.path().join("blyte").join("process.md");
+    std::fs::create_dir_all(legacy_user.parent().unwrap()).unwrap();
+    std::fs::write(&legacy_user, "LEGACY_USER_PROCESS").unwrap();
+
+    let legacy_repo = root.path().join(".blyte").join("process.md");
+    std::fs::create_dir_all(legacy_repo.parent().unwrap()).unwrap();
+    std::fs::write(&legacy_repo, "LEGACY_REPO_PROCESS").unwrap();
+    std::fs::write(root.path().join(".blyte").join("rules.md"), "LEGACY_RULES").unwrap();
+    std::fs::write(
+        root.path().join(".blyte").join("orchestrator.md"),
+        "LEGACY_ORCHESTRATOR",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.path().join(".claude")).unwrap();
+    std::fs::write(
+        root.path().join(".claude").join("agy-rules.md"),
+        "LEGACY_AGY_RULES",
+    )
+    .unwrap();
+
+    let user_agents = xdg.path().join("blyte").join("AGENTS.md");
+    std::fs::write(&user_agents, "   \n\t\n").unwrap();
+
+    let built = {
         let _guard = XdgGuard::set(xdg.path());
-        build_with_sandbox(false, Answers::Nobody, root.path(), true, 0)
-            .err()
-            .unwrap()
+        build_with_sandbox(false, Answers::Nobody, root.path(), true, 0).unwrap()
     };
-    assert!(err.contains(&user_file.display().to_string()), "{err}");
+    assert_eq!(built.start_lines[0], "user rules: none");
+    assert_eq!(built.start_lines[1], "repository rules: none");
+    assert!(!built.instructions.contains("LEGACY_USER_PROCESS"));
+    assert!(!built.instructions.contains("LEGACY_REPO_PROCESS"));
+    assert!(!built.instructions.contains("LEGACY_RULES"));
+    assert!(!built.instructions.contains("LEGACY_ORCHESTRATOR"));
+    assert!(!built.instructions.contains("LEGACY_AGY_RULES"));
 
-    let out = Command::new(env!("CARGO_BIN_EXE_blyte"))
-        .current_dir(root.path())
-        .env("XDG_CONFIG_HOME", xdg.path())
-        .args(["--converse", "--", "plan the release"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains(&user_file.display().to_string()),
-        "{stderr}"
-    );
-    assert!(stderr.contains("is empty"), "{stderr}");
+    std::fs::write(&user_agents, "y".repeat(MAX_RULES_CHARS + 50)).unwrap();
+    let built_long = {
+        let _guard = XdgGuard::set(xdg.path());
+        build_with_sandbox(false, Answers::Nobody, root.path(), true, 0).unwrap()
+    };
+    assert!(built_long
+        .instructions
+        .contains("[cut at 12000 characters; the rest is in "));
 }
 
 #[test]
-fn repository_rules_for_implementers_are_not_given() {
+fn conversation_model_receives_user_and_repo_agents_md_appended_after_builtin() {
     let root = tempfile::tempdir().unwrap();
     let xdg = tempfile::tempdir().unwrap();
-    let marker = "IMPLEMENTER_ONLY_MARKER_948271";
-    std::fs::write(root.path().join("AGENTS.md"), format!("Rule: {marker}\n")).unwrap();
+    let user_file = xdg.path().join("blyte").join("AGENTS.md");
+    std::fs::create_dir_all(user_file.parent().unwrap()).unwrap();
+    std::fs::write(&user_file, "USER_RULE_MARKER_111\n").unwrap();
+    std::fs::write(
+        root.path().join("AGENTS.md"),
+        "REPO_RULE_MARKER_222\n<!-- blyte:default -->\nSTRIPPED_SKILL\n<!-- /blyte:default -->\n",
+    )
+    .unwrap();
 
     let built = {
         let _guard = XdgGuard::set(xdg.path());
@@ -202,17 +228,22 @@ fn repository_rules_for_implementers_are_not_given() {
     runner.run(&mut state);
 
     let system = &provider.seen.lock().unwrap()[0].system;
-    assert!(!system.contains(marker), "{system}");
+    let proc_pos = system
+        .find(DEFAULT_PROCESS.lines().next().unwrap())
+        .expect("default process");
+    let user_pos = system.find("USER_RULE_MARKER_111").expect("user rules");
+    let repo_pos = system.find("REPO_RULE_MARKER_222").expect("repo rules");
+    assert!(proc_pos < user_pos, "{system}");
+    assert!(user_pos < repo_pos, "{system}");
+    assert!(!system.contains("STRIPPED_SKILL"), "{system}");
     assert!(system.contains(CONVERSATION_FIXED), "{system}");
 }
 
 #[test]
-fn session_loads_default_process_and_repo_rules() {
+fn session_loads_default_process_and_repo_agents_md() {
     let root = tempfile::tempdir().unwrap();
     let xdg = tempfile::tempdir().unwrap();
-    let repo_rules = root.path().join(".blyte").join("process.md");
-    std::fs::create_dir_all(repo_rules.parent().unwrap()).unwrap();
-    std::fs::write(&repo_rules, "Repo rule.").unwrap();
+    std::fs::write(root.path().join("AGENTS.md"), "Repo rule.").unwrap();
 
     let session = {
         let _guard = XdgGuard::set(xdg.path());
@@ -231,10 +262,11 @@ fn session_loads_default_process_and_repo_rules() {
 }
 
 #[test]
-fn one_shot_prints_start_lines_and_not_implementer_rules() {
+fn one_shot_prints_user_and_repository_rule_start_lines() {
     let root = tempfile::tempdir().unwrap();
     let xdg = tempfile::tempdir().unwrap();
-    std::fs::write(root.path().join("AGENTS.md"), "Implementer rule.\n").unwrap();
+    let repo_agents = root.path().join("AGENTS.md");
+    std::fs::write(&repo_agents, "Repo agent rule.\n").unwrap();
 
     let out = Command::new(env!("CARGO_BIN_EXE_blyte"))
         .current_dir(root.path())
@@ -249,17 +281,23 @@ fn one_shot_prints_start_lines_and_not_implementer_rules() {
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("blyte: user rules: none"), "{stderr}");
     assert!(
-        stderr.contains("blyte: process: default (built in)"),
+        stderr.contains("blyte: repository rules:") && stderr.contains("AGENTS.md"),
         "{stderr}"
     );
-    assert!(stderr.contains("blyte: repository rules: none"), "{stderr}");
-    assert!(!stderr.contains("blyte: repository rules from"), "{stderr}");
 }
 
 #[test]
-fn assembled_instructions_explain_working_without_a_git_repository() {
+fn assembled_instructions_explain_working_without_a_git_repository_only_outside_git() {
     let root = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let status = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(repo.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
     let xdg = tempfile::tempdir().unwrap();
     let _guard = XdgGuard::set(xdg.path());
 
@@ -291,6 +329,18 @@ fn assembled_instructions_explain_working_without_a_git_repository() {
         "{}",
         built_off.instructions
     );
+
+    let repo_on = build_with_sandbox(false, Answers::Person, repo.path(), true, 0).unwrap();
+    assert!(
+        !repo_on.instructions.contains("git init"),
+        "git repo prompt should not contain non-git guidance:\n{}",
+        repo_on.instructions
+    );
+    assert!(
+        !repo_on.instructions.contains("not a git repository"),
+        "{}",
+        repo_on.instructions
+    );
 }
 
 #[test]
@@ -309,11 +359,6 @@ fn assembled_instructions_for_non_repository_describe_in_place_runs_and_undo() {
     let built = build_with_sandbox(false, Answers::Person, root.path(), true, 0).unwrap();
     assert!(
         built.instructions.contains("blyte undo"),
-        "{}",
-        built.instructions
-    );
-    assert!(
-        !built.instructions.contains("there are no runs"),
         "{}",
         built.instructions
     );
@@ -337,20 +382,10 @@ fn assembled_instructions_for_non_repository_describe_in_place_runs_and_undo() {
         "{}",
         built.instructions
     );
-    assert!(
-        !built.instructions.contains("write only in `.wt/tasks`"),
-        "{}",
-        built.instructions
-    );
 
     let built_off = build_with_sandbox(false, Answers::Person, root.path(), false, 0).unwrap();
     assert!(
         built_off.instructions.contains("blyte undo"),
-        "{}",
-        built_off.instructions
-    );
-    assert!(
-        !built_off.instructions.contains("there are no runs"),
         "{}",
         built_off.instructions
     );
