@@ -2541,7 +2541,9 @@ mod tests {
     #[test]
     fn is_hex_commit_sha_accepts_shas_and_rejects_refs() {
         assert!(is_hex_commit_sha("abcdef1"));
-        assert!(is_hex_commit_sha("0123456789abcdef0123456789abcdef01234567"));
+        assert!(is_hex_commit_sha(
+            "0123456789abcdef0123456789abcdef01234567"
+        ));
         assert!(is_hex_commit_sha("ABCDEF12"));
         assert!(!is_hex_commit_sha(""));
         assert!(!is_hex_commit_sha("abc123"));
