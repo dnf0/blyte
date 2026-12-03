@@ -17,6 +17,7 @@ use crate::{
 };
 
 const DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
+const DEFAULT_HELPER_TIMEOUT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// ChatGPT-login provider adapter reusing Codex CLI authentication.
 #[derive(Debug, Clone)]
@@ -25,6 +26,8 @@ pub struct ChatGpt {
     account_id: String,
     base_url: String,
     model: String,
+    idle_timeout: Option<std::time::Duration>,
+    stream_cap: Option<std::time::Duration>,
 }
 
 impl ChatGpt {
@@ -106,6 +109,8 @@ impl ChatGpt {
             account_id,
             base_url: DEFAULT_BASE_URL.to_string(),
             model: "gpt-5.5".to_string(),
+            idle_timeout: None,
+            stream_cap: None,
         })
     }
 
@@ -155,6 +160,17 @@ impl ChatGpt {
     /// Overrides the base URL (e.g. for local testing).
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = base_url.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_stream_timeouts(
+        mut self,
+        idle: std::time::Duration,
+        cap: std::time::Duration,
+    ) -> Self {
+        self.idle_timeout = Some(idle);
+        self.stream_cap = Some(cap);
         self
     }
 
@@ -276,24 +292,67 @@ impl ChatGpt {
         body
     }
 
-    /// Parses an SSE text payload into a normalised [`Response`].
-    pub fn parse_sse(text: &str) -> Result<Response, ProviderError> {
+    /// Parses an SSE response stream line-by-line into a normalised [`Response`], enforcing
+    /// stream cap deadlines and skipping JSON deserialization for ignored delta events.
+    pub fn parse_sse_reader<R: std::io::Read>(
+        reader: R,
+        idle: std::time::Duration,
+        cap: std::time::Duration,
+        deadline: std::time::Instant,
+    ) -> Result<Response, ProviderError> {
+        use std::io::BufRead;
+
+        let mut buf = std::io::BufReader::new(reader);
+        let mut line = String::new();
         let mut tool_calls = Vec::new();
         let mut response_text = String::new();
         let mut usage = Usage::default();
         let mut finish_reason = None;
-        let mut is_error_event = false;
+        let mut current_event: Option<String> = None;
 
-        for line in text.lines() {
+        loop {
+            if std::time::Instant::now() >= deadline {
+                return Err(ProviderError::Transport(format!(
+                    "timed out: stream exceeded {cap:?}"
+                )));
+            }
+            line.clear();
+            let n = match buf.read_line(&mut line) {
+                Ok(n) => n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(ProviderError::Transport(format!(
+                            "timed out: stream exceeded {cap:?}"
+                        )));
+                    }
+                    return Err(ProviderError::Transport(format!(
+                        "timed out: stream idle for {idle:?}"
+                    )));
+                }
+                Err(e) => {
+                    return Err(ProviderError::Transport(format!("stream read error: {e}")));
+                }
+            };
+            if n == 0 {
+                break;
+            }
+
             let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with(':') {
+            if trimmed.is_empty() {
+                current_event = None;
+                continue;
+            }
+            if trimmed.starts_with(':') {
                 continue;
             }
 
             if let Some(ev) = trimmed.strip_prefix("event:") {
-                if ev.trim() == "error" {
-                    is_error_event = true;
-                }
+                current_event = Some(ev.trim().to_string());
                 continue;
             }
 
@@ -303,10 +362,14 @@ impl ChatGpt {
                     continue;
                 }
 
+                if !should_parse_sse_event(current_event.as_deref()) {
+                    continue;
+                }
+
                 let v: Value = serde_json::from_str(data)
                     .map_err(|e| ProviderError::Parse(format!("failed to parse SSE data: {e}")))?;
 
-                if is_error_event {
+                if current_event.as_deref() == Some("error") {
                     let msg = v
                         .get("message")
                         .and_then(|m| m.as_str())
@@ -436,43 +499,262 @@ impl ChatGpt {
             finish_reason,
         })
     }
+
+    /// Parses an SSE text payload into a normalised [`Response`].
+    pub fn parse_sse(text: &str) -> Result<Response, ProviderError> {
+        let cap = std::time::Duration::from_secs(3600);
+        let deadline = std::time::Instant::now() + cap;
+        Self::parse_sse_reader(std::io::Cursor::new(text.as_bytes()), cap, cap, deadline)
+    }
+}
+
+fn should_parse_sse_event(event_name: Option<&str>) -> bool {
+    match event_name {
+        None => true,
+        Some(ev) if ev.ends_with(".delta") => false,
+        Some(
+            "response.created"
+            | "response.in_progress"
+            | "response.output_item.added"
+            | "response.content_part.added"
+            | "response.content_part.done"
+            | "response.output_text.done"
+            | "response.function_call_arguments.done"
+            | "response.reasoning_summary_part.added"
+            | "response.reasoning_summary_part.done"
+            | "response.reasoning_summary_text.done",
+        ) => false,
+        Some(_) => true,
+    }
+}
+
+fn compute_deadline(
+    started: std::time::Instant,
+    cap: std::time::Duration,
+) -> Result<std::time::Instant, ProviderError> {
+    started.checked_add(cap).ok_or_else(|| {
+        ProviderError::Transport(format!("stream deadline overflow for cap {cap:?}"))
+    })
+}
+
+enum SseStreamEvent {
+    HeadOk,
+    Chunk(Vec<u8>),
+    Eof,
+    ApiError { status: u16, body: String },
+    TransportError(String),
+    IoError(std::io::Error),
+}
+
+struct SseChannelReader {
+    rx: std::sync::mpsc::Receiver<SseStreamEvent>,
+    buf: Vec<u8>,
+    pos: usize,
+    idle: std::time::Duration,
+    cap: std::time::Duration,
+    deadline: std::time::Instant,
+    eof: bool,
+}
+
+impl std::io::Read for SseChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if std::time::Instant::now() >= self.deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("timed out: stream exceeded {:?}", self.cap),
+            ));
+        }
+        if self.pos < self.buf.len() {
+            let n = out.len().min(self.buf.len() - self.pos);
+            out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+            if self.pos == self.buf.len() {
+                self.buf.clear();
+                self.pos = 0;
+            }
+            return Ok(n);
+        }
+        if self.eof {
+            return Ok(0);
+        }
+        loop {
+            let remaining = self
+                .deadline
+                .saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("timed out: stream exceeded {:?}", self.cap),
+                ));
+            }
+            let wait = self.idle.min(remaining);
+            match self.rx.recv_timeout(wait) {
+                Ok(SseStreamEvent::Chunk(bytes)) => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    let n = out.len().min(bytes.len());
+                    out[..n].copy_from_slice(&bytes[..n]);
+                    if n < bytes.len() {
+                        self.buf = bytes;
+                        self.pos = n;
+                    }
+                    return Ok(n);
+                }
+                Ok(SseStreamEvent::Eof) => {
+                    self.eof = true;
+                    return Ok(0);
+                }
+                Ok(SseStreamEvent::IoError(e)) => return Err(e),
+                Ok(SseStreamEvent::TransportError(msg)) => return Err(std::io::Error::other(msg)),
+                Ok(SseStreamEvent::HeadOk) | Ok(SseStreamEvent::ApiError { .. }) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if std::time::Instant::now() >= self.deadline {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("timed out: stream exceeded {:?}", self.cap),
+                        ));
+                    }
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("timed out: stream idle for {:?}", self.idle),
+                    ));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "stream reader disconnected",
+                    ));
+                }
+            }
+        }
+    }
 }
 
 impl Provider for ChatGpt {
     /// Executes a synchronous streaming Responses API request and aggregates the SSE body.
     fn complete(&self, req: &Request) -> Result<Response, ProviderError> {
         let url = format!("{}/responses", self.base_url);
-        let agent = crate::http_client_for(req.timeout);
+        let agent = crate::streaming_http_client().clone();
+        let base_idle = self
+            .idle_timeout
+            .unwrap_or_else(|| std::time::Duration::from_secs(crate::model_idle_timeout_secs()));
+        let base_cap = self
+            .stream_cap
+            .unwrap_or_else(|| std::time::Duration::from_secs(crate::model_stream_cap_secs()));
+        let idle = req.timeout.map_or(base_idle, |t| base_idle.min(t));
+        let cap = req.timeout.map_or(base_cap, |t| base_cap.min(t));
         let started = std::time::Instant::now();
+        let deadline = compute_deadline(started, cap)?;
         let user_agent = format!("blyte/{}", env!("CARGO_PKG_VERSION"));
+        let body = self.body(req);
+        let auth_header = format!("Bearer {}", self.access_token);
+        let account_id = self.account_id.clone();
 
-        let resp = agent
-            .post(&url)
-            .set("Authorization", &format!("Bearer {}", self.access_token))
-            .set("ChatGPT-Account-ID", &self.account_id)
-            .set("Accept", "text/event-stream")
-            .set("Content-Type", "application/json")
-            .set("originator", "blyte")
-            .set("User-Agent", &user_agent)
-            .send_json(self.body(req));
-
-        match resp {
-            Ok(r) => {
-                let text = r
-                    .into_string()
-                    .map_err(|e| crate::body_read_error(e, req.timeout, started))?;
-                Self::parse_sse(&text)
-            }
-            Err(ureq::Error::Status(status, r)) => Err(ProviderError::Api {
-                status,
-                body: r.into_string().unwrap_or_default(),
-            }),
-            Err(e) => Err(crate::with_request_timeout_message(
-                ProviderError::Transport(e.to_string()),
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(crate::with_request_timeout_message(
+                ProviderError::Transport(format!("timed out: stream exceeded {cap:?}")),
                 req.timeout,
                 started,
-            )),
+            ));
         }
+        let default_idle = std::time::Duration::from_secs(crate::model_idle_timeout_secs());
+        let ureq_timeout = remaining.saturating_add(DEFAULT_HELPER_TIMEOUT_GRACE);
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            let mut req_builder = agent
+                .post(&url)
+                .set("Authorization", &auth_header)
+                .set("ChatGPT-Account-ID", &account_id)
+                .set("Accept", "text/event-stream")
+                .set("Content-Type", "application/json")
+                .set("originator", "blyte")
+                .set("User-Agent", &user_agent);
+            if ureq_timeout < default_idle {
+                req_builder = req_builder.timeout(ureq_timeout);
+            }
+            match req_builder.send_json(body) {
+                Ok(r) => {
+                    if tx.send(SseStreamEvent::HeadOk).is_err() {
+                        return;
+                    }
+                    let mut reader = r.into_reader();
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match std::io::Read::read(&mut reader, &mut buf) {
+                            Ok(0) => {
+                                drop(reader);
+                                let _ = tx.send(SseStreamEvent::Eof);
+                                break;
+                            }
+                            Ok(n) => {
+                                if tx.send(SseStreamEvent::Chunk(buf[..n].to_vec())).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => {
+                                drop(reader);
+                                let _ = tx.send(SseStreamEvent::IoError(e));
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(ureq::Error::Status(status, r)) => {
+                    let body = r.into_string().unwrap_or_default();
+                    let _ = tx.send(SseStreamEvent::ApiError { status, body });
+                }
+                Err(e) => {
+                    let _ = tx.send(SseStreamEvent::TransportError(e.to_string()));
+                }
+            }
+        });
+
+        let wait = idle.min(deadline.saturating_duration_since(std::time::Instant::now()));
+        let result = match rx.recv_timeout(wait) {
+            Ok(SseStreamEvent::HeadOk) => {
+                let reader = SseChannelReader {
+                    rx,
+                    buf: Vec::new(),
+                    pos: 0,
+                    idle,
+                    cap,
+                    deadline,
+                    eof: false,
+                };
+                Self::parse_sse_reader(reader, idle, cap, deadline)
+            }
+            Ok(SseStreamEvent::ApiError { status, body }) => {
+                Err(ProviderError::Api { status, body })
+            }
+            Ok(SseStreamEvent::TransportError(msg)) => Err(ProviderError::Transport(msg)),
+            Ok(SseStreamEvent::IoError(e)) => Err(ProviderError::Transport(e.to_string())),
+            Ok(SseStreamEvent::Chunk(_)) | Ok(SseStreamEvent::Eof) => Err(
+                ProviderError::Transport("unexpected stream state before response headers".into()),
+            ),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if std::time::Instant::now() >= deadline {
+                    Err(ProviderError::Transport(format!(
+                        "timed out: stream exceeded {cap:?}"
+                    )))
+                } else {
+                    Err(ProviderError::Transport(format!(
+                        "timed out: stream idle for {idle:?}"
+                    )))
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(ProviderError::Transport(
+                "request thread disconnected before response headers".into(),
+            )),
+        };
+
+        result.map_err(|e| crate::with_request_timeout_message(e, req.timeout, started))
     }
 
     /// Returns the provider telemetry identifier (e.g. `chatgpt/gpt-5.5`).

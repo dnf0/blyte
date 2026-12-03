@@ -205,6 +205,56 @@ impl TokenSource for GcloudTokenSource {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct VertexCacheKey {
+    project: String,
+    location: String,
+    credentials_file: Option<String>,
+    gcloud_config_dir: Option<String>,
+}
+
+impl VertexCacheKey {
+    fn from_env(project: &str, location: &str) -> Self {
+        Self {
+            project: project.to_string(),
+            location: location.to_string(),
+            credentials_file: std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            gcloud_config_dir: std::env::var("CLOUDSDK_CONFIG")
+                .ok()
+                .filter(|s| !s.is_empty()),
+        }
+    }
+}
+
+type SharedTokenSlot = Arc<Mutex<Option<(String, Instant)>>>;
+type SharedTokenMap = Mutex<std::collections::HashMap<VertexCacheKey, SharedTokenSlot>>;
+
+enum TokenCacheSlot {
+    Shared(VertexCacheKey),
+    Local(SharedTokenSlot),
+}
+
+fn shared_vertex_token_slot_from(
+    map: &SharedTokenMap,
+    key: VertexCacheKey,
+) -> Result<SharedTokenSlot, ProviderError> {
+    let mut guard = map.lock().map_err(|_| {
+        ProviderError::Auth("Vertex AI shared token cache lock is poisoned".to_string())
+    })?;
+    Ok(guard
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(None)))
+        .clone())
+}
+
+fn shared_vertex_token_slot(key: VertexCacheKey) -> Result<SharedTokenSlot, ProviderError> {
+    static CACHE: std::sync::OnceLock<SharedTokenMap> = std::sync::OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    shared_vertex_token_slot_from(map, key)
+}
+
 /// Vertex AI authentication settings and access token cache.
 pub struct VertexAuth {
     pub project: String,
@@ -212,18 +262,28 @@ pub struct VertexAuth {
     token_source: Arc<dyn TokenSource>,
     token_ttl: Duration,
     clock: Arc<dyn Fn() -> Instant + Send + Sync>,
-    cached_token: Mutex<Option<(String, Instant)>>,
+    cached_token: TokenCacheSlot,
 }
 
 impl VertexAuth {
     pub fn new(project: impl Into<String>, location: impl Into<String>) -> Self {
+        let project = project.into();
+        let location = location.into();
+        let cache_key = VertexCacheKey::from_env(&project, &location);
         Self {
-            project: project.into(),
-            location: location.into(),
+            project,
+            location,
             token_source: Arc::new(GcloudTokenSource),
             token_ttl: Duration::from_secs(45 * 60),
             clock: Arc::new(Instant::now),
-            cached_token: Mutex::new(None),
+            cached_token: TokenCacheSlot::Shared(cache_key),
+        }
+    }
+
+    fn token_slot(&self) -> Result<SharedTokenSlot, ProviderError> {
+        match &self.cached_token {
+            TokenCacheSlot::Shared(key) => shared_vertex_token_slot(key.clone()),
+            TokenCacheSlot::Local(slot) => Ok(Arc::clone(slot)),
         }
     }
 
@@ -232,26 +292,30 @@ impl VertexAuth {
     }
 
     pub(crate) fn get_token_with_timeout(&self, limit: Duration) -> Result<String, ProviderError> {
+        let slot = self.token_slot()?;
+        let mut lock = slot.lock().map_err(|_| {
+            ProviderError::Auth("Vertex AI cached token lock is poisoned".to_string())
+        })?;
         let now = (self.clock)();
-        {
-            let lock = self.cached_token.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((ref token, fetched_at)) = *lock {
-                if let Some(elapsed) = now.checked_duration_since(fetched_at) {
-                    if elapsed < self.token_ttl {
-                        return Ok(token.clone());
-                    }
+        if let Some((ref token, fetched_at)) = *lock {
+            if let Some(elapsed) = now.checked_duration_since(fetched_at) {
+                if elapsed < self.token_ttl {
+                    return Ok(token.clone());
                 }
             }
         }
         let token = self.token_source.token_with_timeout(limit)?;
-        let mut lock = self.cached_token.lock().unwrap_or_else(|e| e.into_inner());
-        *lock = Some((token.clone(), now));
+        let fetched_at = (self.clock)();
+        *lock = Some((token.clone(), fetched_at));
         Ok(token)
     }
 
     pub fn invalidate_token(&self) {
-        let mut lock = self.cached_token.lock().unwrap_or_else(|e| e.into_inner());
-        *lock = None;
+        if let Ok(slot) = self.token_slot() {
+            if let Ok(mut lock) = slot.lock() {
+                *lock = None;
+            }
+        }
     }
 }
 
@@ -437,6 +501,7 @@ impl Gemini {
     pub fn with_token_source(mut self, source: impl TokenSource + 'static) -> Self {
         if let Auth::Vertex(ref mut v) = self.auth {
             v.token_source = Arc::new(source);
+            v.cached_token = TokenCacheSlot::Local(Arc::new(Mutex::new(None)));
         }
         self
     }
@@ -444,6 +509,7 @@ impl Gemini {
     pub fn with_clock(mut self, clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
         if let Auth::Vertex(ref mut v) = self.auth {
             v.clock = Arc::new(clock);
+            v.cached_token = TokenCacheSlot::Local(Arc::new(Mutex::new(None)));
         }
         self
     }
@@ -875,31 +941,52 @@ impl Gemini {
                                 .or(Some(duration_ms(now.duration_since(started))));
                         }
 
-                        let can_concat = is_text_only
-                            && merged_parts.last().is_some_and(|prev| {
-                                prev.get("text").and_then(|t| t.as_str()).is_some()
-                                    && prev.get("functionCall").is_none()
+                        if is_text_only && thought_flag {
+                            let prev_is_thought_only = merged_parts.last().is_some_and(|prev| {
+                                prev.get("functionCall").is_none()
                                     && prev
                                         .get("thought")
                                         .and_then(|b| b.as_bool())
                                         .unwrap_or(false)
-                                        == thought_flag
+                            });
+                            if prev_is_thought_only {
+                                if let Some(sig) = part.get("thoughtSignature") {
+                                    if let Some(obj) =
+                                        merged_parts.last_mut().and_then(|p| p.as_object_mut())
+                                    {
+                                        obj.insert("thoughtSignature".into(), sig.clone());
+                                    }
+                                }
+                            } else {
+                                let mut placeholder = serde_json::Map::new();
+                                placeholder.insert("thought".into(), Value::Bool(true));
+                                if let Some(sig) = part.get("thoughtSignature") {
+                                    placeholder.insert("thoughtSignature".into(), sig.clone());
+                                }
+                                merged_parts.push(Value::Object(placeholder));
+                            }
+                            continue;
+                        }
+
+                        let can_concat = is_text_only
+                            && merged_parts.last().is_some_and(|prev| {
+                                prev.get("text").and_then(|t| t.as_str()).is_some()
+                                    && prev.get("functionCall").is_none()
+                                    && !prev
+                                        .get("thought")
+                                        .and_then(|b| b.as_bool())
+                                        .unwrap_or(false)
                             });
 
                         if can_concat {
                             if let Some(prev) = merged_parts.last_mut() {
-                                let prev_text = prev
-                                    .get("text")
-                                    .and_then(|t| t.as_str())
-                                    .unwrap_or_default();
-                                let curr_text = part
-                                    .get("text")
-                                    .and_then(|t| t.as_str())
-                                    .unwrap_or_default();
-                                let combined = format!("{prev_text}{curr_text}");
-                                if let Some(obj) = prev.as_object_mut() {
-                                    obj.insert("text".into(), Value::String(combined));
-                                    if let Some(sig) = part.get("thoughtSignature") {
+                                if let Some(curr_text) = part.get("text").and_then(|t| t.as_str()) {
+                                    if let Some(Value::String(prev_text)) = prev.get_mut("text") {
+                                        prev_text.push_str(curr_text);
+                                    }
+                                }
+                                if let Some(sig) = part.get("thoughtSignature") {
+                                    if let Some(obj) = prev.as_object_mut() {
                                         obj.insert("thoughtSignature".into(), sig.clone());
                                     }
                                 }
@@ -1119,7 +1206,7 @@ fn start_stream_request(
     agent: ureq::Agent,
     url: String,
     auth_header: (&'static str, String),
-    body: Value,
+    body: Arc<[u8]>,
     timeouts: StreamTimeouts,
 ) -> HeadOutcome {
     let StreamTimeouts {
@@ -1132,18 +1219,21 @@ fn start_stream_request(
     if remaining.is_zero() {
         return HeadOutcome::Transport(format!("timed out: stream exceeded {cap:?}"));
     }
+    let default_idle = Duration::from_secs(crate::model_idle_timeout_secs());
     let ureq_timeout = remaining.saturating_add(helper_grace);
     let (tx, rx) = std::sync::mpsc::channel();
     let (header_name, header_value) = auth_header;
 
     std::thread::spawn(move || {
-        let resp = agent
+        let mut req = agent
             .post(&url)
-            .timeout(ureq_timeout)
             .set(header_name, &header_value)
             .set("content-type", "application/json")
-            .set("Accept", "text/event-stream")
-            .send_json(body);
+            .set("Accept", "text/event-stream");
+        if ureq_timeout < default_idle {
+            req = req.timeout(ureq_timeout);
+        }
+        let resp = req.send_bytes(&body);
 
         match resp {
             Ok(r) => {
@@ -1213,8 +1303,10 @@ impl Gemini {
         timing: &mut Option<StreamTiming>,
     ) -> Result<Response, ProviderError> {
         let url = self.endpoint_url();
-        let agent = crate::streaming_http_client_for(req.timeout);
-        let body = self.body(req);
+        let agent = crate::streaming_http_client().clone();
+        let body_bytes: Arc<[u8]> = serde_json::to_vec(&self.body(req))
+            .map_err(|e| ProviderError::Parse(format!("failed to serialize request body: {e}")))?
+            .into();
         let base_idle = self
             .idle_timeout
             .unwrap_or_else(|| Duration::from_secs(crate::model_idle_timeout_secs()));
@@ -1235,9 +1327,13 @@ impl Gemini {
         };
 
         let outcome = match &self.auth {
-            Auth::ApiKey(key) => {
-                start_stream_request(agent, url, ("x-goog-api-key", key.clone()), body, timeouts)
-            }
+            Auth::ApiKey(key) => start_stream_request(
+                agent,
+                url,
+                ("x-goog-api-key", key.clone()),
+                body_bytes,
+                timeouts,
+            ),
             Auth::Vertex(vertex) => {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
@@ -1268,7 +1364,7 @@ impl Gemini {
                     agent.clone(),
                     url.clone(),
                     ("Authorization", format!("Bearer {token}")),
-                    body.clone(),
+                    Arc::clone(&body_bytes),
                     timeouts,
                 );
                 if matches!(first, HeadOutcome::Api { status: 401, .. }) {
@@ -1298,28 +1394,19 @@ impl Gemini {
                             return Err(e);
                         }
                     };
-                    let retry_agent = match req.timeout {
-                        Some(_) => {
-                            let rem = deadline.saturating_duration_since(Instant::now());
-                            if rem.is_zero() {
-                                *timing = Some(no_data_timing(started));
-                                return Err(crate::with_request_timeout_message(
-                                    ProviderError::Transport(format!(
-                                        "timed out: stream exceeded {cap:?}"
-                                    )),
-                                    req.timeout,
-                                    started,
-                                ));
-                            }
-                            crate::streaming_http_client_for(Some(rem))
-                        }
-                        None => agent,
-                    };
+                    if deadline.saturating_duration_since(Instant::now()).is_zero() {
+                        *timing = Some(no_data_timing(started));
+                        return Err(crate::with_request_timeout_message(
+                            ProviderError::Transport(format!("timed out: stream exceeded {cap:?}")),
+                            req.timeout,
+                            started,
+                        ));
+                    }
                     start_stream_request(
-                        retry_agent,
+                        agent,
                         url,
                         ("Authorization", format!("Bearer {new_token}")),
-                        body,
+                        body_bytes,
                         timeouts,
                     )
                 } else {
@@ -1383,13 +1470,21 @@ impl Provider for Gemini {
     }
 
     fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        self.list_models_with_timeout(crate::DISCOVERY_TIMEOUT)
+    }
+
+    fn list_models_with_timeout(&self, timeout: Duration) -> Result<Vec<ModelInfo>, ProviderError> {
         let api_key = match &self.auth {
             Auth::ApiKey(key) => key,
             Auth::Vertex(_) => return Ok(Vec::new()),
         };
         let url = self.api_root.as_deref().unwrap_or(API_ROOT);
         let agent = crate::http_client();
-        let resp = agent.get(url).set("x-goog-api-key", api_key).call();
+        let resp = agent
+            .get(url)
+            .timeout(timeout)
+            .set("x-goog-api-key", api_key)
+            .call();
 
         match resp {
             Ok(r) => {
@@ -1472,5 +1567,85 @@ mod tests {
         *cur.lock().unwrap() = now + Duration::from_secs(46 * 60);
         assert_eq!(g.get_token().unwrap(), "tok-1");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_vertex_single_flight_and_process_wide_shared_cache() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let make_auth = |calls: Arc<AtomicUsize>| {
+            let mut auth = VertexAuth::new("shared-sf-proj-unique", "global");
+            auth.token_source = Arc::new(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                Ok(format!("shared-tok-{n}"))
+            });
+            auth
+        };
+
+        let a1 = Arc::new(make_auth(Arc::clone(&calls)));
+        let a2 = Arc::new(make_auth(Arc::clone(&calls)));
+        let a3 = Arc::new(make_auth(Arc::clone(&calls)));
+
+        let tokens: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = [&a1, &a2, &a3]
+                .into_iter()
+                .map(|a| {
+                    let a = Arc::clone(a);
+                    scope.spawn(move || a.get_token().unwrap())
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        assert_eq!(tokens, vec!["shared-tok-0", "shared-tok-0", "shared-tok-0"]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let a4 = make_auth(Arc::clone(&calls));
+        assert_eq!(a4.get_token().unwrap(), "shared-tok-0");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        a4.invalidate_token();
+        assert_eq!(a1.get_token().unwrap(), "shared-tok-1");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_shared_vertex_token_cache_poisoned_lock_returns_error() {
+        let map: Arc<SharedTokenMap> = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let map_clone = Arc::clone(&map);
+        let _ = std::thread::spawn(move || {
+            let _guard = map_clone.lock().unwrap();
+            panic!("poison shared token cache map");
+        })
+        .join();
+
+        let key = VertexCacheKey::from_env("poison-proj", "global");
+        match shared_vertex_token_slot_from(&map, key) {
+            Err(ProviderError::Auth(msg)) => {
+                assert!(msg.contains("shared token cache lock is poisoned"), "{msg}");
+            }
+            Err(other) => panic!("expected Auth error, got {other:?}"),
+            Ok(_) => panic!("expected poisoned shared cache lock to fail"),
+        }
+    }
+
+    #[test]
+    fn test_vertex_cached_token_poisoned_lock_returns_error() {
+        let g = Gemini::new_vertex("poison-token-proj", "global").with_token_source(|| {
+            panic!("poison cached token lock");
+        });
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = g.get_token();
+        }));
+        assert!(panicked.is_err());
+
+        match g.get_token() {
+            Err(ProviderError::Auth(msg)) => {
+                assert!(msg.contains("cached token lock is poisoned"), "{msg}");
+            }
+            Err(other) => panic!("expected Auth error, got {other:?}"),
+            Ok(tok) => panic!("expected poisoned cached token lock to fail, got {tok}"),
+        }
     }
 }

@@ -38,6 +38,9 @@ pub trait LandTool: Send + Sync {
 pub trait McpToolAccess: Send + Sync {
     fn tool_specs(&self) -> Vec<ToolSpec>;
     fn execute(&self, name: &str, args: &Value, root: &Path) -> Option<ToolOutcome>;
+    fn is_parallel_safe(&self, _name: &str) -> bool {
+        false
+    }
 }
 
 pub const PUBLISH_TITLE_MAX_CHARS: usize = 200;
@@ -1399,6 +1402,19 @@ pub fn execute_with_timeout(
     execute_with_timeout_for_mode(root, shell, fs, name, args, timeout, true)
 }
 
+pub(crate) fn is_parallel_safe_tool(name: &str, allow_mcp: bool) -> bool {
+    match name {
+        "read" | "grep" | "glob" => true,
+        "bash" | "write" | "edit" | "blyte" | "publish" | "land" | "tell" | "surfaces"
+        | "dispatch" => false,
+        _ if allow_mcp => mcp_tools()
+            .ok()
+            .flatten()
+            .is_some_and(|mcp| mcp.is_parallel_safe(name)),
+        _ => false,
+    }
+}
+
 pub fn execute_with_timeout_for_mode(
     root: &Path,
     shell: &dyn Shell,
@@ -1407,6 +1423,25 @@ pub fn execute_with_timeout_for_mode(
     args: &Value,
     timeout: Duration,
     allow_mcp: bool,
+) -> ToolOutcome {
+    match crate::redact::Redactor::for_root(root) {
+        Ok(redactor) => execute_with_timeout_for_mode_and_redactor(
+            root, shell, fs, name, args, timeout, allow_mcp, &redactor,
+        ),
+        Err(e) => ToolOutcome::err(e),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_with_timeout_for_mode_and_redactor(
+    root: &Path,
+    shell: &dyn Shell,
+    fs: &dyn Fs,
+    name: &str,
+    args: &Value,
+    timeout: Duration,
+    allow_mcp: bool,
+    redactor: &crate::redact::Redactor,
 ) -> ToolOutcome {
     let ceiling = command_ceiling(name, args);
     let mut outcome =
@@ -1418,13 +1453,8 @@ pub fn execute_with_timeout_for_mode(
     } else {
         bound_output_lines(&outcome.content, OUTPUT_LINE_BUDGET)
     };
-    match crate::redact::Redactor::for_root(root) {
-        Ok(redactor) => {
-            outcome.content = redactor.apply(&outcome.content);
-            outcome
-        }
-        Err(e) => ToolOutcome::err(e),
-    }
+    outcome.content = redactor.apply(&outcome.content);
+    outcome
 }
 
 /// The tools themselves; `execute` bounds whatever they return.
@@ -1466,19 +1496,12 @@ fn execute_unbounded(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(1)
                 .max(1) as usize;
-            // A read from the top of a file that fits comes back whole, whatever end_line says:
-            // models page from line 1 out of habit (a shadow run read 700 lines as six 200-line
-            // calls). A range starting later is a deliberate re-read and is honoured.
-            let fits = lines.len() <= READ_LINE_BUDGET && body.chars().count() <= MAX_OUTPUT_CHARS;
-            let end = if start == 1 && fits {
-                lines.len()
-            } else {
-                args.get("end_line")
-                    .and_then(|v| v.as_u64())
-                    .map(|e| e as usize)
-                    .unwrap_or(lines.len())
-                    .min(lines.len())
-            };
+            let end = args
+                .get("end_line")
+                .and_then(|v| v.as_u64())
+                .map(|e| e as usize)
+                .unwrap_or(lines.len())
+                .min(lines.len());
             if start > lines.len() {
                 return ToolOutcome::err(format!(
                     "{} has {} lines; start_line {start} is past the end",
@@ -1620,13 +1643,19 @@ fn execute_unbounded(
                 Ok(d) => d,
                 Err(e) => return ToolOutcome::err(e),
             };
-            if fs.is_local() {
-                match crate::sandbox::is_protected_read(&dir) {
+            let local_protected = if fs.is_local() {
+                let protected = match crate::sandbox::protected_read_paths_cached() {
+                    Ok(p) => p,
+                    Err(e) => return ToolOutcome::err(e),
+                };
+                match crate::sandbox::is_protected_read_with(&dir, &protected) {
                     Ok(true) => return ToolOutcome::err(protected_read_refusal("glob", &dir)),
-                    Ok(false) => {}
+                    Ok(false) => Some(protected),
                     Err(e) => return ToolOutcome::err(e),
                 }
-            }
+            } else {
+                None
+            };
             let outcome = |hits: Vec<String>, skipped: usize| {
                 let text = if hits.is_empty() {
                     format!("no files match {pattern}")
@@ -1643,8 +1672,13 @@ fn execute_unbounded(
                 };
                 ToolOutcome::ok(append_skipped_line(text, skipped))
             };
-            if fs.is_local() {
-                match crate::search::glob_paths_checked(&dir, &pattern, MAX_MATCHES) {
+            if let Some(ref protected) = local_protected {
+                match crate::search::glob_paths_checked_with(
+                    &dir,
+                    &pattern,
+                    MAX_MATCHES,
+                    Arc::clone(protected),
+                ) {
                     Ok(Some(res)) => return outcome(res.hits, res.skipped),
                     Ok(None) => {}
                     Err(e) => return ToolOutcome::err(e),
@@ -1682,11 +1716,7 @@ fn execute_unbounded(
                         .filter(|l| !l.trim().is_empty())
                         .map(String::from)
                         .collect();
-                    if fs.is_local() {
-                        let protected = match crate::sandbox::protected_read_paths() {
-                            Ok(p) => p,
-                            Err(e) => return ToolOutcome::err(e),
-                        };
+                    if let Some(protected) = local_protected {
                         let mut hits = Vec::with_capacity(raw_hits.len());
                         let mut skipped = 0usize;
                         for hit in raw_hits {
@@ -1719,23 +1749,30 @@ fn execute_unbounded(
                 Ok(p) => p,
                 Err(e) => return ToolOutcome::err(e),
             };
-            if fs.is_local() {
-                match crate::sandbox::is_protected_read(&search_root) {
+            let local_protected = if fs.is_local() {
+                let protected = match crate::sandbox::protected_read_paths_cached() {
+                    Ok(p) => p,
+                    Err(e) => return ToolOutcome::err(e),
+                };
+                match crate::sandbox::is_protected_read_with(&search_root, &protected) {
                     Ok(true) => {
                         return ToolOutcome::err(protected_read_refusal("grep", &search_root))
                     }
-                    Ok(false) => {}
+                    Ok(false) => Some(protected),
                     Err(e) => return ToolOutcome::err(e),
                 }
-            }
+            } else {
+                None
+            };
             let glob_str = s("glob");
-            let (lines, skipped): (Vec<String>, usize) = if fs.is_local() {
-                match crate::search::grep_lines_checked(
+            let (lines, skipped): (Vec<String>, usize) = if let Some(protected) = local_protected {
+                match crate::search::grep_lines_checked_with(
                     root,
                     &sub,
                     &pattern,
                     &glob_str,
                     MAX_MATCHES + 1,
+                    protected,
                 ) {
                     Ok(res) => (res.hits, res.skipped),
                     Err(e) => return ToolOutcome::err(format!("grep failed: {e}")),

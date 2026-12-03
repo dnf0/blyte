@@ -1341,7 +1341,10 @@ impl PersistentShell {
         };
 
         let mut restarted = false;
-        let mut g = self.user.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self
+            .user
+            .lock()
+            .map_err(|_| "persistent user shell lock poisoned".to_string())?;
 
         let mut saved_cwd = None;
         if let (Some(desired), Some(existing)) = (&desired_profile, g.as_mut()) {
@@ -1485,6 +1488,26 @@ impl Drop for PersistentShell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_shell_poisoned_user_lock_returns_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shell = Arc::new(PersistentShell::local(tmp.path().to_path_buf()));
+        let shell_for_thread = Arc::clone(&shell);
+        let handle = std::thread::spawn(move || {
+            let _guard = shell_for_thread.user.lock().unwrap();
+            panic!("poison user shell lock");
+        });
+        assert!(handle.join().is_err());
+
+        let err = shell
+            .exec_user("echo hi", tmp.path(), Duration::from_secs(5))
+            .unwrap_err();
+        assert!(
+            err.contains("persistent user shell lock poisoned"),
+            "unexpected error: {err}"
+        );
+    }
 
     #[test]
     fn persistent_shell_profile_builder_error_fails_command() {

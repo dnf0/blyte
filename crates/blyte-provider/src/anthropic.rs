@@ -196,10 +196,20 @@ impl Anthropic {
             }
         }
 
-        if let Some(last_msg) = messages.last_mut() {
-            if let Some(content) = last_msg.get_mut("content").and_then(|c| c.as_array_mut()) {
-                if let Some(last_block) = content.last_mut() {
-                    last_block["cache_control"] = json!({"type": "ephemeral"});
+        let mut last_marked_idx = None;
+        for (i, msg) in messages.iter_mut().enumerate().rev() {
+            if mark_last_cacheable_block(msg) {
+                last_marked_idx = Some(i);
+                break;
+            }
+        }
+        if let Some(last_idx) = last_marked_idx {
+            if last_idx >= 2 {
+                let prior_end = last_idx - 1;
+                for msg in messages[..prior_end].iter_mut().rev() {
+                    if mark_last_cacheable_block(msg) {
+                        break;
+                    }
                 }
             }
         }
@@ -210,9 +220,12 @@ impl Anthropic {
             "messages": messages,
         });
 
-        // Top-level system prompt is omitted if empty, preventing empty instructions.
         if !req.system.trim().is_empty() {
-            body["system"] = json!(req.system);
+            body["system"] = json!([{
+                "type": "text",
+                "text": req.system,
+                "cache_control": {"type": "ephemeral"},
+            }]);
         }
 
         // Tools are converted to input_schema objects, or omitted entirely if empty.
@@ -371,17 +384,37 @@ impl Anthropic {
     }
 }
 
+fn mark_last_cacheable_block(msg: &mut Value) -> bool {
+    let Some(content) = msg.get_mut("content").and_then(|c| c.as_array_mut()) else {
+        return false;
+    };
+    let Some(idx) = content.iter().rposition(|block| {
+        block.get("type").and_then(|t| t.as_str()) != Some("text")
+            || block
+                .get("text")
+                .and_then(|t| t.as_str())
+                .is_some_and(|s| !s.is_empty())
+    }) else {
+        return false;
+    };
+    content[idx]["cache_control"] = json!({"type": "ephemeral"});
+    true
+}
+
 impl Provider for Anthropic {
     fn complete(&self, req: &Request) -> Result<Response, ProviderError> {
         let url = format!("{}/messages", self.api_root);
-        let agent = crate::http_client_for(req.timeout);
+        let agent = crate::http_client();
         let started = std::time::Instant::now();
-        let resp = agent
-            .post(&url)
-            .set("x-api-key", &self.api_key)
-            .set("anthropic-version", ANTHROPIC_VERSION)
-            .set("content-type", "application/json")
-            .send_json(self.body(req));
+        let resp = crate::apply_request_timeout(
+            agent
+                .post(&url)
+                .set("x-api-key", &self.api_key)
+                .set("anthropic-version", ANTHROPIC_VERSION)
+                .set("content-type", "application/json"),
+            req.timeout,
+        )
+        .send_json(self.body(req));
 
         match resp {
             Ok(r) => {
@@ -407,10 +440,18 @@ impl Provider for Anthropic {
     }
 
     fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        self.list_models_with_timeout(crate::DISCOVERY_TIMEOUT)
+    }
+
+    fn list_models_with_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<ModelInfo>, ProviderError> {
         let url = format!("{}/models", self.api_root);
         let agent = crate::http_client();
         let resp = agent
             .get(&url)
+            .timeout(timeout)
             .set("x-api-key", &self.api_key)
             .set("anthropic-version", ANTHROPIC_VERSION)
             .call();

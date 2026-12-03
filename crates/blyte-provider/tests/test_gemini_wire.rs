@@ -788,3 +788,41 @@ fn user_parts_wire_shape() {
         })
     );
 }
+
+#[test]
+fn parse_stream_merges_many_text_chunks_and_discards_thought_text_preserving_signature() {
+    let mut sse = String::new();
+    sse.push_str(
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"step1 \",\"thought\":true}]}}]}\n\n",
+    );
+    sse.push_str(
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"step2\",\"thought\":true,\"thoughtSignature\":\"sig-preserved\"}]}}]}\n\n",
+    );
+    let mut expected = String::new();
+    for i in 0..250 {
+        let piece = format!("chunk-{i}:");
+        expected.push_str(&piece);
+        sse.push_str(&format!(
+            "data: {{\"candidates\":[{{\"content\":{{\"role\":\"model\",\"parts\":[{{\"text\":\"{piece}\"}}]}}}}]}}\n\n"
+        ));
+    }
+    sse.push_str(
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"a.rs\"}}}]},\"finishReason\":\"STOP\"}]}\n\n",
+    );
+
+    let resp = Gemini::parse_stream(
+        std::io::Cursor::new(sse.as_bytes()),
+        std::time::Duration::from_secs(30),
+        std::time::Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(resp.text, expected);
+    assert!(!resp.text.contains("step1"));
+    assert!(!resp.text.contains("step2"));
+    assert_eq!(resp.tool_calls.len(), 1);
+    assert_eq!(resp.tool_calls[0].name, "read");
+    assert_eq!(
+        resp.tool_calls[0].signature.as_deref(),
+        Some("sig-preserved")
+    );
+}

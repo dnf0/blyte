@@ -273,3 +273,100 @@ fn vertex_user_parts_wire_shape() {
         })
     );
 }
+
+#[test]
+fn vertex_401_retry_replays_identical_serialized_body() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured_bodies: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_auth: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let bodies_bg = Arc::clone(&captured_bodies);
+    let auth_bg = Arc::clone(&captured_auth);
+
+    std::thread::spawn(move || {
+        for attempt in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                if stream.read(&mut b).unwrap_or(0) == 0 {
+                    break;
+                }
+                head.push(b[0]);
+            }
+            let head_str = String::from_utf8_lossy(&head).to_string();
+            let content_len = head_str
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            let auth_hdr = head_str
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("authorization")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap_or_default();
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 {
+                stream.read_exact(&mut body).unwrap();
+            }
+            bodies_bg.lock().unwrap().push(body);
+            auth_bg.lock().unwrap().push(auth_hdr);
+
+            if attempt == 0 {
+                let err_body = r#"{"error":{"message":"expired"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_body.len(),
+                    err_body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else {
+                let sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"retried-ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_bg = Arc::clone(&calls);
+    let g = Gemini::new_vertex("retry-proj", "global")
+        .with_token_source(move || {
+            let n = calls_bg.fetch_add(1, Ordering::SeqCst);
+            Ok(format!("tok-{n}"))
+        })
+        .with_api_root(format!("http://{addr}"));
+
+    let req = Request {
+        system: "sys".into(),
+        messages: vec![Message::User("hello vertex".into())],
+        ..Default::default()
+    };
+    let resp = g.complete(&req).unwrap();
+    assert_eq!(resp.text, "retried-ok");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let bodies = captured_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0], bodies[1]);
+    let auths = captured_auth.lock().unwrap();
+    assert_eq!(*auths, vec!["Bearer tok-0", "Bearer tok-1"]);
+}

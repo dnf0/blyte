@@ -24,6 +24,10 @@ pub trait ContextStrategy: Send + Sync {
     fn fold_budget(&self, _history: &[Message]) -> Option<usize> {
         None
     }
+    /// Whether `build` derives its output solely from `history` without reading `state`.
+    fn history_only(&self) -> bool {
+        false
+    }
 }
 
 /// Everything, every time. The baseline to beat.
@@ -33,6 +37,10 @@ pub struct Conversational;
 impl ContextStrategy for Conversational {
     fn build(&self, _state: &State, history: &[Message]) -> Vec<Message> {
         history.to_vec()
+    }
+
+    fn history_only(&self) -> bool {
+        true
     }
 }
 
@@ -234,5 +242,9 @@ impl ContextStrategy for Folded {
 
     fn fold_budget(&self, _history: &[Message]) -> Option<usize> {
         Some(self.budget_tokens)
+    }
+
+    fn history_only(&self) -> bool {
+        true
     }
 }

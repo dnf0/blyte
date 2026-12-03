@@ -128,49 +128,24 @@ pub fn streaming_http_client() -> &'static ureq::Agent {
     static CLIENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
         let idle = std::time::Duration::from_secs(model_idle_timeout_secs());
-        let cap = std::time::Duration::from_secs(model_stream_cap_secs());
-        ureq::AgentBuilder::new()
-            .timeout_connect(std::time::Duration::from_secs(20))
-            .timeout_read(idle)
-            .timeout_write(idle)
-            .timeout(cap.saturating_add(std::time::Duration::from_secs(5)))
-            .build()
+        build_streaming_http_client(idle)
     })
 }
 
-/// Returns an HTTP client respecting an optional per-request `timeout`.
-/// When `timeout` is `Some(t)`, connect, read (idle) and whole-call limits each become `min(current, t)`.
-pub(crate) fn http_client_for(timeout: Option<std::time::Duration>) -> ureq::Agent {
-    match timeout {
-        None => http_client().clone(),
-        Some(t) => {
-            let (whole, read) = model_timeouts();
-            let connect = std::time::Duration::from_secs(20).min(t);
-            ureq::AgentBuilder::new()
-                .timeout_connect(connect)
-                .timeout_read(read.min(t))
-                .timeout(whole.min(t))
-                .build()
-        }
-    }
-}
+pub(crate) const DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Returns a streaming HTTP client respecting an optional per-request `timeout`.
-/// When `timeout` is `Some(t)`, connect and read (idle) limits each become `min(current, t)`.
-pub(crate) fn streaming_http_client_for(timeout: Option<std::time::Duration>) -> ureq::Agent {
+/// Applies an optional per-request timeout to a pooled `ureq::Request`, clamping to the configured
+/// whole-call timeout so the process-wide connection pool stays shared across turns.
+pub(crate) fn apply_request_timeout(
+    req: ureq::Request,
+    timeout: Option<std::time::Duration>,
+) -> ureq::Request {
     match timeout {
-        None => streaming_http_client().clone(),
         Some(t) => {
-            let connect = std::time::Duration::from_secs(20).min(t);
-            let idle = std::time::Duration::from_secs(model_idle_timeout_secs()).min(t);
-            let cap = std::time::Duration::from_secs(model_stream_cap_secs()).min(t);
-            ureq::AgentBuilder::new()
-                .timeout_connect(connect)
-                .timeout_read(idle)
-                .timeout_write(idle)
-                .timeout(cap.saturating_add(std::time::Duration::from_secs(5)))
-                .build()
+            let (whole, _) = model_timeouts();
+            req.timeout(whole.min(t))
         }
+        None => req,
     }
 }
 
@@ -622,6 +597,13 @@ pub trait Provider {
     /// Lists available models supported by this provider for the configured credentials.
     fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
         Ok(Vec::new())
+    }
+    /// Lists available models using a bounded request timeout for discovery probes.
+    fn list_models_with_timeout(
+        &self,
+        _timeout: std::time::Duration,
+    ) -> Result<Vec<ModelInfo>, ProviderError> {
+        self.list_models()
     }
     /// Timing of the most recent `complete` call on this provider, whether it succeeded or
     /// failed; `None` for a provider that does not stream or has made no call.

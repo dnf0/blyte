@@ -441,11 +441,13 @@ impl Provider for Ollama {
     /// Attaches Bearer authentication header when `api_key` is present.
     fn complete(&self, req: &Request) -> Result<Response, ProviderError> {
         let url = format!("{}/chat", self.api_root);
-        let agent = crate::http_client_for(req.timeout);
+        let agent = crate::http_client();
         let started = std::time::Instant::now();
-        let mut req_builder = agent.post(&url).set("content-type", "application/json");
+        let mut req_builder = crate::apply_request_timeout(
+            agent.post(&url).set("content-type", "application/json"),
+            req.timeout,
+        );
 
-        // Attach Authorization header if credentials are configured.
         if let Some(ref key) = self.api_key {
             req_builder = req_builder.set("Authorization", &format!("Bearer {key}"));
         }
@@ -480,11 +482,17 @@ impl Provider for Ollama {
     ///
     /// Attaches Bearer authentication header when `api_key` is present.
     fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        self.list_models_with_timeout(crate::DISCOVERY_TIMEOUT)
+    }
+
+    fn list_models_with_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<ModelInfo>, ProviderError> {
         let url = format!("{}/tags", self.api_root);
         let agent = crate::http_client();
-        let mut req_builder = agent.get(&url);
+        let mut req_builder = agent.get(&url).timeout(timeout);
 
-        // Attach Authorization header if credentials are configured.
         if let Some(ref key) = self.api_key {
             req_builder = req_builder.set("Authorization", &format!("Bearer {key}"));
         }
