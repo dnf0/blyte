@@ -1,3 +1,9 @@
+## v0.95.0 (2026-12-03)
+
+### Feat
+
+- **dashboard**: improve review card titles and expose model, gate attempts, and diffstat (#547)
+
 ## v0.94.0 (2026-12-03)
 
 ### Feat
