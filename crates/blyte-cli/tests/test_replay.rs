@@ -108,7 +108,7 @@ fn verified_run_with_summary_checks_and_verdict() {
     assert_eq!(run.id, "T1");
     assert_eq!(run.repo, "repo-a");
     assert!(!run.research);
-    assert_eq!(run.title, "Build replay data");
+    assert_eq!(run.title, "feat: x");
     assert_eq!(run.plan_file.as_deref(), Some("docs/plans/x.md"));
     assert_eq!(run.plan_task.as_deref(), Some("Task T1"));
     assert_eq!(run.started_at, started_at);
@@ -119,6 +119,8 @@ fn verified_run_with_summary_checks_and_verdict() {
         Some("the implementer's report")
     );
     assert_eq!(run.turns, 18);
+    assert_eq!(run.model.as_deref(), Some("m"));
+    assert_eq!(run.gate_attempts, Some(1));
     assert_eq!(run.cost_usd, Some(0.14));
     assert_eq!(run.commits.len(), 1);
     assert_eq!(run.group.as_deref(), Some("crates/blyte-cli"));
