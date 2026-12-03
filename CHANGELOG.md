@@ -1,3 +1,9 @@
+## v0.97.0 (2026-12-03)
+
+### Feat
+
+- **surface,clean**: fix bookkeeping, auto-clean completed worktrees, and simplify review/requests (#551)
+
 ## v0.96.0 (2026-12-03)
 
 ### Feat
