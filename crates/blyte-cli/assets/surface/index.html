@@ -4302,8 +4302,8 @@
     let openReportKey = null;
     let lastReportReaderKey = null;
     let reportReaderError = "";
-    const optimisticMarkReadKeys = new Map();
-    let markReadHeaderError = "";
+    const optimisticDecisionKeys = new Map();
+    let decisionHeaderError = "";
     const attachedReports = [];
     const pendingAttachments = [];
     const pendingPastes = new Map();
@@ -5013,7 +5013,7 @@
     }
 
     function isUndecided(run) {
-      if (optimisticMarkReadKeys.has(run.key)) return false;
+      if (optimisticDecisionKeys.has(run.key)) return false;
       return run.verdict === null && !(run.combined && run.card === "clean" && run.hold === null);
     }
 
@@ -5147,7 +5147,12 @@
         reportSessionSeen();
       }
       if (!pollingStopped) {
+        fetchRuns();
+        fetchRequests();
         refreshSurfacesInBackground();
+        if (shouldPollMcp()) {
+          fetchMcpServers();
+        }
       }
     }
 
@@ -10408,9 +10413,9 @@
         setQueueError("");
         liveRuns = data;
         if (!runsRefetchNeeded) {
-          for (const [k, status] of optimisticMarkReadKeys.entries()) {
+          for (const [k, status] of optimisticDecisionKeys.entries()) {
             if (status === "settled") {
-              optimisticMarkReadKeys.delete(k);
+              optimisticDecisionKeys.delete(k);
             }
           }
         }
@@ -10424,7 +10429,7 @@
             closeReport();
           }
         }
-        renderAll(true);
+        renderAll(false);
         updateWorkingState();
       } finally {
         runsFetchInFlight = false;
@@ -10572,13 +10577,13 @@
       }
     }
 
-    function clearMarkReadHeaderError() {
-      if (!markReadHeaderError) return;
+    function clearDecisionHeaderError() {
+      if (!decisionHeaderError) return;
       const el = typeof document !== "undefined" ? document.getElementById("header-error") : null;
-      if (el && el.textContent === markReadHeaderError) {
+      if (el && el.textContent === decisionHeaderError) {
         setHeaderError("");
       }
-      markReadHeaderError = "";
+      decisionHeaderError = "";
     }
 
     async function postDecision(runKey, action, note, shouldRefresh) {
@@ -10602,17 +10607,19 @@
         renderAll(true);
         return false;
       }
-      const isOptimisticMarkRead = action === "mark_read";
-      if (isOptimisticMarkRead) {
-        if (optimisticMarkReadKeys.get(runKey) === "pending") {
+      const isOptimisticDismiss = action === "mark_read" || action === "accept" || action === "redo";
+      const prevPendingNoteAction = pendingNoteAction.has(runKey) ? pendingNoteAction.get(runKey) : undefined;
+      const prevNoteDraft = noteDrafts.has(runKey) ? noteDrafts.get(runKey) : undefined;
+      if (isOptimisticDismiss) {
+        if (optimisticDecisionKeys.get(runKey) === "pending") {
           return false;
         }
-        optimisticMarkReadKeys.set(runKey, "pending");
+        optimisticDecisionKeys.set(runKey, "pending");
         pendingNoteAction.delete(runKey);
         noteDrafts.delete(runKey);
         noteErrors.delete(runKey);
         cardErrors.delete(runKey);
-        clearMarkReadHeaderError();
+        clearDecisionHeaderError();
         allGroups = computeGroups();
         if (focusedGroup !== null && !allGroups.includes(focusedGroup)) {
           focusedGroup = null;
@@ -10624,10 +10631,16 @@
         }
       }
       const failDecision = async (errMsg) => {
-        if (isOptimisticMarkRead) {
-          optimisticMarkReadKeys.delete(runKey);
+        if (isOptimisticDismiss) {
+          optimisticDecisionKeys.delete(runKey);
+          if (prevPendingNoteAction !== undefined) {
+            pendingNoteAction.set(runKey, prevPendingNoteAction);
+          }
+          if (prevNoteDraft !== undefined) {
+            noteDrafts.set(runKey, prevNoteDraft);
+          }
           allGroups = computeGroups();
-          markReadHeaderError = errMsg;
+          decisionHeaderError = errMsg;
           setHeaderError(errMsg);
         }
         cardErrors.set(runKey, errMsg);
@@ -10635,17 +10648,23 @@
           reportReaderError = errMsg;
         }
         renderAll(true);
-        if (isOptimisticMarkRead && shouldRefresh) {
+        if (isOptimisticDismiss && shouldRefresh) {
           await fetchRuns();
         }
         return false;
       };
       const url = "/api/runs/" + encodeURIComponent(run.id) + "/decision";
-      const res = await fetchWithRetry(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action, note: trimmedNote })
-      });
+      let res;
+      try {
+        res = await fetchWithRetry(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action, note: trimmedNote })
+        });
+      } catch (err) {
+        const msg = url + " failed: " + (err && err.message ? err.message : String(err));
+        return await failDecision(msg);
+      }
       if (!res.ok) {
         const errMsg = await parseErrorPayload(res, url);
         return await failDecision(errMsg);
@@ -10668,20 +10687,20 @@
       if (openReportKey === runKey) {
         reportReaderError = "";
       }
-      if (isOptimisticMarkRead) {
-        clearMarkReadHeaderError();
+      if (isOptimisticDismiss) {
+        clearDecisionHeaderError();
         const currentRun = findRunByKey(runKey);
         if (currentRun) {
-          currentRun.verdict = "accepted";
+          currentRun.verdict = action === "redo" ? "redone" : "accepted";
         }
         if (shouldRefresh) {
-          optimisticMarkReadKeys.set(runKey, "settled");
+          optimisticDecisionKeys.set(runKey, "settled");
           await fetchRuns();
           if (!runsFetchInFlight && !runsRefetchNeeded) {
-            optimisticMarkReadKeys.delete(runKey);
+            optimisticDecisionKeys.delete(runKey);
           }
         } else {
-          optimisticMarkReadKeys.delete(runKey);
+          optimisticDecisionKeys.delete(runKey);
         }
       } else if (shouldRefresh) {
         await fetchRuns();
@@ -11014,11 +11033,22 @@
         renderAll(true);
       });
 
+      let resizeRafPending = false;
       window.addEventListener("resize", () => {
-        resizeComposer();
-        if (openReportKey !== null) return;
-        if (mapTab === "system" && mapState && mapState.status === "ok") {
-          drawSystemEdges(mapState.data);
+        if (resizeRafPending) return;
+        const runResize = () => {
+          resizeRafPending = false;
+          resizeComposer();
+          if (openReportKey !== null) return;
+          if (mapTab === "system" && mapState && mapState.status === "ok") {
+            drawSystemEdges(mapState.data);
+          }
+        };
+        if (typeof requestAnimationFrame === "function") {
+          resizeRafPending = true;
+          requestAnimationFrame(runResize);
+        } else {
+          runResize();
         }
       });
 
@@ -11280,10 +11310,25 @@
       return mcpServers.some(s => isPlainObject(s) && s.status === "auth_in_progress");
     }
 
+    function pollRunsIfVisible() {
+      if (!isPageVisible()) return;
+      fetchRuns();
+    }
+
+    function pollRequestsIfVisible() {
+      if (!isPageVisible()) return;
+      fetchRequests();
+    }
+
+    function pollMcpServersIfVisible() {
+      if (!isPageVisible()) return;
+      fetchMcpServers();
+    }
+
     function syncMcpPolling() {
       if (shouldPollMcp()) {
         if (mcpPollTimer === null) {
-          mcpPollTimer = setInterval(fetchMcpServers, MCP_POLL_MS);
+          mcpPollTimer = setInterval(pollMcpServersIfVisible, MCP_POLL_MS);
         }
       } else if (mcpPollTimer !== null) {
         clearInterval(mcpPollTimer);
@@ -12716,11 +12761,11 @@
       pollingStopped = false;
       if (runsPollTimer === null) {
         fetchRuns();
-        runsPollTimer = setInterval(fetchRuns, RUNS_POLL_MS);
+        runsPollTimer = setInterval(pollRunsIfVisible, RUNS_POLL_MS);
       }
       if (requestsPollTimer === null) {
         fetchRequests();
-        requestsPollTimer = setInterval(fetchRequests, RUNS_POLL_MS);
+        requestsPollTimer = setInterval(pollRequestsIfVisible, RUNS_POLL_MS);
       }
       if (surfacesPollTimer === null) {
         refreshSurfacesInBackground();

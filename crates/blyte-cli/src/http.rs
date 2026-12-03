@@ -1,6 +1,7 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -8,6 +9,9 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_ATTACHMENT_BODY_BYTES: usize = crate::attachments::MAX_ATTACHMENT_BYTES;
 const ATTACHMENT_UPLOAD_PATH: &str = "/api/session/attachments";
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+const KEEP_ALIVE_MAX_REQUESTS: usize = 1000;
+const ACCEPT_POLL_TIMEOUT_MS: i32 = 100;
 
 #[derive(Debug, Clone)]
 pub struct Request {
@@ -75,7 +79,121 @@ impl Response {
     }
 }
 
+#[cfg(unix)]
+struct WakePipe {
+    read_fd: libc::c_int,
+    writer: Arc<WakeWriter>,
+}
+
+#[cfg(unix)]
+struct WakeWriter {
+    write_fd: libc::c_int,
+}
+
+#[cfg(unix)]
+impl WakePipe {
+    fn new() -> std::io::Result<Self> {
+        let mut fds = [0 as libc::c_int; 2];
+        let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        for fd in fds {
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+                let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+                if fd_flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+                }
+            }
+        }
+        Ok(Self {
+            read_fd: fds[0],
+            writer: Arc::new(WakeWriter { write_fd: fds[1] }),
+        })
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            let n = unsafe {
+                libc::read(
+                    self.read_fd,
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                )
+            };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for WakePipe {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.read_fd);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl WakeWriter {
+    fn wake(&self) {
+        let byte: u8 = 1;
+        unsafe {
+            let _ = libc::write(
+                self.write_fd,
+                (&byte as *const u8).cast::<libc::c_void>(),
+                1,
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for WakeWriter {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.write_fd);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct WakeWriter;
+
+#[cfg(not(unix))]
+impl WakeWriter {
+    fn wake(&self) {}
+}
+
 pub fn serve_until<F, S>(listener: TcpListener, should_stop: S, handler: F) -> std::io::Result<()>
+where
+    F: Fn(&Request) -> Response + Send + Sync + 'static,
+    S: Fn() -> bool,
+{
+    serve_until_with_timeouts(
+        listener,
+        should_stop,
+        handler,
+        READ_TIMEOUT,
+        KEEP_ALIVE_IDLE_TIMEOUT,
+    )
+}
+
+pub fn serve_until_with_timeouts<F, S>(
+    listener: TcpListener,
+    should_stop: S,
+    handler: F,
+    read_timeout: Duration,
+    keep_alive_idle_timeout: Duration,
+) -> std::io::Result<()>
 where
     F: Fn(&Request) -> Response + Send + Sync + 'static,
     S: Fn() -> bool,
@@ -83,56 +201,196 @@ where
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
     let handler = Arc::new(handler);
+    let stopping = Arc::new(AtomicBool::new(false));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let wake_pipe = WakePipe::new()?;
+        let listener_fd = listener.as_raw_fd();
+        let result = loop {
+            if should_stop() {
+                break Ok(());
+            }
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_nodelay(true);
+                        let handler = Arc::downgrade(&handler);
+                        let wake = Arc::clone(&wake_pipe.writer);
+                        let stopping = Arc::clone(&stopping);
+                        std::thread::spawn(move || {
+                            handle_connection(
+                                stream,
+                                port,
+                                &handler,
+                                &wake,
+                                &stopping,
+                                read_timeout,
+                                keep_alive_idle_timeout,
+                            );
+                        });
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        stopping.store(true, Ordering::Release);
+                        return Err(err);
+                    }
+                }
+            }
+            if should_stop() {
+                break Ok(());
+            }
+            let mut pfds = [
+                libc::pollfd {
+                    fd: listener_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake_pipe.read_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, ACCEPT_POLL_TIMEOUT_MS) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                break Err(err);
+            }
+            if pfds[1].revents & libc::POLLIN != 0 {
+                wake_pipe.drain();
+            }
+        };
+        stopping.store(true, Ordering::Release);
+        result
+    }
+
+    #[cfg(not(unix))]
+    {
+        let wake = Arc::new(WakeWriter);
+        let result = loop {
+            if should_stop() {
+                break Ok(());
+            }
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_nodelay(true);
+                    let handler = Arc::downgrade(&handler);
+                    let wake = Arc::clone(&wake);
+                    let stopping = Arc::clone(&stopping);
+                    std::thread::spawn(move || {
+                        handle_connection(
+                            stream,
+                            port,
+                            &handler,
+                            &wake,
+                            &stopping,
+                            read_timeout,
+                            keep_alive_idle_timeout,
+                        );
+                    });
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => break Err(err),
+            }
+        };
+        stopping.store(true, Ordering::Release);
+        result
+    }
+}
+
+fn is_shutdown_path(request: &Request) -> bool {
+    request.method == "POST"
+        && (request.path == "/api/reload" || request.path == "/api/session/stop")
+}
+
+fn handle_connection<F>(
+    mut stream: TcpStream,
+    port: u16,
+    handler: &Weak<F>,
+    wake: &WakeWriter,
+    stopping: &AtomicBool,
+    read_timeout: Duration,
+    keep_alive_idle_timeout: Duration,
+) where
+    F: Fn(&Request) -> Response,
+{
+    let mut pending = Vec::new();
+    let mut handled: usize = 0;
+
     loop {
-        if should_stop() {
-            return Ok(());
+        let idle_timeout = if handled == 0 {
+            read_timeout
+        } else {
+            keep_alive_idle_timeout
+        };
+        let _ = stream.set_read_timeout(Some(idle_timeout));
+
+        let parsed = match read_request(&mut stream, port, &mut pending, handled > 0, read_timeout)
+        {
+            Ok(Some(parsed)) => parsed,
+            Ok(None) => return,
+            Err(err_response) => {
+                let _ = write_response(&mut stream, err_response, false, keep_alive_idle_timeout);
+                return;
+            }
+        };
+
+        let Some(handler_arc) = handler.upgrade() else {
+            return;
+        };
+
+        handled += 1;
+        let shutdown_trigger = is_shutdown_path(&parsed.request);
+
+        let (response, panicked) =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handler_arc(&parsed.request)
+            })) {
+                Ok(resp) => (resp, false),
+                Err(_) => (Response::text(500, "internal error"), true),
+            };
+        drop(handler_arc);
+
+        let keep_alive = parsed.keep_alive
+            && !panicked
+            && !shutdown_trigger
+            && handled < KEEP_ALIVE_MAX_REQUESTS
+            && !stopping.load(Ordering::Acquire);
+
+        let wrote_ok = write_response(&mut stream, response, keep_alive, keep_alive_idle_timeout);
+        if shutdown_trigger {
+            wake.wake();
         }
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let _ = stream.set_nonblocking(false);
-                let handler = Arc::clone(&handler);
-                std::thread::spawn(move || {
-                    handle_connection(stream, port, handler.as_ref());
-                });
-            }
-            Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
+        if !keep_alive || !wrote_ok {
+            return;
         }
     }
 }
 
-fn handle_connection<F>(mut stream: TcpStream, port: u16, handler: &F)
-where
-    F: Fn(&Request) -> Response,
-{
-    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
-    let response = match read_request(&mut stream, port) {
-        Ok(Some(request)) => {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(&request))) {
-                Ok(resp) => resp,
-                Err(_) => Response::text(500, "internal error"),
-            }
-        }
-        Ok(None) => return,
-        Err(err_response) => err_response,
-    };
-    write_response(&mut stream, response);
+struct ParsedRequest {
+    request: Request,
+    keep_alive: bool,
 }
 
-struct RawHead {
-    head: Vec<u8>,
-    leftover: Vec<u8>,
-}
-
-fn read_request(stream: &mut TcpStream, port: u16) -> Result<Option<Request>, Response> {
-    let Some(RawHead {
-        head: head_bytes,
-        leftover,
-    }) = read_head(stream)?
-    else {
+fn read_request(
+    stream: &mut TcpStream,
+    port: u16,
+    pending: &mut Vec<u8>,
+    is_keep_alive_next: bool,
+    read_timeout: Duration,
+) -> Result<Option<ParsedRequest>, Response> {
+    let Some(head_bytes) = read_head(stream, pending, is_keep_alive_next, read_timeout)? else {
         return Ok(None);
     };
 
@@ -144,13 +402,15 @@ fn read_request(stream: &mut TcpStream, port: u16) -> Result<Option<Request>, Re
         .next()
         .ok_or_else(|| Response::text(400, "missing request line"))?;
 
-    let (method, target) = parse_request_line(request_line)?;
+    let (method, target, is_http_1_1) = parse_request_line(request_line)?;
     let (path, query) = parse_target(target)?;
 
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut host_values: Vec<&str> = Vec::new();
     let mut origin_values: Vec<&str> = Vec::new();
     let mut content_length_values: Vec<&str> = Vec::new();
+    let mut connection_close = false;
+    let mut connection_keep_alive = false;
 
     for line in lines {
         if line.contains('\r') || line.contains('\n') {
@@ -170,6 +430,15 @@ fn read_request(stream: &mut TcpStream, port: u16) -> Result<Option<Request>, Re
             origin_values.push(value);
         } else if name.eq_ignore_ascii_case("content-length") {
             content_length_values.push(value);
+        } else if name.eq_ignore_ascii_case("connection") {
+            for token in value.split(',') {
+                let token = token.trim();
+                if token.eq_ignore_ascii_case("close") {
+                    connection_close = true;
+                } else if token.eq_ignore_ascii_case("keep-alive") {
+                    connection_keep_alive = true;
+                }
+            }
         }
     }
 
@@ -217,43 +486,60 @@ fn read_request(stream: &mut TcpStream, port: u16) -> Result<Option<Request>, Re
         _ => return Err(Response::text(400, "duplicate Content-Length header")),
     };
 
-    let body = read_body(stream, &leftover, content_length)?;
+    let body = read_body(stream, pending, content_length)?;
+    let keep_alive = if is_http_1_1 {
+        !connection_close
+    } else {
+        connection_keep_alive && !connection_close
+    };
 
-    Ok(Some(Request {
-        method: method.to_string(),
-        path,
-        query,
-        headers,
-        body,
+    Ok(Some(ParsedRequest {
+        request: Request {
+            method: method.to_string(),
+            path,
+            query,
+            headers,
+            body,
+        },
+        keep_alive,
     }))
 }
 
-fn read_head(stream: &mut TcpStream) -> Result<Option<RawHead>, Response> {
-    let mut buf = Vec::new();
+fn read_head(
+    stream: &mut TcpStream,
+    pending: &mut Vec<u8>,
+    is_keep_alive_next: bool,
+    read_timeout: Duration,
+) -> Result<Option<Vec<u8>>, Response> {
     let mut tmp = [0u8; 4096];
+    let mut switched_timeout = !is_keep_alive_next;
     let head_end = loop {
-        if let Some(pos) = find_header_end(&buf) {
+        if let Some(pos) = find_header_end(pending) {
             if pos > MAX_HEADER_BYTES {
                 return Err(Response::text(400, "request headers exceed 16 KiB"));
             }
             break pos;
         }
-        if buf.len() >= MAX_HEADER_BYTES + 4 {
+        if pending.len() >= MAX_HEADER_BYTES + 4 {
             return Err(Response::text(400, "request headers exceed 16 KiB"));
+        }
+        if !switched_timeout && !pending.is_empty() {
+            let _ = stream.set_read_timeout(Some(read_timeout));
+            switched_timeout = true;
         }
         match stream.read(&mut tmp) {
             Ok(0) => {
-                if buf.is_empty() {
+                if pending.is_empty() {
                     return Ok(None);
                 }
                 return Err(Response::text(400, "incomplete HTTP request"));
             }
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Ok(n) => pending.extend_from_slice(&tmp[..n]),
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(err)
                 if err.kind() == ErrorKind::TimedOut || err.kind() == ErrorKind::WouldBlock =>
             {
-                if buf.is_empty() {
+                if pending.is_empty() {
                     return Ok(None);
                 }
                 return Err(Response::text(400, "timed out reading request headers"));
@@ -262,19 +548,20 @@ fn read_head(stream: &mut TcpStream) -> Result<Option<RawHead>, Response> {
         }
     };
 
-    let leftover = buf[head_end + 4..].to_vec();
-    buf.truncate(head_end);
-    Ok(Some(RawHead {
-        head: buf,
-        leftover,
-    }))
+    if !switched_timeout {
+        let _ = stream.set_read_timeout(Some(read_timeout));
+    }
+
+    let head = pending[..head_end].to_vec();
+    pending.drain(..head_end + 4);
+    Ok(Some(head))
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
-fn parse_request_line(line: &str) -> Result<(&str, &str), Response> {
+fn parse_request_line(line: &str) -> Result<(&str, &str, bool), Response> {
     if line.is_empty() || line.contains('\r') || line.contains('\n') {
         return Err(Response::text(400, "malformed request line"));
     }
@@ -294,8 +581,7 @@ fn parse_request_line(line: &str) -> Result<(&str, &str), Response> {
     if parts.next().is_some() {
         return Err(Response::text(400, "malformed request line"));
     }
-    let _ = version;
-    Ok((method, target))
+    Ok((method, target, version == "HTTP/1.1"))
 }
 
 fn parse_target(target: &str) -> Result<(String, Vec<(String, String)>), Response> {
@@ -457,17 +743,20 @@ fn parse_content_length(
 
 fn read_body(
     stream: &mut TcpStream,
-    leftover: &[u8],
+    pending: &mut Vec<u8>,
     content_length: usize,
 ) -> Result<Vec<u8>, Response> {
     if content_length == 0 {
         return Ok(Vec::new());
     }
-    if leftover.len() >= content_length {
-        return Ok(leftover[..content_length].to_vec());
+    if pending.len() >= content_length {
+        let body = pending[..content_length].to_vec();
+        pending.drain(..content_length);
+        return Ok(body);
     }
     let mut body = Vec::with_capacity(content_length);
-    body.extend_from_slice(leftover);
+    body.extend_from_slice(pending);
+    pending.clear();
     let mut tmp = [0u8; 8192];
     while body.len() < content_length {
         let want = (content_length - body.len()).min(tmp.len());
@@ -512,21 +801,41 @@ fn reason_phrase(status: u16) -> Option<&'static str> {
     }
 }
 
-fn write_response(stream: &mut TcpStream, response: Response) {
+fn write_response(
+    stream: &mut TcpStream,
+    response: Response,
+    keep_alive: bool,
+    keep_alive_idle_timeout: Duration,
+) -> bool {
     let response = match reason_phrase(response.status) {
         Some(_) => response,
         None => Response::text(500, "internal error"),
     };
     let reason = reason_phrase(response.status).unwrap_or("Internal Server Error");
-    let header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
-        response.status,
-        reason,
-        response.content_type,
-        response.body.len()
-    );
-    let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(&response.body);
-    let _ = stream.flush();
-    let _ = stream.shutdown(Shutdown::Write);
+    let header = if keep_alive {
+        format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: keep-alive\r\nKeep-Alive: timeout={}, max={}\r\nCache-Control: no-store\r\n\r\n",
+            response.status,
+            reason,
+            response.content_type,
+            response.body.len(),
+            keep_alive_idle_timeout.as_secs(),
+            KEEP_ALIVE_MAX_REQUESTS
+        )
+    } else {
+        format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+            response.status,
+            reason,
+            response.content_type,
+            response.body.len()
+        )
+    };
+    let ok = stream.write_all(header.as_bytes()).is_ok()
+        && stream.write_all(&response.body).is_ok()
+        && stream.flush().is_ok();
+    if !keep_alive {
+        let _ = stream.shutdown(Shutdown::Write);
+    }
+    ok
 }

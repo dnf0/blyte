@@ -134,6 +134,21 @@ pub fn check_landable(info: &PullRequestInfo, published_commit: &str) -> Result<
     Ok(())
 }
 
+pub const LAND_CHECK_WORKTREE_NAME: &str = "land-check";
+
+fn land_check_worktree_rel_path() -> PathBuf {
+    Path::new(".wt").join(LAND_CHECK_WORKTREE_NAME)
+}
+
+pub fn land_check_worktree_path(root: &Path) -> PathBuf {
+    root.join(land_check_worktree_rel_path())
+}
+
+pub fn land_check_lock_path(root: &Path) -> PathBuf {
+    root.join(".wt")
+        .join(format!("{LAND_CHECK_WORKTREE_NAME}.lock"))
+}
+
 fn land_worktree_rel_path(number: u64) -> PathBuf {
     Path::new(".wt").join(format!("land-{number}"))
 }
@@ -150,24 +165,66 @@ pub fn expand_check_command(command: &str, number: u64) -> String {
     command.replace("{pr}", &number.to_string())
 }
 
-pub fn run_land_check(
-    root: &Path,
-    command: &str,
-    number: u64,
-    commit: &str,
-) -> Result<CheckReport, String> {
-    let wt_rel = land_worktree_rel_path(number);
-    let wt_path = root.join(&wt_rel);
-    if wt_path.exists() || wt_path.symlink_metadata().is_ok() {
-        let display = wt_path.display();
+fn verify_commit_exists(root: &Path, commit: &str) -> Result<(), String> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--verify", &format!("{commit}^{{commit}}")])
+        .current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|e| format!("failed to run git rev-parse: {e}"))?;
+    if !out.status.success() {
+        let detail = output_detail(&out);
+        return Err(format!("unknown commit {commit}: {detail}"));
+    }
+    Ok(())
+}
+
+fn is_valid_git_worktree(wt_path: &Path) -> bool {
+    if !wt_path.join(".git").exists() {
+        return false;
+    }
+    Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(wt_path)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+}
+
+fn reset_reusable_worktree(wt_path: &Path, commit: &str) -> Result<(), String> {
+    let _ = Command::new("git")
+        .args(["cherry-pick", "--abort"])
+        .current_dir(wt_path)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output();
+    let checkout = Command::new("git")
+        .args(["checkout", "--force", "--detach", commit])
+        .current_dir(wt_path)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|e| format!("failed to run git checkout: {e}"))?;
+    if !checkout.status.success() {
         return Err(format!(
-            "{display} already exists: another landing check is running, or one was interrupted; remove it with git worktree remove --force {display}"
+            "git checkout --force --detach failed: {}",
+            output_detail(&checkout)
         ));
     }
+    let clean = Command::new("git")
+        .args(["clean", "-fd"])
+        .current_dir(wt_path)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|e| format!("failed to run git clean: {e}"))?;
+    if !clean.status.success() {
+        return Err(format!("git clean -fd failed: {}", output_detail(&clean)));
+    }
+    Ok(())
+}
 
+fn add_detached_worktree(root: &Path, wt_rel: &Path, commit: &str) -> Result<(), String> {
     let add_out = Command::new("git")
         .args(["worktree", "add", "--detach"])
-        .arg(&wt_rel)
+        .arg(wt_rel)
         .arg(commit)
         .current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -177,16 +234,78 @@ pub fn run_land_check(
         let detail = output_detail(&add_out);
         return Err(format!("git worktree add failed: {detail}"));
     }
+    Ok(())
+}
+
+fn prepare_reusable_land_worktree(
+    root: &Path,
+    wt_rel: &Path,
+    wt_path: &Path,
+    commit: &str,
+) -> Result<(), String> {
+    if wt_path.exists() || wt_path.symlink_metadata().is_ok() {
+        if !is_valid_git_worktree(wt_path) {
+            let display = wt_path.display();
+            return Err(format!(
+                "{display} already exists and is not a git worktree: remove it before running the landing check"
+            ));
+        }
+        if reset_reusable_worktree(wt_path, commit).is_ok() {
+            return Ok(());
+        }
+        let _ = remove_land_worktree(root, wt_rel, wt_path);
+        let _ = Command::new("git")
+            .args(["worktree", "prune"])
+            .current_dir(root)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output();
+    }
+    add_detached_worktree(root, wt_rel, commit)
+}
+
+pub fn run_land_check(
+    root: &Path,
+    command: &str,
+    number: u64,
+    commit: &str,
+) -> Result<CheckReport, String> {
+    verify_commit_exists(root, commit)?;
+
+    let lock_path = land_check_lock_path(root);
+    let reusable_lock = crate::clean::try_acquire_worktree_lock(&lock_path)?;
+
+    let (wt_rel, wt_path, ephemeral) = if reusable_lock.is_some() {
+        let rel = land_check_worktree_rel_path();
+        let path = root.join(&rel);
+        prepare_reusable_land_worktree(root, &rel, &path, commit)?;
+        (rel, path, false)
+    } else {
+        let rel = land_worktree_rel_path(number);
+        let path = root.join(&rel);
+        if path.exists() || path.symlink_metadata().is_ok() {
+            let display = path.display();
+            return Err(format!(
+                "{display} already exists: another landing check is running, or one was interrupted; remove it with git worktree remove --force {display}"
+            ));
+        }
+        add_detached_worktree(root, &rel, commit)?;
+        (rel, path, true)
+    };
 
     let expanded = expand_check_command(command, number);
     let output_log = land_check_log_path(root, number);
     let check_res = execute_check(&wt_path, &expanded, output_log);
-    let remove_res = remove_land_worktree(root, &wt_rel, &wt_path);
-    match (check_res, remove_res) {
-        (Ok(report), Ok(())) => Ok(report),
-        (Ok(_), Err(remove_err)) => Err(remove_err),
-        (Err(check_err), Ok(())) => Err(check_err),
-        (Err(check_err), Err(remove_err)) => Err(format!("{check_err}; {remove_err}")),
+    if ephemeral {
+        let remove_res = remove_land_worktree(root, &wt_rel, &wt_path);
+        match (check_res, remove_res) {
+            (Ok(report), Ok(())) => Ok(report),
+            (Ok(_), Err(remove_err)) => Err(remove_err),
+            (Err(check_err), Ok(())) => Err(check_err),
+            (Err(check_err), Err(remove_err)) => Err(format!("{check_err}; {remove_err}")),
+        }
+    } else {
+        drop(reusable_lock);
+        check_res
     }
 }
 
@@ -195,6 +314,19 @@ fn execute_check(
     expanded: &str,
     output_log: PathBuf,
 ) -> Result<CheckReport, String> {
+    blyte_agent::gate_slots::enable();
+    let _slot_guard = if blyte_agent::gate_slots::nested() {
+        None
+    } else {
+        let (guard, _waited) = blyte_agent::gate_slots::acquire(
+            blyte_agent::gate_slots::slots(),
+            &blyte_agent::gate_slots::slot_dir(),
+            std::time::Duration::from_millis(200),
+        )
+        .map_err(|e| format!("could not acquire a gate slot for the land check: {e}"))?;
+        Some(guard)
+    };
+
     let (mut reader, writer) =
         std::io::pipe().map_err(|e| format!("could not run the land check: {e}"))?;
     let writer_err = writer
@@ -209,6 +341,7 @@ fn execute_check(
         .stdout(Stdio::from(writer))
         .stderr(Stdio::from(writer_err));
     blyte_agent::shell::scrub_harness(&mut command);
+    command.env(blyte_agent::gate_slots::IN_GATE_ENV, "1");
     let mut child = command
         .spawn()
         .map_err(|e| format!("could not run the land check: {e}"))?;

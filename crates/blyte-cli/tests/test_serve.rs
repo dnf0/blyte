@@ -4252,10 +4252,18 @@ fn registry_doing_tracks_running_turn_first_line_and_returns_to_idle() {
         }
     }
 
-    assert_eq!(
-        read_registry_entry(&reg_dir, &surface_id).doing,
-        "investigate flaky parser"
-    );
+    let working_deadline = Instant::now() + WAIT;
+    loop {
+        if read_registry_entry(&reg_dir, &surface_id).doing == "investigate flaky parser" {
+            break;
+        }
+        assert!(
+            Instant::now() < working_deadline,
+            "timed out waiting for registry doing to update to working prompt, got {:?}",
+            read_registry_entry(&reg_dir, &surface_id).doing
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     {
         let (lock, cv) = &*release;
@@ -4285,7 +4293,18 @@ fn registry_doing_tracks_running_turn_first_line_and_returns_to_idle() {
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    assert_eq!(read_registry_entry(&reg_dir, &surface_id).doing, "idle");
+    let idle_deadline = Instant::now() + WAIT;
+    loop {
+        if read_registry_entry(&reg_dir, &surface_id).doing == "idle" {
+            break;
+        }
+        assert!(
+            Instant::now() < idle_deadline,
+            "timed out waiting for registry doing to return to idle, got {:?}",
+            read_registry_entry(&reg_dir, &surface_id).doing
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     running.stop.store(true, Ordering::Relaxed);
     assert_eq!(running.handle.join().unwrap(), 0);

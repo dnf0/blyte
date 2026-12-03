@@ -1,19 +1,23 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{BufRead, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::serve::TOKEN_HEADER;
 use crate::session::{Entry, EntryBody};
-use crate::surface_dir::{is_running, list_records_for_root};
+use crate::surface_dir::{list_records_for_root, pid_exists, Liveness};
 use crate::surface_registry::{
-    find_by_name, first_line, live_entries, report_unreadable, RegistryEntry, SurfaceState,
-    UnreadableRecord,
+    find_by_name, first_line, read_entries, remove_entry, report_unreadable, RegistryEntries,
+    RegistryEntry, SurfaceState, UnreadableRecord,
 };
 
 const OPEN_CODE_TIMEOUT: Duration = Duration::from_secs(5);
+const PEER_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_HEALTH_RESPONSE_BYTES: usize = 16 * 1024;
+const ENTRIES_SUMMARY_CACHE_MAX: usize = 2048;
 const RELOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 const RELOAD_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -21,6 +25,244 @@ const STOP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_OPEN_CODE_RESPONSE_BYTES: usize = 64 * 1024;
 const RUNS_WINDOW_DAYS: u64 = 14;
 const PICKER_MAX_STOPPED: usize = 5;
+
+type EntriesSummary = (Option<u64>, Option<String>);
+type EntriesSummaryResult = Result<EntriesSummary, String>;
+
+#[derive(Clone)]
+struct CachedEntriesSummary {
+    mtime: SystemTime,
+    len: u64,
+    summary: EntriesSummary,
+}
+
+fn entries_summary_cache() -> &'static Mutex<HashMap<PathBuf, CachedEntriesSummary>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedEntriesSummary>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn entries_summary_read_counts() -> &'static Mutex<HashMap<PathBuf, usize>> {
+    static COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+    COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn normalized_summary_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(test)]
+fn record_entries_summary_read(path: &Path) {
+    let key = normalized_summary_path(path);
+    let mut counts = entries_summary_read_counts()
+        .lock()
+        .expect("entries summary read counts lock poisoned");
+    *counts.entry(key).or_insert(0) += 1;
+}
+
+#[cfg(test)]
+fn entries_summary_read_count_for(path: &Path) -> usize {
+    let key = normalized_summary_path(path);
+    entries_summary_read_counts()
+        .lock()
+        .expect("entries summary read counts lock poisoned")
+        .get(&key)
+        .copied()
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PeerEndpoint {
+    pid: u32,
+    port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PeerHealth {
+    Alive(String),
+    NotRunning,
+    Unknown,
+}
+
+fn probe_peer_health(port: u16, timeout: Duration) -> PeerHealth {
+    let deadline = Instant::now() + timeout;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
+        Ok(s) => s,
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => return PeerHealth::NotRunning,
+        Err(_) => return PeerHealth::Unknown,
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() || stream.set_write_timeout(Some(remaining)).is_err() {
+        return PeerHealth::Unknown;
+    }
+    let req =
+        format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return PeerHealth::Unknown;
+    }
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 2048];
+    loop {
+        if raw.len() >= MAX_HEALTH_RESPONSE_BYTES {
+            return PeerHealth::NotRunning;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || stream.set_read_timeout(Some(remaining)).is_err() {
+            return PeerHealth::Unknown;
+        }
+        let max_read = (MAX_HEALTH_RESPONSE_BYTES - raw.len()).min(chunk.len());
+        match stream.read(&mut chunk[..max_read]) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return PeerHealth::Unknown,
+        }
+    }
+    let Ok(text) = std::str::from_utf8(&raw) else {
+        return PeerHealth::NotRunning;
+    };
+    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+        return PeerHealth::NotRunning;
+    };
+    let status_line = head.lines().next().unwrap_or("");
+    if !(status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200")) {
+        return PeerHealth::NotRunning;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return PeerHealth::NotRunning;
+    };
+    match val.get("surface_id").and_then(|v| v.as_str()) {
+        Some(surface_id) => PeerHealth::Alive(surface_id.to_string()),
+        None => PeerHealth::NotRunning,
+    }
+}
+
+fn peer_liveness(health: &PeerHealth, expected_id: &str) -> Liveness {
+    match health {
+        PeerHealth::Alive(actual_id) if actual_id == expected_id => Liveness::Running,
+        PeerHealth::Alive(_) | PeerHealth::NotRunning => Liveness::NotRunning,
+        PeerHealth::Unknown => Liveness::Unknown,
+    }
+}
+
+fn probe_peers_concurrently_with<F>(
+    peers: &[(u32, u16, &str)],
+    self_id: Option<&str>,
+    timeout: Duration,
+    probe_fn: F,
+) -> HashMap<PeerEndpoint, PeerHealth>
+where
+    F: Fn(u16, Duration) -> PeerHealth + Sync,
+{
+    let my_pid = std::process::id();
+    let mut results: HashMap<PeerEndpoint, PeerHealth> = HashMap::with_capacity(peers.len());
+    let mut seen: HashSet<PeerEndpoint> = HashSet::with_capacity(peers.len());
+    let mut to_probe: Vec<PeerEndpoint> = Vec::new();
+
+    if let Some(current_id) = self_id {
+        for &(pid, port, id) in peers {
+            if id == current_id && pid == my_pid && port != 0 {
+                let endpoint = PeerEndpoint { pid, port };
+                seen.insert(endpoint);
+                results.insert(endpoint, PeerHealth::Alive(current_id.to_string()));
+            }
+        }
+    }
+
+    for &(pid, port, _id) in peers {
+        let endpoint = PeerEndpoint { pid, port };
+        if !seen.insert(endpoint) {
+            continue;
+        }
+        if port == 0 || !pid_exists(pid) {
+            results.insert(endpoint, PeerHealth::NotRunning);
+            continue;
+        }
+        to_probe.push(endpoint);
+    }
+
+    if to_probe.len() == 1 {
+        let endpoint = to_probe[0];
+        results.insert(endpoint, probe_fn(endpoint.port, timeout));
+        return results;
+    }
+
+    if !to_probe.is_empty() {
+        let probe_ref = &probe_fn;
+        let probed: Vec<(PeerEndpoint, PeerHealth)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = to_probe
+                .into_iter()
+                .map(|endpoint| {
+                    let handle = scope.spawn(move || probe_ref(endpoint.port, timeout));
+                    (endpoint, handle)
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|(endpoint, handle)| {
+                    let health = handle.join().unwrap_or(PeerHealth::Unknown);
+                    (endpoint, health)
+                })
+                .collect()
+        });
+        for (endpoint, health) in probed {
+            results.insert(endpoint, health);
+        }
+    }
+
+    results
+}
+
+fn probe_peers_concurrently(
+    peers: &[(u32, u16, &str)],
+    self_id: Option<&str>,
+    timeout: Duration,
+) -> HashMap<PeerEndpoint, PeerHealth> {
+    probe_peers_concurrently_with(peers, self_id, timeout, probe_peer_health)
+}
+
+fn live_entries_parallel_with<F>(
+    dir: &Path,
+    self_id: Option<&str>,
+    probe_fn: F,
+) -> Result<RegistryEntries, String>
+where
+    F: Fn(u16, Duration) -> PeerHealth + Sync,
+{
+    let read = read_entries(dir)?;
+    let peers: Vec<(u32, u16, &str)> = read
+        .entries
+        .iter()
+        .map(|entry| (entry.pid, entry.port, entry.id.as_str()))
+        .collect();
+    let probed = probe_peers_concurrently_with(&peers, self_id, PEER_PROBE_TIMEOUT, probe_fn);
+
+    let mut live = Vec::with_capacity(read.entries.len());
+    for entry in read.entries {
+        let endpoint = PeerEndpoint {
+            pid: entry.pid,
+            port: entry.port,
+        };
+        let liveness = probed
+            .get(&endpoint)
+            .map(|health| peer_liveness(health, &entry.id))
+            .unwrap_or(Liveness::Unknown);
+        match liveness {
+            Liveness::Running | Liveness::Unknown => live.push(entry),
+            Liveness::NotRunning => remove_entry(dir, &entry.id)?,
+        }
+    }
+    Ok(RegistryEntries {
+        entries: live,
+        unreadable: read.unreadable,
+    })
+}
+
+fn live_entries_parallel(dir: &Path, self_id: Option<&str>) -> Result<RegistryEntries, String> {
+    live_entries_parallel_with(dir, self_id, probe_peer_health)
+}
 
 /// A stopped surface belonging to a folder.
 ///
@@ -42,7 +284,9 @@ pub struct StoppedListing {
     pub unreadable: Vec<UnreadableRecord>,
 }
 
-fn scan_entries_summary(path: &Path) -> Result<(Option<u64>, Option<String>), String> {
+fn scan_entries_summary_uncached(path: &Path) -> EntriesSummaryResult {
+    #[cfg(test)]
+    record_entries_summary_read(path);
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((None, None)),
@@ -93,12 +337,89 @@ fn scan_entries_summary(path: &Path) -> Result<(Option<u64>, Option<String>), St
     Ok((last_ts, last_message))
 }
 
+fn scan_entries_summary(path: &Path) -> EntriesSummaryResult {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if let Ok(mut cache) = entries_summary_cache().lock() {
+                cache.remove(path);
+            }
+            return Ok((None, None));
+        }
+        Err(e) => {
+            if let Ok(mut cache) = entries_summary_cache().lock() {
+                cache.remove(path);
+            }
+            return Err(e.to_string());
+        }
+    };
+
+    let stamp = meta.modified().ok().map(|mtime| (mtime, meta.len()));
+    if let Some((mtime, len)) = stamp {
+        if let Ok(cache) = entries_summary_cache().lock() {
+            if let Some(cached) = cache.get(path) {
+                if cached.mtime == mtime && cached.len == len {
+                    return Ok(cached.summary.clone());
+                }
+            }
+        }
+    }
+
+    let result = scan_entries_summary_uncached(path);
+    match &result {
+        Ok(summary) => {
+            if let Some((mtime, len)) = stamp {
+                if let Ok(mut cache) = entries_summary_cache().lock() {
+                    if cache.len() >= ENTRIES_SUMMARY_CACHE_MAX && !cache.contains_key(path) {
+                        cache.clear();
+                    }
+                    cache.insert(
+                        path.to_path_buf(),
+                        CachedEntriesSummary {
+                            mtime,
+                            len,
+                            summary: summary.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        Err(_) => {
+            if let Ok(mut cache) = entries_summary_cache().lock() {
+                cache.remove(path);
+            }
+        }
+    }
+    result
+}
+
 fn stopped_surfaces_for_root(root: &Path, state_dir: &Path) -> Result<StoppedListing, String> {
     let listing = list_records_for_root(root, Some(state_dir))?;
+    let peers: Vec<(u32, u16, &str)> = listing
+        .records
+        .iter()
+        .map(|located| {
+            (
+                located.record.pid,
+                located.record.port,
+                located.record.id.as_str(),
+            )
+        })
+        .collect();
+    let probed = probe_peers_concurrently(&peers, None, PEER_PROBE_TIMEOUT);
+
     let mut surfaces = Vec::new();
     let mut unreadable = listing.unreadable;
     for located in listing.records {
-        if is_running(&located.record) {
+        let endpoint = PeerEndpoint {
+            pid: located.record.pid,
+            port: located.record.port,
+        };
+        let liveness = probed
+            .get(&endpoint)
+            .map(|health| peer_liveness(health, &located.record.id))
+            .unwrap_or(Liveness::Unknown);
+        if matches!(liveness, Liveness::Running | Liveness::Unknown) {
             continue;
         }
         let entries_path = located.dir.join("entries.jsonl");
@@ -372,7 +693,7 @@ pub fn format_surfaces_table(entries: &[RegistryEntry], current_id: Option<&str>
 }
 
 pub fn run_surfaces(dir: &Path, json: bool, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    let listing = match live_entries(dir) {
+    let listing = match live_entries_parallel(dir, None) {
         Ok(listing) => listing,
         Err(e) => {
             let _ = writeln!(err, "blyte: {e}");
@@ -572,7 +893,7 @@ pub fn surfaces_payload(
     current_id: &str,
     stopped: &[StoppedSurface],
 ) -> Result<serde_json::Value, String> {
-    let listing = live_entries(registry_dir)?;
+    let listing = live_entries_parallel(registry_dir, Some(current_id))?;
     let mut entries = listing.entries;
     entries.sort_by(|a, b| {
         a.name
@@ -850,7 +1171,7 @@ fn select_surface_targets(
     all: bool,
     err: &mut dyn Write,
 ) -> Result<Vec<RegistryEntry>, String> {
-    let listing = live_entries(dir)?;
+    let listing = live_entries_parallel(dir, None)?;
     report_unreadable(&listing.unreadable, err);
     let mut entries = listing.entries;
     entries.sort_by(|a, b| {
@@ -1199,7 +1520,7 @@ fn running_surfaces_listing_for_folder(
     folder: &Path,
 ) -> Result<(Vec<RegistryEntry>, Vec<UnreadableRecord>), String> {
     let root = crate::serve::resolve_folder(folder)?;
-    let listing = live_entries(dir)?;
+    let listing = live_entries_parallel(dir, None)?;
     let mut matches: Vec<RegistryEntry> = listing
         .entries
         .into_iter()
@@ -1421,11 +1742,20 @@ pub fn pick_launch_action(
 
 #[cfg(test)]
 mod tests {
-    use super::{count_running_runs_at, wait_for_surface_stopped};
+    use super::{
+        count_running_runs_at, entries_summary_cache, entries_summary_read_count_for,
+        live_entries_parallel_with, probe_peers_concurrently, probe_peers_concurrently_with,
+        scan_entries_summary, stopped_surfaces, surfaces_payload, wait_for_surface_stopped,
+        PeerEndpoint, PeerHealth,
+    };
+    use crate::surface_dir::{write_record_in, SurfaceRecord};
     use crate::surface_registry::{entry_path, write_entry, RegistryEntry, SurfaceState};
     use crate::surface_version::SurfaceRuntimeInfo;
+    use std::io::Write;
     use std::net::TcpListener;
     use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::{Duration, Instant, UNIX_EPOCH};
 
     fn unused_port() -> u16 {
@@ -1557,5 +1887,385 @@ mod tests {
         wait_for_surface_stopped(&reg_dir, &entry, Duration::from_secs(2))
             .expect("dead pid with closed port should clean up stale registry entry");
         assert!(!reg_path.exists());
+    }
+
+    struct SilentPeer {
+        port: u16,
+        accepted: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl SilentPeer {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind silent peer");
+            let port = listener.local_addr().expect("addr").port();
+            listener.set_nonblocking(true).expect("nonblocking");
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let accepted_t = Arc::clone(&accepted);
+            let stop_t = Arc::clone(&stop);
+            let join = std::thread::spawn(move || {
+                let mut held = Vec::new();
+                while !stop_t.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            accepted_t.fetch_add(1, Ordering::Relaxed);
+                            held.push(stream);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                port,
+                accepted,
+                stop,
+                join: Some(join),
+            }
+        }
+
+        fn accepted_count(&self) -> usize {
+            self.accepted.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Drop for SilentPeer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    #[test]
+    fn stopped_surface_summary_cache_hits_unchanged_and_invalidates_on_change() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("project");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&root).expect("mkdir root");
+        std::fs::create_dir_all(&state_dir).expect("mkdir state");
+        let init = std::process::Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(&root)
+            .output()
+            .expect("git init");
+        assert!(init.status.success());
+
+        let surface_id = "s00000000000000c1";
+        let surface_dir = crate::surface_dir::surface_dir(&root, surface_id);
+        std::fs::create_dir_all(&surface_dir).expect("mkdir surface dir");
+
+        let record = SurfaceRecord {
+            id: surface_id.to_string(),
+            name: "cached-surface".to_string(),
+            pid: 999_999_999,
+            port: unused_port(),
+            session_id: "sess-1".to_string(),
+            started_at: 1_700_000_000,
+        };
+        write_record_in(&surface_dir, &record).expect("write record");
+
+        let entries_path = surface_dir.join("entries.jsonl");
+        let entry1 = crate::session::Entry {
+            seq: 1,
+            ts: 1_700_000_010,
+            body: crate::session::EntryBody::UserMessage {
+                text: "first prompt".to_string(),
+                reports: Vec::new(),
+                queued: false,
+                attachments: Vec::new(),
+                pastes: Vec::new(),
+            },
+        };
+        let line1 = serde_json::to_string(&entry1).expect("serialize entry1");
+        std::fs::write(&entries_path, format!("{line1}\n")).expect("write entries");
+
+        let before_first = entries_summary_read_count_for(&entries_path);
+        assert_eq!(before_first, 0);
+        let first = stopped_surfaces(&root, &state_dir).expect("first stopped");
+        let after_first = entries_summary_read_count_for(&entries_path);
+        assert_eq!(first.surfaces.len(), 1);
+        assert_eq!(first.surfaces[0].last_used, 1_700_000_010);
+        assert_eq!(
+            first.surfaces[0].last_message.as_deref(),
+            Some("first prompt")
+        );
+        assert_eq!(after_first, 1);
+
+        let second = stopped_surfaces(&root, &state_dir).expect("second stopped");
+        let after_second = entries_summary_read_count_for(&entries_path);
+        assert_eq!(second.surfaces.len(), 1);
+        assert_eq!(second.surfaces[0].last_used, 1_700_000_010);
+        assert_eq!(
+            second.surfaces[0].last_message.as_deref(),
+            Some("first prompt")
+        );
+        assert_eq!(after_second, 1);
+
+        let entry2 = crate::session::Entry {
+            seq: 2,
+            ts: 1_700_000_099,
+            body: crate::session::EntryBody::UserMessage {
+                text: "second prompt after growth".to_string(),
+                reports: Vec::new(),
+                queued: false,
+                attachments: Vec::new(),
+                pastes: Vec::new(),
+            },
+        };
+        let line2 = serde_json::to_string(&entry2).expect("serialize entry2");
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&entries_path)
+            .expect("open append");
+        writeln!(f, "{line2}").expect("append line2");
+        f.flush().expect("flush");
+        drop(f);
+
+        let third = stopped_surfaces(&root, &state_dir).expect("third stopped");
+        let after_third = entries_summary_read_count_for(&entries_path);
+        assert_eq!(third.surfaces.len(), 1);
+        assert_eq!(third.surfaces[0].last_used, 1_700_000_099);
+        assert_eq!(
+            third.surfaces[0].last_message.as_deref(),
+            Some("second prompt after growth")
+        );
+        assert_eq!(after_third, 2);
+
+        let fourth = stopped_surfaces(&root, &state_dir).expect("fourth stopped");
+        let after_fourth = entries_summary_read_count_for(&entries_path);
+        assert_eq!(fourth.surfaces.len(), 1);
+        assert_eq!(fourth.surfaces[0].last_used, 1_700_000_099);
+        assert_eq!(after_fourth, 2);
+    }
+
+    #[test]
+    fn scan_entries_summary_does_not_cache_errors_and_evicts_on_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let entries_path = tmp.path().join("entries.jsonl");
+        let entry = crate::session::Entry {
+            seq: 1,
+            ts: 1_700_000_123,
+            body: crate::session::EntryBody::UserMessage {
+                text: "recovered prompt".to_string(),
+                reports: Vec::new(),
+                queued: false,
+                attachments: Vec::new(),
+                pastes: Vec::new(),
+            },
+        };
+        let line = serde_json::to_string(&entry).expect("serialize entry");
+        std::fs::write(&entries_path, format!("{line}\n")).expect("write entries");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let orig_meta = std::fs::metadata(&entries_path).expect("meta");
+            std::fs::set_permissions(&entries_path, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000");
+            if std::fs::read(&entries_path).is_err() {
+                let err = scan_entries_summary(&entries_path)
+                    .expect_err("unreadable entries.jsonl should return Err");
+                assert!(!err.is_empty());
+                assert!(!entries_summary_cache()
+                    .lock()
+                    .expect("cache lock")
+                    .contains_key(&entries_path));
+                std::fs::set_permissions(&entries_path, std::fs::Permissions::from_mode(0o644))
+                    .expect("chmod 644");
+                let restored_meta = std::fs::metadata(&entries_path).expect("restored meta");
+                assert_eq!(restored_meta.len(), orig_meta.len());
+                assert_eq!(
+                    restored_meta.modified().expect("restored mtime"),
+                    orig_meta.modified().expect("orig mtime")
+                );
+                let recovered = scan_entries_summary(&entries_path)
+                    .expect("chmod back to 644 should succeed without rewriting file");
+                assert_eq!(
+                    recovered,
+                    (Some(1_700_000_123), Some("recovered prompt".to_string()))
+                );
+            } else {
+                std::fs::set_permissions(&entries_path, std::fs::Permissions::from_mode(0o644))
+                    .expect("restore perms");
+            }
+        }
+
+        let cached_ok = scan_entries_summary(&entries_path).expect("cached ok");
+        assert_eq!(
+            cached_ok,
+            (Some(1_700_000_123), Some("recovered prompt".to_string()))
+        );
+        assert!(entries_summary_cache()
+            .lock()
+            .expect("cache lock")
+            .contains_key(&entries_path));
+
+        std::fs::remove_file(&entries_path).expect("remove file");
+        std::fs::create_dir(&entries_path).expect("create dir at entries path");
+        assert!(scan_entries_summary(&entries_path).is_err());
+        assert!(!entries_summary_cache()
+            .lock()
+            .expect("cache lock")
+            .contains_key(&entries_path));
+    }
+
+    #[test]
+    fn panicking_peer_probe_preserves_endpoint_as_unknown_and_keeps_registry_entry() {
+        let pid = std::process::id();
+        let panic_port = unused_port();
+        let ok_port = unused_port();
+        let panic_ep = PeerEndpoint {
+            pid,
+            port: panic_port,
+        };
+        let ok_ep = PeerEndpoint { pid, port: ok_port };
+
+        let peers = [
+            (pid, panic_port, "s00000000000000e1"),
+            (pid, ok_port, "s00000000000000e2"),
+        ];
+        let probed =
+            probe_peers_concurrently_with(&peers, None, Duration::from_millis(50), |port, _| {
+                if port == panic_port {
+                    panic!("simulated peer probe panic");
+                }
+                PeerHealth::Alive("s00000000000000e2".to_string())
+            });
+        assert_eq!(probed.get(&panic_ep), Some(&PeerHealth::Unknown));
+        assert_eq!(
+            probed.get(&ok_ep),
+            Some(&PeerHealth::Alive("s00000000000000e2".to_string()))
+        );
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let reg_dir = tmp.path().join("registry");
+        std::fs::create_dir_all(&reg_dir).expect("mkdir reg");
+        let panic_id = "s00000000000000e1";
+        let ok_id = "s00000000000000e2";
+        write_entry(
+            &reg_dir,
+            &test_entry(tmp.path(), panic_id, "panicking-peer", pid, panic_port),
+        )
+        .expect("write panic entry");
+        write_entry(
+            &reg_dir,
+            &test_entry(tmp.path(), ok_id, "healthy-peer", pid, ok_port),
+        )
+        .expect("write ok entry");
+
+        let live = live_entries_parallel_with(&reg_dir, None, |port, _| {
+            if port == panic_port {
+                panic!("simulated peer probe panic");
+            }
+            PeerHealth::Alive(ok_id.to_string())
+        })
+        .expect("live_entries_parallel_with");
+
+        let live_ids: Vec<&str> = live.entries.iter().map(|e| e.id.as_str()).collect();
+        assert!(live_ids.contains(&panic_id));
+        assert!(live_ids.contains(&ok_id));
+        assert!(entry_path(&reg_dir, panic_id).exists());
+        assert!(entry_path(&reg_dir, ok_id).exists());
+    }
+
+    #[test]
+    fn concurrent_peer_probes_deduplicate_skip_self_and_run_in_parallel() {
+        let self_peer = SilentPeer::start();
+        let unresponsive: Vec<SilentPeer> = (0..5).map(|_| SilentPeer::start()).collect();
+        let pid = std::process::id();
+
+        let mut peers: Vec<(u32, u16, &str)> = vec![
+            (pid, self_peer.port, "self-surface"),
+            (pid, self_peer.port, "self-surface"),
+        ];
+        let ids: Vec<String> = (0..unresponsive.len())
+            .map(|i| format!("peer-{i}"))
+            .collect();
+        for (peer, id) in unresponsive.iter().zip(&ids) {
+            peers.push((pid, peer.port, id.as_str()));
+            peers.push((pid, peer.port, id.as_str()));
+            peers.push((pid, peer.port, id.as_str()));
+        }
+
+        let timeout = Duration::from_millis(200);
+        let started = Instant::now();
+        let results = probe_peers_concurrently(&peers, Some("self-surface"), timeout);
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            results.get(&PeerEndpoint {
+                pid,
+                port: self_peer.port,
+            }),
+            Some(&PeerHealth::Alive("self-surface".to_string()))
+        );
+        assert_eq!(self_peer.accepted_count(), 0);
+
+        for peer in &unresponsive {
+            assert_eq!(
+                results.get(&PeerEndpoint {
+                    pid,
+                    port: peer.port,
+                }),
+                Some(&PeerHealth::Unknown)
+            );
+            assert_eq!(peer.accepted_count(), 1);
+        }
+
+        assert!(
+            elapsed < Duration::from_millis(750),
+            "expected parallel probes (~200ms) instead of serial (~1000ms+), took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn surfaces_payload_probes_unresponsive_peers_concurrently_without_probing_self() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let reg_dir = tmp.path().join("registry");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&reg_dir).expect("mkdir reg");
+        std::fs::create_dir_all(&state_dir).expect("mkdir state");
+
+        let self_id = "s00000000000000d0";
+        let self_peer = SilentPeer::start();
+        let unresponsive: Vec<SilentPeer> = (0..5).map(|_| SilentPeer::start()).collect();
+        let pid = std::process::id();
+
+        write_entry(
+            &reg_dir,
+            &test_entry(tmp.path(), self_id, "self-surface", pid, self_peer.port),
+        )
+        .expect("write self");
+        for (idx, peer) in unresponsive.iter().enumerate() {
+            let id = format!("s00000000000000d{}", idx + 1);
+            let name = format!("silent-{idx}");
+            write_entry(
+                &reg_dir,
+                &test_entry(tmp.path(), &id, &name, pid, peer.port),
+            )
+            .expect("write peer");
+        }
+
+        let started = Instant::now();
+        let payload =
+            surfaces_payload(&reg_dir, &state_dir, self_id, &[]).expect("surfaces_payload");
+        let elapsed = started.elapsed();
+
+        let surfaces = payload["surfaces"].as_array().expect("surfaces array");
+        assert_eq!(surfaces.len(), 6);
+        assert_eq!(self_peer.accepted_count(), 0);
+        for peer in &unresponsive {
+            assert_eq!(peer.accepted_count(), 1);
+        }
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "expected concurrent payload probes (~250ms) instead of serial (~1250ms+), took {elapsed:?}"
+        );
     }
 }

@@ -294,3 +294,196 @@ fn test_review_accepted_removes_another_merged_run_in_background() {
         ".wt/R1 should still exist since it is not merged"
     );
 }
+
+#[test]
+fn test_spawn_background_clean_debounce_suppresses_rapid_duplicate_spawns_while_explicit_clean_runs(
+) {
+    let repo = setup_repo_with_runs(&["M1"], &["R1"]);
+    let root = repo.path();
+
+    assert!(blyte_cli::clean::try_claim_background_clean_slot(root, 1_000).unwrap());
+    assert!(!blyte_cli::clean::try_claim_background_clean_slot(root, 1_010).unwrap());
+    assert!(!blyte_cli::clean::try_claim_background_clean_slot(root, 1_059).unwrap());
+    assert!(blyte_cli::clean::try_claim_background_clean_slot(root, 1_060).unwrap());
+
+    let now_secs = blyte_cli::clean::unix_timestamp_secs(std::time::SystemTime::now()).unwrap();
+    assert!(blyte_cli::clean::try_claim_background_clean_slot(root, now_secs).unwrap());
+
+    let wt_m1 = root.join(".wt/M1");
+    let clean_log = root.join(".wt/clean.log");
+    blyte_cli::clean::spawn_background_clean(root, None);
+    assert!(
+        !clean_log.exists(),
+        "debounced spawn_background_clean must not open .wt/clean.log"
+    );
+
+    let review_out = Command::new(env!("CARGO_BIN_EXE_blyte"))
+        .args(["review", "R1", "--verdict", "accepted"])
+        .current_dir(root)
+        .env("BLYTE_NO_UPDATE_CHECK", "1")
+        .env_remove(blyte_agent::shell::MODEL_SHELL_ENV)
+        .output()
+        .unwrap();
+    assert!(
+        review_out.status.success(),
+        "review --verdict accepted failed: {}",
+        String::from_utf8_lossy(&review_out.stderr)
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !clean_log.exists(),
+        "debounced review must not spawn background clean or create .wt/clean.log"
+    );
+    assert!(wt_m1.exists(), "debounced review must not remove .wt/M1");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_blyte"))
+        .args(["clean"])
+        .current_dir(root)
+        .env("BLYTE_NO_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "explicit clean failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !wt_m1.exists(),
+        "explicit blyte clean must run immediately regardless of background debounce"
+    );
+}
+
+#[test]
+fn test_is_check_worktree_locked_errors_on_unresolvable_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing_root = tmp.path().join("no-such-root");
+    let existing_dir = tmp.path().join("existing");
+    std::fs::create_dir_all(&existing_dir).unwrap();
+
+    let err = blyte_cli::clean::is_check_worktree_locked(&missing_root, &existing_dir)
+        .expect_err("missing root must fail");
+    assert!(
+        err.contains(&missing_root.display().to_string()),
+        "error must name missing root, got: {err}"
+    );
+
+    let missing_wt = tmp.path().join("no-such-wt");
+    let err = blyte_cli::clean::is_check_worktree_locked(&existing_dir, &missing_wt)
+        .expect_err("missing worktree path must fail");
+    assert!(
+        err.contains(&missing_wt.display().to_string()),
+        "error must name missing worktree path, got: {err}"
+    );
+
+    #[cfg(unix)]
+    {
+        let root_with_broken_wt = tmp.path().join("broken-wt-repo");
+        std::fs::create_dir_all(&root_with_broken_wt).unwrap();
+        let broken_wt = root_with_broken_wt.join(".wt");
+        std::os::unix::fs::symlink(tmp.path().join("missing-wt-target"), &broken_wt).unwrap();
+        let err = blyte_cli::clean::is_check_worktree_locked(&root_with_broken_wt, &existing_dir)
+            .expect_err("broken .wt symlink must fail");
+        assert!(
+            err.contains(".wt"),
+            "error must name broken .wt directory, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn test_try_acquire_worktree_lock_validates_path_and_prevents_stale_lock_race() {
+    let err = blyte_cli::clean::try_acquire_worktree_lock(Path::new(""))
+        .err()
+        .expect("empty path must fail");
+    assert!(
+        err.contains("parent"),
+        "error must name missing parent, got: {err}"
+    );
+
+    let err = blyte_cli::clean::try_acquire_worktree_lock(Path::new("orphan.lock"))
+        .err()
+        .expect("path without parent dir must fail");
+    assert!(
+        err.contains("parent"),
+        "error must name missing parent, got: {err}"
+    );
+
+    let err = blyte_cli::clean::try_acquire_worktree_lock(Path::new("/"))
+        .err()
+        .expect("root path without file name must fail");
+    assert!(
+        err.contains("parent") || err.contains("file name"),
+        "error must name missing parent or file name, got: {err}"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let bad_name = OsStr::from_bytes(b"bad-\xff.lock");
+        let bad_path = tmp.path().join(bad_name);
+        let err = blyte_cli::clean::try_acquire_worktree_lock(&bad_path)
+            .err()
+            .expect("non-UTF-8 file name must fail");
+        assert!(
+            err.contains("UTF-8"),
+            "error must name non-UTF-8 file name, got: {err}"
+        );
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let lock_path = tmp.path().join(".wt/land-check.lock");
+    write_file(&lock_path, "999999\n");
+
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let max_active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let acquired_total = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let lp = lock_path.clone();
+        let active = active.clone();
+        let max_active = max_active.clone();
+        let acquired_total = acquired_total.clone();
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            if let Some(_guard) = blyte_cli::clean::try_acquire_worktree_lock(&lp).unwrap() {
+                let cur = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                max_active.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+                acquired_total.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(50));
+                active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(
+        max_active.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "at most one contender may hold the lock concurrently"
+    );
+    assert_eq!(
+        acquired_total.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "exactly one contender should acquire the stale lock during simultaneous contention"
+    );
+    assert!(
+        !blyte_cli::clean::is_worktree_lock_active(&lock_path).unwrap(),
+        "lock must be inactive after guard drops"
+    );
+}
+
+#[test]
+fn test_unix_timestamp_secs_errors_before_epoch() {
+    let before = std::time::UNIX_EPOCH - Duration::from_secs(1);
+    let err = blyte_cli::clean::unix_timestamp_secs(before)
+        .expect_err("time before Unix epoch must fail");
+    assert!(
+        err.contains("Unix epoch"),
+        "error must name Unix epoch, got: {err}"
+    );
+}

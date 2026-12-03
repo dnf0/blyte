@@ -130,10 +130,94 @@ pub fn check(
     lines
 }
 
+static CACHE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub const REFRESH_ENV: &str = "BLYTE_REFRESH_UPDATE_CACHE";
+
 fn write_cache(state_dir: &Path, path: &Path, cache: &Cache) -> std::io::Result<()> {
     std::fs::create_dir_all(state_dir)?;
     let json = serde_json::to_string(cache).map_err(std::io::Error::other)?;
-    std::fs::write(path, json)
+    let pid = std::process::id();
+    let seq = CACHE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = state_dir.join(format!("latest-release.json.tmp.{pid}.{seq}"));
+    std::fs::write(&tmp_path, json)?;
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub fn check_cached(state_dir: &Path, current: &str, now: u64) -> (Vec<String>, bool) {
+    let path = state_dir.join("latest-release.json");
+    let cached: Option<Cache> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+
+    let mut lines = Vec::new();
+    let mut needs_refresh = true;
+    if let Some(c) = &cached {
+        if let Some(tag) = c.tag.as_deref() {
+            let summary = c.summary.as_deref().unwrap_or("");
+            if let Some(line) = notice_line(current, tag, summary) {
+                lines.push(line);
+            }
+        }
+        if now.saturating_sub(c.checked_at) < DAY_SECS {
+            needs_refresh = false;
+        }
+    }
+    (lines, needs_refresh)
+}
+
+pub fn check_nonblocking(
+    state_dir: &Path,
+    current: &str,
+    now: u64,
+    spawn_refresh: impl FnOnce(),
+) -> Vec<String> {
+    let (lines, needs_refresh) = check_cached(state_dir, current, now);
+    if needs_refresh {
+        spawn_refresh();
+    }
+    lines
+}
+
+pub fn spawn_background_refresh(state_dir: &Path) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.env(REFRESH_ENV, "1")
+        .env("BLYTE_STATE_DIR", state_dir)
+        .env_remove(blyte_agent::shell::MODEL_SHELL_ENV)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let _ = cmd.spawn();
+}
+
+pub fn run_background_refresh() -> i32 {
+    if std::env::var_os("BLYTE_NO_UPDATE_CHECK").is_some_and(|v| !v.is_empty()) {
+        return 0;
+    }
+    let Some(state_dir) = registry::state_dir() else {
+        return 0;
+    };
+    let Ok(Some(_lock)) =
+        crate::clean::try_acquire_worktree_lock(&state_dir.join("latest-release.lock"))
+    else {
+        return 0;
+    };
+    let Ok(now) = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+    else {
+        return 0;
+    };
+    let version = env!("CARGO_PKG_VERSION");
+    let _ = check(&state_dir, version, now, || fetch_latest_release(version));
+    0
 }
 
 pub fn print_notice() {
@@ -154,17 +238,23 @@ pub fn print_notice() {
             return;
         }
     };
-    let lines = check(&state_dir, version, now, || fetch_latest_release(version));
+    let lines = check_nonblocking(&state_dir, version, now, || {
+        spawn_background_refresh(&state_dir);
+    });
     for line in lines {
         eprintln!("{line}");
     }
 }
 
+fn api_base() -> String {
+    match std::env::var("BLYTE_UPDATE_API") {
+        Ok(v) if !v.is_empty() => v.trim_end_matches('/').to_string(),
+        _ => "https://api.github.com".to_string(),
+    }
+}
+
 fn fetch_latest_release(version: &str) -> Result<(String, String), String> {
-    let url = format!(
-        "https://api.github.com/repos/{}/releases/latest",
-        update::REPO
-    );
+    let url = format!("{}/repos/{}/releases/latest", api_base(), update::REPO);
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(3))
         .build();

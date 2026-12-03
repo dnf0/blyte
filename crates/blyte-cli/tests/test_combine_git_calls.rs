@@ -424,3 +424,79 @@ fn recombining_after_a_new_run_replaces_the_branch() {
     );
     assert_eq!(count, "3");
 }
+
+#[test]
+fn recombine_reuses_existing_worktree_in_place_preserving_ignored_artifacts() {
+    let (repo, base, _, _) = setup_two_run_fixture("req-reuse-wt");
+    let root = repo.path();
+    std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
+    git(root, &["add", ".gitignore"]);
+    git(
+        root,
+        &["commit", "--no-gpg-sign", "-qm", "chore: ignore target"],
+    );
+    let new_base = git(root, &["rev-parse", "HEAD"]);
+    let _ = base;
+
+    add_verified_run(
+        root,
+        "R1",
+        "req-reuse-wt2",
+        &new_base,
+        100,
+        "one.txt",
+        "1\n",
+    );
+    let git_log = GitLog::new();
+    let out1 = git_log.run_combine(root, "req-reuse-wt2");
+    assert_eq!(
+        out1.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    let combine_wt = root.join(".wt/combine-req-reuse-wt2");
+    let target_stamp = combine_wt.join("target/build.stamp");
+    std::fs::create_dir_all(target_stamp.parent().unwrap()).unwrap();
+    std::fs::write(&target_stamp, "warm-cache\n").unwrap();
+    let stray = combine_wt.join("stray.txt");
+    std::fs::write(&stray, "remove-me\n").unwrap();
+
+    add_verified_run(
+        root,
+        "R2",
+        "req-reuse-wt2",
+        &new_base,
+        200,
+        "two.txt",
+        "2\n",
+    );
+    let out2 = git_log.run_combine(root, "req-reuse-wt2");
+    assert_eq!(
+        out2.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    assert!(
+        target_stamp.is_file(),
+        "expected ignored build artifact {} to survive in-place re-combine",
+        target_stamp.display()
+    );
+    assert!(
+        !stray.exists(),
+        "expected untracked file {} to be cleaned during re-combine",
+        stray.display()
+    );
+    let count = git(
+        root,
+        &[
+            "rev-list",
+            "--count",
+            &format!("{new_base}..refs/heads/blyte/req-reuse-wt2"),
+        ],
+    );
+    assert_eq!(count, "2");
+}

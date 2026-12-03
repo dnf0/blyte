@@ -94,7 +94,7 @@ make lint
 make test
 """
 "#;
-    let missing = missing_ci_steps(r.path(), "make lint\nmake test", toml);
+    let missing = missing_ci_steps(r.path(), "make lint\nmake test", toml).unwrap();
     assert_eq!(missing, vec!["make typecheck"]);
     let warning = format_gate_drift_warning(&missing);
     assert_eq!(
@@ -148,7 +148,7 @@ make typecheck
     std::fs::write(r.path().join("task.md"), "dummy task\n").unwrap();
 
     // Direct helper check
-    let missing = missing_ci_steps(r.path(), "make lint\nmake test\nmake typecheck", toml);
+    let missing = missing_ci_steps(r.path(), "make lint\nmake test\nmake typecheck", toml).unwrap();
     assert!(missing.is_empty());
     assert_eq!(format_gate_drift_warning(&missing), None);
 
@@ -175,7 +175,7 @@ make test
     std::fs::write(r.path().join("task.md"), "dummy task\n").unwrap();
 
     // Direct helper check
-    let missing = missing_ci_steps(r.path(), "make lint\nmake test", toml);
+    let missing = missing_ci_steps(r.path(), "make lint\nmake test", toml).unwrap();
     assert!(missing.is_empty());
     assert_eq!(format_gate_drift_warning(&missing), None);
 
@@ -243,7 +243,7 @@ make test
     std::fs::write(r.path().join("blyte.toml"), toml).unwrap();
     std::fs::write(r.path().join("task.md"), "dummy task\n").unwrap();
 
-    let missing = missing_ci_steps(r.path(), "make lint\nmake test", toml);
+    let missing = missing_ci_steps(r.path(), "make lint\nmake test", toml).unwrap();
     assert_eq!(missing, vec!["make typecheck", "make validate"]);
     let warning = format_gate_drift_warning(&missing).unwrap();
     assert_eq!(
@@ -269,7 +269,7 @@ gate = "make test"
     std::fs::write(r.path().join("blyte.toml"), toml).unwrap();
     std::fs::write(r.path().join("task.md"), "dummy task\n").unwrap();
 
-    let missing = missing_ci_steps(r.path(), "make test", toml);
+    let missing = missing_ci_steps(r.path(), "make test", toml).unwrap();
     assert!(missing.is_empty());
     assert_eq!(format_gate_drift_warning(&missing), None);
 
@@ -357,7 +357,8 @@ gate = "uv run --frozen --offline --extra build pytest -q -p no:cacheprovider"
         r.path(),
         "uv run --frozen --offline --extra build pytest -q -p no:cacheprovider",
         toml,
-    );
+    )
+    .unwrap();
     assert!(
         missing.is_empty(),
         "expected no missing steps, got: {missing:?}"
@@ -415,7 +416,7 @@ gate = "{gate_cmd}"
     std::fs::write(r.path().join("blyte.toml"), &toml).unwrap();
     std::fs::write(r.path().join("task.md"), "dummy task\n").unwrap();
 
-    let missing = missing_ci_steps(r.path(), gate_cmd, &toml);
+    let missing = missing_ci_steps(r.path(), gate_cmd, &toml).unwrap();
     assert!(
         missing.is_empty(),
         "expected no missing steps, got: {missing:?}"
@@ -477,7 +478,7 @@ gate = "{gate_cmd}"
     std::fs::write(r.path().join("blyte.toml"), &toml).unwrap();
     std::fs::write(r.path().join("task.md"), "dummy task\n").unwrap();
 
-    let missing = missing_ci_steps(r.path(), gate_cmd, &toml);
+    let missing = missing_ci_steps(r.path(), gate_cmd, &toml).unwrap();
     assert!(
         missing.is_empty(),
         "expected no missing steps, got: {missing:?}"
@@ -533,7 +534,7 @@ gate = "pytest"
     std::fs::write(r.path().join("blyte.toml"), toml).unwrap();
     std::fs::write(r.path().join("task.md"), "dummy task\n").unwrap();
 
-    let missing = missing_ci_steps(r.path(), "pytest", toml);
+    let missing = missing_ci_steps(r.path(), "pytest", toml).unwrap();
     assert!(
         missing.is_empty(),
         "expected no missing steps, got: {missing:?}"
@@ -589,7 +590,7 @@ gate = "echo ok"
     std::fs::write(r.path().join("blyte.toml"), toml).unwrap();
     std::fs::write(r.path().join("task.md"), "dummy task\n").unwrap();
 
-    let missing = missing_ci_steps(r.path(), "echo ok", toml);
+    let missing = missing_ci_steps(r.path(), "echo ok", toml).unwrap();
     assert!(
         missing.is_empty(),
         "expected no missing steps, got: {missing:?}"
@@ -660,7 +661,7 @@ make test
     std::fs::write(r.path().join("blyte.toml"), toml).unwrap();
     std::fs::write(r.path().join("task.md"), "dummy task\n").unwrap();
 
-    let missing = missing_ci_steps(r.path(), "make lint\nmake test", toml);
+    let missing = missing_ci_steps(r.path(), "make lint\nmake test", toml).unwrap();
     assert_eq!(missing, vec!["make typecheck", "make validate"]);
     let warning = format_gate_drift_warning(&missing).unwrap();
     assert_eq!(
@@ -690,42 +691,38 @@ fn is_ci_step_covered_handles_key_based_edge_cases() {
         "uv run pytest tests/",
         "uv run --frozen --offline pytest -q",
         ""
-    ));
+    )
+    .unwrap());
     assert!(is_ci_step_covered(
         d.path(),
         "pre-commit run --all-files",
         "git diff | xargs -r pre-commit run --files",
         ""
-    ));
+    )
+    .unwrap());
     assert!(is_ci_step_covered(
         d.path(),
         "pytest tests -rx",
         "uvx --from uv==0.12.3 uv run --no-sync pytest tests/api -q",
         ""
-    ));
+    )
+    .unwrap());
     assert!(is_ci_step_covered(
         d.path(),
         "cargo test --workspace --all-features",
         "cargo test",
         ""
-    ));
-    assert!(is_ci_step_covered(d.path(), "npm test", "npm run test", ""));
-    assert!(is_ci_step_covered(
-        d.path(),
-        "npm run lint",
-        "npm run lint --fix",
-        ""
-    ));
-    assert!(is_ci_step_covered(
-        d.path(),
-        "ruff check --select E,F",
-        "uv run ruff check",
-        ""
-    ));
+    )
+    .unwrap());
+    assert!(is_ci_step_covered(d.path(), "npm test", "npm run test", "").unwrap());
+    assert!(is_ci_step_covered(d.path(), "npm run lint", "npm run lint --fix", "").unwrap());
+    assert!(
+        is_ci_step_covered(d.path(), "ruff check --select E,F", "uv run ruff check", "").unwrap()
+    );
 
     // 2. Unrecognised steps are ignored (never warned about)
-    assert!(is_ci_step_covered(d.path(), "echo hello", "", ""));
-    assert!(is_ci_step_covered(d.path(), "mkdir -p out", "", ""));
+    assert!(is_ci_step_covered(d.path(), "echo hello", "", "").unwrap());
+    assert!(is_ci_step_covered(d.path(), "mkdir -p out", "", "").unwrap());
 
     // 3. Comments cover the step if they contain the key text
     assert!(is_ci_step_covered(
@@ -733,19 +730,18 @@ fn is_ci_step_covered_handles_key_based_edge_cases() {
         "make test",
         "",
         "# `make test` has no recipe …, so the gate runs pytest directly\n"
-    ));
+    )
+    .unwrap());
     assert!(is_ci_step_covered(
         d.path(),
         "pytest tests/",
         "",
         "# pytest: left out: broken upstream\n"
-    ));
-    assert!(is_ci_step_covered(
-        d.path(),
-        "npm test",
-        "",
-        "# npm test: disabled for now\n"
-    ));
+    )
+    .unwrap());
+    assert!(
+        is_ci_step_covered(d.path(), "npm test", "", "# npm test: disabled for now\n").unwrap()
+    );
 
     // 4. Prefix collision in comments: "make test" should not match comment for "make testing"
     std::fs::write(
@@ -758,21 +754,17 @@ fn is_ci_step_covered_handles_key_based_edge_cases() {
         "make test",
         "",
         "# make testing: from ci.yml, left out: foo\n"
-    ));
+    )
+    .unwrap());
 
     // 5. Missing project file covers the step
     let empty_dir = tempfile::tempdir().unwrap();
-    assert!(is_ci_step_covered(empty_dir.path(), "cargo test", "", ""));
-    assert!(is_ci_step_covered(empty_dir.path(), "go test", "", ""));
-    assert!(is_ci_step_covered(empty_dir.path(), "npm test", "", ""));
-    assert!(is_ci_step_covered(empty_dir.path(), "pytest", "", ""));
-    assert!(is_ci_step_covered(
-        empty_dir.path(),
-        "pre-commit run",
-        "",
-        ""
-    ));
-    assert!(is_ci_step_covered(empty_dir.path(), "make lint", "", ""));
+    assert!(is_ci_step_covered(empty_dir.path(), "cargo test", "", "").unwrap());
+    assert!(is_ci_step_covered(empty_dir.path(), "go test", "", "").unwrap());
+    assert!(is_ci_step_covered(empty_dir.path(), "npm test", "", "").unwrap());
+    assert!(is_ci_step_covered(empty_dir.path(), "pytest", "", "").unwrap());
+    assert!(is_ci_step_covered(empty_dir.path(), "pre-commit run", "", "").unwrap());
+    assert!(is_ci_step_covered(empty_dir.path(), "make lint", "", "").unwrap());
 
     // 6. When project file IS present, step is NOT covered without gate or comment
     std::fs::write(
@@ -780,7 +772,7 @@ fn is_ci_step_covered_handles_key_based_edge_cases() {
         "[package]\nname=\"foo\"\nversion=\"0.1.0\"\n",
     )
     .unwrap();
-    assert!(!is_ci_step_covered(d.path(), "cargo test", "", ""));
+    assert!(!is_ci_step_covered(d.path(), "cargo test", "", "").unwrap());
 }
 
 #[test]
@@ -828,5 +820,81 @@ fn patch_report_gate_left_out_errors_on_corrupt_or_unreadable_report() {
     assert_eq!(
         patched["gate_left_out"],
         serde_json::json!(["cargo clippy (too slow)"])
+    );
+}
+
+#[test]
+fn missing_ci_steps_reads_makefile_at_most_once_and_reuses_loaded_config() {
+    let d = tempfile::tempdir().unwrap();
+    let wf_dir = d.path().join(".github/workflows");
+    std::fs::create_dir_all(&wf_dir).unwrap();
+    std::fs::write(
+        wf_dir.join("ci.yml"),
+        "name: CI\non: push\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make lint\n      - run: make test\n      - run: make check\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("Makefile"),
+        "lint:\n\t@echo lint\ntest:\n\t@echo test\ncheck:\n\t@echo check\n",
+    )
+    .unwrap();
+
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let missing =
+        blyte_cli::gate_drift::missing_ci_steps_with_reader(d.path(), "echo custom", "", |path| {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))
+        })
+        .unwrap();
+    assert_eq!(missing.len(), 3, "got: {missing:?}");
+    assert_eq!(
+        reads.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "Makefile should be read at most once across all CI steps"
+    );
+
+    let drift = blyte_cli::dispatch::load_gate_drift_from_content(
+        d.path(),
+        "# make check: from ci.yml, left out: slow\n",
+        "make lint && make test",
+    )
+    .unwrap();
+    assert!(drift.warning.is_none());
+    assert_eq!(
+        drift.left_out,
+        vec![("make check".to_string(), "slow".to_string())]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_drift_errors_when_makefile_canonicalize_fails() {
+    let d = tempfile::tempdir().unwrap();
+    let wf_dir = d.path().join(".github/workflows");
+    std::fs::create_dir_all(&wf_dir).unwrap();
+    std::fs::write(
+        wf_dir.join("ci.yml"),
+        "name: CI\non: push\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make lint\n",
+    )
+    .unwrap();
+    let broken_makefile = d.path().join("Makefile");
+    std::os::unix::fs::symlink(
+        d.path().join("nonexistent-makefile-target"),
+        &broken_makefile,
+    )
+    .unwrap();
+
+    let err = missing_ci_steps(d.path(), "echo custom", "")
+        .expect_err("broken Makefile symlink must fail instead of falling back");
+    assert!(
+        err.contains(&broken_makefile.display().to_string()),
+        "error must name broken Makefile path, got: {err}"
+    );
+    let err2 = is_ci_step_covered(d.path(), "make lint", "echo custom", "")
+        .expect_err("is_ci_step_covered must fail on broken Makefile symlink");
+    assert!(
+        err2.contains(&broken_makefile.display().to_string()),
+        "error must name broken Makefile path, got: {err2}"
     );
 }

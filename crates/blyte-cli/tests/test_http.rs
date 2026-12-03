@@ -19,6 +19,41 @@ where
     port
 }
 
+fn read_one_response(stream: &mut TcpStream) -> RawResponse {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = stream.read(&mut chunk).expect("read response headers");
+        assert!(n > 0, "unexpected EOF reading response headers");
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = std::str::from_utf8(&buf[..header_end]).expect("utf-8 headers");
+    let mut content_length = None;
+    for line in head.split("\r\n").skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse::<usize>().ok();
+            }
+        }
+    }
+    let body_start = header_end + 4;
+    if let Some(len) = content_length {
+        let total = body_start + len;
+        while buf.len() < total {
+            let n = stream.read(&mut chunk).expect("read response body");
+            assert!(n > 0, "unexpected EOF reading response body");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        buf.truncate(total);
+    } else {
+        stream.read_to_end(&mut buf).expect("read_to_end");
+    }
+    parse_response(&buf)
+}
+
 fn send_raw(port: u16, raw: &[u8]) -> RawResponse {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     stream
@@ -26,9 +61,7 @@ fn send_raw(port: u16, raw: &[u8]) -> RawResponse {
         .expect("set_read_timeout");
     stream.write_all(raw).expect("write_all");
     stream.flush().expect("flush");
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).expect("read_to_end");
-    parse_response(&buf)
+    read_one_response(&mut stream)
 }
 
 fn send_raw_and_shutdown_write(port: u16, raw: &[u8]) -> RawResponse {
@@ -441,14 +474,15 @@ fn response_headers() {
     let resp = send_raw(port, req.as_bytes());
     assert_eq!(resp.status, 200);
     assert_eq!(resp.header("content-length"), Some("5"));
-    assert_eq!(resp.header("connection"), Some("close"));
+    assert_eq!(resp.header("connection"), Some("keep-alive"));
     assert_eq!(resp.header("cache-control"), Some("no-store"));
     assert_eq!(
         resp.header("content-type"),
         Some("text/plain; charset=utf-8")
     );
 
-    let html_req = format!("GET /html HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    let html_req =
+        format!("GET /html HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     let html_resp = send_raw(port, html_req.as_bytes());
     assert_eq!(html_resp.status, 200);
     assert_eq!(html_resp.header("content-length"), Some("11"));
