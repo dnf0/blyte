@@ -12,6 +12,7 @@
 - One request is one run, however many parts it has. Split work across several runs only when the user asks for that, when a run stopped because its budget ran out and the user agrees to a split, or when starting from a plan (`blyte plan <file>` dispatches ready tasks).
 - In a split: one task is one commit; independent tasks touch separate files and are dispatched together in the background (leave shared registration files to a small later task); name constraints, dependencies, and sibling runs (noting sibling work is not in its worktree); only for dependent tasks, use `blyte wait` and dispatch with `--base wip/<id>`.
 - Follow-ups to an unmerged request start from its combined branch: `--base blyte/<request>`.
+- Only pass `--base wip/<id>` or `--base blyte/<request>` after that branch has already passed its check (or landed), so an uncached base-check build does not fight a running gate for CPU.
 
 ### Research
 - For questions beyond about five file reads (cross-file behaviour, usages, impact, hard-to-place defects), write narrow questions (one subsystem) to `.wt/tasks/<id>.md` with four headings — `## Objective`, `## Start from`, `## Out of scope`, `## Answer format` — and dispatch with `--research` in the background (several narrow questions at once when helpful). Check any claim you act on against the code it cites.

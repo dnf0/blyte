@@ -152,10 +152,11 @@ impl GcloudTokenSource {
     fn fetch_token(&self, limit: Duration) -> Result<String, ProviderError> {
         let mut cmd = std::process::Command::new("gcloud");
         cmd.args(["auth", "application-default", "print-access-token"]);
+        cmd.env("CLOUDSDK_CORE_DISABLE_PROMPTS", "1");
         let output = output_with_timeout(&mut cmd, limit).map_err(|e| {
             if e.kind() == std::io::ErrorKind::TimedOut {
-                ProviderError::Auth(format!(
-                    "`gcloud auth application-default print-access-token` did not finish in {}s; run it by hand to see why",
+                ProviderError::Transport(format!(
+                    "timed out: `gcloud auth application-default print-access-token` did not finish in {}s",
                     limit.as_secs()
                 ))
             } else {
@@ -167,11 +168,10 @@ impl GcloudTokenSource {
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(ProviderError::Auth(format!(
-                "gcloud failed with exit status {}: {}; run `gcloud auth application-default login`",
-                output.status,
-                stderr.trim()
-            )));
+            return Err(crate::health::classify_gcloud_stderr_for_provider_error(
+                &stderr,
+                output.status.code(),
+            ));
         }
 
         let token = String::from_utf8(output.stdout)
@@ -1347,7 +1347,7 @@ impl Gemini {
                 let token = match vertex.get_token_with_timeout(rem) {
                     Ok(t) => t,
                     Err(e) => {
-                        if Instant::now() >= deadline {
+                        if !e.is_auth_error() && Instant::now() >= deadline {
                             *timing = Some(no_data_timing(started));
                             return Err(crate::with_request_timeout_message(
                                 ProviderError::Transport(format!(
@@ -1381,7 +1381,7 @@ impl Gemini {
                     let new_token = match vertex.get_token_with_timeout(rem) {
                         Ok(t) => t,
                         Err(e) => {
-                            if Instant::now() >= deadline {
+                            if !e.is_auth_error() && Instant::now() >= deadline {
                                 *timing = Some(no_data_timing(started));
                                 return Err(crate::with_request_timeout_message(
                                     ProviderError::Transport(format!(
@@ -1402,13 +1402,37 @@ impl Gemini {
                             started,
                         ));
                     }
-                    start_stream_request(
+                    let second = start_stream_request(
                         agent,
                         url,
                         ("Authorization", format!("Bearer {new_token}")),
                         body_bytes,
                         timeouts,
-                    )
+                    );
+                    if let HeadOutcome::Api { status: 401, body } = second {
+                        *timing = Some(no_data_timing(started));
+                        return Err(ProviderError::Auth(format!(
+                            "Vertex AI rejected credentials (HTTP 401) after token refresh: {}; run `{}`",
+                            body.trim(),
+                            crate::health::GCLOUD_ADC_RECOVERY_COMMAND
+                        )));
+                    }
+                    second
+                } else if let HeadOutcome::Api { status: 403, body } = first {
+                    let lower = body.to_ascii_lowercase();
+                    if crate::health::has_explicit_gcloud_auth_marker(&lower)
+                        || lower.contains("unauthenticated")
+                        || lower.contains("invalid_credentials")
+                        || lower.contains("access_token")
+                    {
+                        *timing = Some(no_data_timing(started));
+                        return Err(ProviderError::Auth(format!(
+                            "Vertex AI authentication rejected (HTTP 403): {}; run `{}`",
+                            body.trim(),
+                            crate::health::GCLOUD_ADC_RECOVERY_COMMAND
+                        )));
+                    }
+                    HeadOutcome::Api { status: 403, body }
                 } else {
                     first
                 }
