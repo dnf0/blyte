@@ -1,3 +1,9 @@
+## v0.94.0 (2026-12-03)
+
+### Feat
+
+- **surface,rules**: standardise AGENTS.md, trim prompts, and ship UX-1 chat polish (#545)
+
 ## v0.93.3 (2026-12-03)
 
 ### Perf
