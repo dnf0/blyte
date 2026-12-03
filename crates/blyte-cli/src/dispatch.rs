@@ -233,7 +233,7 @@ pub fn decide_base_check(
     }
     let tree = crate::passed_trees::tree_of(worktree_dir, base_sha)?;
     let key = crate::passed_trees::check_key(configured_gate, env);
-    if crate::passed_trees::has_passed(root, &tree, &key, now)? {
+    if crate::passed_trees::has_passed_in_main(root, &tree, &key, now)? {
         Ok((BaseCheckDecision::AlreadyPassed, Some(tree)))
     } else {
         Ok((BaseCheckDecision::Run, Some(tree)))
@@ -258,9 +258,13 @@ pub fn record_passed_after_run(
     let Some(key) = key else {
         return warnings;
     };
+    let git_dir = root.join(".git");
+    let common_dir = git_dir.is_dir().then_some(git_dir.as_path());
     if base_check_decision == BaseCheckDecision::Run && base_check_passed == Some(true) {
         if let Some(tree) = base_tree {
-            if let Err(err) = crate::passed_trees::record_passed(root, tree, key) {
+            if let Err(err) =
+                crate::passed_trees::record_passed_in_main(root, common_dir, tree, key)
+            {
                 warnings.push(format!("could not record passed base tree: {err}"));
             }
         }
@@ -269,7 +273,9 @@ pub fn record_passed_after_run(
         match crate::passed_trees::worktree_is_clean(worktree_dir) {
             Ok(true) => match crate::passed_trees::tree_of(worktree_dir, "HEAD") {
                 Ok(head_tree) => {
-                    if let Err(err) = crate::passed_trees::record_passed(root, &head_tree, key) {
+                    if let Err(err) = crate::passed_trees::record_passed_in_main(
+                        root, common_dir, &head_tree, key,
+                    ) {
                         warnings.push(format!("could not record passed tree: {err}"));
                     }
                 }
@@ -520,14 +526,12 @@ pub struct GateDriftCheck {
     pub warning: Option<String>,
 }
 
-pub fn load_gate_drift(
+pub fn load_gate_drift_from_content(
     root: &Path,
-    toml_path: &Path,
+    toml_content: &str,
     gate: &str,
 ) -> Result<GateDriftCheck, String> {
-    let toml_content = std::fs::read_to_string(toml_path)
-        .map_err(|e| format!("cannot read {}: {e}", toml_path.display()))?;
-    let left_out = crate::gate_drift::left_out_steps(&toml_content);
+    let left_out = crate::gate_drift::left_out_steps(toml_content);
     if gate.trim().is_empty() {
         let mut msg = "the gate in blyte.toml is empty; every step was left out. Fix the steps blyte init named, or pass --gate.".to_string();
         for (cmd, reason) in &left_out {
@@ -535,9 +539,19 @@ pub fn load_gate_drift(
         }
         return Err(msg);
     }
-    let missing = crate::gate_drift::missing_ci_steps(root, gate, &toml_content);
+    let missing = crate::gate_drift::missing_ci_steps(root, gate, toml_content)?;
     let warning = crate::gate_drift::format_gate_drift_warning(&missing);
     Ok(GateDriftCheck { left_out, warning })
+}
+
+pub fn load_gate_drift(
+    root: &Path,
+    toml_path: &Path,
+    gate: &str,
+) -> Result<GateDriftCheck, String> {
+    let toml_content = std::fs::read_to_string(toml_path)
+        .map_err(|e| format!("cannot read {}: {e}", toml_path.display()))?;
+    load_gate_drift_from_content(root, &toml_content, gate)
 }
 
 pub(crate) fn parse_pass_report(
@@ -923,40 +937,119 @@ fn execute_fix_round(
     Ok((fix_summary, round_report))
 }
 
-struct BaseWorktreeGuard {
+pub const BASE_CHECK_WORKTREE_NAME: &str = "base-check";
+
+pub fn base_check_worktree_path(root: &Path) -> PathBuf {
+    root.join(".wt").join(BASE_CHECK_WORKTREE_NAME)
+}
+
+pub fn base_check_lock_path(root: &Path) -> PathBuf {
+    root.join(".wt")
+        .join(format!("{BASE_CHECK_WORKTREE_NAME}.lock"))
+}
+
+pub struct BaseWorktreeGuard {
     root: PathBuf,
     dir: PathBuf,
+    lock: Option<crate::clean::WorktreeLockGuard>,
 }
 
 impl BaseWorktreeGuard {
-    fn create(root: &Path, dir: PathBuf, base_sha: &str) -> Result<Self, String> {
-        if dir.exists() {
+    pub fn acquire(
+        root: &Path,
+        wt_parent: &Path,
+        run_id: &str,
+        base_sha: &str,
+    ) -> Result<Self, String> {
+        let lock_path = wt_parent.join(format!("{BASE_CHECK_WORKTREE_NAME}.lock"));
+        if let Some(lock) = crate::clean::try_acquire_worktree_lock(&lock_path)? {
+            let dir = wt_parent.join(BASE_CHECK_WORKTREE_NAME);
+            if Self::try_reset_reusable(&dir, base_sha) {
+                return Ok(Self {
+                    root: root.to_path_buf(),
+                    dir,
+                    lock: Some(lock),
+                });
+            }
+            Self::add_fresh(root, &dir, base_sha)?;
+            return Ok(Self {
+                root: root.to_path_buf(),
+                dir,
+                lock: Some(lock),
+            });
+        }
+        let dir = wt_parent.join(format!("{run_id}.base"));
+        Self::add_fresh(root, &dir, base_sha)?;
+        Ok(Self {
+            root: root.to_path_buf(),
+            dir,
+            lock: None,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn is_reusable(&self) -> bool {
+        self.lock.is_some()
+    }
+
+    fn try_reset_reusable(dir: &Path, base_sha: &str) -> bool {
+        if !dir.join(".git").exists() {
+            return false;
+        }
+        let inside = Command::new("git")
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .current_dir(dir)
+            .output()
+            .is_ok_and(|o| {
+                o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true"
+            });
+        if !inside {
+            return false;
+        }
+        let _ = Command::new("git")
+            .args(["cherry-pick", "--abort"])
+            .current_dir(dir)
+            .output();
+        let checkout = Command::new("git")
+            .args(["checkout", "--force", "--detach", base_sha])
+            .current_dir(dir)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !checkout {
+            return false;
+        }
+        Command::new("git")
+            .args(["clean", "-fd"])
+            .current_dir(dir)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    fn add_fresh(root: &Path, dir: &Path, base_sha: &str) -> Result<(), String> {
+        if dir.exists() || dir.symlink_metadata().is_ok() {
             let _ = Command::new("git")
-                .args([
-                    "-C",
-                    root.to_str().unwrap_or("."),
-                    "worktree",
-                    "remove",
-                    "--force",
-                ])
-                .arg(&dir)
+                .arg("-C")
+                .arg(root)
+                .args(["worktree", "remove", "--force"])
+                .arg(dir)
                 .output();
             if dir.exists() {
-                let _ = std::fs::remove_dir_all(&dir);
+                let _ = std::fs::remove_dir_all(dir);
             }
             let _ = Command::new("git")
-                .args(["-C", root.to_str().unwrap_or("."), "worktree", "prune"])
+                .arg("-C")
+                .arg(root)
+                .args(["worktree", "prune"])
                 .output();
         }
         let out = Command::new("git")
-            .args([
-                "-C",
-                root.to_str().unwrap_or("."),
-                "worktree",
-                "add",
-                "--detach",
-            ])
-            .arg(&dir)
+            .arg("-C")
+            .arg(root)
+            .args(["worktree", "add", "--detach"])
+            .arg(dir)
             .arg(base_sha)
             .output()
             .map_err(|e| format!("failed to run git worktree add --detach: {e}"))?;
@@ -966,25 +1059,20 @@ impl BaseWorktreeGuard {
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
-        Ok(Self {
-            root: root.to_path_buf(),
-            dir,
-        })
+        Ok(())
     }
 }
 
 impl Drop for BaseWorktreeGuard {
     fn drop(&mut self) {
-        let _ = Command::new("git")
-            .args([
-                "-C",
-                self.root.to_str().unwrap_or("."),
-                "worktree",
-                "remove",
-                "--force",
-            ])
-            .arg(&self.dir)
-            .output();
+        if self.lock.is_none() {
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&self.root)
+                .args(["worktree", "remove", "--force"])
+                .arg(&self.dir)
+                .output();
+        }
     }
 }
 
@@ -1458,6 +1546,119 @@ pub fn validate_request_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn resolve_git_roots() -> Result<Option<(PathBuf, PathBuf, PathBuf)>, String> {
+    let out = Command::new("git")
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-dir",
+            "--git-common-dir",
+        ])
+        .output()
+        .map_err(|e| format!("git not found: {e}"))?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines();
+    let (Some(toplevel), Some(git_dir), Some(common_dir_raw)) =
+        (lines.next(), lines.next(), lines.next())
+    else {
+        return Ok(None);
+    };
+    let start_dir = PathBuf::from(toplevel.trim());
+    let git_dir = git_dir.trim();
+    let common_dir_str = common_dir_raw.trim();
+    let common_dir = PathBuf::from(common_dir_str);
+    let root = if git_dir != common_dir_str {
+        let main = (|| -> Option<PathBuf> {
+            if common_dir.file_name()? != ".git" {
+                return None;
+            }
+            let parent = common_dir.parent()?;
+            let parent_canon = parent.canonicalize().ok()?;
+            let start_canon = start_dir.canonicalize().ok()?;
+            if parent_canon == start_canon {
+                return None;
+            }
+            Some(parent.to_path_buf())
+        })();
+        main.ok_or_else(|| {
+            format!(
+                "cannot find main checkout for linked worktree {}",
+                start_dir.display()
+            )
+        })?
+    } else {
+        start_dir.clone()
+    };
+    Ok(Some((start_dir, root, common_dir)))
+}
+
+fn load_repo_config_from_file(
+    dir: &Path,
+    main_checkout: &Path,
+) -> Result<Option<(crate::config::RepoConfig, String)>, String> {
+    let path = dir.join("blyte.toml");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let content = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let config: crate::config::RepoConfig =
+        toml::from_str(&content).map_err(|e| format!("{}: {e}", path.display()))?;
+    for (name, value) in &config.dispatch.env {
+        if name.starts_with("BLYTE_") {
+            return Err(format!(
+                "{}: variable `{name}` starts with BLYTE_: blyte's own settings are not set from blyte.toml",
+                path.display()
+            ));
+        }
+        if blyte_agent::shell::credential_like(name, value) {
+            return Err(format!(
+                "{}: variable `{name}` looks like a credential; credentials are never set from blyte.toml",
+                path.display()
+            ));
+        }
+    }
+    if !config.dispatch.allow_read.is_empty() {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        crate::config::expand_allow_read(
+            &config.dispatch.allow_read,
+            home.as_deref(),
+            main_checkout,
+        )?;
+    }
+    if !config.review.risky.is_empty() {
+        crate::config::match_risky_paths(&config.review.risky, &[String::new()])
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    if let Some(land_check) = &config.surface.land_check {
+        if land_check.trim().is_empty() {
+            return Err(format!(
+                "{}: [surface] land_check must not be blank",
+                path.display()
+            ));
+        }
+    }
+    Ok(Some((config, content)))
+}
+
+fn load_repo_config_with_raw(
+    start_dir: &Path,
+    main_checkout: &Path,
+) -> Result<Option<(crate::config::RepoConfig, bool, String)>, String> {
+    if let Some((cfg, content)) = load_repo_config_from_file(start_dir, main_checkout)? {
+        return Ok(Some((cfg, false, content)));
+    }
+    if start_dir != main_checkout {
+        if let Some((cfg, content)) = load_repo_config_from_file(main_checkout, main_checkout)? {
+            return Ok(Some((cfg, true, content)));
+        }
+    }
+    Ok(None)
+}
+
 pub fn run_dispatch(args: &DispatchArgs) -> i32 {
     if let Err(e) = validate_run_id(&args.id) {
         eprintln!("error: {e}");
@@ -1490,20 +1691,9 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
         }
     }
 
-    // 1. Root repository discovery and worktree preparation
-    let out = Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .output();
-    let Ok(out) = out else {
-        eprintln!("error: git not found");
-        return 2;
-    };
-    if !out.status.success() {
-        return crate::dispatch_in_place::run(args);
-    }
-    let start_dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    let root = match crate::clean::find_repo_root() {
-        Ok(r) => r,
+    let (start_dir, root, common_dir) = match resolve_git_roots() {
+        Ok(Some(dirs)) => dirs,
+        Ok(None) => return crate::dispatch_in_place::run(args),
         Err(e) => {
             eprintln!("error: {e}");
             return 2;
@@ -1511,9 +1701,9 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
     };
     crate::registry::register(&root);
 
-    let (repo_config, from_main) = match crate::config::load_with_fallback(&start_dir) {
-        Ok(Some((cfg, from_main))) => (Some(cfg), from_main),
-        Ok(None) => (None, false),
+    let (repo_config, from_main, raw_toml) = match load_repo_config_with_raw(&start_dir, &root) {
+        Ok(Some((cfg, from_main, raw))) => (Some(cfg), from_main, Some(raw)),
+        Ok(None) => (None, false, None),
         Err(e) => {
             eprintln!("{e}");
             return 2;
@@ -1534,12 +1724,18 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
     } else if let Some(ref g) = args.gate {
         (g.clone(), "flag")
     } else if let Some(ref g) = dispatch_cfg.gate {
-        let toml_path = if from_main {
-            root.join("blyte.toml")
-        } else {
-            start_dir.join("blyte.toml")
+        let drift = match raw_toml.as_deref() {
+            Some(content) => load_gate_drift_from_content(&root, content, g),
+            None => {
+                let toml_path = if from_main {
+                    root.join("blyte.toml")
+                } else {
+                    start_dir.join("blyte.toml")
+                };
+                load_gate_drift(&root, &toml_path, g)
+            }
         };
-        let drift = match load_gate_drift(&root, &toml_path, g) {
+        let drift = match drift {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -2171,22 +2367,6 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
         }
     }
 
-    // 2. Ensure .wt/ is in info/exclude
-    let common_dir_raw = Command::new("git")
-        .args(["rev-parse", "--git-common-dir"])
-        .current_dir(&root)
-        .output();
-    let common_dir = if let Ok(out) = common_dir_raw {
-        let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-        if p.is_absolute() {
-            p
-        } else {
-            root.join(p)
-        }
-    } else {
-        root.join(".git")
-    };
-
     let exclude_path = common_dir.join("info").join("exclude");
     if let Some(parent) = exclude_path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -2201,15 +2381,18 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
         let _ = std::fs::write(&exclude_path, new_content);
     }
 
-    // 3. Record base_sha
-    let base_out = Command::new("git")
-        .args(["-C", worktree_dir.to_str().unwrap(), "rev-parse", "HEAD"])
-        .output();
-    let base_sha = match base_out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-        _ => {
-            eprintln!("error: could not resolve HEAD in worktree");
-            return 2;
+    let base_sha = if need_worktree_add {
+        base_commit.clone().unwrap()
+    } else {
+        let base_out = Command::new("git")
+            .args(["-C", worktree_dir.to_str().unwrap(), "rev-parse", "HEAD"])
+            .output();
+        match base_out {
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+            _ => {
+                eprintln!("error: could not resolve HEAD in worktree");
+                return 2;
+            }
         }
     };
 
@@ -2217,12 +2400,11 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
         if let Some(ref setup_cmd) = dispatch_cfg.setup {
             let first_line = setup_cmd.lines().next().unwrap_or("");
             eprintln!("setup: {first_line}");
-            let main_checkout = crate::config::main_checkout(&root).unwrap_or_else(|| root.clone());
             let setup_log_path = wt_parent.join(format!("{}.setup.log", args.id));
             if let Err(msg) = crate::setup::run_setup(
                 setup_cmd,
                 &worktree_dir,
-                &main_checkout,
+                &root,
                 &dispatch_cfg.env,
                 &setup_log_path,
                 crate::setup::SETUP_TIMEOUT,
@@ -2315,11 +2497,11 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
 
     let mut base_wt_guard: Option<BaseWorktreeGuard> = None;
     let base_check_dir = if !args.research && base_check_decision == BaseCheckDecision::Run {
-        let base_wt_dir = wt_parent.join(format!("{}.base", args.id));
-        match BaseWorktreeGuard::create(&root, base_wt_dir.clone(), &base_sha) {
+        match BaseWorktreeGuard::acquire(&root, &wt_parent, &args.id, &base_sha) {
             Ok(guard) => {
+                let dir = guard.path().to_path_buf();
                 base_wt_guard = Some(guard);
-                Some(base_wt_dir)
+                Some(dir)
             }
             Err(e) => {
                 eprintln!("error creating base check worktree: {e}");
@@ -2730,20 +2912,9 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
 }
 
 pub fn run_review(args: &ReviewArgs) -> i32 {
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Ok(out) = Command::new("git")
-            .current_dir(&cwd)
-            .args(["rev-parse", "--show-toplevel"])
-            .output()
-        {
-            if !out.status.success() {
-                return crate::in_place_review::review(args);
-            }
-        }
-    }
-
-    let root = match crate::clean::find_repo_root() {
-        Ok(r) => r,
+    let root = match resolve_git_roots() {
+        Ok(Some((_, root, _))) => root,
+        Ok(None) => return crate::in_place_review::review(args),
         Err(e) => {
             eprintln!("error: {e}");
             return 2;

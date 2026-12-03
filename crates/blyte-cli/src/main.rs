@@ -25,6 +25,10 @@ fn main() {
         }
     }
 
+    if std::env::var_os(blyte_cli::update_notice::REFRESH_ENV).is_some_and(|v| !v.is_empty()) {
+        std::process::exit(blyte_cli::update_notice::run_background_refresh());
+    }
+
     let matches = Cli::command().get_matches();
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     if std::env::var(blyte_agent::shell::MODEL_SHELL_ENV).as_deref() == Ok("1") {

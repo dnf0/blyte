@@ -659,91 +659,200 @@ fn has_python_project_file(root: &Path) -> bool {
     files.iter().any(|f| root.join(f).exists())
 }
 
-pub fn is_project_file_missing(root: &Path, key: &CheckKey) -> bool {
-    match key {
-        CheckKey::Cargo(_) => !root.join("Cargo.toml").exists(),
-        CheckKey::Go(_) => !root.join("go.mod").exists(),
-        CheckKey::Npm(_) | CheckKey::Pnpm(_) | CheckKey::Yarn(_) => {
-            !root.join("package.json").exists()
-        }
-        CheckKey::Make(target) => {
-            let makefiles = ["Makefile", "makefile", "GNUmakefile"];
-            for mf in makefiles {
-                let path = root.join(mf);
-                if path.exists() {
-                    if let Ok(content) = std::fs::read_to_string(&path) {
-                        for line in content.lines() {
-                            if line.starts_with('\t') || line.starts_with('#') {
-                                continue;
-                            }
-                            let trimmed = line.trim_start();
-                            if let Some(rest) = trimmed.strip_prefix(target.as_str()) {
-                                if rest.starts_with(':') || rest.trim_start().starts_with(':') {
-                                    return false;
-                                }
-                            }
-                        }
-                    }
+fn makefile_has_target(contents: &[String], target: &str) -> bool {
+    for content in contents {
+        for line in content.lines() {
+            if line.starts_with('\t') || line.starts_with('#') {
+                continue;
+            }
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix(target) {
+                if rest.starts_with(':') || rest.trim_start().starts_with(':') {
+                    return true;
                 }
             }
-            true
         }
-        CheckKey::Ruff(_) => !has_python_project_file(root),
-        CheckKey::Tool(tool) => match tool.as_str() {
-            "pre-commit" => {
-                !root.join(".pre-commit-config.yaml").exists()
-                    && !root.join(".pre-commit-config.yml").exists()
-            }
-            "eslint" | "vitest" | "jest" | "tsc" => !root.join("package.json").exists(),
-            "pytest" | "pyright" | "mypy" | "tox" | "nox" | "black" | "isort" => {
-                !has_python_project_file(root)
-            }
-            _ => false,
-        },
     }
+    false
+}
+
+struct GateDriftCache<F> {
+    root: std::path::PathBuf,
+    read_file: F,
+    makefiles: Option<Vec<String>>,
+    has_cargo: Option<bool>,
+    has_go: Option<bool>,
+    has_package_json: Option<bool>,
+    has_python: Option<bool>,
+    has_pre_commit: Option<bool>,
+}
+
+impl<F> GateDriftCache<F>
+where
+    F: FnMut(&Path) -> Result<String, String>,
+{
+    fn new(root: &Path, read_file: F) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            read_file,
+            makefiles: None,
+            has_cargo: None,
+            has_go: None,
+            has_package_json: None,
+            has_python: None,
+            has_pre_commit: None,
+        }
+    }
+
+    fn load_makefiles(&mut self) -> Result<&[String], String> {
+        if let Some(ref loaded) = self.makefiles {
+            return Ok(loaded);
+        }
+        let mut loaded = Vec::new();
+        let mut seen = HashSet::new();
+        for mf in ["Makefile", "makefile", "GNUmakefile"] {
+            let path = self.root.join(mf);
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(format!("cannot inspect makefile {}: {e}", path.display()));
+                }
+            }
+            let canon = path
+                .canonicalize()
+                .map_err(|e| format!("cannot resolve makefile {}: {e}", path.display()))?;
+            if seen.insert(canon) {
+                let content = (self.read_file)(&path)?;
+                loaded.push(content);
+            }
+        }
+        Ok(self.makefiles.insert(loaded))
+    }
+
+    fn has_cargo(&mut self) -> bool {
+        *self
+            .has_cargo
+            .get_or_insert_with(|| self.root.join("Cargo.toml").exists())
+    }
+
+    fn has_go(&mut self) -> bool {
+        *self
+            .has_go
+            .get_or_insert_with(|| self.root.join("go.mod").exists())
+    }
+
+    fn has_package_json(&mut self) -> bool {
+        *self
+            .has_package_json
+            .get_or_insert_with(|| self.root.join("package.json").exists())
+    }
+
+    fn has_python(&mut self) -> bool {
+        *self
+            .has_python
+            .get_or_insert_with(|| has_python_project_file(&self.root))
+    }
+
+    fn has_pre_commit(&mut self) -> bool {
+        *self.has_pre_commit.get_or_insert_with(|| {
+            self.root.join(".pre-commit-config.yaml").exists()
+                || self.root.join(".pre-commit-config.yml").exists()
+        })
+    }
+
+    fn is_project_file_missing(&mut self, key: &CheckKey) -> Result<bool, String> {
+        let missing = match key {
+            CheckKey::Cargo(_) => !self.has_cargo(),
+            CheckKey::Go(_) => !self.has_go(),
+            CheckKey::Npm(_) | CheckKey::Pnpm(_) | CheckKey::Yarn(_) => !self.has_package_json(),
+            CheckKey::Make(target) => !makefile_has_target(self.load_makefiles()?, target.as_str()),
+            CheckKey::Ruff(_) => !self.has_python(),
+            CheckKey::Tool(tool) => match tool.as_str() {
+                "pre-commit" => !self.has_pre_commit(),
+                "eslint" | "vitest" | "jest" | "tsc" => !self.has_package_json(),
+                "pytest" | "pyright" | "mypy" | "tox" | "nox" | "black" | "isort" => {
+                    !self.has_python()
+                }
+                _ => false,
+            },
+        };
+        Ok(missing)
+    }
+
+    fn is_step_keys_covered(
+        &mut self,
+        step_keys: &[CheckKey],
+        gate_keys: &[CheckKey],
+        blyte_toml_content: &str,
+    ) -> Result<bool, String> {
+        if step_keys.is_empty() {
+            return Ok(true);
+        }
+        for key in step_keys {
+            if gate_keys.iter().any(|gk| gk.matches(key)) {
+                continue;
+            }
+            if blyte_toml_comment_covers(blyte_toml_content, key) {
+                continue;
+            }
+            if !self.is_project_file_missing(key)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn read_project_file(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
+pub fn is_project_file_missing(root: &Path, key: &CheckKey) -> Result<bool, String> {
+    let mut cache = GateDriftCache::new(root, read_project_file);
+    cache.is_project_file_missing(key)
 }
 
 /// Check whether a CI step is covered by the gate commands, marked in comments,
 /// or inapplicable because its project file is missing at the repository root.
-pub fn is_ci_step_covered(root: &Path, step: &str, gate: &str, blyte_toml_content: &str) -> bool {
+pub fn is_ci_step_covered(
+    root: &Path,
+    step: &str,
+    gate: &str,
+    blyte_toml_content: &str,
+) -> Result<bool, String> {
     let step_keys = extract_check_keys(step);
     if step_keys.is_empty() {
-        return true;
+        return Ok(true);
     }
     let gate_keys: Vec<CheckKey> = gate.lines().flat_map(extract_check_keys).collect();
-
-    step_keys.iter().all(|key| {
-        // 1. A gate line has the same key
-        if gate_keys.iter().any(|gk| gk.matches(key)) {
-            return true;
-        }
-        // 2. Any comment line in blyte.toml contains the step's key text, whatever it says
-        if blyte_toml_comment_covers(blyte_toml_content, key) {
-            return true;
-        }
-        // 3. The tool's project file is missing at the repository root
-        if is_project_file_missing(root, key) {
-            return true;
-        }
-        false
-    })
+    let mut cache = GateDriftCache::new(root, read_project_file);
+    cache.is_step_keys_covered(&step_keys, &gate_keys, blyte_toml_content)
 }
 
-/// Compute CI steps from repository workflows that are not covered by the gate, comments,
-/// or missing project files.
-pub fn missing_ci_steps(root: &Path, gate: &str, blyte_toml_content: &str) -> Vec<String> {
+pub fn missing_ci_steps_with_reader<F>(
+    root: &Path,
+    gate: &str,
+    blyte_toml_content: &str,
+    read_file: F,
+) -> Result<Vec<String>, String>
+where
+    F: FnMut(&Path) -> Result<String, String>,
+{
     let ci_steps = crate::init::drop_overlapping(crate::init::detect_ci(root));
     if ci_steps.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
+    let gate_keys: Vec<CheckKey> = gate.lines().flat_map(extract_check_keys).collect();
+    let mut cache = GateDriftCache::new(root, read_file);
     let mut seen_keys = HashSet::new();
     let mut missing = Vec::new();
 
     for step in ci_steps {
-        if is_ci_step_covered(root, &step, gate, blyte_toml_content) {
+        let step_keys = extract_check_keys(&step);
+        if cache.is_step_keys_covered(&step_keys, &gate_keys, blyte_toml_content)? {
             continue;
         }
-        let step_keys = extract_check_keys(&step);
         let mut is_new = false;
         for key in step_keys {
             if seen_keys.insert(key) {
@@ -754,7 +863,17 @@ pub fn missing_ci_steps(root: &Path, gate: &str, blyte_toml_content: &str) -> Ve
             missing.push(step);
         }
     }
-    missing
+    Ok(missing)
+}
+
+/// Compute CI steps from repository workflows that are not covered by the gate, comments,
+/// or missing project files.
+pub fn missing_ci_steps(
+    root: &Path,
+    gate: &str,
+    blyte_toml_content: &str,
+) -> Result<Vec<String>, String> {
+    missing_ci_steps_with_reader(root, gate, blyte_toml_content, read_project_file)
 }
 
 /// Format the single-line warning for missing CI steps.

@@ -465,15 +465,15 @@ fn surface_waiting_state_lifecycle_and_seen_endpoint() {
         .unwrap();
     post_message(running.port, &running.token, "first request");
     step1_entered.wait();
-    assert_state(reg, running.port, &running.token, SurfaceState::Working);
+    wait_for_state(reg, running.port, &running.token, SurfaceState::Working);
 
     step1_release.signal();
     let idle1 = wait_for_event_kind(running.port, &running.token, after, "idle");
     after = idle1["seq"].as_u64().unwrap();
-    assert_state(reg, running.port, &running.token, SurfaceState::Replied);
+    wait_for_state(reg, running.port, &running.token, SurfaceState::Replied);
 
     assert_eq!(post_seen(running.port, Some(&running.token)), 204);
-    assert_state(reg, running.port, &running.token, SurfaceState::Idle);
+    wait_for_state(reg, running.port, &running.token, SurfaceState::Idle);
 
     post_message(running.port, &running.token, "needs approval");
     let approval_ev =
@@ -491,31 +491,31 @@ fn surface_waiting_state_lifecycle_and_seen_endpoint() {
     );
     assert_eq!(ans_status, 200, "{ans_body}");
     step2_after_approval.wait();
-    assert_state(reg, running.port, &running.token, SurfaceState::Working);
+    wait_for_state(reg, running.port, &running.token, SurfaceState::Working);
 
     step2_release.signal();
     let idle2 = wait_for_event_kind(running.port, &running.token, after, "idle");
     after = idle2["seq"].as_u64().unwrap();
-    assert_state(reg, running.port, &running.token, SurfaceState::Replied);
+    wait_for_state(reg, running.port, &running.token, SurfaceState::Replied);
     assert_eq!(post_seen(running.port, Some(&running.token)), 204);
-    assert_state(reg, running.port, &running.token, SurfaceState::Idle);
+    wait_for_state(reg, running.port, &running.token, SurfaceState::Idle);
 
     post_message(running.port, &running.token, "failing request");
     let idle3 = wait_for_event_kind(running.port, &running.token, after, "idle");
     after = idle3["seq"].as_u64().unwrap();
-    assert_state(reg, running.port, &running.token, SurfaceState::Replied);
+    wait_for_state(reg, running.port, &running.token, SurfaceState::Replied);
     assert_eq!(post_seen(running.port, Some(&running.token)), 204);
-    assert_state(reg, running.port, &running.token, SurfaceState::Idle);
+    wait_for_state(reg, running.port, &running.token, SurfaceState::Idle);
 
     post_message(running.port, &running.token, "seen while running");
     step4_entered.wait();
-    assert_state(reg, running.port, &running.token, SurfaceState::Working);
+    wait_for_state(reg, running.port, &running.token, SurfaceState::Working);
     assert_eq!(post_seen(running.port, Some(&running.token)), 204);
     assert_state(reg, running.port, &running.token, SurfaceState::Working);
 
     step4_release.signal();
     let _idle4 = wait_for_event_kind(running.port, &running.token, after, "idle");
-    assert_state(reg, running.port, &running.token, SurfaceState::Idle);
+    wait_for_state(reg, running.port, &running.token, SurfaceState::Idle);
 
     let (code, stderr) = running.stop_and_join();
     assert_eq!(code, 0, "stderr={stderr}");

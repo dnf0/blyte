@@ -1278,8 +1278,8 @@ const assert = require("node:assert");
     await Promise.resolve();
   }
 
-  const runsTimers = intervalCalls.filter(c => c.fn === fetchRuns);
-  const requestsTimers = intervalCalls.filter(c => c.fn === fetchRequests);
+  const runsTimers = intervalCalls.filter(c => c.fn === pollRunsIfVisible);
+  const requestsTimers = intervalCalls.filter(c => c.fn === pollRequestsIfVisible);
   const surfacesTimers = intervalCalls.filter(c => c.fn === refreshSurfacesInBackground);
   assert.strictEqual(runsTimers.length, 1);
   assert.strictEqual(requestsTimers.length, 1);
@@ -6095,6 +6095,460 @@ collectByClass(listEl, "surface-switcher-version", versionNodes);
 collectByClass(listEl, "surface-switcher-stale-badge", staleNodes);
 assert.deepStrictEqual(versionNodes.map(n => n.textContent), ["v0.83.0", "v0.82.0"]);
 assert.deepStrictEqual(staleNodes.map(n => n.textContent), ["stale"]);
+"#;
+    run_surface_script(harness);
+}
+
+#[test]
+fn fetch_runs_memoizes_unchanged_polls_without_rebuilding_dom() {
+    let script = format!(
+        r##"{}
+global.document.visibilityState = "visible";
+global.document.addEventListener = () => {{}};
+global.window = {{
+  innerHeight: 800,
+  addEventListener() {{}},
+  location: {{ origin: "http://127.0.0.1:0", href: "http://127.0.0.1:0/", reload() {{}} }},
+}};
+
+function trackInnerHtmlWrites(id) {{
+  const el = document.getElementById(id);
+  let html = el.innerHTML || "";
+  let writes = 0;
+  Object.defineProperty(el, "innerHTML", {{
+    get() {{ return html; }},
+    set(v) {{
+      html = String(v);
+      writes += 1;
+    }},
+  }});
+  return () => writes;
+}}
+
+(async () => {{
+  surfaceToken = "tok-memo";
+  pollingStopped = false;
+  mode = "review";
+  mapTab = "runs";
+
+  const queueWrites = trackInnerHtmlWrites("queue");
+  const mapWrites = trackInnerHtmlWrites("map");
+
+  const run = makeRun("M1");
+  let generatedAt = 1000;
+  global.fetch = async (url) => {{
+    assert.strictEqual(url, "/api/runs");
+    generatedAt += 5;
+    return {{
+      ok: true,
+      status: 200,
+      async json() {{
+        return {{
+          generated_at: generatedAt,
+          repo: "demo",
+          running: [],
+          runs: [JSON.parse(JSON.stringify(run))],
+          skipped: [],
+        }};
+      }},
+    }};
+  }};
+
+  await fetchRuns();
+  assert.strictEqual(queueWrites(), 1);
+  assert.strictEqual(mapWrites(), 1);
+
+  await fetchRuns();
+  await fetchRuns();
+  assert.strictEqual(queueWrites(), 1, "unchanged poll must not rebuild queue DOM");
+  assert.strictEqual(mapWrites(), 1, "unchanged poll must not rebuild map DOM");
+}})().catch(err => {{
+  console.error(err);
+  process.exit(1);
+}});
+"##,
+        review_queue_test_prelude()
+    );
+    run_surface_script(&script);
+}
+
+#[test]
+fn optimistic_accept_and_redo_remove_immediately_ignore_stale_polls_and_rollback_on_error() {
+    let script = format!(
+        r##"{}
+global.document.visibilityState = "visible";
+global.document.addEventListener = () => {{}};
+global.window = {{
+  innerHeight: 800,
+  addEventListener() {{}},
+  location: {{ origin: "http://127.0.0.1:0", href: "http://127.0.0.1:0/", reload() {{}} }},
+}};
+
+(async () => {{
+  surfaceToken = "tok-opt";
+  pollingStopped = false;
+  mode = "review";
+  document.getElementById("header-error").hidden = true;
+
+  let serverRuns = [makeRun("A1"), makeRun("R1"), makeRun("F1", {{ card: "exception", flags: ["needs review"] }})];
+  const decisionResolvers = new Map();
+  const decisionCalls = [];
+  let runsFetches = 0;
+
+  global.fetch = async (url, opts) => {{
+    if (url.endsWith("/decision")) {{
+      const body = JSON.parse(opts.body);
+      decisionCalls.push({{ url, body }});
+      return await new Promise(resolve => {{
+        decisionResolvers.set(url, resolve);
+      }});
+    }}
+    if (url === "/api/runs") {{
+      runsFetches += 1;
+      const snapshot = JSON.parse(JSON.stringify(serverRuns));
+      return {{
+        ok: true,
+        status: 200,
+        async json() {{
+          return {{
+            generated_at: 1000 + runsFetches,
+            repo: "demo",
+            running: [],
+            runs: snapshot,
+            skipped: [],
+          }};
+        }},
+      }};
+    }}
+    if (url === "/api/requests") {{
+      return {{ ok: true, status: 200, async json() {{ return []; }} }};
+    }}
+    throw new Error("unexpected fetch: " + url);
+  }};
+
+  await fetchRuns();
+  assert.strictEqual(document.getElementById("mode-review").textContent, "Review (3)");
+
+  const acceptPromise = postDecision("A1", "accept", "", true);
+  assert.strictEqual(
+    document.getElementById("mode-review").textContent,
+    "Review (2)",
+    "accept must remove card immediately"
+  );
+  assert.ok(!document.getElementById("queue").innerHTML.includes('data-run-key="A1"'));
+
+  await postDecision("A1", "accept", "", true);
+  assert.strictEqual(decisionCalls.length, 1, "double-click while in flight must be ignored");
+
+  await fetchRuns();
+  assert.strictEqual(
+    document.getElementById("mode-review").textContent,
+    "Review (2)",
+    "stale /api/runs poll must not flicker A1 back"
+  );
+  assert.ok(!document.getElementById("queue").innerHTML.includes('data-run-key="A1"'));
+
+  const redoPromise = postDecision("R1", "redo", "", true);
+  assert.strictEqual(
+    document.getElementById("mode-review").textContent,
+    "Review (1)",
+    "redo must remove card immediately"
+  );
+  assert.ok(!document.getElementById("queue").innerHTML.includes('data-run-key="R1"'));
+
+  serverRuns = serverRuns.map(r =>
+    r.id === "A1" ? Object.assign({{}}, r, {{ verdict: "accepted" }}) : r.id === "R1" ? Object.assign({{}}, r, {{ verdict: "redone" }}) : r
+  );
+  decisionResolvers.get("/api/runs/A1/decision")({{
+    ok: true,
+    status: 200,
+    async json() {{
+      return {{
+        seq: 1,
+        decision: {{ run: "A1", action: "accept", note: null, conversation_message: null }},
+      }};
+    }},
+  }});
+  decisionResolvers.get("/api/runs/R1/decision")({{
+    ok: true,
+    status: 200,
+    async json() {{
+      return {{
+        seq: 2,
+        decision: {{ run: "R1", action: "redo", note: null, conversation_message: null }},
+      }};
+    }},
+  }});
+  await Promise.all([acceptPromise, redoPromise]);
+  assert.strictEqual(document.getElementById("mode-review").textContent, "Review (1)");
+  assert.strictEqual(document.getElementById("header-error").hidden, true);
+
+  const failPromise = postDecision("F1", "accept", "", true);
+  assert.strictEqual(
+    document.getElementById("mode-review").textContent,
+    "Review (0)",
+    "optimistically hidden before failure"
+  );
+  decisionResolvers.get("/api/runs/F1/decision")({{
+    ok: false,
+    status: 500,
+    async json() {{ return {{ error: "disk full" }}; }},
+  }});
+  await failPromise;
+  assert.strictEqual(
+    document.getElementById("mode-review").textContent,
+    "Review (1)",
+    "failed accept must roll back card"
+  );
+  assert.ok(document.getElementById("queue").innerHTML.includes('data-run-key="F1"'));
+  assert.strictEqual(document.getElementById("header-error").hidden, false);
+  assert.ok(
+    document.getElementById("header-error").textContent.includes("disk full"),
+    document.getElementById("header-error").textContent
+  );
+  assert.strictEqual(cardErrors.get("F1"), "disk full");
+
+  pendingNoteAction.set("F1", "send_back");
+  noteDrafts.set("F1", "please keep the edge case");
+  const failRedoPromise = postDecision("F1", "redo", "please keep the edge case", true);
+  assert.strictEqual(
+    document.getElementById("mode-review").textContent,
+    "Review (0)",
+    "redo optimistically hidden before failure"
+  );
+  assert.strictEqual(pendingNoteAction.has("F1"), false);
+  assert.strictEqual(noteDrafts.has("F1"), false);
+  decisionResolvers.get("/api/runs/F1/decision")({{
+    ok: false,
+    status: 500,
+    async json() {{ return {{ error: "write failed" }}; }},
+  }});
+  await failRedoPromise;
+  assert.strictEqual(
+    document.getElementById("mode-review").textContent,
+    "Review (1)",
+    "failed redo must roll back card"
+  );
+  assert.strictEqual(
+    pendingNoteAction.get("F1"),
+    "send_back",
+    "failed redo must restore pendingNoteAction"
+  );
+  assert.strictEqual(
+    noteDrafts.get("F1"),
+    "please keep the edge case",
+    "failed redo must restore user-typed note draft"
+  );
+  assert.ok(
+    document.getElementById("queue").innerHTML.includes("please keep the edge case"),
+    "rolled-back card form must preserve note draft"
+  );
+  assert.strictEqual(cardErrors.get("F1"), "write failed");
+
+  pendingNoteAction.set("F1", "hold");
+  noteDrafts.set("F1", "ship with note");
+  const failAcceptNotePromise = postDecision("F1", "accept", "ship with note", true);
+  decisionResolvers.get("/api/runs/F1/decision")({{
+    ok: false,
+    status: 500,
+    async json() {{ return {{ error: "accept note failed" }}; }},
+  }});
+  await failAcceptNotePromise;
+  assert.strictEqual(
+    pendingNoteAction.get("F1"),
+    "hold",
+    "failed accept with note must restore pendingNoteAction"
+  );
+  assert.strictEqual(
+    noteDrafts.get("F1"),
+    "ship with note",
+    "failed accept with note must restore note draft"
+  );
+  assert.ok(
+    document.getElementById("queue").innerHTML.includes("ship with note"),
+    "rolled-back card form must preserve accept note draft"
+  );
+}})().catch(err => {{
+  console.error(err);
+  process.exit(1);
+}});
+"##,
+        review_queue_test_prelude()
+    );
+    run_surface_script(&script);
+}
+
+#[test]
+fn visibility_gates_background_polls_and_refreshes_on_visible() {
+    let script = format!(
+        r##"{}
+const origGetEl = global.document.getElementById;
+function enrichEl(el) {{
+  if (!el.replaceChildren) el.replaceChildren = (...kids) => {{ el.children = kids; }};
+  if (!el.appendChild) el.appendChild = (c) => {{ el.children.push(c); return c; }};
+  return el;
+}}
+global.document.getElementById = (id) => enrichEl(origGetEl(id));
+global.document.visibilityState = "hidden";
+global.document.addEventListener = () => {{}};
+global.document.createElement = (tag) => enrichEl(makeStubElement(tag));
+global.window = {{
+  innerHeight: 800,
+  addEventListener() {{}},
+  location: {{ origin: "http://127.0.0.1:0", href: "http://127.0.0.1:0/", reload() {{}} }},
+}};
+
+(async () => {{
+  const intervals = [];
+  let nextId = 1;
+  global.setInterval = (fn, ms) => {{
+    const id = nextId++;
+    intervals.push({{ id, fn, ms }});
+    return id;
+  }};
+  global.clearInterval = () => {{}};
+
+  surfaceToken = "tok-vis";
+  pollingStopped = false;
+  mcpPanelOpen = true;
+
+  const fetched = [];
+  global.fetch = async (url) => {{
+    fetched.push(url);
+    if (url.startsWith("/api/session/events?")) {{
+      return await new Promise(() => {{}});
+    }}
+    if (url === "/api/runs") {{
+      return {{ ok: true, status: 200, async json() {{ return {{ generated_at: 1, repo: "r", running: [], runs: [], skipped: [] }}; }} }};
+    }}
+    if (url === "/api/requests") {{
+      return {{ ok: true, status: 200, async json() {{ return []; }} }};
+    }}
+    if (url === "/api/surfaces") {{
+      return {{ ok: true, status: 200, async json() {{ return {{ surfaces: [], stopped: [], folders: [] }}; }} }};
+    }}
+    if (url === "/api/mcp/servers") {{
+      return {{ ok: true, status: 200, async json() {{ return {{ servers: [], presets: [] }}; }} }};
+    }}
+    throw new Error("unexpected url: " + url);
+  }};
+
+  startPolling();
+  syncMcpPolling();
+  fetched.length = 0;
+
+  for (const timer of intervals) {{
+    timer.fn();
+  }}
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  assert.deepStrictEqual(fetched, [], "hidden tab must skip all background interval fetches");
+
+  document.visibilityState = "visible";
+  handleVisibilityChange();
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+
+  assert.ok(fetched.includes("/api/runs"), "returning visible must refresh /api/runs");
+  assert.ok(fetched.includes("/api/requests"), "returning visible must refresh /api/requests");
+  assert.ok(fetched.includes("/api/surfaces"), "returning visible must refresh /api/surfaces");
+  assert.ok(fetched.includes("/api/mcp/servers"), "returning visible must refresh /api/mcp/servers when MCP polling is active");
+
+  stopAllPolling();
+}})().catch(err => {{
+  console.error(err);
+  process.exit(1);
+}});
+"##,
+        review_queue_test_prelude()
+    );
+    run_surface_script(&script);
+}
+
+#[test]
+fn window_resize_throttles_resize_composer_with_animation_frame() {
+    let harness = r#"
+const assert = require("assert");
+
+function makeEl(id) {
+  const listeners = new Map();
+  return {
+    id,
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    hidden: false,
+    disabled: false,
+    style: { height: "" },
+    scrollHeight: 60,
+    classList: { add() {}, remove() {}, contains() { return false; }, toggle() {} },
+    setAttribute() {},
+    getAttribute() { return null; },
+    removeAttribute() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener(ev, fn) {
+      if (!listeners.has(ev)) listeners.set(ev, []);
+      listeners.get(ev).push(fn);
+    },
+    closest() { return null; },
+  };
+}
+
+const elements = {};
+const winListeners = new Map();
+const rafQueue = [];
+
+global.document = {
+  title: "",
+  visibilityState: "visible",
+  getElementById(id) {
+    if (!elements[id]) elements[id] = makeEl(id);
+    return elements[id];
+  },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+  createElement(tag) { return makeEl(tag); },
+};
+global.window = {
+  innerHeight: 800,
+  addEventListener(ev, fn) {
+    if (!winListeners.has(ev)) winListeners.set(ev, []);
+    winListeners.get(ev).push(fn);
+  },
+  requestAnimationFrame(cb) {
+    rafQueue.push(cb);
+    return rafQueue.length;
+  },
+  location: { reload() {} },
+};
+global.requestAnimationFrame = global.window.requestAnimationFrame;
+
+let resizeCount = 0;
+const origResize = resizeComposer;
+resizeComposer = () => { resizeCount += 1; };
+
+try {
+  bindEvents();
+  const resizeHandlers = winListeners.get("resize") || [];
+  assert.strictEqual(resizeHandlers.length, 1);
+
+  resizeHandlers[0]();
+  resizeHandlers[0]();
+  resizeHandlers[0]();
+  assert.strictEqual(resizeCount, 0, "resize must not invoke resizeComposer synchronously");
+  assert.strictEqual(rafQueue.length, 1, "burst of resize events must coalesce to one rAF callback");
+
+  const cb = rafQueue.shift();
+  cb();
+  assert.strictEqual(resizeCount, 1);
+
+  resizeHandlers[0]();
+  assert.strictEqual(rafQueue.length, 1, "subsequent resize after frame must schedule next rAF");
+  rafQueue.shift()();
+  assert.strictEqual(resizeCount, 2);
+} finally {
+  resizeComposer = origResize;
+}
 "#;
     run_surface_script(harness);
 }

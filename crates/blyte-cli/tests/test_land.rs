@@ -356,7 +356,7 @@ fn check_runs_in_a_detached_worktree_of_the_commit_and_removes_it() {
     let commit = git(&work, &["rev-parse", "HEAD"]);
     std::fs::write(work.join("uncommitted.txt"), "dirty\n").unwrap();
 
-    let wt_path = land_worktree_path(&work, 12);
+    let wt_path = blyte_cli::land::land_check_worktree_path(&work);
     let report = run_land_check(
         &work,
         "echo pr={pr}; git rev-parse HEAD; pwd; test ! -e uncommitted.txt",
@@ -384,15 +384,19 @@ fn check_runs_in_a_detached_worktree_of_the_commit_and_removes_it() {
         report.output_tail
     );
     assert!(
-        !wt_path.exists(),
-        "expected {} to be removed",
+        wt_path.exists(),
+        "expected reusable worktree {} to remain for reuse",
         wt_path.display()
     );
-    let worktrees = git(&work, &["worktree", "list"]);
     assert!(
-        !worktrees.contains(&wt_path.display().to_string()),
-        "expected worktree list not to contain {}, got:\n{worktrees}",
-        wt_path.display()
+        !land_worktree_path(&work, 12).exists(),
+        "expected no per-pr worktree when reusable lock was available"
+    );
+    assert!(
+        blyte_cli::clean::try_acquire_worktree_lock(&blyte_cli::land::land_check_lock_path(&work))
+            .unwrap()
+            .is_some(),
+        "expected reusable land-check lock to be released"
     );
 }
 
@@ -436,7 +440,7 @@ fn check_works_with_relative_root_path() {
     assert!(!rel_work.is_absolute());
     assert_ne!(rel_work, Path::new("."));
 
-    let abs_wt_path = land_worktree_path(&work, 77);
+    let abs_wt_path = blyte_cli::land::land_check_worktree_path(&work);
     let report = run_land_check(&rel_work, "git rev-parse HEAD; pwd", 77, &commit).unwrap();
 
     assert!(report.passed, "expected pass, got: {report:?}");
@@ -454,7 +458,7 @@ fn check_works_with_relative_root_path() {
         abs_wt_path.display(),
         report.output_tail
     );
-    assert!(!abs_wt_path.exists());
+    assert!(abs_wt_path.exists());
     let worktrees = git(&work, &["worktree", "list"]);
     assert!(
         !worktrees.contains("land-77"),
@@ -538,7 +542,7 @@ fn check_signal_termination_reports_none_exit_code_and_removes_worktree() {
 fn check_refuses_an_existing_worktree_path() {
     let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
     let commit = git(&work, &["rev-parse", "HEAD"]);
-    let wt_path = land_worktree_path(&work, 45);
+    let wt_path = blyte_cli::land::land_check_worktree_path(&work);
     std::fs::create_dir_all(&wt_path).unwrap();
 
     let err = run_land_check(&work, "true", 45, &commit).unwrap_err();
@@ -988,4 +992,118 @@ fn land_sh_preserves_explicit_cargo_target_dir() {
     }
     assert!(custom_dir.join("warm.marker").exists());
     assert!(!fixture.main_root.join(".wt/land-target").exists());
+}
+
+#[test]
+fn check_reuses_land_check_worktree_preserving_ignored_artifacts() {
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+    std::fs::write(work.join(".gitignore"), "target/\n").unwrap();
+    git(&work, &["add", ".gitignore"]);
+    git(
+        &work,
+        &["commit", "--no-gpg-sign", "-m", "chore: ignore target"],
+    );
+    let commit1 = git(&work, &["rev-parse", "HEAD"]);
+
+    let report1 = run_land_check(&work, "git rev-parse HEAD; pwd", 101, &commit1).unwrap();
+    assert!(report1.passed);
+
+    let wt_path = blyte_cli::land::land_check_worktree_path(&work);
+    let target_stamp = wt_path.join("target/cached.bin");
+    std::fs::create_dir_all(target_stamp.parent().unwrap()).unwrap();
+    std::fs::write(&target_stamp, "warm\n").unwrap();
+    let untracked = wt_path.join("stray.tmp");
+    std::fs::write(&untracked, "dirty\n").unwrap();
+
+    std::fs::write(work.join("second.txt"), "two\n").unwrap();
+    git(&work, &["add", "second.txt"]);
+    git(&work, &["commit", "--no-gpg-sign", "-m", "feat: second"]);
+    let commit2 = git(&work, &["rev-parse", "HEAD"]);
+
+    let report2 = run_land_check(&work, "git rev-parse HEAD; pwd", 102, &commit2).unwrap();
+    assert!(report2.passed);
+    assert!(report2.output_tail.contains(&commit2));
+    assert!(report2.output_tail.contains(&wt_path.display().to_string()));
+    assert!(
+        target_stamp.is_file(),
+        "expected ignored build artifact to persist in reused .wt/land-check"
+    );
+    assert!(
+        !untracked.exists(),
+        "expected untracked file to be cleaned in reused .wt/land-check"
+    );
+}
+
+#[test]
+fn check_falls_back_to_ephemeral_worktree_when_land_check_locked() {
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+    let commit = git(&work, &["rev-parse", "HEAD"]);
+    let lock_path = blyte_cli::land::land_check_lock_path(&work);
+    let _guard = blyte_cli::clean::try_acquire_worktree_lock(&lock_path)
+        .unwrap()
+        .expect("should acquire land-check lock");
+
+    let fallback_wt = land_worktree_path(&work, 88);
+    let report = run_land_check(&work, "git rev-parse HEAD; pwd", 88, &commit).unwrap();
+    assert!(report.passed);
+    assert!(
+        report
+            .output_tail
+            .contains(&fallback_wt.display().to_string()),
+        "expected fallback worktree {}, got: {}",
+        fallback_wt.display(),
+        report.output_tail
+    );
+    assert!(
+        !fallback_wt.exists(),
+        "expected ephemeral fallback worktree to be removed after check"
+    );
+}
+
+#[test]
+fn clean_keeps_locked_land_check_and_base_check_worktrees() {
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+    let commit = git(&work, &["rev-parse", "HEAD"]);
+
+    let land_wt = blyte_cli::land::land_check_worktree_path(&work);
+    let base_wt = work.join(".wt/base-check");
+    git(
+        &work,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            land_wt.to_str().unwrap(),
+            &commit,
+        ],
+    );
+    git(
+        &work,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            base_wt.to_str().unwrap(),
+            &commit,
+        ],
+    );
+
+    let _land_lock =
+        blyte_cli::clean::try_acquire_worktree_lock(&blyte_cli::land::land_check_lock_path(&work))
+            .unwrap()
+            .expect("land lock");
+    let _base_lock = blyte_cli::clean::try_acquire_worktree_lock(&work.join(".wt/base-check.lock"))
+        .unwrap()
+        .expect("base lock");
+
+    blyte_cli::clean::clean_repo_with_options(&work, 0, false, None, true, 0, Some(Ok(Vec::new())));
+
+    assert!(
+        land_wt.is_dir(),
+        "locked .wt/land-check must not be removed"
+    );
+    assert!(
+        base_wt.is_dir(),
+        "locked .wt/base-check must not be removed"
+    );
 }

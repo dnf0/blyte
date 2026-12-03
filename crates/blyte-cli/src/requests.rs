@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io::ErrorKind;
+use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -189,6 +190,45 @@ pub enum RequestActionError {
     Internal(String),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PollMetrics {
+    start_dir_scans: usize,
+    start_file_parses: usize,
+    git_branch_batch_calls: usize,
+    git_subject_batch_calls: usize,
+    git_subject_cache_hits: usize,
+}
+
+#[derive(Clone)]
+struct RawStartRunInfo {
+    id: String,
+    request: Option<String>,
+    surface: Option<String>,
+    started_by: Option<String>,
+    base: Option<String>,
+    started_at: u64,
+    is_research_field: bool,
+}
+
+#[derive(Clone)]
+struct CachedStartFile {
+    mtime: SystemTime,
+    len: u64,
+    info: RawStartRunInfo,
+}
+
+static START_FILE_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedStartFile>>> = OnceLock::new();
+static COMMIT_SUBJECT_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn start_file_cache() -> &'static Mutex<HashMap<PathBuf, CachedStartFile>> {
+    START_FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn commit_subject_cache() -> &'static Mutex<HashMap<String, String>> {
+    COMMIT_SUBJECT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Clone)]
 struct StartRunInfo {
     id: String,
     request: Option<String>,
@@ -199,7 +239,7 @@ struct StartRunInfo {
     is_research: bool,
 }
 
-fn is_research_start(wt_dir: &Path, id: &str, val: &serde_json::Value) -> bool {
+fn is_research_field(val: &serde_json::Value) -> bool {
     val.get("research")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
@@ -207,10 +247,9 @@ fn is_research_start(wt_dir: &Path, id: &str, val: &serde_json::Value) -> bool {
             .get("tags")
             .and_then(|v| v.as_array())
             .is_some_and(|arr| arr.iter().any(|t| t.as_str() == Some("research")))
-        || wt_dir.join(format!("{id}.report.md")).exists()
 }
 
-fn parse_start_file(wt_dir: &Path, path: &Path) -> Result<StartRunInfo, String> {
+fn parse_start_file_raw(path: &Path) -> Result<RawStartRunInfo, String> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let val: serde_json::Value = serde_json::from_str(&content)
@@ -275,45 +314,645 @@ fn parse_start_file(wt_dir: &Path, path: &Path) -> Result<StartRunInfo, String> 
             ));
         }
     };
-    let is_research = is_research_start(wt_dir, file_id, &val);
+    let is_research_field = is_research_field(&val);
     let started_at = match val.get("started_at") {
         Some(v) => v
             .as_u64()
             .ok_or_else(|| format!("start file {} has non-numeric started_at", path.display()))?,
         None => 0,
     };
-    Ok(StartRunInfo {
+    Ok(RawStartRunInfo {
         id: file_id.to_string(),
         request,
         surface,
         started_by,
         base,
         started_at,
-        is_research,
+        is_research_field,
     })
 }
 
-fn list_start_files(wt_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let read_dir = match std::fs::read_dir(wt_dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("failed to read {}: {e}", wt_dir.display())),
-    };
-    let mut entries = Vec::new();
-    for entry in read_dir {
-        let entry =
-            entry.map_err(|e| format!("failed to read entry in {}: {e}", wt_dir.display()))?;
-        let path = entry.path();
-        if path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with(".start.json"))
-        {
-            entries.push(path);
+fn lock_start_file_cache(
+    cache: &Mutex<HashMap<PathBuf, CachedStartFile>>,
+) -> Result<MutexGuard<'_, HashMap<PathBuf, CachedStartFile>>, String> {
+    cache
+        .lock()
+        .map_err(|_| "start file cache lock is poisoned".to_string())
+}
+
+fn lock_commit_subject_cache(
+    cache: &Mutex<HashMap<String, String>>,
+) -> Result<MutexGuard<'_, HashMap<String, String>>, String> {
+    cache
+        .lock()
+        .map_err(|_| "commit subject cache lock is poisoned".to_string())
+}
+
+fn parse_start_file_cached_in(
+    cache_lock: &Mutex<HashMap<PathBuf, CachedStartFile>>,
+    path: &Path,
+    metrics: &mut PollMetrics,
+) -> Result<RawStartRunInfo, String> {
+    let stamp = std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())));
+    if let Some((mtime, len)) = stamp {
+        let cache = lock_start_file_cache(cache_lock)?;
+        if let Some(entry) = cache.get(path) {
+            if entry.mtime == mtime && entry.len == len {
+                return Ok(entry.info.clone());
+            }
         }
     }
-    entries.sort();
-    Ok(entries)
+    metrics.start_file_parses += 1;
+    let info = parse_start_file_raw(path)?;
+    if let Some((mtime, len)) = stamp {
+        let mut cache = lock_start_file_cache(cache_lock)?;
+        if cache.len() >= 4096 && !cache.contains_key(path) {
+            cache.clear();
+        }
+        cache.insert(
+            path.to_path_buf(),
+            CachedStartFile {
+                mtime,
+                len,
+                info: info.clone(),
+            },
+        );
+    }
+    Ok(info)
+}
+
+fn parse_start_file_cached(
+    path: &Path,
+    metrics: &mut PollMetrics,
+) -> Result<RawStartRunInfo, String> {
+    parse_start_file_cached_in(start_file_cache(), path, metrics)
+}
+
+fn parse_start_file(wt_dir: &Path, path: &Path) -> Result<StartRunInfo, String> {
+    let mut metrics = PollMetrics::default();
+    let raw = parse_start_file_cached(path, &mut metrics)?;
+    let has_report = wt_dir.join(format!("{}.report.md", raw.id)).exists();
+    Ok(StartRunInfo {
+        id: raw.id,
+        request: raw.request,
+        surface: raw.surface,
+        started_by: raw.started_by,
+        base: raw.base,
+        started_at: raw.started_at,
+        is_research: raw.is_research_field || has_report,
+    })
+}
+
+struct StartIndex {
+    runs: Vec<StartRunInfo>,
+    by_request: BTreeMap<String, Vec<usize>>,
+}
+
+impl StartIndex {
+    fn load(wt_dir: &Path, metrics: &mut PollMetrics) -> Result<Self, String> {
+        metrics.start_dir_scans += 1;
+        let read_dir = match std::fs::read_dir(wt_dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Ok(Self {
+                    runs: Vec::new(),
+                    by_request: BTreeMap::new(),
+                });
+            }
+            Err(e) => return Err(format!("failed to read {}: {e}", wt_dir.display())),
+        };
+        let mut start_paths = Vec::new();
+        let mut report_ids: HashSet<String> = HashSet::new();
+        for entry in read_dir {
+            let entry =
+                entry.map_err(|e| format!("failed to read entry in {}: {e}", wt_dir.display()))?;
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name.ends_with(".start.json") {
+                    start_paths.push(path);
+                } else if let Some(id) = name.strip_suffix(".report.md") {
+                    if !id.is_empty() {
+                        report_ids.insert(id.to_string());
+                    }
+                }
+            }
+        }
+        start_paths.sort();
+
+        let mut runs = Vec::with_capacity(start_paths.len());
+        let mut by_request: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for path in start_paths {
+            let raw = parse_start_file_cached(&path, metrics)?;
+            let is_research = raw.is_research_field || report_ids.contains(&raw.id);
+            let idx = runs.len();
+            if let Some(ref req) = raw.request {
+                by_request.entry(req.clone()).or_default().push(idx);
+            }
+            runs.push(StartRunInfo {
+                id: raw.id,
+                request: raw.request,
+                surface: raw.surface,
+                started_by: raw.started_by,
+                base: raw.base,
+                started_at: raw.started_at,
+                is_research,
+            });
+        }
+        Ok(Self { runs, by_request })
+    }
+
+    fn request_runs(&self, request: &str) -> Vec<&StartRunInfo> {
+        self.by_request
+            .get(request)
+            .map(|indices| indices.iter().map(|&i| &self.runs[i]).collect())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Default)]
+struct RunDiskCache {
+    verdicts: HashMap<String, Option<ReviewVerdict>>,
+    summaries: HashMap<String, Option<serde_json::Value>>,
+}
+
+impl RunDiskCache {
+    fn verdict(&mut self, root: &Path, run_id: &str) -> Result<Option<ReviewVerdict>, String> {
+        if let Some(&v) = self.verdicts.get(run_id) {
+            return Ok(v);
+        }
+        let v = crate::queue_actions::read_verdict(root, run_id)?;
+        self.verdicts.insert(run_id.to_string(), v);
+        Ok(v)
+    }
+
+    fn is_left_out(&mut self, root: &Path, run_id: &str) -> Result<bool, String> {
+        Ok(crate::combine::is_left_out_verdict(
+            self.verdict(root, run_id)?,
+        ))
+    }
+
+    fn summary(
+        &mut self,
+        wt_dir: &Path,
+        run_id: &str,
+    ) -> Result<Option<&serde_json::Value>, String> {
+        if !self.summaries.contains_key(run_id) {
+            let summary_path = wt_dir.join(format!("{run_id}.json"));
+            let parsed = match std::fs::read_to_string(&summary_path) {
+                Ok(raw) => {
+                    let val: serde_json::Value = serde_json::from_str(&raw)
+                        .map_err(|e| format!("failed to parse {}: {e}", summary_path.display()))?;
+                    Some(val)
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => {
+                    return Err(format!("failed to read {}: {e}", summary_path.display()));
+                }
+            };
+            self.summaries.insert(run_id.to_string(), parsed);
+        }
+        Ok(self.summaries.get(run_id).and_then(Option::as_ref))
+    }
+
+    fn run_branch(&mut self, wt_dir: &Path, run_id: &str) -> Result<String, String> {
+        let summary_path = wt_dir.join(format!("{run_id}.json"));
+        let Some(val) = self.summary(wt_dir, run_id)? else {
+            return Err(format!(
+                "failed to read {}: {}",
+                summary_path.display(),
+                std::io::Error::from(ErrorKind::NotFound)
+            ));
+        };
+        let branch_hint = match val.get("branch") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => Some(s.clone()),
+            Some(_) => {
+                return Err(format!(
+                    "summary file {} has non-string branch",
+                    summary_path.display()
+                ));
+            }
+        };
+        Ok(branch_hint.unwrap_or_else(|| format!("wip/{run_id}")))
+    }
+}
+
+struct BranchRefInfo {
+    object_type: String,
+    sha: String,
+}
+
+#[derive(Default)]
+struct LazyGitBranches {
+    loaded: Option<Result<HashMap<String, BranchRefInfo>, String>>,
+}
+
+impl LazyGitBranches {
+    fn load<'a>(
+        &'a mut self,
+        root: &Path,
+        metrics: &mut PollMetrics,
+    ) -> Result<&'a HashMap<String, BranchRefInfo>, String> {
+        if self.loaded.is_none() {
+            metrics.git_branch_batch_calls += 1;
+            self.loaded = Some(load_git_branches(root));
+        }
+        match self.loaded.as_ref().unwrap() {
+            Ok(map) => Ok(map),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
+    fn resolve_branch_commit(
+        &mut self,
+        root: &Path,
+        run_id: &str,
+        branch: &str,
+        metrics: &mut PollMetrics,
+    ) -> Result<String, String> {
+        let map = self.load(root, metrics)?;
+        if let Some(info) = map.get(branch) {
+            if info.object_type == "commit" {
+                return Ok(info.sha.clone());
+            }
+        }
+        let rev = format!("refs/heads/{branch}^{{commit}}");
+        git_rev_parse(root, &rev)
+            .map_err(|e| format!("run {run_id}: branch {branch} does not resolve to a commit: {e}"))
+    }
+
+    fn check_recorded_run_branch(
+        &mut self,
+        root: &Path,
+        wt_dir: &Path,
+        run: &CombinedRun,
+        disk: &mut RunDiskCache,
+        metrics: &mut PollMetrics,
+    ) -> Result<CombinedRunBranchState, String> {
+        let branch = disk.run_branch(wt_dir, &run.id)?;
+        let map = self.load(root, metrics)?;
+        let Some(info) = map.get(&branch) else {
+            return Ok(CombinedRunBranchState::Gone);
+        };
+        let sha = if info.object_type == "commit" {
+            info.sha.clone()
+        } else {
+            let rev = format!("refs/heads/{branch}^{{commit}}");
+            git_rev_parse(root, &rev).map_err(|e| {
+                format!(
+                    "run {}: branch {branch} does not resolve to a commit: {e}",
+                    run.id
+                )
+            })?
+        };
+        if sha == run.tip {
+            Ok(CombinedRunBranchState::AtRecordedTip)
+        } else {
+            Ok(CombinedRunBranchState::Changed)
+        }
+    }
+
+    fn branch_matches_record(
+        &mut self,
+        root: &Path,
+        record: &CombineRecord,
+        metrics: &mut PollMetrics,
+    ) -> bool {
+        let expected = combine_record_tip(record);
+        let Ok(map) = self.load(root, metrics) else {
+            return false;
+        };
+        let Some(info) = map.get(&record.branch) else {
+            return false;
+        };
+        if info.object_type == "commit" {
+            info.sha == expected
+        } else {
+            let rev = format!("refs/heads/{}^{{commit}}", record.branch);
+            git_rev_parse(root, &rev).is_ok_and(|actual| actual == expected)
+        }
+    }
+}
+
+fn load_git_branches(root: &Path) -> Result<HashMap<String, BranchRefInfo>, String> {
+    let out = Command::new("git")
+        .args([
+            "for-each-ref",
+            "--format=%(refname:strip=2)%00%(objecttype)%00%(objectname)",
+            "refs/heads",
+        ])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("failed to run git for-each-ref: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("git for-each-ref failed: {stderr}"));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut map = HashMap::new();
+    for line in stdout.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split('\0');
+        let (Some(name), Some(object_type), Some(sha)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        map.insert(
+            name.to_string(),
+            BranchRefInfo {
+                object_type: object_type.to_string(),
+                sha: sha.to_string(),
+            },
+        );
+    }
+    Ok(map)
+}
+
+fn is_canonical_git_sha(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64)
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+fn run_git_with_stdin_lines(
+    root: &Path,
+    args: &[&str],
+    lines: &[&str],
+    label: &str,
+) -> Result<std::process::Output, String> {
+    let mut child = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run {label}: {e}"))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| format!("failed to open stdin for {label}"))?;
+    let out = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            let mut writer = BufWriter::new(stdin);
+            for line in lines {
+                if writeln!(writer, "{line}").is_err() {
+                    break;
+                }
+            }
+            let _ = writer.flush();
+        });
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("failed to wait for {label}: {e}"));
+        let join_res = writer
+            .join()
+            .map_err(|_| format!("stdin writer thread for {label} panicked"));
+        out.and_then(|o| join_res.map(|()| o))
+    })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("{label} failed: {stderr}"));
+    }
+    Ok(out)
+}
+
+fn run_git_log_subjects(root: &Path, shas: &[String]) -> Result<HashMap<String, String>, String> {
+    if shas.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let inputs: Vec<&str> = shas.iter().map(String::as_str).collect();
+    let out = run_git_with_stdin_lines(
+        root,
+        &[
+            "log",
+            "-z",
+            "--no-walk=unsorted",
+            "--format=%H%x00%s",
+            "--stdin",
+        ],
+        &inputs,
+        "git log",
+    )?;
+    let bytes = out.stdout.strip_suffix(b"\0").unwrap_or(&out.stdout);
+    let mut result = HashMap::new();
+    if bytes.is_empty() {
+        return Ok(result);
+    }
+    let mut parts = bytes.split(|&b| b == 0);
+    while let (Some(sha_bytes), Some(subj_bytes)) = (parts.next(), parts.next()) {
+        let sha = String::from_utf8_lossy(sha_bytes).into_owned();
+        let subj = String::from_utf8_lossy(subj_bytes).into_owned();
+        result.insert(sha, subj);
+    }
+    Ok(result)
+}
+
+fn run_git_cat_file_commits(
+    root: &Path,
+    shas: &[String],
+) -> Result<HashMap<String, String>, String> {
+    let valid_inputs: Vec<&str> = shas
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace))
+        .collect();
+    if valid_inputs.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let out = run_git_with_stdin_lines(
+        root,
+        &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+        &valid_inputs,
+        "git cat-file",
+    )?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut resolved = HashMap::new();
+    for (&input, line) in valid_inputs.iter().zip(stdout.lines()) {
+        let mut parts = line.split_whitespace();
+        let (Some(obj_name), Some(obj_type), None) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if obj_type == "commit" && is_canonical_git_sha(obj_name) {
+            resolved.insert(input.to_string(), obj_name.to_string());
+        }
+    }
+    Ok(resolved)
+}
+
+#[derive(Default)]
+struct CommitSubjectBatch {
+    subjects: HashMap<String, String>,
+    missing: HashSet<String>,
+}
+
+impl CommitSubjectBatch {
+    fn prefetch_with_cache(
+        &mut self,
+        root: &Path,
+        shas: &[String],
+        cache_lock: &Mutex<HashMap<String, String>>,
+        metrics: &mut PollMetrics,
+    ) -> Result<(), String> {
+        let mut uncached: Vec<String> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        {
+            let cache = lock_commit_subject_cache(cache_lock)?;
+            for sha in shas {
+                if !seen.insert(sha.as_str())
+                    || self.subjects.contains_key(sha)
+                    || self.missing.contains(sha)
+                {
+                    continue;
+                }
+                if sha.is_empty() || sha.chars().any(char::is_whitespace) {
+                    self.missing.insert(sha.clone());
+                    continue;
+                }
+                if is_canonical_git_sha(sha) {
+                    if let Some(subj) = cache.get(sha) {
+                        metrics.git_subject_cache_hits += 1;
+                        self.subjects.insert(sha.clone(), subj.clone());
+                        continue;
+                    }
+                }
+                uncached.push(sha.clone());
+            }
+        }
+        if uncached.is_empty() {
+            return Ok(());
+        }
+        let all_canonical = uncached.iter().all(|s| is_canonical_git_sha(s));
+        let fetched = if all_canonical {
+            metrics.git_subject_batch_calls += 1;
+            match run_git_log_subjects(root, &uncached) {
+                Ok(map) => Some((
+                    uncached
+                        .iter()
+                        .filter(|s| map.contains_key(*s))
+                        .map(|s| (s.clone(), s.clone()))
+                        .collect::<HashMap<_, _>>(),
+                    map,
+                )),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
+        let (input_to_full, by_full) = match fetched {
+            Some(pair) => pair,
+            None => {
+                let Ok(valid_map) = run_git_cat_file_commits(root, &uncached) else {
+                    for sha in uncached {
+                        self.missing.insert(sha);
+                    }
+                    return Ok(());
+                };
+                if valid_map.is_empty() {
+                    for sha in uncached {
+                        self.missing.insert(sha);
+                    }
+                    return Ok(());
+                }
+                let mut full_to_fetch: Vec<String> = Vec::new();
+                let mut cached_by_full: HashMap<String, String> = HashMap::new();
+                {
+                    let cache = lock_commit_subject_cache(cache_lock)?;
+                    let mut seen_full: HashSet<&str> = HashSet::new();
+                    for full_sha in valid_map.values() {
+                        if !seen_full.insert(full_sha.as_str()) {
+                            continue;
+                        }
+                        if let Some(subj) = cache.get(full_sha) {
+                            metrics.git_subject_cache_hits += 1;
+                            cached_by_full.insert(full_sha.clone(), subj.clone());
+                        } else {
+                            full_to_fetch.push(full_sha.clone());
+                        }
+                    }
+                }
+                if !full_to_fetch.is_empty() {
+                    metrics.git_subject_batch_calls += 1;
+                    if let Ok(fetched_map) = run_git_log_subjects(root, &full_to_fetch) {
+                        cached_by_full.extend(fetched_map);
+                    }
+                }
+                (valid_map, cached_by_full)
+            }
+        };
+
+        {
+            let mut cache = lock_commit_subject_cache(cache_lock)?;
+            if cache.len() >= 4096 {
+                cache.clear();
+            }
+            for (full_sha, subj) in &by_full {
+                if is_canonical_git_sha(full_sha) {
+                    cache.insert(full_sha.clone(), subj.clone());
+                }
+            }
+        }
+        for sha in uncached {
+            if let Some(full_sha) = input_to_full.get(&sha) {
+                if let Some(subj) = by_full.get(full_sha) {
+                    self.subjects.insert(sha, subj.clone());
+                    continue;
+                }
+            }
+            self.missing.insert(sha);
+        }
+        Ok(())
+    }
+
+    fn prefetch(
+        &mut self,
+        root: &Path,
+        shas: &[String],
+        metrics: &mut PollMetrics,
+    ) -> Result<(), String> {
+        self.prefetch_with_cache(root, shas, commit_subject_cache(), metrics)
+    }
+
+    fn resolve_with_cache(
+        &mut self,
+        root: &Path,
+        shas: &[String],
+        cache_lock: &Mutex<HashMap<String, String>>,
+        metrics: &mut PollMetrics,
+    ) -> Result<Vec<CommitSummary>, String> {
+        let needs_fetch = shas
+            .iter()
+            .any(|s| !self.subjects.contains_key(s) && !self.missing.contains(s));
+        if needs_fetch {
+            self.prefetch_with_cache(root, shas, cache_lock, metrics)?;
+        }
+        let mut commits = Vec::with_capacity(shas.len());
+        for sha in shas {
+            let subject = self.subjects.get(sha).cloned().ok_or_else(|| {
+                format!("failed to read subject for commit {sha}: commit not found")
+            })?;
+            commits.push(CommitSummary {
+                sha: sha.clone(),
+                subject,
+            });
+        }
+        Ok(commits)
+    }
+
+    fn resolve(
+        &mut self,
+        root: &Path,
+        shas: &[String],
+        metrics: &mut PollMetrics,
+    ) -> Result<Vec<CommitSummary>, String> {
+        self.resolve_with_cache(root, shas, commit_subject_cache(), metrics)
+    }
 }
 
 pub(crate) enum RequestOwnership {
@@ -328,20 +967,16 @@ pub(crate) enum RequestOwnershipError {
     IoOrParse(String),
 }
 
-pub(crate) fn check_request_ownership(
-    surface: &Surface,
+fn check_request_ownership_in_index(
+    surface_id: &str,
+    index: &StartIndex,
     request: &str,
 ) -> Result<RequestOwnership, RequestOwnershipError> {
-    let wt_dir = surface.root.join(".wt");
-    let entries = list_start_files(&wt_dir).map_err(RequestOwnershipError::IoOrParse)?;
     let mut owners: HashSet<Option<String>> = HashSet::new();
     let mut started_bys: HashSet<Option<String>> = HashSet::new();
-    for path in entries {
-        let info = parse_start_file(&wt_dir, &path).map_err(RequestOwnershipError::IoOrParse)?;
-        if info.request.as_deref() == Some(request) {
-            owners.insert(info.surface);
-            started_bys.insert(info.started_by);
-        }
+    for info in index.request_runs(request) {
+        owners.insert(info.surface.clone());
+        started_bys.insert(info.started_by.clone());
     }
     if owners.is_empty() {
         return Ok(RequestOwnership::NotFound);
@@ -357,17 +992,28 @@ pub(crate) fn check_request_ownership(
         )));
     }
     match owners.into_iter().next().flatten() {
-        Some(owner) if owner == surface.surface_id => Ok(RequestOwnership::Owned),
+        Some(owner) if owner == surface_id => Ok(RequestOwnership::Owned),
         Some(_) => Ok(RequestOwnership::OtherSurface),
         None => Ok(RequestOwnership::Unowned),
     }
 }
 
+pub(crate) fn check_request_ownership(
+    surface: &Surface,
+    request: &str,
+) -> Result<RequestOwnership, RequestOwnershipError> {
+    let wt_dir = surface.root.join(".wt");
+    let mut metrics = PollMetrics::default();
+    let index =
+        StartIndex::load(&wt_dir, &mut metrics).map_err(RequestOwnershipError::IoOrParse)?;
+    check_request_ownership_in_index(&surface.surface_id, &index, request)
+}
+
 pub fn owned_run_ids_in(records_dir: &Path, surface_id: &str) -> Result<HashSet<String>, String> {
-    let entries = list_start_files(records_dir)?;
+    let mut metrics = PollMetrics::default();
+    let index = StartIndex::load(records_dir, &mut metrics)?;
     let mut ids = HashSet::new();
-    for path in entries {
-        let info = parse_start_file(records_dir, &path)?;
+    for info in index.runs {
         if info.surface.as_deref() == Some(surface_id) {
             ids.insert(info.id);
         }
@@ -439,20 +1085,19 @@ pub fn run_request_id(root: &Path, run_id: &str) -> Result<Option<String>, Strin
     Ok(info.request)
 }
 
-pub fn request_readiness(root: &Path, request: &str) -> Result<Readiness, String> {
+fn request_readiness_with_index(
+    root: &Path,
+    request: &str,
+    index: &StartIndex,
+    disk: &mut RunDiskCache,
+) -> Result<Readiness, String> {
     crate::dispatch::validate_request_id(request)?;
     let wt_dir = root.join(".wt");
-    let entries = list_start_files(&wt_dir)?;
-    let mut matched_runs = Vec::new();
-    for path in entries {
-        let info = parse_start_file(&wt_dir, &path)?;
-        if info.is_research {
-            continue;
-        }
-        if info.request.as_deref() == Some(request) {
-            matched_runs.push(info);
-        }
-    }
+    let mut matched_runs: Vec<&StartRunInfo> = index
+        .request_runs(request)
+        .into_iter()
+        .filter(|info| !info.is_research)
+        .collect();
     if matched_runs.is_empty() {
         return Ok(Readiness::Waiting {
             reasons: vec!["no runs for request".to_string()],
@@ -467,9 +1112,9 @@ pub fn request_readiness(root: &Path, request: &str) -> Result<Readiness, String
     let mut active_runs = Vec::new();
     let mut left_out_ids: BTreeSet<String> = BTreeSet::new();
     for run in matched_runs {
-        let verdict = crate::queue_actions::read_verdict(root, &run.id)?;
+        let verdict = disk.verdict(root, &run.id)?;
         if crate::combine::is_left_out_verdict(verdict) {
-            left_out_ids.insert(run.id);
+            left_out_ids.insert(run.id.clone());
         } else {
             active_runs.push((run, verdict));
         }
@@ -493,10 +1138,8 @@ pub fn request_readiness(root: &Path, request: &str) -> Result<Readiness, String
     for (run, verdict) in active_runs {
         let id = &run.id;
         let summary_path = wt_dir.join(format!("{id}.json"));
-        let outcome = match std::fs::read_to_string(&summary_path) {
-            Ok(raw) => {
-                let val: serde_json::Value = serde_json::from_str(&raw)
-                    .map_err(|e| format!("failed to parse {}: {e}", summary_path.display()))?;
+        let outcome = match disk.summary(&wt_dir, id)? {
+            Some(val) => {
                 let outcome = val
                     .get("outcome")
                     .and_then(|v| v.as_str())
@@ -512,12 +1155,9 @@ pub fn request_readiness(root: &Path, request: &str) -> Result<Readiness, String
                 }
                 Some(outcome)
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
+            None => {
                 reasons.push(format!("{id}: unfinished"));
                 None
-            }
-            Err(e) => {
-                return Err(format!("failed to read {}: {e}", summary_path.display()));
             }
         };
 
@@ -553,6 +1193,15 @@ pub fn request_readiness(root: &Path, request: &str) -> Result<Readiness, String
     } else {
         Ok(Readiness::Waiting { reasons })
     }
+}
+
+pub fn request_readiness(root: &Path, request: &str) -> Result<Readiness, String> {
+    crate::dispatch::validate_request_id(request)?;
+    let wt_dir = root.join(".wt");
+    let mut metrics = PollMetrics::default();
+    let index = StartIndex::load(&wt_dir, &mut metrics)?;
+    let mut disk = RunDiskCache::default();
+    request_readiness_with_index(root, request, &index, &mut disk)
 }
 
 fn combine_record_path(root: &Path, request: &str) -> PathBuf {
@@ -674,82 +1323,26 @@ fn git_rev_parse(root: &Path, rev: &str) -> Result<String, String> {
     git_stdout(root, &["rev-parse", "--verify", rev])
 }
 
-fn git_commit_subject(root: &Path, sha: &str) -> Result<String, String> {
-    git_stdout(root, &["show", "-s", "--format=%s", sha])
-        .map_err(|e| format!("failed to read subject for commit {sha}: {e}"))
-}
-
-fn run_branch(wt_dir: &Path, run_id: &str) -> Result<String, String> {
-    let summary_path = wt_dir.join(format!("{run_id}.json"));
-    let raw = std::fs::read_to_string(&summary_path)
-        .map_err(|e| format!("failed to read {}: {e}", summary_path.display()))?;
-    let val: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|e| format!("failed to parse {}: {e}", summary_path.display()))?;
-    let branch_hint = match val.get("branch") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(s)) => Some(s.clone()),
-        Some(_) => {
-            return Err(format!(
-                "summary file {} has non-string branch",
-                summary_path.display()
-            ));
-        }
-    };
-    Ok(branch_hint.unwrap_or_else(|| format!("wip/{run_id}")))
-}
-
-fn git_branch_exists(root: &Path, run_id: &str, branch: &str) -> Result<bool, String> {
-    let ref_name = format!("refs/heads/{branch}");
-    let out = Command::new("git")
-        .args(["show-ref", "--verify", "--quiet", &ref_name])
-        .current_dir(root)
-        .output()
-        .map_err(|e| {
-            format!("run {run_id}: failed to check branch {branch} with git show-ref: {e}")
-        })?;
-    match out.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        code => {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let status_desc = match code {
-                Some(c) => format!("exit code {c}"),
-                None => "terminated by signal".to_string(),
-            };
-            if stderr.is_empty() {
-                Err(format!(
-                    "run {run_id}: git show-ref failed for branch {branch} ({status_desc})"
-                ))
-            } else {
-                Err(format!(
-                    "run {run_id}: git show-ref failed for branch {branch} ({status_desc}): {stderr}"
-                ))
-            }
-        }
-    }
-}
-
-fn resolve_current_run_tips(root: &Path, request: &str) -> Result<Vec<CombinedRun>, String> {
+fn resolve_current_run_tips_with_index(
+    root: &Path,
+    request: &str,
+    index: &StartIndex,
+    disk: &mut RunDiskCache,
+    branches: &mut LazyGitBranches,
+    metrics: &mut PollMetrics,
+) -> Result<Vec<CombinedRun>, String> {
     let wt_dir = root.join(".wt");
-    let entries = list_start_files(&wt_dir)?;
     let mut tips = BTreeMap::new();
-    for path in entries {
-        let info = parse_start_file(&wt_dir, &path)?;
-        if info.is_research || info.request.as_deref() != Some(request) {
+    for info in index.request_runs(request) {
+        if info.is_research {
             continue;
         }
-        if crate::combine::is_run_left_out(root, &info.id)? {
+        if disk.is_left_out(root, &info.id)? {
             continue;
         }
-        let branch = run_branch(&wt_dir, &info.id)?;
-        let rev = format!("refs/heads/{branch}^{{commit}}");
-        let sha = git_rev_parse(root, &rev).map_err(|e| {
-            format!(
-                "run {}: branch {branch} does not resolve to a commit: {e}",
-                info.id
-            )
-        })?;
-        tips.insert(info.id, sha);
+        let branch = disk.run_branch(&wt_dir, &info.id)?;
+        let sha = branches.resolve_branch_commit(root, &info.id, &branch, metrics)?;
+        tips.insert(info.id.clone(), sha);
     }
     Ok(tips
         .into_iter()
@@ -775,51 +1368,38 @@ enum CombinedRunBranchState {
     Changed,
 }
 
-fn check_recorded_run_branch(
+fn active_request_run_ids_with_index(
     root: &Path,
-    wt_dir: &Path,
-    run: &CombinedRun,
-) -> Result<CombinedRunBranchState, String> {
-    let branch = run_branch(wt_dir, &run.id)?;
-    if !git_branch_exists(root, &run.id, &branch)? {
-        return Ok(CombinedRunBranchState::Gone);
-    }
-    let rev = format!("refs/heads/{branch}^{{commit}}");
-    let sha = git_rev_parse(root, &rev).map_err(|e| {
-        format!(
-            "run {}: branch {branch} does not resolve to a commit: {e}",
-            run.id
-        )
-    })?;
-    if sha == run.tip {
-        Ok(CombinedRunBranchState::AtRecordedTip)
-    } else {
-        Ok(CombinedRunBranchState::Changed)
-    }
-}
-
-fn active_request_run_ids(root: &Path, request: &str) -> Result<Vec<String>, String> {
-    let wt_dir = root.join(".wt");
-    let entries = list_start_files(&wt_dir)?;
+    request: &str,
+    index: &StartIndex,
+    disk: &mut RunDiskCache,
+) -> Result<Vec<String>, String> {
     let mut run_ids = Vec::new();
-    for path in entries {
-        let info = parse_start_file(&wt_dir, &path)?;
-        if info.is_research || info.request.as_deref() != Some(request) {
+    for info in index.request_runs(request) {
+        if info.is_research {
             continue;
         }
-        if crate::combine::is_run_left_out(root, &info.id)? {
+        if disk.is_left_out(root, &info.id)? {
             continue;
         }
-        run_ids.push(info.id);
+        run_ids.push(info.id.clone());
     }
     Ok(run_ids)
 }
 
-fn request_is_done(root: &Path, request: &str, rec: &CombineRecord) -> Result<bool, String> {
+fn request_is_done_with_index(
+    root: &Path,
+    request: &str,
+    rec: &CombineRecord,
+    index: &StartIndex,
+    disk: &mut RunDiskCache,
+    branches: &mut LazyGitBranches,
+    metrics: &mut PollMetrics,
+) -> Result<bool, String> {
     if rec.state != CombineState::Combined {
         return Ok(false);
     }
-    let active_runs = active_request_run_ids(root, request)?;
+    let active_runs = active_request_run_ids_with_index(root, request, index, disk)?;
     if active_runs.is_empty() {
         return Ok(false);
     }
@@ -831,7 +1411,7 @@ fn request_is_done(root: &Path, request: &str, rec: &CombineRecord) -> Result<bo
         let Some(&recorded_run) = recorded_by_id.get(run_id.as_str()) else {
             return Ok(false);
         };
-        match check_recorded_run_branch(root, &wt_dir, recorded_run)? {
+        match branches.check_recorded_run_branch(root, &wt_dir, recorded_run, disk, metrics)? {
             CombinedRunBranchState::Gone => any_branch_gone = true,
             CombinedRunBranchState::AtRecordedTip => {}
             CombinedRunBranchState::Changed => return Ok(false),
@@ -840,10 +1420,30 @@ fn request_is_done(root: &Path, request: &str, rec: &CombineRecord) -> Result<bo
     Ok(any_branch_gone)
 }
 
+fn request_is_done(root: &Path, request: &str, rec: &CombineRecord) -> Result<bool, String> {
+    let wt_dir = root.join(".wt");
+    let mut metrics = PollMetrics::default();
+    let index = StartIndex::load(&wt_dir, &mut metrics)?;
+    let mut disk = RunDiskCache::default();
+    let mut branches = LazyGitBranches::default();
+    request_is_done_with_index(
+        root,
+        request,
+        rec,
+        &index,
+        &mut disk,
+        &mut branches,
+        &mut metrics,
+    )
+}
+
 fn check_record_combined_for_request(
     root: &Path,
     request: &str,
     run_ids: &[&str],
+    disk: &mut RunDiskCache,
+    branches: &mut LazyGitBranches,
+    metrics: &mut PollMetrics,
 ) -> Result<BTreeSet<String>, String> {
     let Some(rec) = load_combine_record(root, request)? else {
         return Ok(BTreeSet::new());
@@ -857,7 +1457,7 @@ fn check_record_combined_for_request(
         if !run_ids.contains(&run.id.as_str()) {
             continue;
         }
-        match check_recorded_run_branch(root, &wt_dir, run)? {
+        match branches.check_recorded_run_branch(root, &wt_dir, run, disk, metrics)? {
             CombinedRunBranchState::Gone | CombinedRunBranchState::AtRecordedTip => {
                 combined.insert(run.id.clone());
             }
@@ -878,8 +1478,18 @@ pub fn combined_run_ids(
         }
     }
     let mut combined = BTreeSet::new();
+    let mut disk = RunDiskCache::default();
+    let mut branches = LazyGitBranches::default();
+    let mut metrics = PollMetrics::default();
     for (request, run_ids) in by_request {
-        combined.extend(check_record_combined_for_request(root, request, &run_ids)?);
+        combined.extend(check_record_combined_for_request(
+            root,
+            request,
+            &run_ids,
+            &mut disk,
+            &mut branches,
+            &mut metrics,
+        )?);
     }
     Ok(combined)
 }
@@ -890,12 +1500,6 @@ fn combine_record_tip(record: &CombineRecord) -> &str {
 
 fn is_record_pushed(published: &PublishedRecord, record: &CombineRecord) -> bool {
     published.pushed_commit.as_deref() == Some(combine_record_tip(record))
-}
-
-fn branch_matches_record(root: &Path, record: &CombineRecord) -> bool {
-    let expected = combine_record_tip(record);
-    let rev = format!("refs/heads/{}^{{commit}}", record.branch);
-    git_rev_parse(root, &rev).is_ok_and(|actual| actual == expected)
 }
 
 fn format_record_failure(record: &CombineRecord, record_path: &Path) -> Result<String, String> {
@@ -1085,7 +1689,10 @@ fn ready_waiting_reason(conversation_busy: bool) -> String {
 
 pub fn maybe_combine(surface: &Surface, request: &str) -> Result<bool, String> {
     crate::dispatch::validate_request_id(request)?;
-    match check_request_ownership(surface, request) {
+    let wt_dir = surface.root.join(".wt");
+    let mut metrics = PollMetrics::default();
+    let index = StartIndex::load(&wt_dir, &mut metrics)?;
+    match check_request_ownership_in_index(&surface.surface_id, &index, request) {
         Ok(RequestOwnership::Owned) => {}
         Ok(
             RequestOwnership::OtherSurface | RequestOwnership::Unowned | RequestOwnership::NotFound,
@@ -1097,7 +1704,8 @@ pub fn maybe_combine(surface: &Surface, request: &str) -> Result<bool, String> {
     if conversation_busy(surface) {
         return Ok(false);
     }
-    match request_readiness(&surface.root, request)? {
+    let mut disk = RunDiskCache::default();
+    match request_readiness_with_index(&surface.root, request, &index, &mut disk)? {
         Readiness::Waiting { .. } | Readiness::Redone => return Ok(false),
         Readiness::Ready => {}
     }
@@ -1109,13 +1717,29 @@ pub fn maybe_combine(surface: &Surface, request: &str) -> Result<bool, String> {
         return Ok(false);
     }
 
+    let mut branches = LazyGitBranches::default();
     if let Some(rec) = load_combine_record(&surface.root, request)? {
-        if request_is_done(&surface.root, request, &rec)? {
+        if request_is_done_with_index(
+            &surface.root,
+            request,
+            &rec,
+            &index,
+            &mut disk,
+            &mut branches,
+            &mut metrics,
+        )? {
             return Ok(false);
         }
     }
 
-    let current_runs = resolve_current_run_tips(&surface.root, request)?;
+    let current_runs = resolve_current_run_tips_with_index(
+        &surface.root,
+        request,
+        &index,
+        &mut disk,
+        &mut branches,
+        &mut metrics,
+    )?;
 
     {
         let mut inner = surface.requests.lock_inner();
@@ -1315,18 +1939,6 @@ pub fn maybe_combine(surface: &Surface, request: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-fn resolve_commit_summaries(root: &Path, shas: &[String]) -> Result<Vec<CommitSummary>, String> {
-    let mut commits = Vec::with_capacity(shas.len());
-    for sha in shas {
-        let subject = git_commit_subject(root, sha)?;
-        commits.push(CommitSummary {
-            sha: sha.clone(),
-            subject,
-        });
-    }
-    Ok(commits)
-}
-
 fn suggested_pr_fields(commits: &[CommitSummary]) -> (Option<String>, Option<String>) {
     if commits.is_empty() {
         return (None, None);
@@ -1348,33 +1960,43 @@ struct RequestGroup {
     started_bys: HashSet<Option<String>>,
 }
 
-pub fn list_requests(surface: &Surface) -> Result<Vec<RequestStatus>, String> {
+struct RequestBuildContext<'a> {
+    index: &'a StartIndex,
+    disk: &'a mut RunDiskCache,
+    branches: &'a mut LazyGitBranches,
+    subjects: &'a mut CommitSubjectBatch,
+    metrics: &'a mut PollMetrics,
+}
+
+fn list_requests_with_metrics(
+    surface: &Surface,
+    metrics: &mut PollMetrics,
+) -> Result<Vec<RequestStatus>, String> {
     let wt_dir = surface.root.join(".wt");
-    let entries = list_start_files(&wt_dir)?;
+    let index = StartIndex::load(&wt_dir, metrics)?;
     let mut groups: BTreeMap<String, RequestGroup> = BTreeMap::new();
-    for path in entries {
-        let info = parse_start_file(&wt_dir, &path)?;
-        let Some(req_id) = info.request else {
+    for info in &index.runs {
+        let Some(ref req_id) = info.request else {
             continue;
         };
         let entry = groups
             .entry(req_id.clone())
             .or_insert_with(|| RequestGroup {
-                request: req_id,
+                request: req_id.clone(),
                 max_started_at: 0,
                 runs: Vec::new(),
                 owners: HashSet::new(),
                 started_bys: HashSet::new(),
             });
-        entry.owners.insert(info.surface);
-        entry.started_bys.insert(info.started_by);
+        entry.owners.insert(info.surface.clone());
+        entry.started_bys.insert(info.started_by.clone());
         if info.is_research {
             continue;
         }
         if info.started_at > entry.max_started_at {
             entry.max_started_at = info.started_at;
         }
-        entry.runs.push((info.started_at, info.id));
+        entry.runs.push((info.started_at, info.id.clone()));
     }
 
     let mut ordered: Vec<RequestGroup> = Vec::new();
@@ -1406,9 +2028,33 @@ pub fn list_requests(surface: &Surface) -> Result<Vec<RequestStatus>, String> {
             .then_with(|| b.request.cmp(&a.request))
     });
 
+    let mut records: Vec<Result<Option<CombineRecord>, String>> = Vec::with_capacity(ordered.len());
+    let mut all_commit_shas: Vec<String> = Vec::new();
+    for group in &ordered {
+        let rec_res = load_combine_record(&surface.root, &group.request);
+        if let Ok(Some(ref rec)) = rec_res {
+            all_commit_shas.extend(rec.commits.iter().cloned());
+        }
+        records.push(rec_res);
+    }
+
+    let mut disk = RunDiskCache::default();
+    let mut branches = LazyGitBranches::default();
+    let mut subjects = CommitSubjectBatch::default();
+    if !all_commit_shas.is_empty() {
+        subjects.prefetch(&surface.root, &all_commit_shas, metrics)?;
+    }
+
     let busy = conversation_busy(surface);
+    let mut ctx = RequestBuildContext {
+        index: &index,
+        disk: &mut disk,
+        branches: &mut branches,
+        subjects: &mut subjects,
+        metrics,
+    };
     let mut result = Vec::with_capacity(ordered.len());
-    for mut group in ordered {
+    for (mut group, record_res) in ordered.into_iter().zip(records) {
         group
             .runs
             .sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -1420,9 +2066,16 @@ pub fn list_requests(surface: &Surface) -> Result<Vec<RequestStatus>, String> {
             run_ids,
             started_by,
             busy,
+            record_res,
+            &mut ctx,
         ));
     }
     Ok(result)
+}
+
+pub fn list_requests(surface: &Surface) -> Result<Vec<RequestStatus>, String> {
+    let mut metrics = PollMetrics::default();
+    list_requests_with_metrics(surface, &mut metrics)
 }
 
 fn build_request_status(
@@ -1431,21 +2084,20 @@ fn build_request_status(
     runs: Vec<String>,
     started_by: Option<String>,
     conversation_busy: bool,
+    record_res: Result<Option<CombineRecord>, String>,
+    ctx: &mut RequestBuildContext<'_>,
 ) -> RequestStatus {
     let is_combining = surface.requests.is_combining(&request);
 
-    let record_res = load_combine_record(&surface.root, &request);
     let published_res = load_published_record(&surface.root, &request);
     let attempt_res = load_attempt_record(&surface.root, &request);
     let left_out_res: Result<Vec<String>, String> = runs
         .iter()
-        .filter_map(
-            |id| match crate::combine::is_run_left_out(&surface.root, id) {
-                Ok(true) => Some(Ok(id.clone())),
-                Ok(false) => None,
-                Err(e) => Some(Err(e)),
-            },
-        )
+        .filter_map(|id| match ctx.disk.is_left_out(&surface.root, id) {
+            Ok(true) => Some(Ok(id.clone())),
+            Ok(false) => None,
+            Err(e) => Some(Err(e)),
+        })
         .collect();
     let left_out = left_out_res.as_ref().ok().cloned().unwrap_or_default();
 
@@ -1485,7 +2137,7 @@ fn build_request_status(
     if is_combining {
         status.state = "combining".to_string();
         if let Ok(Some(rec)) = record_res {
-            populate_record_metadata(&surface.root, &rec, &mut status);
+            populate_record_metadata(&surface.root, &rec, &mut status, ctx);
         }
         return status;
     }
@@ -1526,12 +2178,12 @@ fn build_request_status(
     if published.landed_head.is_some() {
         status.state = "landed".to_string();
         if let Some(ref rec) = record {
-            populate_record_metadata(&surface.root, rec, &mut status);
+            populate_record_metadata(&surface.root, rec, &mut status, ctx);
         }
         return status;
     }
 
-    match request_readiness(&surface.root, &request) {
+    match request_readiness_with_index(&surface.root, &request, ctx.index, ctx.disk) {
         Err(e) => {
             status.state = "error".to_string();
             status.error = Some(e);
@@ -1540,7 +2192,7 @@ fn build_request_status(
         Ok(Readiness::Redone) => {
             status.state = "redone".to_string();
             if let Some(ref rec) = record {
-                populate_record_metadata(&surface.root, rec, &mut status);
+                populate_record_metadata(&surface.root, rec, &mut status, ctx);
             }
             status
         }
@@ -1548,16 +2200,24 @@ fn build_request_status(
             status.state = "waiting".to_string();
             status.waiting_reasons = reasons;
             if let Some(ref rec) = record {
-                populate_record_metadata(&surface.root, rec, &mut status);
+                populate_record_metadata(&surface.root, rec, &mut status, ctx);
             }
             status
         }
         Ok(Readiness::Ready) => {
             if let Some(ref rec) = record {
-                match request_is_done(&surface.root, &request, rec) {
+                match request_is_done_with_index(
+                    &surface.root,
+                    &request,
+                    rec,
+                    ctx.index,
+                    ctx.disk,
+                    ctx.branches,
+                    ctx.metrics,
+                ) {
                     Ok(true) => {
                         status.state = "done".to_string();
-                        populate_record_metadata(&surface.root, rec, &mut status);
+                        populate_record_metadata(&surface.root, rec, &mut status, ctx);
                         return status;
                     }
                     Ok(false) => {}
@@ -1568,7 +2228,14 @@ fn build_request_status(
                     }
                 }
             }
-            let current_runs = match resolve_current_run_tips(&surface.root, &request) {
+            let current_runs = match resolve_current_run_tips_with_index(
+                &surface.root,
+                &request,
+                ctx.index,
+                ctx.disk,
+                ctx.branches,
+                ctx.metrics,
+            ) {
                 Ok(t) => t,
                 Err(e) => {
                     status.state = "error".to_string();
@@ -1591,11 +2258,14 @@ fn build_request_status(
             if !record_runs_match_tips(&rec, &current_runs) {
                 status.state = "waiting".to_string();
                 status.waiting_reasons = vec![ready_waiting_reason(conversation_busy)];
-                populate_record_metadata(&surface.root, &rec, &mut status);
+                populate_record_metadata(&surface.root, &rec, &mut status, ctx);
                 return status;
             }
 
-            let commits = match resolve_commit_summaries(&surface.root, &rec.commits) {
+            let commits = match ctx
+                .subjects
+                .resolve(&surface.root, &rec.commits, ctx.metrics)
+            {
                 Ok(c) => c,
                 Err(e) => {
                     status.state = "error".to_string();
@@ -1615,7 +2285,10 @@ fn build_request_status(
 
             match rec.state {
                 CombineState::Combined => {
-                    if branch_matches_record(&surface.root, &rec) {
+                    if ctx
+                        .branches
+                        .branch_matches_record(&surface.root, &rec, ctx.metrics)
+                    {
                         status.state = "combined".to_string();
                         let (title, body) = suggested_pr_fields(&status.commits);
                         status.suggested_title = title;
@@ -1637,10 +2310,15 @@ fn build_request_status(
     }
 }
 
-fn populate_record_metadata(root: &Path, rec: &CombineRecord, status: &mut RequestStatus) {
+fn populate_record_metadata(
+    root: &Path,
+    rec: &CombineRecord,
+    status: &mut RequestStatus,
+    ctx: &mut RequestBuildContext<'_>,
+) {
     status.branch = Some(rec.branch.clone());
     status.base = Some(rec.base.clone());
-    if let Ok(commits) = resolve_commit_summaries(root, &rec.commits) {
+    if let Ok(commits) = ctx.subjects.resolve(root, &rec.commits, ctx.metrics) {
         status.commits = commits;
     }
     status.check = Some(rec.check);
@@ -1991,5 +2669,558 @@ impl SurfacePublishTool {
 impl blyte_agent::tools::PublishTool for SurfacePublishTool {
     fn publish(&self, request: &str, title: &str, body: &str) -> Result<String, String> {
         publish_request_with_approval(&self.surface, self.approver.as_ref(), request, title, body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::serve::OpenCodes;
+    use crate::session::{EntryBody, PromptRunner, Session};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+
+    struct NoopRunner;
+
+    impl PromptRunner for NoopRunner {
+        fn run(
+            &mut self,
+            _prompt: &str,
+            _model: &str,
+            _emit: &(dyn Fn(EntryBody) + Sync),
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn init_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        git(dir.path(), &["init", "-b", "main"]);
+        git(dir.path(), &["config", "user.email", "test@example.com"]);
+        git(dir.path(), &["config", "user.name", "Test"]);
+        std::fs::write(dir.path().join("README.md"), "base\n").expect("write readme");
+        git(dir.path(), &["add", "README.md"]);
+        git(dir.path(), &["commit", "-m", "initial commit"]);
+        dir
+    }
+
+    fn create_branch_with_commit(
+        repo: &Path,
+        branch: &str,
+        file: &str,
+        content: &str,
+        message: &str,
+    ) -> String {
+        git(repo, &["checkout", "-b", branch, "main"]);
+        std::fs::write(repo.join(file), content).expect("write file");
+        git(repo, &["add", file]);
+        git(repo, &["commit", "-m", message]);
+        let sha = git(repo, &["rev-parse", "HEAD"]);
+        git(repo, &["checkout", "main"]);
+        sha
+    }
+
+    fn make_surface(root: PathBuf, surface_id: &str) -> Surface {
+        let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+        let mcp = Arc::new(crate::mcp::McpManager::empty_in(&root));
+        Surface {
+            surface_id: surface_id.to_string(),
+            surface_name: "test-surface".to_string(),
+            root,
+            repo: "test-repo".to_string(),
+            session,
+            session_id: "sess-test".to_string(),
+            started_at: 1_700_000_000,
+            runtime: crate::surface_version::SurfaceRuntimeInfo::current().expect("runtime"),
+            days: 14,
+            token: "test-token".to_string(),
+            message_credential: "test-cred".to_string(),
+            open_codes: OpenCodes::new(),
+            requests: Arc::new(RequestsState::new()),
+            publisher: Arc::new(RealPublisher),
+            mcp,
+            reconcile_lock: Mutex::new(()),
+            reconcile_requested: AtomicBool::new(false),
+        }
+    }
+
+    fn write_start_record(
+        repo: &Path,
+        run_id: &str,
+        request: &str,
+        surface_id: &str,
+        started_at: u64,
+    ) {
+        let wt = repo.join(".wt");
+        std::fs::create_dir_all(&wt).expect("mkdir .wt");
+        let payload = serde_json::json!({
+            "id": run_id,
+            "request": request,
+            "surface": surface_id,
+            "base": "main",
+            "started_at": started_at,
+        });
+        std::fs::write(
+            wt.join(format!("{run_id}.start.json")),
+            serde_json::to_vec(&payload).expect("serialize start"),
+        )
+        .expect("write start");
+    }
+
+    fn write_run_summary_and_accept(repo: &Path, run_id: &str) {
+        let wt = repo.join(".wt");
+        std::fs::create_dir_all(&wt).expect("mkdir .wt");
+        let summary = serde_json::json!({
+            "id": run_id,
+            "outcome": "verified",
+            "branch": format!("wip/{run_id}"),
+        });
+        std::fs::write(
+            wt.join(format!("{run_id}.json")),
+            serde_json::to_vec(&summary).expect("serialize summary"),
+        )
+        .expect("write summary");
+        std::fs::write(
+            wt.join(format!("{run_id}.checks.json")),
+            serde_json::to_vec(&serde_json::json!({"flags": []})).expect("serialize checks"),
+        )
+        .expect("write checks");
+        crate::queue_actions::record_verdict(repo, run_id, ReviewVerdict::Accepted, "ok", 200)
+            .expect("record verdict");
+    }
+
+    fn write_combine_record(repo: &Path, record: &CombineRecord) {
+        let path = combine_record_path(repo, &record.request);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir combine");
+        }
+        std::fs::write(path, serde_json::to_vec(record).expect("serialize combine"))
+            .expect("write combine");
+    }
+
+    #[test]
+    fn multi_request_listing_scans_start_files_once_and_batches_git_lookups() {
+        let repo = init_repo();
+        let surface_id = "s0000000000000001";
+        let surface = make_surface(repo.path().to_path_buf(), surface_id);
+
+        let r1_tip = create_branch_with_commit(
+            repo.path(),
+            "wip/R1",
+            "r1.txt",
+            "r1\n",
+            "feat: implement first run",
+        );
+        let r2_tip = create_branch_with_commit(
+            repo.path(),
+            "wip/R2",
+            "r2.txt",
+            "r2\n",
+            "feat: implement second run",
+        );
+        git(repo.path(), &["checkout", "-b", "combine/req-1", "main"]);
+        std::fs::write(repo.path().join("c1.txt"), "c1\n").expect("c1");
+        git(repo.path(), &["add", "c1.txt"]);
+        git(repo.path(), &["commit", "-m", "feat: req1 commit one"]);
+        let c1 = git(repo.path(), &["rev-parse", "HEAD"]);
+        std::fs::write(repo.path().join("c2.txt"), "c2\n").expect("c2");
+        git(repo.path(), &["add", "c2.txt"]);
+        git(repo.path(), &["commit", "-m", "feat: req1 commit two"]);
+        let c2 = git(repo.path(), &["rev-parse", "HEAD"]);
+        git(repo.path(), &["checkout", "main"]);
+
+        write_start_record(repo.path(), "R1", "req-1", surface_id, 100);
+        write_start_record(repo.path(), "R2", "req-1", surface_id, 101);
+        write_run_summary_and_accept(repo.path(), "R1");
+        write_run_summary_and_accept(repo.path(), "R2");
+        write_combine_record(
+            repo.path(),
+            &CombineRecord {
+                request: "req-1".to_string(),
+                base: "main".to_string(),
+                branch: "combine/req-1".to_string(),
+                runs: vec![
+                    CombinedRun {
+                        id: "R1".to_string(),
+                        tip: r1_tip,
+                    },
+                    CombinedRun {
+                        id: "R2".to_string(),
+                        tip: r2_tip,
+                    },
+                ],
+                commits: vec![c1.clone(), c2.clone()],
+                check: CombineCheck::Ran,
+                state: CombineState::Combined,
+                conflicting_run: None,
+                conflicting_files: Vec::new(),
+                failing_step: None,
+                output_tail: None,
+            },
+        );
+
+        let r3_tip =
+            create_branch_with_commit(repo.path(), "wip/R3", "r3.txt", "r3\n", "fix: third run");
+        let r4_tip =
+            create_branch_with_commit(repo.path(), "wip/R4", "r4.txt", "r4\n", "fix: fourth run");
+        git(repo.path(), &["branch", "-D", "wip/R4"]);
+        let c3 = create_branch_with_commit(
+            repo.path(),
+            "combine/req-2",
+            "c3.txt",
+            "c3\n",
+            "fix: req2 combined commit",
+        );
+        write_start_record(repo.path(), "R3", "req-2", surface_id, 200);
+        write_start_record(repo.path(), "R4", "req-2", surface_id, 201);
+        write_run_summary_and_accept(repo.path(), "R3");
+        write_run_summary_and_accept(repo.path(), "R4");
+        write_combine_record(
+            repo.path(),
+            &CombineRecord {
+                request: "req-2".to_string(),
+                base: "main".to_string(),
+                branch: "combine/req-2".to_string(),
+                runs: vec![
+                    CombinedRun {
+                        id: "R3".to_string(),
+                        tip: r3_tip,
+                    },
+                    CombinedRun {
+                        id: "R4".to_string(),
+                        tip: r4_tip,
+                    },
+                ],
+                commits: vec![c3.clone()],
+                check: CombineCheck::Ran,
+                state: CombineState::Combined,
+                conflicting_run: None,
+                conflicting_files: Vec::new(),
+                failing_step: None,
+                output_tail: None,
+            },
+        );
+
+        let r5_tip =
+            create_branch_with_commit(repo.path(), "wip/R5", "r5.txt", "r5\n", "chore: fifth run");
+        let missing_sha = "1111111111111111111111111111111111111111".to_string();
+        write_start_record(repo.path(), "R5", "req-3", surface_id, 300);
+        write_run_summary_and_accept(repo.path(), "R5");
+        write_combine_record(
+            repo.path(),
+            &CombineRecord {
+                request: "req-3".to_string(),
+                base: "main".to_string(),
+                branch: "combine/req-3".to_string(),
+                runs: vec![CombinedRun {
+                    id: "R5".to_string(),
+                    tip: r5_tip,
+                }],
+                commits: vec![missing_sha.clone()],
+                check: CombineCheck::Ran,
+                state: CombineState::Combined,
+                conflicting_run: None,
+                conflicting_files: Vec::new(),
+                failing_step: None,
+                output_tail: None,
+            },
+        );
+
+        write_start_record(repo.path(), "R6", "req-4", surface_id, 400);
+        write_run_summary_and_accept(repo.path(), "R6");
+
+        write_start_record(repo.path(), "R7", "req-5", surface_id, 500);
+
+        write_start_record(repo.path(), "R8", "req-other", "s0000000000000099", 600);
+
+        let mut metrics1 = PollMetrics::default();
+        let first = list_requests_with_metrics(&surface, &mut metrics1).expect("first list");
+
+        assert_eq!(first.len(), 5);
+        assert_eq!(first[0].request, "req-5");
+        assert_eq!(first[0].state, "waiting");
+
+        assert_eq!(first[1].request, "req-4");
+        assert_eq!(first[1].state, "error");
+        assert!(
+            first[1].error.as_deref().is_some_and(|e| e.contains("R6")),
+            "expected missing branch error for R6: {:?}",
+            first[1].error
+        );
+
+        assert_eq!(first[2].request, "req-3");
+        assert_eq!(first[2].state, "error");
+        assert!(
+            first[2]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains(&missing_sha)),
+            "expected missing commit error for req-3: {:?}",
+            first[2].error
+        );
+
+        assert_eq!(first[3].request, "req-2");
+        assert_eq!(first[3].state, "done");
+        assert_eq!(first[3].commits.len(), 1);
+        assert_eq!(first[3].commits[0].sha, c3);
+        assert_eq!(first[3].commits[0].subject, "fix: req2 combined commit");
+
+        assert_eq!(first[4].request, "req-1");
+        assert_eq!(first[4].state, "combined");
+        assert_eq!(first[4].commits.len(), 2);
+        assert_eq!(first[4].commits[0].sha, c1);
+        assert_eq!(first[4].commits[0].subject, "feat: req1 commit one");
+        assert_eq!(first[4].commits[1].sha, c2);
+        assert_eq!(first[4].commits[1].subject, "feat: req1 commit two");
+        assert_eq!(
+            first[4].suggested_title.as_deref(),
+            Some("feat: req1 commit one")
+        );
+        assert_eq!(
+            first[4].suggested_body.as_deref(),
+            Some("feat: req1 commit one\nfeat: req1 commit two")
+        );
+
+        assert_eq!(metrics1.start_dir_scans, 1);
+        assert_eq!(metrics1.start_file_parses, 8);
+        assert_eq!(metrics1.git_branch_batch_calls, 1);
+        assert!(metrics1.git_subject_batch_calls <= 2);
+
+        let mut metrics2 = PollMetrics::default();
+        let second = list_requests_with_metrics(&surface, &mut metrics2).expect("second list");
+
+        assert_eq!(
+            serde_json::to_value(&second).expect("json 2"),
+            serde_json::to_value(&first).expect("json 1")
+        );
+        assert_eq!(metrics2.start_dir_scans, 1);
+        assert_eq!(metrics2.start_file_parses, 0);
+        assert_eq!(metrics2.git_branch_batch_calls, 1);
+        assert!(metrics2.git_subject_cache_hits >= 3);
+    }
+
+    #[test]
+    fn commit_subject_cache_avoids_git_log_on_steady_state_polls() {
+        let repo = init_repo();
+        let surface_id = "s0000000000000002";
+        let surface = make_surface(repo.path().to_path_buf(), surface_id);
+
+        for idx in 1..=3 {
+            let run_id = format!("C{idx}");
+            let req_id = format!("req-clean-{idx}");
+            let branch = format!("combine/{req_id}");
+            let tip = create_branch_with_commit(
+                repo.path(),
+                &format!("wip/{run_id}"),
+                &format!("run-{idx}.txt"),
+                &format!("run {idx}\n"),
+                &format!("feat: run {idx}"),
+            );
+            let file_a = format!("a-{idx}.txt");
+            let file_b = format!("b-{idx}.txt");
+            git(repo.path(), &["checkout", "-b", &branch, "main"]);
+            std::fs::write(repo.path().join(&file_a), "a\n").expect("a");
+            git(repo.path(), &["add", &file_a]);
+            git(
+                repo.path(),
+                &["commit", "-m", &format!("feat: req {idx} part a")],
+            );
+            let sha_a = git(repo.path(), &["rev-parse", "HEAD"]);
+            std::fs::write(repo.path().join(&file_b), "b\n").expect("b");
+            git(repo.path(), &["add", &file_b]);
+            git(
+                repo.path(),
+                &["commit", "-m", &format!("feat: req {idx} part b")],
+            );
+            let sha_b = git(repo.path(), &["rev-parse", "HEAD"]);
+            git(repo.path(), &["checkout", "main"]);
+
+            write_start_record(repo.path(), &run_id, &req_id, surface_id, 100 + idx as u64);
+            write_run_summary_and_accept(repo.path(), &run_id);
+            write_combine_record(
+                repo.path(),
+                &CombineRecord {
+                    request: req_id,
+                    base: "main".to_string(),
+                    branch,
+                    runs: vec![CombinedRun { id: run_id, tip }],
+                    commits: vec![sha_a, sha_b],
+                    check: CombineCheck::Ran,
+                    state: CombineState::Combined,
+                    conflicting_run: None,
+                    conflicting_files: Vec::new(),
+                    failing_step: None,
+                    output_tail: None,
+                },
+            );
+        }
+
+        let mut first_metrics = PollMetrics::default();
+        let first = list_requests_with_metrics(&surface, &mut first_metrics).expect("first");
+        assert_eq!(first.len(), 3);
+        assert!(first
+            .iter()
+            .all(|r| r.state == "combined" && r.commits.len() == 2));
+        assert_eq!(first_metrics.start_dir_scans, 1);
+        assert_eq!(first_metrics.start_file_parses, 3);
+        assert_eq!(first_metrics.git_branch_batch_calls, 1);
+        assert_eq!(first_metrics.git_subject_batch_calls, 1);
+
+        let mut second_metrics = PollMetrics::default();
+        let second = list_requests_with_metrics(&surface, &mut second_metrics).expect("second");
+        assert_eq!(
+            serde_json::to_value(&second).expect("json 2"),
+            serde_json::to_value(&first).expect("json 1")
+        );
+        assert_eq!(second_metrics.start_dir_scans, 1);
+        assert_eq!(second_metrics.start_file_parses, 0);
+        assert_eq!(second_metrics.git_branch_batch_calls, 1);
+        assert_eq!(second_metrics.git_subject_batch_calls, 0);
+        assert_eq!(second_metrics.git_subject_cache_hits, 6);
+    }
+
+    #[test]
+    fn poisoned_start_file_cache_returns_error() {
+        let repo = init_repo();
+        write_start_record(repo.path(), "P1", "req-poison", "s0000000000000003", 10);
+        let start_path = repo.path().join(".wt/P1.start.json");
+        let poisoned = std::sync::Arc::new(Mutex::new(HashMap::<PathBuf, CachedStartFile>::new()));
+        let poisoned_t = std::sync::Arc::clone(&poisoned);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_t.lock().expect("lock before panic");
+            panic!("poison start file cache");
+        })
+        .join();
+
+        let mut metrics = PollMetrics::default();
+        let err = match parse_start_file_cached_in(&poisoned, &start_path, &mut metrics) {
+            Err(e) => e,
+            Ok(_) => panic!("poisoned start file cache must fail"),
+        };
+        assert!(
+            err.contains("start file cache") && err.contains("poisoned"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn poisoned_commit_subject_cache_returns_error() {
+        let repo = init_repo();
+        let sha = create_branch_with_commit(
+            repo.path(),
+            "wip/POISON1",
+            "poison.txt",
+            "poison\n",
+            "feat: poison test",
+        );
+        let poisoned = std::sync::Arc::new(Mutex::new(HashMap::<String, String>::new()));
+        let poisoned_t = std::sync::Arc::clone(&poisoned);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_t.lock().expect("lock before panic");
+            panic!("poison commit subject cache");
+        })
+        .join();
+
+        let mut metrics = PollMetrics::default();
+        let mut batch = CommitSubjectBatch::default();
+        let prefetch_err = batch
+            .prefetch_with_cache(
+                repo.path(),
+                std::slice::from_ref(&sha),
+                &poisoned,
+                &mut metrics,
+            )
+            .expect_err("poisoned commit subject cache must fail prefetch");
+        assert!(
+            prefetch_err.contains("commit subject cache") && prefetch_err.contains("poisoned"),
+            "unexpected prefetch error: {prefetch_err}"
+        );
+
+        let resolve_err = batch
+            .resolve_with_cache(repo.path(), &[sha], &poisoned, &mut metrics)
+            .expect_err("poisoned commit subject cache must fail resolve");
+        assert!(
+            resolve_err.contains("commit subject cache") && resolve_err.contains("poisoned"),
+            "unexpected resolve error: {resolve_err}"
+        );
+    }
+
+    #[test]
+    fn git_batch_stdin_writer_does_not_deadlock_on_large_batches() {
+        let repo = init_repo();
+        let sha = create_branch_with_commit(
+            repo.path(),
+            "wip/LARGE1",
+            "large.txt",
+            "large\n",
+            "feat: large batch commit",
+        );
+        let missing_sha = "ffffffffffffffffffffffffffffffffffffffff".to_string();
+
+        let mut cat_batch = Vec::with_capacity(4000);
+        for idx in 0..4000 {
+            if idx % 2 == 0 {
+                cat_batch.push(sha.clone());
+            } else {
+                cat_batch.push(missing_sha.clone());
+            }
+        }
+        let resolved =
+            run_git_cat_file_commits(repo.path(), &cat_batch).expect("large cat-file batch");
+        assert_eq!(resolved.get(&sha).map(String::as_str), Some(sha.as_str()));
+        assert!(!resolved.contains_key(&missing_sha));
+
+        let log_batch = vec![sha.clone(); 4000];
+        let subjects = run_git_log_subjects(repo.path(), &log_batch).expect("large git log batch");
+        assert_eq!(
+            subjects.get(&sha).map(String::as_str),
+            Some("feat: large batch commit")
+        );
+    }
+
+    #[test]
+    fn git_cat_file_rejects_whitespace_inputs_and_extra_tokens() {
+        let repo = init_repo();
+        let sha = create_branch_with_commit(
+            repo.path(),
+            "wip/WS1",
+            "ws.txt",
+            "ws\n",
+            "feat: valid commit",
+        );
+        let bogus_short = "foo commit".to_string();
+        let bogus_with_sha = format!("{sha} commit");
+        let resolved = run_git_cat_file_commits(
+            repo.path(),
+            &[bogus_short.clone(), bogus_with_sha.clone(), sha.clone()],
+        )
+        .expect("cat-file should succeed");
+
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved.get(&sha).map(String::as_str), Some(sha.as_str()));
+        assert!(!resolved.contains_key(&bogus_short));
+        assert!(!resolved.contains_key(&bogus_with_sha));
+
+        let mut batch = CommitSubjectBatch::default();
+        let mut metrics = PollMetrics::default();
+        let err = batch
+            .resolve(repo.path(), &[bogus_short], &mut metrics)
+            .expect_err("whitespace commit input must fail");
+        assert!(err.contains("foo commit"), "unexpected error: {err}");
     }
 }

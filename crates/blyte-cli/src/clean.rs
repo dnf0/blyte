@@ -2063,12 +2063,61 @@ pub fn is_worktree_idle(wt_path: &Path, idle_days: u64) -> Result<bool, String> 
     Ok(true)
 }
 
+fn check_worktree_lock_path(root: &Path, wt_path: &Path) -> Result<Option<PathBuf>, String> {
+    let root_canon = root
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve repository root {}: {e}", root.display()))?;
+    let wt_canon = wt_path
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve worktree path {}: {e}", wt_path.display()))?;
+    let wt_dir = root_canon.join(".wt");
+    match std::fs::symlink_metadata(&wt_dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "cannot inspect worktree directory {}: {e}",
+                wt_dir.display()
+            ));
+        }
+    }
+    let wt_dir_canon = wt_dir.canonicalize().map_err(|e| {
+        format!(
+            "cannot resolve worktree directory {}: {e}",
+            wt_dir.display()
+        )
+    })?;
+    if wt_canon.parent() != Some(wt_dir_canon.as_path()) {
+        return Ok(None);
+    }
+    let Some(name) = wt_canon.file_name().and_then(|n| n.to_str()) else {
+        return Ok(None);
+    };
+    if name != "land-check" && name != "base-check" {
+        return Ok(None);
+    }
+    Ok(Some(wt_dir_canon.join(format!("{name}.lock"))))
+}
+
+pub fn is_check_worktree_locked(root: &Path, wt_path: &Path) -> Result<bool, String> {
+    match check_worktree_lock_path(root, wt_path)? {
+        Some(lock_path) => is_worktree_lock_active(&lock_path),
+        None => Ok(false),
+    }
+}
+
 pub fn check_session_worktree_removable_with_ctx(
     ctx: &mut CleanContext<'_>,
     wt: &GitWorktreeInfo,
     cwds: &Result<Vec<PathBuf>, String>,
     idle_days: u64,
 ) -> Result<RemovalReason, KeptReason> {
+    match is_check_worktree_locked(ctx.root, &wt.path) {
+        Ok(true) => return Err(KeptReason::InUse),
+        Ok(false) => {}
+        Err(err) => return Err(KeptReason::CannotCheckInUse(err)),
+    }
+
     let is_merged = if let Some(ref branch) = wt.branch {
         ctx.is_branch_merged_checked(branch)
             .map_err(KeptReason::UnreadableChildState)?
@@ -2414,6 +2463,33 @@ pub fn clean_repo_with_options(
                             freed_bytes += size;
                             removed_worktrees += 1;
                         } else {
+                            let _check_wt_lock = match check_worktree_lock_path(root, &wt.path) {
+                                Ok(Some(lock_path)) => {
+                                    match try_acquire_worktree_lock(&lock_path) {
+                                        Ok(Some(guard)) => Some(guard),
+                                        Ok(None) => {
+                                            if !quiet {
+                                                println!(
+                                                    "kept {display_path} ({})",
+                                                    KeptReason::InUse
+                                                );
+                                            }
+                                            continue;
+                                        }
+                                        Err(err) => {
+                                            eprintln!("error: {err}");
+                                            had_errors = true;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                Ok(None) => None,
+                                Err(err) => {
+                                    eprintln!("error: {err}");
+                                    had_errors = true;
+                                    continue;
+                                }
+                            };
                             let rm_out = std::process::Command::new("git")
                                 .arg("worktree")
                                 .arg("remove")
@@ -3280,17 +3356,170 @@ pub fn remove_finished_run(root: &Path, id: &str) -> Result<Option<String>, Stri
     Ok(None)
 }
 
+static LOCK_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub struct WorktreeLockGuard {
+    #[cfg(unix)]
+    _file: std::fs::File,
+}
+
+fn is_pid_lock_active(lock_path: &Path) -> bool {
+    let Ok(contents) = std::fs::read_to_string(lock_path) else {
+        return false;
+    };
+    let Ok(pid) = contents.trim().parse::<i64>() else {
+        return false;
+    };
+    is_pid_alive(pid)
+}
+
+fn validate_worktree_lock_path(lock_path: &Path) -> Result<&Path, String> {
+    let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err(format!(
+            "lock path {} is missing a parent directory",
+            lock_path.display()
+        ));
+    };
+    let Some(file_name) = lock_path.file_name() else {
+        return Err(format!(
+            "lock path {} is missing a file name",
+            lock_path.display()
+        ));
+    };
+    if file_name.to_str().is_none() {
+        return Err(format!(
+            "lock path {} has a non-UTF-8 file name",
+            lock_path.display()
+        ));
+    }
+    Ok(parent)
+}
+
+#[cfg(unix)]
+pub fn is_worktree_lock_active(lock_path: &Path) -> Result<bool, String> {
+    use std::os::unix::io::AsRawFd;
+
+    let file = match std::fs::OpenOptions::new().read(true).open(lock_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("failed to open {}: {e}", lock_path.display())),
+    };
+    let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if ret == 0 {
+        return Ok(false);
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.raw_os_error() == Some(libc::EAGAIN) {
+        return Ok(true);
+    }
+    Err(format!("failed to inspect {}: {err}", lock_path.display()))
+}
+
+#[cfg(not(unix))]
+pub fn is_worktree_lock_active(lock_path: &Path) -> Result<bool, String> {
+    Err(format!(
+        "worktree locking is not supported on this platform ({})",
+        lock_path.display()
+    ))
+}
+
+#[cfg(unix)]
+pub fn try_acquire_worktree_lock(lock_path: &Path) -> Result<Option<WorktreeLockGuard>, String> {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::unix::io::AsRawFd;
+
+    let parent = validate_worktree_lock_path(lock_path)?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+        .map_err(|e| format!("failed to open {}: {e}", lock_path.display()))?;
+    let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if ret == 0 {
+        file.set_len(0)
+            .map_err(|e| format!("failed to truncate {}: {e}", lock_path.display()))?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("failed to seek {}: {e}", lock_path.display()))?;
+        writeln!(file, "{}", std::process::id())
+            .map_err(|e| format!("failed to write {}: {e}", lock_path.display()))?;
+        file.flush()
+            .map_err(|e| format!("failed to flush {}: {e}", lock_path.display()))?;
+        return Ok(Some(WorktreeLockGuard { _file: file }));
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.raw_os_error() == Some(libc::EAGAIN) {
+        return Ok(None);
+    }
+    Err(format!("failed to acquire {}: {err}", lock_path.display()))
+}
+
+#[cfg(not(unix))]
+pub fn try_acquire_worktree_lock(lock_path: &Path) -> Result<Option<WorktreeLockGuard>, String> {
+    let _ = validate_worktree_lock_path(lock_path)?;
+    Err(format!(
+        "worktree locking is not supported on this platform ({})",
+        lock_path.display()
+    ))
+}
+
+pub const BACKGROUND_CLEAN_DEBOUNCE_SECS: u64 = 60;
+
+pub fn unix_timestamp_secs(now: std::time::SystemTime) -> Result<u64, String> {
+    now.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|e| format!("system clock is before Unix epoch: {e}"))
+}
+
+pub fn try_claim_background_clean_slot(root: &Path, now_secs: u64) -> Result<bool, std::io::Error> {
+    let wt_dir = root.join(".wt");
+    std::fs::create_dir_all(&wt_dir)?;
+    if is_pid_lock_active(&wt_dir.join("clean.lock")) {
+        return Ok(false);
+    }
+    let stamp_path = wt_dir.join("clean.last");
+    if let Ok(contents) = std::fs::read_to_string(&stamp_path) {
+        if let Ok(last_secs) = contents.trim().parse::<u64>() {
+            if now_secs.saturating_sub(last_secs) < BACKGROUND_CLEAN_DEBOUNCE_SECS {
+                return Ok(false);
+            }
+        }
+    }
+    let pid = std::process::id();
+    let seq = LOCK_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = wt_dir.join(format!("clean.last.tmp.{pid}.{seq}"));
+    std::fs::write(&tmp_path, format!("{now_secs}\n"))?;
+    if let Err(e) = std::fs::rename(&tmp_path, &stamp_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(true)
+}
+
 /// Starts `blyte clean --quiet [--skip <ID>]` in the background without waiting for it.
 pub fn spawn_background_clean(root: &Path, skip_id: Option<&str>) {
-    let res: Result<(), std::io::Error> = (|| {
+    let res: Result<(), String> = (|| {
+        let now_secs = unix_timestamp_secs(std::time::SystemTime::now())?;
+        if !try_claim_background_clean_slot(root, now_secs)
+            .map_err(|e| format!("failed to claim background clean slot: {e}"))?
+        {
+            return Ok(());
+        }
         let wt_dir = root.join(".wt");
-        std::fs::create_dir_all(&wt_dir)?;
+        let log_path = wt_dir.join("clean.log");
         let log_file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(wt_dir.join("clean.log"))?;
-        let stderr_file = log_file.try_clone()?;
-        let exe = std::env::current_exe()?;
+            .open(&log_path)
+            .map_err(|e| format!("failed to open {}: {e}", log_path.display()))?;
+        let stderr_file = log_file
+            .try_clone()
+            .map_err(|e| format!("failed to clone {}: {e}", log_path.display()))?;
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("failed to locate current executable: {e}"))?;
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("clean").arg("--quiet");
         if let Some(id) = skip_id {
@@ -3301,7 +3530,9 @@ pub fn spawn_background_clean(root: &Path, skip_id: Option<&str>) {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::from(log_file))
             .stderr(std::process::Stdio::from(stderr_file));
-        let _child = cmd.spawn()?;
+        let _child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn background clean: {e}"))?;
         Ok(())
     })();
     if let Err(e) = res {

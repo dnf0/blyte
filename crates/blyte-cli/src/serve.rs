@@ -6,8 +6,8 @@ use std::net::TcpListener;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cli::SurfaceArgs;
@@ -43,16 +43,96 @@ struct OpenCodeEntry {
     created_at: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GitMarkerFingerprint {
+    path: PathBuf,
+    is_dir: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn git_marker_fingerprint(root: &Path) -> Option<GitMarkerFingerprint> {
+    let mut dir = Some(root);
+    while let Some(current) = dir {
+        let candidate = current.join(".git");
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+            let is_dir = meta.is_dir();
+            return Some(GitMarkerFingerprint {
+                path: candidate,
+                is_dir,
+                len: if is_dir { 0 } else { meta.len() },
+                modified: if is_dir { None } else { meta.modified().ok() },
+            });
+        }
+        dir = current.parent();
+    }
+    None
+}
+
+type CachedRepoState = Option<(Option<GitMarkerFingerprint>, bool)>;
+
 #[derive(Default)]
 pub struct OpenCodes {
     entries: Mutex<VecDeque<OpenCodeEntry>>,
+    cached_is_repo: Mutex<CachedRepoState>,
+    repo_probes: AtomicUsize,
+    combine_triggers: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 impl OpenCodes {
     pub fn new() -> Self {
         Self {
             entries: Mutex::new(VecDeque::new()),
+            cached_is_repo: Mutex::new(None),
+            repo_probes: AtomicUsize::new(0),
+            combine_triggers: Mutex::new(Vec::new()),
         }
+    }
+
+    fn lock_cached_is_repo(&self) -> Result<std::sync::MutexGuard<'_, CachedRepoState>, String> {
+        self.cached_is_repo
+            .lock()
+            .map_err(|e| format!("cached_is_repo lock poisoned: {e}"))
+    }
+
+    pub(crate) fn set_cached_is_repo(&self, root: &Path, is_repo: bool) -> Result<(), String> {
+        let fingerprint = git_marker_fingerprint(root);
+        let mut guard = self.lock_cached_is_repo()?;
+        *guard = Some((fingerprint, is_repo));
+        Ok(())
+    }
+
+    pub(crate) fn track_combine_trigger(
+        &self,
+        handle: std::thread::JoinHandle<()>,
+    ) -> Result<(), String> {
+        let mut handles = self
+            .combine_triggers
+            .lock()
+            .map_err(|e| format!("combine triggers lock poisoned: {e}"))?;
+        handles.retain(|h| !h.is_finished());
+        handles.push(handle);
+        Ok(())
+    }
+
+    pub fn join_combine_triggers(&self) -> Result<(), String> {
+        let handles = {
+            let mut guard = self
+                .combine_triggers
+                .lock()
+                .map_err(|e| format!("combine triggers lock poisoned: {e}"))?;
+            std::mem::take(&mut *guard)
+        };
+        let mut panicked = 0usize;
+        for handle in handles {
+            if handle.join().is_err() {
+                panicked += 1;
+            }
+        }
+        if panicked > 0 {
+            return Err(format!("{panicked} combine trigger thread(s) panicked"));
+        }
+        Ok(())
     }
 
     pub fn issue(&self, now: u64) -> Result<String, String> {
@@ -113,6 +193,172 @@ pub struct Surface {
     pub mcp: Arc<crate::mcp::McpManager>,
     pub reconcile_lock: Mutex<()>,
     pub reconcile_requested: AtomicBool,
+}
+
+impl Surface {
+    pub fn is_repository_cached(&self) -> Result<bool, String> {
+        if std::env::var_os("GIT_DIR").is_some() {
+            self.open_codes.repo_probes.fetch_add(1, Ordering::Relaxed);
+            return is_repository(&self.root);
+        }
+        let fingerprint = git_marker_fingerprint(&self.root);
+        {
+            let guard = self.open_codes.lock_cached_is_repo()?;
+            if let Some((ref cached_fp, cached_val)) = *guard {
+                if *cached_fp == fingerprint {
+                    return Ok(cached_val);
+                }
+            }
+        }
+        self.open_codes.repo_probes.fetch_add(1, Ordering::Relaxed);
+        let value = is_repository(&self.root)?;
+        let mut guard = self.open_codes.lock_cached_is_repo()?;
+        *guard = Some((fingerprint, value));
+        Ok(value)
+    }
+
+    pub fn repo_probe_count(&self) -> usize {
+        self.open_codes.repo_probes.load(Ordering::Relaxed)
+    }
+
+    pub fn join_combine_triggers(&self) -> Result<(), String> {
+        self.open_codes.join_combine_triggers()
+    }
+}
+
+struct ActivitySyncState<T> {
+    latest: Option<T>,
+    shutdown: bool,
+}
+
+pub struct ActivitySyncHandle<T> {
+    shared: Arc<(Mutex<ActivitySyncState<T>>, Condvar)>,
+}
+
+impl<T> Clone for ActivitySyncHandle<T> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+impl<T> ActivitySyncHandle<T> {
+    pub fn push(&self, item: T) -> Result<(), String> {
+        let (lock, cv) = &*self.shared;
+        let mut state = lock
+            .lock()
+            .map_err(|e| format!("activity sync lock poisoned: {e}"))?;
+        if state.shutdown {
+            return Ok(());
+        }
+        state.latest = Some(item);
+        cv.notify_one();
+        Ok(())
+    }
+}
+
+pub struct ActivitySyncWorker<T> {
+    shared: Arc<(Mutex<ActivitySyncState<T>>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<Result<(), String>>>,
+    finished: bool,
+}
+
+impl<T: Send + 'static> ActivitySyncWorker<T> {
+    pub fn start<F>(mut sync_fn: F) -> Result<(Self, ActivitySyncHandle<T>), String>
+    where
+        F: FnMut(T) + Send + 'static,
+    {
+        let shared = Arc::new((
+            Mutex::new(ActivitySyncState {
+                latest: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let join_handle = std::thread::Builder::new()
+            .name("blyte-activity-sync".to_string())
+            .spawn(move || -> Result<(), String> {
+                let (lock, cv) = &*worker_shared;
+                loop {
+                    let next = {
+                        let mut state = lock
+                            .lock()
+                            .map_err(|e| format!("activity sync lock poisoned: {e}"))?;
+                        while state.latest.is_none() && !state.shutdown {
+                            state = cv.wait(state).map_err(|e| {
+                                format!("activity sync condvar wait lock poisoned: {e}")
+                            })?;
+                        }
+                        if let Some(item) = state.latest.take() {
+                            item
+                        } else {
+                            return Ok(());
+                        }
+                    };
+                    sync_fn(next);
+                }
+            })
+            .map_err(|e| format!("failed to spawn activity sync worker thread: {e}"))?;
+        let sender = ActivitySyncHandle {
+            shared: Arc::clone(&shared),
+        };
+        Ok((
+            Self {
+                shared,
+                handle: Some(join_handle),
+                finished: false,
+            },
+            sender,
+        ))
+    }
+
+    pub fn finish(mut self) -> Result<(), String> {
+        self.shutdown_and_join()
+    }
+}
+
+impl<T> ActivitySyncWorker<T> {
+    fn shutdown_and_join(&mut self) -> Result<(), String> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        let (lock, cv) = &*self.shared;
+        let lock_err = match lock.lock() {
+            Ok(mut state) => {
+                state.shutdown = true;
+                cv.notify_one();
+                None
+            }
+            Err(e) => {
+                cv.notify_all();
+                Some(format!("activity sync lock poisoned: {e}"))
+            }
+        };
+        let join_err = if let Some(handle) = self.handle.take() {
+            match handle.join() {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e),
+                Err(_) => Some("activity sync worker thread panicked".to_string()),
+            }
+        } else {
+            None
+        };
+        if let Some(err) = lock_err.or(join_err) {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+impl<T> Drop for ActivitySyncWorker<T> {
+    fn drop(&mut self) {
+        if let Err(e) = self.shutdown_and_join() {
+            eprintln!("blyte: {e}");
+        }
+    }
 }
 
 pub fn generate_token() -> Result<String, String> {
@@ -410,7 +656,7 @@ fn health_response(surface: &Surface) -> Response {
 
 fn session_response(surface: &Surface) -> Response {
     let info = surface.session.info();
-    let repository = match is_repository(&surface.root) {
+    let repository = match surface.is_repository_cached() {
         Ok(v) => v,
         Err(e) => return json_error(500, e),
     };
@@ -888,7 +1134,7 @@ pub fn reconcile_runs(
         .reconcile_lock
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if !is_repository(&surface.root)? {
+    if !surface.is_repository_cached()? {
         let records_dir = crate::dispatch_in_place::records_dir_for(&surface.root)?;
         let owned = crate::requests::owned_run_ids_in(&records_dir, &surface.surface_id)?;
         let mut live =
@@ -942,7 +1188,7 @@ pub fn reconcile_runs(
 }
 
 fn handle_runs(surface: &Surface, now: u64) -> Response {
-    let is_repo = match is_repository(&surface.root) {
+    let is_repo = match surface.is_repository_cached() {
         Ok(v) => v,
         Err(e) => return json_error(500, e),
     };
@@ -1021,8 +1267,8 @@ fn handle_runs_changed(surface: &Surface) -> Response {
 
 const NOT_A_GIT_REPO_ERROR: &str = "this folder is not a git repository";
 
-fn require_repository(root: &Path) -> Result<(), Response> {
-    match is_repository(root) {
+fn require_repository(surface: &Surface) -> Result<(), Response> {
+    match surface.is_repository_cached() {
         Ok(true) => Ok(()),
         Ok(false) => Err(json_error(409, NOT_A_GIT_REPO_ERROR)),
         Err(e) => Err(json_error(500, e)),
@@ -1030,7 +1276,7 @@ fn require_repository(root: &Path) -> Result<(), Response> {
 }
 
 fn handle_run_diff(surface: &Surface, id: &str) -> Response {
-    let is_repo = match is_repository(&surface.root) {
+    let is_repo = match surface.is_repository_cached() {
         Ok(v) => v,
         Err(e) => return json_error(500, e),
     };
@@ -1104,7 +1350,7 @@ fn handle_run_diff(surface: &Surface, id: &str) -> Response {
 }
 
 fn handle_run_undo(surface: &Surface, id: &str) -> Response {
-    let is_repo = match is_repository(&surface.root) {
+    let is_repo = match surface.is_repository_cached() {
         Ok(v) => v,
         Err(e) => return json_error(500, e),
     };
@@ -1150,8 +1396,14 @@ fn parse_action(raw: &str) -> Result<Action, String> {
     }
 }
 
-fn handle_run_decision(surface: &Surface, id: &str, req: &Request, now: u64) -> Response {
-    let is_repo = match is_repository(&surface.root) {
+fn handle_run_decision(
+    surface: &Surface,
+    surface_arc: Option<&Arc<Surface>>,
+    id: &str,
+    req: &Request,
+    now: u64,
+) -> Response {
+    let is_repo = match surface.is_repository_cached() {
         Ok(v) => v,
         Err(e) => return json_error(500, e),
     };
@@ -1226,7 +1478,32 @@ fn handle_run_decision(surface: &Surface, id: &str, req: &Request, now: u64) -> 
     if is_repo && action == Action::Accept {
         match crate::requests::run_request_id(&surface.root, &decision.run) {
             Ok(Some(req_id)) => {
-                if let Err(e) = crate::requests::maybe_combine(surface, &req_id) {
+                if let Some(arc) = surface_arc {
+                    let bg = Arc::clone(arc);
+                    let req_id_bg = req_id.clone();
+                    match std::thread::Builder::new()
+                        .name(format!("blyte-combine-{req_id_bg}"))
+                        .spawn(move || {
+                            if let Err(e) = crate::requests::maybe_combine(&bg, &req_id_bg) {
+                                bg.session.record_error(&format!(
+                                    "combine trigger failed for {req_id_bg}: {e}"
+                                ));
+                            }
+                        }) {
+                        Ok(handle) => {
+                            if let Err(e) = surface.open_codes.track_combine_trigger(handle) {
+                                surface.session.record_error(&format!(
+                                    "combine trigger tracking failed for {req_id}: {e}"
+                                ));
+                            }
+                        }
+                        Err(spawn_err) => {
+                            surface.session.record_error(&format!(
+                                "combine trigger spawn failed for {req_id}: {spawn_err}"
+                            ));
+                        }
+                    }
+                } else if let Err(e) = crate::requests::maybe_combine(surface, &req_id) {
                     surface
                         .session
                         .record_error(&format!("combine trigger failed for {req_id}: {e}"));
@@ -1261,7 +1538,7 @@ fn handle_map(surface: &Surface) -> Response {
 }
 
 fn handle_requests(surface: &Surface) -> Response {
-    match is_repository(&surface.root) {
+    match surface.is_repository_cached() {
         Ok(true) => {}
         Ok(false) => return Response::json(200, &serde_json::json!([])),
         Err(e) => return json_error(500, e),
@@ -1285,7 +1562,7 @@ fn request_action_error_response(err: RequestActionError) -> Response {
 }
 
 fn handle_request_push(surface: &Surface, id: &str) -> Response {
-    if let Err(resp) = require_repository(&surface.root) {
+    if let Err(resp) = require_repository(surface) {
         return resp;
     }
     match crate::requests::push_request(surface, id) {
@@ -1295,7 +1572,7 @@ fn handle_request_push(surface: &Surface, id: &str) -> Response {
 }
 
 fn handle_request_pull_request(surface: &Surface, id: &str, req: &Request) -> Response {
-    if let Err(resp) = require_repository(&surface.root) {
+    if let Err(resp) = require_repository(surface) {
         return resp;
     }
     if let Err(e) = crate::dispatch::validate_request_id(id) {
@@ -1981,11 +2258,16 @@ fn handle_post_open(surface: &Surface, req: &Request, now: u64) -> Response {
 }
 
 pub fn route(surface: &Surface, req: &Request, now: u64) -> Response {
-    route_inner(surface, req, now, None, None)
+    route_inner(surface, None, req, now, None, None)
+}
+
+pub fn route_arc(surface: &Arc<Surface>, req: &Request, now: u64) -> Response {
+    route_inner(surface, Some(surface), req, now, None, None)
 }
 
 fn route_inner(
     surface: &Surface,
+    surface_arc: Option<&Arc<Surface>>,
     req: &Request,
     now: u64,
     stop_trigger: Option<&StopTrigger>,
@@ -2200,7 +2482,7 @@ fn route_inner(
                         if req.method != "POST" {
                             return method_not_allowed(req);
                         }
-                        return handle_run_decision(surface, id, req, now);
+                        return handle_run_decision(surface, surface_arc, id, req, now);
                     }
                 }
                 if let Some(id) = rest.strip_suffix("/undo") {
@@ -3447,6 +3729,33 @@ where
     };
     let hook_dir = registry_dir.clone();
     let hook_entry = registry_entry.clone();
+    let (activity_worker_guard, activity_tx) = match ActivitySyncWorker::start(
+        move |(doing, state): (String, crate::surface_registry::SurfaceState)| {
+            let branch = match current_branch(&hook_entry.root) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("blyte: {e}");
+                    return;
+                }
+            };
+            let entry = crate::surface_registry::RegistryEntry {
+                branch,
+                doing,
+                state,
+                ..hook_entry.clone()
+            };
+            if let Err(e) = crate::surface_registry::write_entry(&hook_dir, &entry) {
+                eprintln!("blyte: {e}");
+            }
+        },
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = writeln!(err, "blyte: {e}");
+            let _ = err.flush();
+            return 1;
+        }
+    };
     session.set_activity_hook(Box::new(move |prompt, state| {
         let doing = match prompt {
             Some(text) => {
@@ -3459,22 +3768,7 @@ where
             }
             None => "idle".to_string(),
         };
-        // The whole entry is written, not only the changed field: another process removes an
-        // entry whose surface did not answer its health check in time, and this puts it back.
-        let branch = match current_branch(&hook_entry.root) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("blyte: {e}");
-                return;
-            }
-        };
-        let entry = crate::surface_registry::RegistryEntry {
-            branch,
-            doing,
-            state,
-            ..hook_entry.clone()
-        };
-        if let Err(e) = crate::surface_registry::write_entry(&hook_dir, &entry) {
+        if let Err(e) = activity_tx.push((doing, state)) {
             eprintln!("blyte: {e}");
         }
     }));
@@ -3489,6 +3783,11 @@ where
     }
 
     let open_codes = OpenCodes::new();
+    if let Err(e) = open_codes.set_cached_is_repo(&main_checkout, is_repo) {
+        let _ = writeln!(err, "blyte: {e}");
+        let _ = err.flush();
+        return 1;
+    }
     let url = format!("http://127.0.0.1:{actual_port}/#token={token}");
     let _ = writeln!(out, "blyte: surface {surface_name} at {url}");
     let _ = out.flush();
@@ -3567,6 +3866,7 @@ where
         crate::http::serve_until(listener, should_stop, move |req| match now_duration() {
             Ok(d) => route_inner(
                 &surface,
+                Some(&surface),
                 req,
                 d.as_secs(),
                 Some(&stop_trigger),
@@ -3578,11 +3878,17 @@ where
     drop(_land_tool_guard);
     drop(_publish_tool_guard);
     drop(timer_guard);
+    if let Err(e) = surface_for_reload.join_combine_triggers() {
+        let _ = writeln!(err, "blyte: {e}");
+    }
 
     if serve_result.is_ok() && reload_requested.load(Ordering::SeqCst) {
         let current_model = surface_for_reload.session.info().model;
         let exec_path = surface_for_reload.runtime.binary_fingerprint.path.clone();
         drop(surface_for_reload);
+        if let Err(e) = activity_worker_guard.finish() {
+            let _ = writeln!(err, "blyte: {e}");
+        }
         drop(_registry_guard);
         drop(_message_guard);
         drop(_private_tmp_guard);
@@ -3617,6 +3923,9 @@ where
     }
 
     drop(surface_for_reload);
+    if let Err(e) = activity_worker_guard.finish() {
+        let _ = writeln!(err, "blyte: {e}");
+    }
 
     match serve_result {
         Ok(()) => {
@@ -3981,5 +4290,178 @@ mod tests {
 
         let code = issue_initial_open_code(&codes, Ok(Duration::from_secs(500))).unwrap();
         assert!(codes.redeem(&code, 500).unwrap());
+    }
+
+    fn poisoned_cached_repo_codes() -> OpenCodes {
+        let codes = OpenCodes::new();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = codes.cached_is_repo.lock().unwrap();
+            panic!("poison");
+        }));
+        codes
+    }
+
+    #[test]
+    fn set_cached_is_repo_errors_when_lock_poisoned() {
+        let codes = poisoned_cached_repo_codes();
+        let dir = tempfile::tempdir().unwrap();
+        let err = codes.set_cached_is_repo(dir.path(), true).unwrap_err();
+        assert!(err.contains("cached_is_repo"), "unexpected error: {err}");
+        assert!(err.contains("poison"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn is_repository_cached_errors_when_lock_poisoned() {
+        struct NoopRunner;
+        impl crate::session::PromptRunner for NoopRunner {
+            fn run(
+                &mut self,
+                _prompt: &str,
+                _model: &str,
+                _emit: &(dyn Fn(crate::session::EntryBody) + Sync),
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let codes = poisoned_cached_repo_codes();
+        let surface = Surface {
+            surface_id: "s0000000000000001".to_string(),
+            surface_name: "poison-test".to_string(),
+            root: dir.path().to_path_buf(),
+            repo: "poison-test".to_string(),
+            session: Session::start(Box::new(NoopRunner), "test-model".to_string()),
+            session_id: "sess-poison".to_string(),
+            started_at: 1_700_000_000,
+            runtime: crate::surface_version::SurfaceRuntimeInfo::current().unwrap(),
+            days: 14,
+            token: "tok".to_string(),
+            message_credential: "cred".to_string(),
+            open_codes: codes,
+            requests: Arc::new(RequestsState::new()),
+            publisher: Arc::new(RealPublisher),
+            mcp: Arc::new(crate::mcp::McpManager::empty_in(dir.path())),
+            reconcile_lock: Mutex::new(()),
+            reconcile_requested: AtomicBool::new(false),
+        };
+        let err = surface.is_repository_cached().unwrap_err();
+        assert!(err.contains("cached_is_repo"), "unexpected error: {err}");
+        assert!(err.contains("poison"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn combine_triggers_errors_when_lock_poisoned() {
+        let codes = OpenCodes::new();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = codes.combine_triggers.lock().unwrap();
+            panic!("poison");
+        }));
+        let dummy = std::thread::spawn(|| {});
+        let track_err = codes.track_combine_trigger(dummy).unwrap_err();
+        assert!(
+            track_err.contains("combine triggers"),
+            "unexpected error: {track_err}"
+        );
+        assert!(
+            track_err.contains("poison"),
+            "unexpected error: {track_err}"
+        );
+
+        let join_err = codes.join_combine_triggers().unwrap_err();
+        assert!(
+            join_err.contains("combine triggers"),
+            "unexpected error: {join_err}"
+        );
+        assert!(join_err.contains("poison"), "unexpected error: {join_err}");
+    }
+
+    #[test]
+    fn activity_sync_handle_push_and_worker_finish_error_when_lock_poisoned() {
+        let (worker, handle) = ActivitySyncWorker::start(|_item: String| {}).unwrap();
+        let shared = Arc::clone(&handle.shared);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = shared.0.lock().unwrap();
+            panic!("poison");
+        }));
+
+        let push_err = handle.push("after-poison".to_string()).unwrap_err();
+        assert!(
+            push_err.contains("activity sync"),
+            "unexpected error: {push_err}"
+        );
+        assert!(push_err.contains("poison"), "unexpected error: {push_err}");
+
+        let finish_err = worker.finish().unwrap_err();
+        assert!(
+            finish_err.contains("activity sync"),
+            "unexpected error: {finish_err}"
+        );
+        assert!(
+            finish_err.contains("poison"),
+            "unexpected error: {finish_err}"
+        );
+    }
+
+    #[test]
+    fn activity_sync_worker_errors_when_lock_poisoned_before_reacquire() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+
+        let (mut worker, handle) = ActivitySyncWorker::start(move |_item: String| {
+            let _ = started_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        })
+        .unwrap();
+
+        handle.push("trigger".to_string()).unwrap();
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker started");
+
+        let shared = Arc::clone(&handle.shared);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = shared.0.lock().unwrap();
+            panic!("poison");
+        }));
+        release_tx.send(()).unwrap();
+
+        let join_handle = worker.handle.take().expect("worker handle");
+        worker.finished = true;
+        let worker_err = join_handle.join().expect("no panic").unwrap_err();
+        assert!(
+            worker_err.contains("activity sync lock poisoned"),
+            "unexpected worker error: {worker_err}"
+        );
+    }
+
+    #[test]
+    fn activity_sync_worker_errors_when_lock_poisoned_during_condvar_wait() {
+        let (mut worker, handle) = ActivitySyncWorker::start(|_item: String| {}).unwrap();
+
+        std::thread::sleep(Duration::from_millis(20));
+
+        let shared = Arc::clone(&handle.shared);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = shared.0.lock().unwrap();
+            panic!("poison");
+        }));
+        shared.1.notify_all();
+
+        let join_handle = worker.handle.take().expect("worker handle");
+        worker.finished = true;
+        let worker_err = join_handle.join().expect("no panic").unwrap_err();
+        assert!(
+            worker_err.contains("activity sync"),
+            "unexpected worker error: {worker_err}"
+        );
+        assert!(
+            worker_err.contains("poison"),
+            "unexpected worker error: {worker_err}"
+        );
     }
 }

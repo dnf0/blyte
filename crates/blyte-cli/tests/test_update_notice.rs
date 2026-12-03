@@ -148,3 +148,113 @@ fn check_reports_unexpected_tag() {
         vec!["blyte: could not check for a newer release: unexpected tag nightly"]
     );
 }
+
+#[test]
+fn check_nonblocking_returns_cached_notice_immediately_and_triggers_refresh_only_when_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let t0 = 1_000_000;
+    let _ = check(dir.path(), "0.35.0", t0, || {
+        Ok((
+            "v0.36.0".to_string(),
+            "- **cli**: cached summary\n".to_string(),
+        ))
+    });
+
+    let mut spawned = 0;
+    let fresh_lines =
+        blyte_cli::update_notice::check_nonblocking(dir.path(), "0.35.0", t0 + 100, || {
+            spawned += 1;
+        });
+    assert_eq!(spawned, 0);
+    assert_eq!(
+        fresh_lines,
+        vec!["blyte: 0.36.0 is out (you have 0.35.0): cli: cached summary. Run `blyte update`."]
+    );
+
+    let stale_now = t0 + 86_400;
+    let stale_lines =
+        blyte_cli::update_notice::check_nonblocking(dir.path(), "0.35.0", stale_now, || {
+            spawned += 1;
+        });
+    assert_eq!(spawned, 1);
+    assert_eq!(
+        stale_lines,
+        vec!["blyte: 0.36.0 is out (you have 0.35.0): cli: cached summary. Run `blyte update`."]
+    );
+}
+
+#[test]
+fn short_lived_review_exits_immediately_while_detached_process_refreshes_cache_atomically() {
+    use std::io::{Read, Write};
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let stale_time = 1_000;
+    let _ = check(state_dir.path(), "0.1.0", stale_time, || {
+        Ok((
+            "v0.2.0".to_string(),
+            "- **cli**: stale cached release\n".to_string(),
+        ))
+    });
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        let mut buf = [0u8; 2048];
+        let _ = stream.read(&mut buf);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let body = r#"{"tag_name":"v99.0.0","body":"- **cli**: detached refresh\n"}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    });
+
+    let started = std::time::Instant::now();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_blyte"))
+        .args(["review", "NO_SUCH_RUN"])
+        .env("BLYTE_STATE_DIR", state_dir.path())
+        .env("BLYTE_UPDATE_API", format!("http://{addr}"))
+        .env_remove("BLYTE_NO_UPDATE_CHECK")
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < std::time::Duration::from_millis(250),
+        "short-lived review blocked for {elapsed:?} instead of returning promptly"
+    );
+    let _ = out.status;
+
+    server.join().unwrap();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let (cached_lines, needs_refresh) =
+            blyte_cli::update_notice::check_cached(state_dir.path(), "0.1.0", now);
+        if !needs_refresh && cached_lines.iter().any(|l| l.contains("99.0.0 is out")) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "detached refresh process never updated latest-release.json; got: {cached_lines:?}, needs_refresh={needs_refresh}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let entries: Vec<String> = std::fs::read_dir(state_dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !entries.iter().any(|name| name.contains(".tmp.")),
+        "atomic cache write left temp file behind: {entries:?}"
+    );
+}

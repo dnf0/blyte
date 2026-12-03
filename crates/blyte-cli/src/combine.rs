@@ -367,38 +367,36 @@ fn run_combine_inner(
         if commits.is_empty() {
             continue;
         }
-        for sha in &commits {
-            match git_cherry_pick_x(&worktree_dir, &run.id, sha) {
-                Ok(Ok(())) => {}
-                Ok(Err(conflict_files)) => {
-                    if has_cherry_pick_head(&worktree_dir) {
-                        let _ = git_cmd(&worktree_dir, &["cherry-pick", "--abort"]);
-                    }
-                    git_reset_hard(&worktree_dir, &last_good_head)?;
-                    let applied_commits = git_rev_list_range(&worktree_dir, &group_base, "HEAD")?;
-                    let record = CombineRecord {
-                        request: request.to_string(),
-                        state: CombineState::Conflict,
-                        branch,
-                        base: group_base,
-                        runs: combined_runs,
-                        commits: applied_commits,
-                        check: CombineCheck::Ran,
-                        conflicting_run: Some(run.id.clone()),
-                        conflicting_files: conflict_files,
-                        failing_step: None,
-                        output_tail: None,
-                    };
-                    write_record(&record_path, &record)?;
-                    return Ok(record);
+        match git_cherry_pick_x_batch(&worktree_dir, &run.id, &commits) {
+            Ok(Ok(())) => {}
+            Ok(Err(conflict_files)) => {
+                if has_cherry_pick_state(&worktree_dir) {
+                    let _ = git_cmd(&worktree_dir, &["cherry-pick", "--abort"]);
                 }
-                Err(err_msg) => {
-                    if has_cherry_pick_head(&worktree_dir) {
-                        let _ = git_cmd(&worktree_dir, &["cherry-pick", "--abort"]);
-                    }
-                    git_reset_hard(&worktree_dir, &last_good_head)?;
-                    return Err(err_msg);
+                git_reset_hard(&worktree_dir, &last_good_head)?;
+                let applied_commits = git_rev_list_range(&worktree_dir, &group_base, "HEAD")?;
+                let record = CombineRecord {
+                    request: request.to_string(),
+                    state: CombineState::Conflict,
+                    branch,
+                    base: group_base,
+                    runs: combined_runs,
+                    commits: applied_commits,
+                    check: CombineCheck::Ran,
+                    conflicting_run: Some(run.id.clone()),
+                    conflicting_files: conflict_files,
+                    failing_step: None,
+                    output_tail: None,
+                };
+                write_record(&record_path, &record)?;
+                return Ok(record);
+            }
+            Err(err_msg) => {
+                if has_cherry_pick_state(&worktree_dir) {
+                    let _ = git_cmd(&worktree_dir, &["cherry-pick", "--abort"]);
                 }
+                git_reset_hard(&worktree_dir, &last_good_head)?;
+                return Err(err_msg);
             }
         }
         if idx + 1 < ordered.len() {
@@ -407,34 +405,6 @@ fn run_combine_inner(
     }
 
     let (combined_commits, last_tree) = git_log_commits_and_tree(&worktree_dir, &group_base)?;
-
-    if let Some(ref setup_cmd) = dispatch_cfg.setup {
-        let setup_log_path = wt_dir.join(format!("combine-{request}.setup.log"));
-        if let Err(msg) = crate::setup::run_setup(
-            setup_cmd,
-            &worktree_dir,
-            &repo_dirs.main_checkout,
-            &dispatch_cfg.env,
-            &setup_log_path,
-            crate::setup::SETUP_TIMEOUT,
-        ) {
-            let record = CombineRecord {
-                request: request.to_string(),
-                state: CombineState::CheckFailed,
-                branch,
-                base: group_base,
-                runs: combined_runs,
-                commits: combined_commits,
-                check: CombineCheck::Ran,
-                conflicting_run: None,
-                conflicting_files: Vec::new(),
-                failing_step: Some("setup".to_string()),
-                output_tail: Some(tail_output(&msg, 50, 4000)),
-            };
-            write_record(&record_path, &record)?;
-            return Ok(record);
-        }
-    }
 
     let head_tree = match last_tree {
         Some(tree) => tree,
@@ -465,6 +435,35 @@ fn run_combine_inner(
             output_tail: None,
         }
     } else {
+        if let Some(ref setup_cmd) = dispatch_cfg.setup {
+            let setup_log_path = wt_dir.join(format!("combine-{request}.setup.log"));
+            if let Err(msg) = crate::setup::run_setup(
+                setup_cmd,
+                &worktree_dir,
+                &repo_dirs.main_checkout,
+                &dispatch_cfg.env,
+                &setup_log_path,
+                crate::setup::SETUP_TIMEOUT,
+            ) {
+                let record = CombineRecord {
+                    request: request.to_string(),
+                    state: CombineState::CheckFailed,
+                    branch,
+                    base: group_base,
+                    runs: combined_runs,
+                    commits: combined_commits,
+                    check: CombineCheck::Ran,
+                    conflicting_run: None,
+                    conflicting_files: Vec::new(),
+                    failing_step: Some("setup".to_string()),
+                    output_tail: Some(tail_output(&msg, 50, 4000)),
+                };
+                write_record(&record_path, &record)?;
+                return Ok(record);
+            }
+        }
+
+        blyte_agent::gate_slots::enable();
         let shell = EnvShell {
             inner: LocalShell::new(),
             env: dispatch_cfg.env.clone(),
@@ -1015,8 +1014,30 @@ fn worktree_git_dir(worktree_dir: &Path) -> Option<PathBuf> {
     }
 }
 
-fn has_cherry_pick_head(worktree_dir: &Path) -> bool {
-    worktree_git_dir(worktree_dir).is_some_and(|dir| dir.join("CHERRY_PICK_HEAD").exists())
+fn has_cherry_pick_state(worktree_dir: &Path) -> bool {
+    worktree_git_dir(worktree_dir)
+        .is_some_and(|dir| dir.join("CHERRY_PICK_HEAD").exists() || dir.join("sequencer").exists())
+}
+
+fn try_reuse_worktree(worktree_dir: &Path, branch: &str, base_commit: &str) -> bool {
+    let Some(git_dir) = worktree_git_dir(worktree_dir) else {
+        return false;
+    };
+    if !git_dir.is_dir() {
+        return false;
+    }
+    if has_cherry_pick_state(worktree_dir) {
+        let _ = git_cmd(worktree_dir, &["cherry-pick", "--abort"]);
+    }
+    if git_cmd(
+        worktree_dir,
+        &["checkout", "--force", "-B", branch, base_commit],
+    )
+    .is_err()
+    {
+        return false;
+    }
+    git_cmd(worktree_dir, &["clean", "-fd"]).is_ok()
 }
 
 fn prepare_worktree(
@@ -1044,9 +1065,13 @@ fn prepare_worktree(
         }
     }
 
+    if worktree_dir.exists() && try_reuse_worktree(worktree_dir, branch, base_commit) {
+        return Ok(());
+    }
+
     let rebuilt = worktree_dir.exists() || actual_existing_tip.is_some();
     if worktree_dir.exists() {
-        if has_cherry_pick_head(worktree_dir) {
+        if has_cherry_pick_state(worktree_dir) {
             let _ = git_cmd(worktree_dir, &["cherry-pick", "--abort"]);
         }
         let _ = git_cmd(root, &["worktree", "remove", "--force", wt_str]);
@@ -1157,16 +1182,18 @@ fn git_rev_list_range(dir: &Path, base: &str, tip: &str) -> Result<Vec<String>, 
         .collect())
 }
 
-fn git_cherry_pick_x(
+fn git_cherry_pick_x_batch(
     worktree_dir: &Path,
     run_id: &str,
-    sha: &str,
+    commits: &[String],
 ) -> Result<Result<(), Vec<String>>, String> {
-    let out = Command::new("git")
-        .args(["cherry-pick", "-x", sha])
-        .current_dir(worktree_dir)
-        .output()
-        .map_err(|e| format!("failed to execute git cherry-pick -x {sha} for run {run_id}: {e}"))?;
+    let shas_label = commits.join(" ");
+    let mut cmd = Command::new("git");
+    cmd.args(["cherry-pick", "-x"]);
+    cmd.args(commits);
+    let out = cmd.current_dir(worktree_dir).output().map_err(|e| {
+        format!("failed to execute git cherry-pick -x {shas_label} for run {run_id}: {e}")
+    })?;
     if out.status.success() {
         return Ok(Ok(()));
     }
@@ -1184,13 +1211,13 @@ fn git_cherry_pick_x(
         .output()
         .map_err(|e| {
             format!(
-                "git cherry-pick -x {sha} for run {run_id} failed ({cp_detail}); failed to list unmerged files: {e}"
+                "git cherry-pick -x {shas_label} for run {run_id} failed ({cp_detail}); failed to list unmerged files: {e}"
             )
         })?;
     if !diff_out.status.success() {
         let diff_stderr = String::from_utf8_lossy(&diff_out.stderr).trim().to_string();
         return Err(format!(
-            "git cherry-pick -x {sha} for run {run_id} failed ({cp_detail}); git diff --name-only --diff-filter=U failed: {diff_stderr}"
+            "git cherry-pick -x {shas_label} for run {run_id} failed ({cp_detail}); git diff --name-only --diff-filter=U failed: {diff_stderr}"
         ));
     }
     let unmerged: Vec<String> = String::from_utf8_lossy(&diff_out.stdout)
@@ -1201,7 +1228,7 @@ fn git_cherry_pick_x(
         .collect();
     if unmerged.is_empty() {
         return Err(format!(
-            "git cherry-pick -x {sha} for run {run_id} failed without unmerged files: {cp_detail}"
+            "git cherry-pick -x {shas_label} for run {run_id} failed without unmerged files: {cp_detail}"
         ));
     }
     Ok(Err(unmerged))

@@ -395,7 +395,7 @@ fn test_dispatch_first_model_call_happens_before_base_check_ends() {
     let done_file = sync.path().join("base_done");
 
     let gate = format!(
-        "if [ \"$(basename \"$PWD\")\" = \"T_PARALLEL.base\" ]; then echo started > '{}'; {}; echo done > '{}'; fi; exit 0",
+        "if [ \"$(basename \"$PWD\")\" = \"base-check\" ]; then echo started > '{}'; {}; echo done > '{}'; fi; exit 0",
         entered_marker.display(),
         wait_for_release_sh(&release_marker, &ack_marker),
         done_file.display()
@@ -474,7 +474,7 @@ fn test_dispatch_failing_parallel_base_gate_blocks_and_cleans_up() {
     let ack_marker = sync.path().join("released");
 
     let gate = format!(
-        "if [ \"$(basename \"$PWD\")\" = \"T_PAR_FAIL.base\" ]; then echo started > '{}'; {}; echo 'broken on base'; exit 3; fi; exit 0",
+        "if [ \"$(basename \"$PWD\")\" = \"base-check\" ]; then echo started > '{}'; {}; echo 'broken on base'; exit 3; fi; exit 0",
         entered_marker.display(),
         wait_for_release_sh(&release_marker, &ack_marker)
     );
@@ -547,7 +547,7 @@ fn test_dispatch_pending_base_check_stopped_without_orphan_process_and_removes_b
     let pid_file = sync.path().join("child.pid");
 
     let gate = format!(
-        "if [ \"$(basename \"$PWD\")\" = \"T_PENDING_STOP.base\" ]; then sleep 60 & CHILD=$!; echo \"$CHILD\" > '{}'; echo started > '{}'; wait \"$CHILD\"; fi; exit 0",
+        "if [ \"$(basename \"$PWD\")\" = \"base-check\" ]; then sleep 60 & CHILD=$!; echo \"$CHILD\" > '{}'; echo started > '{}'; wait \"$CHILD\"; fi; exit 0",
         pid_file.display(),
         entered_marker.display()
     );
@@ -624,7 +624,7 @@ fn test_dispatch_failing_base_check_when_change_passes_verifies_with_notice_and_
     let ack_marker = sync.path().join("released");
 
     let gate = format!(
-        "if [ \"$(basename \"$PWD\")\" = \"T_FIXES_BASE.base\" ]; then echo started > '{}'; {}; exit 3; fi; exit 0",
+        "if [ \"$(basename \"$PWD\")\" = \"base-check\" ]; then echo started > '{}'; {}; exit 3; fi; exit 0",
         entered_marker.display(),
         wait_for_release_sh(&release_marker, &ack_marker)
     );
@@ -683,4 +683,189 @@ fn test_dispatch_failing_base_check_when_change_passes_verifies_with_notice_and_
     let base_tree = tree_of(repo_dir, "HEAD").unwrap();
     let key = check_key(&gate, &BTreeMap::new());
     assert!(!has_passed(repo_dir, &base_tree, &key, now_secs()).unwrap());
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn test_dispatch_base_check_reuses_fixed_worktree_and_falls_back_when_locked() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let sync = tempfile::tempdir().unwrap();
+    let repo_dir = temp.path();
+    init_repo(repo_dir);
+
+    std::fs::write(repo_dir.join(".gitignore"), "target/\n").unwrap();
+    git(repo_dir, &["add", ".gitignore"]);
+    git(
+        repo_dir,
+        &["commit", "--no-gpg-sign", "-m", "ignore target"],
+    );
+
+    let task_file = repo_dir.join("task.md");
+    std::fs::write(&task_file, "Do something").unwrap();
+
+    let pwd_log = sync.path().join("base_pwd.log");
+    let gate = format!(
+        "name=$(basename \"$PWD\"); if [ \"$name\" = \"base-check\" ] || [ \"${{name%.base}}\" != \"$name\" ]; then echo \"$name\" >> '{}'; fi; exit 0",
+        pwd_log.display()
+    );
+
+    let (port1, _) = model_server_with(|n| {
+        if n == 1 {
+            COMMIT_CALL_BODY.to_string()
+        } else {
+            DONE_BODY.to_string()
+        }
+    });
+    let out1 = dispatch_command(repo_dir, home.path(), port1)
+        .args([
+            "dispatch",
+            "T_REUSE1",
+            task_file.to_str().unwrap(),
+            "--gate",
+            &gate,
+            "--max-seconds",
+            "60",
+            "--sandbox",
+            "off",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out1.status.code(), Some(0));
+
+    let base_wt = repo_dir.join(".wt/base-check");
+    assert!(
+        base_wt.is_dir(),
+        "expected reusable .wt/base-check to persist"
+    );
+    let target_stamp = base_wt.join("target/warm.bin");
+    std::fs::create_dir_all(target_stamp.parent().unwrap()).unwrap();
+    std::fs::write(&target_stamp, "cached\n").unwrap();
+    let stray = base_wt.join("stray.tmp");
+    std::fs::write(&stray, "dirty\n").unwrap();
+
+    std::fs::write(repo_dir.join("bump1.txt"), "1\n").unwrap();
+    git(repo_dir, &["add", "bump1.txt"]);
+    git(repo_dir, &["commit", "--no-gpg-sign", "-m", "bump1"]);
+
+    let (port2, _) = model_server_with(|n| {
+        if n == 1 {
+            COMMIT_CALL_BODY.to_string()
+        } else {
+            DONE_BODY.to_string()
+        }
+    });
+    let out2 = dispatch_command(repo_dir, home.path(), port2)
+        .args([
+            "dispatch",
+            "T_REUSE2",
+            task_file.to_str().unwrap(),
+            "--gate",
+            &gate,
+            "--max-seconds",
+            "60",
+            "--sandbox",
+            "off",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out2.status.code(), Some(0));
+    assert!(
+        target_stamp.is_file(),
+        "expected ignored build artifact to survive reused base-check"
+    );
+    assert!(
+        !stray.exists(),
+        "expected untracked file to be removed from reused base-check"
+    );
+
+    std::fs::write(repo_dir.join("bump2.txt"), "2\n").unwrap();
+    git(repo_dir, &["add", "bump2.txt"]);
+    git(repo_dir, &["commit", "--no-gpg-sign", "-m", "bump2"]);
+
+    let _lock = blyte_cli::clean::try_acquire_worktree_lock(&repo_dir.join(".wt/base-check.lock"))
+        .unwrap()
+        .expect("should lock base-check");
+
+    let (port3, _) = model_server_with(|n| {
+        if n == 1 {
+            COMMIT_CALL_BODY.to_string()
+        } else {
+            DONE_BODY.to_string()
+        }
+    });
+    let out3 = dispatch_command(repo_dir, home.path(), port3)
+        .args([
+            "dispatch",
+            "T_FALLBACK",
+            task_file.to_str().unwrap(),
+            "--gate",
+            &gate,
+            "--max-seconds",
+            "60",
+            "--sandbox",
+            "off",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out3.status.code(), Some(0));
+    assert!(
+        !repo_dir.join(".wt/T_FALLBACK.base").exists(),
+        "ephemeral fallback worktree should be cleaned up"
+    );
+
+    let names: Vec<String> = std::fs::read_to_string(&pwd_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(names, vec!["base-check", "base-check", "T_FALLBACK.base"]);
+}
+
+#[test]
+fn base_worktree_guard_passes_root_os_path_on_acquire_and_drop() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    init_repo(root);
+    let head_out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(head_out.status.success());
+    let head = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+
+    let wt_parent = root.join(".wt");
+    let _lock = blyte_cli::clean::try_acquire_worktree_lock(&wt_parent.join("base-check.lock"))
+        .unwrap()
+        .expect("acquire base-check lock");
+    let fallback_dir = wt_parent.join("OS_PATH_TEST.base");
+    {
+        let guard = blyte_cli::dispatch::BaseWorktreeGuard::acquire(
+            root,
+            &wt_parent,
+            "OS_PATH_TEST",
+            &head,
+        )
+        .unwrap();
+        assert_eq!(guard.path(), fallback_dir.as_path());
+        assert!(fallback_dir.is_dir());
+    }
+    assert!(
+        !fallback_dir.exists(),
+        "dropping BaseWorktreeGuard must remove ephemeral worktree using self.root"
+    );
 }

@@ -419,29 +419,32 @@ fn combine_runs_gate_when_gate_text_differs_from_recorded_key() {
 }
 
 #[test]
-fn combine_runs_gate_when_combine_worktree_has_untracked_file() {
+fn combine_skips_setup_and_gate_when_tip_tree_already_passed() {
     let repo = init_repo();
     let root = repo.path();
     let counter_dir = tempfile::tempdir().unwrap();
     let counter = counter_dir.path().join("runs.log");
+    let setup_counter = counter_dir.path().join("setup.log");
     let gate = format!("echo run >> {}", counter.display());
-    write_blyte_toml(root, &gate, Some("touch untracked-in-combine.txt"), None);
+    let setup = format!("echo setup >> {}", setup_counter.display());
+    write_blyte_toml(root, &gate, Some(&setup), None);
 
     let base = git(root, &["rev-parse", "HEAD"]);
-    let tip = add_verified_run(root, "T1", "req-dirty", &base, 100, "a.txt", "a\n");
+    let tip = add_verified_run(root, "T1", "req-skip-setup", &base, 100, "a.txt", "a\n");
     let tip_tree = tree_of(root, &tip).unwrap();
     let key = check_key(&gate, &BTreeMap::new());
     record_passed(root, &tip_tree, &key).unwrap();
 
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = combine_in(root, "req-dirty", &mut out, &mut err);
+    let code = combine_in(root, "req-skip-setup", &mut out, &mut err);
     assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
-    assert_eq!(count_lines(&counter), 1);
+    assert_eq!(count_lines(&setup_counter), 0);
+    assert_eq!(count_lines(&counter), 0);
 
     let rec: CombineRecord = serde_json::from_slice(&out).unwrap();
     assert_eq!(rec.state, CombineState::Combined);
-    assert_eq!(rec.check, CombineCheck::Ran);
+    assert_eq!(rec.check, CombineCheck::AlreadyPassed);
 }
 
 #[test]
@@ -544,7 +547,7 @@ fn dispatch_runs_base_check_when_base_tree_not_recorded() {
     let counter = counter_dir.path().join("base.log");
     let done_marker = counter_dir.path().join("done.marker");
     let gate = format!(
-        "if [ \"$(basename \"$PWD\")\" = \"D2.base\" ]; then echo base >> '{}'; echo done > '{}'; exit 1; fi; exit 0",
+        "if [ \"$(basename \"$PWD\")\" = \"base-check\" ]; then echo base >> '{}'; echo done > '{}'; exit 1; fi; exit 0",
         counter.display(),
         done_marker.display()
     );
@@ -935,4 +938,30 @@ fn dispatch_decision_and_post_run_recording_rules() {
         Some(true),
     );
     assert!(!warn.is_empty());
+}
+
+#[test]
+fn has_passed_in_main_and_record_passed_in_main_work_with_pre_resolved_root() {
+    let repo = init_repo();
+    let root = repo.path();
+    let linked = root.join(".wt/LINKED_MAIN_TEST");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wip/LINKED_MAIN_TEST",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let tree = tree_of(&linked, "HEAD").unwrap();
+    let key = check_key("cargo test", &BTreeMap::new());
+    let now = blyte_cli::passed_trees::now_secs();
+
+    assert!(!blyte_cli::passed_trees::has_passed_in_main(root, &tree, &key, now).unwrap());
+    let git_dir = root.join(".git");
+    blyte_cli::passed_trees::record_passed_in_main(root, Some(&git_dir), &tree, &key).unwrap();
+    assert!(blyte_cli::passed_trees::has_passed_in_main(root, &tree, &key, now).unwrap());
+    assert!(has_passed(&linked, &tree, &key, now).unwrap());
 }
