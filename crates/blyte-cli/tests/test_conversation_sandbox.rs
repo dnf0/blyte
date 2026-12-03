@@ -409,17 +409,15 @@ fn blyte_instructions_includes_unsandboxed_and_switches_sandbox_paragraph() {
     assert!(stdout_on.contains("unsandboxed"), "{stdout_on}");
     assert!(stdout_on.contains("The shell is sandboxed:"), "{stdout_on}");
     assert!(
-        stdout_on.contains(
-            "the shell and the write tools can write only in `.wt/tasks` and temporary directories"
-        ),
+        stdout_on.contains("write only in `.wt/tasks`, temporary directories"),
         "{stdout_on}"
     );
     assert!(
-        stdout_on.contains("The shell and the write tools can also write in the worktree of an"),
+        stdout_on.contains("worktree of an open `blyte edit-start`"),
         "{stdout_on}"
     );
     assert!(
-        stdout_on.contains("`git commit` there is not possible (`edit-finish`"),
+        stdout_on.contains("do not run `git commit` there; `edit-finish` commits"),
         "{stdout_on}"
     );
     assert!(

@@ -529,11 +529,30 @@ impl<'a> Runner<'a> {
             ));
         }
 
-        let rules = crate::rules::prompt_section(&self.root);
+        let rules = if self.research {
+            String::new()
+        } else {
+            crate::rules::prompt_section(&self.root)
+        };
 
         let steps = gate_steps(&state.brief.verification_cmd);
-        // Ungated runs have no check command, so the model must verify the work itself before stopping.
-        let completion = if steps.is_empty() {
+        let completion = if self.research {
+            if steps.is_empty() {
+                "Your report is accepted when every cited path and quote in `report.md` matches \
+                 the repository. That check runs when you stop calling tools, and you do not \
+                 decide the verdict. Do not claim to be finished; simply stop when `report.md` \
+                 is ready, and you will be told."
+                    .to_string()
+            } else {
+                let verify = steps.join(" && ");
+                format!(
+                    "Your report is accepted when `{verify}` exits 0 and every cited path and \
+                     quote in `report.md` matches the repository. That check runs when you stop \
+                     calling tools, and you do not decide the verdict. Do not claim to be \
+                     finished; simply stop when `report.md` is ready, and you will be told."
+                )
+            }
+        } else if steps.is_empty() {
             "No command checks your work. When you stop, the result is judged by tests you \
              cannot see, so verify it yourself first: run the project's existing test suite and \
              the tests that cover your change, and check the edge cases the task describes. \
@@ -552,9 +571,13 @@ impl<'a> Runner<'a> {
                  command will pass, and you will be told."
             )
         };
+        let goal_section = match goal {
+            Some(goal) => format!("## Goal\n{goal}\n\n"),
+            None => String::new(),
+        };
         Ok(format!(
             "You are a software engineer working in a repository.\n\n\
-             ## Goal\n{goal}\n\n\
+             {goal_section}\
              ## How completion is decided\n\
              {completion}\n\n\
              ## Environment\n{where_}\nAvailable: {bins}\n\n\
@@ -566,7 +589,7 @@ impl<'a> Runner<'a> {
              Independent reads, searches and commands can be issued as several tool calls in one \
              turn: they run in order and you see every result together. Batch them whenever one \
              does not depend on another's result; every turn you save is a full model call.\n",
-            goal = goal.unwrap_or(&state.brief.goal),
+            goal_section = goal_section,
             completion = completion,
             where_ = where_,
             bins = bins,
@@ -918,8 +941,12 @@ impl<'a> Runner<'a> {
 
         let goal = match &state.runtime.conversation_goal {
             Some(g) => Some(g.as_str()),
-            None if state.brief.goal.starts_with(PEER_MESSAGE_PREFIX) => None,
-            None => Some(state.brief.goal.as_str()),
+            None if state.brief.instructions.is_some()
+                && !state.brief.goal.starts_with(PEER_MESSAGE_PREFIX) =>
+            {
+                Some(state.brief.goal.as_str())
+            }
+            None => None,
         };
         let system = match self.system_prompt(state, goal) {
             Ok(s) => s,

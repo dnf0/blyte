@@ -68,9 +68,9 @@ Run `blyte --terminal` for the same surface in the terminal without opening a wi
   time when they are independent. In a git repository each run has its own worktree (`.wt/<id>`);
   outside git it runs in place and can be reverted with `blyte undo`. Read-only research runs use
   `--research`.
-- **Your own process.** The rules above are a built-in default. A file at
-  `~/.config/blyte/process.md` replaces them; `blyte instructions --default-process` prints the
-  default to start from.
+- **Your own rules.** Personal rules in `~/.config/blyte/AGENTS.md` and repository rules in
+  `AGENTS.md` are appended after blyte's built-in instructions for both the conversation model and
+  implementer runs (`blyte instructions --default-process` prints the built-in workflow).
 - **The gate.** The repository's check (from `blyte.toml` or `--gate`) runs as a sealed command
   outside the model's tools. The model cannot call it, skip it, or grade itself. Every step of a
   multi-line gate runs and all failures come back in one turn.

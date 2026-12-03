@@ -8,10 +8,10 @@ pub const REFERENCE_DISPATCH_TOOL: &str =
     include_str!("../assets/conversation/reference-dispatch-tool.md");
 pub const DEFAULT_PROCESS: &str = include_str!("../assets/conversation/process.md");
 
-pub const SANDBOX_ON_PARAGRAPH: &str = "The shell is sandboxed: the shell and the write tools can write only in `.wt/tasks` and temporary directories,\ncannot read credentials and have no network. The shell and the write tools can also write in the worktree of an\nopen edit started with `blyte edit-start`, until it finishes; `git commit` there is not possible (`edit-finish`\ncommits). A command that must leave the sandbox (for example a package install) takes `unsandboxed` with a reason and\nruns only when the user approves, and a write or edit outside those directories also needs the user's approval.\nTo publish a request, use the `publish` tool; it pushes the request's branch and opens a pull request, asking the user first only when `blyte.toml` has `[surface] publish = \"ask\"`.\nTo merge a published request's pull request when the user asks for it, use the `land` tool; it runs the repository's landing check and then asks the user on the page. Do not merge by any other means (`gh pr merge`, `git merge` into the default branch, or `git push` to it).";
-pub const SANDBOX_ON_NO_REPO_PARAGRAPH: &str = "The shell is sandboxed: the shell and the write tools can write only in temporary directories, cannot read\ncredentials and have no network. Files in this folder are read-only without the user's approval, and writes are\nrefused while an in-place run is editing it. To hand work off, call `blyte` with `dispatch` and the `task`\nargument (do not write task files yourself). A command that must leave the sandbox (for example a package\ninstall) takes `unsandboxed` with a reason and runs only when the user approves, and a write or edit in the\nfolder also needs the user's approval.";
+pub const SANDBOX_ON_PARAGRAPH: &str = "The shell is sandboxed: shell and write tools can write only in `.wt/tasks`, temporary directories, and the worktree of an open `blyte edit-start` (do not run `git commit` there; `edit-finish` commits). No network or credential reads. Leaving the sandbox (for example a package install) takes `unsandboxed` with a reason and needs the user's approval, as does writing outside those paths.";
+pub const SANDBOX_ON_NO_REPO_PARAGRAPH: &str = "This folder is not a git repository. The shell is sandboxed: shell and write tools can write only in temporary directories, with no network or credential reads. Files here are read-only without the user's approval, and writes are refused while an in-place run is editing. `blyte` allows `dispatch`, `wait`, `status`, and `review` (runs edit in place one at a time; research runs also work; the user can reverse edits with `blyte undo <id>`). Hand off work with `blyte` using `dispatch` and the `task` argument (do not write task files). Leaving the sandbox takes `unsandboxed` with a reason and user approval. Only if the user asks to make this folder a repository (never in their home folder unasked), run `git init` and `git commit --allow-empty -m \"chore: first commit\"` as unsandboxed commands they approve, then add only files they name (never `git add -A` or `git add .`).";
 pub const SANDBOX_OFF_PARAGRAPH: &str = "The shell is not sandboxed.";
-pub const SANDBOX_OFF_NO_REPO_PARAGRAPH: &str = "The shell is not sandboxed. Writes to this folder are refused while an in-place run is editing it; hand work\noff with `blyte` (`dispatch` and the `task` argument).";
+pub const SANDBOX_OFF_NO_REPO_PARAGRAPH: &str = "This folder is not a git repository. The shell is not sandboxed. Writes here are refused while an in-place run is editing. `blyte` allows `dispatch`, `wait`, `status`, and `review` (runs edit in place one at a time; research runs also work; the user can reverse edits with `blyte undo <id>`). Hand off work with `blyte` using `dispatch` and the `task` argument. Only if the user asks to make this folder a repository (never in their home folder unasked), run `git init` and `git commit --allow-empty -m \"chore: first commit\"`, then add only files they name (never `git add -A` or `git add .`).";
 
 pub fn sandbox_start_line(sandbox_on: bool, allowed_in_advance: usize) -> String {
     if sandbox_on {
@@ -35,20 +35,20 @@ pub fn build_with_sandbox(
     sandbox_on: bool,
     allowed_in_advance: usize,
 ) -> Result<Built, String> {
-    let sandbox_off_process;
+    let in_repo = blyte_agent::sandbox::is_git_repository(root);
+    let sandbox_off_process: String;
     let (base_reference, default_process) = if dispatch_tool {
         (REFERENCE_DISPATCH_TOOL, None)
     } else if sandbox_on {
         (REFERENCE, Some(DEFAULT_PROCESS))
     } else {
         sandbox_off_process = DEFAULT_PROCESS.replace(
-            "unsandboxed commands the user approves",
-            "commands the user approves",
+            "an unsandboxed command the user approves",
+            "a command the user approves",
         );
         (REFERENCE, Some(sandbox_off_process.as_str()))
     };
-    let is_repo = blyte_agent::sandbox::is_git_repository(root);
-    let sandbox_paragraph = match (sandbox_on, is_repo) {
+    let sandbox_paragraph = match (sandbox_on, in_repo) {
         (true, true) => SANDBOX_ON_PARAGRAPH,
         (true, false) => SANDBOX_ON_NO_REPO_PARAGRAPH,
         (false, true) => SANDBOX_OFF_PARAGRAPH,
@@ -56,13 +56,13 @@ pub fn build_with_sandbox(
     };
     let reference = format!("{}\n\n{sandbox_paragraph}", base_reference.trim());
     let user_path = user_rules_path();
-    let sources = resolve_sources(user_path.as_deref(), root, default_process)?;
+    let sources = resolve_sources(user_path.as_deref(), root, default_process);
     let instructions = assemble(&reference, answers, &sources);
-    let [process_line, repo_line] = start_lines(&sources);
+    let [user_line, repo_line] = start_lines(&sources);
     let sandbox_line = sandbox_start_line(sandbox_on, allowed_in_advance);
     Ok(Built {
         instructions,
-        start_lines: [process_line, repo_line, sandbox_line],
+        start_lines: [user_line, repo_line, sandbox_line],
     })
 }
 

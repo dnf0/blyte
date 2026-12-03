@@ -312,8 +312,10 @@ fn scan_entries_summary_uncached(path: &Path) -> EntriesSummaryResult {
         match parsed {
             Ok(entry) => {
                 last_ts = Some(entry.ts);
-                if let EntryBody::UserMessage { text, .. } = entry.body {
-                    last_user_text = Some(text);
+                if let EntryBody::UserMessage { text, source, .. } = entry.body {
+                    if source.is_none() || source == Some(crate::session::MessageSource::Human) {
+                        last_user_text = Some(text);
+                    }
                 }
             }
             Err(reason) => {
@@ -1980,6 +1982,9 @@ mod tests {
                 queued: false,
                 attachments: Vec::new(),
                 pastes: Vec::new(),
+                source: None,
+                event_kind: None,
+                interrupt: false,
             },
         };
         let line1 = serde_json::to_string(&entry1).expect("serialize entry1");
@@ -2016,6 +2021,9 @@ mod tests {
                 queued: false,
                 attachments: Vec::new(),
                 pastes: Vec::new(),
+                source: Some(crate::session::MessageSource::Human),
+                event_kind: None,
+                interrupt: false,
             },
         };
         let line2 = serde_json::to_string(&entry2).expect("serialize entry2");
@@ -2057,6 +2065,9 @@ mod tests {
                 queued: false,
                 attachments: Vec::new(),
                 pastes: Vec::new(),
+                source: None,
+                event_kind: None,
+                interrupt: false,
             },
         };
         let line = serde_json::to_string(&entry).expect("serialize entry");
@@ -2234,7 +2245,7 @@ mod tests {
 
         let self_id = "s00000000000000d0";
         let self_peer = SilentPeer::start();
-        let unresponsive: Vec<SilentPeer> = (0..5).map(|_| SilentPeer::start()).collect();
+        let unresponsive: Vec<SilentPeer> = (0..8).map(|_| SilentPeer::start()).collect();
         let pid = std::process::id();
 
         write_entry(
@@ -2258,14 +2269,89 @@ mod tests {
         let elapsed = started.elapsed();
 
         let surfaces = payload["surfaces"].as_array().expect("surfaces array");
-        assert_eq!(surfaces.len(), 6);
+        assert_eq!(surfaces.len(), 9);
         assert_eq!(self_peer.accepted_count(), 0);
         for peer in &unresponsive {
             assert_eq!(peer.accepted_count(), 1);
         }
         assert!(
-            elapsed < Duration::from_millis(900),
-            "expected concurrent payload probes (~250ms) instead of serial (~1250ms+), took {elapsed:?}"
+            elapsed < Duration::from_millis(1600),
+            "expected concurrent payload probes (~250ms) instead of serial (~2000ms+), took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn scan_entries_summary_skips_harness_and_review_action_messages() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let entries_path = tmp.path().join("entries.jsonl");
+        let entries = [
+            crate::session::Entry {
+                seq: 1,
+                ts: 1_700_000_001,
+                body: crate::session::EntryBody::UserMessage {
+                    text: "legacy human prompt".to_string(),
+                    reports: Vec::new(),
+                    queued: false,
+                    attachments: Vec::new(),
+                    pastes: Vec::new(),
+                    source: None,
+                    event_kind: None,
+                    interrupt: false,
+                },
+            },
+            crate::session::Entry {
+                seq: 2,
+                ts: 1_700_000_002,
+                body: crate::session::EntryBody::UserMessage {
+                    text: "explicit human prompt".to_string(),
+                    reports: Vec::new(),
+                    queued: false,
+                    attachments: Vec::new(),
+                    pastes: Vec::new(),
+                    source: Some(crate::session::MessageSource::Human),
+                    event_kind: None,
+                    interrupt: false,
+                },
+            },
+            crate::session::Entry {
+                seq: 3,
+                ts: 1_700_000_003,
+                body: crate::session::EntryBody::UserMessage {
+                    text: "Request req-1 is combined on branch blyte/combined/req-1.".to_string(),
+                    reports: Vec::new(),
+                    queued: true,
+                    attachments: Vec::new(),
+                    pastes: Vec::new(),
+                    source: Some(crate::session::MessageSource::Harness),
+                    event_kind: Some("combine_ok".to_string()),
+                    interrupt: false,
+                },
+            },
+            crate::session::Entry {
+                seq: 4,
+                ts: 1_700_000_004,
+                body: crate::session::EntryBody::UserMessage {
+                    text: "redo run r1".to_string(),
+                    reports: Vec::new(),
+                    queued: false,
+                    attachments: Vec::new(),
+                    pastes: Vec::new(),
+                    source: Some(crate::session::MessageSource::ReviewAction),
+                    event_kind: Some("redo".to_string()),
+                    interrupt: false,
+                },
+            },
+        ];
+        let body = entries
+            .iter()
+            .map(|e| serde_json::to_string(e).expect("serialize"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&entries_path, body).expect("write entries");
+
+        let (last_ts, last_user) = scan_entries_summary(&entries_path).expect("scan summary");
+        assert_eq!(last_ts, Some(1_700_000_004));
+        assert_eq!(last_user.as_deref(), Some("explicit human prompt"));
     }
 }

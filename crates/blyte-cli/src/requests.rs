@@ -1657,7 +1657,7 @@ fn record_and_report_failure(
             "failed to write attempt record for {request}: {e}"
         ));
     }
-    match session.queue_for_request(request, msg) {
+    match session.queue_harness_event(request, msg, Some("combine_failed")) {
         Ok(_) => {
             attempt.reported = true;
             if let Err(e) = write_attempt_record(root, request, &attempt) {
@@ -1749,8 +1749,18 @@ pub fn maybe_combine(surface: &Surface, request: &str) -> Result<bool, String> {
         if let Some(mut attempt) = load_attempt_record(&surface.root, request)? {
             if attempt.runs == current_runs {
                 if !attempt.reported {
+                    let event_kind = match attempt.result {
+                        AttemptResult::Combined => "combine_ok",
+                        AttemptResult::Conflict
+                        | AttemptResult::CheckFailed
+                        | AttemptResult::Error => "combine_failed",
+                    };
                     match retry_attempt_message(&surface.root, request, &attempt) {
-                        Ok(msg) => match surface.session.queue_for_request(request, &msg) {
+                        Ok(msg) => match surface.session.queue_harness_event(
+                            request,
+                            &msg,
+                            Some(event_kind),
+                        ) {
                             Ok(_) => {
                                 attempt.reported = true;
                                 write_attempt_record(&surface.root, request, &attempt)?;
@@ -1827,7 +1837,7 @@ pub fn maybe_combine(surface: &Surface, request: &str) -> Result<bool, String> {
                 }
                 if let Some(rec) = rec {
                     let msg = format_combined_message(&rec);
-                    match session.queue_for_request(&request_owned, &msg) {
+                    match session.queue_harness_event(&request_owned, &msg, Some("combine_ok")) {
                         Ok(_) => {
                             attempt.reported = true;
                             if let Err(e) = write_attempt_record(&root, &request_owned, &attempt) {

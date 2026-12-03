@@ -86,15 +86,16 @@ runs with `--no-gate-slot` skip slot acquisition.
     Rollback discards uncommitted changes and untracked files, including any you made before the
     run. Commit or stash your own work first, or run blyte in its own worktree.
 
-## Repository rules
+## Agent rules (`AGENTS.md`)
 
-blyte reads the repository's own rules for agents on every run and puts them in its system prompt,
-however it was started (a direct `blyte dispatch`, a script, another agent). The first file found
-wins: `.blyte/rules.md` (written for blyte), `.claude/agy-rules.md` (implementer rules kept for
-headless agents), then `AGENTS.md`. `CLAUDE.md` is not read, because it is written for the
-conversation model. Each is looked for in the working tree, then in the main checkout (a rules file may
-be untracked). Rules are capped at 12,000 characters. The run prints which file it used
-(`blyte: repository rules from …`). Container runs read none.
+blyte appends personal rules from `~/.config/blyte/AGENTS.md` (or `$XDG_CONFIG_HOME/blyte/AGENTS.md`)
+and repository rules from `AGENTS.md` after its built-in instructions for both the conversation model
+and implementer/standalone runs. Read-only research runs (`--research`) and container runs do not load
+these files. `AGENTS.md` is looked for in the working tree first, then in the linked worktree's main
+checkout (a rules file may be untracked). External-harness skill blocks (`<!-- blyte:default -->` and
+`<!-- blyte:context -->`) are stripped automatically, empty files are skipped, and files longer than
+12,000 characters are truncated with a note. Implementer runs print which files they loaded
+(`blyte: user rules from …` / `blyte: repository rules from …`).
 
 ## Repository configuration (`blyte.toml`)
 

@@ -4,7 +4,7 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::session::{AnswerError, ApprovalAnswer, Entry, EntryBody, Session};
+use crate::session::{AnswerError, ApprovalAnswer, Entry, EntryBody, MessageSource, Session};
 
 const POLL_WAIT: Duration = Duration::from_millis(100);
 const APPROVAL_PROMPT: &str = "Approve once? [y/N] ";
@@ -18,7 +18,10 @@ pub struct TerminalOptions {
 
 pub fn render_entry(entry: &Entry) -> Option<String> {
     match &entry.body {
-        EntryBody::UserMessage { text, .. } => Some(format!("> {text}")),
+        EntryBody::UserMessage { text, source, .. } => match source {
+            Some(MessageSource::Harness) => Some(format!("[blyte] {text}")),
+            _ => Some(format!("> {text}")),
+        },
         EntryBody::Turn { text, .. } => {
             if text.is_empty() {
                 None

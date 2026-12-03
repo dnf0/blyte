@@ -619,6 +619,9 @@ fn resume_with_entry_log_ending_in_user_message_shows_interrupted_notice() {
             queued: false,
             attachments: Vec::new(),
             pastes: Vec::new(),
+            source: None,
+            event_kind: None,
+            interrupt: false,
         },
     };
     writeln!(

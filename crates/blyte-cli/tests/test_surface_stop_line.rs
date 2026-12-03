@@ -321,6 +321,9 @@ fn api_surfaces_lists_stopped_surface_for_folder_and_excludes_running_surface() 
             queued: false,
             attachments: Vec::new(),
             pastes: Vec::new(),
+            source: None,
+            event_kind: None,
+            interrupt: false,
         },
     };
     let mut file = std::fs::OpenOptions::new()

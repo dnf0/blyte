@@ -62,6 +62,14 @@ pub struct Paste {
     pub text: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageSource {
+    Human,
+    Harness,
+    ReviewAction,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum EntryBody {
     UserMessage {
@@ -70,6 +78,9 @@ pub enum EntryBody {
         queued: bool,
         attachments: Vec<crate::attachments::Meta>,
         pastes: Vec<Paste>,
+        source: Option<MessageSource>,
+        event_kind: Option<String>,
+        interrupt: bool,
     },
     Turn {
         n: u32,
@@ -170,6 +181,12 @@ enum EntryBodyWire {
         attachments: Vec<crate::attachments::Meta>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pastes: Vec<Paste>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<MessageSource>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        interrupt: bool,
     },
     Turn {
         n: u32,
@@ -271,12 +288,18 @@ impl From<EntryBody> for EntryBodyWire {
                 queued,
                 attachments,
                 pastes,
+                source,
+                event_kind,
+                interrupt,
             } => EntryBodyWire::UserMessage {
                 text,
                 reports,
                 queued,
                 attachments,
                 pastes,
+                source,
+                event_kind,
+                interrupt,
             },
             EntryBody::Turn {
                 n,
@@ -430,12 +453,18 @@ impl TryFrom<EntryBodyWire> for EntryBody {
                 queued,
                 attachments,
                 pastes,
+                source,
+                event_kind,
+                interrupt,
             } => EntryBody::UserMessage {
                 text,
                 reports,
                 queued,
                 attachments,
                 pastes,
+                source,
+                event_kind,
+                interrupt,
             },
             EntryBodyWire::Turn {
                 n,
@@ -1962,6 +1991,9 @@ impl Session {
                 queued,
                 attachments: metas,
                 pastes: pastes.clone(),
+                source: Some(MessageSource::Human),
+                event_kind: None,
+                interrupt,
             });
             let request_id = state.next_request_id();
             let item = QueuedMessage {
@@ -2215,6 +2247,9 @@ impl Session {
                 queued,
                 attachments: Vec::new(),
                 pastes: Vec::new(),
+                source: Some(MessageSource::ReviewAction),
+                event_kind: Some(action.to_string()),
+                interrupt: false,
             });
             let request_id = state.next_request_id();
             state.queue.push_back(QueuedMessage {
@@ -2232,6 +2267,15 @@ impl Session {
     }
 
     pub fn queue_for_request(&self, request_id: &str, text: &str) -> Result<u64, String> {
+        self.queue_harness_event(request_id, text, None)
+    }
+
+    pub fn queue_harness_event(
+        &self,
+        request_id: &str,
+        text: &str,
+        event_kind: Option<&str>,
+    ) -> Result<u64, String> {
         if text.trim().is_empty() {
             return Err("a message needs text".to_string());
         }
@@ -2243,6 +2287,9 @@ impl Session {
             queued,
             attachments: Vec::new(),
             pastes: Vec::new(),
+            source: Some(MessageSource::Harness),
+            event_kind: event_kind.map(str::to_string),
+            interrupt: false,
         });
         state.queue.push_back(QueuedMessage {
             request_id: request_id.to_string(),

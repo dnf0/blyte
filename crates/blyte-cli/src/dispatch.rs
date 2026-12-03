@@ -16,17 +16,19 @@ pub(crate) fn resolve_max_cost(flag: Option<f64>, config: Option<f64>) -> f64 {
 }
 
 pub const DISPATCH_RULES: &str = r#"Rules:
-- Stay within the task. If it cannot pass without a small change elsewhere, make the smallest one and say so.
-- Write no comments in code: not to explain it, not to mark a section, not to note an assumption or a TODO. The check fails on any comment you add. If something needs saying, say it in your final report. Documentation comments a tool reads (///, //!, /** */) and tool directives (noqa, eslint-disable, SAFETY:) are the only exceptions; do not use them to get around this rule.
-- Never delete, clean or modify anything outside the worktree, and never change the machine to make a check pass. If a check fails because of the environment (disk, network, a missing service), stop and say so.
-- Never copy, link or use a dependency environment from outside the worktree (a .venv, node_modules, site-packages or a package-cache entry from the main checkout, another worktree, another repository or your home directory). If the environment cannot be built here, stop and say so.
-- Find files with the glob tool and search file contents with the grep tool. Do not run `find`, `grep -r` or `rg` in the shell over `/`, your home directory, or any directory outside the worktree: they walk huge trees and are killed at the time limit.
-- Do not push, open pull requests, or read secrets.
-- Commit locally before you stop, with the exact commit message the task gives (or a conventional one if it gives none).
-- When you believe the task is done and committed, stop calling tools: the harness then runs the check. Before that, run the check's quick steps (formatting, lint, the tests for your change) yourself; the full run happens at the gate.
-- Do not run the full test suite or the whole check yourself, not before you start and not while you work: the gate runs it when you stop, and each extra run costs minutes. Run the tests for the code you change.
-- Read the code before you change it. If the task is already satisfied, or is smaller or larger than it says, do what is actually needed and say so at the top of your final report: what you found and what you did instead. Nobody has read the code for you first.
-- Finish with a short report: what you changed, what you ran, and anything that deviated from the task."#;
+- Read the code before changing it. Stay within the task; if it is already satisfied or differs in scope, do what is needed and say so at the top of your report.
+- Write no comments in code except doc comments (///, //!, /** */) and tool directives (noqa, eslint-disable, SAFETY:).
+- Never copy, link or use a dependency environment from outside the worktree (.venv, node_modules, site-packages, external caches). If it cannot be built here, stop and say so.
+- Do not push, open pull requests, or read secrets. Commit locally before stopping, with the task's exact commit message (or a conventional one).
+- Do not run the full test suite or full check yourself — run only tests for your change and quick checks; the gate runs the full check when you stop.
+- Finish with a short report: what you changed, what you ran, and any deviations."#;
+
+pub const DISPATCH_RULES_NO_COMMENTS: &str = r#"Rules:
+- Read the code before changing it. Stay within the task; if it is already satisfied or differs in scope, do what is needed and say so at the top of your report.
+- Never copy, link or use a dependency environment from outside the worktree (.venv, node_modules, site-packages, external caches). If it cannot be built here, stop and say so.
+- Do not push, open pull requests, or read secrets. Commit locally before stopping, with the task's exact commit message (or a conventional one).
+- Do not run the full test suite or full check yourself — run only tests for your change and quick checks; the gate runs the full check when you stop.
+- Finish with a short report: what you changed, what you ran, and any deviations."#;
 
 /// Writes a start record as pretty JSON plus a newline, through a temporary file renamed
 /// into place, so a concurrent reader never sees a partly written file.
@@ -57,22 +59,37 @@ impl Drop for StartRecordGuard {
 }
 
 pub fn wrap_task(task: &str) -> String {
+    wrap_task_with_comments(task, true)
+}
+
+pub fn wrap_task_with_comments(task: &str, include_comments_rule: bool) -> String {
+    let rules = if include_comments_rule {
+        DISPATCH_RULES
+    } else {
+        DISPATCH_RULES_NO_COMMENTS
+    };
     format!(
         "You are implementing exactly one task. Your working directory is a git worktree on its own branch; work only there.\n\n{}\n\n{}",
         task.trim(),
-        DISPATCH_RULES
+        rules
     )
 }
 
+pub fn no_gpgsign_env(existing_params: Option<&str>) -> (&'static str, String) {
+    let entry = "'commit.gpgsign=false'";
+    let value = match existing_params.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(prev) => format!("{prev} {entry}"),
+        None => entry.to_string(),
+    };
+    ("GIT_CONFIG_PARAMETERS", value)
+}
+
 pub const RESEARCH_RULES: &str = r#"Rules:
-- Do not create, modify, move or delete any file anywhere except `report.md` in your working directory.
-- Do not run git commands that change state (no checkout, pull, commit, stash, worktree), and do not build, install, push, open pull requests, or write to any service.
-- Read the code with the read, grep and glob tools, using absolute paths under the repository (glob and grep with `path` set to the repository's absolute path); use the shell only when they cannot do what you need. Do not run `find`, `grep -r` or `rg` in the shell over `/`, your home directory, or any directory outside the repository: they walk huge trees and are killed at the time limit.
-- Answer the question with evidence: file paths with line numbers, and quote only what is needed.
-- To quote code, do not retype it: put a line `<<quote /absolute/path:N-M>>` on its own in report.md (at most 200 lines) and the harness replaces it with those lines of the file. You need the line numbers, not a fresh read of the file.
-- Write your findings to `report.md` in your working directory, then stop calling tools and reply with one line summarising them.
-- The harness checks report.md: every cited `path:line` must exist, and a code block must be copied from the file and lines cited on the line before it (`path:N-M`). A code block you type yourself is checked the same way, so prefer the quote line. A code block with no citation fails unless it is a command or output (```bash, ```text) or is tagged ```proposed (code you propose or sketch, not in the repository). If the check fails you get the list of problems to fix.
-- Start report.md early, after your first findings, and keep it updated as you go, so it always holds your best answer."#;
+- Read-only: change no files except `report.md` in your working directory, run no state-changing git commands, and do not build, install, push, or write to services.
+- Use `read`, `grep`, and `glob` with absolute paths under the repository (`path` set to the repo's absolute path); use `bash` only when they cannot do what you need.
+- Cite every claim with `path:line`. Quote code with `<<quote /absolute/path:N-M>>` on its own line (max 200 lines) rather than retyping it.
+- The check verifies `report.md`: every `path:line` must exist, and every code block must match the `path:N-M` cited on the line before it unless tagged ```bash, ```text, or ```proposed.
+- Start `report.md` after your first findings and update it as you go; when done, stop calling tools and reply with a one-line summary."#;
 
 pub fn wrap_research(question: &str, root: &Path) -> String {
     format!(
@@ -421,6 +438,15 @@ where
     cmd.stderr(log_file_err);
 
     for (k, v) in cfg.env {
+        cmd.env(k, v);
+    }
+    if !cfg.research {
+        let existing = cfg
+            .env
+            .get("GIT_CONFIG_PARAMETERS")
+            .cloned()
+            .or_else(|| std::env::var("GIT_CONFIG_PARAMETERS").ok());
+        let (k, v) = no_gpgsign_env(existing.as_deref());
         cmd.env(k, v);
     }
     cmd.env("BLYTE_DISPATCH_ID", cfg.id);
@@ -2518,7 +2544,8 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
     let task_prompt = if let Some(block) = &research_sources {
         wrap_research(&format!("{block}\n\n{task_content}"), &root)
     } else {
-        let mut prompt = wrap_task(&task_content);
+        let mut prompt =
+            wrap_task_with_comments(&task_content, comments != crate::config::CommentMode::Off);
         if let Some(qs) = quick_steps(&gate) {
             prompt.push_str("\n\n");
             prompt.push_str(&qs);

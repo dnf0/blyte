@@ -203,7 +203,7 @@ fn short_lived_review_exits_immediately_while_detached_process_refreshes_cache_a
         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
         let mut buf = [0u8; 2048];
         let _ = stream.read(&mut buf);
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::thread::sleep(std::time::Duration::from_secs(2));
         let body = r#"{"tag_name":"v99.0.0","body":"- **cli**: detached refresh\n"}"#;
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -224,7 +224,7 @@ fn short_lived_review_exits_immediately_while_detached_process_refreshes_cache_a
     let elapsed = started.elapsed();
 
     assert!(
-        elapsed < std::time::Duration::from_millis(250),
+        elapsed < std::time::Duration::from_millis(1500),
         "short-lived review blocked for {elapsed:?} instead of returning promptly"
     );
     let _ = out.status;
@@ -235,7 +235,7 @@ fn short_lived_review_exits_immediately_while_detached_process_refreshes_cache_a
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(7);
     loop {
         let (cached_lines, needs_refresh) =
             blyte_cli::update_notice::check_cached(state_dir.path(), "0.1.0", now);

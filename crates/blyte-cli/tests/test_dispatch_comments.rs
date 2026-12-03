@@ -112,6 +112,10 @@ fn gate_with_comment_step_prepends_when_gate_is_non_blank() {
 #[test]
 fn dispatch_rules_include_no_comments_rule() {
     assert!(DISPATCH_RULES.contains("Write no comments in code"));
+    let with_comments = blyte_cli::dispatch::wrap_task_with_comments("do work", true);
+    let without_comments = blyte_cli::dispatch::wrap_task_with_comments("do work", false);
+    assert!(with_comments.contains("Write no comments in code"));
+    assert!(!without_comments.contains("Write no comments in code"));
 }
 
 #[test]

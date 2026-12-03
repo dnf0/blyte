@@ -37,6 +37,7 @@
       --research: #3B6EA5;
       --research-soft: #D6E4F0;
       --lane: #E6EAEC;
+      --color-code-bg: #E7ECEE;
     }
 
     @media (prefers-color-scheme: dark) {
@@ -68,6 +69,7 @@
         --research: #6FA3D8;
         --research-soft: #1E2E3E;
         --lane: #131A1D;
+        --color-code-bg: #101518;
       }
     }
 
@@ -1198,6 +1200,128 @@
       white-space: pre-wrap;
     }
 
+    .entry-harness {
+      align-self: flex-start;
+      max-width: 85%;
+      background: var(--lane);
+      border: 1px solid var(--color-line);
+      border-left: 3px solid var(--color-line-dark);
+      border-radius: 6px;
+      padding: 8px 12px;
+      font-size: 12.5px;
+      line-height: 1.4;
+      color: var(--color-text);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .entry-harness.harness-pass {
+      border-left-color: var(--pass);
+    }
+
+    .entry-harness.harness-warn {
+      border-left-color: var(--amber);
+    }
+
+    .entry-harness.harness-fail {
+      border-left-color: var(--fail);
+    }
+
+    .entry-harness.harness-research {
+      border-left-color: var(--research);
+    }
+
+    .harness-head {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .harness-badge {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      color: var(--color-muted);
+      background: var(--color-card);
+      border: 1px solid var(--color-line);
+      border-radius: 999px;
+      padding: 1px 7px;
+      flex-shrink: 0;
+    }
+
+    .harness-summary {
+      color: var(--color-strong);
+      word-break: break-word;
+    }
+
+    .harness-details {
+      font-size: 11.5px;
+      color: var(--color-muted);
+    }
+
+    .harness-details summary {
+      cursor: pointer;
+      color: var(--color-muted);
+      font-size: 11px;
+      user-select: none;
+    }
+
+    .harness-details summary:hover {
+      color: var(--color-strong);
+    }
+
+    .harness-raw {
+      margin: 4px 0 0;
+      padding: 8px 10px;
+      border-radius: 4px;
+      background: var(--color-code-bg);
+      border: 1px solid var(--color-line);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: var(--color-text);
+      max-height: 220px;
+      overflow: auto;
+    }
+
+    .entry-review-action {
+      align-self: flex-end;
+      max-width: 80%;
+      display: inline-flex;
+      align-items: baseline;
+      gap: 6px;
+      padding: 4px 11px;
+      border-radius: 999px;
+      background: var(--lane);
+      border: 1px solid var(--color-line);
+      color: var(--color-muted);
+      font-size: 12px;
+      line-height: 1.35;
+      word-break: break-word;
+    }
+
+    .review-action-text {
+      color: var(--color-muted);
+    }
+
+    .entry-notice {
+      align-self: center;
+      max-width: 85%;
+      padding: 6px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--color-line);
+      background: var(--lane);
+      color: var(--color-muted);
+      font-size: 12px;
+      line-height: 1.4;
+      text-align: center;
+    }
+
     .msg-held-note {
       margin-top: 6px;
       padding: 4px 8px;
@@ -1655,6 +1779,16 @@
       font-size: 11px;
     }
 
+    .composer-shell-indicator.shell-busy {
+      background: var(--amber-soft);
+      border-top-color: var(--amber);
+    }
+
+    .composer-shell-indicator.shell-busy .composer-shell-badge {
+      color: var(--amber);
+      border-color: var(--amber);
+    }
+
     .composer-shell-note {
       color: var(--color-text);
     }
@@ -1712,6 +1846,10 @@
       gap: 8px;
     }
 
+    .entry-shell.shell-running {
+      border-left-color: var(--amber);
+    }
+
     .shell-header {
       display: flex;
       align-items: center;
@@ -1728,11 +1866,52 @@
       word-break: break-word;
     }
 
+    .shell-cmd::before {
+      content: "$ ";
+      user-select: none;
+      color: var(--color-muted);
+    }
+
     .shell-meta {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
       flex-shrink: 0;
+      flex-wrap: wrap;
+    }
+
+    .shell-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .shell-action-btn,
+    .shell-expand-btn {
+      font-family: var(--font-sans);
+      font-size: 11px;
+      line-height: 1.2;
+      padding: 2px 7px;
+      border-radius: 4px;
+      border: 1px solid var(--color-line);
+      background: var(--color-page);
+      color: var(--color-muted);
+      cursor: pointer;
+    }
+
+    .shell-action-btn:hover,
+    .shell-expand-btn:hover {
+      border-color: var(--color-line-dark);
+      color: var(--color-strong);
+      background: var(--lane);
+    }
+
+    .shell-expand-btn {
+      align-self: flex-start;
+    }
+
+    .shell-expand-btn[hidden] {
+      display: none;
     }
 
     .shell-exit-pill {
@@ -1753,6 +1932,11 @@
       color: var(--fail);
     }
 
+    .shell-exit-running {
+      background: var(--amber-soft);
+      color: var(--amber);
+    }
+
     .shell-duration {
       font-family: var(--font-mono);
       font-size: 11px;
@@ -1764,7 +1948,7 @@
       padding: 8px 10px;
       border-radius: 4px;
       border: 1px solid var(--color-line);
-      background: var(--color-page);
+      background: var(--color-code-bg);
       color: var(--color-text);
       font-family: var(--font-mono);
       font-size: 12px;
@@ -1773,6 +1957,10 @@
       overflow: auto;
       white-space: pre-wrap;
       word-break: break-word;
+    }
+
+    .shell-output.shell-output-expanded {
+      max-height: none;
     }
 
     .shell-output-empty {
@@ -3027,8 +3215,62 @@
       font-size: 12px;
       padding: 1px 4px;
       border-radius: 3px;
-      background: var(--color-card);
+      background: var(--color-code-bg);
       border: 1px solid var(--color-line);
+      color: var(--color-strong);
+      transition: background-color 0.12s ease, border-color 0.12s ease;
+    }
+
+    .report-body code:hover {
+      background: var(--lane);
+      border-color: var(--color-line-dark);
+    }
+
+    .code-block {
+      margin: 0 0 1em;
+      border-radius: 6px;
+      border: 1px solid var(--color-line);
+      background: var(--color-code-bg);
+      overflow: hidden;
+    }
+
+    .code-block-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 4px 10px;
+      border-bottom: 1px solid var(--color-line);
+      background: var(--lane);
+    }
+
+    .code-block-lang {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--color-muted);
+      text-transform: lowercase;
+    }
+
+    .code-block-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .code-block-btn {
+      font-family: var(--font-sans);
+      font-size: 11px;
+      line-height: 1.2;
+      padding: 2px 7px;
+      border-radius: 4px;
+      border: 1px solid var(--color-line);
+      background: var(--color-card);
+      color: var(--color-muted);
+      cursor: pointer;
+    }
+
+    .code-block-btn:hover {
+      border-color: var(--color-line-dark);
       color: var(--color-strong);
     }
 
@@ -3037,9 +3279,16 @@
       padding: 10px 12px;
       border-radius: 6px;
       border: 1px solid var(--color-line);
-      background: var(--color-card);
+      background: var(--color-code-bg);
       overflow-x: auto;
       line-height: 1.45;
+    }
+
+    .report-body .code-block pre.report-code {
+      margin: 0;
+      border: none;
+      border-radius: 0;
+      background: transparent;
     }
 
     .report-body pre.report-code code {
@@ -3048,6 +3297,11 @@
       background: transparent;
       font-size: 12px;
       white-space: pre;
+    }
+
+    .report-body pre.report-code code:hover {
+      background: transparent;
+      border: none;
     }
 
     .report-table-wrap {
@@ -4703,10 +4957,11 @@
         input.disabled = missing;
         input.placeholder = missing
           ? "Open this page from the URL blyte printed to send..."
-          : "Message the conversation model... (Shift+Return for a new line)";
+          : "Message the conversation model... (Shift+Return for a new line, or start with ! to run a shell command)";
       }
       const sendBtn = document.getElementById("conversation-send");
-      if (sendBtn) sendBtn.disabled = missing || uploadsInFlight > 0;
+      if (sendBtn) sendBtn.disabled = missing || uploadsInFlight > 0 || shellInFlight;
+      updateComposerMode();
       const modelEl = document.getElementById("model-select");
       if (modelEl) modelEl.disabled = missing;
       const effortEl = document.getElementById("effort-select");
@@ -5186,6 +5441,108 @@
       return value.slice(1).trim();
     }
 
+    let shellInFlight = false;
+    let pendingShellCardEl = null;
+    let pendingShellTimer = null;
+
+    const SHELL_INDICATOR_DEFAULT_NOTE = "Runs directly in the repository root without invoking the model";
+    const SHELL_INDICATOR_BUSY_NOTE = "Wait for the current turn to finish before running a shell command";
+
+    function removePendingShellCard() {
+      if (pendingShellTimer !== null) {
+        clearInterval(pendingShellTimer);
+        pendingShellTimer = null;
+      }
+      if (pendingShellCardEl) {
+        if (typeof pendingShellCardEl.remove === "function") {
+          pendingShellCardEl.remove();
+        } else if (pendingShellCardEl.parentNode && typeof pendingShellCardEl.parentNode.removeChild === "function") {
+          pendingShellCardEl.parentNode.removeChild(pendingShellCardEl);
+        }
+        pendingShellCardEl = null;
+      }
+      if (typeof document !== "undefined") {
+        const threadEl = document.getElementById("conversation-thread");
+        if (threadEl && typeof threadEl.querySelectorAll === "function") {
+          for (const el of threadEl.querySelectorAll('[data-shell-pending="1"]')) {
+            if (typeof el.remove === "function") {
+              el.remove();
+            } else if (el.parentNode && typeof el.parentNode.removeChild === "function") {
+              el.parentNode.removeChild(el);
+            }
+          }
+        }
+      }
+    }
+
+    function insertPendingShellCard(command) {
+      removePendingShellCard();
+      if (typeof document === "undefined") return null;
+      const threadEl = document.getElementById("conversation-thread");
+      if (!threadEl) return null;
+      if (typeof threadEl.querySelector === "function") {
+        const empty = threadEl.querySelector(".thread-empty");
+        if (empty && typeof empty.remove === "function") {
+          empty.remove();
+        }
+      }
+      const startedAt = Date.now();
+      const cardHtml =
+        '<div class="entry entry-shell shell-running" data-shell-pending="1">' +
+          '<div class="shell-header">' +
+            '<span class="shell-cmd">' + escapeHtml(command) + '</span>' +
+            '<span class="shell-meta">' +
+              '<span class="shell-exit-pill shell-exit-running">running</span>' +
+              '<span class="shell-duration" data-shell-elapsed="1">0.0s</span>' +
+            '</span>' +
+          '</div>' +
+        '</div>';
+      let cardEl = null;
+      if (typeof document.createElement === "function" && typeof threadEl.appendChild === "function") {
+        const wrap = document.createElement("div");
+        wrap.innerHTML = cardHtml;
+        cardEl = wrap.firstElementChild || (Array.isArray(wrap.children) ? wrap.children[0] : null);
+        if (cardEl) {
+          threadEl.appendChild(cardEl);
+        }
+      } else if (typeof threadEl.insertAdjacentHTML === "function") {
+        threadEl.insertAdjacentHTML("beforeend", cardHtml);
+        if (typeof threadEl.querySelector === "function") {
+          cardEl = threadEl.querySelector('[data-shell-pending="1"]');
+        }
+      }
+      pendingShellCardEl = cardEl;
+      if (typeof threadEl.scrollHeight === "number") {
+        threadEl.scrollTop = threadEl.scrollHeight;
+      }
+      pendingShellTimer = setInterval(() => {
+        const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1) + "s";
+        const target = pendingShellCardEl && typeof pendingShellCardEl.querySelector === "function"
+          ? pendingShellCardEl.querySelector('[data-shell-elapsed="1"]')
+          : (typeof threadEl.querySelector === "function" ? threadEl.querySelector('[data-shell-elapsed="1"]') : null);
+        if (target) {
+          target.textContent = elapsedSec;
+        }
+      }, 200);
+      return cardEl;
+    }
+
+    function syncShellOutputExpandButtons(rootEl) {
+      if (!rootEl || typeof rootEl.querySelectorAll !== "function") return;
+      const cards = rootEl.querySelectorAll(".entry-shell");
+      for (const card of cards) {
+        if (!card || typeof card.querySelector !== "function") continue;
+        const pre = card.querySelector(".shell-output");
+        const btn = card.querySelector("[data-shell-toggle-output]");
+        if (!pre || !btn) continue;
+        if (typeof pre.clientHeight === "number" && pre.clientHeight > 0 && typeof pre.scrollHeight === "number") {
+          const expanded = Boolean(pre.classList && pre.classList.contains("shell-output-expanded"));
+          const overflows = pre.scrollHeight > pre.clientHeight + 2;
+          btn.hidden = !expanded && !overflows;
+        }
+      }
+    }
+
     function updateComposerMode() {
       if (typeof document === "undefined") return;
       const input = document.getElementById("conversation-input");
@@ -5193,11 +5550,26 @@
       const indicator = document.getElementById("composer-shell-indicator");
       const sendBtn = document.getElementById("conversation-send");
       const shellMode = Boolean(input && isShellModeValue(input.value));
+      const shellBusy = shellMode && sessionBusy;
       if (form && form.classList && typeof form.classList.toggle === "function") {
         form.classList.toggle("shell-mode", shellMode);
       }
-      if (indicator) indicator.hidden = !shellMode;
-      if (sendBtn) sendBtn.textContent = shellMode ? "Run" : (sessionBusy ? "Queue" : "Send");
+      if (indicator) {
+        indicator.hidden = !shellMode;
+        if (indicator.classList && typeof indicator.classList.toggle === "function") {
+          indicator.classList.toggle("shell-busy", shellBusy);
+        }
+        const noteEl = typeof indicator.querySelector === "function"
+          ? indicator.querySelector(".composer-shell-note")
+          : null;
+        if (noteEl) {
+          noteEl.textContent = shellBusy ? SHELL_INDICATOR_BUSY_NOTE : SHELL_INDICATOR_DEFAULT_NOTE;
+        }
+      }
+      if (sendBtn) {
+        sendBtn.textContent = shellMode ? "Run" : (sessionBusy ? "Queue" : "Send");
+        sendBtn.disabled = !surfaceToken || uploadsInFlight > 0 || shellInFlight || shellBusy;
+      }
     }
 
     function formatShellDuration(ms) {
@@ -5601,15 +5973,37 @@
       }, 1400);
     }
 
-    function isLinkNode(node) {
+    let chatPointerDown = null;
+
+    function handleChatPointerDown(e) {
+      if (e && typeof e.clientX === "number" && typeof e.clientY === "number") {
+        chatPointerDown = { x: e.clientX, y: e.clientY };
+      } else {
+        chatPointerDown = null;
+      }
+    }
+
+    function isInteractiveNode(node) {
       let cur = node;
       while (cur) {
         const tag = typeof cur.tagName === "string" ? cur.tagName.toUpperCase() : "";
-        if (tag === "A") {
+        if (
+          tag === "A" ||
+          tag === "BUTTON" ||
+          tag === "SUMMARY" ||
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          tag === "OPTION" ||
+          tag === "LABEL"
+        ) {
+          return true;
+        }
+        if (typeof cur.getAttribute === "function" && cur.getAttribute("role") === "button") {
           return true;
         }
         if (typeof cur.closest === "function") {
-          if (cur.closest("a[href]")) {
+          if (cur.closest('a[href], button, summary, [role="button"], input, textarea, select')) {
             return true;
           }
         }
@@ -5618,8 +6012,186 @@
       return false;
     }
 
+    function copyTextToClipboard(text) {
+      if (
+        typeof navigator === "undefined" ||
+        !navigator.clipboard ||
+        typeof navigator.clipboard.writeText !== "function"
+      ) {
+        return Promise.resolve(false);
+      }
+      try {
+        const result = navigator.clipboard.writeText(String(text));
+        if (result && typeof result.then === "function") {
+          return result.then(() => true).catch(() => false);
+        }
+        return Promise.resolve(true);
+      } catch (_) {
+        return Promise.resolve(false);
+      }
+    }
+
+    function flashButtonLabel(btn, tempLabel, origLabel, ms) {
+      if (!btn) return;
+      const restore = typeof origLabel === "string" ? origLabel : (btn.dataset && btn.dataset.origLabel ? btn.dataset.origLabel : btn.textContent);
+      if (btn.dataset && !btn.dataset.origLabel) {
+        btn.dataset.origLabel = restore;
+      }
+      if (btn._flashTimer !== undefined && btn._flashTimer !== null) {
+        clearTimeout(btn._flashTimer);
+      }
+      btn.textContent = tempLabel;
+      btn._flashTimer = setTimeout(() => {
+        btn.textContent = restore;
+        btn._flashTimer = null;
+      }, typeof ms === "number" ? ms : 1500);
+    }
+
+    function extractRunnableShellCommand(rawCode) {
+      const lines = String(rawCode || "").replace(/\r\n?/g, "\n").split("\n");
+      const cleaned = [];
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        cleaned.push(trimmed.replace(/^(?:!\s*|\$\s+)/, ""));
+      }
+      return cleaned.join("\n").trim();
+    }
+
+    function populateComposerShellCommand(cmd) {
+      if (typeof document === "undefined") return;
+      const trimmed = String(cmd || "").trim();
+      if (!trimmed) return;
+      if (mode !== "design" && typeof switchMode === "function") {
+        switchMode("design");
+      }
+      const input = document.getElementById("conversation-input");
+      if (!input) return;
+      input.value = "! " + trimmed;
+      resetComposerHistoryNavigation(false);
+      setComposerError("");
+      resizeComposer();
+      updateComposerMode();
+      if (typeof input.focus === "function") {
+        input.focus();
+      }
+      setComposerSelection(input, input.value.length);
+    }
+
+    function handleCodeBlockClick(e) {
+      if (!e || !e.target || typeof e.target.closest !== "function") return false;
+      const copyBtn = e.target.closest("[data-copy-code]");
+      if (copyBtn) {
+        const block = typeof copyBtn.closest === "function" ? copyBtn.closest(".code-block") : null;
+        const codeEl = block && typeof block.querySelector === "function" ? block.querySelector("pre code") : null;
+        const raw = codeEl ? (codeEl.textContent || "") : "";
+        copyTextToClipboard(raw).then((ok) => {
+          if (ok) {
+            flashButtonLabel(copyBtn, "Copied", "Copy", 1500);
+          }
+        });
+        return true;
+      }
+      const runBtn = e.target.closest("[data-run-code]");
+      if (runBtn) {
+        const block = typeof runBtn.closest === "function" ? runBtn.closest(".code-block") : null;
+        const codeEl = block && typeof block.querySelector === "function" ? block.querySelector("pre code") : null;
+        const cmd = extractRunnableShellCommand(codeEl ? codeEl.textContent : "");
+        if (cmd) {
+          populateComposerShellCommand(cmd);
+        }
+        return true;
+      }
+      return false;
+    }
+
+    function handleShellCardClick(e) {
+      if (!e || !e.target || typeof e.target.closest !== "function") return false;
+      const copyCmdBtn = e.target.closest("[data-shell-copy-cmd]");
+      if (copyCmdBtn) {
+        const card = typeof copyCmdBtn.closest === "function" ? copyCmdBtn.closest(".entry-shell") : null;
+        const cmdEl = card && typeof card.querySelector === "function" ? card.querySelector(".shell-cmd") : null;
+        const cmd = cmdEl ? (cmdEl.textContent || "") : "";
+        copyTextToClipboard(cmd).then((ok) => {
+          if (ok) {
+            flashButtonLabel(copyCmdBtn, "Copied", "Copy cmd", 1500);
+          }
+        });
+        return true;
+      }
+      const copyOutBtn = e.target.closest("[data-shell-copy-output]");
+      if (copyOutBtn) {
+        const card = typeof copyOutBtn.closest === "function" ? copyOutBtn.closest(".entry-shell") : null;
+        const outEl = card && typeof card.querySelector === "function" ? card.querySelector(".shell-output") : null;
+        const out = outEl ? (outEl.textContent || "") : "";
+        copyTextToClipboard(out).then((ok) => {
+          if (ok) {
+            flashButtonLabel(copyOutBtn, "Copied", "Copy output", 1500);
+          }
+        });
+        return true;
+      }
+      const rerunBtn = e.target.closest("[data-shell-rerun]");
+      if (rerunBtn) {
+        const card = typeof rerunBtn.closest === "function" ? rerunBtn.closest(".entry-shell") : null;
+        const cmdEl = card && typeof card.querySelector === "function" ? card.querySelector(".shell-cmd") : null;
+        const cmd = cmdEl ? (cmdEl.textContent || "").trim() : "";
+        if (cmd) {
+          populateComposerShellCommand(cmd);
+        }
+        return true;
+      }
+      const toggleBtn = e.target.closest("[data-shell-toggle-output]");
+      if (toggleBtn) {
+        const card = typeof toggleBtn.closest === "function" ? toggleBtn.closest(".entry-shell") : null;
+        const outEl = card && typeof card.querySelector === "function" ? card.querySelector(".shell-output") : null;
+        if (outEl && outEl.classList && typeof outEl.classList.toggle === "function") {
+          const expanded = outEl.classList.toggle("shell-output-expanded");
+          toggleBtn.textContent = expanded ? "Collapse" : "Expand";
+          toggleBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
+        }
+        return true;
+      }
+      return false;
+    }
+
+    function handleInlineCodeDblClick(e) {
+      if (!e || !e.target || typeof e.target.closest !== "function") return;
+      const codeEl = e.target.closest("code");
+      if (!codeEl) return;
+      if (typeof codeEl.closest === "function" && codeEl.closest("pre")) return;
+      const sel =
+        typeof window !== "undefined" && typeof window.getSelection === "function"
+          ? window.getSelection()
+          : typeof document !== "undefined" && typeof document.getSelection === "function"
+            ? document.getSelection()
+            : null;
+      if (!sel || typeof document === "undefined" || typeof document.createRange !== "function") return;
+      const range = document.createRange();
+      range.selectNodeContents(codeEl);
+      if (typeof sel.removeAllRanges === "function") sel.removeAllRanges();
+      if (typeof sel.addRange === "function") sel.addRange(range);
+      if (typeof e.preventDefault === "function") e.preventDefault();
+    }
+
     function handleChatSelectionCopy(e) {
-      if (e && e.target && (isEditableNode(e.target) || isLinkNode(e.target))) return;
+      if (e && typeof e.button === "number" && e.button !== 0) {
+        chatPointerDown = null;
+        return;
+      }
+      if (e && e.target && (isEditableNode(e.target) || isInteractiveNode(e.target))) {
+        chatPointerDown = null;
+        return;
+      }
+      const down = chatPointerDown;
+      chatPointerDown = null;
+      if (down && e && typeof e.clientX === "number" && typeof e.clientY === "number") {
+        const dist = Math.hypot(e.clientX - down.x, e.clientY - down.y);
+        const detail = typeof e.detail === "number" ? e.detail : 1;
+        if (dist < 4 && detail < 2) {
+          return;
+        }
+      }
       const thread = document.getElementById("conversation-thread");
       if (!thread) return;
       const sel =
@@ -6739,6 +7311,125 @@
       return '<div>' + out + '</div>' + extraHtml + '<div class="msg-attachment-preview" hidden></div>';
     }
 
+    const LEGACY_HARNESS_PATTERNS = [
+      { re: /^Request .+ is combined on branch /, kind: "combine_ok" },
+      { re: /^Combine failed for request /, kind: "combine_failed" },
+      { re: /^Run .+ passed its check but review flagged it:/, kind: "review_flagged" },
+      { re: /^Run .+ did not pass:/, kind: "run_failed" },
+      { re: /^Research run .+ finished:/, kind: "research_done" },
+    ];
+
+    function detectLegacyHarnessKind(text) {
+      if (typeof text !== "string" || !text) return null;
+      for (const item of LEGACY_HARNESS_PATTERNS) {
+        if (item.re.test(text)) {
+          return item.kind;
+        }
+      }
+      return null;
+    }
+
+    function isHarnessUserMessageEntry(entry) {
+      if (!isPlainObject(entry) || entry.kind !== "user_message") return false;
+      if (entry.source === "harness") return true;
+      if (entry.source === undefined || entry.source === null) {
+        return detectLegacyHarnessKind(entry.text) !== null;
+      }
+      return false;
+    }
+
+    function isReviewActionUserMessageEntry(entry) {
+      if (!isPlainObject(entry) || entry.kind !== "user_message") return false;
+      return entry.source === "review_action";
+    }
+
+    function harnessAccentClass(eventKind) {
+      switch (eventKind) {
+        case "combine_ok":
+          return "harness-pass";
+        case "review_flagged":
+          return "harness-warn";
+        case "combine_failed":
+        case "run_failed":
+          return "harness-fail";
+        case "research_done":
+          return "harness-research";
+        default:
+          return "";
+      }
+    }
+
+    function harnessSummaryText(text, eventKind) {
+      const firstLine = String(text || "")
+        .split(/\r?\n/)
+        .map(l => l.trim())
+        .find(Boolean) || "";
+      if (eventKind === "combine_ok") {
+        const sentence = firstLine.match(/^(Request .+? is combined on branch [^\s.]+\.?)/);
+        if (sentence) return sentence[1];
+      }
+      if (firstLine.length > 180) {
+        return firstLine.slice(0, 177) + "...";
+      }
+      return firstLine;
+    }
+
+    function renderHarnessEntry(seqAttr, entry, queuedBadge) {
+      const eventKind = typeof entry.event_kind === "string" && entry.event_kind.length > 0
+        ? entry.event_kind
+        : (detectLegacyHarnessKind(entry.text) || "");
+      const accent = harnessAccentClass(eventKind);
+      const cls = accent ? "entry entry-harness " + accent : "entry entry-harness";
+      const kindAttr = eventKind ? ' data-event-kind="' + escapeHtml(eventKind) + '"' : "";
+      const summary = harnessSummaryText(entry.text, eventKind);
+      return (
+        '<div class="' + cls + '" data-seq="' + seqAttr + '"' + kindAttr + '>' +
+          '<div class="harness-head">' +
+            '<span class="harness-badge">blyte</span>' +
+            '<span class="harness-summary">' + escapeHtml(summary) + '</span>' +
+            queuedBadge +
+          '</div>' +
+          '<details class="harness-details">' +
+            '<summary>Details</summary>' +
+            '<pre class="harness-raw">' + escapeHtml(entry.text) + '</pre>' +
+          '</details>' +
+        '</div>'
+      );
+    }
+
+    function formatReviewActionPillText(entry) {
+      const firstLine = String(entry.text || "")
+        .split(/\r?\n/)
+        .map(l => l.trim())
+        .find(Boolean) || "";
+      const kind = typeof entry.event_kind === "string" ? entry.event_kind : "";
+      if (kind === "send_back") {
+        return firstLine ? "you · sent back — " + firstLine : "you · sent back";
+      }
+      if (kind === "redo") {
+        return firstLine ? "you · redid — " + firstLine : "you · redid";
+      }
+      return firstLine ? "you · " + firstLine : "you · " + (kind || "review action");
+    }
+
+    function renderReviewActionEntry(seqAttr, entry, queuedBadge) {
+      const pill = formatReviewActionPillText(entry);
+      return (
+        '<div class="entry entry-review-action" data-seq="' + seqAttr + '">' +
+          '<span class="review-action-text">' + escapeHtml(pill) + '</span>' +
+          queuedBadge +
+        '</div>'
+      );
+    }
+
+    function isNeutralRestartNotice(message) {
+      if (typeof message !== "string") return false;
+      return (
+        message === "blyte restarted: the model remembers the conversation above" ||
+        message === "blyte restarted on a different kind of model: the model has a summary of the conversation above"
+      );
+    }
+
     function renderEntry(entry, opts) {
       if (!isPlainObject(entry)) {
         return renderEntryError("", "invalid entry: expected object");
@@ -6772,6 +7463,12 @@
           }
           const stillQueued = (opts && typeof opts.stillQueued === "boolean") ? opts.stillQueued : entry.queued;
           const queuedBadge = stillQueued ? '<span class="msg-queued-badge">queued</span>' : "";
+          if (isHarnessUserMessageEntry(entry)) {
+            return renderHarnessEntry(seqAttr, entry, queuedBadge);
+          }
+          if (isReviewActionUserMessageEntry(entry)) {
+            return renderReviewActionEntry(seqAttr, entry, queuedBadge);
+          }
           const reportsHtml = entry.reports.length > 0
             ? '<div>' + entry.reports.map(id => '<span class="msg-report-tag">with report ' + escapeHtml(id) + '</span>').join("") + '</div>'
             : "";
@@ -6893,6 +7590,9 @@
         case "error": {
           if (typeof entry.message !== "string") {
             return renderEntryError(entry.seq, "error entry missing or invalid field message");
+          }
+          if (isNeutralRestartNotice(entry.message)) {
+            return '<div class="entry entry-notice" data-seq="' + seqAttr + '">' + escapeHtml(entry.message) + '</div>';
           }
           return '<div class="entry entry-error" data-seq="' + seqAttr + '">' + escapeHtml(entry.message) + '</div>';
         }
@@ -7080,17 +7780,29 @@
           const exitLabel = entry.timed_out
             ? "timed out (exit " + String(entry.exit_code) + ")"
             : "exit " + String(entry.exit_code);
-          const outputHtml = entry.output.length > 0
-            ? '<pre class="shell-output">' + escapeHtml(entry.output) + '</pre>'
+          const hasOutput = entry.output.length > 0;
+          const outputLineCount = hasOutput ? entry.output.split("\n").length : 0;
+          const likelyOverflows = outputLineCount > 15 || entry.output.length > 1200;
+          const outputHtml = hasOutput
+            ? '<pre class="shell-output">' + escapeHtml(entry.output) + '</pre>' +
+              '<button type="button" class="shell-expand-btn" data-shell-toggle-output="1" aria-expanded="false"' + (likelyOverflows ? "" : " hidden") + '>Expand</button>'
             : '<div class="shell-output-empty">(no output)</div>';
+          const copyOutputBtn = hasOutput
+            ? '<button type="button" class="shell-action-btn" data-shell-copy-output="1">Copy output</button>'
+            : "";
           const truncatedHtml = entry.truncated
             ? '<div class="shell-truncated">Output truncated</div>'
             : "";
           return (
             '<div class="entry entry-shell" data-seq="' + seqAttr + '" data-exit-code="' + escapeHtml(String(entry.exit_code)) + '">' +
               '<div class="shell-header">' +
-                '<span class="shell-cmd">$ ' + escapeHtml(entry.command) + '</span>' +
+                '<span class="shell-cmd">' + escapeHtml(entry.command) + '</span>' +
                 '<span class="shell-meta">' +
+                  '<span class="shell-actions">' +
+                    '<button type="button" class="shell-action-btn" data-shell-copy-cmd="1">Copy cmd</button>' +
+                    copyOutputBtn +
+                    '<button type="button" class="shell-action-btn" data-shell-rerun="1">Re-run</button>' +
+                  '</span>' +
                   '<span class="shell-exit-pill ' + exitClass + '">' + escapeHtml(exitLabel) + '</span>' +
                   '<span class="shell-duration">' + escapeHtml(formatShellDuration(entry.duration_ms)) + '</span>' +
                 '</span>' +
@@ -7611,7 +8323,13 @@
           updateWorkingState();
         }
 
+        if (isPlainObject(entry) && entry.kind === "shell_command") {
+          removePendingShellCard();
+        }
         insertEntryHtml(threadEl, hasValidSeq ? entry.seq : null, renderEntry(entry));
+        if (isPlainObject(entry) && entry.kind === "shell_command") {
+          syncShellOutputExpandButtons(threadEl);
+        }
 
         if (!isPlainObject(entry) || typeof entry.kind !== "string") continue;
         if (
@@ -7938,6 +8656,9 @@
         }
 
         if (isFence(line)) {
+          const rawLang = line.slice(3).trim().split(/\s+/)[0] || "";
+          const langLabel = rawLang || "code";
+          const langLower = rawLang.toLowerCase();
           i += 1;
           const codeLines = [];
           while (i < lines.length && !/^```\s*$/.test(lines[i])) {
@@ -7945,7 +8666,30 @@
             i += 1;
           }
           if (i < lines.length) i += 1;
-          blocks.push('<pre class="report-code"><code>' + escapeHtml(codeLines.join("\n")) + "</code></pre>");
+          const rawCode = codeLines.join("\n");
+          const isShellLang =
+            langLower === "sh" ||
+            langLower === "bash" ||
+            langLower === "shell" ||
+            langLower === "zsh";
+          const nonEmptyLines = codeLines.map(l => l.trim()).filter(Boolean);
+          const isSingleBangCmd = nonEmptyLines.length === 1 && /^!\s*\S/.test(nonEmptyLines[0]);
+          const showRunBtn = (isShellLang && nonEmptyLines.length > 0) || isSingleBangCmd;
+          const runBtnHtml = showRunBtn
+            ? '<button type="button" class="code-block-btn" data-run-code="1">Run !</button>'
+            : "";
+          blocks.push(
+            '<div class="code-block" data-code-lang="' + escapeHtml(langLabel) + '">' +
+              '<div class="code-block-head">' +
+                '<span class="code-block-lang">' + escapeHtml(langLabel) + '</span>' +
+                '<span class="code-block-actions">' +
+                  runBtnHtml +
+                  '<button type="button" class="code-block-btn" data-copy-code="1">Copy</button>' +
+                '</span>' +
+              '</div>' +
+              '<pre class="report-code"><code>' + escapeHtml(rawCode) + '</code></pre>' +
+            '</div>'
+          );
           continue;
         }
 
@@ -8316,6 +9060,8 @@
       if (!isPlainObject(entry) || entry.kind !== "user_message") return false;
       if (entry.peer === true) return false;
       if (entry.source === "peer" || entry.origin === "peer" || entry.role === "peer") return false;
+      if (entry.source === "harness" || entry.source === "review_action") return false;
+      if (isHarnessUserMessageEntry(entry)) return false;
       if (typeof entry.from_name === "string" && entry.from_name.length > 0) return false;
       if (entry.human === false) return false;
       return true;
@@ -10857,11 +11603,18 @@
           e.preventDefault();
           uploadAttachmentFiles(files);
         });
+        document.addEventListener("mousedown", handleChatPointerDown);
         document.addEventListener("mouseup", handleChatSelectionCopy);
       }
 
       document.getElementById("conversation-thread").addEventListener("click", (e) => {
         if (e.target && typeof e.target.closest === "function" && e.target.closest("a[href]")) {
+          return;
+        }
+        if (handleCodeBlockClick(e)) {
+          return;
+        }
+        if (handleShellCardClick(e)) {
           return;
         }
         const markerBtn = e.target.closest(".msg-marker-btn[data-marker-kind]");
@@ -10878,6 +11631,8 @@
         if (!btn || btn.disabled) return;
         submitApprovalAnswer(btn.dataset.approvalId, btn.dataset.approvalAnswer);
       });
+
+      document.getElementById("conversation-thread").addEventListener("dblclick", handleInlineCodeDblClick);
 
       document.getElementById("attached-reports").addEventListener("click", (e) => {
         const detachAttBtn = e.target.closest("[data-attachment-detach]");
@@ -10900,6 +11655,9 @@
       });
 
       document.getElementById("report-reader").addEventListener("click", (e) => {
+        if (handleCodeBlockClick(e)) {
+          return;
+        }
         if (e.target.closest("#report-close")) {
           closeReport();
           return;
@@ -10928,6 +11686,8 @@
           }
         }
       });
+
+      document.getElementById("report-reader").addEventListener("dblclick", handleInlineCodeDblClick);
 
       document.getElementById("map").addEventListener("click", (e) => {
         const box = e.target.closest("[data-map-group]");
@@ -12469,11 +13229,22 @@
       const rawInput = input.value;
       const sendBtn = document.getElementById("conversation-send");
       if (isShellModeValue(rawInput)) {
+        if (sessionBusy) {
+          updateComposerMode();
+          return;
+        }
+        if (shellInFlight) return;
         const command = parseShellCommand(rawInput);
         if (!command) {
           setComposerError("Enter a shell command after !");
           return;
         }
+        shellInFlight = true;
+        setComposerError("");
+        input.value = "";
+        resizeComposer();
+        updateComposerMode();
+        insertPendingShellCard(command);
         sendBtn.disabled = true;
         try {
           const res = await fetchWithRetry("/api/shell", {
@@ -12501,11 +13272,10 @@
           pushComposerHistory("! " + command);
           resetComposerHistoryNavigation(true);
           setComposerError("");
-          input.value = "";
-          resizeComposer();
-          updateComposerMode();
         } finally {
-          sendBtn.disabled = !surfaceToken || uploadsInFlight > 0;
+          shellInFlight = false;
+          removePendingShellCard();
+          updateComposerMode();
         }
         return;
       }
