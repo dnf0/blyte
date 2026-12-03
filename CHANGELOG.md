@@ -1,3 +1,9 @@
+## v0.93.3 (2026-12-03)
+
+### Perf
+
+- **surface,cli**: optimize web UI, polling, and worktree/combine orchestration (#543)
+
 ## v0.93.2 (2026-12-03)
 
 ### Perf
