@@ -62,8 +62,20 @@ static LAND_TOOL: std::sync::RwLock<Option<Arc<dyn LandTool>>> = std::sync::RwLo
 static WRITE_SCOPE: std::sync::RwLock<Option<WriteScope>> = std::sync::RwLock::new(None);
 static GLOBAL_MCP_TOOLS: std::sync::RwLock<Option<Arc<dyn McpToolAccess>>> =
     std::sync::RwLock::new(None);
+pub type RequestIdMinter = Arc<dyn Fn() -> String + Send + Sync>;
+
+#[derive(Clone)]
+pub struct ActiveRequestHandle(Arc<std::sync::Mutex<ActiveRequestState>>);
+
+struct ActiveRequestState {
+    id: String,
+    minter: Option<RequestIdMinter>,
+}
+
+static FALLBACK_REQUEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 thread_local! {
-    static BLYTE_REQUEST: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static BLYTE_REQUEST: std::cell::RefCell<Option<ActiveRequestHandle>> = const { std::cell::RefCell::new(None) };
     static BLYTE_STARTED_BY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static MCP_TOOLS: std::cell::RefCell<Option<Option<Arc<dyn McpToolAccess>>>> = const { std::cell::RefCell::new(None) };
 }
@@ -179,13 +191,108 @@ fn refused_dispatch_option(args: &[String]) -> Option<&'static str> {
 }
 
 pub fn set_blyte_request(request: Option<String>) {
+    let handle = request.map(|id| {
+        ActiveRequestHandle(Arc::new(std::sync::Mutex::new(ActiveRequestState {
+            id,
+            minter: None,
+        })))
+    });
     BLYTE_REQUEST.with(|slot| {
-        *slot.borrow_mut() = request;
+        *slot.borrow_mut() = handle;
+    });
+}
+
+pub fn set_blyte_request_with_minter(request: String, minter: RequestIdMinter) {
+    let handle = ActiveRequestHandle(Arc::new(std::sync::Mutex::new(ActiveRequestState {
+        id: request,
+        minter: Some(minter),
+    })));
+    BLYTE_REQUEST.with(|slot| {
+        *slot.borrow_mut() = Some(handle);
+    });
+}
+
+pub fn blyte_request_handle() -> Option<ActiveRequestHandle> {
+    BLYTE_REQUEST.with(|slot| slot.borrow().clone())
+}
+
+pub fn set_blyte_request_handle(handle: Option<ActiveRequestHandle>) {
+    BLYTE_REQUEST.with(|slot| {
+        *slot.borrow_mut() = handle;
     });
 }
 
 pub fn blyte_request() -> Option<String> {
-    BLYTE_REQUEST.with(|slot| slot.borrow().clone())
+    BLYTE_REQUEST.with(|slot| {
+        slot.borrow().as_ref().map(|handle| {
+            handle
+                .0
+                .lock()
+                .expect("active request state lock poisoned")
+                .id
+                .clone()
+        })
+    })
+}
+
+fn published_request_is_closed(root: &Path, request_id: &str) -> Result<bool, String> {
+    let path = root
+        .join(".wt")
+        .join("combined")
+        .join(format!("{request_id}.published.json"));
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
+    };
+    let val = serde_json::from_str::<Value>(&raw)
+        .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+    let landed = val
+        .get("landed_head")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty());
+    let archived = val.get("archived_at").and_then(|v| v.as_u64()).is_some();
+    Ok(landed || archived)
+}
+
+fn mint_fallback_request_id() -> Result<String, String> {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| format!("system clock is before UNIX_EPOCH: {e}"))?
+        .as_secs();
+    let seq = FALLBACK_REQUEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(format!("r{secs}-{seq}"))
+}
+
+/// Returns the active request ID for a new dispatch, minting a fresh ID when
+/// the current request has already been landed or archived.
+pub fn resolve_blyte_request_for_dispatch(root: &Path) -> Result<Option<String>, String> {
+    let Some(handle) = blyte_request_handle() else {
+        return Ok(None);
+    };
+    let mut state = handle
+        .0
+        .lock()
+        .map_err(|_| "active request state lock poisoned".to_string())?;
+    for _ in 0..64 {
+        if !published_request_is_closed(root, &state.id)? {
+            return Ok(Some(state.id.clone()));
+        }
+        let next = match state.minter.as_ref() {
+            Some(minter) => minter(),
+            None => mint_fallback_request_id()?,
+        };
+        if next == state.id {
+            return Err(format!(
+                "request ID minter returned already-closed request ID `{next}`"
+            ));
+        }
+        state.id = next;
+    }
+    Err(format!(
+        "failed to mint an open request ID after 64 attempts (last: `{}`)",
+        state.id
+    ))
 }
 
 pub fn set_blyte_started_by(name: Option<String>) {
@@ -2029,7 +2136,15 @@ fn execute_unbounded(
                     }
                     dispatch_id = parsed.id.map(|(_, id)| id).filter(|id| !id.is_empty());
                 }
-                if let Some(req_id) = blyte_request() {
+                let resolved_req = if is_repo {
+                    match resolve_blyte_request_for_dispatch(root) {
+                        Ok(req) => req,
+                        Err(e) => return ToolOutcome::err(e),
+                    }
+                } else {
+                    blyte_request()
+                };
+                if let Some(req_id) = resolved_req {
                     if let Some(pos) = exec_args.iter().position(|a| a == "--") {
                         exec_args.insert(pos, req_id);
                         exec_args.insert(pos, "--request".to_string());
@@ -2850,5 +2965,59 @@ mod tests {
             outcome.content
         );
         assert_eq!(outcome.content, "profile:U77");
+    }
+
+    #[test]
+    fn resolve_dispatch_mints_fresh_request_after_landed_head() {
+        let root = tempfile::tempdir().unwrap();
+        let combined_dir = root.path().join(".wt").join("combined");
+        std::fs::create_dir_all(&combined_dir).unwrap();
+
+        let seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let seq_clone = Arc::clone(&seq);
+        let minter: RequestIdMinter = Arc::new(move || {
+            let n = seq_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            format!("sess-req-{n}")
+        });
+        set_blyte_request_with_minter("sess-req-1".to_string(), minter);
+
+        assert_eq!(
+            resolve_blyte_request_for_dispatch(root.path())
+                .unwrap()
+                .as_deref(),
+            Some("sess-req-1")
+        );
+
+        std::fs::write(
+            combined_dir.join("sess-req-1.published.json"),
+            r#"{"request":"sess-req-1","branch":"blyte/sess-req-1","pushed_head":null,"pushed_at":null,"pull_request_url":null,"pull_request_number":null,"landed_head":null,"landed_at":null}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_blyte_request_for_dispatch(root.path())
+                .unwrap()
+                .as_deref(),
+            Some("sess-req-1")
+        );
+
+        std::fs::write(
+            combined_dir.join("sess-req-1.published.json"),
+            r#"{"request":"sess-req-1","branch":"blyte/sess-req-1","pushed_head":null,"pushed_at":null,"pull_request_url":null,"pull_request_number":null,"landed_head":"abcdef1234567890","landed_at":1700000000}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_blyte_request_for_dispatch(root.path())
+                .unwrap()
+                .as_deref(),
+            Some("sess-req-2")
+        );
+        assert_eq!(
+            resolve_blyte_request_for_dispatch(root.path())
+                .unwrap()
+                .as_deref(),
+            Some("sess-req-2")
+        );
+
+        set_blyte_request(None);
     }
 }

@@ -391,7 +391,6 @@ fn test_clean_uncommitted_changes_kept() {
         &["worktree", "add", "-b", "wip/T3", wt_path.to_str().unwrap()],
     );
 
-    // Leave an untracked uncommitted file in the worktree
     write_file(&wt_path.join("uncommitted.txt"), "not committed\n");
 
     let wt_dir = root.join(".wt");
@@ -399,12 +398,8 @@ fn test_clean_uncommitted_changes_kept() {
         &wt_dir.join("T3.start.json"),
         &serde_json::json!({ "id": "T3", "pid": 999999 }).to_string(),
     );
-    write_file(
-        &wt_dir.join("T3.verdict.json"),
-        &serde_json::json!({ "verdict": "redone" }).to_string(),
-    );
 
-    let out = blyte_output(root, &["clean"]);
+    let out = blyte_output(root, &["clean", "--older-than", "0"]);
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed: {stdout}");
@@ -1241,4 +1236,693 @@ fn test_clean_cherry_pick_record_partial_commits_not_merged() {
         .output()
         .unwrap();
     assert!(b.status.success(), "wip/T2 branch should be kept");
+}
+
+#[test]
+fn test_discarded_verdicts_remove_dirty_worktrees_on_review_and_clean() {
+    let repo = init_repo();
+    let root = repo.path();
+    let wt_dir = root.join(".wt");
+
+    let make_dirty_run = |id: &str| {
+        let wt_path = wt_dir.join(id);
+        git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &format!("wip/{id}"),
+                wt_path.to_str().unwrap(),
+            ],
+        );
+        write_file(&wt_path.join("README.md"), "dirty modified\n");
+        write_file(&wt_path.join("untracked.tmp"), "crash leftover\n");
+        write_file(
+            &wt_dir.join(format!("{id}.start.json")),
+            &serde_json::json!({ "id": id, "pid": 999999 }).to_string(),
+        );
+        write_file(
+            &wt_dir.join(format!("{id}.json")),
+            &serde_json::json!({ "outcome": "error" }).to_string(),
+        );
+        wt_path
+    };
+
+    let wt_redone = make_dirty_run("DIRTY_REDONE");
+    let out = blyte_output(root, &["review", "DIRTY_REDONE", "--verdict", "redone"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "review redone failed: {stdout}");
+    assert!(
+        !wt_redone.exists(),
+        "redone verdict must remove dirty worktree immediately"
+    );
+
+    let wt_dismissed = make_dirty_run("DIRTY_DISMISSED");
+    let out = blyte_output(
+        root,
+        &["review", "DIRTY_DISMISSED", "--verdict", "dismissed"],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "review dismissed failed: {stdout}");
+    assert!(
+        !wt_dismissed.exists(),
+        "dismissed verdict must remove dirty worktree immediately"
+    );
+
+    let wt_clean_redone = make_dirty_run("CLEAN_REDONE");
+    write_file(
+        &wt_dir.join("CLEAN_REDONE.verdict.json"),
+        &serde_json::json!({ "verdict": "redone" }).to_string(),
+    );
+    let wt_clean_dismissed = make_dirty_run("CLEAN_DISMISSED");
+    write_file(
+        &wt_dir.join("CLEAN_DISMISSED.verdict.json"),
+        &serde_json::json!({ "verdict": "dismissed" }).to_string(),
+    );
+
+    let out = blyte_output(root, &["clean"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed: {stdout}");
+    assert!(
+        !wt_clean_redone.exists(),
+        "clean must remove dirty redone worktree"
+    );
+    assert!(
+        !wt_clean_dismissed.exists(),
+        "clean must remove dirty dismissed worktree"
+    );
+}
+
+#[test]
+fn test_clean_removes_landed_and_archived_combine_worktrees_immediately() {
+    let repo = init_repo();
+    let root = repo.path();
+    let wt_dir = root.join(".wt");
+    let combined_dir = wt_dir.join("combined");
+    std::fs::create_dir_all(&combined_dir).unwrap();
+
+    let landed_wt = wt_dir.join("combine-req-landed");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "blyte/req-landed",
+            landed_wt.to_str().unwrap(),
+        ],
+    );
+    write_file(&landed_wt.join("landed.txt"), "landed\n");
+    git(&landed_wt, &["add", "."]);
+    git(&landed_wt, &["commit", "-qm", "landed", "--no-gpg-sign"]);
+    let landed_head = git(&landed_wt, &["rev-parse", "HEAD"]);
+    write_file(
+        &combined_dir.join("req-landed.published.json"),
+        &serde_json::json!({
+            "pushed_commit": landed_head,
+            "landed_head": landed_head,
+        })
+        .to_string(),
+    );
+
+    let archived_wt = wt_dir.join("combine-req-archived");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "blyte/req-archived",
+            archived_wt.to_str().unwrap(),
+        ],
+    );
+    write_file(&archived_wt.join("archived.txt"), "archived\n");
+    git(&archived_wt, &["add", "."]);
+    git(
+        &archived_wt,
+        &["commit", "-qm", "archived", "--no-gpg-sign"],
+    );
+    write_file(
+        &combined_dir.join("req-archived.published.json"),
+        &serde_json::json!({
+            "archived_at": 1002,
+        })
+        .to_string(),
+    );
+
+    let active_wt = wt_dir.join("combine-req-active");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "blyte/req-active",
+            active_wt.to_str().unwrap(),
+        ],
+    );
+    write_file(&active_wt.join("active.txt"), "active\n");
+    git(&active_wt, &["add", "."]);
+    git(&active_wt, &["commit", "-qm", "active", "--no-gpg-sign"]);
+
+    let out = blyte_output(root, &["clean"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed: {stdout}");
+    assert!(
+        !landed_wt.exists(),
+        "landed combine worktree should be removed immediately; stdout: {stdout}"
+    );
+    assert!(
+        !archived_wt.exists(),
+        "archived combine worktree should be removed immediately; stdout: {stdout}"
+    );
+    assert!(
+        active_wt.exists(),
+        "active unmerged combine worktree should be kept; stdout: {stdout}"
+    );
+
+    let landed_branch = Command::new("git")
+        .args(["rev-parse", "--verify", "refs/heads/blyte/req-landed"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(
+        !landed_branch.status.success(),
+        "blyte/req-landed branch should be deleted"
+    );
+    let archived_branch = Command::new("git")
+        .args(["rev-parse", "--verify", "refs/heads/blyte/req-archived"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(
+        !archived_branch.status.success(),
+        "blyte/req-archived branch should be deleted"
+    );
+}
+
+#[test]
+fn test_clean_caches_flag_and_oversized_land_target_pruning() {
+    let repo = init_repo();
+    let root = repo.path();
+    let wt_dir = root.join(".wt");
+
+    let land_target = wt_dir.join("land-target");
+    let base_target = wt_dir.join("base-check").join("target");
+    write_file(&land_target.join("big.bin"), "1234567890");
+    write_file(&base_target.join("cached.bin"), "abcdefghij");
+
+    let out = blyte_output(root, &["clean", "--caches"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean --caches failed: {stdout}");
+    assert!(
+        !land_target.exists(),
+        "--caches must remove .wt/land-target; stdout: {stdout}"
+    );
+    assert!(
+        !base_target.exists(),
+        "--caches must remove .wt/base-check/target; stdout: {stdout}"
+    );
+
+    write_file(&land_target.join("oversized.bin"), "0123456789abcdef");
+    let (freed_idle, had_err) =
+        blyte_cli::clean::clean_caches_with_threshold(root, false, 4, false, true);
+    assert!(!had_err);
+    assert!(freed_idle > 0, "idle oversized land-target must be pruned");
+    assert!(!land_target.exists());
+
+    write_file(&land_target.join("oversized.bin"), "0123456789abcdef");
+    let lock_path = wt_dir.join("land-check.lock");
+    let lock_guard = blyte_cli::clean::try_acquire_worktree_lock(&lock_path)
+        .unwrap()
+        .expect("lock should be acquired");
+    let (freed_locked, _) =
+        blyte_cli::clean::clean_caches_with_threshold(root, false, 4, false, true);
+    assert_eq!(freed_locked, 0, "locked land-target must not be pruned");
+    assert!(land_target.exists());
+    drop(lock_guard);
+}
+
+#[test]
+fn test_ephemeral_base_worktree_removed_on_completion() {
+    let repo = init_repo();
+    let root = repo.path();
+    let wt_dir = root.join(".wt");
+    std::fs::create_dir_all(&wt_dir).unwrap();
+    let head = git(root, &["rev-parse", "HEAD"]);
+
+    let shared = blyte_cli::dispatch::BaseWorktreeGuard::acquire(root, &wt_dir, "RUN_1", &head)
+        .expect("acquire shared base-check");
+    assert!(shared.is_reusable());
+    let shared_path = shared.path().to_path_buf();
+    assert_eq!(shared_path, wt_dir.join("base-check"));
+    assert!(shared_path.exists());
+
+    let ephemeral = blyte_cli::dispatch::BaseWorktreeGuard::acquire(root, &wt_dir, "RUN_2", &head)
+        .expect("acquire ephemeral base fallback");
+    assert!(!ephemeral.is_reusable());
+    let ephemeral_path = ephemeral.path().to_path_buf();
+    assert_eq!(ephemeral_path, wt_dir.join("RUN_2.base"));
+    assert!(ephemeral_path.exists());
+
+    drop(ephemeral);
+    assert!(
+        !ephemeral_path.exists(),
+        "ephemeral <id>.base worktree must be removed immediately when base check completes"
+    );
+
+    drop(shared);
+    assert!(
+        shared_path.exists(),
+        "shared .wt/base-check must persist for warm incremental builds"
+    );
+}
+
+#[test]
+fn test_clean_caches_dry_run_does_not_double_count_or_double_print_oversized_land_target() {
+    let repo = init_repo();
+    let root = repo.path();
+    let wt_dir = root.join(".wt");
+    let land_target = wt_dir.join("land-target");
+    write_file(&land_target.join("oversized.bin"), "0123456789abcdef");
+    let expected_size = blyte_cli::clean::dir_size(&land_target);
+    assert!(expected_size > 4);
+
+    let stats =
+        blyte_cli::clean::clean_repo_with_caches_and_threshold(root, 7, true, None, true, true, 4);
+    assert!(!stats.had_errors);
+    assert_eq!(
+        stats.freed_bytes, expected_size,
+        "dry-run with --caches must count oversized .wt/land-target once, not twice"
+    );
+
+    let lock_path = wt_dir.join("land-check.lock");
+    let lock_guard = blyte_cli::clean::try_acquire_worktree_lock(&lock_path)
+        .unwrap()
+        .expect("lock should be acquired");
+    let out = blyte_output(root, &["clean", "--caches", "--dry-run"]);
+    drop(lock_guard);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "clean --caches --dry-run failed: {stdout}"
+    );
+    assert_eq!(
+        stdout.matches("kept .wt/land-target (in use)").count(),
+        1,
+        "locked .wt/land-target must be printed once, not twice: {stdout}"
+    );
+}
+
+#[test]
+fn test_clean_repo_and_clean_on_review_do_not_remove_dir_all_when_git_worktree_remove_fails() {
+    let repo = init_repo();
+    let root = repo.path();
+    let wt_dir = root.join(".wt");
+    let run_wt = wt_dir.join("LOCKED1");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wip/LOCKED1",
+            run_wt.to_str().unwrap(),
+        ],
+    );
+    write_file(&run_wt.join("work.txt"), "discarded\n");
+    git(&run_wt, &["add", "."]);
+    git(&run_wt, &["commit", "-qm", "feat: locked", "--no-gpg-sign"]);
+
+    write_file(
+        &wt_dir.join("LOCKED1.start.json"),
+        &serde_json::json!({ "id": "LOCKED1", "pid": 999999, "started_at": 1000 }).to_string(),
+    );
+    write_file(
+        &wt_dir.join("LOCKED1.json"),
+        &serde_json::json!({ "outcome": "verified" }).to_string(),
+    );
+    write_file(
+        &wt_dir.join("LOCKED1.verdict.json"),
+        &serde_json::json!({ "verdict": "redone" }).to_string(),
+    );
+
+    git(root, &["worktree", "lock", run_wt.to_str().unwrap()]);
+
+    blyte_cli::clean::clean_on_review(root, "LOCKED1");
+    assert!(
+        run_wt.exists(),
+        "clean_on_review must not fall back to remove_dir_all on locked worktree"
+    );
+
+    let stats = blyte_cli::clean::clean_repo(root, 7, false, None, true);
+    assert!(
+        stats.had_errors,
+        "clean_repo must surface git worktree remove failure via had_errors"
+    );
+    assert!(
+        run_wt.exists(),
+        "clean_repo must not fall back to remove_dir_all on locked worktree"
+    );
+
+    git(root, &["worktree", "unlock", run_wt.to_str().unwrap()]);
+}
+
+#[test]
+fn test_clean_after_land_respects_in_use_locks_live_pids_and_remove_failures() {
+    let repo = init_repo();
+    let root = repo.path();
+    let wt_dir = root.join(".wt");
+
+    let run_wt = wt_dir.join("LAND1");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wip/LAND1",
+            run_wt.to_str().unwrap(),
+        ],
+    );
+    write_file(&run_wt.join("landed.txt"), "done\n");
+    git(&run_wt, &["add", "."]);
+    git(&run_wt, &["commit", "-qm", "feat: landed", "--no-gpg-sign"]);
+
+    let combine_wt = wt_dir.join("combine-req-safe");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "blyte/req-safe",
+            combine_wt.to_str().unwrap(),
+            "wip/LAND1",
+        ],
+    );
+    git(root, &["merge", "--ff-only", "blyte/req-safe"]);
+
+    write_file(
+        &wt_dir.join("LAND1.start.json"),
+        &serde_json::json!({
+            "id": "LAND1",
+            "request": "req-safe",
+            "pid": 999999,
+            "started_at": 1000
+        })
+        .to_string(),
+    );
+    write_file(
+        &wt_dir.join("LAND1.json"),
+        &serde_json::json!({ "outcome": "verified" }).to_string(),
+    );
+
+    let err_cwds: Result<Vec<std::path::PathBuf>, String> = Err("procfs unavailable".to_string());
+    blyte_cli::clean::clean_after_land_with_cwds(root, "req-safe", &err_cwds);
+    assert!(
+        combine_wt.exists() && run_wt.exists(),
+        "clean_after_land must fail closed when process cwds cannot be inspected"
+    );
+
+    let in_use_cwds = Ok(vec![combine_wt.clone(), run_wt.clone()]);
+    blyte_cli::clean::clean_after_land_with_cwds(root, "req-safe", &in_use_cwds);
+    assert!(
+        combine_wt.exists() && run_wt.exists(),
+        "clean_after_land must keep worktrees that are in use by a process"
+    );
+
+    git(root, &["worktree", "lock", combine_wt.to_str().unwrap()]);
+    git(root, &["worktree", "lock", run_wt.to_str().unwrap()]);
+    let empty_cwds = Ok(Vec::new());
+    blyte_cli::clean::clean_after_land_with_cwds(root, "req-safe", &empty_cwds);
+    assert!(
+        combine_wt.exists() && run_wt.exists(),
+        "clean_after_land must keep git-locked worktrees"
+    );
+
+    git(root, &["worktree", "unlock", combine_wt.to_str().unwrap()]);
+    git(root, &["worktree", "unlock", run_wt.to_str().unwrap()]);
+
+    write_file(
+        &wt_dir.join("LAND1.start.json"),
+        &serde_json::json!({
+            "id": "LAND1",
+            "request": "req-safe",
+            "pid": std::process::id(),
+            "started_at": u64::MAX
+        })
+        .to_string(),
+    );
+    blyte_cli::clean::clean_after_land_with_cwds(root, "req-safe", &empty_cwds);
+    assert!(
+        !combine_wt.exists(),
+        "unlocked idle combine worktree should be removed"
+    );
+    assert!(
+        run_wt.exists(),
+        "clean_after_land must keep constituent worktree with a live PID"
+    );
+
+    let non_wt_combine = wt_dir.join("combine-req-not-wt");
+    write_file(&non_wt_combine.join("keep.txt"), "not a git worktree\n");
+    blyte_cli::clean::clean_after_land_with_cwds(root, "req-not-wt", &empty_cwds);
+    assert!(
+        non_wt_combine.exists(),
+        "clean_after_land must not fall back to remove_dir_all when git worktree remove fails"
+    );
+}
+
+#[test]
+fn test_clean_does_not_delete_locked_combine_worktree_and_reports_error() {
+    let repo = init_repo();
+    let root = repo.path();
+    let wt_dir = root.join(".wt");
+    let combined_dir = wt_dir.join("combined");
+    std::fs::create_dir_all(&combined_dir).unwrap();
+
+    let locked_wt = wt_dir.join("combine-req-locked");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "blyte/req-locked",
+            locked_wt.to_str().unwrap(),
+        ],
+    );
+    write_file(&locked_wt.join("locked.txt"), "locked\n");
+    git(&locked_wt, &["add", "."]);
+    git(&locked_wt, &["commit", "-qm", "locked", "--no-gpg-sign"]);
+    let landed_head = git(&locked_wt, &["rev-parse", "HEAD"]);
+    write_file(
+        &combined_dir.join("req-locked.published.json"),
+        &serde_json::json!({
+            "pushed_commit": landed_head,
+            "landed_head": landed_head,
+        })
+        .to_string(),
+    );
+    git(root, &["worktree", "lock", locked_wt.to_str().unwrap()]);
+
+    let out = blyte_output(root, &["clean"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "clean should fail when a locked combine worktree cannot be removed; stdout: {stdout}; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("error: could not remove"),
+        "clean stderr should report removal failure; stderr: {stderr}"
+    );
+    assert!(
+        locked_wt.exists(),
+        "locked combine worktree must not be deleted behind git's back"
+    );
+    let branch_check = Command::new("git")
+        .args(["rev-parse", "--verify", "refs/heads/blyte/req-locked"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(
+        branch_check.status.success(),
+        "branch of locked combine worktree must not be deleted"
+    );
+}
+
+#[test]
+fn test_clean_keeps_conflict_and_check_failed_combine_worktrees_at_base() {
+    let repo = init_repo();
+    let root = repo.path();
+    let wt_dir = root.join(".wt");
+    let combined_dir = wt_dir.join("combined");
+    std::fs::create_dir_all(&combined_dir).unwrap();
+    let base = git(root, &["rev-parse", "HEAD"]);
+
+    let conflict_wt = wt_dir.join("combine-req-conflict");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "blyte/req-conflict",
+            conflict_wt.to_str().unwrap(),
+            &base,
+        ],
+    );
+    write_file(
+        &combined_dir.join("req-conflict.json"),
+        &serde_json::json!({
+            "request": "req-conflict",
+            "state": "conflict",
+            "branch": "blyte/req-conflict",
+            "base": base,
+            "runs": [{ "id": "C1", "tip": base }],
+            "commits": [],
+            "check": "ran",
+            "conflicting_run": "C1",
+            "conflicting_files": ["a.txt"],
+        })
+        .to_string(),
+    );
+
+    let checkfail_wt = wt_dir.join("combine-req-checkfail");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "blyte/req-checkfail",
+            checkfail_wt.to_str().unwrap(),
+            &base,
+        ],
+    );
+    write_file(
+        &combined_dir.join("req-checkfail.json"),
+        &serde_json::json!({
+            "request": "req-checkfail",
+            "state": "check_failed",
+            "branch": "blyte/req-checkfail",
+            "base": base,
+            "runs": [{ "id": "F1", "tip": base }],
+            "commits": [],
+            "check": "ran",
+            "failing_step": "cargo test",
+        })
+        .to_string(),
+    );
+
+    let dirty_wt = wt_dir.join("combine-req-dirty");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "blyte/req-dirty",
+            dirty_wt.to_str().unwrap(),
+            &base,
+        ],
+    );
+    write_file(&dirty_wt.join("dirty_done.txt"), "done\n");
+    git(&dirty_wt, &["add", "dirty_done.txt"]);
+    git(
+        &dirty_wt,
+        &["commit", "-qm", "dirty merged", "--no-gpg-sign"],
+    );
+    let dirty_head = git(&dirty_wt, &["rev-parse", "HEAD"]);
+    git(root, &["branch", "wip/D1", &dirty_head]);
+    git(root, &["merge", "--ff-only", "blyte/req-dirty"]);
+    write_file(&dirty_wt.join("untracked.txt"), "wip\n");
+    write_file(
+        &combined_dir.join("req-dirty.json"),
+        &serde_json::json!({
+            "request": "req-dirty",
+            "state": "combined",
+            "branch": "blyte/req-dirty",
+            "base": base,
+            "runs": [{ "id": "D1", "tip": dirty_head }],
+            "commits": [dirty_head],
+            "check": "ran",
+        })
+        .to_string(),
+    );
+
+    let merged_wt = wt_dir.join("combine-req-merged");
+    let merged_base = git(root, &["rev-parse", "HEAD"]);
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "blyte/req-merged",
+            merged_wt.to_str().unwrap(),
+            &merged_base,
+        ],
+    );
+    write_file(&merged_wt.join("merged.txt"), "merged\n");
+    git(&merged_wt, &["add", "merged.txt"]);
+    git(&merged_wt, &["commit", "-qm", "merged", "--no-gpg-sign"]);
+    let merged_head = git(&merged_wt, &["rev-parse", "HEAD"]);
+    git(root, &["branch", "wip/M1", &merged_head]);
+    git(root, &["merge", "--ff-only", "blyte/req-merged"]);
+    write_file(
+        &combined_dir.join("req-merged.json"),
+        &serde_json::json!({
+            "request": "req-merged",
+            "state": "combined",
+            "branch": "blyte/req-merged",
+            "base": merged_base,
+            "runs": [{ "id": "M1", "tip": merged_head }],
+            "commits": [merged_head],
+            "check": "ran",
+        })
+        .to_string(),
+    );
+
+    let out = blyte_output(root, &["clean"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "clean failed; stdout: {stdout}; stderr: {stderr}"
+    );
+    assert!(
+        conflict_wt.exists(),
+        "conflict combine worktree at base must not be removed; stdout: {stdout}"
+    );
+    assert!(
+        checkfail_wt.exists(),
+        "check_failed combine worktree at base must not be removed; stdout: {stdout}"
+    );
+    assert!(
+        dirty_wt.exists(),
+        "combined worktree with uncommitted changes must not be removed; stdout: {stdout}"
+    );
+    assert!(
+        !merged_wt.exists(),
+        "clean merged CombineState::Combined worktree should still be removed; stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("removed .wt/combine-req-merged (combine worktree (merged)"),
+        "expected merged combine worktree removal reason; stdout: {stdout}"
+    );
+
+    let stats_zero_idle =
+        blyte_cli::clean::clean_repo_with_options(root, 14, false, None, true, 0, Some(Ok(vec![])));
+    assert!(!stats_zero_idle.had_errors);
+    assert!(
+        conflict_wt.exists(),
+        "conflict combine worktree must remain kept even with 0 idle days"
+    );
+    assert!(
+        checkfail_wt.exists(),
+        "check_failed combine worktree must remain kept even with 0 idle days"
+    );
 }

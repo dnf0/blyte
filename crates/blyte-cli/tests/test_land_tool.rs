@@ -275,6 +275,7 @@ fn seed_published_request(root: &Path, request: &str, surface_id: &str) {
         pushed_commit: Some(COMMIT_SHA.to_string()),
         pull_request_url: Some(PR_URL.to_string()),
         landed_head: None,
+        archived_at: None,
     };
     write_published_record(root, request, &record).unwrap();
 }
@@ -464,6 +465,7 @@ fn land_refuses_unpublished_and_already_landed() {
             pushed_commit: Some(COMMIT_SHA.to_string()),
             pull_request_url: None,
             landed_head: None,
+            archived_at: None,
         },
     )
     .unwrap();
@@ -475,6 +477,7 @@ fn land_refuses_unpublished_and_already_landed() {
             pushed_commit: Some(COMMIT_SHA.to_string()),
             pull_request_url: Some(PR_URL.to_string()),
             landed_head: Some(COMMIT_SHA.to_string()),
+            archived_at: None,
         },
     )
     .unwrap();
@@ -1004,4 +1007,125 @@ fn land_approval_is_answered_through_the_approvals_endpoint() {
             .as_deref(),
         Some(COMMIT_SHA)
     );
+}
+
+#[test]
+fn land_immediately_cleans_combine_and_merged_constituent_worktrees() {
+    let _guard = ToolLockGuard::acquire();
+    let toml =
+        format!("[dispatch]\ngate = \"true\"\n\n[surface]\nland_check = {LAND_CHECK_CMD:?}\n");
+    let dir = init_repo_with_toml(Some(&toml));
+    let root = dir.path();
+
+    let run_wt = root.join(".wt/R1");
+    git(
+        root,
+        &["worktree", "add", "-b", "wip/R1", run_wt.to_str().unwrap()],
+    );
+    std::fs::write(run_wt.join("feature.txt"), "hello\n").unwrap();
+    git(&run_wt, &["add", "feature.txt"]);
+    git(&run_wt, &["commit", "-qm", "feat: R1", "--no-gpg-sign"]);
+
+    let combine_wt = root.join(".wt/combine-req-land");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "blyte/req-land",
+            combine_wt.to_str().unwrap(),
+            "wip/R1",
+        ],
+    );
+
+    git(root, &["merge", "--ff-only", "wip/R1"]);
+
+    write_start_record(root, "R1", "req-land", Some("surf-a"));
+    seed_published_request(root, "req-land", "surf-a");
+    let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+    let surface = make_surface(root, "surf-a", session);
+    let lander = FakeLander::ready();
+    let approver = FakeApprover::new(Approval::Approved);
+
+    let out = land_request(&surface, approver.as_ref(), lander.as_ref(), "req-land").unwrap();
+    assert!(out.contains("Merged pull request #42"), "{out}");
+
+    assert!(
+        !combine_wt.exists(),
+        ".wt/combine-req-land must be removed immediately on land"
+    );
+    assert!(
+        !run_wt.exists(),
+        "merged constituent worktree .wt/R1 must be removed immediately on land"
+    );
+    let combine_branch = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", "refs/heads/blyte/req-land"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(
+        !combine_branch.status.success(),
+        "blyte/req-land branch must be deleted immediately on land"
+    );
+    let run_branch = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", "refs/heads/wip/R1"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(
+        !run_branch.status.success(),
+        "merged wip/R1 branch must be deleted immediately on land"
+    );
+}
+
+#[test]
+fn dispatch_after_land_mints_fresh_request_id() {
+    let _guard = ToolLockGuard::acquire();
+    let toml =
+        format!("[dispatch]\ngate = \"true\"\n\n[surface]\nland_check = {LAND_CHECK_CMD:?}\n");
+    let dir = init_repo_with_toml(Some(&toml));
+    let root = dir.path();
+    seed_published_request(root, "req-land", "surf-a");
+
+    let counter = Arc::new(std::sync::atomic::AtomicU64::new(2));
+    let counter_clone = Arc::clone(&counter);
+    blyte_agent::tools::set_blyte_request_with_minter(
+        "req-land".to_string(),
+        Arc::new(move || {
+            let n = counter_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            format!("req-land-{n}")
+        }),
+    );
+
+    assert_eq!(
+        blyte_agent::tools::resolve_blyte_request_for_dispatch(root)
+            .unwrap()
+            .as_deref(),
+        Some("req-land"),
+        "before land, dispatches stay on the active request ID"
+    );
+
+    let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+    let surface = make_surface(root, "surf-a", session);
+    let lander = FakeLander::ready();
+    let approver = FakeApprover::new(Approval::Approved);
+    let _ = land_request(&surface, approver.as_ref(), lander.as_ref(), "req-land").unwrap();
+
+    assert_eq!(
+        blyte_agent::tools::resolve_blyte_request_for_dispatch(root)
+            .unwrap()
+            .as_deref(),
+        Some("req-land-2"),
+        "after land in the same turn, dispatch must mint a fresh request ID"
+    );
+    assert_eq!(
+        blyte_agent::tools::resolve_blyte_request_for_dispatch(root)
+            .unwrap()
+            .as_deref(),
+        Some("req-land-2"),
+        "subsequent dispatches in the same turn reuse the newly minted request ID"
+    );
+
+    blyte_agent::tools::set_blyte_request(None);
 }

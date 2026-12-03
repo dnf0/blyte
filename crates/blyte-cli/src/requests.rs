@@ -136,6 +136,8 @@ pub struct PublishedRecord {
     pub pull_request_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +180,10 @@ pub struct RequestStatus {
     pub suggested_body: Option<String>,
     pub pushed: bool,
     pub landed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<u64>,
     pub pull_request_url: Option<String>,
     pub started_by: Option<String>,
 }
@@ -1710,19 +1716,18 @@ pub fn maybe_combine(surface: &Surface, request: &str) -> Result<bool, String> {
         Readiness::Ready => {}
     }
 
-    if load_published_record(&surface.root, request)?
-        .landed_head
-        .is_some()
-    {
+    let published = load_published_record(&surface.root, request)?;
+    if published.landed_head.is_some() || published.archived_at.is_some() {
         return Ok(false);
     }
 
     let mut branches = LazyGitBranches::default();
-    if let Some(rec) = load_combine_record(&surface.root, request)? {
+    let existing_record = load_combine_record(&surface.root, request)?;
+    if let Some(ref rec) = existing_record {
         if request_is_done_with_index(
             &surface.root,
             request,
-            &rec,
+            rec,
             &index,
             &mut disk,
             &mut branches,
@@ -1740,6 +1745,15 @@ pub fn maybe_combine(surface: &Surface, request: &str) -> Result<bool, String> {
         &mut branches,
         &mut metrics,
     )?;
+
+    if let Some(ref rec) = existing_record {
+        if rec.runs == current_runs && is_combined_record_merged(&surface.root, rec)? {
+            return Ok(false);
+        }
+    }
+    if are_active_runs_merged(&surface.root, &current_runs)? {
+        return Ok(false);
+    }
 
     {
         let mut inner = surface.requests.lock_inner();
@@ -2088,6 +2102,134 @@ pub fn list_requests(surface: &Surface) -> Result<Vec<RequestStatus>, String> {
     list_requests_with_metrics(surface, &mut metrics)
 }
 
+fn is_combined_record_merged(root: &Path, rec: &CombineRecord) -> Result<bool, String> {
+    if rec.state != CombineState::Combined || (rec.commits.is_empty() && rec.runs.is_empty()) {
+        return Ok(false);
+    }
+    let snapshot = crate::clean::RefTipsSnapshot::load(root)?;
+    let mut cache = crate::clean::global_merge_cache()
+        .lock()
+        .map_err(|_| "merge cache lock poisoned".to_string())?;
+    let mut clean_ctx = None;
+    if let Some(tip) = snapshot.branch_tip(&rec.branch) {
+        if tip != rec.base
+            && cache
+                .branch_merged_kind(root, &snapshot, &rec.branch, &mut clean_ctx)
+                .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    if let Some(head) = rec.commits.last() {
+        if head != &rec.base
+            && cache
+                .commit_merged_kind(root, &snapshot, head, &mut clean_ctx)
+                .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    if rec.runs.is_empty() {
+        return Ok(false);
+    }
+    for r in &rec.runs {
+        if crate::clean::run_start_base_sha(root, &r.id)?.as_deref() == Some(r.tip.as_str()) {
+            return Ok(false);
+        }
+        if cache
+            .commit_merged_kind(root, &snapshot, &r.tip, &mut clean_ctx)
+            .is_none()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn are_active_runs_merged(root: &Path, current_runs: &[CombinedRun]) -> Result<bool, String> {
+    if current_runs.is_empty() {
+        return Ok(false);
+    }
+    let snapshot = crate::clean::RefTipsSnapshot::load(root)?;
+    let mut cache = crate::clean::global_merge_cache()
+        .lock()
+        .map_err(|_| "merge cache lock poisoned".to_string())?;
+    let mut clean_ctx = None;
+    for r in current_runs {
+        if crate::clean::run_start_base_sha(root, &r.id)?.as_deref() == Some(r.tip.as_str()) {
+            return Ok(false);
+        }
+        if cache
+            .commit_merged_kind(root, &snapshot, &r.tip, &mut clean_ctx)
+            .is_none()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Archives a request by recording `archived_at` in `.wt/combined/<request>.published.json`.
+pub fn archive_request(
+    surface: &Surface,
+    request: &str,
+    now_secs: u64,
+) -> Result<PublishedRecord, RequestActionError> {
+    crate::dispatch::validate_request_id(request).map_err(RequestActionError::BadRequest)?;
+    match check_request_ownership(surface, request) {
+        Ok(RequestOwnership::Owned) => {}
+        Ok(RequestOwnership::NotFound) => {
+            return Err(RequestActionError::BadRequest(format!(
+                "unknown request {request}"
+            )));
+        }
+        Ok(RequestOwnership::OtherSurface | RequestOwnership::Unowned) => {
+            return Err(RequestActionError::NotOwned(format!(
+                "request {request} is not owned by this surface"
+            )));
+        }
+        Err(RequestOwnershipError::Mixed(msg) | RequestOwnershipError::IoOrParse(msg)) => {
+            return Err(RequestActionError::Internal(msg));
+        }
+    }
+    let mut record =
+        load_published_record(&surface.root, request).map_err(RequestActionError::Internal)?;
+    record.archived_at = Some(now_secs);
+    write_published_record(&surface.root, request, &record)
+        .map_err(RequestActionError::Internal)?;
+    Ok(record)
+}
+
+/// Unarchives a request by clearing `archived_at` in `.wt/combined/<request>.published.json`.
+pub fn unarchive_request(
+    surface: &Surface,
+    request: &str,
+) -> Result<PublishedRecord, RequestActionError> {
+    crate::dispatch::validate_request_id(request).map_err(RequestActionError::BadRequest)?;
+    match check_request_ownership(surface, request) {
+        Ok(RequestOwnership::Owned) => {}
+        Ok(RequestOwnership::NotFound) => {
+            return Err(RequestActionError::BadRequest(format!(
+                "unknown request {request}"
+            )));
+        }
+        Ok(RequestOwnership::OtherSurface | RequestOwnership::Unowned) => {
+            return Err(RequestActionError::NotOwned(format!(
+                "request {request} is not owned by this surface"
+            )));
+        }
+        Err(RequestOwnershipError::Mixed(msg) | RequestOwnershipError::IoOrParse(msg)) => {
+            return Err(RequestActionError::Internal(msg));
+        }
+    }
+    let mut record =
+        load_published_record(&surface.root, request).map_err(RequestActionError::Internal)?;
+    record.archived_at = None;
+    write_published_record(&surface.root, request, &record)
+        .map_err(RequestActionError::Internal)?;
+    Ok(record)
+}
+
 fn build_request_status(
     surface: &Surface,
     request: String,
@@ -2111,14 +2253,20 @@ fn build_request_status(
         .collect();
     let left_out = left_out_res.as_ref().ok().cloned().unwrap_or_default();
 
-    let (pushed, landed, pull_request_url) = match (&published_res, &record_res) {
+    let (pushed, landed, pull_request_url, archived_at) = match (&published_res, &record_res) {
         (Ok(p), Ok(Some(rec))) => (
             rec.state == CombineState::Combined && is_record_pushed(p, rec),
             p.landed_head.is_some(),
             p.pull_request_url.clone(),
+            p.archived_at,
         ),
-        (Ok(p), _) => (false, p.landed_head.is_some(), p.pull_request_url.clone()),
-        (Err(_), _) => (false, false, None),
+        (Ok(p), _) => (
+            false,
+            p.landed_head.is_some(),
+            p.pull_request_url.clone(),
+            p.archived_at,
+        ),
+        (Err(_), _) => (false, false, None, None),
     };
 
     let mut status = RequestStatus {
@@ -2140,6 +2288,8 @@ fn build_request_status(
         suggested_body: None,
         pushed,
         landed,
+        landed_reason: None,
+        archived_at,
         pull_request_url,
         started_by,
     };
@@ -2185,6 +2335,14 @@ fn build_request_status(
         }
     };
 
+    if published.archived_at.is_some() {
+        status.state = "archived".to_string();
+        if let Some(ref rec) = record {
+            populate_record_metadata(&surface.root, rec, &mut status, ctx);
+        }
+        return status;
+    }
+
     if published.landed_head.is_some() {
         status.state = "landed".to_string();
         if let Some(ref rec) = record {
@@ -2207,6 +2365,91 @@ fn build_request_status(
             status
         }
         Ok(Readiness::Waiting { reasons }) => {
+            if let Some(ref rec) = record {
+                let wt_dir = surface.root.join(".wt");
+                let rec_map: HashMap<&str, &CombinedRun> =
+                    rec.runs.iter().map(|r| (r.id.as_str(), r)).collect();
+                let active_ids: Vec<&String> = status
+                    .runs
+                    .iter()
+                    .filter(|id| !status.left_out.contains(id))
+                    .collect();
+                let mut all_active_match_rec = !active_ids.is_empty();
+                for id in active_ids {
+                    let Some(recorded_run) = rec_map.get(id.as_str()) else {
+                        all_active_match_rec = false;
+                        break;
+                    };
+                    match ctx.disk.summary(&wt_dir, id) {
+                        Ok(Some(val)) => {
+                            let is_verified =
+                                val.get("outcome").and_then(|v| v.as_str()) == Some("verified");
+                            if !is_verified {
+                                all_active_match_rec = false;
+                                break;
+                            }
+                        }
+                        Ok(None) => {
+                            all_active_match_rec = false;
+                            break;
+                        }
+                        Err(e) => {
+                            status.state = "error".to_string();
+                            status.error = Some(e);
+                            return status;
+                        }
+                    }
+                    match crate::clean::is_run_currently_running(&surface.root, id) {
+                        Ok(true) => {
+                            all_active_match_rec = false;
+                            break;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            status.state = "error".to_string();
+                            status.error = Some(e);
+                            return status;
+                        }
+                    }
+                    match ctx.branches.check_recorded_run_branch(
+                        &surface.root,
+                        &wt_dir,
+                        recorded_run,
+                        ctx.disk,
+                        ctx.metrics,
+                    ) {
+                        Ok(
+                            CombinedRunBranchState::AtRecordedTip | CombinedRunBranchState::Gone,
+                        ) => {}
+                        Ok(CombinedRunBranchState::Changed) => {
+                            all_active_match_rec = false;
+                            break;
+                        }
+                        Err(e) => {
+                            status.state = "error".to_string();
+                            status.error = Some(e);
+                            return status;
+                        }
+                    }
+                }
+                if all_active_match_rec {
+                    match is_combined_record_merged(&surface.root, rec) {
+                        Ok(true) => {
+                            status.state = "landed".to_string();
+                            status.landed = true;
+                            status.landed_reason = Some("merged_in_main".to_string());
+                            populate_record_metadata(&surface.root, rec, &mut status, ctx);
+                            return status;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            status.state = "error".to_string();
+                            status.error = Some(e);
+                            return status;
+                        }
+                    }
+                }
+            }
             status.state = "waiting".to_string();
             status.waiting_reasons = reasons;
             if let Some(ref rec) = record {
@@ -2226,7 +2469,21 @@ fn build_request_status(
                     ctx.metrics,
                 ) {
                     Ok(true) => {
-                        status.state = "done".to_string();
+                        match is_combined_record_merged(&surface.root, rec) {
+                            Ok(true) => {
+                                status.state = "landed".to_string();
+                                status.landed = true;
+                                status.landed_reason = Some("merged_in_main".to_string());
+                            }
+                            Ok(false) => {
+                                status.state = "done".to_string();
+                            }
+                            Err(e) => {
+                                status.state = "error".to_string();
+                                status.error = Some(e);
+                                return status;
+                            }
+                        }
                         populate_record_metadata(&surface.root, rec, &mut status, ctx);
                         return status;
                     }
@@ -2253,6 +2510,42 @@ fn build_request_status(
                     return status;
                 }
             };
+            if let Some(ref rec) = record {
+                if rec.runs == current_runs {
+                    match is_combined_record_merged(&surface.root, rec) {
+                        Ok(true) => {
+                            status.state = "landed".to_string();
+                            status.landed = true;
+                            status.landed_reason = Some("merged_in_main".to_string());
+                            populate_record_metadata(&surface.root, rec, &mut status, ctx);
+                            return status;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            status.state = "error".to_string();
+                            status.error = Some(e);
+                            return status;
+                        }
+                    }
+                }
+            }
+            match are_active_runs_merged(&surface.root, &current_runs) {
+                Ok(true) => {
+                    status.state = "landed".to_string();
+                    status.landed = true;
+                    status.landed_reason = Some("merged_in_main".to_string());
+                    if let Some(ref rec) = record {
+                        populate_record_metadata(&surface.root, rec, &mut status, ctx);
+                    }
+                    return status;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    status.state = "error".to_string();
+                    status.error = Some(e);
+                    return status;
+                }
+            }
             if let Some(ref att) = attempt {
                 if att.runs == current_runs && att.result == AttemptResult::Error {
                     status.state = "error".to_string();

@@ -38,6 +38,7 @@ pub fn reason_name(reason: &RemovalReason) -> (&'static str, Option<String>) {
         RemovalReason::MergedInto(base) => ("merged_into", Some(base.clone())),
         RemovalReason::MergedThrough(child) => ("merged_through", Some(child.clone())),
         RemovalReason::SessionMerged(branch) => ("session_merged", Some(branch.clone())),
+        RemovalReason::CombineCompleted(state) => ("combine_completed", Some(state.clone())),
         RemovalReason::Verdict(verdict) => ("verdict", Some(verdict.clone())),
         RemovalReason::NoChanges => ("no_changes", None),
         RemovalReason::ResearchReport => ("research_report", None),

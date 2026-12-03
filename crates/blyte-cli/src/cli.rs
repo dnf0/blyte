@@ -431,6 +431,7 @@ pub enum ReviewVerdict {
     Accepted,
     Fixed,
     Redone,
+    Dismissed,
 }
 
 impl ReviewVerdict {
@@ -439,6 +440,7 @@ impl ReviewVerdict {
             Self::Accepted => "accepted",
             Self::Fixed => "fixed",
             Self::Redone => "redone",
+            Self::Dismissed => "dismissed",
         }
     }
 }
@@ -480,6 +482,10 @@ pub struct CleanArgs {
     /// Clean every repository in the registry
     #[arg(long)]
     pub all: bool,
+
+    /// Reclaim cached build target directories (.wt/land-target and .wt/base-check/target)
+    #[arg(long)]
+    pub caches: bool,
 
     #[arg(long, hide = true, conflicts_with_all = ["all", "dry_run"])]
     pub quiet: bool,

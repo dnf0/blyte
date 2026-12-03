@@ -12,8 +12,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::{CombineArgs, ReviewVerdict};
 
-pub(crate) fn is_left_out_verdict(verdict: Option<ReviewVerdict>) -> bool {
-    verdict == Some(ReviewVerdict::Redone)
+pub fn is_left_out_verdict(verdict: Option<ReviewVerdict>) -> bool {
+    matches!(
+        verdict,
+        Some(ReviewVerdict::Redone | ReviewVerdict::Dismissed)
+    )
 }
 
 pub(crate) fn is_run_left_out(root: &Path, id: &str) -> Result<bool, String> {
