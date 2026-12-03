@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use blyte_cli::dashboard::{
@@ -7,6 +8,8 @@ use blyte_cli::dashboard::{
 };
 use blyte_cli::live_runs;
 use blyte_cli::replay;
+
+static DIFFSTAT_COUNTER_LOCK: Mutex<()> = Mutex::new(());
 
 fn now() -> u64 {
     SystemTime::now()
@@ -165,6 +168,48 @@ UX3_TITLES_META Improve review card titles and expose telemetry.
     let long_line = format!("## Problem\n{}", "a".repeat(160));
     let truncated = resolve_run_title("LONG1", false, &[], None, None, &long_line);
     assert_eq!(truncated.chars().count(), 120);
+
+    let task_with_leading_task_h2 = "\
+## Task
+
+Implement meaningful review card titles and run telemetry.
+
+## Requirements
+- Keep backward compatibility.
+";
+    assert_eq!(
+        resolve_run_title("UX3", false, &[], None, None, task_with_leading_task_h2),
+        "Implement meaningful review card titles and run telemetry."
+    );
+
+    let task_with_leading_task_h1 = "\
+# Task
+
+Add cached git diffstat computation.
+";
+    assert_eq!(
+        resolve_run_title("UX3", false, &[], None, None, task_with_leading_task_h1),
+        "Add cached git diffstat computation."
+    );
+
+    let task_with_scope_before_task_section = "\
+## Scope & Sibling Runs (IMPORTANT)
+Do not edit serve.rs.
+
+## Task
+Expose model and gate attempts on replay runs.
+";
+    assert_eq!(
+        resolve_run_title(
+            "UX3",
+            false,
+            &[],
+            None,
+            None,
+            task_with_scope_before_task_section
+        ),
+        "Expose model and gate attempts on replay runs."
+    );
 }
 
 #[test]
@@ -196,6 +241,9 @@ fn title_prefers_substantive_plan_task_and_keeps_explicit_task_quotes() {
 
 #[test]
 fn replay_and_live_runs_expose_meta_and_cache_git_diffstat_without_repeat_subprocesses() {
+    let _guard = DIFFSTAT_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo-meta");
     std::fs::create_dir_all(&repo).unwrap();
@@ -313,6 +361,9 @@ fn replay_and_live_runs_expose_meta_and_cache_git_diffstat_without_repeat_subpro
 
 #[test]
 fn replay_json_reads_recorded_summary_meta_and_omits_absent_optional_fields() {
+    let _guard = DIFFSTAT_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let t = now();
     let wt = dir.path().join("repos/repo-a/.wt");
@@ -382,6 +433,9 @@ fn replay_json_reads_recorded_summary_meta_and_omits_absent_optional_fields() {
 
 #[test]
 fn research_and_running_runs_resolve_titles_through_live_runs_and_replay() {
+    let _guard = DIFFSTAT_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo-live");
     let wt = repo.join(".wt");
