@@ -1,3 +1,9 @@
+## v0.96.0 (2026-12-03)
+
+### Feat
+
+- **provider**: add non-LLM gcloud/provider auth health check and balance test-parallel threads (#549)
+
 ## v0.95.0 (2026-12-03)
 
 ### Feat
