@@ -36,9 +36,17 @@ pub struct Run {
     pub outcome: String,
     pub final_message: Option<String>,
     pub turns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_attempts: Option<u32>,
     pub cost_usd: Option<f64>,
     pub commits: Vec<CommitRecord>,
     pub changed_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insertions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletions: Option<u64>,
     pub group: Option<String>,
     pub checks_recorded: bool,
     pub flags: Vec<String>,
@@ -106,6 +114,10 @@ struct DispatchSummaryFields {
     outcome: String,
     seconds: u64,
     final_message: Option<String>,
+    model: Option<String>,
+    gate_attempts: Option<u32>,
+    insertions: Option<u64>,
+    deletions: Option<u64>,
 }
 
 enum SummaryReadError {
@@ -152,10 +164,26 @@ fn read_summary(path: &Path) -> Result<DispatchSummaryFields, SummaryReadError> 
             ));
         }
     };
+    let model = val
+        .get("model")
+        .or_else(|| val.get("model_id"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let gate_attempts = val
+        .get("gate_attempts")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok());
+    let insertions = val.get("insertions").and_then(|v| v.as_u64());
+    let deletions = val.get("deletions").and_then(|v| v.as_u64());
     Ok(DispatchSummaryFields {
         outcome,
         seconds,
         final_message,
+        model,
+        gate_attempts,
+        insertions,
+        deletions,
     })
 }
 
@@ -295,6 +323,14 @@ pub(crate) fn classify_jobs(
         let group = group_of(&job.changed_files);
         let card =
             card_for_run(job.research, &summary.outcome, checks_recorded, &flags).to_string();
+        let model = job.model.or(summary.model);
+        let gate_attempts = summary.gate_attempts.or_else(|| {
+            (job.gate_attempts > 0)
+                .then(|| u32::try_from(job.gate_attempts).ok())
+                .flatten()
+        });
+        let insertions = summary.insertions.or(job.insertions);
+        let deletions = summary.deletions.or(job.deletions);
 
         runs.push(Run {
             key: job.key,
@@ -311,9 +347,13 @@ pub(crate) fn classify_jobs(
             outcome: summary.outcome,
             final_message: summary.final_message,
             turns: job.turns,
+            model,
+            gate_attempts,
             cost_usd: job.cost_usd,
             commits: job.commits,
             changed_files: job.changed_files,
+            insertions,
+            deletions,
             group,
             checks_recorded,
             flags,

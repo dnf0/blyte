@@ -2,7 +2,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use crate::dashboard::{collect_jobs, repo_name, Sources};
+use crate::dashboard::{collect_jobs, repo_name, resolve_run_title, Sources};
 use crate::replay::{classify_jobs, group_of, Run, Skipped};
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -26,6 +26,10 @@ pub struct RunningRun {
     pub request: Option<String>,
     pub started_at: Option<u64>,
     pub turns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_attempts: Option<u32>,
     pub gate_running: bool,
     pub activity: String,
 }
@@ -73,6 +77,10 @@ pub fn collect(root: &Path, now: u64, days: u64) -> Result<LiveRuns, String> {
             request: job.request,
             started_at: job.started_at,
             turns: job.turns,
+            model: job.model,
+            gate_attempts: (job.gate_attempts > 0)
+                .then(|| u32::try_from(job.gate_attempts).ok())
+                .flatten(),
             gate_running: job.gate_running,
             activity: job.now,
         })
@@ -117,14 +125,19 @@ fn non_empty_str(val: Option<&serde_json::Value>) -> Option<String> {
         .map(String::from)
 }
 
-fn title_from_task(task: &str, id: &str) -> String {
-    for line in task.lines() {
-        let trimmed = line.trim().trim_start_matches('#').trim();
-        if !trimmed.is_empty() {
-            return trimmed.chars().take(120).collect();
-        }
+fn in_place_title(
+    id: &str,
+    research: bool,
+    report_md: Option<&str>,
+    plan_task: Option<&str>,
+    task: &str,
+) -> String {
+    let resolved = resolve_run_title(id, research, &[], report_md, plan_task, task);
+    if resolved.is_empty() {
+        id.to_string()
+    } else {
+        resolved
     }
-    id.to_string()
 }
 
 fn parse_running_log(path: &Path) -> Result<(u64, bool, String), String> {
@@ -279,10 +292,9 @@ pub fn collect_in_place(
                 continue;
             }
         };
-        let title = title_from_task(&task, &id);
-
         let summary_path = records_dir.join(format!("{id}.json"));
         if !summary_path.exists() {
+            let title = in_place_title(&id, research, None, plan_task.as_deref(), &task);
             let is_alive = match crate::clean::run_process_alive(&start_val) {
                 Ok(alive) => alive,
                 Err(err) => {
@@ -313,6 +325,8 @@ pub fn collect_in_place(
                     request,
                     started_at,
                     turns,
+                    model: None,
+                    gate_attempts: None,
                     gate_running,
                     activity,
                 });
@@ -419,6 +433,18 @@ pub fn collect_in_place(
             }
         };
         let cost_usd = summary_val.get("cost_usd").and_then(|v| v.as_f64());
+        let model = summary_val
+            .get("model")
+            .or_else(|| summary_val.get("model_id"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let gate_attempts = summary_val
+            .get("gate_attempts")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok());
+        let insertions = summary_val.get("insertions").and_then(|v| v.as_u64());
+        let deletions = summary_val.get("deletions").and_then(|v| v.as_u64());
         let mut changed_files = Vec::new();
         if let Some(arr) = summary_val.get("changed_files").and_then(|v| v.as_array()) {
             for item in arr {
@@ -538,6 +564,13 @@ pub fn collect_in_place(
             None
         };
 
+        let title = in_place_title(
+            &id,
+            research,
+            report.as_deref(),
+            plan_task.as_deref(),
+            &task,
+        );
         let group = group_of(&changed_files);
         let card = if research {
             "research".to_string()
@@ -565,9 +598,13 @@ pub fn collect_in_place(
             outcome,
             final_message,
             turns,
+            model,
+            gate_attempts,
             cost_usd,
             commits: Vec::new(),
             changed_files,
+            insertions,
+            deletions,
             group,
             checks_recorded,
             flags,

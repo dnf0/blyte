@@ -2032,6 +2032,8 @@ Depends on: Task X9
             log: String::new(),
             commits: Vec::new(),
             changed_files: Vec::new(),
+            insertions: None,
+            deletions: None,
             tags: Vec::new(),
             verdict: verdict.map(String::from),
             root: Some(root),

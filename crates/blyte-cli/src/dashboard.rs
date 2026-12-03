@@ -1,8 +1,10 @@
 //! `blyte dashboard` local HTTP server and job collector (plan 2026-09-30).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 #[derive(Debug, Clone)]
@@ -137,6 +139,10 @@ pub struct Job {
     pub log: String,
     pub commits: Vec<CommitRecord>,
     pub changed_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insertions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletions: Option<u64>,
     pub tags: Vec<String>,
     pub verdict: Option<String>,
     pub problems: Vec<String>,
@@ -218,53 +224,652 @@ fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-fn extract_title(task: &str) -> String {
+const MAX_TITLE_CHARS: usize = 120;
+
+fn truncate_title(s: &str) -> String {
+    let normalized = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = normalized.trim();
+    if trimmed.chars().count() <= MAX_TITLE_CHARS {
+        return trimmed.to_string();
+    }
+    let prefix: String = trimmed.chars().take(MAX_TITLE_CHARS - 1).collect();
+    if let Some(pos) = prefix.rfind(' ') {
+        if prefix[..pos].chars().count() >= MAX_TITLE_CHARS / 2 {
+            let cut = prefix[..pos].trim_end_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-')
+            });
+            if !cut.is_empty() {
+                return format!("{cut}…");
+            }
+        }
+    }
+    format!("{}…", prefix.trim_end())
+}
+
+fn strip_prefix_case_insensitive<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() {
+        return None;
+    }
+    let mut text_chars = text.char_indices();
+    for p_ch in prefix.chars() {
+        let (_, t_ch) = text_chars.next()?;
+        if !t_ch.to_lowercase().eq(p_ch.to_lowercase()) {
+            return None;
+        }
+    }
+    let rest_idx = text_chars.next().map(|(i, _)| i).unwrap_or(text.len());
+    Some(&text[rest_idx..])
+}
+
+fn strip_id_prefixes(text: &str, id: &str) -> String {
+    let mut cur = text.trim();
+    if id.is_empty() {
+        return cur.to_string();
+    }
+    let prefixes = [
+        format!("Task {id}:"),
+        format!("Task {id} -"),
+        format!("Task {id} —"),
+        format!("Task {id} –"),
+        format!("Task {id} "),
+        format!("{id}:"),
+        format!("{id} -"),
+        format!("{id} —"),
+        format!("{id} –"),
+        format!("{id} "),
+    ];
+    loop {
+        let mut stripped = false;
+        for prefix in &prefixes {
+            if let Some(rest) = strip_prefix_case_insensitive(cur, prefix) {
+                cur = rest
+                    .trim_start_matches([' ', '\t', ':', '-', '—', '–'])
+                    .trim();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    if cur.eq_ignore_ascii_case(id)
+        || strip_prefix_case_insensitive(cur, &format!("Task {id}"))
+            .is_some_and(|rest| rest.trim_matches([' ', '\t', ':']).is_empty())
+    {
+        return String::new();
+    }
+    cur.to_string()
+}
+
+fn normalize_heading_key(text: &str) -> String {
+    let lower = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    lower
+        .trim_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ':' | '.' | '-' | '—' | '–' | '*' | '_')
+        })
+        .to_string()
+}
+
+fn strip_trailing_parens(s: &str) -> &str {
+    let trimmed = s.trim();
+    if let Some(open) = trimmed.rfind('(') {
+        if trimmed.ends_with(')') && open > 0 {
+            return trimmed[..open].trim();
+        }
+    }
+    trimmed
+}
+
+fn is_generic_task_heading(raw_heading: &str, id: &str) -> bool {
+    let stripped = strip_id_prefixes(raw_heading, id);
+    if stripped.is_empty() {
+        return true;
+    }
+    let norm = normalize_heading_key(&stripped);
+    let base = normalize_heading_key(strip_trailing_parens(&norm));
+    let matches_generic = |k: &str| {
+        matches!(
+            k,
+            "problem"
+                | "the problem"
+                | "problem statement"
+                | "context"
+                | "background"
+                | "motivation"
+                | "context & background"
+                | "background & context"
+                | "scope"
+                | "scope & sibling runs"
+                | "scope and sibling runs"
+                | "sibling runs"
+                | "scope & constraints"
+                | "constraints"
+                | "non-goals"
+                | "out of scope"
+                | "objective"
+                | "objectives"
+                | "goal"
+                | "goals"
+                | "purpose"
+                | "summary"
+                | "overview"
+                | "tl;dr"
+                | "tldr"
+                | "description"
+                | "requirements"
+                | "requirement"
+                | "specification"
+                | "spec"
+                | "details"
+                | "acceptance criteria"
+                | "deliverables"
+                | "behaviour & architecture"
+                | "behavior & architecture"
+                | "behaviour and architecture"
+                | "behavior and architecture"
+                | "architecture"
+                | "design"
+                | "implementation"
+                | "implementation plan"
+                | "approach"
+                | "plan"
+                | "changes to make"
+                | "changes"
+                | "files to change"
+                | "files"
+                | "edits"
+                | "tests required"
+                | "tests"
+                | "testing"
+                | "verification"
+                | "test plan"
+                | "checks"
+                | "commit message"
+                | "commit"
+                | "rules"
+                | "notes"
+                | "references"
+                | "report"
+                | "audit"
+                | "findings"
+        )
+    };
+    matches_generic(&norm) || matches_generic(&base)
+}
+
+fn is_generic_report_heading(raw_heading: &str, id: &str) -> bool {
+    let stripped = strip_id_prefixes(raw_heading, id);
+    if stripped.is_empty() {
+        return true;
+    }
+    let norm = normalize_heading_key(&stripped);
+    let base = normalize_heading_key(strip_trailing_parens(&norm));
+    let matches_generic = |k: &str| {
+        matches!(
+            k,
+            "report"
+                | "research report"
+                | "summary"
+                | "executive summary"
+                | "audit"
+                | "findings"
+                | "key findings"
+                | "investigation"
+                | "analysis"
+                | "overview"
+                | "conclusion"
+                | "notes"
+                | "results"
+                | "tl;dr"
+                | "tldr"
+        )
+    };
+    matches_generic(&norm) || matches_generic(&base)
+}
+
+fn is_preferred_summary_section(raw_heading: &str, id: &str) -> bool {
+    let stripped = strip_id_prefixes(raw_heading, id);
+    let norm = normalize_heading_key(&stripped);
+    let base = normalize_heading_key(strip_trailing_parens(&norm));
+    matches!(
+        base.as_str(),
+        "objective"
+            | "objectives"
+            | "goal"
+            | "goals"
+            | "problem"
+            | "the problem"
+            | "problem statement"
+    )
+}
+
+fn is_scope_section(raw_heading: &str, id: &str) -> bool {
+    let stripped = strip_id_prefixes(raw_heading, id);
+    let norm = normalize_heading_key(&stripped);
+    let base = normalize_heading_key(strip_trailing_parens(&norm));
+    matches!(
+        base.as_str(),
+        "scope"
+            | "scope & sibling runs"
+            | "scope and sibling runs"
+            | "sibling runs"
+            | "scope & constraints"
+            | "constraints"
+            | "commit message"
+            | "rules"
+    )
+}
+
+fn is_trivial_commit_subject(subject: &str) -> bool {
+    let norm = subject.trim().to_lowercase();
+    if norm.is_empty() {
+        return true;
+    }
+    if norm.starts_with("fixup!")
+        || norm.starts_with("squash!")
+        || norm.starts_with("amend!")
+        || norm.starts_with("merge branch ")
+        || norm.starts_with("merge pull request ")
+        || norm.starts_with("merge remote-tracking branch ")
+    {
+        return true;
+    }
+    matches!(
+        norm.as_str(),
+        "wip"
+            | "tmp"
+            | "temp"
+            | "fmt"
+            | "format"
+            | "cargo fmt"
+            | "lint"
+            | "clippy"
+            | "fix"
+            | "cleanup"
+            | "clean up"
+            | "save"
+            | "checkpoint"
+            | "update"
+            | "address review"
+            | "apply review suggestions"
+    )
+}
+
+fn primary_commit_title(commits: &[CommitRecord]) -> Option<String> {
+    let chosen = commits
+        .iter()
+        .map(|c| c.subject.trim())
+        .find(|s| !s.is_empty() && !is_trivial_commit_subject(s))
+        .or_else(|| {
+            commits
+                .iter()
+                .map(|c| c.subject.trim())
+                .find(|s| !s.is_empty())
+        })?;
+    Some(truncate_title(chosen))
+}
+
+fn extract_report_h1_title(report_md: &str, id: &str) -> Option<String> {
+    let mut in_fence = false;
+    for line in report_md.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() || trimmed.starts_with('>') {
+            continue;
+        }
+        if let Some((1, heading)) = parse_heading(trimmed) {
+            if !is_generic_report_heading(heading, id) {
+                let cleaned = strip_id_prefixes(heading, id);
+                if !cleaned.is_empty() {
+                    return Some(truncate_title(&cleaned));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_bare_task_id(text: &str, id: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if !id.is_empty() && trimmed.eq_ignore_ascii_case(id) {
+        return true;
+    }
+    let after_task = strip_prefix_case_insensitive(trimmed, "Task ")
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    if after_task.is_empty() {
+        return true;
+    }
+    let single_token = !after_task.chars().any(char::is_whitespace);
+    if single_token {
+        let is_id_token = after_task
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+        if is_id_token {
+            return true;
+        }
+    }
+    false
+}
+
+fn plan_task_summary(plan_task: &str, id: &str) -> Option<String> {
+    let trimmed = plan_task.trim();
+    if is_bare_task_id(trimmed, id) {
+        return None;
+    }
+    let cleaned = strip_id_prefixes(trimmed, id);
+    if cleaned.is_empty() || is_generic_task_heading(&cleaned, id) {
+        return None;
+    }
+    Some(truncate_title(&cleaned))
+}
+
+fn clean_body_line(line: &str, id: &str) -> Option<String> {
+    let mut s = line.trim();
+    if s.is_empty()
+        || s.starts_with('>')
+        || s.starts_with("<!--")
+        || s.starts_with("```")
+        || s.starts_with("~~~")
+        || s.starts_with("Plan:")
+        || s.starts_with("From the plan ")
+        || s.starts_with("Begin. You are implementing")
+        || s.starts_with("You are implementing ")
+    {
+        return None;
+    }
+    if s.chars()
+        .all(|c| matches!(c, '-' | '*' | '_' | '=' | '|' | '+' | ' ' | '\t'))
+    {
+        return None;
+    }
+    if let Some(rest) = s
+        .strip_prefix("- ")
+        .or_else(|| s.strip_prefix("* "))
+        .or_else(|| s.strip_prefix("+ "))
+    {
+        s = rest.trim();
+    } else {
+        let digits = s.chars().take_while(|c| c.is_ascii_digit()).count();
+        if digits > 0 {
+            let after_digits = &s[digits..];
+            if let Some(rest) = after_digits
+                .strip_prefix(". ")
+                .or_else(|| after_digits.strip_prefix(") "))
+            {
+                s = rest.trim();
+            }
+        }
+    }
+    if s.is_empty() {
+        return None;
+    }
+    let plain = s.replace("**", "").replace("__", "").replace('`', "");
+    let cleaned = strip_id_prefixes(plain.trim(), id);
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(truncate_title(&cleaned))
+}
+
+fn extract_task_title(task: &str, id: &str) -> String {
     for line in task.lines() {
         let trimmed = line.trim();
         if let Some(pos) = trimmed.find("Task: \"") {
             let rest = &trimmed[pos + "Task: \"".len()..];
             if let Some(end) = rest.find('"') {
-                return rest[..end].chars().take(120).collect();
+                let raw = rest[..end].trim();
+                let cleaned = strip_id_prefixes(raw, id);
+                if !cleaned.is_empty() {
+                    return truncate_title(&cleaned);
+                }
+                if !raw.is_empty() {
+                    return truncate_title(raw);
+                }
             }
         }
     }
+
+    let mut in_fence = false;
+    let mut saw_any_content = false;
+    let mut saw_any_heading = false;
+    let mut first_non_generic_h1: Option<String> = None;
+    let mut leading_non_generic_heading: Option<String> = None;
+    let mut opening_line: Option<String> = None;
+    let mut preferred_section_line: Option<String> = None;
+    let mut any_non_scope_line: Option<String> = None;
+    let mut any_body_line: Option<String> = None;
+    let mut in_preferred_section = false;
+    let mut in_scope_section = false;
+
     for line in task.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with('#') {
-            let text = trimmed.trim_start_matches('#').trim();
-            if !text.is_empty() {
-                return text.chars().take(120).collect();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() {
+            continue;
+        }
+
+        if let Some((level, heading)) = parse_heading(trimmed) {
+            let is_first = !saw_any_content;
+            saw_any_content = true;
+            saw_any_heading = true;
+            if !is_generic_task_heading(heading, id) {
+                let cleaned = strip_id_prefixes(heading, id);
+                if !cleaned.is_empty() {
+                    let candidate = truncate_title(&cleaned);
+                    if is_first && leading_non_generic_heading.is_none() {
+                        leading_non_generic_heading = Some(candidate.clone());
+                    }
+                    if level == 1 && first_non_generic_h1.is_none() {
+                        first_non_generic_h1 = Some(candidate);
+                    }
+                }
+            }
+            in_preferred_section = is_preferred_summary_section(heading, id);
+            in_scope_section = is_scope_section(heading, id);
+            continue;
+        }
+
+        if let Some(candidate) = clean_body_line(trimmed, id) {
+            saw_any_content = true;
+            if !saw_any_heading && opening_line.is_none() {
+                opening_line = Some(candidate.clone());
+            }
+            if in_preferred_section && preferred_section_line.is_none() {
+                preferred_section_line = Some(candidate.clone());
+            }
+            if !in_scope_section && any_non_scope_line.is_none() {
+                any_non_scope_line = Some(candidate.clone());
+            }
+            if any_body_line.is_none() {
+                any_body_line = Some(candidate);
             }
         }
     }
+
+    if let Some(t) = leading_non_generic_heading
+        .or(first_non_generic_h1)
+        .or(opening_line)
+        .or(preferred_section_line)
+        .or(any_non_scope_line)
+        .or(any_body_line)
+    {
+        return t;
+    }
+
     for line in task.lines() {
-        let trimmed = line.trim_start_matches(['#', ' ']).trim_end();
+        let trimmed = line.trim_start_matches(['#', ' ']).trim();
         if !trimmed.is_empty() {
-            return trimmed.chars().take(120).collect();
+            let cleaned = strip_id_prefixes(trimmed, id);
+            return truncate_title(if cleaned.is_empty() {
+                trimmed
+            } else {
+                &cleaned
+            });
         }
     }
     String::new()
 }
 
-fn job_title(task: &str, id: &str) -> String {
-    let title = extract_title(task);
-    if id.is_empty() {
-        return title;
+#[cfg(test)]
+fn extract_title(text: &str) -> String {
+    extract_task_title(text, "")
+}
+
+#[cfg(test)]
+fn job_title(text: &str, job_id: &str) -> String {
+    extract_task_title(text, job_id)
+}
+
+/// Resolve a deterministic, human-readable title for a run or job using:
+/// 1. Primary commit subject for code runs with commits;
+/// 2. First non-generic H1 heading from `.wt/<id>.report.md` for research runs;
+/// 3. Substantive `plan_task` summary if present, else cleaned task text skipping generic headings.
+pub fn resolve_run_title(
+    id: &str,
+    research: bool,
+    commits: &[CommitRecord],
+    report_md: Option<&str>,
+    plan_task: Option<&str>,
+    task: &str,
+) -> String {
+    if !research && !commits.is_empty() {
+        if let Some(subject) = primary_commit_title(commits) {
+            return subject;
+        }
     }
-    let p_colon = format!("Task {id}:");
-    let p_space = format!("Task {id} ");
-    let rest = if let Some(after) = title.strip_prefix(&p_colon) {
-        after.trim()
-    } else if let Some(after) = title.strip_prefix(&p_space) {
-        after.trim()
-    } else {
-        return title;
-    };
-    if rest.is_empty() {
-        title
-    } else {
-        rest.chars().take(120).collect()
+
+    if research {
+        if let Some(md) = report_md {
+            if let Some(h1) = extract_report_h1_title(md, id) {
+                return h1;
+            }
+        }
     }
+
+    if let Some(pt) = plan_task {
+        if let Some(summary) = plan_task_summary(pt, id) {
+            return summary;
+        }
+    }
+
+    extract_task_title(task, id)
+}
+
+type DiffstatCacheKey = (PathBuf, String);
+type DiffstatValue = Option<(u64, u64)>;
+
+static DIFFSTAT_CACHE: OnceLock<Mutex<HashMap<DiffstatCacheKey, DiffstatValue>>> = OnceLock::new();
+static GIT_DIFFSTAT_SUBPROCESS_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[doc(hidden)]
+pub fn diffstat_subprocess_count() -> u64 {
+    GIT_DIFFSTAT_SUBPROCESS_COUNT.load(Ordering::Relaxed)
+}
+
+fn parse_numstat(output: &str) -> (u64, u64) {
+    let mut insertions: u64 = 0;
+    let mut deletions: u64 = 0;
+    for line in output.lines() {
+        let mut parts = line.split('\t');
+        let (Some(ins_s), Some(del_s), Some(_)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if let Ok(n) = ins_s.trim().parse::<u64>() {
+            insertions = insertions.saturating_add(n);
+        }
+        if let Ok(n) = del_s.trim().parse::<u64>() {
+            deletions = deletions.saturating_add(n);
+        }
+    }
+    (insertions, deletions)
+}
+
+fn run_git_numstat(repo_root: &Path, args: &[&str]) -> Option<(u64, u64)> {
+    GIT_DIFFSTAT_SUBPROCESS_COUNT.fetch_add(1, Ordering::Relaxed);
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(args)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Some(parse_numstat(&text))
+}
+
+fn compute_git_diffstat_uncached(
+    repo_root: &Path,
+    base_sha: Option<&str>,
+    commits: &[CommitRecord],
+) -> Option<(u64, u64)> {
+    if commits.is_empty() || git_common_dir(repo_root).is_none() {
+        return None;
+    }
+    let tip = commits.last()?.sha.trim();
+    let first = commits.first()?.sha.trim();
+    if tip.is_empty() || first.is_empty() {
+        return None;
+    }
+    if let Some(base) = base_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        let range = format!("{base}..{tip}");
+        if let Some(stat) = run_git_numstat(repo_root, &["diff", "--numstat", &range]) {
+            return Some(stat);
+        }
+    }
+    if commits.len() == 1 {
+        return run_git_numstat(repo_root, &["show", "--numstat", "--format=", tip]);
+    }
+    let range = format!("{first}^..{tip}");
+    run_git_numstat(repo_root, &["diff", "--numstat", &range]).or_else(|| {
+        run_git_numstat(
+            repo_root,
+            &[
+                "diff",
+                "--numstat",
+                &format!("4b825dc642cb6eb9a060e54bf8d69288fbee4904..{tip}"),
+            ],
+        )
+    })
+}
+
+pub(crate) fn cached_git_diffstat(
+    repo_root: &Path,
+    base_sha: Option<&str>,
+    commits: &[CommitRecord],
+) -> Option<(u64, u64)> {
+    let tip = commits.last()?.sha.trim();
+    if tip.is_empty() {
+        return None;
+    }
+    let cache = DIFFSTAT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (repo_root.to_path_buf(), tip.to_string());
+    if let Ok(guard) = cache.lock() {
+        if let Some(&cached) = guard.get(&key) {
+            return cached;
+        }
+    }
+    let computed = compute_git_diffstat_uncached(repo_root, base_sha, commits);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, computed);
+    }
+    computed
 }
 
 fn extract_plan(task: &str) -> Option<String> {
@@ -705,6 +1310,7 @@ struct RawJob {
     start_plan: Option<String>,
     start_plan_task: Option<String>,
     request: Option<String>,
+    base_sha: Option<String>,
     file_tags: Vec<String>,
     log_path: PathBuf,
     report_path: PathBuf,
@@ -714,6 +1320,11 @@ struct RawJob {
     commits: Vec<CommitRecord>,
     changed_files: Vec<String>,
     summary_final_msg: Option<String>,
+    summary_model: Option<String>,
+    summary_gate_attempts: Option<u64>,
+    summary_insertions: Option<u64>,
+    summary_deletions: Option<u64>,
+    research_report: Option<String>,
     is_runs_dir: bool,
     problems: Vec<String>,
     problem_mtime: Option<u64>,
@@ -857,6 +1468,19 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
                         .and_then(|v| v["request"].as_str())
                         .map(|s| s.to_string())
                         .filter(|s| !s.is_empty());
+                    let base_sha = start_val
+                        .as_ref()
+                        .and_then(|v| {
+                            v.get("base_sha")
+                                .and_then(|b| b.as_str())
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    v.get("base")
+                                        .and_then(|b| b.as_str())
+                                        .filter(|s| !s.is_empty())
+                                })
+                        })
+                        .map(|s| s.to_string());
                     let task_file = start_val
                         .as_ref()
                         .and_then(|v| v["task_file"].as_str())
@@ -892,6 +1516,10 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
                     let mut commits = Vec::new();
                     let mut changed_files = Vec::new();
                     let mut summary_final_msg = None;
+                    let mut summary_model = None;
+                    let mut summary_gate_attempts = None;
+                    let mut summary_insertions = None;
+                    let mut summary_deletions = None;
                     let mut worktree = None;
                     if let OptionalFile::Ok(val) =
                         read_optional_json::<serde_json::Value>(&summary_path, &mut problems)
@@ -916,8 +1544,23 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
                             }
                         }
                         summary_final_msg = val["final_message"].as_str().map(|s| s.to_string());
+                        summary_model = val
+                            .get("model")
+                            .or_else(|| val.get("model_id"))
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string());
+                        summary_gate_attempts = val.get("gate_attempts").and_then(|v| v.as_u64());
+                        summary_insertions = val.get("insertions").and_then(|v| v.as_u64());
+                        summary_deletions = val.get("deletions").and_then(|v| v.as_u64());
                         worktree = val["worktree"].as_str().map(|s| s.to_string());
                     }
+
+                    let research_report = if research {
+                        std::fs::read_to_string(wt_dir.join(format!("{id}.report.md"))).ok()
+                    } else {
+                        None
+                    };
 
                     raw_jobs.push(RawJob {
                         id: id.clone(),
@@ -931,6 +1574,7 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
                         start_plan,
                         start_plan_task,
                         request,
+                        base_sha,
                         file_tags,
                         log_path,
                         report_path,
@@ -940,6 +1584,11 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
                         commits,
                         changed_files,
                         summary_final_msg,
+                        summary_model,
+                        summary_gate_attempts,
+                        summary_insertions,
+                        summary_deletions,
+                        research_report,
                         is_runs_dir: false,
                         problems,
                         problem_mtime: start_mtime,
@@ -1094,6 +1743,7 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
                                     start_plan: None,
                                     start_plan_task: None,
                                     request: None,
+                                    base_sha: None,
                                     file_tags: Vec::new(),
                                     log_path,
                                     report_path,
@@ -1103,6 +1753,11 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
                                     commits: Vec::new(),
                                     changed_files: Vec::new(),
                                     summary_final_msg: None,
+                                    summary_model: None,
+                                    summary_gate_attempts: None,
+                                    summary_insertions: None,
+                                    summary_deletions: None,
+                                    research_report: None,
                                     is_runs_dir: true,
                                     problems,
                                     problem_mtime: log_mtime,
@@ -1120,7 +1775,6 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
         std::collections::HashMap::new();
 
     for raw in raw_jobs {
-        let title = job_title(&raw.task, &raw.id);
         let plan = extract_plan(&raw.task);
         let prompt_task_title = extract_prompt_task_title(&raw.task);
         let plan_file = raw.start_plan.clone().or_else(|| plan.clone());
@@ -1129,6 +1783,14 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
                 .clone()
                 .or_else(|| extract_first_task_id(&raw.task))
         });
+        let title = resolve_run_title(
+            &raw.id,
+            raw.research,
+            &raw.commits,
+            raw.research_report.as_deref(),
+            plan_task.as_deref(),
+            &raw.task,
+        );
 
         let task_content = if let (Some(ref p_str), Some(ref t_title)) = (&plan, &prompt_task_title)
         {
@@ -1236,7 +1898,11 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
                 let turns = read_required_u64(&report, "turns", &raw.report_path, &mut problems);
                 let gate_attempts =
                     read_required_u64(&report, "gate_attempts", &raw.report_path, &mut problems);
-                let model = report["model_id"].as_str().map(|s| s.to_string());
+                let model = report["model_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .or_else(|| raw.summary_model.clone());
 
                 let gate_failures = match report.get("gate_failures") {
                     None | Some(serde_json::Value::Null) => Vec::new(),
@@ -1327,9 +1993,9 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
                     false,
                     None,
                     log_info.turns,
-                    log_info.gate_attempts,
+                    raw.summary_gate_attempts.unwrap_or(log_info.gate_attempts),
                     Vec::new(),
-                    None,
+                    raw.summary_model.clone(),
                     finished_at,
                     elapsed_s,
                     now_str,
@@ -1353,9 +2019,9 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
                 };
                 let cost = None;
                 let turns = log_info.turns;
-                let gate_attempts = log_info.gate_attempts;
+                let gate_attempts = raw.summary_gate_attempts.unwrap_or(log_info.gate_attempts);
                 let gate_failures = Vec::new();
-                let model = None;
+                let model = raw.summary_model.clone();
                 let finished_at = None;
                 let elapsed_s = if status == "running" {
                     raw.started_at.map(|s| now.saturating_sub(s))
@@ -1399,6 +2065,22 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
 
         let task_truncated: String = task_content.chars().take(2000).collect();
         let worktree_exists = raw.worktree.as_deref().map(|wt| Path::new(wt).is_dir());
+        let computed_diffstat = if status != "running"
+            && !raw.commits.is_empty()
+            && (raw.summary_insertions.is_none() || raw.summary_deletions.is_none())
+        {
+            raw.root
+                .as_deref()
+                .and_then(|root| cached_git_diffstat(root, raw.base_sha.as_deref(), &raw.commits))
+        } else {
+            None
+        };
+        let insertions = raw
+            .summary_insertions
+            .or_else(|| computed_diffstat.map(|(ins, _)| ins));
+        let deletions = raw
+            .summary_deletions
+            .or_else(|| computed_diffstat.map(|(_, del)| del));
 
         jobs.push(Job {
             key: format!("{}/{}", raw.repo, raw.id),
@@ -1424,6 +2106,8 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
             log: raw.log_path.display().to_string(),
             commits: raw.commits,
             changed_files: raw.changed_files,
+            insertions,
+            deletions,
             tags,
             verdict,
             problems,
