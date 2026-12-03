@@ -1,7 +1,9 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use blyte_agent::approval::{Approval, Approver};
 use blyte_agent::redact::Redactor;
@@ -105,8 +107,10 @@ pub struct McpServerSnapshot {
 struct ManagedServer {
     configured: ConfiguredServer,
     status: ServerStatus,
-    client: Option<Arc<Mutex<McpClient>>>,
+    client: Option<Arc<McpClient>>,
     tools: Vec<McpToolInfo>,
+    tool_bytes: usize,
+    tool_specs: Vec<ToolSpec>,
     last_www_authenticate: Option<String>,
     auth_in_progress: bool,
     generation: u64,
@@ -120,10 +124,31 @@ impl ManagedServer {
             status,
             client: None,
             tools: Vec::new(),
+            tool_bytes: 0,
+            tool_specs: Vec::new(),
             last_www_authenticate: None,
             auth_in_progress: false,
             generation: 0,
         }
+    }
+
+    fn set_tools(&mut self, tools: Vec<McpToolInfo>) {
+        let mut total_bytes = 0usize;
+        let mut specs = Vec::with_capacity(tools.len());
+        for tool in &tools {
+            total_bytes += tool.description.as_deref().map_or(0, str::len);
+            total_bytes += serde_json::to_vec(&tool.input_schema).map_or(0, |v| v.len());
+            specs.push(build_mcp_tool_spec(tool));
+        }
+        self.tools = tools;
+        self.tool_bytes = total_bytes;
+        self.tool_specs = specs;
+    }
+
+    fn clear_tools(&mut self) {
+        self.tools.clear();
+        self.tool_bytes = 0;
+        self.tool_specs.clear();
     }
 
     fn is_live_connected(&self) -> bool {
@@ -133,9 +158,9 @@ impl ManagedServer {
             && self.client.is_some()
     }
 
-    fn clear_connection(&mut self, status: ServerStatus) -> Option<Arc<Mutex<McpClient>>> {
+    fn clear_connection(&mut self, status: ServerStatus) -> Option<Arc<McpClient>> {
         let old = self.client.take();
-        self.tools.clear();
+        self.clear_tools();
         self.status = status;
         old
     }
@@ -188,9 +213,14 @@ fn initial_status(configured: &ConfiguredServer) -> ServerStatus {
 struct ManagerState {
     servers: BTreeMap<String, ManagedServer>,
     loaded_tools: Vec<String>,
+    cached_tool_specs: Option<Vec<ToolSpec>>,
 }
 
 impl ManagerState {
+    fn invalidate_tool_specs(&mut self) {
+        self.cached_tool_specs = None;
+    }
+
     fn live_tool_stats(&self) -> (usize, usize) {
         let mut count = 0usize;
         let mut bytes = 0usize;
@@ -198,11 +228,8 @@ impl ManagerState {
             if !srv.is_live_connected() {
                 continue;
             }
-            for tool in &srv.tools {
-                count += 1;
-                bytes += tool.description.as_deref().map_or(0, str::len);
-                bytes += serde_json::to_vec(&tool.input_schema).map_or(0, |v| v.len());
-            }
+            count += srv.tools.len();
+            bytes += srv.tool_bytes;
         }
         (count, bytes)
     }
@@ -221,6 +248,7 @@ impl ManagerState {
             .collect();
         self.loaded_tools
             .retain(|name| live.contains(name.as_str()));
+        self.invalidate_tool_specs();
     }
 
     fn activate_loaded_tool(&mut self, exposed_name: &str) {
@@ -230,7 +258,264 @@ impl ManagerState {
         while self.loaded_tools.len() > MAX_LOADED_DEFERRED_TOOLS {
             self.loaded_tools.remove(0);
         }
+        self.invalidate_tool_specs();
     }
+
+    fn compute_tool_specs(&self) -> Vec<ToolSpec> {
+        let (count, bytes) = self.live_tool_stats();
+        if count == 0 {
+            return Vec::new();
+        }
+        let deferred =
+            count > DEFERRED_TOOL_COUNT_THRESHOLD || bytes > DEFERRED_SCHEMA_BYTES_THRESHOLD;
+        if !deferred {
+            let mut specs = Vec::with_capacity(count);
+            for srv in self.servers.values() {
+                if !srv.is_live_connected() {
+                    continue;
+                }
+                specs.extend(srv.tool_specs.iter().cloned());
+            }
+            specs.sort_by(|a, b| a.name.cmp(&b.name));
+            return specs;
+        }
+
+        let mut specs = Vec::with_capacity(1 + self.loaded_tools.len());
+        specs.push(build_load_tools_spec(self));
+
+        let loaded: HashSet<&str> = self.loaded_tools.iter().map(String::as_str).collect();
+        let mut loaded_specs = Vec::with_capacity(self.loaded_tools.len());
+        for srv in self.servers.values() {
+            if !srv.is_live_connected() {
+                continue;
+            }
+            for (tool, spec) in srv.tools.iter().zip(srv.tool_specs.iter()) {
+                if loaded.contains(tool.exposed_name.as_str()) {
+                    loaded_specs.push(spec.clone());
+                }
+            }
+        }
+        loaded_specs.sort_by(|a, b| a.name.cmp(&b.name));
+        specs.extend(loaded_specs);
+        specs
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FileFingerprint {
+    Missing,
+    BrokenSymlink,
+    Present {
+        modified: Option<SystemTime>,
+        len: u64,
+        is_file: bool,
+        #[cfg(unix)]
+        ctime: i64,
+        #[cfg(unix)]
+        ctime_nsec: i64,
+        #[cfg(unix)]
+        ino: u64,
+        #[cfg(unix)]
+        mode: u32,
+    },
+    Error(std::io::ErrorKind),
+}
+
+fn fingerprint_path(path: &Path) -> FileFingerprint {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                FileFingerprint::Present {
+                    modified: meta.modified().ok(),
+                    len: meta.len(),
+                    is_file: meta.is_file(),
+                    ctime: meta.ctime(),
+                    ctime_nsec: meta.ctime_nsec(),
+                    ino: meta.ino(),
+                    mode: meta.mode(),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                FileFingerprint::Present {
+                    modified: meta.modified().ok(),
+                    len: meta.len(),
+                    is_file: meta.is_file(),
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::symlink_metadata(path).is_ok() {
+                FileFingerprint::BrokenSymlink
+            } else {
+                FileFingerprint::Missing
+            }
+        }
+        Err(e) => FileFingerprint::Error(e.kind()),
+    }
+}
+
+fn default_mcp_config_dir() -> Option<PathBuf> {
+    if let Some(x) = std::env::var_os("XDG_CONFIG_HOME").filter(|x| !x.is_empty()) {
+        return Some(PathBuf::from(x).join("blyte"));
+    }
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".config/blyte"))
+}
+
+fn find_git_marker(root: &Path) -> Option<(PathBuf, FileFingerprint)> {
+    let mut dir = root;
+    loop {
+        let dot_git = dir.join(".git");
+        if std::fs::symlink_metadata(&dot_git).is_ok() {
+            let fp = fingerprint_path(&dot_git);
+            return Some((dot_git, fp));
+        }
+        match dir.parent() {
+            Some(p) if p != dir => dir = p,
+            _ => return None,
+        }
+    }
+}
+
+fn resolve_main_checkout_for_cache(
+    root: &Path,
+    git_dir_env: &Option<OsString>,
+    git_marker: &Option<(PathBuf, FileFingerprint)>,
+) -> Option<PathBuf> {
+    if git_dir_env.is_none() {
+        let (dot_git, fp) = git_marker.as_ref()?;
+        if let FileFingerprint::Present { is_file: false, .. } = fp {
+            let repo_root = dot_git.parent()?;
+            return (repo_root != root).then(|| repo_root.to_path_buf());
+        }
+    }
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .current_dir(root)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let common = PathBuf::from(trimmed);
+    let main_root = common.parent()?.to_path_buf();
+    (main_root != root).then_some(main_root)
+}
+
+struct CombinedRedactor {
+    root_redactor: Redactor,
+    mcp_redactor: Option<Redactor>,
+}
+
+impl CombinedRedactor {
+    fn apply(&self, text: &str) -> String {
+        let redacted = self.root_redactor.apply(text);
+        match &self.mcp_redactor {
+            Some(mcp) => mcp.apply(&redacted),
+            None => redacted,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RedactorCacheKey {
+    root: PathBuf,
+    config_generation: u64,
+    env_file_path: Option<PathBuf>,
+    env_file_fp: FileFingerprint,
+    auth_store_fp: FileFingerprint,
+    default_config_dir: Option<PathBuf>,
+    default_env_fp: FileFingerprint,
+    default_mcp_json_fp: FileFingerprint,
+    default_auth_store_fp: FileFingerprint,
+    repo_env_fp: FileFingerprint,
+    repo_mcp_json_fp: FileFingerprint,
+    git_dir_env: Option<OsString>,
+    git_marker: Option<(PathBuf, FileFingerprint)>,
+    main_checkout_fps: Option<(PathBuf, FileFingerprint, FileFingerprint)>,
+}
+
+struct CachedRedactorEntry {
+    key: RedactorCacheKey,
+    main_checkout: Option<PathBuf>,
+    redactor: Arc<CombinedRedactor>,
+}
+
+struct CachedAuthPairs {
+    fingerprint: FileFingerprint,
+    pairs: Vec<(String, String)>,
+}
+
+#[derive(Default)]
+struct RedactorCache {
+    entries: HashMap<PathBuf, CachedRedactorEntry>,
+    auth_pairs: Option<CachedAuthPairs>,
+    #[cfg(test)]
+    build_count: u64,
+}
+
+const MAX_CACHED_REDACTOR_ROOTS: usize = 16;
+
+struct ServerSecretTemplate {
+    name: String,
+    headers: Vec<(String, String)>,
+    env: Vec<(String, String)>,
+    oauth_client_secret: Option<String>,
+}
+
+fn expand_secret_templates(
+    templates: &[ServerSecretTemplate],
+    lookup: Option<&EnvLookup>,
+) -> Vec<(String, String)> {
+    let mut extra_pairs = Vec::new();
+    for tpl in templates {
+        for (k, v) in &tpl.headers {
+            if !v.is_empty() {
+                extra_pairs.push((format!("MCP_HEADER_{}_{k}", tpl.name), v.clone()));
+            }
+            if let Some(env_lookup) = lookup {
+                if let Ok(expanded) = crate::mcp::config::expand_env_vars(v, env_lookup) {
+                    if !expanded.is_empty() {
+                        extra_pairs.push((format!("MCP_HEADER_EXP_{}_{k}", tpl.name), expanded));
+                    }
+                }
+            }
+        }
+        for (k, v) in &tpl.env {
+            if !v.is_empty() {
+                extra_pairs.push((format!("MCP_ENV_{}_{k}", tpl.name), v.clone()));
+            }
+            if let Some(env_lookup) = lookup {
+                if let Ok(expanded) = crate::mcp::config::expand_env_vars(v, env_lookup) {
+                    if !expanded.is_empty() {
+                        extra_pairs.push((format!("MCP_ENV_EXP_{}_{k}", tpl.name), expanded));
+                    }
+                }
+            }
+        }
+        if let Some(secret) = tpl.oauth_client_secret.as_deref() {
+            if !secret.is_empty() && !secret.contains("${") {
+                extra_pairs.push((format!("MCP_OAUTH_SECRET_{}", tpl.name), secret.to_string()));
+            }
+            if let Some(env_lookup) = lookup {
+                if let Ok(expanded) = crate::mcp::config::expand_env_vars(secret, env_lookup) {
+                    if !expanded.is_empty() {
+                        extra_pairs.push((format!("MCP_OAUTH_SECRET_EXP_{}", tpl.name), expanded));
+                    }
+                }
+            }
+        }
+    }
+    extra_pairs
 }
 
 pub struct McpManager {
@@ -241,6 +526,8 @@ pub struct McpManager {
     env_lookup: Option<EnvLookup>,
     http_timeout: Duration,
     callback_timeout: Duration,
+    config_generation: AtomicU64,
+    redactor_cache: Mutex<RedactorCache>,
     state: Mutex<ManagerState>,
 }
 
@@ -269,9 +556,12 @@ impl McpManager {
             env_lookup: None,
             http_timeout: DEFAULT_OAUTH_HTTP_TIMEOUT,
             callback_timeout: DEFAULT_CALLBACK_TIMEOUT,
+            config_generation: AtomicU64::new(0),
+            redactor_cache: Mutex::new(RedactorCache::default()),
             state: Mutex::new(ManagerState {
                 servers,
                 loaded_tools: Vec::new(),
+                cached_tool_specs: None,
             }),
         })
     }
@@ -297,9 +587,12 @@ impl McpManager {
             env_lookup: None,
             http_timeout: DEFAULT_OAUTH_HTTP_TIMEOUT,
             callback_timeout: DEFAULT_CALLBACK_TIMEOUT,
+            config_generation: AtomicU64::new(0),
+            redactor_cache: Mutex::new(RedactorCache::default()),
             state: Mutex::new(ManagerState {
                 servers: BTreeMap::new(),
                 loaded_tools: Vec::new(),
+                cached_tool_specs: None,
             }),
         }
     }
@@ -327,71 +620,236 @@ impl McpManager {
         &self.trust_store_path
     }
 
-    fn configured_secret_pairs(&self) -> Vec<(String, String)> {
-        let mut extra_pairs = Vec::new();
-        if let Ok(guard) = self.state.lock() {
-            let lookup = self.resolve_env_lookup().ok();
-            for (name, srv) in &guard.servers {
-                for (k, v) in &srv.configured.config.headers {
-                    if !v.is_empty() {
-                        extra_pairs.push((format!("MCP_HEADER_{name}_{k}"), v.clone()));
-                    }
-                    if let Some(ref env_lookup) = lookup {
-                        if let Ok(expanded) = crate::mcp::config::expand_env_vars(v, env_lookup) {
-                            if !expanded.is_empty() {
-                                extra_pairs.push((format!("MCP_HEADER_EXP_{name}_{k}"), expanded));
-                            }
-                        }
-                    }
+    fn bump_config_generation(&self) {
+        self.config_generation.fetch_add(1, Ordering::Release);
+    }
+
+    fn build_redactor_cache_key(
+        &self,
+        root: &Path,
+        config_generation: u64,
+        main_checkout: Option<PathBuf>,
+        git_dir_env: Option<OsString>,
+        git_marker: Option<(PathBuf, FileFingerprint)>,
+    ) -> RedactorCacheKey {
+        let env_file_path = if self.env_lookup.is_some() {
+            None
+        } else {
+            crate::env_file::default_path()
+        };
+        let env_file_fp = env_file_path
+            .as_deref()
+            .map(fingerprint_path)
+            .unwrap_or(FileFingerprint::Missing);
+        let auth_store_fp = fingerprint_path(&self.auth_store_path);
+        let default_config_dir = default_mcp_config_dir();
+        let (default_env_fp, default_mcp_json_fp, default_auth_store_fp) =
+            match default_config_dir.as_deref() {
+                Some(dir) => (
+                    fingerprint_path(&dir.join("env")),
+                    fingerprint_path(&dir.join("mcp.json")),
+                    fingerprint_path(&dir.join("mcp-auth.json")),
+                ),
+                None => (
+                    FileFingerprint::Missing,
+                    FileFingerprint::Missing,
+                    FileFingerprint::Missing,
+                ),
+            };
+        let repo_env_fp = fingerprint_path(&root.join(".env"));
+        let repo_mcp_json_fp = fingerprint_path(&root.join(".mcp.json"));
+        let main_checkout_fps = main_checkout.map(|main_root| {
+            let main_env_fp = fingerprint_path(&main_root.join(".env"));
+            let main_mcp_fp = fingerprint_path(&main_root.join(".mcp.json"));
+            (main_root, main_env_fp, main_mcp_fp)
+        });
+        RedactorCacheKey {
+            root: root.to_path_buf(),
+            config_generation,
+            env_file_path,
+            env_file_fp,
+            auth_store_fp,
+            default_config_dir,
+            default_env_fp,
+            default_mcp_json_fp,
+            default_auth_store_fp,
+            repo_env_fp,
+            repo_mcp_json_fp,
+            git_dir_env,
+            git_marker,
+            main_checkout_fps,
+        }
+    }
+
+    fn snapshot_secret_templates(&self) -> (u64, Vec<ServerSecretTemplate>) {
+        let Ok(guard) = self.state.lock() else {
+            return (self.config_generation.load(Ordering::Acquire), Vec::new());
+        };
+        let gen = self.config_generation.load(Ordering::Acquire);
+        let mut templates = Vec::with_capacity(guard.servers.len());
+        for (name, srv) in &guard.servers {
+            let headers = srv
+                .configured
+                .config
+                .headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let env = srv
+                .configured
+                .config
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let oauth_client_secret = srv
+                .configured
+                .config
+                .oauth
+                .as_ref()
+                .and_then(|o| o.client_secret.clone());
+            templates.push(ServerSecretTemplate {
+                name: name.clone(),
+                headers,
+                env,
+                oauth_client_secret,
+            });
+        }
+        (gen, templates)
+    }
+
+    fn cached_auth_store_pairs(&self, auth_store_fp: &FileFingerprint) -> Vec<(String, String)> {
+        if let Ok(cache) = self.redactor_cache.lock() {
+            if let Some(cached) = cache.auth_pairs.as_ref() {
+                if &cached.fingerprint == auth_store_fp {
+                    return cached.pairs.clone();
                 }
-                for (k, v) in &srv.configured.config.env {
-                    if !v.is_empty() {
-                        extra_pairs.push((format!("MCP_ENV_{name}_{k}"), v.clone()));
-                    }
-                    if let Some(ref env_lookup) = lookup {
-                        if let Ok(expanded) = crate::mcp::config::expand_env_vars(v, env_lookup) {
-                            if !expanded.is_empty() {
-                                extra_pairs.push((format!("MCP_ENV_EXP_{name}_{k}"), expanded));
-                            }
-                        }
-                    }
-                }
-                if let Some(secret) = srv
-                    .configured
-                    .config
-                    .oauth
-                    .as_ref()
-                    .and_then(|o| o.client_secret.as_deref())
-                {
-                    if !secret.is_empty() && !secret.contains("${") {
-                        extra_pairs.push((format!("MCP_OAUTH_SECRET_{name}"), secret.to_string()));
-                    }
-                    if let Some(ref env_lookup) = lookup {
-                        if let Ok(expanded) =
-                            crate::mcp::config::expand_env_vars(secret, env_lookup)
-                        {
-                            if !expanded.is_empty() {
-                                extra_pairs
-                                    .push((format!("MCP_OAUTH_SECRET_EXP_{name}"), expanded));
-                            }
-                        }
+            }
+        }
+        let pairs = match McpAuthStore::load(&self.auth_store_path) {
+            Ok(store) => store.secret_pairs(),
+            Err(_) => Vec::new(),
+        };
+        if let Ok(mut cache) = self.redactor_cache.lock() {
+            cache.auth_pairs = Some(CachedAuthPairs {
+                fingerprint: auth_store_fp.clone(),
+                pairs: pairs.clone(),
+            });
+        }
+        pairs
+    }
+
+    fn combined_redactor(&self, root: &Path) -> Result<Arc<CombinedRedactor>, String> {
+        let config_gen = self.config_generation.load(Ordering::Acquire);
+        let git_dir_env = std::env::var_os("GIT_DIR");
+        let git_marker = find_git_marker(root);
+
+        let existing_main_checkout = self
+            .redactor_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.entries.get(root).map(|e| e.main_checkout.clone()));
+
+        if let Some(known_main_checkout) = existing_main_checkout {
+            let probe_key = self.build_redactor_cache_key(
+                root,
+                config_gen,
+                known_main_checkout,
+                git_dir_env.clone(),
+                git_marker.clone(),
+            );
+            if let Ok(cache) = self.redactor_cache.lock() {
+                if let Some(entry) = cache.entries.get(root) {
+                    if entry.key == probe_key {
+                        return Ok(Arc::clone(&entry.redactor));
                     }
                 }
             }
         }
-        extra_pairs
+
+        let main_checkout = resolve_main_checkout_for_cache(root, &git_dir_env, &git_marker);
+        let (snapshot_gen, templates) = self.snapshot_secret_templates();
+        let build_key = self.build_redactor_cache_key(
+            root,
+            snapshot_gen,
+            main_checkout.clone(),
+            git_dir_env,
+            git_marker,
+        );
+
+        let lookup = self.resolve_env_lookup().ok();
+        let mut mcp_pairs = self.cached_auth_store_pairs(&build_key.auth_store_fp);
+        mcp_pairs.extend(expand_secret_templates(&templates, lookup.as_ref()));
+
+        let root_redactor = Redactor::for_root(root)
+            .map_err(|e| format!("failed to initialize secret redactor: {e}"))?;
+        let mcp_redactor = if mcp_pairs.is_empty() {
+            None
+        } else {
+            Some(Redactor::from_pairs(mcp_pairs))
+        };
+        let combined = Arc::new(CombinedRedactor {
+            root_redactor,
+            mcp_redactor,
+        });
+
+        if let Ok(mut cache) = self.redactor_cache.lock() {
+            if !cache.entries.contains_key(root) && cache.entries.len() >= MAX_CACHED_REDACTOR_ROOTS
+            {
+                cache.entries.clear();
+            }
+            cache.entries.insert(
+                root.to_path_buf(),
+                CachedRedactorEntry {
+                    key: build_key,
+                    main_checkout,
+                    redactor: Arc::clone(&combined),
+                },
+            );
+            #[cfg(test)]
+            {
+                cache.build_count += 1;
+            }
+        }
+
+        Ok(combined)
     }
 
     pub fn redact_text(&self, text: &str, root: &Path) -> String {
-        let mut redacted = match apply_all_redactors(text, root, &self.auth_store_path) {
-            Ok(redacted) => redacted,
-            Err(e) => return format!("[redacted: {e}]"),
-        };
-        let extra_pairs = self.configured_secret_pairs();
-        if !extra_pairs.is_empty() {
-            redacted = Redactor::from_pairs(extra_pairs).apply(&redacted);
+        match self.combined_redactor(root) {
+            Ok(redactor) => redactor.apply(text),
+            Err(e) => format!("[redacted: {e}]"),
         }
-        redacted
+    }
+
+    fn redact_outcome_cached(&self, mut outcome: ToolOutcome, root: &Path) -> ToolOutcome {
+        match self.combined_redactor(root) {
+            Ok(redactor) => {
+                outcome.content = redactor.apply(&outcome.content);
+                outcome
+            }
+            Err(e) => ToolOutcome::err(e),
+        }
+    }
+
+    fn format_args_for_approval_cached<T: Serialize + ?Sized>(
+        &self,
+        args: &T,
+        root: &Path,
+    ) -> Result<String, String> {
+        let compact = serde_json::to_string(args)
+            .map_err(|e| format!("failed to serialize MCP tool arguments for approval: {e}"))?;
+        let redactor = self.combined_redactor(root)?;
+        let redacted = redactor.apply(&compact);
+        if redacted.chars().count() <= APPROVAL_ARGS_DISPLAY_MAX_CHARS {
+            Ok(redacted)
+        } else {
+            let truncated: String = redacted
+                .chars()
+                .take(APPROVAL_ARGS_DISPLAY_MAX_CHARS)
+                .collect();
+            Ok(format!("{truncated}..."))
+        }
     }
 
     pub fn connect_all_in_background(self: &Arc<Self>) {
@@ -422,9 +880,23 @@ impl McpManager {
                 .map(|s| s.configured.name.clone())
                 .collect()
         };
-        for name in names {
-            let _ = self.connect_server(&name);
+        self.connect_servers_parallel(&names);
+    }
+
+    fn connect_servers_parallel(&self, names: &[String]) {
+        if names.len() <= 1 {
+            for name in names {
+                let _ = self.connect_server(name);
+            }
+            return;
         }
+        std::thread::scope(|scope| {
+            for name in names {
+                scope.spawn(move || {
+                    let _ = self.connect_server(name);
+                });
+            }
+        });
     }
 
     pub fn list_servers(&self) -> Vec<McpServerSnapshot> {
@@ -453,7 +925,7 @@ impl McpManager {
     }
 
     pub fn connect_server(&self, name: &str) -> Result<McpServerSnapshot, String> {
-        let (configured, generation) = {
+        let early = {
             let mut guard = self.lock_state()?;
             let Some(srv) = guard.servers.get_mut(name) else {
                 return Err(format!("MCP server '{name}' not found"));
@@ -461,61 +933,70 @@ impl McpManager {
             if !srv.configured.enabled {
                 srv.generation = srv.generation.wrapping_add(1);
                 srv.auth_in_progress = false;
-                srv.client = None;
-                srv.tools.clear();
-                srv.status = ServerStatus::Disabled;
+                let old = srv.clear_connection(ServerStatus::Disabled);
                 let snapshot = srv.snapshot();
                 guard.prune_loaded_tools();
-                return Ok(snapshot);
-            }
-            if !srv.configured.trusted {
+                Err((old, snapshot))
+            } else if !srv.configured.trusted {
                 srv.generation = srv.generation.wrapping_add(1);
                 srv.auth_in_progress = false;
-                srv.client = None;
-                srv.tools.clear();
-                srv.status = ServerStatus::UntrustedProject;
+                let old = srv.clear_connection(ServerStatus::UntrustedProject);
                 let snapshot = srv.snapshot();
                 guard.prune_loaded_tools();
+                Err((old, snapshot))
+            } else {
+                srv.generation = srv.generation.wrapping_add(1);
+                srv.auth_in_progress = false;
+                Ok((srv.configured.clone(), srv.generation))
+            }
+        };
+        let (configured, generation) = match early {
+            Ok(pair) => pair,
+            Err((old_client, snapshot)) => {
+                drop(old_client);
                 return Ok(snapshot);
             }
-            srv.generation = srv.generation.wrapping_add(1);
-            srv.auth_in_progress = false;
-            (srv.configured.clone(), srv.generation)
         };
 
-        let outcome = self.establish_connection(&configured);
+        let mut outcome = Some(self.establish_connection(&configured));
 
-        let mut guard = self.lock_state()?;
-        let existing = existing_exposed_names(&guard.servers, name);
-        let Some(srv) = guard.servers.get_mut(name) else {
-            return Err(format!("MCP server '{name}' not found"));
+        let (result, old_client) = {
+            let mut guard = self.lock_state()?;
+            let existing = existing_exposed_names(&guard.servers, name);
+            let Some(srv) = guard.servers.get_mut(name) else {
+                drop(guard);
+                drop(outcome);
+                return Err(format!("MCP server '{name}' not found"));
+            };
+            if srv.generation != generation {
+                (Ok(srv.snapshot()), None)
+            } else {
+                let old = match outcome.take().unwrap() {
+                    Ok((client, defs)) => {
+                        let old = srv.client.replace(Arc::new(client));
+                        srv.status = ServerStatus::Connected;
+                        srv.last_www_authenticate = None;
+                        let assigned = assign_exposed_names(&srv.configured.name, &defs, &existing);
+                        srv.set_tools(assigned);
+                        old
+                    }
+                    Err(ConnectFailure::NeedsAuth(www_auth)) => {
+                        let old = srv.clear_connection(ServerStatus::NeedsAuth);
+                        srv.last_www_authenticate = www_auth;
+                        old
+                    }
+                    Err(ConnectFailure::Error(msg)) => {
+                        srv.clear_connection(ServerStatus::Error(msg))
+                    }
+                };
+                let snapshot = srv.snapshot();
+                guard.prune_loaded_tools();
+                (Ok(snapshot), old)
+            }
         };
-        if srv.generation != generation {
-            return Ok(srv.snapshot());
-        }
-        match outcome {
-            Ok((client, defs)) => {
-                srv.client = Some(Arc::new(Mutex::new(client)));
-                srv.status = ServerStatus::Connected;
-                srv.last_www_authenticate = None;
-                let assigned = assign_exposed_names(&srv.configured.name, &defs, &existing);
-                srv.tools = assigned;
-            }
-            Err(ConnectFailure::NeedsAuth(www_auth)) => {
-                srv.client = None;
-                srv.tools.clear();
-                srv.status = ServerStatus::NeedsAuth;
-                srv.last_www_authenticate = www_auth;
-            }
-            Err(ConnectFailure::Error(msg)) => {
-                srv.client = None;
-                srv.tools.clear();
-                srv.status = ServerStatus::Error(msg);
-            }
-        }
-        let snapshot = srv.snapshot();
-        guard.prune_loaded_tools();
-        Ok(snapshot)
+        drop(outcome);
+        drop(old_client);
+        result
     }
 
     pub fn reconnect_server(&self, name: &str) -> Result<McpServerSnapshot, String> {
@@ -531,15 +1012,14 @@ impl McpManager {
             };
             srv.generation = srv.generation.wrapping_add(1);
             srv.auth_in_progress = false;
-            let old = srv.client.take();
-            srv.tools.clear();
-            srv.status = if !srv.configured.enabled {
+            let next_status = if !srv.configured.enabled {
                 ServerStatus::Disabled
             } else if !srv.configured.trusted {
                 ServerStatus::UntrustedProject
             } else {
                 ServerStatus::Error("disconnected".to_string())
             };
+            let old = srv.clear_connection(next_status);
             let snapshot = srv.snapshot();
             guard.prune_loaded_tools();
             (old, snapshot)
@@ -556,8 +1036,11 @@ impl McpManager {
             };
             srv.configured.enabled = enabled;
             srv.configured.config.enabled = enabled;
-            srv.configured.source
+            let source = srv.configured.source;
+            guard.invalidate_tool_specs();
+            source
         };
+        self.bump_config_generation();
 
         if source == ServerSource::User {
             let mut file = load_config_file(&self.user_config_path).map_err(|e| e.to_string())?;
@@ -588,6 +1071,7 @@ impl McpManager {
             srv.configured.config.approval = policy;
             (srv.configured.source, srv.snapshot())
         };
+        self.bump_config_generation();
 
         if source == ServerSource::User {
             let mut file = load_config_file(&self.user_config_path).map_err(|e| e.to_string())?;
@@ -630,8 +1114,11 @@ impl McpManager {
                 return Err(format!("MCP server '{name}' not found"));
             };
             srv.configured.trusted = true;
-            srv.configured.enabled
+            let enabled = srv.configured.enabled;
+            guard.invalidate_tool_specs();
+            enabled
         };
+        self.bump_config_generation();
 
         if should_connect {
             self.connect_server(name)
@@ -667,6 +1154,7 @@ impl McpManager {
             guard.prune_loaded_tools();
             old
         };
+        self.bump_config_generation();
         drop(old_client);
         Ok(())
     }
@@ -692,15 +1180,14 @@ impl McpManager {
             };
             srv.generation = srv.generation.wrapping_add(1);
             srv.auth_in_progress = false;
-            let old = srv.client.take();
-            srv.tools.clear();
-            srv.status = if !srv.configured.enabled {
+            let next_status = if !srv.configured.enabled {
                 ServerStatus::Disabled
             } else if !srv.configured.trusted {
                 ServerStatus::UntrustedProject
             } else {
                 ServerStatus::NeedsAuth
             };
+            let old = srv.clear_connection(next_status);
             let snapshot = srv.snapshot();
             guard.prune_loaded_tools();
             (old, snapshot)
@@ -752,11 +1239,10 @@ impl McpManager {
             guard.servers = next;
             guard.prune_loaded_tools();
         }
+        self.bump_config_generation();
         drop(old_clients);
 
-        for name in to_connect {
-            let _ = self.connect_server(&name);
-        }
+        self.connect_servers_parallel(&to_connect);
         let guard = self.lock_state()?;
         Ok(guard
             .servers
@@ -770,9 +1256,9 @@ impl McpManager {
         name: &str,
         patch: OAuthConfigPatch,
     ) -> Result<McpServerSnapshot, String> {
-        let (old_client, should_connect, should_logout) = {
-            let mut guard = self.lock_state()?;
-            let Some(srv) = guard.servers.get_mut(name) else {
+        let (next_oauth, should_logout) = {
+            let guard = self.lock_state()?;
+            let Some(srv) = guard.servers.get(name) else {
                 return Err(format!("MCP server '{name}' not found"));
             };
             if srv.configured.transport_kind != TransportKind::Http {
@@ -832,16 +1318,23 @@ impl McpManager {
                 candidate.validate(name).map_err(|e| e.to_string())?;
                 Some(candidate)
             };
-
-            let mut file = load_config_file(&self.user_config_path).map_err(|e| e.to_string())?;
-            let entry = file
-                .mcp_servers
-                .get_mut(name)
-                .ok_or_else(|| format!("MCP server '{name}' not found in user config"))?;
-            entry.oauth = next_oauth.clone();
-            save_config_file(&self.user_config_path, &file).map_err(|e| e.to_string())?;
-
             let should_logout = existing_client_id != next_client_id || patch.clear_client_secret;
+            (next_oauth, should_logout)
+        };
+
+        let mut file = load_config_file(&self.user_config_path).map_err(|e| e.to_string())?;
+        let entry = file
+            .mcp_servers
+            .get_mut(name)
+            .ok_or_else(|| format!("MCP server '{name}' not found in user config"))?;
+        entry.oauth = next_oauth.clone();
+        save_config_file(&self.user_config_path, &file).map_err(|e| e.to_string())?;
+
+        let (old_client, should_connect) = {
+            let mut guard = self.lock_state()?;
+            let Some(srv) = guard.servers.get_mut(name) else {
+                return Err(format!("MCP server '{name}' not found"));
+            };
             srv.configured.config.oauth = next_oauth;
             srv.generation = srv.generation.wrapping_add(1);
             srv.auth_in_progress = false;
@@ -849,8 +1342,9 @@ impl McpManager {
             let old = srv.clear_connection(next_status);
             let should_connect = srv.configured.enabled && srv.configured.trusted;
             guard.prune_loaded_tools();
-            (old, should_connect, should_logout)
+            (old, should_connect)
         };
+        self.bump_config_generation();
         drop(old_client);
 
         if should_logout {
@@ -866,6 +1360,7 @@ impl McpManager {
     }
 
     pub fn start_oauth(self: &Arc<Self>, name: &str) -> Result<String, String> {
+        let lookup = self.resolve_env_lookup()?;
         let (server_url, www_auth, resolved_oauth, auth_generation) = {
             let mut guard = self.lock_state()?;
             let Some(srv) = guard.servers.get_mut(name) else {
@@ -886,7 +1381,6 @@ impl McpManager {
                     "OAuth authentication is already in progress for MCP server '{name}'"
                 ));
             }
-            let lookup = self.resolve_env_lookup()?;
             let url = match srv
                 .configured
                 .resolve_transport(&lookup)
@@ -1070,38 +1564,12 @@ impl McpManager {
     }
 
     pub fn tool_specs(&self) -> Vec<ToolSpec> {
-        let guard = self.lock_state().unwrap_or_else(|e| panic!("{e}"));
-        if !guard.should_defer_tools() {
-            let mut specs = Vec::new();
-            for srv in guard.servers.values() {
-                if !srv.is_live_connected() {
-                    continue;
-                }
-                for tool in &srv.tools {
-                    specs.push(build_mcp_tool_spec(tool));
-                }
-            }
-            specs.sort_by(|a, b| a.name.cmp(&b.name));
-            return specs;
+        let mut guard = self.lock_state().unwrap_or_else(|e| panic!("{e}"));
+        if let Some(ref cached) = guard.cached_tool_specs {
+            return cached.clone();
         }
-
-        let mut specs = Vec::with_capacity(1 + guard.loaded_tools.len());
-        specs.push(build_load_tools_spec(&guard));
-
-        let loaded: HashSet<&str> = guard.loaded_tools.iter().map(String::as_str).collect();
-        let mut loaded_specs = Vec::new();
-        for srv in guard.servers.values() {
-            if !srv.is_live_connected() {
-                continue;
-            }
-            for tool in &srv.tools {
-                if loaded.contains(tool.exposed_name.as_str()) {
-                    loaded_specs.push(build_mcp_tool_spec(tool));
-                }
-            }
-        }
-        loaded_specs.sort_by(|a, b| a.name.cmp(&b.name));
-        specs.extend(loaded_specs);
+        let specs = guard.compute_tool_specs();
+        guard.cached_tool_specs = Some(specs.clone());
         specs
     }
 
@@ -1192,7 +1660,7 @@ impl McpManager {
                 {
                     let msg = unavailable_server_message(srv);
                     drop(guard);
-                    return self.redact_outcome(ToolOutcome::err(msg), root);
+                    return self.redact_outcome_cached(ToolOutcome::err(msg), root);
                 }
                 return ToolOutcome::err(format!(
                     "MCP server '{filter}' is not connected. Connected servers: {}",
@@ -1343,7 +1811,7 @@ impl McpManager {
             "Active deferred MCP tools: {active_count}/{MAX_LOADED_DEFERRED_TOOLS}. Full schemas are available on the next step."
         ));
 
-        self.redact_outcome(ToolOutcome::ok(lines.join("\n")), root)
+        self.redact_outcome_cached(ToolOutcome::ok(lines.join("\n")), root)
     }
 
     pub fn is_exposed_tool_parallel_safe(&self, exposed_name: &str) -> bool {
@@ -1381,12 +1849,7 @@ impl McpManager {
         }
 
         enum ExposedLookup {
-            Connected(
-                Box<ConfiguredServer>,
-                Arc<Mutex<McpClient>>,
-                McpToolInfo,
-                u64,
-            ),
+            Connected(Box<ConfiguredServer>, Arc<McpClient>, McpToolInfo, u64),
             Unavailable(ToolOutcome),
             Unknown,
         }
@@ -1438,7 +1901,7 @@ impl McpManager {
         let (configured, client, tool, generation) = match lookup {
             ExposedLookup::Connected(c, cl, t, g) => (c, cl, t, g),
             ExposedLookup::Unavailable(outcome) => {
-                return Some(self.redact_outcome(outcome, root));
+                return Some(self.redact_outcome_cached(outcome, root));
             }
             ExposedLookup::Unknown => return None,
         };
@@ -1462,13 +1925,7 @@ impl McpManager {
                     tool.server, tool.name
                 )));
             };
-            let extra_pairs = self.configured_secret_pairs();
-            let args_summary = match format_args_for_approval_with_extra(
-                args,
-                root,
-                &self.auth_store_path,
-                &extra_pairs,
-            ) {
+            let args_summary = match self.format_args_for_approval_cached(args, root) {
                 Ok(summary) => summary,
                 Err(e) => return Some(ToolOutcome::err(e)),
             };
@@ -1485,18 +1942,7 @@ impl McpManager {
             }
         }
 
-        let call_result = {
-            let mut client_guard = match client.lock() {
-                Ok(g) => g,
-                Err(_) => {
-                    return Some(ToolOutcome::err(format!(
-                        "MCP client lock for server '{}' is poisoned",
-                        configured.name
-                    )));
-                }
-            };
-            client_guard.call_tool(&tool.name, args.clone())
-        };
+        let call_result = client.call_tool(&tool.name, args.clone());
         let call_result = match call_result {
             Ok(res) => Ok(res),
             Err(McpError::NeedsAuth {
@@ -1520,23 +1966,7 @@ impl McpManager {
             Err(e) => ToolOutcome::err(format!("MCP tool '{}/{}' failed: {e}", tool.server, tool.name)),
         };
 
-        Some(self.redact_outcome(raw_outcome, root))
-    }
-
-    fn redact_outcome(&self, mut outcome: ToolOutcome, root: &Path) -> ToolOutcome {
-        let extra_pairs = self.configured_secret_pairs();
-        match apply_all_redactors_with_extra(
-            &outcome.content,
-            root,
-            &self.auth_store_path,
-            &extra_pairs,
-        ) {
-            Ok(redacted) => {
-                outcome.content = redacted;
-                outcome
-            }
-            Err(e) => ToolOutcome::err(e),
-        }
+        Some(self.redact_outcome_cached(raw_outcome, root))
     }
 
     fn retry_call_after_refresh(
@@ -1563,7 +1993,7 @@ impl McpManager {
                             self.http_timeout,
                         ) {
                             if let Some(new_token) = refreshed.access_token {
-                                if let Ok((mut new_client, _)) = McpClient::connect_server(
+                                if let Ok((new_client, _)) = McpClient::connect_server(
                                     configured,
                                     &lookup,
                                     Some(new_token),
@@ -1575,44 +2005,64 @@ impl McpManager {
                                             www_authenticate: retry_www_auth,
                                             status,
                                         }) => {
-                                            let mut guard =
-                                                self.lock_state().map_err(McpError::Protocol)?;
-                                            if let Some(srv) =
-                                                guard.servers.get_mut(&configured.name)
-                                            {
-                                                if srv.generation == generation
-                                                    && srv.configured.enabled
-                                                    && srv.configured.trusted
+                                            let old_client = {
+                                                let mut guard = self
+                                                    .lock_state()
+                                                    .map_err(McpError::Protocol)?;
+                                                let old = if let Some(srv) =
+                                                    guard.servers.get_mut(&configured.name)
                                                 {
-                                                    srv.client = None;
-                                                    srv.tools.clear();
-                                                    srv.status = ServerStatus::NeedsAuth;
-                                                    srv.last_www_authenticate =
-                                                        retry_www_auth.clone();
-                                                }
-                                            }
-                                            guard.prune_loaded_tools();
+                                                    if srv.generation == generation
+                                                        && srv.configured.enabled
+                                                        && srv.configured.trusted
+                                                    {
+                                                        let old = srv.clear_connection(
+                                                            ServerStatus::NeedsAuth,
+                                                        );
+                                                        srv.last_www_authenticate =
+                                                            retry_www_auth.clone();
+                                                        old
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                };
+                                                guard.prune_loaded_tools();
+                                                old
+                                            };
+                                            drop(old_client);
+                                            drop(new_client);
                                             return Err(McpError::NeedsAuth {
                                                 www_authenticate: retry_www_auth,
                                                 status,
                                             });
                                         }
                                         other => {
-                                            let new_arc = Arc::new(Mutex::new(new_client));
-                                            let mut guard =
-                                                self.lock_state().map_err(McpError::Protocol)?;
-                                            if let Some(srv) =
-                                                guard.servers.get_mut(&configured.name)
-                                            {
-                                                if srv.generation == generation
-                                                    && srv.configured.enabled
-                                                    && srv.configured.trusted
+                                            let new_arc = Arc::new(new_client);
+                                            let dropped = {
+                                                let mut guard = self
+                                                    .lock_state()
+                                                    .map_err(McpError::Protocol)?;
+                                                if let Some(srv) =
+                                                    guard.servers.get_mut(&configured.name)
                                                 {
-                                                    srv.client = Some(new_arc);
-                                                    srv.status = ServerStatus::Connected;
-                                                    srv.last_www_authenticate = None;
+                                                    if srv.generation == generation
+                                                        && srv.configured.enabled
+                                                        && srv.configured.trusted
+                                                    {
+                                                        let old = srv.client.replace(new_arc);
+                                                        srv.status = ServerStatus::Connected;
+                                                        srv.last_www_authenticate = None;
+                                                        old
+                                                    } else {
+                                                        Some(new_arc)
+                                                    }
+                                                } else {
+                                                    Some(new_arc)
                                                 }
-                                            }
+                                            };
+                                            drop(dropped);
                                             return other;
                                         }
                                     }
@@ -1624,16 +2074,24 @@ impl McpManager {
             }
         }
 
-        let mut guard = self.lock_state().map_err(McpError::Protocol)?;
-        if let Some(srv) = guard.servers.get_mut(&configured.name) {
-            if srv.generation == generation && srv.configured.enabled && srv.configured.trusted {
-                srv.client = None;
-                srv.tools.clear();
-                srv.status = ServerStatus::NeedsAuth;
-                srv.last_www_authenticate = www_authenticate.clone();
-            }
-        }
-        guard.prune_loaded_tools();
+        let old_client = {
+            let mut guard = self.lock_state().map_err(McpError::Protocol)?;
+            let old = if let Some(srv) = guard.servers.get_mut(&configured.name) {
+                if srv.generation == generation && srv.configured.enabled && srv.configured.trusted
+                {
+                    let old = srv.clear_connection(ServerStatus::NeedsAuth);
+                    srv.last_www_authenticate = www_authenticate.clone();
+                    old
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            guard.prune_loaded_tools();
+            old
+        };
+        drop(old_client);
         Err(McpError::NeedsAuth {
             www_authenticate,
             status: 401,
@@ -1888,7 +2346,7 @@ fn connect_and_list(
     bearer_token: Option<String>,
     timeout: Duration,
 ) -> Result<(McpClient, Vec<Tool>), McpError> {
-    let (mut client, _) = McpClient::connect_server(configured, lookup, bearer_token, timeout)?;
+    let (client, _) = McpClient::connect_server(configured, lookup, bearer_token, timeout)?;
     let tools = client.list_tools()?;
     Ok((client, tools))
 }
@@ -2005,10 +2463,12 @@ fn format_tool_call_result(result: &ToolCallResult) -> ToolOutcome {
     }
 }
 
+#[cfg(test)]
 fn apply_all_redactors(text: &str, root: &Path, auth_store_path: &Path) -> Result<String, String> {
     apply_all_redactors_with_extra(text, root, auth_store_path, &[])
 }
 
+#[cfg(test)]
 fn apply_all_redactors_with_extra(
     text: &str,
     root: &Path,
@@ -2050,6 +2510,7 @@ fn format_args_for_approval<T: Serialize + ?Sized>(
     format_args_for_approval_with_extra(args, root, auth_store_path, &[])
 }
 
+#[cfg(test)]
 fn format_args_for_approval_with_extra<T: Serialize + ?Sized>(
     args: &T,
     root: &Path,
@@ -2081,6 +2542,7 @@ mod tests {
         let state = ManagerState {
             servers: BTreeMap::new(),
             loaded_tools: Vec::new(),
+            cached_tool_specs: None,
         };
         let spec = build_load_tools_spec(&state);
         let text = serde_json::to_string(&spec.parameters).unwrap();
@@ -2150,7 +2612,7 @@ mod tests {
     }
 
     #[test]
-    fn poisoned_client_lock_fails_with_error() {
+    fn poisoned_transport_returns_error_outcome() {
         let td = tempfile::tempdir().unwrap();
         let cfg_path = td.path().join("mcp.json");
         let server_cfg = ServerConfig::http(
@@ -2168,41 +2630,55 @@ mod tests {
         )
         .unwrap();
 
-        let client = McpClient::new(crate::mcp::http::StreamableHttpTransport::new(
-            "http://127.0.0.1:1/mcp",
-            BTreeMap::new(),
-            None,
-        ));
-        let client_arc = Arc::new(Mutex::new(client));
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            let _guard = client_arc.lock().unwrap();
-            panic!("poison client mutex");
-        }));
+        struct PoisonedTransport;
+        impl crate::mcp::client::McpTransport for PoisonedTransport {
+            fn send_request(
+                &self,
+                _request_id: u64,
+                _method: &str,
+                _params: Option<Value>,
+                _timeout: Duration,
+            ) -> Result<Value, McpError> {
+                Err(McpError::Protocol(
+                    "MCP transport lock for server 'demo' is poisoned".to_string(),
+                ))
+            }
+
+            fn send_notification(
+                &self,
+                _method: &str,
+                _params: Option<Value>,
+                _timeout: Duration,
+            ) -> Result<(), McpError> {
+                Ok(())
+            }
+        }
+
+        let client_arc = Arc::new(McpClient::new(PoisonedTransport));
 
         {
             let mut guard = manager.state.lock().unwrap();
             let srv = guard.servers.get_mut("demo").unwrap();
             srv.client = Some(client_arc);
             srv.status = ServerStatus::Connected;
-            srv.tools = vec![McpToolInfo {
+            srv.set_tools(vec![McpToolInfo {
                 server: "demo".to_string(),
                 name: "ping".to_string(),
                 exposed_name: "mcp__demo__ping".to_string(),
                 description: None,
                 input_schema: json!({ "type": "object", "properties": {} }),
                 read_only_hint: Some(true),
-            }];
+            }]);
+            guard.invalidate_tool_specs();
         }
 
         let outcome = manager
             .execute_exposed_tool("mcp__demo__ping", &json!({}), td.path(), None)
-            .expect("poisoned client lock should return an error outcome");
+            .expect("poisoned transport should return an error outcome");
         assert!(outcome.is_error);
         assert!(
-            outcome
-                .content
-                .contains("MCP client lock for server 'demo' is poisoned"),
-            "expected poisoned client lock error, got: {}",
+            outcome.content.contains("poisoned"),
+            "expected poisoned transport error, got: {}",
             outcome.content
         );
     }
@@ -2244,5 +2720,230 @@ mod tests {
         let redacted_text = manager.redact_text(secret, td.path());
         assert!(!redacted_text.contains(secret));
         assert!(redacted_text.contains("redacted"));
+    }
+
+    #[test]
+    fn redactor_cache_reuses_arc_and_invalidates_on_file_and_config_changes() {
+        let td = tempfile::tempdir().unwrap();
+        let repo = td.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join(".env"), "REPO_KEY=repo-secret-value-111111\n").unwrap();
+
+        let cfg_path = td.path().join("mcp.json");
+        let trust_path = td.path().join("mcp-trust.json");
+        let auth_path = td.path().join("mcp-auth.json");
+
+        let manager = McpManager::new(
+            cfg_path.clone(),
+            Some(repo.clone()),
+            trust_path,
+            auth_path.clone(),
+        )
+        .unwrap()
+        .with_env_lookup(EnvLookup::from_maps(BTreeMap::new(), BTreeMap::new()));
+
+        let r1 = manager.combined_redactor(&repo).unwrap();
+        let r2 = manager.combined_redactor(&repo).unwrap();
+        assert!(Arc::ptr_eq(&r1, &r2));
+        let out = manager.redact_text("leak repo-secret-value-111111", &repo);
+        assert!(!out.contains("repo-secret-value-111111"));
+
+        std::fs::write(
+            repo.join(".env"),
+            "REPO_KEY=repo-secret-value-111111\nREPO_KEY_2=repo-secret-value-2222222\n",
+        )
+        .unwrap();
+        let r3 = manager.combined_redactor(&repo).unwrap();
+        assert!(!Arc::ptr_eq(&r2, &r3));
+        let out = manager.redact_text("leak repo-secret-value-2222222", &repo);
+        assert!(!out.contains("repo-secret-value-2222222"));
+
+        let mut store = McpAuthStore::default();
+        store.upsert(
+            "remote",
+            crate::mcp::oauth::StoredServerAuth {
+                access_token: Some("auth-token-secret-333333".to_string()),
+                refresh_token: Some("refresh-token-secret-444444".to_string()),
+                ..Default::default()
+            },
+        );
+        store.save(&auth_path).unwrap();
+        let r4 = manager.combined_redactor(&repo).unwrap();
+        assert!(!Arc::ptr_eq(&r3, &r4));
+        let r5 = manager.combined_redactor(&repo).unwrap();
+        assert!(Arc::ptr_eq(&r4, &r5));
+        let out = manager.redact_text(
+            "tokens auth-token-secret-333333 refresh-token-secret-444444",
+            &repo,
+        );
+        assert!(!out.contains("auth-token-secret-333333"));
+        assert!(!out.contains("refresh-token-secret-444444"));
+
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "X-Api-Key".to_string(),
+            "header-secret-value-555555".to_string(),
+        );
+        let mut cfg = ServerConfig::http("http://127.0.0.1:1/mcp", headers, ApprovalPolicy::Auto);
+        cfg.enabled = false;
+        let _ = manager.add_server("remote", cfg, true).unwrap();
+
+        let r6 = manager.combined_redactor(&repo).unwrap();
+        assert!(!Arc::ptr_eq(&r5, &r6));
+        let out = manager.redact_text("hdr header-secret-value-555555", &repo);
+        assert!(!out.contains("header-secret-value-555555"));
+    }
+
+    #[test]
+    fn precomputed_tool_stats_and_cached_specs_track_connect_load_disconnect() {
+        let td = tempfile::tempdir().unwrap();
+        let cfg_path = td.path().join("mcp.json");
+        let mut cfg_alpha = ServerConfig::http(
+            "http://127.0.0.1:1/alpha",
+            BTreeMap::new(),
+            ApprovalPolicy::Auto,
+        );
+        cfg_alpha.enabled = true;
+        let mut cfg_beta = ServerConfig::http(
+            "http://127.0.0.1:1/beta",
+            BTreeMap::new(),
+            ApprovalPolicy::Auto,
+        );
+        cfg_beta.enabled = true;
+        add_user_server(&cfg_path, "alpha", cfg_alpha, false).unwrap();
+        add_user_server(&cfg_path, "beta", cfg_beta, false).unwrap();
+
+        let manager = McpManager::new(
+            cfg_path,
+            None,
+            td.path().join("mcp-trust.json"),
+            td.path().join("mcp-auth.json"),
+        )
+        .unwrap();
+
+        struct DummyTransport;
+        impl crate::mcp::client::McpTransport for DummyTransport {
+            fn send_request(
+                &self,
+                _request_id: u64,
+                _method: &str,
+                _params: Option<Value>,
+                _timeout: Duration,
+            ) -> Result<Value, McpError> {
+                Ok(json!({}))
+            }
+            fn send_notification(
+                &self,
+                _method: &str,
+                _params: Option<Value>,
+                _timeout: Duration,
+            ) -> Result<(), McpError> {
+                Ok(())
+            }
+        }
+
+        let alpha_tools = vec![
+            McpToolInfo {
+                server: "alpha".to_string(),
+                name: "ping".to_string(),
+                exposed_name: "mcp__alpha__ping".to_string(),
+                description: Some("Ping".to_string()),
+                input_schema: json!({ "type": "object", "properties": { "q": { "type": "string" } } }),
+                read_only_hint: Some(true),
+            },
+            McpToolInfo {
+                server: "alpha".to_string(),
+                name: "pong".to_string(),
+                exposed_name: "mcp__alpha__pong".to_string(),
+                description: Some("Pong".to_string()),
+                input_schema: json!({ "type": "object", "properties": {} }),
+                read_only_hint: Some(true),
+            },
+        ];
+        let alpha_expected_bytes: usize = alpha_tools
+            .iter()
+            .map(|t| {
+                serde_json::to_vec(&t.input_schema).unwrap().len()
+                    + t.description.as_deref().map_or(0, str::len)
+            })
+            .sum();
+
+        {
+            let mut guard = manager.state.lock().unwrap();
+            let srv = guard.servers.get_mut("alpha").unwrap();
+            srv.client = Some(Arc::new(McpClient::new(DummyTransport)));
+            srv.status = ServerStatus::Connected;
+            srv.set_tools(alpha_tools);
+            guard.invalidate_tool_specs();
+            assert_eq!(guard.live_tool_stats(), (2, alpha_expected_bytes));
+        }
+
+        let specs = manager.tool_specs();
+        let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["mcp__alpha__ping", "mcp__alpha__pong"]);
+        assert!(manager.state.lock().unwrap().cached_tool_specs.is_some());
+
+        let big_desc = "x".repeat(DEFERRED_SCHEMA_BYTES_THRESHOLD + 128);
+        let beta_tools = vec![McpToolInfo {
+            server: "beta".to_string(),
+            name: "huge".to_string(),
+            exposed_name: "mcp__beta__huge".to_string(),
+            description: Some("Huge".to_string()),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "payload": { "type": "string", "description": big_desc } }
+            }),
+            read_only_hint: Some(true),
+        }];
+        let beta_expected_bytes: usize = beta_tools
+            .iter()
+            .map(|t| {
+                serde_json::to_vec(&t.input_schema).unwrap().len()
+                    + t.description.as_deref().map_or(0, str::len)
+            })
+            .sum();
+
+        {
+            let mut guard = manager.state.lock().unwrap();
+            let srv = guard.servers.get_mut("beta").unwrap();
+            srv.client = Some(Arc::new(McpClient::new(DummyTransport)));
+            srv.status = ServerStatus::Connected;
+            srv.set_tools(beta_tools);
+            guard.invalidate_tool_specs();
+            assert_eq!(
+                guard.live_tool_stats(),
+                (3, alpha_expected_bytes + beta_expected_bytes)
+            );
+        }
+
+        let deferred_specs = manager.tool_specs();
+        let deferred_names: Vec<&str> = deferred_specs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(deferred_names, vec![MCP_LOAD_TOOLS_NAME]);
+
+        let load_res = manager
+            .execute_exposed_tool(
+                MCP_LOAD_TOOLS_NAME,
+                &json!({ "names": ["mcp__alpha__ping"] }),
+                td.path(),
+                None,
+            )
+            .unwrap();
+        assert!(!load_res.is_error);
+
+        let loaded_specs = manager.tool_specs();
+        let loaded_names: Vec<&str> = loaded_specs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(loaded_names, vec![MCP_LOAD_TOOLS_NAME, "mcp__alpha__ping"]);
+
+        let _ = manager.disconnect_server("beta").unwrap();
+        {
+            let guard = manager.state.lock().unwrap();
+            assert_eq!(guard.live_tool_stats(), (2, alpha_expected_bytes));
+        }
+        let after_disconnect_specs = manager.tool_specs();
+        let after_names: Vec<&str> = after_disconnect_specs
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(after_names, vec!["mcp__alpha__ping", "mcp__alpha__pong"]);
     }
 }

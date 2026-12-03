@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
+use std::sync::RwLock;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -19,8 +20,8 @@ const MAX_ERROR_BODY_BYTES: usize = 4096;
 pub struct StreamableHttpTransport {
     url: String,
     headers: BTreeMap<String, String>,
-    bearer_token: Option<String>,
-    session_id: Option<String>,
+    bearer_token: RwLock<Option<String>>,
+    session_id: RwLock<Option<String>>,
     agent: ureq::Agent,
 }
 
@@ -34,23 +35,41 @@ impl StreamableHttpTransport {
         Self {
             url: url.into(),
             headers,
-            bearer_token,
-            session_id: None,
+            bearer_token: RwLock::new(bearer_token),
+            session_id: RwLock::new(None),
             agent: ureq::AgentBuilder::new().build(),
         }
     }
 
     /// Returns the current `Mcp-Session-Id` returned by the server, if any.
-    pub fn session_id(&self) -> Option<&str> {
-        self.session_id.as_deref()
+    pub fn session_id(&self) -> Option<String> {
+        self.session_id.read().ok().and_then(|g| g.clone())
     }
 
     /// Replaces the bearer access token used on subsequent HTTP requests.
-    pub fn set_bearer_token(&mut self, token: Option<String>) {
-        self.bearer_token = token;
+    pub fn set_bearer_token(&self, token: Option<String>) {
+        if let Ok(mut guard) = self.bearer_token.write() {
+            *guard = token;
+        }
     }
 
-    fn build_post(&self, timeout: Duration) -> ureq::Request {
+    fn build_post(&self, timeout: Duration) -> Result<ureq::Request, McpError> {
+        let bearer = self
+            .bearer_token
+            .read()
+            .map_err(|_| McpError::Transport {
+                message: format!("HTTP bearer token lock for '{}' is poisoned", self.url),
+                stderr: None,
+            })?
+            .clone();
+        let session_id = self
+            .session_id
+            .read()
+            .map_err(|_| McpError::Transport {
+                message: format!("HTTP session id lock for '{}' is poisoned", self.url),
+                stderr: None,
+            })?
+            .clone();
         let mut req = self.agent.post(&self.url).timeout(timeout);
         for (k, v) in &self.headers {
             req = req.set(k, v);
@@ -58,31 +77,33 @@ impl StreamableHttpTransport {
         req = req
             .set("Content-Type", "application/json")
             .set("Accept", ACCEPT_HEADER);
-        if let Some(token) = &self.bearer_token {
+        if let Some(token) = bearer {
             req = req.set("Authorization", &format!("Bearer {token}"));
         }
-        if let Some(sid) = &self.session_id {
-            req = req.set(SESSION_ID_HEADER, sid);
+        if let Some(sid) = session_id {
+            req = req.set(SESSION_ID_HEADER, &sid);
         }
-        req
+        Ok(req)
     }
 
-    fn record_session_id(&mut self, resp: &ureq::Response) {
+    fn record_session_id(&self, resp: &ureq::Response) {
         if let Some(sid) = resp
             .header("mcp-session-id")
             .filter(|s| !s.trim().is_empty())
         {
-            self.session_id = Some(sid.trim().to_string());
+            if let Ok(mut guard) = self.session_id.write() {
+                *guard = Some(sid.trim().to_string());
+            }
         }
     }
 
     fn send_json(
-        &mut self,
+        &self,
         operation: &str,
         body: &str,
         timeout: Duration,
     ) -> Result<ureq::Response, McpError> {
-        match self.build_post(timeout).send_string(body) {
+        match self.build_post(timeout)?.send_string(body) {
             Ok(resp) => {
                 self.record_session_id(&resp);
                 Ok(resp)
@@ -117,7 +138,7 @@ impl StreamableHttpTransport {
 
 impl McpTransport for StreamableHttpTransport {
     fn send_request(
-        &mut self,
+        &self,
         request_id: u64,
         method: &str,
         params: Option<Value>,
@@ -161,7 +182,7 @@ impl McpTransport for StreamableHttpTransport {
     }
 
     fn send_notification(
-        &mut self,
+        &self,
         method: &str,
         params: Option<Value>,
         timeout: Duration,
