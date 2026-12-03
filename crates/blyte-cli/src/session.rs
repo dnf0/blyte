@@ -2327,8 +2327,11 @@ impl Drop for McpToolsGuard {
 struct RequestGuard;
 
 impl RequestGuard {
-    fn enter(request_id: String, peer: Option<String>) -> Self {
-        blyte_agent::tools::set_blyte_request(Some(request_id));
+    fn enter(shared: &Arc<Shared>, request_id: String, peer: Option<String>) -> Self {
+        let minter_shared = Arc::clone(shared);
+        let minter: blyte_agent::tools::RequestIdMinter =
+            Arc::new(move || minter_shared.lock_state().next_request_id());
+        blyte_agent::tools::set_blyte_request_with_minter(request_id, minter);
         blyte_agent::tools::set_blyte_started_by(peer);
         Self
     }
@@ -2570,7 +2573,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
 
         let outcome = match prepared {
             Ok((model_prompt, image_parts)) => catch_unwind(AssertUnwindSafe(|| {
-                let _req_guard = RequestGuard::enter(msg.request_id, msg.peer);
+                let _req_guard = RequestGuard::enter(&shared, msg.request_id, msg.peer);
                 runner.set_cancel_flag(Arc::clone(&cancel));
                 if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                     return Ok(());

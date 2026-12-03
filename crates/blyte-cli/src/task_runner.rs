@@ -332,6 +332,7 @@ impl BackgroundBaseCheck {
                 &std::time::Instant::now,
                 Some(&thread_cancel),
             );
+            crate::dispatch::remove_ephemeral_base_worktree(&base_dir);
             if thread_cancel.is_cancelled() {
                 return;
             }

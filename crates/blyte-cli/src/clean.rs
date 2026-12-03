@@ -9,6 +9,7 @@ pub enum RemovalReason {
     MergedInto(String),
     MergedThrough(String),
     SessionMerged(String),
+    CombineCompleted(String),
     Verdict(String),
     NoChanges,
     ResearchReport,
@@ -25,6 +26,7 @@ impl std::fmt::Display for RemovalReason {
             Self::MergedInto(base) => write!(f, "merged into {base}"),
             Self::MergedThrough(child) => write!(f, "merged through {child}"),
             Self::SessionMerged(branch) => write!(f, "{branch} merged"),
+            Self::CombineCompleted(state) => write!(f, "combine worktree ({state})"),
             Self::Verdict(v) => {
                 if v.is_empty() {
                     write!(f, "verdict")
@@ -49,6 +51,13 @@ impl std::fmt::Display for RemovalReason {
             Self::OlderThan(d) => write!(f, "finished over {d} days ago"),
         }
     }
+}
+
+fn is_discarded_verdict_reason(reason: &RemovalReason) -> bool {
+    matches!(
+        reason,
+        RemovalReason::Verdict(v) if v == "redone" || v == "dismissed"
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1289,20 +1298,37 @@ impl<'a> CleanContext<'a> {
         merged
     }
 
-    fn merged_into(&mut self, commit_sha: &str, target: &str) -> bool {
+    fn merged_into_kind(&mut self, commit_sha: &str, target: &str) -> Option<&'static str> {
         if self.is_ancestor_of_target(commit_sha, target) {
-            return true;
+            return Some("ancestor");
         }
         if self.is_cherry_merged_into_target(commit_sha, target) {
-            return true;
+            return Some("cherry-pick");
         }
         if self.is_merge_tree_merged_into_target(commit_sha, target, None) {
-            return true;
+            return Some("squash");
         }
         if self.is_squash_merged_into_target(commit_sha, target) {
-            return true;
+            return Some("squash");
         }
-        false
+        None
+    }
+
+    fn merged_into(&mut self, commit_sha: &str, target: &str) -> bool {
+        self.merged_into_kind(commit_sha, target).is_some()
+    }
+
+    pub fn is_commit_merged_kind(&mut self, commit_sha: &str) -> Option<&'static str> {
+        let def = self.default_branch.clone();
+        if let Some(kind) = self.merged_into_kind(commit_sha, &def) {
+            return Some(kind);
+        }
+        if let Some(origin_def) = self.origin_default.clone() {
+            if let Some(kind) = self.merged_into_kind(commit_sha, &origin_def) {
+                return Some(kind);
+            }
+        }
+        None
     }
 
     pub fn is_commit_merged_with_targets(
@@ -1563,8 +1589,8 @@ impl<'a> CleanContext<'a> {
             Err(err) => return Err(KeptReason::UnreadableVerdict(err)),
         };
 
-        if verdict_str == "redone" {
-            return Ok(RemovalReason::Verdict("redone".to_string()));
+        if verdict_str == "redone" || verdict_str == "dismissed" {
+            return Ok(RemovalReason::Verdict(verdict_str));
         }
 
         if summary_exists {
@@ -2106,6 +2132,291 @@ pub fn is_check_worktree_locked(root: &Path, wt_path: &Path) -> Result<bool, Str
     }
 }
 
+fn combine_worktree_request_id(root: &Path, wt_path: &Path) -> Result<Option<String>, String> {
+    let root_canon = root
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve repository root {}: {e}", root.display()))?;
+    let wt_canon = wt_path
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve worktree path {}: {e}", wt_path.display()))?;
+    let wt_dir = root_canon.join(".wt");
+    match std::fs::symlink_metadata(&wt_dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "cannot inspect worktree directory {}: {e}",
+                wt_dir.display()
+            ));
+        }
+    }
+    let wt_dir_canon = wt_dir.canonicalize().map_err(|e| {
+        format!(
+            "cannot resolve worktree directory {}: {e}",
+            wt_dir.display()
+        )
+    })?;
+    if wt_canon.parent() != Some(wt_dir_canon.as_path()) {
+        return Ok(None);
+    }
+    let Some(name) = wt_canon.file_name().and_then(|n| n.to_str()) else {
+        return Ok(None);
+    };
+    let Some(request) = name.strip_prefix("combine-") else {
+        return Ok(None);
+    };
+    if request.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(request.to_string()))
+}
+
+fn remove_git_worktree(root: &Path, wt_path: &Path, force: bool) -> Result<(), String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["worktree", "remove"]);
+    if force {
+        cmd.arg("--force");
+    }
+    let output = cmd.arg(wt_path).current_dir(root).output().map_err(|e| {
+        format!(
+            "cannot run git worktree remove for {}: {e}",
+            wt_path.display()
+        )
+    })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let detail = if !stderr.is_empty() {
+        stderr
+    } else if !stdout.is_empty() {
+        stdout
+    } else {
+        format!("exit status {}", output.status)
+    };
+    Err(format!(
+        "git worktree remove failed for {}: {detail}",
+        wt_path.display()
+    ))
+}
+
+fn resolve_worktree_gitdir(wt_path: &Path) -> Result<Option<PathBuf>, String> {
+    let dot_git = wt_path.join(".git");
+    let meta = match std::fs::symlink_metadata(&dot_git) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "cannot inspect git link {}: {e}",
+                dot_git.display()
+            ));
+        }
+    };
+    if meta.file_type().is_dir() {
+        return Ok(Some(dot_git));
+    }
+    if !meta.file_type().is_file() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&dot_git)
+        .map_err(|e| format!("cannot read git link {}: {e}", dot_git.display()))?;
+    let Some(gitdir_str) = raw
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(format!(
+            "git link {} is missing gitdir entry",
+            dot_git.display()
+        ));
+    };
+    let gitdir_path = Path::new(gitdir_str);
+    let resolved_gitdir = if gitdir_path.is_absolute() {
+        gitdir_path.to_path_buf()
+    } else {
+        wt_path.join(gitdir_path)
+    };
+    Ok(Some(resolved_gitdir))
+}
+
+fn is_worktree_git_locked(wt_path: &Path) -> Result<bool, String> {
+    let Some(resolved_gitdir) = resolve_worktree_gitdir(wt_path)? else {
+        return Ok(false);
+    };
+    let lock_file = resolved_gitdir.join("locked");
+    match std::fs::symlink_metadata(&lock_file) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!(
+            "cannot inspect git worktree lock {}: {e}",
+            lock_file.display()
+        )),
+    }
+}
+
+fn has_active_git_operation(wt_path: &Path) -> Result<bool, String> {
+    let Some(resolved_gitdir) = resolve_worktree_gitdir(wt_path)? else {
+        return Ok(false);
+    };
+    for marker in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REBASE_HEAD",
+        "REVERT_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+    ] {
+        let marker_path = resolved_gitdir.join(marker);
+        match std::fs::symlink_metadata(&marker_path) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "cannot inspect git operation state {}: {e}",
+                    marker_path.display()
+                ));
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn is_run_currently_running(root: &Path, id: &str) -> Result<bool, String> {
+    let wt_dir = root.join(".wt");
+    let start_path = wt_dir.join(format!("{id}.start.json"));
+    let raw = match std::fs::read_to_string(&start_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(format!(
+                "cannot read start record {}: {e}",
+                start_path.display()
+            ));
+        }
+    };
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("cannot parse start record {}: {e}", start_path.display()))?;
+    let Some(pid_val) = val.get("pid") else {
+        return Ok(false);
+    };
+    if pid_val.is_null() {
+        return Ok(false);
+    }
+    let pid = pid_val
+        .as_i64()
+        .ok_or_else(|| format!("start record {} has non-integer pid", start_path.display()))?;
+    if !is_pid_alive(pid) {
+        return Ok(false);
+    }
+    let summary_path = wt_dir.join(format!("{id}.json"));
+    if !summary_path.exists() {
+        return Ok(true);
+    }
+    let Some(started_at) = val.get("started_at").and_then(|v| v.as_u64()) else {
+        return Ok(true);
+    };
+    let summary_meta = match std::fs::metadata(&summary_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => {
+            return Err(format!(
+                "cannot stat summary {}: {e}",
+                summary_path.display()
+            ));
+        }
+    };
+    let modified = summary_meta.modified().map_err(|e| {
+        format!(
+            "cannot read modification time of {}: {e}",
+            summary_path.display()
+        )
+    })?;
+    let summary_mtime = unix_secs_from_system_time(modified).map_err(|e| {
+        format!(
+            "invalid modification time for {}: {e}",
+            summary_path.display()
+        )
+    })?;
+    Ok(summary_mtime < started_at)
+}
+
+fn combine_worktree_completed_state(
+    ctx: &mut CleanContext<'_>,
+    wt: &GitWorktreeInfo,
+    request: &str,
+) -> Result<&'static str, KeptReason> {
+    let published = crate::requests::load_published_record(ctx.root, request)
+        .map_err(KeptReason::UnreadableChildState)?;
+    if published.archived_at.is_some() {
+        return Ok("archived");
+    }
+    if published.landed_head.is_some() {
+        return Ok("landed");
+    }
+    let Some(rec) = crate::requests::load_combine_record(ctx.root, request)
+        .map_err(KeptReason::UnreadableChildState)?
+    else {
+        return Err(KeptReason::NotMergedYet);
+    };
+    match rec.state {
+        crate::combine::CombineState::Conflict => {
+            return Err(KeptReason::Custom("combine conflict".to_string()));
+        }
+        crate::combine::CombineState::CheckFailed => {
+            return Err(KeptReason::Custom("combine check failed".to_string()));
+        }
+        crate::combine::CombineState::Combined => {}
+    }
+
+    let mut any_branch_gone = false;
+    let mut all_valid = !rec.runs.is_empty();
+    for run in &rec.runs {
+        let branch = format!("wip/{}", run.id);
+        match ctx.get_branch_tip(&branch) {
+            None => any_branch_gone = true,
+            Some(tip) if tip == run.tip => {}
+            Some(_) => {
+                all_valid = false;
+                break;
+            }
+        }
+    }
+    if all_valid && any_branch_gone {
+        return Ok("done");
+    }
+
+    if rec.commits.is_empty()
+        || !wt
+            .head_sha
+            .as_deref()
+            .is_some_and(|sha| sha != rec.base.as_str())
+    {
+        return Err(KeptReason::NotMergedYet);
+    }
+
+    if has_active_git_operation(&wt.path).map_err(KeptReason::UnreadableChildState)?
+        || !is_worktree_clean(&wt.path)
+    {
+        return Err(KeptReason::UncommittedChanges);
+    }
+
+    let merged = if let Some(ref branch) = wt.branch {
+        ctx.is_branch_merged_checked(branch)
+            .map_err(KeptReason::UnreadableChildState)?
+    } else if let Some(ref sha) = wt.head_sha {
+        ctx.is_commit_merged(sha)
+    } else {
+        false
+    };
+    if merged {
+        return Ok("merged");
+    }
+    Err(KeptReason::NotMergedYet)
+}
+
 pub fn check_session_worktree_removable_with_ctx(
     ctx: &mut CleanContext<'_>,
     wt: &GitWorktreeInfo,
@@ -2116,6 +2427,23 @@ pub fn check_session_worktree_removable_with_ctx(
         Ok(true) => return Err(KeptReason::InUse),
         Ok(false) => {}
         Err(err) => return Err(KeptReason::CannotCheckInUse(err)),
+    }
+
+    if let Some(request) =
+        combine_worktree_request_id(ctx.root, &wt.path).map_err(KeptReason::UnreadableChildState)?
+    {
+        let state = combine_worktree_completed_state(ctx, wt, &request)?;
+        match cwds {
+            Ok(list) => {
+                if is_worktree_in_use(&wt.path, list) {
+                    return Err(KeptReason::InUse);
+                }
+            }
+            Err(err) => {
+                return Err(KeptReason::CannotCheckInUse(err.clone()));
+            }
+        }
+        return Ok(RemovalReason::CombineCompleted(state.to_string()));
     }
 
     let is_merged = if let Some(ref branch) = wt.branch {
@@ -2222,6 +2550,31 @@ pub fn clean_repo_with_options(
     session_idle_days: u64,
     process_cwds: Option<Result<Vec<PathBuf>, String>>,
 ) -> CleanRepoStats {
+    clean_repo_internal(
+        root,
+        older_than_days,
+        dry_run,
+        skip_id,
+        quiet,
+        session_idle_days,
+        process_cwds,
+        false,
+        LAND_TARGET_AUTO_PRUNE_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clean_repo_internal(
+    root: &Path,
+    older_than_days: u64,
+    dry_run: bool,
+    skip_id: Option<&str>,
+    quiet: bool,
+    session_idle_days: u64,
+    process_cwds: Option<Result<Vec<PathBuf>, String>>,
+    include_caches: bool,
+    land_target_max_bytes: u64,
+) -> CleanRepoStats {
     let mut removed_worktrees = 0;
     let mut freed_bytes = 0;
     let mut had_errors = false;
@@ -2257,7 +2610,8 @@ pub fn clean_repo_with_options(
             }
             Ok(removal_reason) => {
                 let is_res = ctx.is_research_run(&id);
-                if !is_res && has_uncommitted_changes(&wt_path) {
+                let force_discard = is_discarded_verdict_reason(&removal_reason);
+                if !is_res && !force_discard && has_uncommitted_changes(&wt_path) {
                     if !quiet {
                         println!("kept .wt/{id} (uncommitted changes)");
                     }
@@ -2348,9 +2702,20 @@ pub fn clean_repo_with_options(
 
                     let removed_ok = if is_res {
                         std::fs::remove_dir_all(&wt_path).is_ok()
+                    } else if force_discard {
+                        needs_worktree_prune = true;
+                        match remove_git_worktree(root, &wt_path, true) {
+                            Ok(()) => true,
+                            Err(err) => {
+                                eprintln!("error: {err}");
+                                had_errors = true;
+                                false
+                            }
+                        }
                     } else {
                         let rm_out = std::process::Command::new("git")
-                            .args(["worktree", "remove", wt_path.to_str().unwrap_or("")])
+                            .args(["worktree", "remove"])
+                            .arg(&wt_path)
                             .current_dir(root)
                             .output();
                         needs_worktree_prune = true;
@@ -2441,6 +2806,10 @@ pub fn clean_repo_with_options(
                     }
                     Ok(removal_reason) => {
                         let size = dir_size(&wt.path);
+                        let branch_reason = match &removal_reason {
+                            RemovalReason::CombineCompleted(_) => removal_reason.to_string(),
+                            _ => "merged".to_string(),
+                        };
                         if dry_run {
                             removed_wt_paths.insert(wt_canon.clone());
                             if !quiet {
@@ -2456,7 +2825,9 @@ pub fn clean_repo_with_options(
                                         branch_name,
                                     ) && ctx.get_branch_tip(branch_name).is_some()
                                     {
-                                        println!("would delete branch {branch_name} (merged)");
+                                        println!(
+                                            "would delete branch {branch_name} ({branch_reason})"
+                                        );
                                     }
                                 }
                             }
@@ -2490,80 +2861,84 @@ pub fn clean_repo_with_options(
                                     continue;
                                 }
                             };
-                            let rm_out = std::process::Command::new("git")
-                                .arg("worktree")
-                                .arg("remove")
-                                .arg(&wt.path)
-                                .current_dir(root)
-                                .output();
-                            match rm_out {
-                                Ok(o) if o.status.success() => {
-                                    needs_worktree_prune = true;
-                                    removed_wt_paths.insert(wt_canon.clone());
-                                    freed_bytes += size;
-                                    removed_worktrees += 1;
-                                    if !quiet {
-                                        println!(
-                                            "removed {display_path} ({removal_reason}, {})",
-                                            format_size(size)
-                                        );
-                                    }
-                                    if let Some(ref branch_name) = wt.branch {
-                                        if !branch_checked_out_elsewhere(
-                                            &all_worktrees,
-                                            &removed_wt_paths,
-                                            &wt_canon,
-                                            branch_name,
-                                        ) && ctx.get_branch_tip(branch_name).is_some()
-                                        {
-                                            let del_out = std::process::Command::new("git")
-                                                .args(["branch", "-D", branch_name])
-                                                .current_dir(root)
-                                                .output();
-                                            match del_out {
-                                                Ok(o) if o.status.success() => {
-                                                    ctx.remove_branch(branch_name);
-                                                    if !quiet {
-                                                        println!(
-                                                            "deleted branch {branch_name} (merged)"
-                                                        );
-                                                    }
-                                                }
-                                                Ok(o) => {
-                                                    eprintln!(
-                                                        "error: could not delete branch {branch_name}: {}",
-                                                        String::from_utf8_lossy(&o.stderr).trim()
+                            let is_combine_completed =
+                                matches!(removal_reason, RemovalReason::CombineCompleted(_));
+                            let mut rm_cmd = std::process::Command::new("git");
+                            rm_cmd.arg("worktree").arg("remove");
+                            if is_combine_completed {
+                                rm_cmd.arg("--force");
+                            }
+                            let rm_out = rm_cmd.arg(&wt.path).current_dir(root).output();
+                            let rm_succeeded = matches!(&rm_out, Ok(o) if o.status.success());
+                            if rm_succeeded {
+                                needs_worktree_prune = true;
+                                removed_wt_paths.insert(wt_canon.clone());
+                                freed_bytes += size;
+                                removed_worktrees += 1;
+                                if !quiet {
+                                    println!(
+                                        "removed {display_path} ({removal_reason}, {})",
+                                        format_size(size)
+                                    );
+                                }
+                                if let Some(ref branch_name) = wt.branch {
+                                    if !branch_checked_out_elsewhere(
+                                        &all_worktrees,
+                                        &removed_wt_paths,
+                                        &wt_canon,
+                                        branch_name,
+                                    ) && ctx.get_branch_tip(branch_name).is_some()
+                                    {
+                                        let del_out = std::process::Command::new("git")
+                                            .args(["branch", "-D", branch_name])
+                                            .current_dir(root)
+                                            .output();
+                                        match del_out {
+                                            Ok(o) if o.status.success() => {
+                                                ctx.remove_branch(branch_name);
+                                                if !quiet {
+                                                    println!(
+                                                        "deleted branch {branch_name} ({branch_reason})"
                                                     );
-                                                    had_errors = true;
                                                 }
-                                                Err(e) => {
-                                                    eprintln!(
-                                                        "error: could not delete branch {branch_name}: {e}"
-                                                    );
-                                                    had_errors = true;
-                                                }
+                                            }
+                                            Ok(o) => {
+                                                eprintln!(
+                                                    "error: could not delete branch {branch_name}: {}",
+                                                    String::from_utf8_lossy(&o.stderr).trim()
+                                                );
+                                                had_errors = true;
+                                            }
+                                            Err(e) => {
+                                                eprintln!(
+                                                    "error: could not delete branch {branch_name}: {e}"
+                                                );
+                                                had_errors = true;
                                             }
                                         }
                                     }
                                 }
-                                Ok(o) => {
-                                    let stderr =
-                                        String::from_utf8_lossy(&o.stderr).trim().to_string();
-                                    let stdout =
-                                        String::from_utf8_lossy(&o.stdout).trim().to_string();
-                                    let msg = if !stderr.is_empty() {
-                                        stderr
-                                    } else if !stdout.is_empty() {
-                                        stdout
-                                    } else {
-                                        format!("exit status {}", o.status)
-                                    };
-                                    eprintln!("error: could not remove {display_path}: {msg}");
-                                    had_errors = true;
-                                }
-                                Err(e) => {
-                                    eprintln!("error: could not remove {display_path}: {e}");
-                                    had_errors = true;
+                            } else {
+                                match rm_out {
+                                    Ok(o) => {
+                                        let stderr =
+                                            String::from_utf8_lossy(&o.stderr).trim().to_string();
+                                        let stdout =
+                                            String::from_utf8_lossy(&o.stdout).trim().to_string();
+                                        let msg = if !stderr.is_empty() {
+                                            stderr
+                                        } else if !stdout.is_empty() {
+                                            stdout
+                                        } else {
+                                            format!("exit status {}", o.status)
+                                        };
+                                        eprintln!("error: could not remove {display_path}: {msg}");
+                                        had_errors = true;
+                                    }
+                                    Err(e) => {
+                                        eprintln!("error: could not remove {display_path}: {e}");
+                                        had_errors = true;
+                                    }
                                 }
                             }
                         }
@@ -2596,11 +2971,202 @@ pub fn clean_repo_with_options(
         had_errors = true;
     }
 
+    let (cache_freed, cache_err) =
+        clean_caches_with_threshold(root, include_caches, land_target_max_bytes, dry_run, quiet);
+    freed_bytes += cache_freed;
+    if cache_err {
+        had_errors = true;
+    }
+
     CleanRepoStats {
         removed_worktrees,
         freed_bytes,
         had_errors,
     }
+}
+
+/// Default threshold above which an idle `.wt/land-target` directory is pruned automatically.
+pub const LAND_TARGET_AUTO_PRUNE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// Prunes `.wt/land-target` when idle and oversized (or when `include_caches` is true),
+/// and prunes `.wt/base-check/target` when idle and `include_caches` is true.
+pub fn clean_caches_with_threshold(
+    root: &Path,
+    include_caches: bool,
+    land_target_max_bytes: u64,
+    dry_run: bool,
+    quiet: bool,
+) -> (u64, bool) {
+    let mut freed_bytes = 0u64;
+    let mut had_errors = false;
+    let wt_dir = root.join(".wt");
+
+    let land_target = wt_dir.join("land-target");
+    if land_target.exists() {
+        let land_lock = wt_dir.join("land-check.lock");
+        let size = dir_size(&land_target);
+        let should_prune = include_caches || size > land_target_max_bytes;
+        if should_prune {
+            let reason = if include_caches {
+                "cache"
+            } else {
+                "oversized cache"
+            };
+            if dry_run {
+                match is_worktree_lock_active(&land_lock) {
+                    Ok(true) => {
+                        if !quiet {
+                            println!("kept .wt/land-target (in use)");
+                        }
+                    }
+                    Ok(false) => {
+                        if !quiet {
+                            println!(
+                                "would remove .wt/land-target ({reason}, {})",
+                                format_size(size)
+                            );
+                        }
+                        freed_bytes += size;
+                    }
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        had_errors = true;
+                    }
+                }
+            } else {
+                match try_acquire_worktree_lock(&land_lock) {
+                    Ok(Some(_guard)) => match std::fs::remove_dir_all(&land_target) {
+                        Ok(()) => {
+                            freed_bytes += size;
+                            if !quiet {
+                                println!(
+                                    "removed .wt/land-target ({reason}, {})",
+                                    format_size(size)
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("error: could not remove .wt/land-target: {err}");
+                            had_errors = true;
+                        }
+                    },
+                    Ok(None) => {
+                        if !quiet {
+                            println!("kept .wt/land-target (in use)");
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        had_errors = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if include_caches {
+        let base_target = wt_dir.join("base-check").join("target");
+        if base_target.exists() {
+            let base_lock = wt_dir.join("base-check.lock");
+            let size = dir_size(&base_target);
+            if dry_run {
+                match is_worktree_lock_active(&base_lock) {
+                    Ok(true) => {
+                        if !quiet {
+                            println!("kept .wt/base-check/target (in use)");
+                        }
+                    }
+                    Ok(false) => {
+                        if !quiet {
+                            println!(
+                                "would remove .wt/base-check/target (cache, {})",
+                                format_size(size)
+                            );
+                        }
+                        freed_bytes += size;
+                    }
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        had_errors = true;
+                    }
+                }
+            } else {
+                match try_acquire_worktree_lock(&base_lock) {
+                    Ok(Some(_guard)) => match std::fs::remove_dir_all(&base_target) {
+                        Ok(()) => {
+                            freed_bytes += size;
+                            if !quiet {
+                                println!(
+                                    "removed .wt/base-check/target (cache, {})",
+                                    format_size(size)
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("error: could not remove .wt/base-check/target: {err}");
+                            had_errors = true;
+                        }
+                    },
+                    Ok(None) => {
+                        if !quiet {
+                            println!("kept .wt/base-check/target (in use)");
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        had_errors = true;
+                    }
+                }
+            }
+        }
+    }
+
+    (freed_bytes, had_errors)
+}
+
+/// Cleans one repository, optionally also reclaiming build caches when `include_caches` is true.
+pub fn clean_repo_with_caches(
+    root: &Path,
+    older_than_days: u64,
+    dry_run: bool,
+    skip_id: Option<&str>,
+    quiet: bool,
+    include_caches: bool,
+) -> CleanRepoStats {
+    clean_repo_internal(
+        root,
+        older_than_days,
+        dry_run,
+        skip_id,
+        quiet,
+        DEFAULT_SESSION_IDLE_DAYS,
+        None,
+        include_caches,
+        LAND_TARGET_AUTO_PRUNE_BYTES,
+    )
+}
+
+/// Cleans one repository with an explicit `.wt/land-target` auto-prune threshold.
+pub fn clean_repo_with_caches_and_threshold(
+    root: &Path,
+    older_than_days: u64,
+    dry_run: bool,
+    skip_id: Option<&str>,
+    quiet: bool,
+    include_caches: bool,
+    land_target_max_bytes: u64,
+) -> CleanRepoStats {
+    clean_repo_internal(
+        root,
+        older_than_days,
+        dry_run,
+        skip_id,
+        quiet,
+        DEFAULT_SESSION_IDLE_DAYS,
+        None,
+        include_caches,
+        land_target_max_bytes,
+    )
 }
 
 fn unix_secs_from_system_time(now: std::time::SystemTime) -> Result<u64, String> {
@@ -3231,12 +3797,13 @@ pub fn run(args: &crate::cli::CleanArgs) -> i32 {
     let mut total_freed = 0;
     let mut had_errors = false;
     for repo in &repos {
-        let stats = clean_repo(
+        let stats = clean_repo_with_caches(
             repo,
             args.older_than,
             args.dry_run,
             args.skip.as_deref(),
             args.quiet,
+            args.caches,
         );
         total_freed += stats.freed_bytes;
         if stats.had_errors {
@@ -3294,6 +3861,7 @@ pub fn remove_finished_run(root: &Path, id: &str) -> Result<Option<String>, Stri
             }
             Ok(
                 RemovalReason::SessionMerged(_)
+                | RemovalReason::CombineCompleted(_)
                 | RemovalReason::Verdict(_)
                 | RemovalReason::OlderThan(_)
                 | RemovalReason::ResearchReport
@@ -3568,7 +4136,11 @@ pub fn clean_on_review(root: &Path, id: &str) {
 
     let is_res = ctx.is_research_run(id);
     let removal_reason = match ctx.check_removable(id, 14) {
-        Ok(r) if is_res || !has_uncommitted_changes(&wt_path) => Some(r),
+        Ok(r)
+            if is_res || is_discarded_verdict_reason(&r) || !has_uncommitted_changes(&wt_path) =>
+        {
+            Some(r)
+        }
         Err(err @ (KeptReason::UnreadableVerdict(_) | KeptReason::UnreadableChildState(_))) => {
             eprintln!("error: {err}");
             spawn_background_clean(root, Some(id));
@@ -3606,11 +4178,26 @@ pub fn clean_on_review(root: &Path, id: &str) {
         return;
     }
 
+    let force_discard = is_discarded_verdict_reason(&removal_reason);
     let removed_ok = if is_res {
         std::fs::remove_dir_all(&wt_path).is_ok()
+    } else if force_discard {
+        let ok = match remove_git_worktree(root, &wt_path, true) {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!("error: {err}");
+                false
+            }
+        };
+        let _ = std::process::Command::new("git")
+            .args(["worktree", "prune"])
+            .current_dir(root)
+            .output();
+        ok
     } else {
         let rm_out = std::process::Command::new("git")
-            .args(["worktree", "remove", wt_path.to_str().unwrap_or("")])
+            .args(["worktree", "remove"])
+            .arg(&wt_path)
             .current_dir(root)
             .output();
         let _ = std::process::Command::new("git")
@@ -3668,6 +4255,404 @@ pub fn clean_on_review(root: &Path, id: &str) {
     spawn_background_clean(root, Some(id));
 }
 
+/// Immediately cleans `.wt/combine-<request>`, its `blyte/<request>` branch, and any constituent
+/// `wip/<id>` worktrees/branches whose work is now merged into the default branch after `land`.
+pub fn clean_after_land(root: &Path, request: &str) {
+    let cwds = list_running_process_cwds();
+    clean_after_land_with_cwds(root, request, &cwds);
+}
+
+/// Immediately cleans `.wt/combine-<request>` and merged constituent worktrees using a supplied
+/// list of running process working directories.
+pub fn clean_after_land_with_cwds(root: &Path, request: &str, cwds: &Result<Vec<PathBuf>, String>) {
+    let wt_dir = root.join(".wt");
+    let combine_wt = wt_dir.join(format!("combine-{request}"));
+    let combine_branch = format!("blyte/{request}");
+    let mut needs_prune = false;
+
+    let check_worktree_safe = |wt_path: &Path| -> Result<(), String> {
+        match is_check_worktree_locked(root, wt_path) {
+            Ok(true) => {
+                return Err(format!(
+                    "{} is locked by an active check",
+                    wt_path.display()
+                ))
+            }
+            Ok(false) => {}
+            Err(err) => {
+                return Err(format!(
+                    "cannot verify check lock for {}: {err}",
+                    wt_path.display()
+                ));
+            }
+        }
+        match is_worktree_git_locked(wt_path) {
+            Ok(true) => return Err(format!("{} is git-locked", wt_path.display())),
+            Ok(false) => {}
+            Err(err) => return Err(err),
+        }
+        match cwds {
+            Ok(list) => {
+                if is_worktree_in_use(wt_path, list) {
+                    return Err(format!(
+                        "{} is in use by another process",
+                        wt_path.display()
+                    ));
+                }
+            }
+            Err(err) => {
+                return Err(format!(
+                    "cannot verify running processes for {}: {err}",
+                    wt_path.display()
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    let combine_wt_removed = if combine_wt.exists() || combine_wt.symlink_metadata().is_ok() {
+        match check_worktree_safe(&combine_wt) {
+            Err(reason) => {
+                eprintln!(
+                    "warning: clean after land kept {}: {reason}",
+                    combine_wt.display()
+                );
+                false
+            }
+            Ok(()) => {
+                needs_prune = true;
+                match remove_git_worktree(root, &combine_wt, true) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        eprintln!("warning: clean after land {err}");
+                        false
+                    }
+                }
+            }
+        }
+    } else {
+        true
+    };
+
+    let mut ctx = CleanContext::new(root);
+    if combine_wt_removed && ctx.get_branch_tip(&combine_branch).is_some() {
+        if let Err(err) = delete_wip_branch_strict(root, &combine_branch) {
+            eprintln!("warning: clean after land could not delete {combine_branch}: {err}");
+        } else {
+            ctx.remove_branch(&combine_branch);
+        }
+    }
+
+    let mut run_ids = std::collections::BTreeSet::new();
+    match crate::requests::load_combine_record(root, request) {
+        Ok(Some(rec)) => {
+            for r in rec.runs {
+                run_ids.insert(r.id);
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!(
+                "warning: clean after land could not load combine record for {request}: {err}"
+            );
+        }
+    }
+    match std::fs::read_dir(&wt_dir) {
+        Ok(entries) => {
+            for entry_res in entries {
+                let entry = match entry_res {
+                    Ok(e) => e,
+                    Err(err) => {
+                        eprintln!(
+                            "warning: clean after land could not read entry in {}: {err}",
+                            wt_dir.display()
+                        );
+                        continue;
+                    }
+                };
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                let Some(run_id) = name_str.strip_suffix(".start.json") else {
+                    continue;
+                };
+                let path = entry.path();
+                let raw = match std::fs::read_to_string(&path) {
+                    Ok(s) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        eprintln!(
+                            "warning: clean after land could not read {}: {err}",
+                            path.display()
+                        );
+                        continue;
+                    }
+                };
+                let val = match serde_json::from_str::<serde_json::Value>(&raw) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        eprintln!(
+                            "warning: clean after land could not parse {}: {err}",
+                            path.display()
+                        );
+                        continue;
+                    }
+                };
+                if val.get("request").and_then(|v| v.as_str()) == Some(request) {
+                    run_ids.insert(run_id.to_string());
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            eprintln!(
+                "warning: clean after land could not read {}: {err}",
+                wt_dir.display()
+            );
+        }
+    }
+
+    for id in run_ids {
+        match is_run_currently_running(root, &id) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(err) => {
+                eprintln!("warning: clean after land could not check process state of {id}: {err}");
+                continue;
+            }
+        }
+        let branch_name = format!("wip/{id}");
+        let is_merged = match ctx.check_run_merged(&id) {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(err) => {
+                eprintln!("warning: clean after land could not check merge status of {id}: {err}");
+                false
+            }
+        };
+        if !is_merged {
+            continue;
+        }
+        let run_wt = wt_dir.join(&id);
+        let wt_removed = if run_wt.exists() {
+            if let Err(reason) = check_worktree_safe(&run_wt) {
+                eprintln!(
+                    "warning: clean after land kept {}: {reason}",
+                    run_wt.display()
+                );
+                false
+            } else if has_uncommitted_changes(&run_wt) {
+                false
+            } else {
+                let had_prior = crate::removal_record::path(root, &id).exists();
+                if let Err(err) =
+                    crate::removal_record::record_removal(root, &id, &RemovalReason::Merged)
+                {
+                    eprintln!("warning: clean after land could not record removal for {id}: {err}");
+                    false
+                } else {
+                    needs_prune = true;
+                    match remove_git_worktree(root, &run_wt, false) {
+                        Ok(()) => true,
+                        Err(err) => {
+                            if !had_prior {
+                                let _ =
+                                    std::fs::remove_file(crate::removal_record::path(root, &id));
+                            }
+                            eprintln!("warning: clean after land {err}");
+                            false
+                        }
+                    }
+                }
+            }
+        } else {
+            true
+        };
+
+        if wt_removed && ctx.get_branch_tip(&branch_name).is_some() {
+            if let Err(err) = delete_wip_branch_strict(root, &branch_name) {
+                eprintln!("warning: clean after land could not delete {branch_name}: {err}");
+            } else {
+                ctx.remove_branch(&branch_name);
+            }
+        }
+    }
+
+    if needs_prune {
+        match std::process::Command::new("git")
+            .args(["worktree", "prune"])
+            .current_dir(root)
+            .output()
+        {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                eprintln!(
+                    "warning: clean after land git worktree prune failed: {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                );
+            }
+            Err(err) => {
+                eprintln!("warning: clean after land could not run git worktree prune: {err}");
+            }
+        }
+    }
+}
+
+/// Snapshot of ref tips used to key cached merge checks.
+#[derive(Debug, Clone)]
+pub struct RefTipsSnapshot {
+    pub default_branch_tip: Option<String>,
+    pub origin_default_tip: Option<String>,
+    pub branch_tips: HashMap<String, String>,
+}
+
+impl RefTipsSnapshot {
+    /// Captures local and `origin/<default>` branch tips in a single git invocation.
+    pub fn load(root: &Path) -> Result<Self, String> {
+        let mut branch_tips = HashMap::new();
+        let mut remote_tips = HashMap::new();
+        let out = std::process::Command::new("git")
+            .args([
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/heads",
+                "refs/remotes/origin",
+            ])
+            .current_dir(root)
+            .output()
+            .map_err(|e| format!("failed to run git for-each-ref: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git for-each-ref failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some((refname, sha)) = line.split_once(' ') {
+                if let Some(name) = refname.strip_prefix("refs/heads/") {
+                    branch_tips.insert(name.to_string(), sha.to_string());
+                } else if let Some(name) = refname.strip_prefix("refs/remotes/") {
+                    remote_tips.insert(name.to_string(), sha.to_string());
+                }
+            }
+        }
+        let default_branch = find_default_branch(root);
+        let default_branch_tip = branch_tips.get(&default_branch).cloned();
+        let origin_default_tip = remote_tips
+            .get(&format!("origin/{default_branch}"))
+            .cloned();
+        Ok(Self {
+            default_branch_tip,
+            origin_default_tip,
+            branch_tips,
+        })
+    }
+
+    /// Returns the tip SHA of a local branch (without `refs/heads/`).
+    pub fn branch_tip(&self, branch: &str) -> Option<&str> {
+        self.branch_tips.get(branch).map(String::as_str)
+    }
+}
+
+type MergeCacheKey = (Option<String>, Option<String>, String);
+
+/// In-memory ref-tip-cached wrapper around `CleanContext` merge detection.
+#[derive(Debug, Default)]
+pub struct RefTipMergeCache {
+    entries: HashMap<MergeCacheKey, Option<String>>,
+}
+
+impl RefTipMergeCache {
+    /// Creates an empty ref-tip merge cache.
+    pub fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+
+    /// Returns the merge kind (`"ancestor"`, `"cherry-pick"`, or `"squash"`) if `branch` is
+    /// already merged into the default branch, reusing cached results when ref tips match.
+    pub fn branch_merged_kind<'a>(
+        &mut self,
+        root: &'a Path,
+        snapshot: &RefTipsSnapshot,
+        branch: &str,
+        ctx: &mut Option<CleanContext<'a>>,
+    ) -> Option<String> {
+        let tip = snapshot.branch_tip(branch)?;
+        let key = (
+            snapshot.default_branch_tip.clone(),
+            snapshot.origin_default_tip.clone(),
+            tip.to_string(),
+        );
+        if let Some(cached) = self.entries.get(&key) {
+            return cached.clone();
+        }
+        let clean_ctx = ctx.get_or_insert_with(|| CleanContext::new(root));
+        let kind = clean_ctx.is_commit_merged_kind(tip).map(str::to_string);
+        self.entries.insert(key, kind.clone());
+        kind
+    }
+
+    /// Returns the merge kind for a commit SHA directly, keyed by `(default_tip, origin_tip, sha)`.
+    pub fn commit_merged_kind<'a>(
+        &mut self,
+        root: &'a Path,
+        snapshot: &RefTipsSnapshot,
+        sha: &str,
+        ctx: &mut Option<CleanContext<'a>>,
+    ) -> Option<String> {
+        let key = (
+            snapshot.default_branch_tip.clone(),
+            snapshot.origin_default_tip.clone(),
+            sha.to_string(),
+        );
+        if let Some(cached) = self.entries.get(&key) {
+            return cached.clone();
+        }
+        let clean_ctx = ctx.get_or_insert_with(|| CleanContext::new(root));
+        let kind = clean_ctx.is_commit_merged_kind(sha).map(str::to_string);
+        self.entries.insert(key, kind.clone());
+        kind
+    }
+
+    /// Returns the number of cached entries (for diagnostics and testing).
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns whether the cache is empty.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Returns the recorded `base_sha` from `.wt/<id>.start.json`, if present.
+pub fn run_start_base_sha(root: &Path, id: &str) -> Result<Option<String>, String> {
+    let path = root.join(".wt").join(format!("{id}.start.json"));
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
+    };
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+    Ok(val
+        .get("base_sha")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string))
+}
+
+/// Process-wide ref-tip-cached merge detector shared across surface API calls and request status checks.
+pub fn global_merge_cache() -> &'static std::sync::Mutex<RefTipMergeCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<RefTipMergeCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(RefTipMergeCache::new()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{run_clean_surfaces_at, unix_secs_from_system_time};
@@ -3700,5 +4685,59 @@ mod tests {
             .expect("pre-epoch SystemTime");
         let had_errors = run_clean_surfaces_at(tmp.path(), 14, false, true, pre_epoch);
         assert!(had_errors, "pre-epoch system clock must set had_errors");
+    }
+
+    #[test]
+    fn combine_worktree_request_id_errors_on_missing_root_or_worktree() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let existing_wt = tmp.path().join(".wt").join("combine-req1");
+        std::fs::create_dir_all(&existing_wt).expect("create combine dir");
+
+        let missing_root = tmp.path().join("no-such-root");
+        let root_err = super::combine_worktree_request_id(&missing_root, &existing_wt)
+            .expect_err("missing root must fail");
+        assert!(
+            root_err.contains(&missing_root.display().to_string()),
+            "error should name missing root: {root_err}"
+        );
+
+        let missing_wt = tmp.path().join(".wt").join("combine-missing");
+        let wt_err = super::combine_worktree_request_id(tmp.path(), &missing_wt)
+            .expect_err("missing worktree path must fail");
+        assert!(
+            wt_err.contains(&missing_wt.display().to_string()),
+            "error should name missing worktree path: {wt_err}"
+        );
+
+        assert_eq!(
+            super::combine_worktree_request_id(tmp.path(), &existing_wt),
+            Ok(Some("req1".to_string()))
+        );
+
+        let root_no_wt = tempfile::tempdir().expect("tempdir");
+        let outside = root_no_wt.path().join("other");
+        std::fs::create_dir_all(&outside).expect("create other dir");
+        assert_eq!(
+            super::combine_worktree_request_id(root_no_wt.path(), &outside),
+            Ok(None)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn combine_worktree_request_id_errors_on_dangling_wt_symlink() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("nonexistent-wt-target");
+        let wt_link = tmp.path().join(".wt");
+        std::os::unix::fs::symlink(&target, &wt_link).expect("create dangling .wt symlink");
+        let existing_wt = tmp.path().join("other-wt");
+        std::fs::create_dir_all(&existing_wt).expect("create other dir");
+
+        let err = super::combine_worktree_request_id(tmp.path(), &existing_wt)
+            .expect_err("dangling .wt symlink must fail canonicalize");
+        assert!(
+            err.contains(".wt"),
+            "error should name .wt directory: {err}"
+        );
     }
 }

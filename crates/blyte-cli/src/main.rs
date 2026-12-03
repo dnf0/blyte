@@ -40,7 +40,11 @@ fn main() {
             Some(blyte_cli::cli::Command::Review(args)) => match args.verdict {
                 Some(blyte_cli::cli::ReviewVerdict::Accepted) => Some("review --verdict accepted"),
                 Some(blyte_cli::cli::ReviewVerdict::Fixed) => Some("review --verdict fixed"),
-                Some(blyte_cli::cli::ReviewVerdict::Redone) | None => None,
+                Some(
+                    blyte_cli::cli::ReviewVerdict::Redone
+                    | blyte_cli::cli::ReviewVerdict::Dismissed,
+                )
+                | None => None,
             },
             _ => None,
         };

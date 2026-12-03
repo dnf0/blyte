@@ -618,3 +618,81 @@ fn review_of_a_non_research_run_with_unrelated_worktree_and_no_base_sha_errors()
     );
     assert!(stderr.contains("shares no history"), "stderr: {stderr}");
 }
+
+#[test]
+fn dismiss_records_verdict_clears_hold_and_removes_dirty_worktree() {
+    let repo = init_repo();
+    let root = repo.path();
+    let wt = root.join(".wt/D1");
+    git(
+        root,
+        &["worktree", "add", "-b", "wip/D1", wt.to_str().unwrap()],
+    );
+    std::fs::write(wt.join("dirty.tmp"), "uncommitted crash file\n").unwrap();
+    write_code_run(root, "D1", "error");
+    std::fs::write(
+        root.join(".wt/D1.start.json"),
+        serde_json::json!({ "id": "D1", "pid": 999999 }).to_string(),
+    )
+    .unwrap();
+    set_hold(root, "D1", "investigating", 1600).unwrap();
+    assert!(read_hold(root, "D1").unwrap().is_some());
+
+    let decision = decide(root, "D1", Action::Dismiss, Some("obsolete"), 1700).unwrap();
+    assert_eq!(
+        decision,
+        Decision {
+            run: "D1".to_string(),
+            action: Action::Dismiss,
+            note: Some("obsolete".to_string()),
+            conversation_message: None,
+        }
+    );
+    let verdict: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join(".wt/D1.verdict.json")).unwrap())
+            .unwrap();
+    assert_eq!(verdict["verdict"], "dismissed");
+    assert_eq!(verdict["notes"], "obsolete");
+    assert!(
+        read_hold(root, "D1").unwrap().is_none(),
+        "dismiss must clear any existing hold"
+    );
+    assert!(
+        !wt.exists(),
+        "dismiss must immediately remove dirty worktree"
+    );
+    assert!(blyte_cli::combine::is_left_out_verdict(Some(
+        blyte_cli::cli::ReviewVerdict::Dismissed
+    )));
+}
+
+#[test]
+fn unhold_clears_hold_without_recording_verdict() {
+    let repo = init_repo();
+    let root = repo.path();
+    write_code_run(root, "U1", "verified");
+    set_hold(root, "U1", "waiting on review", 1600).unwrap();
+    assert_eq!(
+        read_hold(root, "U1").unwrap(),
+        Some(Hold {
+            note: "waiting on review".to_string(),
+            ts: 1600,
+        })
+    );
+
+    let decision = decide(root, "U1", Action::Unhold, None, 1700).unwrap();
+    assert_eq!(
+        decision,
+        Decision {
+            run: "U1".to_string(),
+            action: Action::Unhold,
+            note: None,
+            conversation_message: None,
+        }
+    );
+    assert!(read_hold(root, "U1").unwrap().is_none());
+    assert!(
+        !root.join(".wt/U1.verdict.json").exists(),
+        "unhold must not record a verdict"
+    );
+}

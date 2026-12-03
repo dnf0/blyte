@@ -3153,3 +3153,319 @@ fn landed_request_shows_landed_in_api_and_rejects_publish_actions() {
     assert_eq!(item_after_cleanup["landed"], true);
     assert_eq!(item_after_cleanup["pull_request_url"], pr_url);
 }
+
+#[test]
+fn squash_merged_run_sets_already_merged_and_marks_combined_request_landed() {
+    let (repo, base) = init_repo_with_gate("true");
+    let root = repo.path();
+    let now = now_secs();
+
+    create_run_branch(root, "SQ1", &base, "sq1.txt", "squash work\n", "feat: sq1");
+    write_start_file(root, "SQ1", Some("req-sq"), &base, now, false);
+    write_summary(root, "SQ1", "verified", Some("wip/SQ1"));
+    write_checks(root, "SQ1", &[]);
+
+    let (surface, _prompts) =
+        make_surface(root.to_path_buf(), FakePublisher::ok("https://example/sq"));
+    assert!(maybe_combine(&surface, "req-sq").unwrap());
+    surface.requests.wait_for_idle("req-sq");
+
+    let runs_before = parse_json(&route(&surface, &get(&surface, "/api/runs"), now + 1));
+    let runs_arr = runs_before["runs"].as_array().unwrap();
+    assert_eq!(runs_arr.len(), 1);
+    assert!(runs_arr[0].get("already_merged").is_none() || runs_arr[0]["already_merged"].is_null());
+
+    std::fs::write(root.join("sq1.txt"), "squash work\n").unwrap();
+    git(root, &["add", "sq1.txt"]);
+    git(
+        root,
+        &["commit", "-qm", "feat: squash-merge sq1", "--no-gpg-sign"],
+    );
+
+    let runs_after = parse_json(&route(&surface, &get(&surface, "/api/runs"), now + 2));
+    let runs_arr_after = runs_after["runs"].as_array().unwrap();
+    assert_eq!(runs_arr_after.len(), 1);
+    assert_eq!(
+        runs_arr_after[0]["already_merged"].as_str(),
+        Some("squash"),
+        "expected squash already_merged in {}",
+        runs_arr_after[0]
+    );
+
+    let runs_cached = parse_json(&route(&surface, &get(&surface, "/api/runs"), now + 3));
+    assert_eq!(
+        runs_cached["runs"][0]["already_merged"].as_str(),
+        Some("squash")
+    );
+
+    let reqs = parse_json(&route(&surface, &get(&surface, "/api/requests"), now + 4));
+    let req_arr = reqs.as_array().unwrap();
+    assert_eq!(req_arr.len(), 1);
+    assert_eq!(req_arr[0]["request"], "req-sq");
+    assert_eq!(req_arr[0]["state"], "landed");
+    assert_eq!(req_arr[0]["landed"], true);
+    assert_eq!(req_arr[0]["landed_reason"], "merged_in_main");
+
+    assert!(
+        !maybe_combine(&surface, "req-sq").unwrap(),
+        "already-merged request must not re-combine"
+    );
+}
+
+#[test]
+fn archive_and_unarchive_request_endpoints_and_skip_combine() {
+    let (repo, base) = init_repo_with_gate("true");
+    let root = repo.path();
+    let now = now_secs();
+
+    create_run_branch(root, "AR1", &base, "ar1.txt", "archive me\n", "feat: ar1");
+    write_start_file(root, "AR1", Some("req-arch"), &base, now, false);
+    write_summary(root, "AR1", "verified", Some("wip/AR1"));
+    write_checks(root, "AR1", &[]);
+
+    let (surface, _prompts) =
+        make_surface(root.to_path_buf(), FakePublisher::ok("https://example/ar"));
+
+    let arch_resp = route(
+        &surface,
+        &post_json_with_token(
+            "/api/requests/req-arch/archive",
+            Some(&surface.token),
+            &json!({}),
+        ),
+        now + 1,
+    );
+    assert_eq!(arch_resp.status, 200, "body: {:?}", arch_resp.body);
+    let arch_body = parse_json(&arch_resp);
+    assert_eq!(arch_body["state"], "archived");
+    assert!(arch_body["archived_at"].as_u64().is_some());
+
+    let reqs = parse_json(&route(&surface, &get(&surface, "/api/requests"), now + 2));
+    assert_eq!(reqs[0]["state"], "archived");
+    assert!(reqs[0]["archived_at"].as_u64().is_some());
+
+    assert!(
+        !maybe_combine(&surface, "req-arch").unwrap(),
+        "archived request must be skipped by maybe_combine"
+    );
+
+    let unarch_resp = route(
+        &surface,
+        &post_json_with_token(
+            "/api/requests/req-arch/unarchive",
+            Some(&surface.token),
+            &json!({}),
+        ),
+        now + 3,
+    );
+    assert_eq!(unarch_resp.status, 200, "body: {:?}", unarch_resp.body);
+    let unarch_body = parse_json(&unarch_resp);
+    assert_ne!(unarch_body["state"], "archived");
+    assert!(unarch_body.get("archived_at").is_none() || unarch_body["archived_at"].is_null());
+
+    assert!(
+        maybe_combine(&surface, "req-arch").unwrap(),
+        "unarchived ready request can combine again"
+    );
+    surface.requests.wait_for_idle("req-arch");
+}
+
+#[test]
+fn dismiss_action_does_not_trigger_combine_or_inject_chat_prompt() {
+    let (repo, base) = init_repo_with_gate("true");
+    let root = repo.path();
+    let now = now_secs();
+
+    create_run_branch(root, "DM1", &base, "dm1.txt", "one\n", "feat: dm1");
+    write_start_file(root, "DM1", Some("req-dm"), &base, now, false);
+    write_summary(root, "DM1", "error", Some("wip/DM1"));
+    write_checks(root, "DM1", &[]);
+
+    let (surface, prompts) =
+        make_surface(root.to_path_buf(), FakePublisher::ok("https://example/dm"));
+    let resp = route(
+        &surface,
+        &post_json_with_token(
+            "/api/runs/DM1/decision",
+            Some(&surface.token),
+            &json!({ "action": "dismiss" }),
+        ),
+        now + 1,
+    );
+    assert_eq!(resp.status, 200, "body: {:?}", resp.body);
+    surface.requests.wait_all_idle();
+    assert!(
+        !root.join(".wt/combined/req-dm.json").exists(),
+        "dismiss must not trigger maybe_combine"
+    );
+    assert!(
+        prompts.lock().unwrap().is_empty(),
+        "dismiss must not inject a chat prompt"
+    );
+}
+
+#[test]
+fn waiting_request_with_stale_merged_combine_record_does_not_report_landed() {
+    let (repo, base) = init_repo_with_gate("true");
+    let root = repo.path();
+    let now = now_secs();
+
+    create_run_branch(root, "SB1", &base, "sb.txt", "v1\n", "feat: sb1 v1");
+    write_start_file(root, "SB1", Some("req-sb"), &base, now, false);
+    write_summary(root, "SB1", "verified", Some("wip/SB1"));
+    write_checks(root, "SB1", &[]);
+
+    let (surface, _prompts) =
+        make_surface(root.to_path_buf(), FakePublisher::ok("https://example/sb"));
+    assert!(maybe_combine(&surface, "req-sb").unwrap());
+    surface.requests.wait_for_idle("req-sb");
+
+    git(root, &["merge", "--ff-only", "blyte/req-sb"]);
+
+    let reqs_landed = parse_json(&route(&surface, &get(&surface, "/api/requests"), now + 1));
+    assert_eq!(reqs_landed[0]["state"], "landed");
+
+    let prev_tip = git(root, &["rev-parse", "wip/SB1"]);
+    fast_import_commit(
+        root,
+        "wip/SB1",
+        Some(&prev_tip),
+        &[("sb.txt", "v2 after send back\n")],
+        "fix: send back follow-up",
+    );
+    write_summary(root, "SB1", "gate_failed", Some("wip/SB1"));
+
+    let reqs_changed = parse_json(&route(&surface, &get(&surface, "/api/requests"), now + 2));
+    assert_eq!(
+        reqs_changed[0]["state"], "waiting",
+        "new commits on same run ID must not falsely report landed: {reqs_changed}"
+    );
+    assert_eq!(reqs_changed[0]["landed"], false);
+
+    let rec = blyte_cli::requests::load_combine_record(root, "req-sb")
+        .unwrap()
+        .expect("combine record exists");
+    git(root, &["branch", "-f", "wip/SB1", &rec.runs[0].tip]);
+    std::fs::remove_file(root.join(".wt/SB1.json")).unwrap();
+
+    let reqs_running = parse_json(&route(&surface, &get(&surface, "/api/requests"), now + 3));
+    assert_eq!(
+        reqs_running[0]["state"], "waiting",
+        "unfinished/re-running run on same run ID must not falsely report landed: {reqs_running}"
+    );
+    assert_eq!(reqs_running[0]["landed"], false);
+}
+
+#[test]
+fn failed_zero_commit_run_without_start_base_does_not_report_already_merged() {
+    let (repo, base) = init_repo_with_gate("true");
+    let root = repo.path();
+    let now = now_secs();
+    std::fs::create_dir_all(root.join(".wt")).unwrap();
+
+    git(root, &["branch", "wip/Z1", &base]);
+    std::fs::write(
+        root.join(".wt/Z1.start.json"),
+        serde_json::to_string_pretty(&json!({
+            "id": "Z1",
+            "base": "main",
+            "started_at": now,
+            "task": "failed zero-commit without base_sha",
+            "research": false,
+            "surface": "s00000000000000aa",
+        }))
+        .unwrap()
+            + "\n",
+    )
+    .unwrap();
+    write_summary(root, "Z1", "error", Some("wip/Z1"));
+
+    git(root, &["branch", "wip/Z2", &base]);
+    std::fs::write(
+        root.join(".wt/Z2.start.json"),
+        serde_json::to_string_pretty(&json!({
+            "id": "Z2",
+            "base": "main",
+            "base_sha": "",
+            "started_at": now,
+            "task": "cancelled zero-commit with empty base_sha",
+            "research": false,
+            "surface": "s00000000000000aa",
+        }))
+        .unwrap()
+            + "\n",
+    )
+    .unwrap();
+    write_summary(root, "Z2", "cancelled", Some("wip/Z2"));
+
+    let (surface, _prompts) =
+        make_surface(root.to_path_buf(), FakePublisher::ok("https://example/z"));
+    let runs_resp = parse_json(&route(&surface, &get(&surface, "/api/runs"), now + 1));
+    let runs = runs_resp["runs"].as_array().unwrap();
+
+    let z1 = runs
+        .iter()
+        .find(|r| r["id"] == "Z1")
+        .expect("Z1 should appear in /api/runs");
+    assert_eq!(z1["outcome"], "error");
+    assert!(
+        z1.get("already_merged").is_none() || z1["already_merged"].is_null(),
+        "zero-commit failed run without base_sha must not be marked already_merged: {z1}"
+    );
+
+    let z2 = runs
+        .iter()
+        .find(|r| r["id"] == "Z2")
+        .expect("Z2 should appear in /api/runs");
+    assert_eq!(z2["outcome"], "cancelled");
+    assert!(
+        z2.get("already_merged").is_none() || z2["already_merged"].is_null(),
+        "zero-commit cancelled run with empty base_sha must not be marked already_merged: {z2}"
+    );
+}
+
+#[test]
+fn waiting_request_with_failed_followup_at_recorded_tip_does_not_report_landed() {
+    let (repo, base) = init_repo_with_gate("true");
+    let root = repo.path();
+    let now = now_secs();
+
+    create_run_branch(root, "FF1", &base, "ff.txt", "v1\n", "feat: ff1 v1");
+    write_start_file(root, "FF1", Some("req-ff"), &base, now, false);
+    write_summary(root, "FF1", "verified", Some("wip/FF1"));
+    write_checks(root, "FF1", &[]);
+
+    let (surface, _prompts) =
+        make_surface(root.to_path_buf(), FakePublisher::ok("https://example/ff"));
+    assert!(maybe_combine(&surface, "req-ff").unwrap());
+    surface.requests.wait_for_idle("req-ff");
+
+    git(root, &["merge", "--ff-only", "blyte/req-ff"]);
+
+    let reqs_landed = parse_json(&route(&surface, &get(&surface, "/api/requests"), now + 1));
+    assert_eq!(reqs_landed[0]["state"], "landed");
+    assert_eq!(reqs_landed[0]["landed"], true);
+
+    for (idx, failed_outcome) in [
+        "error",
+        "gate_failed",
+        "budget_exhausted",
+        "blocked",
+        "no_changes",
+    ]
+    .iter()
+    .enumerate()
+    {
+        write_summary(root, "FF1", failed_outcome, Some("wip/FF1"));
+        let reqs = parse_json(&route(
+            &surface,
+            &get(&surface, "/api/requests"),
+            now + 2 + idx as u64,
+        ));
+        assert_eq!(
+            reqs[0]["state"], "waiting",
+            "failed follow-up outcome {failed_outcome} at recorded tip must report waiting, not landed: {reqs}"
+        );
+        assert_eq!(reqs[0]["landed"], false);
+    }
+}

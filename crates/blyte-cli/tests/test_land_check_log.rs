@@ -234,6 +234,7 @@ fn failed_check_error_names_the_log() {
             pushed_commit: Some(commit.clone()),
             pull_request_url: Some(pr_url.to_string()),
             landed_head: None,
+            archived_at: None,
         },
     )
     .unwrap();

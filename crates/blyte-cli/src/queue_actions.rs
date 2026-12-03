@@ -17,6 +17,8 @@ pub enum Action {
     SendBack,
     Redo,
     Hold,
+    Unhold,
+    Dismiss,
     MarkRead,
 }
 
@@ -92,6 +94,7 @@ pub fn read_verdict(root: &Path, id: &str) -> Result<Option<ReviewVerdict>, Stri
         "accepted" => ReviewVerdict::Accepted,
         "fixed" => ReviewVerdict::Fixed,
         "redone" => ReviewVerdict::Redone,
+        "dismissed" => ReviewVerdict::Dismissed,
         other => {
             return Err(format!(
                 "{} has unknown verdict '{other}'",
@@ -1147,6 +1150,21 @@ pub fn decide_in_place(
             set_hold_in(records_dir, id, text, now)?;
             None
         }
+        Action::Unhold => {
+            clear_hold_in(records_dir, id)?;
+            None
+        }
+        Action::Dismiss => {
+            crate::in_place_review::record_verdict_at(
+                records_dir,
+                id,
+                ReviewVerdict::Dismissed,
+                trimmed_note.as_deref().unwrap_or(""),
+                now,
+            )?;
+            clear_hold_in(records_dir, id)?;
+            None
+        }
         Action::MarkRead => {
             if !is_research {
                 return Err(format!("run {id} is not a research run"));
@@ -1252,6 +1270,21 @@ pub fn decide(
                 return Err(format!("a note is required to hold run {id}"));
             };
             set_hold(root, id, text, now)?;
+            None
+        }
+        Action::Unhold => {
+            clear_hold(root, id)?;
+            None
+        }
+        Action::Dismiss => {
+            record_verdict(
+                root,
+                id,
+                ReviewVerdict::Dismissed,
+                trimmed_note.as_deref().unwrap_or(""),
+                now,
+            )?;
+            clear_hold(root, id)?;
             None
         }
         Action::MarkRead => {

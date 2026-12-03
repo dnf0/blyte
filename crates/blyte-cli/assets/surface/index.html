@@ -3463,9 +3463,102 @@
     }
 
     .outcome-pill.request-done,
-    .outcome-pill.request-landed {
+    .outcome-pill.request-landed,
+    .outcome-pill.request-archived {
       background: var(--merged-soft);
       border-color: var(--merged);
+    }
+
+    .merged-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      background: var(--merged-soft);
+      border: 1px solid var(--merged);
+      color: var(--merged);
+      white-space: nowrap;
+    }
+
+    .already-merged-section {
+      border-style: dashed;
+      opacity: 0.92;
+    }
+
+    .already-merged-head {
+      cursor: pointer;
+      list-style: none;
+    }
+
+    .already-merged-head::-webkit-details-marker {
+      display: none;
+    }
+
+    .already-merged-head .group-name::before {
+      content: "▸ ";
+      display: inline-block;
+      margin-right: 4px;
+    }
+
+    .already-merged-section[open] > .already-merged-head .group-name::before {
+      content: "▾ ";
+    }
+
+    .clean-row.is-busy,
+    .exception-card.is-busy,
+    .research-card.is-busy {
+      opacity: 0.72;
+    }
+
+    .active-requests-strip {
+      border-bottom: 1px solid var(--color-line);
+      background: var(--color-surface);
+      padding: 8px 12px;
+      flex-shrink: 0;
+    }
+
+    .active-requests-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .active-requests-toggle {
+      background: none;
+      border: none;
+      padding: 2px 0;
+      font: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--color-ink);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .active-requests-toggle::before {
+      content: "▸";
+      font-size: 11px;
+    }
+
+    .active-requests-toggle[aria-expanded="true"]::before {
+      content: "▾";
+    }
+
+    .active-requests-body {
+      margin-top: 8px;
+      max-height: 240px;
+      overflow-y: auto;
+    }
+
+    .active-requests-body .request-card {
+      padding: 8px 10px;
+      gap: 6px;
     }
 
     .outcome-pill.request-redone {
@@ -4404,7 +4497,6 @@
         <div class="pane-head map-pane-head">
           <div id="map-tabs" role="tablist" aria-label="Map view">
             <button type="button" class="mode-btn active" data-map-tab="runs" role="tab" aria-selected="true">Runs</button>
-            <button type="button" class="mode-btn" id="map-tab-requests" data-map-tab="requests" role="tab" aria-selected="false">Requests</button>
             <button type="button" class="mode-btn" data-map-tab="system" role="tab" aria-selected="false">System</button>
             <button type="button" class="mode-btn" data-map-tab="data" role="tab" aria-selected="false">Data</button>
           </div>
@@ -4412,14 +4504,17 @@
             <button type="button" id="map-wide" class="btn btn-ghost" aria-pressed="false">Wide</button>
           </div>
         </div>
+        <div id="active-requests-strip" class="active-requests-strip" role="region" aria-label="Active PRs &amp; Requests" hidden>
+          <div class="active-requests-head">
+            <button type="button" id="active-requests-toggle" class="active-requests-toggle" aria-expanded="true">Active PRs &amp; Requests (0)</button>
+          </div>
+          <div id="requests" class="requests-list active-requests-body"></div>
+        </div>
         <div id="map-meta-bar" class="map-meta-bar" hidden>
           <div id="map-outside" class="map-outside nums" hidden></div>
           <div id="map-notes" class="map-notes" hidden></div>
         </div>
         <div id="map"></div>
-        <div id="requests-panel" class="map-panel" role="region" aria-label="Requests" hidden>
-          <div id="requests" class="requests-list"></div>
-        </div>
         <div id="map-system" class="map-panel" hidden></div>
         <div id="map-data" class="map-panel" hidden>
           <div id="map-data-head" class="map-data-head" hidden>
@@ -4518,9 +4613,11 @@
     let requestsPollTimer = null;
     const requestPushInFlight = new Set();
     const requestPrInFlight = new Set();
+    const requestArchiveInFlight = new Set();
     const requestPrFormOpen = new Set();
     const requestPrDrafts = new Map();
     const requestCardErrors = new Map();
+    let activeRequestsExpanded = true;
     let lastRequestsSig = "";
 
     let serverLost = false;
@@ -4532,6 +4629,10 @@
     const noteDrafts = new Map();
     const noteErrors = new Map();
     const cardErrors = new Map();
+    const decisionInFlight = new Map();
+    const acceptAllCleanInFlight = new Set();
+    let alreadyMergedOpen = false;
+    let dismissAllMergedInFlight = false;
     const pendingUndoConfirm = new Set();
     const undoInFlight = new Set();
     const undoResults = new Map();
@@ -5227,6 +5328,9 @@
         if (hasOwn(r, "undone") && typeof r.undone !== "boolean") {
           return "/api/runs: runs[" + i + "] invalid field undone";
         }
+        if (hasOwn(r, "already_merged") && r.already_merged !== null && typeof r.already_merged !== "string") {
+          return "/api/runs: runs[" + i + "] invalid field already_merged";
+        }
       }
       if (!Array.isArray(data.skipped)) return "/api/runs: missing skipped array";
       for (let i = 0; i < data.skipped.length; i++) {
@@ -5267,6 +5371,24 @@
       return run.research ? RESEARCH_GROUP : IN_PROGRESS_GROUP;
     }
 
+    function isAlreadyMerged(run) {
+      return Boolean(run && typeof run.already_merged === "string" && run.already_merged.length > 0);
+    }
+
+    function canAcceptRun(run) {
+      if (!run || isAlreadyMerged(run) || run.undone) return false;
+      if (run.outcome === "verified") return true;
+      if (run.in_place === true && run.outcome === "finished") return true;
+      return false;
+    }
+
+    function canDismissRun(run) {
+      if (!run) return false;
+      if (isAlreadyMerged(run)) return true;
+      if (run.in_place === true && run.outcome === "finished") return Boolean(run.undone);
+      return run.outcome !== "verified";
+    }
+
     function isUndecided(run) {
       if (optimisticDecisionKeys.has(run.key)) return false;
       return run.verdict === null && !(run.combined && run.card === "clean" && run.hold === null);
@@ -5286,7 +5408,7 @@
         else hasInProgressCode = true;
       }
       for (const r of liveRuns.runs) {
-        if (!isUndecided(r)) continue;
+        if (!isUndecided(r) || isAlreadyMerged(r)) continue;
         if (r.card === "research") hasResearch = true;
         else if (r.group === null) hasNoFiles = true;
         else named.add(r.group);
@@ -5301,18 +5423,24 @@
     function computeState() {
       const inProgress = liveRuns.running.slice();
       const undecidedArrived = [];
+      const alreadyMergedArrived = [];
       const waitingGroupSet = new Set();
 
       for (const r of liveRuns.runs) {
         if (isUndecided(r)) {
-          undecidedArrived.push(r);
-          waitingGroupSet.add(runGroupName(r));
+          if (isAlreadyMerged(r)) {
+            alreadyMergedArrived.push(r);
+          } else {
+            undecidedArrived.push(r);
+            waitingGroupSet.add(runGroupName(r));
+          }
         }
       }
 
       return {
         inProgress,
         undecidedArrived,
+        alreadyMergedArrived,
         waitingGroupsCount: waitingGroupSet.size
       };
     }
@@ -8779,7 +8907,10 @@
       const draft = noteDrafts.get(run.key) || "";
       const noteErr = noteErrors.get(run.key) || "";
       const err = reportReaderError || cardErrors.get(run.key) || "";
-      const sig = [run.key, pending || "", noteErr, err, run.hold ? run.hold.note : ""].join("|");
+      const held = isHeld(run);
+      const inFlightAction = decisionInFlight.get(run.key) || null;
+      const busy = inFlightAction !== null;
+      const sig = [run.key, pending || "", noteErr, err, run.hold ? run.hold.note : "", inFlightAction || ""].join("|");
       if (sig === lastReportReaderKey) return;
       lastReportReaderKey = sig;
 
@@ -8809,14 +8940,17 @@
 
       const holdPromptHtml = pending === "hold"
         ? '<form class="note-prompt" data-note-form="' + escapeHtml(run.key) + '" data-note-action="hold">' +
-            '<input type="text" data-note-input="' + escapeHtml(run.key) + '" value="' + escapeHtml(draft) + '" placeholder="One-line note required for Hold..." autocomplete="off">' +
-            '<button type="submit" class="btn btn-primary">Hold</button>' +
-            '<button type="button" class="btn btn-ghost" data-cancel-note="' + escapeHtml(run.key) + '">Cancel</button>' +
+            '<input type="text" data-note-input="' + escapeHtml(run.key) + '" value="' + escapeHtml(draft) + '" placeholder="One-line note required for Hold..." autocomplete="off"' + (busy ? " disabled" : "") + '>' +
+            '<button type="submit" class="btn btn-primary"' + (busy ? " disabled" : "") + '>' + (inFlightAction === "hold" ? "Holding..." : "Hold") + '</button>' +
+            '<button type="button" class="btn btn-ghost" data-cancel-note="' + escapeHtml(run.key) + '"' + (busy ? " disabled" : "") + '>Cancel</button>' +
             (noteErr ? '<div class="note-error">' + escapeHtml(noteErr) + '</div>' : "") +
           '</form>'
         : "";
 
       const errHtml = err ? '<div class="card-error">' + escapeHtml(err) + '</div>' : "";
+      const holdActionBtnHtml = held
+        ? '<button type="button" class="btn" data-action="unhold" data-run-key="' + escapeHtml(run.key) + '"' + (busy ? " disabled" : "") + '>' + (inFlightAction === "unhold" ? "Releasing..." : "Release hold") + '</button>'
+        : '<button type="button" class="btn" data-action="hold" data-run-key="' + escapeHtml(run.key) + '"' + (busy ? " disabled" : "") + '>' + (inFlightAction === "hold" ? "Holding..." : "Hold") + '</button>';
 
       readerEl.innerHTML =
         '<div class="report-reader-head">' +
@@ -8828,8 +8962,8 @@
             '<span class="research-pill">research</span>' +
           '</div>' +
           '<div class="report-reader-actions">' +
-            '<button type="button" class="btn btn-pass" data-action="mark_read" data-run-key="' + escapeHtml(run.key) + '">Mark read</button>' +
-            '<button type="button" class="btn" data-action="hold" data-run-key="' + escapeHtml(run.key) + '">Hold</button>' +
+            '<button type="button" class="btn btn-pass" data-action="mark_read" data-run-key="' + escapeHtml(run.key) + '"' + (busy ? " disabled" : "") + '>' + (inFlightAction === "mark_read" ? "Marking read..." : "Mark read") + '</button>' +
+            holdActionBtnHtml +
             '<button type="button" class="btn btn-primary" data-report-use="' + escapeHtml(run.key) + '"' + (hasReport ? "" : " disabled") + '>Use in conversation</button>' +
             '<button type="button" id="report-close" class="btn btn-ghost">Close</button>' +
           '</div>' +
@@ -9468,24 +9602,34 @@
 
     function renderRunCard(r) {
       const held = isHeld(r);
+      const alreadyMerged = isAlreadyMerged(r);
       const holdNote = held ? r.hold.note : "";
       const cardErr = cardErrors.get(r.key) || "";
       const cardErrHtml = cardErr ? '<div class="card-error">' + escapeHtml(cardErr) + '</div>' : "";
       const pending = pendingNoteAction.get(r.key) || null;
       const draft = noteDrafts.get(r.key) || "";
       const noteErr = noteErrors.get(r.key) || "";
+      const inFlightAction = decisionInFlight.get(r.key) || null;
+      const busy = inFlightAction !== null;
+      const disabledAttr = busy ? " disabled" : "";
 
       if (r.card === "research") {
         const isReading = openReportKey === r.key;
         const outcomeClass = r.outcome === "verified" ? "verified" : "failed";
-        const cardClass = "research-card" + (held ? " is-held" : "") + (isReading ? " is-reading" : "");
+        const cardClass = "research-card" + (held ? " is-held" : "") + (isReading ? " is-reading" : "") + (busy ? " is-busy" : "");
         const promptHtml = pending === "hold"
           ? '<form class="note-prompt" data-note-form="' + escapeHtml(r.key) + '" data-note-action="hold">' +
-              '<input type="text" data-note-input="' + escapeHtml(r.key) + '" data-preserve-id="note:' + escapeHtml(r.key) + '" value="' + escapeHtml(draft) + '" placeholder="One-line note required for Hold..." autocomplete="off">' +
-              '<button type="submit" class="btn btn-primary">Hold</button>' +
-              '<button type="button" class="btn btn-ghost" data-cancel-note="' + escapeHtml(r.key) + '">Cancel</button>' +
+              '<input type="text" data-note-input="' + escapeHtml(r.key) + '" data-preserve-id="note:' + escapeHtml(r.key) + '" value="' + escapeHtml(draft) + '" placeholder="One-line note required for Hold..." autocomplete="off"' + disabledAttr + '>' +
+              '<button type="submit" class="btn btn-primary"' + disabledAttr + '>' + (inFlightAction === "hold" ? "Holding..." : "Hold") + '</button>' +
+              '<button type="button" class="btn btn-ghost" data-cancel-note="' + escapeHtml(r.key) + '"' + disabledAttr + '>Cancel</button>' +
               (noteErr ? '<div class="note-error">' + escapeHtml(noteErr) + '</div>' : "") +
             '</form>'
+          : "";
+        const holdBtnHtml = held
+          ? '<button type="button" class="btn" data-action="unhold" data-run-key="' + escapeHtml(r.key) + '"' + disabledAttr + '>' + (inFlightAction === "unhold" ? "Releasing..." : "Release hold") + '</button>'
+          : '<button type="button" class="btn" data-action="hold" data-run-key="' + escapeHtml(r.key) + '"' + disabledAttr + '>' + (inFlightAction === "hold" ? "Holding..." : "Hold") + '</button>';
+        const dismissBtnHtml = canDismissRun(r)
+          ? '<button type="button" class="btn btn-ghost" data-action="dismiss" data-run-key="' + escapeHtml(r.key) + '"' + disabledAttr + '>' + (inFlightAction === "dismiss" ? "Dismissing..." : "Dismiss") + '</button>'
           : "";
 
         return '<div class="research-wrap">' +
@@ -9504,8 +9648,9 @@
             renderResearchPreviewHtml(r) +
             '<div class="exc-footer">' +
               '<div class="row-actions">' +
-                '<button type="button" class="btn btn-pass" data-action="mark_read" data-run-key="' + escapeHtml(r.key) + '">Mark read</button>' +
-                '<button type="button" class="btn" data-action="hold" data-run-key="' + escapeHtml(r.key) + '">Hold</button>' +
+                '<button type="button" class="btn btn-pass" data-action="mark_read" data-run-key="' + escapeHtml(r.key) + '"' + disabledAttr + '>' + (inFlightAction === "mark_read" ? "Marking read..." : "Mark read") + '</button>' +
+                holdBtnHtml +
+                dismissBtnHtml +
               '</div>' +
               '<div class="row-actions">' +
                 '<button type="button" class="btn btn-ghost" data-report-open="' + escapeHtml(r.key) + '"' + (isReading ? " disabled" : "") + '>' + (isReading ? "Reading" : "Read report") + '</button>' +
@@ -9517,10 +9662,16 @@
         '</div>';
       }
 
-      if (r.card === "clean" && !held) {
+      if (r.card === "clean" && !held && !alreadyMerged) {
         const isOpen = openDetails.has(r.key);
+        const acceptBtnHtml = canAcceptRun(r)
+          ? '<button type="button" class="btn btn-pass" data-action="accept" data-run-key="' + escapeHtml(r.key) + '"' + disabledAttr + '>' + (inFlightAction === "accept" ? "Accepting..." : "Accept") + '</button>'
+          : "";
+        const dismissBtnHtml = !canAcceptRun(r) && canDismissRun(r)
+          ? '<button type="button" class="btn btn-ghost" data-action="dismiss" data-run-key="' + escapeHtml(r.key) + '"' + disabledAttr + '>' + (inFlightAction === "dismiss" ? "Dismissing..." : "Dismiss") + '</button>'
+          : "";
         return '<div>' +
-          '<div class="clean-row">' +
+          '<div class="clean-row' + (busy ? " is-busy" : "") + '">' +
             '<div class="clean-main">' +
               '<span class="run-id">' + escapeHtml(r.id) + '</span>' +
               '<span class="run-title" title="' + escapeHtml(r.title) + '">' + escapeHtml(r.title) + '</span>' +
@@ -9528,7 +9679,8 @@
             '<div class="row-actions">' +
               '<button type="button" class="btn btn-ghost" data-toggle-details="' + escapeHtml(r.key) + '">' + (isOpen ? "Hide details" : "Details") + '</button>' +
               renderUndoButtonHtml(r) +
-              '<button type="button" class="btn btn-pass" data-action="accept" data-run-key="' + escapeHtml(r.key) + '">Accept</button>' +
+              acceptBtnHtml +
+              dismissBtnHtml +
             '</div>' +
           '</div>' +
           renderUndoConfirmHtml(r) +
@@ -9540,17 +9692,46 @@
 
       const isOpen = openDetails.has(r.key);
       const outcomeClass = r.outcome === "verified" ? "verified" : "failed";
-      const cardClass = "exception-card" + (held ? " is-held" : (r.outcome !== "verified" ? " is-failed" : ""));
+      const cardClass = "exception-card" + (held ? " is-held" : (!alreadyMerged && r.outcome !== "verified" ? " is-failed" : "")) + (busy ? " is-busy" : "");
       let promptHtml = "";
-      if (pending === "send_back" || pending === "hold") {
-        const label = pending === "send_back" ? "Send back" : "Hold";
+      if (pending === "send_back" || pending === "hold" || pending === "redo") {
+        const isRedo = pending === "redo";
+        const label = pending === "send_back" ? "Send back" : (isRedo ? "Confirm Redo" : "Hold");
+        const placeholder = isRedo
+          ? "Optional reason..."
+          : "One-line note required for " + label + "...";
+        const submitClass = isRedo ? "btn btn-danger" : "btn btn-primary";
+        const busySubmitLabel = inFlightAction === "send_back" ? "Sending back..."
+          : (inFlightAction === "hold" ? "Holding..." : (inFlightAction === "redo" ? "Redoing..." : label));
         promptHtml = '<form class="note-prompt" data-note-form="' + escapeHtml(r.key) + '" data-note-action="' + pending + '">' +
-          '<input type="text" data-note-input="' + escapeHtml(r.key) + '" data-preserve-id="note:' + escapeHtml(r.key) + '" value="' + escapeHtml(draft) + '" placeholder="One-line note required for ' + label + '..." autocomplete="off">' +
-          '<button type="submit" class="btn btn-primary">' + label + '</button>' +
-          '<button type="button" class="btn btn-ghost" data-cancel-note="' + escapeHtml(r.key) + '">Cancel</button>' +
+          '<input type="text" data-note-input="' + escapeHtml(r.key) + '" data-preserve-id="note:' + escapeHtml(r.key) + '" value="' + escapeHtml(draft) + '" placeholder="' + placeholder + '" autocomplete="off"' + disabledAttr + '>' +
+          '<button type="submit" class="' + submitClass + '"' + disabledAttr + '>' + (busy ? busySubmitLabel : label) + '</button>' +
+          '<button type="button" class="btn btn-ghost" data-cancel-note="' + escapeHtml(r.key) + '"' + disabledAttr + '>Cancel</button>' +
           (noteErr ? '<div class="note-error">' + escapeHtml(noteErr) + '</div>' : "") +
           '</form>';
       }
+
+      const acceptBtnHtml = canAcceptRun(r)
+        ? '<button type="button" class="btn btn-pass" data-action="accept" data-run-key="' + escapeHtml(r.key) + '"' + disabledAttr + '>' + (inFlightAction === "accept" ? "Accepting..." : "Accept") + '</button>'
+        : "";
+      const sendBackBtnHtml = !alreadyMerged
+        ? '<button type="button" class="btn btn-warn" data-action="send_back" data-run-key="' + escapeHtml(r.key) + '"' + disabledAttr + '>' + (inFlightAction === "send_back" ? "Sending back..." : "Send back") + '</button>'
+        : "";
+      const redoBtnHtml = !alreadyMerged
+        ? '<button type="button" class="btn btn-danger" data-action="redo" data-run-key="' + escapeHtml(r.key) + '"' + disabledAttr + '>' + (inFlightAction === "redo" ? "Redoing..." : "Redo") + '</button>'
+        : "";
+      const holdBtnHtml = held
+        ? '<button type="button" class="btn" data-action="unhold" data-run-key="' + escapeHtml(r.key) + '"' + disabledAttr + '>' + (inFlightAction === "unhold" ? "Releasing..." : "Release hold") + '</button>'
+        : (!alreadyMerged
+          ? '<button type="button" class="btn" data-action="hold" data-run-key="' + escapeHtml(r.key) + '"' + disabledAttr + '>' + (inFlightAction === "hold" ? "Holding..." : "Hold") + '</button>'
+          : "");
+      const dismissBtnHtml = canDismissRun(r)
+        ? '<button type="button" class="btn btn-ghost" data-action="dismiss" data-run-key="' + escapeHtml(r.key) + '"' + disabledAttr + '>' + (inFlightAction === "dismiss" ? "Dismissing..." : "Dismiss") + '</button>'
+        : "";
+      const pillsHtml = '<div class="row-actions">' +
+        (alreadyMerged ? '<span class="merged-pill" title="Merged via ' + escapeHtml(r.already_merged) + '">already in main</span>' : "") +
+        '<span class="outcome-pill ' + outcomeClass + '">' + escapeHtml(r.outcome) + '</span>' +
+      '</div>';
 
       return '<div class="exception-wrap">' +
         '<div class="' + cardClass + '">' +
@@ -9560,15 +9741,16 @@
               '<span class="run-id">' + escapeHtml(r.id) + '</span>' +
               '<span class="run-title" title="' + escapeHtml(r.title) + '">' + escapeHtml(r.title) + '</span>' +
             '</div>' +
-            '<span class="outcome-pill ' + outcomeClass + '">' + escapeHtml(r.outcome) + '</span>' +
+            pillsHtml +
           '</div>' +
-          '<div class="exc-flags">' + renderExceptionFlagsHtml(r) + '</div>' +
+          (alreadyMerged ? "" : '<div class="exc-flags">' + renderExceptionFlagsHtml(r) + '</div>') +
           '<div class="exc-footer">' +
             '<div class="row-actions">' +
-              '<button type="button" class="btn btn-pass" data-action="accept" data-run-key="' + escapeHtml(r.key) + '">Accept</button>' +
-              '<button type="button" class="btn btn-warn" data-action="send_back" data-run-key="' + escapeHtml(r.key) + '">Send back</button>' +
-              '<button type="button" class="btn btn-danger" data-action="redo" data-run-key="' + escapeHtml(r.key) + '">Redo</button>' +
-              '<button type="button" class="btn" data-action="hold" data-run-key="' + escapeHtml(r.key) + '">Hold</button>' +
+              acceptBtnHtml +
+              sendBackBtnHtml +
+              redoBtnHtml +
+              holdBtnHtml +
+              dismissBtnHtml +
               renderUndoButtonHtml(r) +
             '</div>' +
             '<div class="row-actions">' +
@@ -9587,8 +9769,10 @@
     function renderQueue(state, force) {
       if (mode !== "review") return;
 
+      const mergedArrived = Array.isArray(state.alreadyMergedArrived) ? state.alreadyMergedArrived : [];
       const runningSig = state.inProgress.map(r => r.key + ":" + r.turns + ":" + r.activity + ":" + (r.gate_running ? "1" : "0")).join(",");
-      const runsSig = state.undecidedArrived.map(r => r.key + ":" + (r.hold ? r.hold.note : "") + ":" + (r.undone ? "1" : "0")).join(",");
+      const runsSig = state.undecidedArrived.map(r => r.key + ":" + (r.hold ? r.hold.note : "") + ":" + (r.undone ? "1" : "0") + ":" + (r.already_merged || "")).join(",");
+      const mergedSig = mergedArrived.map(r => r.key + ":" + (r.hold ? r.hold.note : "") + ":" + (r.already_merged || "")).join(",");
       const detailsSig = Array.from(openDetails).map(k => {
         const d = runDiffs.get(k);
         return k + ":" + (d ? (d.loading ? "L" : (d.error ? "E" : "T")) : "N");
@@ -9596,10 +9780,29 @@
       const pendingSig = Array.from(pendingNoteAction.entries()).map(([k, v]) => k + ":" + v).join(",");
       const noteErrSig = Array.from(noteErrors.entries()).map(([k, v]) => k + ":" + v).join(",");
       const cardErrSig = Array.from(cardErrors.entries()).map(([k, v]) => k + ":" + v).join(",");
+      const decisionFlightSig = Array.from(decisionInFlight.entries()).map(([k, v]) => k + ":" + v).join(",");
+      const acceptAllFlightSig = Array.from(acceptAllCleanInFlight).join(",");
       const undoConfirmSig = Array.from(pendingUndoConfirm).join(",");
       const undoFlightSig = Array.from(undoInFlight).join(",");
       const undoResSig = Array.from(undoResults.entries()).map(([k, v]) => k + ":" + (v.ok ? "1" : "0") + ":" + v.message).join(",");
-      const sig = [runningSig, runsSig, detailsSig, pendingSig, noteErrSig, cardErrSig, undoConfirmSig, undoFlightSig, undoResSig, focusedGroup || "", openReportKey || ""].join("||");
+      const sig = [
+        runningSig,
+        runsSig,
+        mergedSig,
+        detailsSig,
+        pendingSig,
+        noteErrSig,
+        cardErrSig,
+        decisionFlightSig,
+        acceptAllFlightSig,
+        alreadyMergedOpen ? "1" : "0",
+        dismissAllMergedInFlight ? "1" : "0",
+        undoConfirmSig,
+        undoFlightSig,
+        undoResSig,
+        focusedGroup || "",
+        openReportKey || ""
+      ].join("||");
 
       if (!force && sig === lastQueueSig) return;
       lastQueueSig = sig;
@@ -9639,7 +9842,7 @@
         }
       }
 
-      if (state.inProgress.length === 0 && byGroup.size === 0) {
+      if (state.inProgress.length === 0 && byGroup.size === 0 && mergedArrived.length === 0) {
         queueEl.innerHTML = '<div class="thread-empty">No runs in progress or waiting for review.</div>';
         return;
       }
@@ -9657,11 +9860,13 @@
         const researchRuns = active.filter(r => r.card === "research");
         const exceptionRuns = active.filter(r => r.card === "exception");
         const cleanRuns = active.filter(r => r.card === "clean");
+        const acceptableCleanRuns = cleanRuns.filter(canAcceptRun);
         const isFocused = focusedGroup === groupName;
+        const acceptAllBusy = acceptAllCleanInFlight.has(groupName);
 
         let headActions = '<span class="group-count">' + totalUndecided + ' undecided</span>';
-        if (cleanRuns.length >= 2) {
-          headActions = '<button type="button" class="btn btn-pass" data-accept-all-clean="' + escapeHtml(groupName) + '">Accept all clean (' + cleanRuns.length + ')</button>' + headActions;
+        if (acceptableCleanRuns.length >= 2) {
+          headActions = '<button type="button" class="btn btn-pass" data-accept-all-clean="' + escapeHtml(groupName) + '"' + (acceptAllBusy ? " disabled" : "") + '>' + (acceptAllBusy ? "Accepting..." : "Accept all clean (" + acceptableCleanRuns.length + ")") + '</button>' + headActions;
         }
 
         const activeHtml = researchRuns.map(renderRunCard).join("") +
@@ -9684,7 +9889,22 @@
         '</section>';
       }).join("");
 
-      queueEl.innerHTML = runningHtml + groupsHtml;
+      let mergedHtml = "";
+      if (mergedArrived.length > 0) {
+        mergedHtml = '<details class="queue-group already-merged-section" data-already-merged-section' + (alreadyMergedOpen ? " open" : "") + '>' +
+          '<summary class="group-head already-merged-head">' +
+            '<span class="group-name">Already in main (' + mergedArrived.length + ')</span>' +
+            '<div class="group-meta">' +
+              '<button type="button" class="btn btn-ghost" data-dismiss-all-merged' + (dismissAllMergedInFlight ? " disabled" : "") + '>' + (dismissAllMergedInFlight ? "Dismissing..." : "Dismiss all") + '</button>' +
+            '</div>' +
+          '</summary>' +
+          '<div class="group-body">' +
+            mergedArrived.map(renderRunCard).join("") +
+          '</div>' +
+        '</details>';
+      }
+
+      queueEl.innerHTML = runningHtml + groupsHtml + mergedHtml;
 
       if (activeInputId) {
         const restored = queueEl.querySelector('[data-preserve-id="' + CSS.escape(activeInputId) + '"]');
@@ -9931,14 +10151,14 @@
 
       if (readerOpen) {
         document.getElementById("map").hidden = true;
-        document.getElementById("requests-panel").hidden = true;
+        const stripEl = document.getElementById("active-requests-strip");
+        if (stripEl) stripEl.hidden = true;
         document.getElementById("map-system").hidden = true;
         document.getElementById("map-data").hidden = true;
         metaBar.hidden = true;
         detailEl.hidden = true;
       } else {
         document.getElementById("map").hidden = mapTab !== "runs";
-        document.getElementById("requests-panel").hidden = mapTab !== "requests";
         document.getElementById("map-system").hidden = mapTab !== "system";
         document.getElementById("map-data").hidden = mapTab !== "data";
       }
@@ -10595,6 +10815,7 @@
           break;
         case "done":
         case "landed":
+        case "archived":
           if (hasOwn(req, "branch") && req.branch !== null && (typeof req.branch !== "string" || req.branch.length === 0)) {
             errors.push("missing or invalid field: branch");
           }
@@ -10671,6 +10892,7 @@
       const ui = isPlainObject(uiState) ? uiState : {};
       const pushInFlight = Boolean(ui.pushInFlight);
       const prInFlight = Boolean(ui.prInFlight);
+      const archiveInFlight = Boolean(ui.archiveInFlight);
       const prFormOpen = Boolean(ui.prFormOpen);
       const prDraft = isPlainObject(ui.prDraft) ? ui.prDraft : null;
       const cardError = typeof ui.cardError === "string" ? ui.cardError : "";
@@ -10702,6 +10924,10 @@
         pillClass += " request-landed";
         cardStateClass = "request-state-landed";
         stateLabel = "landed";
+      } else if (stateName === "archived") {
+        pillClass += " request-archived";
+        cardStateClass = "request-state-archived";
+        stateLabel = "archived";
       } else if (stateName === "redone") {
         pillClass += " request-redone";
         cardStateClass = "request-state-redone";
@@ -10711,9 +10937,17 @@
         cardStateClass = "request-state-" + stateName;
       }
 
+      const showArchiveBtn = validationErrors.length === 0 && reqId.length > 0 && isActiveRequest(req);
+      const archiveBtnHtml = showArchiveBtn
+        ? '<button type="button" class="btn btn-ghost request-archive-btn" data-request-archive="' + escapeHtml(reqId) + '"' + (archiveInFlight ? ' disabled' : '') + '>' + (archiveInFlight ? 'Archiving...' : 'Archive') + '</button>'
+        : "";
+
       const headerHtml = '<div class="request-top">' +
         (reqId ? '<span class="run-id request-id">' + escapeHtml(reqId) + '</span>' : '<span class="run-id request-id">invalid request</span>') +
-        '<span class="' + pillClass + '">' + escapeHtml(stateLabel) + '</span>' +
+        '<div class="row-actions">' +
+          '<span class="' + pillClass + '">' + escapeHtml(stateLabel) + '</span>' +
+          archiveBtnHtml +
+        '</div>' +
       '</div>';
 
       const startedByHtml = isPlainObject(req) && typeof req.started_by === "string" && req.started_by.length > 0
@@ -10882,12 +11116,24 @@
     }
 
     function isTerminalRequestState(state) {
-      return state === "done" || state === "landed" || state === "redone";
+      return state === "done" || state === "landed" || state === "redone" || state === "archived";
+    }
+
+    function isActiveRequest(req) {
+      if (!isPlainObject(req) || typeof req.state !== "string") return false;
+      if (isTerminalRequestState(req.state)) return false;
+      if (req.state === "waiting") return false;
+      if (req.landed === true) return false;
+      return req.state === "combining" ||
+        req.state === "combined" ||
+        req.state === "conflict" ||
+        req.state === "check_failed" ||
+        req.state === "error";
     }
 
     function countOpenRequests(requests) {
       if (!Array.isArray(requests)) return 0;
-      return requests.filter(req => !(isPlainObject(req) && isTerminalRequestState(req.state))).length;
+      return requests.filter(isActiveRequest).length;
     }
 
     function renderRequestsList(requests, panelState) {
@@ -10913,6 +11159,7 @@
         return renderRequestCard(req, {
           pushInFlight: hasStateEntry(state.pushInFlight, reqId),
           prInFlight: hasStateEntry(state.prInFlight, reqId),
+          archiveInFlight: hasStateEntry(state.archiveInFlight, reqId),
           prFormOpen: hasStateEntry(state.prFormOpen, reqId),
           prDraft: lookupStateEntry(state.prDrafts, reqId) || null,
           cardError: lookupStateEntry(state.cardErrors, reqId) || ""
@@ -10921,42 +11168,55 @@
       return html + cardsHtml;
     }
 
-    function updateRequestsTabLabel() {
-      if (typeof document === "undefined") return;
-      const tab = document.getElementById("map-tab-requests");
-      if (!tab) return;
-      const openCount = countOpenRequests(liveRequests);
-      tab.textContent = openCount > 0
-        ? "Requests (" + openCount + ")"
-        : "Requests";
-    }
-
     function renderRequestsPanel(force) {
       if (typeof document === "undefined") return;
-      updateRequestsTabLabel();
+      const stripEl = document.getElementById("active-requests-strip");
+      const toggleEl = document.getElementById("active-requests-toggle");
       const el = document.getElementById("requests");
+      const activeReqs = Array.isArray(liveRequests) ? liveRequests.filter(isActiveRequest) : [];
+      const hasStripContent = activeReqs.length > 0 || Boolean(requestsError);
+      const readerOpen = openReportKey !== null;
+
+      if (stripEl) {
+        stripEl.hidden = readerOpen || !hasStripContent;
+      }
+      if (toggleEl) {
+        toggleEl.textContent = requestsError && activeReqs.length === 0
+          ? "Active PRs & Requests !"
+          : "Active PRs & Requests (" + activeReqs.length + ")";
+        toggleEl.setAttribute("aria-expanded", activeRequestsExpanded ? "true" : "false");
+      }
       if (!el) return;
+      el.hidden = !activeRequestsExpanded;
 
       const sig = JSON.stringify({
-        requests: liveRequests,
+        requests: activeReqs,
         error: requestsError,
+        expanded: activeRequestsExpanded,
         pushInFlight: Array.from(requestPushInFlight),
         prInFlight: Array.from(requestPrInFlight),
+        archiveInFlight: Array.from(requestArchiveInFlight),
         prFormOpen: Array.from(requestPrFormOpen),
         cardErrors: Array.from(requestCardErrors.entries())
       });
       if (!force && sig === lastRequestsSig) return;
       lastRequestsSig = sig;
 
+      if (!hasStripContent) {
+        el.innerHTML = "";
+        return;
+      }
+
       const activeInput = document.activeElement;
       const activeInputId = activeInput && activeInput.dataset ? activeInput.dataset.preserveId : null;
       const activeSelStart = activeInput && typeof activeInput.selectionStart === "number" ? activeInput.selectionStart : null;
       const activeSelEnd = activeInput && typeof activeInput.selectionEnd === "number" ? activeInput.selectionEnd : null;
 
-      el.innerHTML = renderRequestsList(liveRequests, {
+      el.innerHTML = renderRequestsList(activeReqs, {
         error: requestsError,
         pushInFlight: requestPushInFlight,
         prInFlight: requestPrInFlight,
+        archiveInFlight: requestArchiveInFlight,
         prFormOpen: requestPrFormOpen,
         prDrafts: requestPrDrafts,
         cardErrors: requestCardErrors
@@ -10981,14 +11241,11 @@
         renderReportReader();
         return;
       }
+      renderRequestsPanel(force);
       if (mapTab === "runs") {
         renderMapMeta(null, null, force);
         renderMapDetail(null);
         renderMap(state, force);
-      } else if (mapTab === "requests") {
-        renderMapMeta(null, null, force);
-        renderMapDetail(null);
-        renderRequestsPanel(force);
       } else if (mapTab === "system") {
         renderSystemTab(state, force);
       } else if (mapTab === "data") {
@@ -11323,6 +11580,43 @@
       }
     }
 
+    async function postRequestArchive(requestId) {
+      if (requestArchiveInFlight.has(requestId)) {
+        return false;
+      }
+      if (!surfaceToken) {
+        requestCardErrors.set(requestId, MISSING_TOKEN_MSG);
+        renderRequestsPanel(true);
+        return false;
+      }
+      requestArchiveInFlight.add(requestId);
+      requestCardErrors.delete(requestId);
+      renderRequestsPanel(true);
+      const route = "/api/requests/" + encodeURIComponent(requestId) + "/archive";
+      try {
+        const res = await fetchWithRetry(route, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}"
+        });
+        if (!res.ok) {
+          const errMsg = await parseErrorPayload(res, route);
+          requestCardErrors.set(requestId, errMsg);
+          return false;
+        }
+        requestCardErrors.delete(requestId);
+        await fetchRequests();
+        return true;
+      } catch (err) {
+        const msg = route + " failed: " + (err && err.message ? err.message : String(err));
+        requestCardErrors.set(requestId, msg);
+        return false;
+      } finally {
+        requestArchiveInFlight.delete(requestId);
+        renderRequestsPanel(true);
+      }
+    }
+
     function clearDecisionHeaderError() {
       if (!decisionHeaderError) return;
       const el = typeof document !== "undefined" ? document.getElementById("header-error") : null;
@@ -11333,6 +11627,9 @@
     }
 
     async function postDecision(runKey, action, note, shouldRefresh) {
+      if (decisionInFlight.has(runKey)) {
+        return false;
+      }
       const run = findRunByKey(runKey);
       if (!run) {
         cardErrors.set(runKey, "run not found in queue");
@@ -11353,13 +11650,14 @@
         renderAll(true);
         return false;
       }
-      const isOptimisticDismiss = action === "mark_read" || action === "accept" || action === "redo";
+      const isOptimisticDismiss = action === "mark_read" || action === "accept" || action === "redo" || action === "dismiss";
       const prevPendingNoteAction = pendingNoteAction.has(runKey) ? pendingNoteAction.get(runKey) : undefined;
       const prevNoteDraft = noteDrafts.has(runKey) ? noteDrafts.get(runKey) : undefined;
+      if (isOptimisticDismiss && optimisticDecisionKeys.get(runKey) === "pending") {
+        return false;
+      }
+      decisionInFlight.set(runKey, action);
       if (isOptimisticDismiss) {
-        if (optimisticDecisionKeys.get(runKey) === "pending") {
-          return false;
-        }
         optimisticDecisionKeys.set(runKey, "pending");
         pendingNoteAction.delete(runKey);
         noteDrafts.delete(runKey);
@@ -11375,8 +11673,13 @@
         } else {
           renderAll(true);
         }
+      } else {
+        cardErrors.delete(runKey);
+        noteErrors.delete(runKey);
+        renderAll(true);
       }
       const failDecision = async (errMsg) => {
+        decisionInFlight.delete(runKey);
         if (isOptimisticDismiss) {
           optimisticDecisionKeys.delete(runKey);
           if (prevPendingNoteAction !== undefined) {
@@ -11426,6 +11729,7 @@
       if (validationErr) {
         return await failDecision(validationErr);
       }
+      decisionInFlight.delete(runKey);
       pendingNoteAction.delete(runKey);
       noteDrafts.delete(runKey);
       noteErrors.delete(runKey);
@@ -11437,7 +11741,9 @@
         clearDecisionHeaderError();
         const currentRun = findRunByKey(runKey);
         if (currentRun) {
-          currentRun.verdict = action === "redo" ? "redone" : "accepted";
+          currentRun.verdict = action === "redo"
+            ? "redone"
+            : (action === "dismiss" ? "dismissed" : "accepted");
         }
         if (shouldRefresh) {
           optimisticDecisionKeys.set(runKey, "settled");
@@ -11448,8 +11754,15 @@
         } else {
           optimisticDecisionKeys.delete(runKey);
         }
-      } else if (shouldRefresh) {
-        await fetchRuns();
+      } else {
+        const currentRun = findRunByKey(runKey);
+        if (currentRun && action === "unhold") {
+          currentRun.hold = null;
+        }
+        renderAll(true);
+        if (shouldRefresh) {
+          await fetchRuns();
+        }
       }
       return true;
     }
@@ -11518,15 +11831,45 @@
     }
 
     async function acceptAllCleanInGroup(groupName) {
-      const state = computeState();
-      const targets = state.undecidedArrived.filter(
-        r => r.card === "clean" && !isHeld(r) && runGroupName(r) === groupName
-      );
-      for (const r of targets) {
-        const ok = await postDecision(r.key, "accept", "", false);
-        if (!ok) break;
+      if (acceptAllCleanInFlight.has(groupName)) {
+        return;
       }
-      await fetchRuns();
+      acceptAllCleanInFlight.add(groupName);
+      renderAll(true);
+      try {
+        const state = computeState();
+        const targets = state.undecidedArrived.filter(
+          r => r.card === "clean" && !isHeld(r) && canAcceptRun(r) && runGroupName(r) === groupName
+        );
+        for (const r of targets) {
+          const ok = await postDecision(r.key, "accept", "", false);
+          if (!ok) break;
+        }
+        await fetchRuns();
+      } finally {
+        acceptAllCleanInFlight.delete(groupName);
+        renderAll(true);
+      }
+    }
+
+    async function dismissAllAlreadyMerged() {
+      if (dismissAllMergedInFlight) {
+        return;
+      }
+      dismissAllMergedInFlight = true;
+      renderAll(true);
+      try {
+        const state = computeState();
+        const targets = Array.isArray(state.alreadyMergedArrived) ? state.alreadyMergedArrived.slice() : [];
+        for (const r of targets) {
+          const ok = await postDecision(r.key, "dismiss", "", false);
+          if (!ok) break;
+        }
+        await fetchRuns();
+      } finally {
+        dismissAllMergedInFlight = false;
+        renderAll(true);
+      }
     }
 
     function bindEvents() {
@@ -11668,11 +12011,11 @@
           return;
         }
         const actionBtn = e.target.closest("[data-action][data-run-key]");
-        if (actionBtn) {
+        if (actionBtn && !actionBtn.disabled) {
           const key = actionBtn.dataset.runKey;
           const action = actionBtn.dataset.action;
-          if (action === "mark_read") {
-            postDecision(key, "mark_read", "", true);
+          if (action === "mark_read" || action === "unhold") {
+            postDecision(key, action, "", true);
           } else if (action === "hold") {
             closeReport();
             pendingNoteAction.set(key, "hold");
@@ -11866,8 +12209,18 @@
 
       const queueEl = document.getElementById("queue");
       queueEl.addEventListener("click", (e) => {
+        const dismissAllBtn = e.target.closest("[data-dismiss-all-merged]");
+        if (dismissAllBtn) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!dismissAllBtn.disabled) {
+            dismissAllAlreadyMerged();
+          }
+          return;
+        }
+
         const acceptAllBtn = e.target.closest("[data-accept-all-clean]");
-        if (acceptAllBtn) {
+        if (acceptAllBtn && !acceptAllBtn.disabled) {
           acceptAllCleanInGroup(acceptAllBtn.dataset.acceptAllClean);
           return;
         }
@@ -11929,12 +12282,12 @@
         }
 
         const actionBtn = e.target.closest("[data-action][data-run-key]");
-        if (actionBtn) {
+        if (actionBtn && !actionBtn.disabled) {
           const key = actionBtn.dataset.runKey;
           const action = actionBtn.dataset.action;
-          if (action === "accept" || action === "redo" || action === "mark_read") {
+          if (action === "accept" || action === "mark_read" || action === "dismiss" || action === "unhold") {
             postDecision(key, action, "", true);
-          } else if (action === "send_back" || action === "hold") {
+          } else if (action === "send_back" || action === "hold" || action === "redo") {
             if (action === "hold" && openReportKey === key) {
               closeReport();
             }
@@ -11946,6 +12299,15 @@
           }
         }
       });
+
+      queueEl.addEventListener("toggle", (e) => {
+        const detailsEl = e.target && e.target.matches && e.target.matches("[data-already-merged-section]")
+          ? e.target
+          : null;
+        if (detailsEl) {
+          alreadyMergedOpen = Boolean(detailsEl.open);
+        }
+      }, true);
 
       queueEl.addEventListener("input", (e) => {
         const noteInp = e.target.closest("[data-note-input]");
@@ -11967,9 +12329,23 @@
         }
       });
 
+      const activeRequestsToggle = document.getElementById("active-requests-toggle");
+      if (activeRequestsToggle) {
+        activeRequestsToggle.addEventListener("click", () => {
+          activeRequestsExpanded = !activeRequestsExpanded;
+          renderRequestsPanel(true);
+        });
+      }
+
       const requestsEl = document.getElementById("requests");
       if (requestsEl) {
         requestsEl.addEventListener("click", (e) => {
+          const archiveBtn = e.target.closest("[data-request-archive]");
+          if (archiveBtn && !archiveBtn.disabled) {
+            postRequestArchive(archiveBtn.dataset.requestArchive);
+            return;
+          }
+
           const pushBtn = e.target.closest("[data-request-push]");
           if (pushBtn && !pushBtn.disabled) {
             postRequestPush(pushBtn.dataset.requestPush);

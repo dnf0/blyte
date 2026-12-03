@@ -423,6 +423,8 @@ struct RunWithHold<'a> {
     in_place: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     undone: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    already_merged: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1212,18 +1214,67 @@ fn handle_runs(surface: &Surface, now: u64) -> Response {
             Err(e) => return json_error(500, e),
         };
 
+        let ref_snapshot = match crate::clean::RefTipsSnapshot::load(&surface.root) {
+            Ok(s) => s,
+            Err(e) => return json_error(500, e),
+        };
+        let mut merge_cache = match crate::clean::global_merge_cache().lock() {
+            Ok(c) => c,
+            Err(_) => return json_error(500, "merge cache lock poisoned"),
+        };
+        let mut clean_ctx = None;
+
         for run in &live.runs {
             let hold = match crate::queue_actions::read_hold(&surface.root, &run.id) {
                 Ok(h) => h,
                 Err(e) => return json_error(500, e),
             };
             let combined = combined_ids.contains(&run.id);
+            let already_merged = if !run.research && run.outcome != "no_changes" {
+                let branch = format!("wip/{}", run.id);
+                let start_base = match crate::clean::run_start_base_sha(&surface.root, &run.id) {
+                    Ok(base) => base,
+                    Err(e) => return json_error(500, e),
+                };
+                if let Some(tip) = ref_snapshot.branch_tip(&branch) {
+                    let has_new_commit = match start_base.as_deref() {
+                        Some(base) => base != tip,
+                        None => !run.commits.is_empty(),
+                    };
+                    if has_new_commit {
+                        merge_cache.branch_merged_kind(
+                            &surface.root,
+                            &ref_snapshot,
+                            &branch,
+                            &mut clean_ctx,
+                        )
+                    } else {
+                        None
+                    }
+                } else if let Some(last) = run.commits.last() {
+                    if start_base.as_deref() != Some(last.sha.as_str()) {
+                        merge_cache.commit_merged_kind(
+                            &surface.root,
+                            &ref_snapshot,
+                            &last.sha,
+                            &mut clean_ctx,
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             runs_with_hold.push(RunWithHold {
                 run,
                 hold,
                 combined,
                 in_place: false,
                 undone: false,
+                already_merged,
             });
         }
     } else {
@@ -1243,6 +1294,7 @@ fn handle_runs(surface: &Surface, now: u64) -> Response {
                 combined: false,
                 in_place: true,
                 undone,
+                already_merged: None,
             });
         }
     }
@@ -1389,9 +1441,11 @@ fn parse_action(raw: &str) -> Result<Action, String> {
         "send_back" => Ok(Action::SendBack),
         "redo" => Ok(Action::Redo),
         "hold" => Ok(Action::Hold),
+        "unhold" => Ok(Action::Unhold),
+        "dismiss" => Ok(Action::Dismiss),
         "mark_read" => Ok(Action::MarkRead),
         other => Err(format!(
-            "unknown action '{other}'; must be one of accept, send_back, redo, hold, mark_read"
+            "unknown action '{other}'; must be one of accept, send_back, redo, hold, unhold, dismiss, mark_read"
         )),
     }
 }
@@ -1597,6 +1651,39 @@ fn handle_request_pull_request(surface: &Surface, id: &str, req: &Request) -> Re
     };
     match crate::requests::open_request_pull_request(surface, id, &title, &body) {
         Ok(url) => Response::json(200, &serde_json::json!({ "url": url })),
+        Err(err) => request_action_error_response(err),
+    }
+}
+
+fn handle_request_archive(surface: &Surface, id: &str, now: u64) -> Response {
+    if let Err(resp) = require_repository(surface) {
+        return resp;
+    }
+    match crate::requests::archive_request(surface, id, now) {
+        Ok(record) => Response::json(
+            200,
+            &serde_json::json!({
+                "request": id,
+                "state": "archived",
+                "archived_at": record.archived_at,
+            }),
+        ),
+        Err(err) => request_action_error_response(err),
+    }
+}
+
+fn handle_request_unarchive(surface: &Surface, id: &str) -> Response {
+    if let Err(resp) = require_repository(surface) {
+        return resp;
+    }
+    match crate::requests::unarchive_request(surface, id) {
+        Ok(_) => Response::json(
+            200,
+            &serde_json::json!({
+                "request": id,
+                "archived_at": serde_json::Value::Null,
+            }),
+        ),
         Err(err) => request_action_error_response(err),
     }
 }
@@ -2506,6 +2593,18 @@ fn route_inner(
                         return method_not_allowed(req);
                     }
                     return handle_request_pull_request(surface, id, req);
+                }
+                if let Some(id) = rest.strip_suffix("/archive") {
+                    if req.method != "POST" {
+                        return method_not_allowed(req);
+                    }
+                    return handle_request_archive(surface, id, now);
+                }
+                if let Some(id) = rest.strip_suffix("/unarchive") {
+                    if req.method != "POST" {
+                        return method_not_allowed(req);
+                    }
+                    return handle_request_unarchive(surface, id);
                 }
             }
             json_error(404, format!("not found: {}", req.path))

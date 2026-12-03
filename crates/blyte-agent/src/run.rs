@@ -1658,7 +1658,7 @@ impl<'a> Runner<'a> {
                             .map(|d| d.saturating_duration_since(now()))
                             .unwrap_or(Duration::MAX);
                         let mcp_override = tools::mcp_tools_override();
-                        let blyte_req = tools::blyte_request();
+                        let blyte_req = tools::blyte_request_handle();
                         let blyte_started = tools::blyte_started_by();
                         let root = self.root.as_path();
                         let shell = self.shell;
@@ -1672,7 +1672,7 @@ impl<'a> Runner<'a> {
                                     let blyte_started = blyte_started.clone();
                                     scope.spawn(move || {
                                         tools::restore_mcp_tools_override(mcp_override);
-                                        tools::set_blyte_request(blyte_req);
+                                        tools::set_blyte_request_handle(blyte_req);
                                         tools::set_blyte_started_by(blyte_started);
                                         tools::execute_with_timeout_for_mode_and_redactor(
                                             root,

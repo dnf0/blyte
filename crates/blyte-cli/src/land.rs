@@ -690,5 +690,7 @@ pub fn land_request(
         Err(err) => format!("could not update {}: {err}", surface.root.display()),
     };
 
+    crate::clean::clean_after_land(&surface.root, request);
+
     Ok(format!("{notice}\n{update_line}"))
 }

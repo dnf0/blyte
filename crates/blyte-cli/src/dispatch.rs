@@ -1089,15 +1089,75 @@ impl BaseWorktreeGuard {
     }
 }
 
+/// Removes an ephemeral `<id>.base` worktree directory and prunes git worktree metadata.
+pub fn remove_ephemeral_base_worktree(dir: &Path) {
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    if !name.ends_with(".base") || name == BASE_CHECK_WORKTREE_NAME {
+        return;
+    }
+    let Some(wt_parent) = dir.parent() else {
+        return;
+    };
+    if wt_parent.file_name() != Some(std::ffi::OsStr::new(".wt")) {
+        return;
+    }
+    let Some(root) = wt_parent.parent() else {
+        return;
+    };
+    remove_ephemeral_base_worktree_in(root, dir);
+}
+
+fn remove_ephemeral_base_worktree_in(root: &Path, dir: &Path) {
+    if !dir.exists() && dir.symlink_metadata().is_err() {
+        return;
+    }
+    let rm_out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["worktree", "remove", "--force"])
+        .arg(dir)
+        .output();
+    if dir.exists() || dir.symlink_metadata().is_ok() {
+        if let Err(err) = std::fs::remove_dir_all(dir) {
+            let git_msg = match rm_out {
+                Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                Err(e) => e.to_string(),
+            };
+            eprintln!(
+                "warning: could not remove base worktree {}: {err} (git worktree remove: {git_msg})",
+                dir.display()
+            );
+        }
+    }
+    match Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["worktree", "prune"])
+        .output()
+    {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            eprintln!(
+                "warning: git worktree prune failed after removing {}: {}",
+                dir.display(),
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+        }
+        Err(err) => {
+            eprintln!(
+                "warning: could not run git worktree prune after removing {}: {err}",
+                dir.display()
+            );
+        }
+    }
+}
+
 impl Drop for BaseWorktreeGuard {
     fn drop(&mut self) {
         if self.lock.is_none() {
-            let _ = Command::new("git")
-                .arg("-C")
-                .arg(&self.root)
-                .args(["worktree", "remove", "--force"])
-                .arg(&self.dir)
-                .output();
+            remove_ephemeral_base_worktree_in(&self.root, &self.dir);
         }
     }
 }

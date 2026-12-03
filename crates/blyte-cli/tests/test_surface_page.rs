@@ -26,7 +26,7 @@ fn page_has_its_parts() {
         "attached-reports",
         "lost-server",
         "missing-token",
-        "requests-panel",
+        "active-requests-strip",
         "requests",
     ] {
         let needle = format!("id=\"{id}\"");
@@ -35,6 +35,10 @@ fn page_has_its_parts() {
             "surface page must contain element with {needle}"
         );
     }
+    assert!(
+        !html.contains("id=\"map-tab-requests\""),
+        "standalone Requests tab button must be removed from #map-tabs"
+    );
 }
 
 #[test]
@@ -5733,7 +5737,7 @@ const elements = Object.create(null);
 global.document = {
   getElementById(id) {
     if (!elements[id]) {
-      elements[id] = { textContent: "", innerHTML: "" };
+      elements[id] = { textContent: "", innerHTML: "", hidden: false, setAttribute() {} };
     }
     return elements[id];
   },
@@ -5775,12 +5779,14 @@ const redonePos = listHtml.indexOf('data-request-id="req-redone"');
 assert.ok(waitingPos !== -1 && redonePos !== -1 && waitingPos < redonePos, listHtml);
 
 liveRequests = [redoneReq];
-updateRequestsTabLabel();
-assert.strictEqual(document.getElementById("map-tab-requests").textContent, "Requests");
+renderRequestsPanel(true);
+assert.strictEqual(isActiveRequest(redoneReq), false);
+assert.strictEqual(document.getElementById("active-requests-strip").hidden, true);
 
 liveRequests = [redoneReq, waitingReq];
-updateRequestsTabLabel();
-assert.strictEqual(document.getElementById("map-tab-requests").textContent, "Requests (1)");
+renderRequestsPanel(true);
+assert.strictEqual(isActiveRequest(waitingReq), false);
+assert.strictEqual(document.getElementById("active-requests-strip").hidden, true);
 "#;
     run_surface_script(harness);
 }
@@ -5793,7 +5799,7 @@ const elements = Object.create(null);
 global.document = {
   getElementById(id) {
     if (!elements[id]) {
-      elements[id] = { textContent: "", innerHTML: "" };
+      elements[id] = { textContent: "", innerHTML: "", hidden: false, setAttribute() {} };
     }
     return elements[id];
   },
@@ -5844,12 +5850,20 @@ const landedPos = listHtml.indexOf('data-request-id="req-landed"');
 assert.ok(openPos !== -1 && landedPos !== -1 && openPos < landedPos, listHtml);
 
 liveRequests = [landedReq];
-updateRequestsTabLabel();
-assert.strictEqual(document.getElementById("map-tab-requests").textContent, "Requests");
+renderRequestsPanel(true);
+assert.strictEqual(isActiveRequest(landedReq), false);
+assert.strictEqual(document.getElementById("active-requests-strip").hidden, true);
 
 liveRequests = [landedReq, combinedReq];
-updateRequestsTabLabel();
-assert.strictEqual(document.getElementById("map-tab-requests").textContent, "Requests (1)");
+renderRequestsPanel(true);
+assert.strictEqual(isActiveRequest(combinedReq), true);
+assert.strictEqual(document.getElementById("active-requests-strip").hidden, false);
+assert.strictEqual(
+  document.getElementById("active-requests-toggle").textContent,
+  "Active PRs & Requests (1)"
+);
+assert.ok(document.getElementById("requests").innerHTML.includes('data-request-id="req-open"'));
+assert.ok(!document.getElementById("requests").innerHTML.includes('data-request-id="req-landed"'));
 "#;
     run_surface_script(harness);
 }
@@ -10525,4 +10539,338 @@ const assert = require("node:assert");
 });
 "##;
     run_surface_script(harness);
+}
+
+#[test]
+fn review_card_omits_accept_on_error_and_already_merged_and_groups_merged_runs() {
+    let script = format!(
+        r##"{}
+(async () => {{
+  stubRunsFetch([
+    makeRun("ERR1", {{ outcome: "error", card: "exception", flags: ["build failed"], already_merged: null }}),
+    makeRun("MERGED1", {{ outcome: "verified", card: "clean", already_merged: "squash" }}),
+    makeRun("OK1", {{ outcome: "verified", card: "clean", already_merged: null }}),
+    makeRun("HELD1", {{ outcome: "verified", card: "clean", hold: {{ note: "wait for docs", ts: 1700 }}, already_merged: null }}),
+  ]);
+
+  await fetchRuns();
+  switchMode("review");
+  const byId = new Map(liveRuns.runs.map(r => [r.id, r]));
+
+  const errHtml = renderRunCard(byId.get("ERR1"));
+  assert.ok(!errHtml.includes('data-action="accept"'), "error run must omit Accept button");
+  assert.ok(errHtml.includes('data-action="dismiss"'), "error run must render Dismiss button");
+
+  const mergedHtml = renderRunCard(byId.get("MERGED1"));
+  assert.ok(!mergedHtml.includes('data-action="accept"'), "already_merged run must omit Accept button");
+  assert.ok(mergedHtml.includes("already in main"), "already_merged run must show pill");
+  assert.ok(mergedHtml.includes('data-action="dismiss"'), "already_merged run must render Dismiss button");
+
+  const okHtml = renderRunCard(byId.get("OK1"));
+  assert.ok(okHtml.includes('data-action="accept"'), "verified unmerged run must render Accept button");
+
+  const heldHtml = renderRunCard(byId.get("HELD1"));
+  assert.ok(heldHtml.includes('data-action="unhold"'), "held run must render Release hold button");
+  assert.ok(heldHtml.includes("Release hold"), "held run button label must say Release hold");
+
+  alreadyMergedOpen = true;
+  renderAll(true);
+
+  assert.strictEqual(
+    document.getElementById("mode-review").textContent,
+    "Review (3)",
+    "already_merged run must be excluded from Review (N) badge"
+  );
+  const queueHtml = document.getElementById("queue").innerHTML;
+  assert.ok(queueHtml.includes("Already in main (1)"), "must render collapsible Already in main group");
+  assert.ok(queueHtml.includes("data-dismiss-all-merged"), "must render Dismiss all button");
+  assert.ok(queueHtml.includes('data-run-key="MERGED1"'), "merged run must render inside Already in main group");
+}})().catch(err => {{
+  console.error(err);
+  process.exit(1);
+}});
+"##,
+        review_queue_test_prelude()
+    );
+    run_surface_script(&script);
+}
+
+#[test]
+fn review_card_redo_inline_confirmation_and_inflight_disabled_states() {
+    let script = format!(
+        r##"{}
+(async () => {{
+  const listeners = new Map();
+  const origGetEl = global.document.getElementById;
+  global.document.addEventListener = () => {{}};
+  global.window = {{ innerHeight: 900, addEventListener() {{}} }};
+  global.document.getElementById = (id) => {{
+    const el = origGetEl(id);
+    if (!el.addEventListener) {{
+      el.addEventListener = (type, fn) => {{
+        const key = id + ":" + type;
+        if (!listeners.has(key)) listeners.set(key, []);
+        listeners.get(key).push(fn);
+      }};
+    }}
+    return el;
+  }};
+  bindEvents();
+
+  surfaceToken = "tok-redo-test";
+  const decisionCalls = [];
+  stubRunsFetch([
+    makeRun("V1", {{ outcome: "verified", card: "clean", already_merged: null }}),
+    makeRun("V2", {{ outcome: "verified", card: "clean", already_merged: null }}),
+    makeRun("E1", {{ outcome: "verified", card: "exception", flags: ["needs check"], already_merged: null }}),
+    makeRun("E2", {{ outcome: "verified", card: "exception", flags: ["needs check"], already_merged: null }}),
+  ]);
+  const origFetch = global.fetch;
+  global.fetch = async (url, opts) => {{
+    if (url.endsWith("/decision")) {{
+      decisionCalls.push({{ url, method: opts.method, body: JSON.parse(opts.body) }});
+      return {{
+        ok: true,
+        status: 200,
+        async json() {{ return {{ ok: true, verdict: "redone" }}; }},
+      }};
+    }}
+    return origFetch(url, opts);
+  }};
+
+  await fetchRuns();
+  switchMode("review");
+  const byId = new Map(liveRuns.runs.map(r => [r.id, r]));
+  const cleanRun = byId.get("V1");
+  const excRun = byId.get("E1");
+
+  pendingNoteAction.set("E1", "redo");
+  const redoFormHtml = renderRunCard(excRun);
+  assert.ok(redoFormHtml.includes("Optional reason..."), "redo form must show Optional reason placeholder");
+  assert.ok(redoFormHtml.includes("Confirm Redo"), "redo form must show Confirm Redo button");
+  assert.ok(redoFormHtml.includes("Cancel"), "redo form must show Cancel button");
+  assert.ok(redoFormHtml.includes('data-note-action="redo"'), "redo form must target redo");
+
+  const queueSubmitListeners = listeners.get("queue:submit") || [];
+  assert.ok(queueSubmitListeners.length > 0, "queue must register a submit listener");
+
+  let sendBackPrevented = false;
+  noteDrafts.delete("E2");
+  for (const fn of queueSubmitListeners) {{
+    fn({{
+      preventDefault() {{ sendBackPrevented = true; }},
+      target: {{
+        closest(sel) {{
+          return sel === "[data-note-form]" ? {{ dataset: {{ noteForm: "E2", noteAction: "send_back" }} }} : null;
+        }},
+      }},
+    }});
+  }}
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(sendBackPrevented, true, "send_back form submit must call preventDefault");
+  assert.strictEqual(decisionCalls.length, 0, "send_back with empty note must not post");
+  assert.ok(noteErrors.has("E2"), "send_back with empty note must set a note error");
+  noteErrors.delete("E2");
+
+  let redoPrevented = false;
+  noteDrafts.delete("E1");
+  for (const fn of queueSubmitListeners) {{
+    fn({{
+      preventDefault() {{ redoPrevented = true; }},
+      target: {{
+        closest(sel) {{
+          return sel === "[data-note-form]" ? {{ dataset: {{ noteForm: "E1", noteAction: "redo" }} }} : null;
+        }},
+      }},
+    }});
+  }}
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(redoPrevented, true, "redo form submit must call preventDefault");
+  assert.strictEqual(noteErrors.has("E1"), false, "redo with empty note must not set a note error");
+  assert.strictEqual(decisionCalls.length, 1, "redo form submit with empty note must post decision");
+  assert.strictEqual(decisionCalls[0].url, "/api/runs/E1/decision");
+  assert.strictEqual(decisionCalls[0].body.action, "redo");
+
+  optimisticDecisionKeys.delete("E1");
+  pendingNoteAction.delete("E1");
+  decisionInFlight.set("E1", "hold");
+  const pendingHtml = renderRunCard(excRun);
+  assert.ok(pendingHtml.includes("is-busy"), "in-flight card must have is-busy class");
+  assert.ok(pendingHtml.includes(" disabled"), "in-flight card buttons must be disabled");
+  decisionInFlight.delete("E1");
+
+  const grp = runGroupName(cleanRun);
+  acceptAllCleanInFlight.add(grp);
+  renderAll(true);
+  const queueHtml = document.getElementById("queue").innerHTML;
+  assert.ok(
+    queueHtml.includes('data-accept-all-clean="' + grp + '" disabled'),
+    "Accept all clean button must be disabled while in flight"
+  );
+  acceptAllCleanInFlight.clear();
+}})().catch(err => {{
+  console.error(err);
+  process.exit(1);
+}});
+"##,
+        review_queue_test_prelude()
+    );
+    run_surface_script(&script);
+}
+
+#[test]
+fn undone_in_place_clean_run_renders_dismiss_not_accept() {
+    let script = format!(
+        r##"{}
+(async () => {{
+  stubRunsFetch([
+    makeRun("IP_UNDONE", {{
+      outcome: "finished",
+      in_place: true,
+      undone: true,
+      card: "clean",
+      already_merged: null,
+    }}),
+    makeRun("IP_ACTIVE", {{
+      outcome: "finished",
+      in_place: true,
+      undone: false,
+      card: "clean",
+      already_merged: null,
+    }}),
+  ]);
+
+  await fetchRuns();
+  switchMode("review");
+  const byId = new Map(liveRuns.runs.map(r => [r.id, r]));
+  const undoneRun = byId.get("IP_UNDONE");
+  const activeRun = byId.get("IP_ACTIVE");
+
+  assert.strictEqual(canAcceptRun(undoneRun), false, "undone in-place run must not be acceptable");
+  assert.strictEqual(canDismissRun(undoneRun), true, "undone in-place run must be dismissible");
+  assert.strictEqual(canAcceptRun(activeRun), true, "non-undone in-place run must be acceptable");
+  assert.strictEqual(canDismissRun(activeRun), false, "non-undone in-place run must not be dismissible");
+
+  renderAll(true);
+  const queueHtml = document.getElementById("queue").innerHTML;
+  assert.ok(
+    queueHtml.includes('data-action="dismiss" data-run-key="IP_UNDONE"'),
+    "undone in-place clean row must render Dismiss action"
+  );
+  assert.ok(
+    !queueHtml.includes('data-action="accept" data-run-key="IP_UNDONE"'),
+    "undone in-place clean row must not render Accept action"
+  );
+  assert.ok(
+    queueHtml.includes('data-action="accept" data-run-key="IP_ACTIVE"'),
+    "active in-place clean row must render Accept action"
+  );
+}})().catch(err => {{
+  console.error(err);
+  process.exit(1);
+}});
+"##,
+        review_queue_test_prelude()
+    );
+    run_surface_script(&script);
+}
+
+#[test]
+fn standalone_requests_tab_removed_and_active_prs_strip_archive_flow() {
+    let html = load_surface_html();
+    let map_tabs_start = html.find("id=\"map-tabs\"").expect("#map-tabs must exist");
+    let map_tabs_end = html[map_tabs_start..].find("</div>").unwrap() + map_tabs_start;
+    let map_tabs_html = &html[map_tabs_start..map_tabs_end];
+    assert!(
+        !map_tabs_html.contains("Requests"),
+        "#map-tabs must not contain Requests tab: {map_tabs_html}"
+    );
+
+    let script = format!(
+        r##"{}
+(async () => {{
+  surfaceToken = "tok-arch-1";
+  const archivedReq = {{
+    request: "req-arch",
+    runs: ["A1"],
+    state: "archived",
+    archived_at: 1700000100,
+    started_by: null,
+  }};
+  const doneReq = {{
+    request: "req-done",
+    runs: ["D1"],
+    state: "done",
+    started_by: null,
+  }};
+  const activeReq = {{
+    request: "req-active",
+    runs: ["C1"],
+    state: "combined",
+    branch: "blyte/req-active",
+    commits: [{{ sha: "abcdef1234567", subject: "feat: active" }}],
+    check: "ran",
+    pushed: true,
+    landed: false,
+    pull_request_url: "https://github.com/example/repo/pull/55",
+    started_by: null,
+  }};
+
+  liveRequests = [archivedReq, doneReq];
+  renderRequestsPanel(true);
+  assert.strictEqual(
+    document.getElementById("active-requests-strip").hidden,
+    true,
+    "Active PRs strip must be hidden when no actionable requests exist"
+  );
+
+  liveRequests = [archivedReq, doneReq, activeReq];
+  renderRequestsPanel(true);
+  assert.strictEqual(document.getElementById("active-requests-strip").hidden, false);
+  const stripHtml = document.getElementById("requests").innerHTML;
+  assert.ok(stripHtml.includes('data-request-id="req-active"'));
+  assert.ok(!stripHtml.includes('data-request-id="req-arch"'));
+  assert.ok(!stripHtml.includes('data-request-id="req-done"'));
+  assert.ok(
+    stripHtml.includes('data-request-archive="req-active"'),
+    "Active PRs strip item must include Archive button"
+  );
+
+  const calls = [];
+  global.fetch = async (url, opts) => {{
+    calls.push({{ url, opts }});
+    if (url === "/api/requests/req-active/archive") {{
+      return {{
+        ok: true,
+        status: 200,
+        async json() {{ return Object.assign({{}}, activeReq, {{ state: "archived", archived_at: 1700000200 }}); }},
+      }};
+    }}
+    if (url === "/api/requests") {{
+      return {{
+        ok: true,
+        status: 200,
+        async json() {{ return [archivedReq, doneReq, Object.assign({{}}, activeReq, {{ state: "archived", archived_at: 1700000200 }})]; }},
+      }};
+    }}
+    throw new Error("unexpected fetch: " + url);
+  }};
+
+  await postRequestArchive("req-active");
+  assert.strictEqual(calls[0].url, "/api/requests/req-active/archive");
+  assert.strictEqual(calls[0].opts.method, "POST");
+  assert.strictEqual(calls[0].opts.headers["X-Blyte-Token"], "tok-arch-1");
+  assert.strictEqual(
+    document.getElementById("active-requests-strip").hidden,
+    true,
+    "strip must hide once the last active request is archived"
+  );
+}})().catch(err => {{
+  console.error(err);
+  process.exit(1);
+}});
+"##,
+        review_queue_test_prelude()
+    );
+    run_surface_script(&script);
 }
