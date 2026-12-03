@@ -22,7 +22,9 @@ class ScriptError(Exception):
     pass
 
 
-MAX_DEFAULT_JOBS = 8
+MAX_DEFAULT_JOBS = 6
+MIN_DEFAULT_TEST_THREADS = 2
+MAX_DEFAULT_TEST_THREADS = 4
 DEFAULT_TIMEOUT = 1200
 
 
@@ -30,7 +32,21 @@ def default_jobs(cpu_count: int | None = None) -> int:
     count = os.cpu_count() if cpu_count is None else cpu_count
     if count is None:
         return 4
-    return max(1, min(count, MAX_DEFAULT_JOBS))
+    if count <= 1:
+        return 1
+    return min(max(2, count // 2), MAX_DEFAULT_JOBS)
+
+
+def default_test_threads(jobs: int, cpu_count: int | None = None) -> int | None:
+    if jobs <= 1:
+        return None
+    count = os.cpu_count() if cpu_count is None else cpu_count
+    if count is None:
+        count = 4
+    if count <= 1:
+        return 1
+    target = min(count // 2, (count * 2) // jobs)
+    return max(MIN_DEFAULT_TEST_THREADS, min(MAX_DEFAULT_TEST_THREADS, target))
 
 
 def load_cargo_env(root: Path) -> dict[str, str]:
@@ -136,7 +152,11 @@ def build_and_discover(
 
 
 def run_one(
-    executable: str, manifest_dir: str, cargo_env: dict[str, str], timeout: int
+    executable: str,
+    manifest_dir: str,
+    cargo_env: dict[str, str],
+    timeout: int,
+    test_threads: int | None = None,
 ) -> tuple[str, bool, float, str, bool]:
     env = dict(os.environ)
     # Tests give the binary a scratch HOME; a state or config directory inherited from the
@@ -150,6 +170,8 @@ def run_one(
         env.pop(name, None)
     env["CARGO_MANIFEST_DIR"] = manifest_dir
     env.update(cargo_env)
+    if test_threads is not None and not env.get("RUST_TEST_THREADS"):
+        env["RUST_TEST_THREADS"] = str(test_threads)
     start = time.monotonic()
     try:
         proc = subprocess.Popen(
@@ -208,7 +230,10 @@ def main(argv: list[str] | None = None) -> int:
         "--jobs",
         type=int,
         default=None,
-        help=f"Number of test binaries to run at a time (default: CPU count, capped at {MAX_DEFAULT_JOBS}).",
+        help=(
+            "Number of test binaries to run at a time "
+            f"(default: half of CPU count, between 2 and {MAX_DEFAULT_JOBS} on multi-core hosts)."
+        ),
     )
     parser.add_argument(
         "--timeout",
@@ -267,10 +292,13 @@ def main(argv: list[str] | None = None) -> int:
 
     total_start = time.monotonic()
     failed: list[str] = []
+    test_threads = default_test_threads(jobs)
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         futures = [
-            pool.submit(run_one, executable, manifest_dir, cargo_env, args.timeout)
+            pool.submit(
+                run_one, executable, manifest_dir, cargo_env, args.timeout, test_threads
+            )
             for executable, manifest_dir in entries
         ]
         for future in as_completed(futures):

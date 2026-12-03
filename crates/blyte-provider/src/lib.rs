@@ -22,10 +22,16 @@
 pub mod anthropic;
 pub mod chatgpt;
 pub mod gemini;
+pub mod health;
 pub mod ollama;
 pub mod openai;
 pub mod registry;
 
+pub use health::{
+    check_provider_health, check_provider_health_with_probe, classify_auth_error, AuthErrorInput,
+    AuthFailureInfo, ProviderHealth, ProviderHealthConfig, ProviderHealthStatus,
+    DEFAULT_HEALTH_TIMEOUT, GCLOUD_ADC_RECOVERY_COMMAND,
+};
 pub use registry::{detect_provider_kind, discover_all_models, resolve_provider, ProviderKind};
 
 /// Computes whole-call and read timeouts from an optional string value or defaults (180 s, 150 s).
@@ -232,6 +238,16 @@ impl ProviderError {
             }
             _ => false,
         }
+    }
+
+    /// Classifies this error as a non-retryable authentication failure when applicable.
+    pub fn classify_auth_error(&self) -> Option<AuthFailureInfo> {
+        crate::health::classify_auth_error(self)
+    }
+
+    /// Whether this error represents a non-retryable authentication failure.
+    pub fn is_auth_error(&self) -> bool {
+        self.classify_auth_error().is_some()
     }
 }
 

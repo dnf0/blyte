@@ -546,10 +546,14 @@ spec = importlib.util.spec_from_file_location("test_parallel", script_path)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
+assert mod.MAX_DEFAULT_JOBS == 6
 assert mod.default_jobs(1) == 1
 assert mod.default_jobs(2) == 2
-assert mod.default_jobs(4) == 4
-assert mod.default_jobs(8) == min(8, mod.MAX_DEFAULT_JOBS)
+assert mod.default_jobs(4) == 2
+assert mod.default_jobs(6) == 3
+assert mod.default_jobs(8) == 4
+assert mod.default_jobs(10) == 5
+assert mod.default_jobs(12) == 6
 assert mod.default_jobs(64) == mod.MAX_DEFAULT_JOBS
 assert mod.default_jobs(0) == 1
 
@@ -570,7 +574,11 @@ try:
 
     mod.os.cpu_count = lambda: 6
     assert mod.main(["--root", root_dir, "--executables-from", list_path]) == 0
-    assert recorded[-1] == min(6, mod.MAX_DEFAULT_JOBS)
+    assert recorded[-1] == 3
+
+    mod.os.cpu_count = lambda: 10
+    assert mod.main(["--root", root_dir, "--executables-from", list_path]) == 0
+    assert recorded[-1] == 5
 
     mod.os.cpu_count = lambda: 32
     assert mod.main(["--root", root_dir, "--executables-from", list_path]) == 0
@@ -699,5 +707,187 @@ fn cargo_target_dir_reaches_build_but_is_stripped_from_test_binaries() {
         recorded_test_target.trim(),
         "UNSET",
         "expected CARGO_TARGET_DIR to be stripped from test binary environment"
+    );
+}
+
+#[test]
+fn rust_test_threads_capped_when_unset_and_preserved_when_set() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let recorded_unset = root.join("threads_unset.log");
+    let recorded_set = root.join("threads_set.log");
+    let recorded_single = root.join("threads_single.log");
+
+    let bin_unset = write_sh(
+        root,
+        "record_threads_unset.sh",
+        &format!(
+            "printf '%s\\n' \"${{RUST_TEST_THREADS-UNSET}}\" > '{}'\necho 'test result: ok. 1 passed'",
+            recorded_unset.display()
+        ),
+    );
+    let list_unset = write_list(root, &[(&bin_unset, root)]);
+
+    let out_unset = Command::new("python3")
+        .arg(script_path())
+        .args([
+            "--jobs",
+            "4",
+            "--root",
+            root.to_str().unwrap(),
+            "--executables-from",
+            list_unset.to_str().unwrap(),
+        ])
+        .env_remove("RUST_TEST_THREADS")
+        .output()
+        .expect("run test-parallel with unset RUST_TEST_THREADS");
+    assert_eq!(
+        out_unset.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_unset.stdout),
+        String::from_utf8_lossy(&out_unset.stderr)
+    );
+    let threads_when_unset: usize = fs::read_to_string(&recorded_unset)
+        .expect("read unset log")
+        .trim()
+        .parse()
+        .expect("expected numeric RUST_TEST_THREADS when unset with --jobs 4");
+    assert!(
+        threads_when_unset >= 1,
+        "expected positive RUST_TEST_THREADS, got {threads_when_unset}"
+    );
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let expected_threads = if cpus <= 1 {
+        1
+    } else {
+        (cpus / 2).min((cpus * 2) / 4).clamp(2, 4)
+    };
+    assert_eq!(
+        threads_when_unset, expected_threads,
+        "expected balanced RUST_TEST_THREADS for cpus={cpus} and jobs=4"
+    );
+
+    let bin_set = write_sh(
+        root,
+        "record_threads_set.sh",
+        &format!(
+            "printf '%s\\n' \"${{RUST_TEST_THREADS-UNSET}}\" > '{}'\necho 'test result: ok. 1 passed'",
+            recorded_set.display()
+        ),
+    );
+    let list_set = write_list(root, &[(&bin_set, root)]);
+
+    let out_set = Command::new("python3")
+        .arg(script_path())
+        .args([
+            "--jobs",
+            "4",
+            "--root",
+            root.to_str().unwrap(),
+            "--executables-from",
+            list_set.to_str().unwrap(),
+        ])
+        .env("RUST_TEST_THREADS", "7")
+        .output()
+        .expect("run test-parallel with explicit RUST_TEST_THREADS");
+    assert_eq!(
+        out_set.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_set.stdout),
+        String::from_utf8_lossy(&out_set.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&recorded_set)
+            .expect("read set log")
+            .trim(),
+        "7",
+        "expected caller-set RUST_TEST_THREADS to be preserved"
+    );
+
+    let bin_single = write_sh(
+        root,
+        "record_threads_single.sh",
+        &format!(
+            "printf '%s\\n' \"${{RUST_TEST_THREADS-UNSET}}\" > '{}'\necho 'test result: ok. 1 passed'",
+            recorded_single.display()
+        ),
+    );
+    let list_single = write_list(root, &[(&bin_single, root)]);
+
+    let out_single = Command::new("python3")
+        .arg(script_path())
+        .args([
+            "--jobs",
+            "1",
+            "--root",
+            root.to_str().unwrap(),
+            "--executables-from",
+            list_single.to_str().unwrap(),
+        ])
+        .env_remove("RUST_TEST_THREADS")
+        .output()
+        .expect("run test-parallel with --jobs 1");
+    assert_eq!(
+        out_single.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_single.stdout),
+        String::from_utf8_lossy(&out_single.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&recorded_single)
+            .expect("read single-job log")
+            .trim(),
+        "UNSET",
+        "expected RUST_TEST_THREADS to remain unset when --jobs 1"
+    );
+
+    let py_check = r#"
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("test_parallel", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+assert mod.default_test_threads(1, cpu_count=10) is None
+assert mod.default_test_threads(2, cpu_count=1) == 1
+assert mod.default_test_threads(2, cpu_count=2) == 2
+assert mod.default_test_threads(2, cpu_count=4) == 2
+assert mod.default_test_threads(4, cpu_count=4) == 2
+assert mod.default_test_threads(3, cpu_count=6) == 3
+assert mod.default_test_threads(4, cpu_count=8) == 4
+assert mod.default_test_threads(5, cpu_count=10) == 4
+assert mod.default_test_threads(8, cpu_count=10) == 2
+assert mod.default_test_threads(6, cpu_count=12) == 4
+assert mod.default_test_threads(6, cpu_count=16) == 4
+assert mod.default_test_threads(8, cpu_count=16) == 4
+for cores in (2, 4, 6, 8, 10, 12, 16, 32):
+    jobs = mod.default_jobs(cores)
+    threads = mod.default_test_threads(jobs, cpu_count=cores)
+    assert 2 <= threads <= 4, f"cores={cores} jobs={jobs} threads={threads}"
+    assert jobs * threads <= 24, f"cores={cores} jobs={jobs} threads={threads}"
+orig_cpu_count = mod.os.cpu_count
+mod.os.cpu_count = lambda: None
+try:
+    assert mod.default_test_threads(4) == 2
+finally:
+    mod.os.cpu_count = orig_cpu_count
+"#;
+    let out_py = Command::new("python3")
+        .arg("-B")
+        .arg("-c")
+        .arg(py_check)
+        .arg(script_path())
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .expect("run python unit check for default_test_threads");
+    assert_eq!(
+        out_py.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_py.stdout),
+        String::from_utf8_lossy(&out_py.stderr)
     );
 }
