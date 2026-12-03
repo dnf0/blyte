@@ -871,10 +871,10 @@ pub(crate) fn cached_git_diffstat(
     }
     let valid_base = base_sha.map(str::trim).filter(|s| is_hex_commit_sha(s));
     let cache_tag = match valid_base {
-        Some(base) => format!("{base}..{tip}"),
+        Some(base) => format!("base:{base}..{tip}"),
         None => {
             let first = commits.first().map(|c| c.sha.trim()).unwrap_or("");
-            format!("{first}..{tip}")
+            format!("commits:{first}..{tip}")
         }
     };
     let cache = DIFFSTAT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -2536,5 +2536,87 @@ mod tests {
             Some("myrepo")
         );
         assert_eq!(repo_name(&wt.join("nested")), "myrepo");
+    }
+
+    #[test]
+    fn is_hex_commit_sha_accepts_shas_and_rejects_refs() {
+        assert!(is_hex_commit_sha("abcdef1"));
+        assert!(is_hex_commit_sha("0123456789abcdef0123456789abcdef01234567"));
+        assert!(is_hex_commit_sha("ABCDEF12"));
+        assert!(!is_hex_commit_sha(""));
+        assert!(!is_hex_commit_sha("abc123"));
+        assert!(!is_hex_commit_sha("main"));
+        assert!(!is_hex_commit_sha("origin/main"));
+        assert!(!is_hex_commit_sha("HEAD"));
+        assert!(!is_hex_commit_sha("wip/UX3_TITLES_META"));
+        assert!(!is_hex_commit_sha(&"a".repeat(41)));
+    }
+
+    #[test]
+    fn cached_git_diffstat_ignores_mutable_branch_base_and_advancing_main() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(repo.join("base.txt"), "one\ntwo\n").unwrap();
+        run_git(&["add", "base.txt"]);
+        run_git(&["commit", "--no-gpg-sign", "-m", "init"]);
+
+        run_git(&["checkout", "-b", "wip/run1"]);
+        std::fs::write(repo.join("feature.txt"), "a\nb\nc\n").unwrap();
+        run_git(&["add", "feature.txt"]);
+        run_git(&["commit", "--no-gpg-sign", "-m", "feat: first"]);
+        let c1 = run_git(&["rev-parse", "HEAD"]);
+
+        std::fs::write(repo.join("feature.txt"), "a\nb\nc\nd\ne\n").unwrap();
+        run_git(&["add", "feature.txt"]);
+        run_git(&["commit", "--no-gpg-sign", "-m", "feat: second"]);
+        let c2 = run_git(&["rev-parse", "HEAD"]);
+
+        run_git(&["checkout", "main"]);
+        std::fs::write(repo.join("unrelated.txt"), "u1\nu2\nu3\nu4\nu5\nu6\nu7\n").unwrap();
+        run_git(&["add", "unrelated.txt"]);
+        run_git(&["commit", "--no-gpg-sign", "-m", "chore: advance main"]);
+
+        let single_commit = vec![CommitRecord {
+            sha: c1.clone(),
+            subject: "feat: first".to_string(),
+        }];
+        let stat_single = cached_git_diffstat(repo, Some("main"), &single_commit);
+        assert_eq!(stat_single, Some((3, 0)));
+
+        let two_commits = vec![
+            CommitRecord {
+                sha: c1.clone(),
+                subject: "feat: first".to_string(),
+            },
+            CommitRecord {
+                sha: c2.clone(),
+                subject: "feat: second".to_string(),
+            },
+        ];
+        let stat_multi = cached_git_diffstat(repo, Some("main"), &two_commits);
+        assert_eq!(stat_multi, Some((5, 0)));
+
+        let stat_explicit_same_first = cached_git_diffstat(repo, Some(&c1), &two_commits);
+        assert_eq!(stat_explicit_same_first, Some((2, 0)));
     }
 }
