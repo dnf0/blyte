@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -716,16 +718,63 @@ impl std::error::Error for McpConfigError {}
 #[derive(Debug, Clone, Default)]
 pub struct EnvLookup {
     process_env: Option<BTreeMap<String, String>>,
-    file_env: BTreeMap<String, String>,
+    file_env: Arc<BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EnvFileFingerprint {
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mode: u32,
+}
+
+struct CachedEnvFile {
+    path: PathBuf,
+    fingerprint: EnvFileFingerprint,
+    values: Arc<BTreeMap<String, String>>,
+}
+
+fn env_file_cache() -> &'static Mutex<Option<CachedEnvFile>> {
+    static CACHE: OnceLock<Mutex<Option<CachedEnvFile>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn env_file_fingerprint(meta: &std::fs::Metadata) -> EnvFileFingerprint {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        EnvFileFingerprint {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            ino: meta.ino(),
+            mode: meta.mode(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        EnvFileFingerprint {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        }
+    }
 }
 
 impl EnvLookup {
     /// Builds an `EnvLookup` reading from the live process environment and blyte's default env file.
     pub fn from_system() -> Result<Self, McpConfigError> {
-        let mut file_env = BTreeMap::new();
-        if let Some(path) = crate::env_file::default_path() {
-            file_env = read_env_file_map(&path)?;
-        }
+        let file_env = match crate::env_file::default_path() {
+            Some(path) => read_env_file_map(&path)?,
+            None => Arc::new(BTreeMap::new()),
+        };
         Ok(Self {
             process_env: None,
             file_env,
@@ -748,7 +797,7 @@ impl EnvLookup {
     ) -> Self {
         Self {
             process_env: Some(process_env),
-            file_env,
+            file_env: Arc::new(file_env),
         }
     }
 
@@ -770,10 +819,10 @@ impl EnvLookup {
     }
 }
 
-fn read_env_file_map(path: &Path) -> Result<BTreeMap<String, String>, McpConfigError> {
+fn read_env_file_map(path: &Path) -> Result<Arc<BTreeMap<String, String>>, McpConfigError> {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Arc::new(BTreeMap::new())),
         Err(e) => {
             return Err(McpConfigError::Io {
                 path: path.to_path_buf(),
@@ -792,8 +841,15 @@ fn read_env_file_map(path: &Path) -> Result<BTreeMap<String, String>, McpConfigE
             )));
         }
     }
-    #[cfg(not(unix))]
-    let _ = meta;
+
+    let fingerprint = env_file_fingerprint(&meta);
+    if let Ok(guard) = env_file_cache().lock() {
+        if let Some(entry) = guard.as_ref() {
+            if entry.path == path && entry.fingerprint == fingerprint {
+                return Ok(Arc::clone(&entry.values));
+            }
+        }
+    }
 
     let text = std::fs::read_to_string(path).map_err(|source| McpConfigError::Io {
         path: path.to_path_buf(),
@@ -803,7 +859,15 @@ fn read_env_file_map(path: &Path) -> Result<BTreeMap<String, String>, McpConfigE
     for (k, v) in crate::env_file::parse(&text) {
         map.insert(k, v);
     }
-    Ok(map)
+    let values = Arc::new(map);
+    if let Ok(mut guard) = env_file_cache().lock() {
+        *guard = Some(CachedEnvFile {
+            path: path.to_path_buf(),
+            fingerprint,
+            values: Arc::clone(&values),
+        });
+    }
+    Ok(values)
 }
 
 /// Expands all `${ENV_VAR}` placeholders in `input` using `lookup`.

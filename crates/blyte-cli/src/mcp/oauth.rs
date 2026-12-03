@@ -95,6 +95,80 @@ pub struct McpAuthStore {
     pub servers: BTreeMap<String, StoredServerAuth>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AuthStoreFingerprint {
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn auth_store_fingerprint(meta: &std::fs::Metadata) -> AuthStoreFingerprint {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        AuthStoreFingerprint {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            ino: meta.ino(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        AuthStoreFingerprint {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        }
+    }
+}
+
+struct CachedAuthStore {
+    path: PathBuf,
+    fingerprint: AuthStoreFingerprint,
+    store: McpAuthStore,
+}
+
+fn auth_store_cache() -> &'static Mutex<Vec<CachedAuthStore>> {
+    static CACHE: OnceLock<Mutex<Vec<CachedAuthStore>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+const AUTH_STORE_CACHE_MAX_ENTRIES: usize = 16;
+
+fn auth_store_cache_get(path: &Path, fp: &AuthStoreFingerprint) -> Option<McpAuthStore> {
+    let cache = auth_store_cache().lock().ok()?;
+    cache
+        .iter()
+        .find(|entry| entry.path == path && &entry.fingerprint == fp)
+        .map(|entry| entry.store.clone())
+}
+
+fn auth_store_cache_put(path: &Path, fp: AuthStoreFingerprint, store: McpAuthStore) {
+    if let Ok(mut cache) = auth_store_cache().lock() {
+        cache.retain(|entry| entry.path != path);
+        if cache.len() >= AUTH_STORE_CACHE_MAX_ENTRIES {
+            cache.remove(0);
+        }
+        cache.push(CachedAuthStore {
+            path: path.to_path_buf(),
+            fingerprint: fp,
+            store,
+        });
+    }
+}
+
+fn auth_store_cache_invalidate(path: &Path) {
+    if let Ok(mut cache) = auth_store_cache().lock() {
+        cache.retain(|entry| entry.path != path);
+    }
+}
+
 impl McpAuthStore {
     pub fn default_path() -> Result<PathBuf, McpOAuthError> {
         let dir = user_config_dir().map_err(|e| McpOAuthError::Config(e.to_string()))?;
@@ -102,21 +176,45 @@ impl McpAuthStore {
     }
 
     pub fn load(path: &Path) -> Result<Self, McpOAuthError> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
-                if text.trim().is_empty() {
-                    return Ok(Self::default());
-                }
-                serde_json::from_str(&text).map_err(|e| {
-                    McpOAuthError::Config(format!("invalid MCP auth store {}: {e}", path.display()))
-                })
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                auth_store_cache_invalidate(path);
+                return Ok(Self::default());
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(McpOAuthError::Io(format!(
-                "cannot read {}: {e}",
-                path.display()
-            ))),
+            Err(e) => {
+                return Err(McpOAuthError::Io(format!(
+                    "cannot read {}: {e}",
+                    path.display()
+                )));
+            }
+        };
+        let fp = auth_store_fingerprint(&meta);
+        if let Some(cached) = auth_store_cache_get(path, &fp) {
+            return Ok(cached);
         }
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                auth_store_cache_invalidate(path);
+                return Ok(Self::default());
+            }
+            Err(e) => {
+                return Err(McpOAuthError::Io(format!(
+                    "cannot read {}: {e}",
+                    path.display()
+                )));
+            }
+        };
+        let store: Self = if text.trim().is_empty() {
+            Self::default()
+        } else {
+            serde_json::from_str(&text).map_err(|e| {
+                McpOAuthError::Config(format!("invalid MCP auth store {}: {e}", path.display()))
+            })?
+        };
+        auth_store_cache_put(path, fp, store.clone());
+        Ok(store)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), McpOAuthError> {
@@ -144,6 +242,11 @@ impl McpAuthStore {
             )));
         }
         set_file_permissions_0600(path)?;
+        if let Ok(meta) = std::fs::metadata(path) {
+            auth_store_cache_put(path, auth_store_fingerprint(&meta), self.clone());
+        } else {
+            auth_store_cache_invalidate(path);
+        }
         Ok(())
     }
 
@@ -471,9 +574,10 @@ impl PendingOAuthFlow {
             ));
         };
 
-        let agent = build_http_agent(self.http_timeout);
+        let agent = shared_http_agent();
         let token_res = exchange_authorization_code(
-            &agent,
+            agent,
+            self.http_timeout,
             &self.token_endpoint,
             &code,
             &self.redirect_uri,
@@ -554,13 +658,13 @@ pub fn prepare_oauth_flow_with_config(
     oauth_config: Option<&crate::mcp::config::ResolvedOAuthClientConfig>,
     http_timeout: Duration,
 ) -> Result<PendingOAuthFlow, McpOAuthError> {
-    let agent = build_http_agent(http_timeout);
+    let agent = shared_http_agent();
     let (discovered_www_auth, resource_meta) =
-        discover_protected_resource(&agent, server_url, www_authenticate)?;
+        discover_protected_resource(agent, http_timeout, server_url, www_authenticate)?;
 
     let auth_server_url = resolve_authorization_server_url(server_url, resource_meta.as_ref())?;
 
-    let auth_meta = discover_authorization_server(&agent, &auth_server_url)?;
+    let auth_meta = discover_authorization_server(agent, http_timeout, &auth_server_url)?;
     let auth_server_id = auth_meta
         .issuer
         .as_deref()
@@ -586,8 +690,13 @@ pub fn prepare_oauth_flow_with_config(
         })
         .cloned();
 
-    let (listener, redirect_uri, client_id, client_secret) =
-        obtain_client_and_listener(&agent, &auth_meta, cached.as_ref(), oauth_config)?;
+    let (listener, redirect_uri, client_id, client_secret) = obtain_client_and_listener(
+        agent,
+        http_timeout,
+        &auth_meta,
+        cached.as_ref(),
+        oauth_config,
+    )?;
 
     McpAuthStore::modify(auth_store_path, |store| {
         let mut cached_entry = store
@@ -702,6 +811,26 @@ pub fn refresh_access_token_with_config(
                 "no stored OAuth credentials for MCP server '{server_name}'"
             ))
         })?;
+    refresh_access_token_from_entry(
+        auth_store_path,
+        server_name,
+        server_url,
+        existing,
+        www_authenticate,
+        oauth_config,
+        http_timeout,
+    )
+}
+
+fn refresh_access_token_from_entry(
+    auth_store_path: &Path,
+    server_name: &str,
+    server_url: &str,
+    existing: StoredServerAuth,
+    www_authenticate: Option<&str>,
+    oauth_config: Option<&crate::mcp::config::ResolvedOAuthClientConfig>,
+    http_timeout: Duration,
+) -> Result<StoredServerAuth, McpOAuthError> {
     let refresh_token = existing
         .refresh_token
         .clone()
@@ -712,15 +841,15 @@ pub fn refresh_access_token_with_config(
             ))
         })?;
 
-    let agent = build_http_agent(http_timeout);
+    let agent = shared_http_agent();
     let token_endpoint = match existing.token_endpoint.clone() {
         Some(ep) => ep,
         None => {
             let (_, resource_meta) =
-                discover_protected_resource(&agent, server_url, www_authenticate)?;
+                discover_protected_resource(agent, http_timeout, server_url, www_authenticate)?;
             let auth_server_url =
                 resolve_authorization_server_url(server_url, resource_meta.as_ref())?;
-            let auth_meta = discover_authorization_server(&agent, &auth_server_url)?;
+            let auth_meta = discover_authorization_server(agent, http_timeout, &auth_server_url)?;
             auth_meta.token_endpoint
         }
     };
@@ -743,7 +872,7 @@ pub fn refresh_access_token_with_config(
         form.push(("client_secret", secret));
     }
 
-    let token = post_token_form(&agent, &token_endpoint, &form)
+    let token = post_token_form(agent, http_timeout, &token_endpoint, &form)
         .map_err(|e| McpOAuthError::RefreshFailed(e.to_string()))?;
 
     let now = now_unix_secs()?;
@@ -838,10 +967,11 @@ pub fn resolve_bearer_token_at_with_config(
         .as_deref()
         .is_some_and(|t| !t.is_empty())
     {
-        match refresh_access_token_with_config(
+        match refresh_access_token_from_entry(
             auth_store_path,
             server_name,
             server_url,
+            entry.clone(),
             None,
             oauth_config,
             http_timeout,
@@ -981,16 +1111,14 @@ pub fn base64url_encode(input: &[u8]) -> String {
     out
 }
 
-fn build_http_agent(timeout: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(timeout)
-        .timeout_read(timeout)
-        .timeout_write(timeout)
-        .build()
+fn shared_http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().build())
 }
 
 fn discover_protected_resource(
     agent: &ureq::Agent,
+    timeout: Duration,
     server_url: &str,
     www_authenticate: Option<&str>,
 ) -> Result<(Option<String>, Option<ProtectedResourceMetadata>), McpOAuthError> {
@@ -998,6 +1126,7 @@ fn discover_protected_resource(
     if effective_www_auth.is_none() {
         if let Err(ureq::Error::Status(401, resp)) = agent
             .get(server_url)
+            .timeout(timeout)
             .set("Accept", "application/json, text/event-stream")
             .call()
         {
@@ -1009,6 +1138,7 @@ fn discover_protected_resource(
     if effective_www_auth.is_none() {
         if let Err(ureq::Error::Status(401, resp)) = agent
             .post(server_url)
+            .timeout(timeout)
             .set("Content-Type", "application/json")
             .set("Accept", "application/json, text/event-stream")
             .send_string("{}")
@@ -1039,7 +1169,12 @@ fn discover_protected_resource(
             continue;
         }
         seen.push(url.clone());
-        match agent.get(&url).set("Accept", "application/json").call() {
+        match agent
+            .get(&url)
+            .timeout(timeout)
+            .set("Accept", "application/json")
+            .call()
+        {
             Ok(resp) if (200..300).contains(&resp.status()) => {
                 if let Ok(meta) = resp.into_json::<ProtectedResourceMetadata>() {
                     return Ok((effective_www_auth, Some(meta)));
@@ -1058,6 +1193,7 @@ fn discover_protected_resource(
 
 fn discover_authorization_server(
     agent: &ureq::Agent,
+    timeout: Duration,
     auth_server_url: &str,
 ) -> Result<AuthorizationServerMetadata, McpOAuthError> {
     let (origin, path) = parse_url_parts(auth_server_url)?;
@@ -1080,7 +1216,12 @@ fn discover_authorization_server(
             continue;
         }
         seen.push(url.clone());
-        match agent.get(&url).set("Accept", "application/json").call() {
+        match agent
+            .get(&url)
+            .timeout(timeout)
+            .set("Accept", "application/json")
+            .call()
+        {
             Ok(resp) if (200..300).contains(&resp.status()) => {
                 match resp.into_json::<AuthorizationServerMetadata>() {
                     Ok(meta) => {
@@ -1142,6 +1283,7 @@ fn discover_authorization_server(
 
 fn obtain_client_and_listener(
     agent: &ureq::Agent,
+    timeout: Duration,
     auth_meta: &AuthorizationServerMetadata,
     cached: Option<&StoredServerAuth>,
     oauth_config: Option<&crate::mcp::config::ResolvedOAuthClientConfig>,
@@ -1193,7 +1335,7 @@ fn obtain_client_and_listener(
         let Some(ref reg_endpoint) = auth_meta.registration_endpoint else {
             return Err(missing_dcr_error());
         };
-        let reg = register_dynamic_client(agent, reg_endpoint, &redirect_uri)?;
+        let reg = register_dynamic_client(agent, timeout, reg_endpoint, &redirect_uri)?;
         return Ok((listener, redirect_uri, reg.client_id, reg.client_secret));
     }
 
@@ -1229,7 +1371,7 @@ fn obtain_client_and_listener(
         return Err(missing_dcr_error());
     };
 
-    let reg = register_dynamic_client(agent, reg_endpoint, &redirect_uri)?;
+    let reg = register_dynamic_client(agent, timeout, reg_endpoint, &redirect_uri)?;
     Ok((listener, redirect_uri, reg.client_id, reg.client_secret))
 }
 
@@ -1276,6 +1418,7 @@ fn extract_loopback_port(uri: &str) -> Option<u16> {
 
 fn register_dynamic_client(
     agent: &ureq::Agent,
+    timeout: Duration,
     registration_endpoint: &str,
     redirect_uri: &str,
 ) -> Result<ClientRegistrationResponse, McpOAuthError> {
@@ -1288,6 +1431,7 @@ fn register_dynamic_client(
     });
     match agent
         .post(registration_endpoint)
+        .timeout(timeout)
         .set("Accept", "application/json")
         .send_json(payload)
     {
@@ -1319,6 +1463,7 @@ fn register_dynamic_client(
 #[allow(clippy::too_many_arguments)]
 fn exchange_authorization_code(
     agent: &ureq::Agent,
+    timeout: Duration,
     token_endpoint: &str,
     code: &str,
     redirect_uri: &str,
@@ -1340,16 +1485,18 @@ fn exchange_authorization_code(
     if let Some(secret) = client_secret {
         form.push(("client_secret", secret));
     }
-    post_token_form(agent, token_endpoint, &form)
+    post_token_form(agent, timeout, token_endpoint, &form)
 }
 
 fn post_token_form(
     agent: &ureq::Agent,
+    timeout: Duration,
     token_endpoint: &str,
     form: &[(&str, &str)],
 ) -> Result<TokenEndpointResponse, McpOAuthError> {
     match agent
         .post(token_endpoint)
+        .timeout(timeout)
         .set("Accept", "application/json")
         .send_form(form)
     {
@@ -2042,8 +2189,8 @@ mod tests {
                 }
             });
 
-            let agent = build_http_agent(Duration::from_secs(2));
-            let err = discover_authorization_server(&agent, &base)
+            let agent = shared_http_agent();
+            let err = discover_authorization_server(agent, Duration::from_secs(2), &base)
                 .expect_err("metadata missing required issuer must fail")
                 .to_string();
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2054,5 +2201,50 @@ mod tests {
                 "expected clear error mentioning missing issuer, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn auth_store_cache_reuses_and_invalidates_on_update() {
+        let td = tempfile::tempdir().unwrap();
+        let path = td.path().join("mcp-auth.json");
+
+        let empty = McpAuthStore::load(&path).unwrap();
+        assert!(empty.servers.is_empty());
+
+        let mut store = McpAuthStore::default();
+        store.upsert(
+            "srv",
+            StoredServerAuth {
+                access_token: Some("tok-1".to_string()),
+                ..Default::default()
+            },
+        );
+        store.save(&path).unwrap();
+
+        let loaded1 = McpAuthStore::load(&path).unwrap();
+        assert_eq!(
+            loaded1.get("srv").and_then(|s| s.access_token.as_deref()),
+            Some("tok-1")
+        );
+
+        let mut store2 = McpAuthStore::default();
+        store2.upsert(
+            "srv",
+            StoredServerAuth {
+                access_token: Some("tok-2-updated".to_string()),
+                ..Default::default()
+            },
+        );
+        store2.save(&path).unwrap();
+
+        let loaded2 = McpAuthStore::load(&path).unwrap();
+        assert_eq!(
+            loaded2.get("srv").and_then(|s| s.access_token.as_deref()),
+            Some("tok-2-updated")
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        let loaded3 = McpAuthStore::load(&path).unwrap();
+        assert!(loaded3.servers.is_empty());
     }
 }

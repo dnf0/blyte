@@ -1,6 +1,7 @@
 //! High-level MCP JSON-RPC 2.0 client over stdio and Streamable HTTP transports.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -19,9 +20,9 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_TOOLS_PAGES: usize = 100;
 
 /// Underlying bidirectional JSON-RPC 2.0 transport used by [`McpClient`].
-pub trait McpTransport: Send {
+pub trait McpTransport: Send + Sync {
     fn send_request(
-        &mut self,
+        &self,
         request_id: u64,
         method: &str,
         params: Option<Value>,
@@ -29,7 +30,7 @@ pub trait McpTransport: Send {
     ) -> Result<Value, McpError>;
 
     fn send_notification(
-        &mut self,
+        &self,
         method: &str,
         params: Option<Value>,
         timeout: Duration,
@@ -39,7 +40,7 @@ pub trait McpTransport: Send {
 /// Model Context Protocol client supporting `initialize`, `tools/list`, and `tools/call`.
 pub struct McpClient {
     transport: Box<dyn McpTransport>,
-    next_id: u64,
+    next_id: AtomicU64,
     timeout: Duration,
     initialized: Option<InitializeResult>,
 }
@@ -49,7 +50,7 @@ impl McpClient {
     pub fn new(transport: impl McpTransport + 'static) -> Self {
         Self {
             transport: Box::new(transport),
-            next_id: 1,
+            next_id: AtomicU64::new(1),
             timeout: DEFAULT_TIMEOUT,
             initialized: None,
         }
@@ -145,7 +146,7 @@ impl McpClient {
     }
 
     /// Fetches a single page from `tools/list`.
-    pub fn list_tools_page(&mut self, cursor: Option<&str>) -> Result<ToolsListResult, McpError> {
+    pub fn list_tools_page(&self, cursor: Option<&str>) -> Result<ToolsListResult, McpError> {
         let params = match cursor {
             Some(c) => Some(json!({ "cursor": c })),
             None => Some(json!({})),
@@ -156,7 +157,7 @@ impl McpClient {
     }
 
     /// Fetches all tools from `tools/list`, following `nextCursor` pagination if returned.
-    pub fn list_tools(&mut self) -> Result<Vec<Tool>, McpError> {
+    pub fn list_tools(&self) -> Result<Vec<Tool>, McpError> {
         let mut tools = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_TOOLS_PAGES {
@@ -173,7 +174,7 @@ impl McpClient {
     }
 
     /// Invokes a tool via `tools/call` and returns structured content blocks and `isError`.
-    pub fn call_tool(&mut self, name: &str, arguments: Value) -> Result<ToolCallResult, McpError> {
+    pub fn call_tool(&self, name: &str, arguments: Value) -> Result<ToolCallResult, McpError> {
         let params = json!({
             "name": name,
             "arguments": arguments,
@@ -184,15 +185,14 @@ impl McpClient {
     }
 
     /// Sends a JSON-RPC 2.0 request and returns its `result` value.
-    pub fn request(&mut self, method: &str, params: Option<Value>) -> Result<Value, McpError> {
-        let id = self.next_id;
-        self.next_id += 1;
+    pub fn request(&self, method: &str, params: Option<Value>) -> Result<Value, McpError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.transport
             .send_request(id, method, params, self.timeout)
     }
 
     /// Sends a JSON-RPC 2.0 notification (no `id`).
-    pub fn notify(&mut self, method: &str, params: Option<Value>) -> Result<(), McpError> {
+    pub fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {
         self.transport
             .send_notification(method, params, self.timeout)
     }

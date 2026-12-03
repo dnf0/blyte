@@ -208,7 +208,7 @@ pub fn run_auth(
 
     let mut initial_www_authenticate = None;
     match McpClient::connect_server(&server, &lookup, None, http_timeout) {
-        Ok((mut client, _)) => {
+        Ok((client, _)) => {
             if let Ok(tools) = client.list_tools() {
                 let _ = writeln!(
                     out,
@@ -268,7 +268,7 @@ pub fn run_auth(
     };
 
     match McpClient::connect_server(&server, &lookup, Some(token), http_timeout) {
-        Ok((mut client, _)) => match client.list_tools() {
+        Ok((client, _)) => match client.list_tools() {
             Ok(tools) => {
                 let _ = writeln!(
                     out,

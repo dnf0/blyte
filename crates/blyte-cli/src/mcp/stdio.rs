@@ -26,14 +26,18 @@ enum StdoutEvent {
     IoError(String),
 }
 
-/// JSON-RPC 2.0 transport communicating over a child process's stdin and stdout.
-pub struct StdioTransport {
+struct StdioInner {
     child: Child,
     stdin: Option<ChildStdin>,
     stdout_rx: Receiver<StdoutEvent>,
-    stderr_buf: Arc<Mutex<String>>,
     _stdout_thread: Option<JoinHandle<()>>,
     _stderr_thread: Option<JoinHandle<()>>,
+}
+
+/// JSON-RPC 2.0 transport communicating over a child process's stdin and stdout.
+pub struct StdioTransport {
+    inner: Mutex<StdioInner>,
+    stderr_buf: Arc<Mutex<String>>,
 }
 
 impl StdioTransport {
@@ -120,12 +124,14 @@ impl StdioTransport {
         });
 
         Ok(Self {
-            child,
-            stdin: Some(stdin),
-            stdout_rx: rx,
+            inner: Mutex::new(StdioInner {
+                child,
+                stdin: Some(stdin),
+                stdout_rx: rx,
+                _stdout_thread: Some(stdout_thread),
+                _stderr_thread: Some(stderr_thread),
+            }),
             stderr_buf,
-            _stdout_thread: Some(stdout_thread),
-            _stderr_thread: Some(stderr_thread),
         })
     }
 
@@ -138,8 +144,8 @@ impl StdioTransport {
             .filter(|s| !s.trim().is_empty())
     }
 
-    fn write_line(&mut self, payload: &str) -> Result<(), McpError> {
-        let Some(stdin) = self.stdin.as_mut() else {
+    fn write_line(&self, inner: &mut StdioInner, payload: &str) -> Result<(), McpError> {
+        let Some(stdin) = inner.stdin.as_mut() else {
             return Err(McpError::Transport {
                 message: "MCP server stdin is closed".to_string(),
                 stderr: self.stderr_output(),
@@ -162,7 +168,7 @@ impl StdioTransport {
 
 impl McpTransport for StdioTransport {
     fn send_request(
-        &mut self,
+        &self,
         request_id: u64,
         method: &str,
         params: Option<Value>,
@@ -176,7 +182,11 @@ impl McpTransport for StdioTransport {
         };
         let encoded = serde_json::to_string(&req)
             .map_err(|e| McpError::Protocol(format!("failed to serialize request: {e}")))?;
-        self.write_line(&encoded)?;
+        let mut inner = self.inner.lock().map_err(|_| McpError::Transport {
+            message: "MCP stdio transport lock is poisoned".to_string(),
+            stderr: self.stderr_output(),
+        })?;
+        self.write_line(&mut inner, &encoded)?;
 
         let deadline = Instant::now() + timeout;
         loop {
@@ -188,7 +198,7 @@ impl McpTransport for StdioTransport {
                 });
             }
             let remaining = deadline - now;
-            match self.stdout_rx.recv_timeout(remaining) {
+            match inner.stdout_rx.recv_timeout(remaining) {
                 Ok(StdoutEvent::Line(line)) => {
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
@@ -224,7 +234,7 @@ impl McpTransport for StdioTransport {
                 }
                 Ok(StdoutEvent::Eof) | Err(RecvTimeoutError::Disconnected) => {
                     thread::sleep(EOF_STDERR_WAIT);
-                    let exit_detail = match self.child.try_wait() {
+                    let exit_detail = match inner.child.try_wait() {
                         Ok(Some(status)) => format!(" (exit status: {status})"),
                         _ => String::new(),
                     };
@@ -253,7 +263,7 @@ impl McpTransport for StdioTransport {
     }
 
     fn send_notification(
-        &mut self,
+        &self,
         method: &str,
         params: Option<Value>,
         _timeout: Duration,
@@ -265,11 +275,15 @@ impl McpTransport for StdioTransport {
         };
         let encoded = serde_json::to_string(&notif)
             .map_err(|e| McpError::Protocol(format!("failed to serialize notification: {e}")))?;
-        self.write_line(&encoded)
+        let mut inner = self.inner.lock().map_err(|_| McpError::Transport {
+            message: "MCP stdio transport lock is poisoned".to_string(),
+            stderr: self.stderr_output(),
+        })?;
+        self.write_line(&mut inner, &encoded)
     }
 }
 
-impl Drop for StdioTransport {
+impl Drop for StdioInner {
     fn drop(&mut self) {
         self.stdin.take();
         let deadline = Instant::now() + SHUTDOWN_GRACE;
