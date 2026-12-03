@@ -1478,6 +1478,9 @@ fn a_cut_off_last_line_is_dropped_and_reported() {
             queued: false,
             attachments: Vec::new(),
             pastes: Vec::new(),
+            source: None,
+            event_kind: None,
+            interrupt: false,
         },
     };
     let e2 = Entry {
@@ -1561,6 +1564,9 @@ fn a_bad_line_in_the_middle_stops_the_start_naming_the_line() {
             queued: false,
             attachments: Vec::new(),
             pastes: Vec::new(),
+            source: None,
+            event_kind: None,
+            interrupt: false,
         },
     };
     let e3 = Entry {
@@ -1616,6 +1622,9 @@ fn a_loaded_approval_request_is_not_live() {
             queued: false,
             attachments: Vec::new(),
             pastes: Vec::new(),
+            source: None,
+            event_kind: None,
+            interrupt: false,
         },
     };
     let e2 = Entry {
@@ -1816,6 +1825,9 @@ fn a_gap_in_the_saved_entries_is_shown_at_load() {
             queued: false,
             attachments: Vec::new(),
             pastes: Vec::new(),
+            source: None,
+            event_kind: None,
+            interrupt: false,
         },
     };
     let e2 = Entry {
@@ -1911,6 +1923,9 @@ fn a_missing_first_entry_is_shown_at_load() {
             queued: false,
             attachments: Vec::new(),
             pastes: Vec::new(),
+            source: None,
+            event_kind: None,
+            interrupt: false,
         },
     };
     let e3 = Entry {
@@ -2468,4 +2483,167 @@ fn session_discovered_models_cached_errors_when_cache_mutex_is_poisoned() {
         err.contains("models cache mutex is poisoned"),
         "unexpected error: {err}"
     );
+}
+
+#[test]
+fn user_message_source_event_kind_and_interrupt_backward_compat_and_round_trip() {
+    let legacy_json = r#"{"seq":1,"ts":1700000000,"kind":"user_message","text":"legacy hello","reports":[],"queued":false}"#;
+    let legacy: Entry = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(
+        legacy,
+        Entry {
+            seq: 1,
+            ts: 1_700_000_000,
+            body: EntryBody::UserMessage {
+                text: "legacy hello".to_string(),
+                reports: Vec::new(),
+                queued: false,
+                attachments: Vec::new(),
+                pastes: Vec::new(),
+                source: None,
+                event_kind: None,
+                interrupt: false,
+            },
+        }
+    );
+    let legacy_val = serde_json::to_value(&legacy).unwrap();
+    let legacy_obj = legacy_val.as_object().unwrap();
+    for omitted in ["source", "event_kind", "interrupt"] {
+        assert!(
+            !legacy_obj.contains_key(omitted),
+            "expected legacy user_message to omit {omitted}: {legacy_val}"
+        );
+    }
+
+    let harness = Entry {
+        seq: 2,
+        ts: 1_700_000_001,
+        body: EntryBody::UserMessage {
+            text: "Request req-1 is combined on branch blyte/combined/req-1.".to_string(),
+            reports: Vec::new(),
+            queued: true,
+            attachments: Vec::new(),
+            pastes: Vec::new(),
+            source: Some(blyte_cli::session::MessageSource::Harness),
+            event_kind: Some("combine_ok".to_string()),
+            interrupt: false,
+        },
+    };
+    let harness_val = serde_json::to_value(&harness).unwrap();
+    assert_eq!(harness_val["source"], "harness");
+    assert_eq!(harness_val["event_kind"], "combine_ok");
+    assert!(!harness_val.as_object().unwrap().contains_key("interrupt"));
+    let harness_rt: Entry = serde_json::from_value(harness_val).unwrap();
+    assert_eq!(harness_rt, harness);
+
+    let review_action = Entry {
+        seq: 3,
+        ts: 1_700_000_002,
+        body: EntryBody::UserMessage {
+            text: "Please fix edge case".to_string(),
+            reports: Vec::new(),
+            queued: false,
+            attachments: Vec::new(),
+            pastes: Vec::new(),
+            source: Some(blyte_cli::session::MessageSource::ReviewAction),
+            event_kind: Some("send_back".to_string()),
+            interrupt: false,
+        },
+    };
+    let review_val = serde_json::to_value(&review_action).unwrap();
+    assert_eq!(review_val["source"], "review_action");
+    assert_eq!(review_val["event_kind"], "send_back");
+    let review_rt: Entry = serde_json::from_value(review_val).unwrap();
+    assert_eq!(review_rt, review_action);
+
+    let interrupted = Entry {
+        seq: 4,
+        ts: 1_700_000_003,
+        body: EntryBody::UserMessage {
+            text: "stop and switch".to_string(),
+            reports: Vec::new(),
+            queued: false,
+            attachments: Vec::new(),
+            pastes: Vec::new(),
+            source: Some(blyte_cli::session::MessageSource::Human),
+            event_kind: None,
+            interrupt: true,
+        },
+    };
+    let int_val = serde_json::to_value(&interrupted).unwrap();
+    assert_eq!(int_val["source"], "human");
+    assert_eq!(int_val["interrupt"], true);
+    let int_rt: Entry = serde_json::from_value(int_val).unwrap();
+    assert_eq!(int_rt, interrupted);
+}
+
+#[test]
+fn session_tags_harness_events_review_actions_and_interrupts() {
+    let (runner, _) = ScriptedRunner::new(vec![
+        ScriptAction::Ok(Vec::new()),
+        ScriptAction::Ok(Vec::new()),
+        ScriptAction::Ok(Vec::new()),
+    ]);
+    let session = Session::start(Box::new(runner), "gemini-2.5-pro".into());
+
+    let seq_harness = session
+        .queue_harness_event(
+            "req-1",
+            "Request req-1 is combined on branch blyte/combined/req-1.",
+            Some("combine_ok"),
+        )
+        .unwrap();
+    let seq_decision = session
+        .record_decision("r1", "send_back", Some("note"), Some("fix typo"))
+        .unwrap();
+    assert!(seq_decision > seq_harness);
+
+    let seq_interrupt = session
+        .submit_with_attachments_and_interrupt(
+            "urgent steer",
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            true,
+        )
+        .unwrap();
+    assert!(seq_interrupt > seq_decision);
+
+    let entries = session.entries_after(0, Duration::from_secs(1));
+    let mut saw_harness = false;
+    let mut saw_review = false;
+    let mut saw_interrupt = false;
+    for e in entries {
+        if let EntryBody::UserMessage {
+            source,
+            event_kind,
+            interrupt,
+            text,
+            ..
+        } = e.body
+        {
+            if e.seq == seq_harness {
+                assert_eq!(source, Some(blyte_cli::session::MessageSource::Harness));
+                assert_eq!(event_kind.as_deref(), Some("combine_ok"));
+                assert!(!interrupt);
+                saw_harness = true;
+            } else if text == "fix typo" {
+                assert_eq!(
+                    source,
+                    Some(blyte_cli::session::MessageSource::ReviewAction)
+                );
+                assert_eq!(event_kind.as_deref(), Some("send_back"));
+                assert!(!interrupt);
+                saw_review = true;
+            } else if e.seq == seq_interrupt {
+                assert_eq!(source, Some(blyte_cli::session::MessageSource::Human));
+                assert_eq!(event_kind, None);
+                assert!(interrupt);
+                saw_interrupt = true;
+            }
+        }
+    }
+    assert!(saw_harness);
+    assert!(saw_review);
+    assert!(saw_interrupt);
 }

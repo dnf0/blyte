@@ -8961,7 +8961,8 @@ const assert = require("assert");
     duration_ms: 42,
   });
   assert.ok(okCard.includes("entry-shell"), okCard);
-  assert.ok(okCard.includes("$ echo &lt;ok&gt;"), okCard);
+  assert.ok(okCard.includes('<span class="shell-cmd">echo &lt;ok&gt;</span>'), okCard);
+  assert.ok(!okCard.includes("$ echo &lt;ok&gt;"), okCard);
   assert.ok(okCard.includes("shell-exit-ok"), okCard);
   assert.ok(okCard.includes("exit 0"), okCard);
   assert.ok(okCard.includes("42ms"), okCard);
@@ -9759,6 +9760,765 @@ const assert = require("node:assert");
   assert.strictEqual(input.value, "submitted entry");
   await input.trigger("keydown", { key: "ArrowDown" });
   assert.strictEqual(input.value, "");
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn harness_and_review_action_entries_render_compactly_and_skip_composer_history() {
+    let harness = r##"
+const assert = require("node:assert");
+
+(async () => {
+  const ts = "2026-01-01T00:00:00Z";
+  const taggedCases = [
+    {
+      event_kind: "combine_ok",
+      accent: "harness-pass",
+      text: "Request req-1 is combined on branch blyte/combined/req-1. Tell the user it is ready.",
+    },
+    {
+      event_kind: "combine_failed",
+      accent: "harness-fail",
+      text: "Combine failed for request req-2: conflict in src/lib.rs.",
+    },
+    {
+      event_kind: "review_flagged",
+      accent: "harness-warn",
+      text: "Run r3 passed its check but review flagged it: missing test.",
+    },
+    {
+      event_kind: "run_failed",
+      accent: "harness-fail",
+      text: "Run r4 did not pass: cargo test failed.",
+    },
+    {
+      event_kind: "research_done",
+      accent: "harness-research",
+      text: "Research run r5 finished: read report at reports/r5.md",
+    },
+  ];
+
+  for (let idx = 0; idx < taggedCases.length; idx += 1) {
+    const c = taggedCases[idx];
+    const entry = {
+      seq: idx + 1,
+      ts,
+      kind: "user_message",
+      text: c.text,
+      reports: [],
+      queued: false,
+      source: "harness",
+      event_kind: c.event_kind,
+    };
+    const html = renderEntry(entry);
+    assert.ok(html.includes("entry-harness"), html);
+    assert.ok(html.includes(c.accent), html);
+    assert.ok(html.includes('<span class="harness-badge">blyte</span>'), html);
+    assert.ok(html.includes("<details class=\"harness-details\">"), html);
+    assert.ok(!html.includes("msg-line user"), html);
+    assert.strictEqual(isHumanUserMessageEntry(entry), false);
+  }
+
+  const legacyCases = [
+    { text: "Request req-9 is combined on branch blyte/combined/req-9. Extra prompt.", accent: "harness-pass" },
+    { text: "Combine failed for request req-9: merge conflict.", accent: "harness-fail" },
+    { text: "Run r9 did not pass: build broke.", accent: "harness-fail" },
+    { text: "Run r9 passed its check but review flagged it: lint issue.", accent: "harness-warn" },
+    { text: "Research run r9 finished: see report.md", accent: "harness-research" },
+  ];
+
+  for (let idx = 0; idx < legacyCases.length; idx += 1) {
+    const c = legacyCases[idx];
+    const entry = {
+      seq: 20 + idx,
+      ts,
+      kind: "user_message",
+      text: c.text,
+      reports: [],
+      queued: false,
+    };
+    const html = renderEntry(entry);
+    assert.ok(html.includes("entry-harness"), html);
+    assert.ok(html.includes(c.accent), html);
+    assert.ok(!html.includes("msg-line user"), html);
+    assert.strictEqual(isHumanUserMessageEntry(entry), false);
+  }
+
+  const reviewSendBack = {
+    seq: 40,
+    ts,
+    kind: "user_message",
+    text: "Fix edge case",
+    reports: [],
+    queued: false,
+    source: "review_action",
+    event_kind: "send_back",
+  };
+  const reviewHtml = renderEntry(reviewSendBack);
+  assert.ok(reviewHtml.includes("entry-review-action"), reviewHtml);
+  assert.ok(reviewHtml.includes("you · sent back"), reviewHtml);
+  assert.ok(!reviewHtml.includes("msg-line user"), reviewHtml);
+  assert.strictEqual(isHumanUserMessageEntry(reviewSendBack), false);
+
+  const reviewRedo = {
+    seq: 41,
+    ts,
+    kind: "user_message",
+    text: "Retry cleanly",
+    reports: [],
+    queued: false,
+    source: "review_action",
+    event_kind: "redo",
+  };
+  const redoHtml = renderEntry(reviewRedo);
+  assert.ok(redoHtml.includes("entry-review-action"), redoHtml);
+  assert.ok(redoHtml.includes("you · redid"), redoHtml);
+  assert.strictEqual(isHumanUserMessageEntry(reviewRedo), false);
+
+  const humanEntry = {
+    seq: 50,
+    ts,
+    kind: "user_message",
+    text: "Real human message",
+    reports: [],
+    queued: false,
+  };
+  const humanHtml = renderEntry(humanEntry);
+  assert.ok(humanHtml.includes("msg-line user"), humanHtml);
+  assert.ok(!humanHtml.includes("entry-harness"), humanHtml);
+  assert.strictEqual(isHumanUserMessageEntry(humanEntry), true);
+
+  const notice1 = renderEntry({
+    seq: 60,
+    ts,
+    kind: "error",
+    message: "blyte restarted: the model remembers the conversation above",
+  });
+  assert.ok(notice1.includes("entry-notice"), notice1);
+  assert.ok(!notice1.includes("entry-error"), notice1);
+
+  const notice2 = renderEntry({
+    seq: 61,
+    ts,
+    kind: "error",
+    message: "blyte restarted on a different kind of model: the model has a summary of the conversation above",
+  });
+  assert.ok(notice2.includes("entry-notice"), notice2);
+  assert.ok(!notice2.includes("entry-error"), notice2);
+
+  const realErr = renderEntry({
+    seq: 62,
+    ts,
+    kind: "error",
+    message: "provider request failed",
+  });
+  assert.ok(realErr.includes("entry-error"), realErr);
+  assert.ok(!realErr.includes("entry-notice"), realErr);
+
+  const elements = Object.create(null);
+  function makeEl(id) {
+    const classes = new Set();
+    return {
+      id,
+      innerHTML: "",
+      textContent: "",
+      value: "",
+      hidden: false,
+      disabled: false,
+      scrollHeight: 40,
+      scrollTop: 0,
+      clientHeight: 40,
+      children: [],
+      style: {},
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, f) { const on = f === undefined ? !classes.has(c) : Boolean(f); if (on) classes.add(c); else classes.delete(c); return on; },
+      },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      appendChild(child) { this.children.push(child); },
+      insertAdjacentHTML() {},
+      setAttribute() {},
+      getAttribute() { return null; },
+      removeAttribute() {},
+    };
+  }
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) {
+      if (!elements[id]) elements[id] = makeEl(id);
+      return elements[id];
+    },
+    createElement() {
+      const el = makeEl("tmp");
+      el.content = { firstElementChild: null };
+      return el;
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+  global.window = { innerHeight: 800, addEventListener() {} };
+
+  applyLogEntries([
+    humanEntry,
+    {
+      seq: 51,
+      ts,
+      kind: "user_message",
+      text: "Request req-1 is combined on branch blyte/combined/req-1.",
+      reports: [],
+      queued: true,
+      source: "harness",
+      event_kind: "combine_ok",
+    },
+    {
+      seq: 52,
+      ts,
+      kind: "user_message",
+      text: "Run r2 did not pass: test failure",
+      reports: [],
+      queued: true,
+    },
+    reviewSendBack,
+  ], { isReplay: true });
+
+  assert.deepStrictEqual(composerHistory, ["Real human message"]);
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn code_block_copy_run_inline_code_dblclick_and_selection_copy_guards() {
+    let harness = r##"
+const assert = require("node:assert");
+
+(async () => {
+  const md = [
+    "Check `crates/blyte-cli/src/session.rs` first.",
+    "",
+    "```rust",
+    "fn main() {",
+    "    println!(\"hi\");",
+    "}",
+    "```",
+    "",
+    "```bash",
+    "$ cargo test --workspace",
+    "```",
+    "",
+    "```",
+    "! git status -sb",
+    "```",
+    "",
+    "```",
+    "plain block",
+    "```",
+  ].join("\n");
+
+  const html = renderReportMarkdown(md);
+  assert.ok(html.includes('class="code-block" data-code-lang="rust"'), html);
+  assert.ok(html.includes('<span class="code-block-lang">rust</span>'), html);
+  assert.ok(html.includes('class="code-block" data-code-lang="bash"'), html);
+  assert.ok(html.includes('<span class="code-block-lang">bash</span>'), html);
+  assert.ok(html.includes('<span class="code-block-lang">code</span>'), html);
+
+  const blocks = html.split('<div class="code-block"').slice(1);
+  assert.strictEqual(blocks.length, 4, html);
+  assert.ok(blocks[0].includes('data-copy-code="1"'), blocks[0]);
+  assert.ok(!blocks[0].includes('data-run-code="1"'), blocks[0]);
+  assert.ok(blocks[1].includes('data-copy-code="1"'), blocks[1]);
+  assert.ok(blocks[1].includes('data-run-code="1"'), blocks[1]);
+  assert.ok(blocks[2].includes('data-copy-code="1"'), blocks[2]);
+  assert.ok(blocks[2].includes('data-run-code="1"'), blocks[2]);
+  assert.ok(blocks[3].includes('data-copy-code="1"'), blocks[3]);
+  assert.ok(!blocks[3].includes('data-run-code="1"'), blocks[3]);
+
+  const copied = [];
+  Object.defineProperty(global, "navigator", {
+    configurable: true,
+    value: {
+      clipboard: {
+        async writeText(t) {
+          copied.push(t);
+        },
+      },
+    },
+  });
+
+  let focused = false;
+  const classes = new Set();
+  const input = {
+    id: "conversation-input",
+    tagName: "TEXTAREA",
+    value: "",
+    placeholder: "",
+    disabled: false,
+    selectionStart: 0,
+    selectionEnd: 0,
+    scrollHeight: 40,
+    style: {},
+    setSelectionRange(s, e) { this.selectionStart = s; this.selectionEnd = e; },
+    focus() { focused = true; },
+  };
+  const indicator = {
+    id: "composer-shell-indicator",
+    hidden: true,
+    classList: {
+      toggle() {},
+    },
+    querySelector() { return { textContent: "" }; },
+  };
+  const form = {
+    id: "conversation-form",
+    classList: {
+      toggle(c, f) { if (f) classes.add(c); else classes.delete(c); },
+      contains(c) { return classes.has(c); },
+    },
+  };
+  const sendBtn = { id: "conversation-send", textContent: "Send", disabled: false };
+  const errEl = { id: "composer-error", hidden: true, textContent: "" };
+  const thread = { id: "conversation-thread", tagName: "DIV" };
+  const byId = {
+    "conversation-input": input,
+    "composer-shell-indicator": indicator,
+    "conversation-form": form,
+    "conversation-send": sendBtn,
+    "composer-error": errEl,
+    "conversation-thread": thread,
+  };
+
+  let selectedRangeNode = null;
+  const fakeSelection = {
+    isCollapsed: false,
+    anchorNode: null,
+    focusNode: null,
+    removed: false,
+    added: [],
+    toString() { return "selected text"; },
+    removeAllRanges() { this.removed = true; },
+    addRange(r) { this.added.push(r); },
+  };
+
+  global.window = {
+    innerHeight: 900,
+    getSelection() { return fakeSelection; },
+  };
+  global.document = {
+    getElementById(id) { return byId[id] || null; },
+    createRange() {
+      return {
+        selectNodeContents(node) { selectedRangeNode = node; },
+      };
+    },
+  };
+
+  surfaceToken = "tok-code";
+  sessionBusy = false;
+  mode = "design";
+
+  const copyBtn = {
+    textContent: "Copy",
+    dataset: {},
+    closest(sel) {
+      if (sel === "[data-copy-code]") return this;
+      if (sel === ".code-block") return { querySelector: () => ({ textContent: "fn main() {}\n" }) };
+      return null;
+    },
+  };
+  assert.strictEqual(handleCodeBlockClick({ target: copyBtn }), true);
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepStrictEqual(copied, ["fn main() {}\n"]);
+  assert.strictEqual(copyBtn.textContent, "Copied");
+  if (copyBtn._flashTimer) clearTimeout(copyBtn._flashTimer);
+
+  const runBtn = {
+    closest(sel) {
+      if (sel === "[data-run-code]") return this;
+      if (sel === ".code-block") return { querySelector: () => ({ textContent: "$ cargo test --workspace\n" }) };
+      return null;
+    },
+  };
+  assert.strictEqual(handleCodeBlockClick({ target: runBtn }), true);
+  assert.strictEqual(input.value, "! cargo test --workspace");
+  assert.strictEqual(focused, true);
+  assert.strictEqual(form.classList.contains("shell-mode"), true);
+
+  const bangRunBtn = {
+    closest(sel) {
+      if (sel === "[data-run-code]") return this;
+      if (sel === ".code-block") return { querySelector: () => ({ textContent: "! git status -sb" }) };
+      return null;
+    },
+  };
+  assert.strictEqual(handleCodeBlockClick({ target: bangRunBtn }), true);
+  assert.strictEqual(input.value, "! git status -sb");
+
+  let prevented = false;
+  const inlineCode = {
+    tagName: "CODE",
+    textContent: "crates/blyte-cli/src/session.rs",
+    closest(sel) {
+      if (sel === "code") return this;
+      if (sel === "pre") return null;
+      return null;
+    },
+  };
+  handleInlineCodeDblClick({ target: inlineCode, preventDefault() { prevented = true; } });
+  assert.strictEqual(selectedRangeNode, inlineCode);
+  assert.strictEqual(fakeSelection.removed, true);
+  assert.strictEqual(fakeSelection.added.length, 1);
+  assert.strictEqual(prevented, true);
+
+  selectedRangeNode = null;
+  const blockCode = {
+    tagName: "CODE",
+    closest(sel) {
+      if (sel === "code") return this;
+      if (sel === "pre") return { tagName: "PRE" };
+      return null;
+    },
+  };
+  handleInlineCodeDblClick({ target: blockCode, preventDefault() {} });
+  assert.strictEqual(selectedRangeNode, null);
+
+  copied.length = 0;
+  const msgNode = { tagName: "P", parentNode: thread };
+  fakeSelection.anchorNode = msgNode;
+  fakeSelection.focusNode = msgNode;
+
+  const btnTarget = { tagName: "BUTTON", parentNode: thread, closest() { return this; } };
+  handleChatPointerDown({ clientX: 10, clientY: 10 });
+  handleChatSelectionCopy({ button: 0, clientX: 50, clientY: 10, detail: 1, target: btnTarget });
+  assert.strictEqual(copied.length, 0, "button click must not clobber clipboard");
+
+  handleChatPointerDown({ clientX: 10, clientY: 10 });
+  handleChatSelectionCopy({ button: 0, clientX: 11, clientY: 11, detail: 1, target: msgNode });
+  assert.strictEqual(copied.length, 0, "tiny accidental click (<4px) must not clobber clipboard");
+
+  handleChatPointerDown({ clientX: 10, clientY: 10 });
+  handleChatSelectionCopy({ button: 0, clientX: 40, clientY: 10, detail: 1, target: msgNode });
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepStrictEqual(copied, ["selected text"]);
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn shell_ux_placeholder_optimistic_running_busy_guard_and_card_controls() {
+    let html = include_str!("../assets/surface/index.html");
+    assert!(
+        html.contains(r#".shell-cmd::before"#)
+            && html.contains(r#"content: "$ ""#)
+            && html.contains("user-select: none"),
+        "expected CSS ::before prompt with user-select: none on .shell-cmd"
+    );
+    assert!(
+        html.contains("--color-code-bg"),
+        "expected --color-code-bg token in stylesheet"
+    );
+
+    let harness = r##"
+const assert = require("node:assert");
+
+(async () => {
+  function makeEl(id, tag) {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    const el = {
+      id,
+      tagName: (tag || "DIV").toUpperCase(),
+      value: "",
+      placeholder: "",
+      textContent: "",
+      innerHTML: "",
+      hidden: id === "composer-shell-indicator" || id === "composer-error",
+      disabled: false,
+      scrollHeight: 40,
+      scrollTop: 0,
+      clientHeight: 40,
+      selectionStart: 0,
+      selectionEnd: 0,
+      style: {},
+      children: [],
+      parentNode: null,
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, force) {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      setSelectionRange(s, e) { this.selectionStart = s; this.selectionEnd = e; },
+      focus() { this._focused = true; },
+      appendChild(child) {
+        child.parentNode = this;
+        this.children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) this.children.splice(idx, 1);
+        child.parentNode = null;
+      },
+      remove() {
+        if (this.parentNode) this.parentNode.removeChild(this);
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      querySelector(sel) {
+        if (sel === ".composer-shell-note" && this._noteEl) return this._noteEl;
+        if (sel === '[data-shell-pending="1"]') {
+          return this.children.find(c => c._pending) || null;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === '[data-shell-pending="1"]') {
+          return this.children.filter(c => c._pending);
+        }
+        return [];
+      },
+      insertAdjacentHTML(pos, markup) {
+        const child = makeEl("", "DIV");
+        child.innerHTML = markup;
+        if (markup.includes('data-shell-pending="1"')) child._pending = true;
+        this.appendChild(child);
+      },
+    };
+    return el;
+  }
+
+  const elements = Object.create(null);
+  function getEl(id) {
+    if (!elements[id]) {
+      const tag = id === "conversation-input" ? "TEXTAREA" : id === "conversation-send" ? "BUTTON" : "DIV";
+      elements[id] = makeEl(id, tag);
+      if (id === "composer-shell-indicator") {
+        elements[id]._noteEl = makeEl("", "SPAN");
+      }
+    }
+    return elements[id];
+  }
+
+  global.window = { innerHeight: 900, addEventListener() {} };
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    createElement(tag) {
+      const wrap = makeEl("", tag);
+      Object.defineProperty(wrap, "firstElementChild", {
+        get() {
+          const child = makeEl("", "DIV");
+          child.innerHTML = wrap.innerHTML;
+          if (wrap.innerHTML.includes('data-shell-pending="1"')) child._pending = true;
+          return child;
+        },
+      });
+      return wrap;
+    },
+    addEventListener() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+
+  surfaceToken = "tok-shell-ux";
+  sessionBusy = false;
+  updateMissingTokenUI();
+  const input = getEl("conversation-input");
+  const sendBtn = getEl("conversation-send");
+  const indicator = getEl("composer-shell-indicator");
+  const thread = getEl("conversation-thread");
+
+  assert.ok(
+    input.placeholder.includes("! to run a shell command"),
+    "expected ! shell hint preserved in placeholder: " + input.placeholder
+  );
+
+  sessionBusy = true;
+  input.value = "! git status";
+  updateComposerMode();
+  assert.strictEqual(indicator.hidden, false);
+  assert.strictEqual(indicator.classList.contains("shell-busy"), true);
+  assert.strictEqual(
+    indicator._noteEl.textContent,
+    "Wait for the current turn to finish before running a shell command"
+  );
+  assert.strictEqual(sendBtn.disabled, true);
+
+  let fetchCalls = 0;
+  let resolveFetch = null;
+  global.fetch = () => {
+    fetchCalls += 1;
+    return new Promise((resolve) => {
+      resolveFetch = resolve;
+    });
+  };
+  await submitMessage();
+  assert.strictEqual(fetchCalls, 0, "busy shell submission must not call /api/shell");
+
+  sessionBusy = false;
+  updateComposerMode();
+  assert.strictEqual(sendBtn.disabled, false);
+  assert.strictEqual(indicator.classList.contains("shell-busy"), false);
+
+  const submitPromise = submitMessage();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(input.value, "", "textarea must clear immediately on ! submit");
+  assert.strictEqual(fetchCalls, 1);
+  assert.strictEqual(thread.children.length, 1, "optimistic shell-running card must be inserted");
+  assert.ok(thread.children[0].innerHTML.includes("shell-running"), thread.children[0].innerHTML);
+  assert.ok(thread.children[0].innerHTML.includes("running"), thread.children[0].innerHTML);
+  assert.ok(thread.children[0].innerHTML.includes("git status"), thread.children[0].innerHTML);
+
+  resolveFetch({
+    ok: true,
+    status: 200,
+    async json() {
+      return {
+        seq: 99,
+        command: "git status",
+        exit_code: 0,
+        output: "clean\n",
+        truncated: false,
+        timed_out: false,
+        duration_ms: 15,
+      };
+    },
+  });
+  await submitPromise;
+  assert.strictEqual(thread.children.length, 0, "optimistic shell-running card must be removed after completion");
+  assert.strictEqual(shellInFlight, false);
+  assert.strictEqual(sendBtn.disabled, false);
+
+  const noOutputCard = renderEntry({
+    seq: 100,
+    ts: "2026-01-01T00:00:00Z",
+    kind: "shell_command",
+    command: "true",
+    exit_code: 0,
+    output: "",
+    truncated: false,
+    timed_out: false,
+    duration_ms: 5,
+  });
+  assert.ok(noOutputCard.includes('data-shell-copy-cmd="1"'), noOutputCard);
+  assert.ok(noOutputCard.includes('data-shell-rerun="1"'), noOutputCard);
+  assert.ok(!noOutputCard.includes('data-shell-copy-output="1"'), noOutputCard);
+  assert.ok(!noOutputCard.includes('data-shell-toggle-output="1"'), noOutputCard);
+
+  const longOutput = Array.from({ length: 25 }, (_, i) => "line " + i).join("\n");
+  const longCard = renderEntry({
+    seq: 101,
+    ts: "2026-01-01T00:00:01Z",
+    kind: "shell_command",
+    command: "seq 1 25",
+    exit_code: 0,
+    output: longOutput,
+    truncated: false,
+    timed_out: false,
+    duration_ms: 20,
+  });
+  assert.ok(longCard.includes('data-shell-copy-cmd="1"'), longCard);
+  assert.ok(longCard.includes('data-shell-copy-output="1"'), longCard);
+  assert.ok(longCard.includes('data-shell-rerun="1"'), longCard);
+  assert.ok(longCard.includes('data-shell-toggle-output="1" aria-expanded="false">Expand<'), longCard);
+
+  const copied = [];
+  Object.defineProperty(global, "navigator", {
+    configurable: true,
+    value: {
+      clipboard: {
+        async writeText(t) { copied.push(t); },
+      },
+    },
+  });
+  const preClasses = new Set();
+  const fakePre = {
+    textContent: longOutput,
+    classList: {
+      toggle(c) {
+        if (preClasses.has(c)) { preClasses.delete(c); return false; }
+        preClasses.add(c);
+        return true;
+      },
+      contains(c) { return preClasses.has(c); },
+    },
+  };
+  const fakeCard = {
+    querySelector(sel) {
+      if (sel === ".shell-cmd") return { textContent: "seq 1 25" };
+      if (sel === ".shell-output") return fakePre;
+      return null;
+    },
+  };
+
+  const copyCmdBtn = {
+    textContent: "Copy cmd",
+    dataset: {},
+    closest(sel) { return sel === "[data-shell-copy-cmd]" ? this : sel === ".entry-shell" ? fakeCard : null; },
+  };
+  assert.strictEqual(handleShellCardClick({ target: copyCmdBtn }), true);
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepStrictEqual(copied, ["seq 1 25"]);
+  if (copyCmdBtn._flashTimer) clearTimeout(copyCmdBtn._flashTimer);
+
+  const copyOutBtn = {
+    textContent: "Copy output",
+    dataset: {},
+    closest(sel) { return sel === "[data-shell-copy-output]" ? this : sel === ".entry-shell" ? fakeCard : null; },
+  };
+  assert.strictEqual(handleShellCardClick({ target: copyOutBtn }), true);
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepStrictEqual(copied, ["seq 1 25", longOutput]);
+  if (copyOutBtn._flashTimer) clearTimeout(copyOutBtn._flashTimer);
+
+  const rerunBtn = {
+    closest(sel) { return sel === "[data-shell-rerun]" ? this : sel === ".entry-shell" ? fakeCard : null; },
+  };
+  assert.strictEqual(handleShellCardClick({ target: rerunBtn }), true);
+  assert.strictEqual(input.value, "! seq 1 25");
+  assert.strictEqual(input._focused, true);
+
+  let ariaExpanded = "false";
+  const toggleBtn = {
+    textContent: "Expand",
+    setAttribute(k, v) { if (k === "aria-expanded") ariaExpanded = v; },
+    closest(sel) { return sel === "[data-shell-toggle-output]" ? this : sel === ".entry-shell" ? fakeCard : null; },
+  };
+  assert.strictEqual(handleShellCardClick({ target: toggleBtn }), true);
+  assert.strictEqual(fakePre.classList.contains("shell-output-expanded"), true);
+  assert.strictEqual(toggleBtn.textContent, "Collapse");
+  assert.strictEqual(ariaExpanded, "true");
+  assert.strictEqual(handleShellCardClick({ target: toggleBtn }), true);
+  assert.strictEqual(fakePre.classList.contains("shell-output-expanded"), false);
+  assert.strictEqual(toggleBtn.textContent, "Expand");
+  assert.strictEqual(ariaExpanded, "false");
 })().catch(err => {
   console.error(err);
   process.exit(1);

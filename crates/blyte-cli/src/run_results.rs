@@ -417,11 +417,12 @@ fn report_single_run(
     };
 
     let queued_message = if is_research {
-        Some(format_research_queue_message(
-            run_id, &summary, wt_dir, in_place,
+        Some((
+            format_research_queue_message(run_id, &summary, wt_dir, in_place),
+            "research_done",
         ))
     } else if !passed {
-        Some(format_failure_queue_message(run_id, &summary))
+        Some((format_failure_queue_message(run_id, &summary), "run_failed"))
     } else if summary.outcome == "verified" {
         let checks_path = wt_dir.join(format!("{run_id}.checks.json"));
         let (checks_recorded, flags) = crate::replay::read_checks(&checks_path)
@@ -429,7 +430,10 @@ fn report_single_run(
         if checks_recorded
             && crate::replay::card_for_run(false, "verified", checks_recorded, &flags) != "clean"
         {
-            Some(format_flagged_queue_message(run_id, &flags))
+            Some((
+                format_flagged_queue_message(run_id, &flags),
+                "review_flagged",
+            ))
         } else {
             None
         }
@@ -447,10 +451,10 @@ fn report_single_run(
             )
         })?;
 
-    if let Some(msg) = queued_message {
+    if let Some((msg, event_kind)) = queued_message {
         surface
             .session
-            .queue_for_request(request, &msg)
+            .queue_harness_event(request, &msg, Some(event_kind))
             .map_err(|e| {
                 format!(
                     "run {run_id}: failed to queue agent message for {}: {e}",

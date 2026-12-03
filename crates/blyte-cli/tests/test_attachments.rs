@@ -816,6 +816,9 @@ fn an_old_user_message_entry_without_attachments_still_reads() {
             queued: false,
             attachments,
             pastes,
+            source: None,
+            event_kind: None,
+            interrupt: false,
         } if text == "from before"
             && reports.is_empty()
             && attachments.is_empty()
