@@ -84,6 +84,15 @@ fn gate_has_clippy_all_targets(gate: &str) -> bool {
         let Some(sep) = tokens.iter().position(|t| *t == "--") else {
             return false;
         };
+        let cargo_args = &tokens[..sep];
+        if cargo_args.iter().any(|t| {
+            *t == "-p"
+                || *t == "--package"
+                || t.starts_with("--package=")
+                || (t.starts_with("-p") && t.len() > 2)
+        }) {
+            return false;
+        }
         let lint_args = &tokens[sep + 1..];
         lint_args.contains(&"-Dwarnings") || lint_args.windows(2).any(|w| w == ["-D", "warnings"])
     })
@@ -576,6 +585,8 @@ fn execute_check(
     command.env(blyte_agent::gate_slots::IN_GATE_ENV, "1");
     if tree_verified {
         command.env(LAND_TREE_VERIFIED_ENV, "1");
+    } else {
+        command.env_remove(LAND_TREE_VERIFIED_ENV);
     }
     let mut child = command
         .spawn()

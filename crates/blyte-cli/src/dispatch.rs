@@ -137,10 +137,8 @@ pub fn implementer_gate_and_base_env<'a>(
     base_sha: Option<&'a str>,
     base_check_dir: Option<&Path>,
 ) -> (String, Option<&'a str>) {
-    if base_check_dir.is_some() {
-        return (gate.to_string(), None);
-    }
     match base_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sha) if base_check_dir.is_some() => (gate.to_string(), Some(sha)),
         Some(sha) => (gate_with_base_sha(gate, sha), Some(sha)),
         None => (gate.to_string(), None),
     }

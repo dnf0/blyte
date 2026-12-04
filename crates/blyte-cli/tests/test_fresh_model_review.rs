@@ -1549,6 +1549,41 @@ fn review_model_defaults_effort_to_low_for_gemini_models() {
 }
 
 #[test]
+fn review_model_derives_default_gemini_base_from_provider_constant() {
+    let (expected_base, _) =
+        blyte_provider::gemini::split_effort(blyte_provider::gemini::DEFAULT_MODEL);
+
+    assert_eq!(
+        blyte_cli::model_review::review_model_spec_with_env(None, None, "low"),
+        Some(format!("{expected_base}-low"))
+    );
+    assert_eq!(
+        blyte_cli::model_review::review_model_spec_with_env(None, None, "medium"),
+        Some(format!("{expected_base}-medium"))
+    );
+    assert_eq!(
+        blyte_cli::model_review::review_model_spec_with_env(Some("gemini"), None, "low"),
+        Some(format!("gemini/{expected_base}-low"))
+    );
+    assert_eq!(
+        blyte_cli::model_review::review_model_spec_with_env(Some("vertex"), None, "low"),
+        Some(format!("vertex/{expected_base}-low"))
+    );
+    assert_eq!(
+        blyte_cli::model_review::review_model_spec_with_env(Some("vertex"), None, "high"),
+        Some(format!("vertex/{expected_base}-high"))
+    );
+    assert_eq!(
+        blyte_cli::model_review::review_model_spec_with_env(None, Some("gemini"), "low"),
+        Some(format!("gemini/{expected_base}-low"))
+    );
+    assert_eq!(
+        blyte_cli::model_review::review_model_spec_with_env(None, Some("vertex"), "low"),
+        Some(format!("vertex/{expected_base}-low"))
+    );
+}
+
+#[test]
 fn fix_round_rereview_diffs_only_pre_round_sha_and_includes_prior_findings() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvRestore::set(&[("BLYTE_USAGE_LOG", Some("off"))]);

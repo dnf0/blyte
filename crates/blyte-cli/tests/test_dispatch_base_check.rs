@@ -1009,7 +1009,7 @@ fn quick_steps_excludes_clippy_all_targets_and_gate_propagates_base_sha() {
             Some(Path::new("/tmp/base-wt")),
         );
     assert_eq!(gate_with_base_check, "python3 scripts/test-changed.py");
-    assert_eq!(env_with_base_check, None);
+    assert_eq!(env_with_base_check, Some("deadbeef1234"));
 
     let script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -1086,11 +1086,39 @@ fn base_check_does_not_receive_base_sha_for_unpushed_base_commit() {
     .trim()
     .to_string();
 
+    let impl_log = tmp.path().join("impl_base_sha.log");
+    let impl_cmd = format!(
+        "printf 'impl|%s\\n' \"${{BLYTE_BASE_SHA:-}}\" >> '{}' && echo ok > change.txt && git add change.txt && git commit -m change --no-gpg-sign",
+        impl_log.display()
+    );
+    let impl_tool_call = serde_json::json!({
+        "id": "x",
+        "object": "chat.completion",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": {
+                        "name": "bash",
+                        "arguments": serde_json::json!({ "command": impl_cmd }).to_string()
+                    }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": { "prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12 }
+    })
+    .to_string();
+
     let task_file = tmp.path().join("task.md");
     std::fs::write(&task_file, "make one commit").unwrap();
-    let (port, _) = model_server_with(|n| {
+    let (port, _) = model_server_with(move |n| {
         if n == 1 {
-            COMMIT_CALL_BODY.to_string()
+            impl_tool_call.clone()
         } else {
             DONE_BODY.to_string()
         }
@@ -1115,6 +1143,13 @@ fn base_check_does_not_receive_base_sha_for_unpushed_base_commit() {
         String::from_utf8_lossy(&out.stderr)
     );
 
+    let impl_recorded = std::fs::read_to_string(&impl_log).expect("read impl base_sha log");
+    assert_eq!(
+        impl_recorded.trim(),
+        format!("impl|{unpushed_base}"),
+        "implementer bash shell must receive BLYTE_BASE_SHA=<base_sha> even when base_check_dir is Some"
+    );
+
     let log = std::fs::read_to_string(&env_log).expect("read base_sha log");
     let base_entries: Vec<&str> = log
         .lines()
@@ -1129,6 +1164,25 @@ fn base_check_does_not_receive_base_sha_for_unpushed_base_commit() {
             entry,
             format!("{unpushed_base}|"),
             "base_check must not set BLYTE_BASE_SHA to HEAD/base_sha: {entry}"
+        );
+    }
+
+    let impl_gate_entries: Vec<&str> = log
+        .lines()
+        .filter(|line| !line.starts_with(&format!("{unpushed_base}|")))
+        .collect();
+    assert!(
+        !impl_gate_entries.is_empty(),
+        "expected implementer gate to run at new commit, got log:\n{log}"
+    );
+    for entry in impl_gate_entries {
+        let (head, base_env) = entry
+            .split_once('|')
+            .expect("log entry should have head|base_sha");
+        assert_ne!(head, unpushed_base);
+        assert_eq!(
+            base_env, unpushed_base,
+            "implementer gate must receive BLYTE_BASE_SHA=<base_sha> even when base_check_dir is Some: {entry}"
         );
     }
 }

@@ -3,7 +3,12 @@ use std::path::Path;
 use std::process::Command;
 
 pub const DEFAULT_REVIEW_EFFORT: &str = "low";
-const DEFAULT_GEMINI_REVIEW_BASE_MODEL: &str = "gemini-3.8-flash";
+
+fn default_gemini_review_base_model() -> String {
+    let (base_model, _) =
+        blyte_provider::gemini::split_effort(blyte_provider::gemini::DEFAULT_MODEL);
+    base_model
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixRoundReviewContext {
@@ -94,14 +99,11 @@ pub fn review_model_spec_with_env(
         return candidate.map(String::from);
     }
 
+    let default_base = default_gemini_review_base_model();
     match candidate {
-        None => Some(format!("{DEFAULT_GEMINI_REVIEW_BASE_MODEL}-{effort}")),
-        Some("vertex") => Some(format!(
-            "vertex/{DEFAULT_GEMINI_REVIEW_BASE_MODEL}-{effort}"
-        )),
-        Some("gemini") => Some(format!(
-            "gemini/{DEFAULT_GEMINI_REVIEW_BASE_MODEL}-{effort}"
-        )),
+        None => Some(format!("{default_base}-{effort}")),
+        Some("vertex") => Some(format!("vertex/{default_base}-{effort}")),
+        Some("gemini") => Some(format!("gemini/{default_base}-{effort}")),
         Some(spec) => {
             let (prefix, rest) = if let Some(r) = spec.strip_prefix("vertex/") {
                 ("vertex/", r)
@@ -111,9 +113,7 @@ pub fn review_model_spec_with_env(
                 ("", spec)
             };
             if rest.is_empty() {
-                return Some(format!(
-                    "{prefix}{DEFAULT_GEMINI_REVIEW_BASE_MODEL}-{effort}"
-                ));
+                return Some(format!("{prefix}{default_base}-{effort}"));
             }
             let (base_model, _) = blyte_provider::gemini::split_effort(rest);
             Some(format!("{prefix}{base_model}-{effort}"))

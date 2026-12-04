@@ -872,7 +872,8 @@ fn run_land_sh_check(
         .current_dir(cwd)
         .env("PATH", joined_path)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1");
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("BLYTE_LAND_TREE_VERIFIED");
     match cargo_target_dir {
         Some(val) => {
             cmd.env("CARGO_TARGET_DIR", val);
@@ -1460,4 +1461,59 @@ mod.record_workspace_passed(pathlib.Path(sys.argv[2]))
         "tree_verified_for_land must activate after record_workspace_passed"
     );
     assert!(blyte_cli::land::tree_verified_for_land(&work, &commit));
+}
+
+#[test]
+fn run_land_check_strips_inherited_tree_verified_when_tree_is_unverified() {
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+    let commit = git(&work, &["rev-parse", "HEAD"]);
+    assert!(!blyte_cli::land::tree_verified_for_land(&work, &commit));
+
+    struct RestoreEnv {
+        prev: Option<std::ffi::OsString>,
+    }
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(blyte_cli::land::LAND_TREE_VERIFIED_ENV, v),
+                None => std::env::remove_var(blyte_cli::land::LAND_TREE_VERIFIED_ENV),
+            }
+        }
+    }
+    let _restore = RestoreEnv {
+        prev: std::env::var_os(blyte_cli::land::LAND_TREE_VERIFIED_ENV),
+    };
+    std::env::set_var(blyte_cli::land::LAND_TREE_VERIFIED_ENV, "1");
+
+    let report = run_land_check(
+        &work,
+        "printf 'verified=[%s]\\n' \"${BLYTE_LAND_TREE_VERIFIED:-}\"",
+        205,
+        &commit,
+    )
+    .unwrap();
+    assert!(report.passed);
+    assert_eq!(
+        report.output_tail, "verified=[]\n",
+        "inherited BLYTE_LAND_TREE_VERIFIED=1 must be stripped when tree_verified is false"
+    );
+}
+
+#[test]
+fn gate_clippy_rejects_package_scoped_flags() {
+    assert!(!blyte_cli::land::gate_covers_fmt_and_clippy(
+        "cargo fmt --all --check\ncargo clippy -p blyte --all-targets -- -D warnings"
+    ));
+    assert!(!blyte_cli::land::gate_covers_fmt_and_clippy(
+        "cargo fmt --all --check\ncargo clippy --package blyte --all-targets -- -D warnings"
+    ));
+    assert!(!blyte_cli::land::gate_covers_fmt_and_clippy(
+        "cargo fmt --all --check\ncargo clippy --package=blyte --all-targets -- -D warnings"
+    ));
+    assert!(!blyte_cli::land::gate_covers_workspace(
+        "cargo fmt --all --check\ncargo clippy -p blyte --all-targets -- -D warnings\ncargo test --workspace --all-targets"
+    ));
+    assert!(blyte_cli::land::gate_covers_fmt_and_clippy(
+        "cargo fmt --all --check\ncargo clippy --all-targets -- -D warnings"
+    ));
 }
