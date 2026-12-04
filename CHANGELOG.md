@@ -1,3 +1,9 @@
+## v0.97.4 (2026-12-04)
+
+### Fix
+
+- **clean,dispatch**: block test-binary clean fork bomb and skip .wt/sccache in non-git folders (#559)
+
 ## v0.97.3 (2026-12-04)
 
 ### Perf
