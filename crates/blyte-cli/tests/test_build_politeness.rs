@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use blyte_cli::dispatch::{
+    apply_build_politeness_and_sccache, apply_build_politeness_and_sccache_with,
     default_cargo_build_jobs_for_cpus, find_sccache_in_path, resolve_cargo_build_jobs,
     resolve_sccache_config, sccache_socket_path, DEFAULT_SCCACHE_CACHE_SIZE,
     MAX_UNIX_SOCKET_PATH_BYTES,
@@ -391,4 +392,77 @@ fn land_sh_configures_cargo_build_jobs_and_repo_local_sccache() {
         "{custom_wrapper}"
     );
     assert!(custom_wrapper.contains("DIR=\n"), "{custom_wrapper}");
+}
+
+#[test]
+fn apply_build_politeness_and_sccache_skips_sccache_without_wt_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let plain_dir = tmp.path().join("in-place-folder");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    let empty_env = BTreeMap::new();
+
+    let mut direct_cmd = Command::new("true");
+    let direct_cfg = apply_build_politeness_and_sccache(
+        &mut direct_cmd,
+        &plain_dir,
+        &plain_dir,
+        &empty_env,
+        true,
+    );
+    assert!(
+        direct_cfg.is_none(),
+        "sccache must not activate when main_checkout has no .wt/ directory"
+    );
+    assert!(
+        !plain_dir.join(".wt").exists(),
+        "apply_build_politeness_and_sccache must not create .wt/ inside a plain folder"
+    );
+
+    let fake_bin = PathBuf::from("/usr/local/bin/sccache");
+    let no_caller = |_: &str| -> Option<OsString> { None };
+    let mut injected_cmd = Command::new("true");
+    let injected_cfg = apply_build_politeness_and_sccache_with(
+        &mut injected_cmd,
+        &plain_dir,
+        &plain_dir,
+        &empty_env,
+        true,
+        &no_caller,
+        Some(fake_bin.clone()),
+    );
+    assert!(injected_cfg.is_none());
+    assert!(!plain_dir.join(".wt").exists());
+    let injected_envs: Vec<_> = injected_cmd.get_envs().collect();
+    assert!(
+        injected_envs
+            .iter()
+            .any(|(k, v)| *k == "CARGO_BUILD_JOBS" && v.is_some()),
+        "CARGO_BUILD_JOBS should still be applied when .wt/ is absent"
+    );
+    assert!(
+        !injected_envs
+            .iter()
+            .any(|(k, _)| *k == "RUSTC_WRAPPER" || *k == "SCCACHE_DIR"),
+        "sccache env vars must not be set when .wt/ is absent: {injected_envs:?}"
+    );
+
+    let repo_dir = tmp.path().join("repo-with-wt");
+    std::fs::create_dir_all(repo_dir.join(".wt")).unwrap();
+    let wt_dir = repo_dir.join(".wt/TASK_1");
+    let mut repo_cmd = Command::new("true");
+    let repo_cfg = apply_build_politeness_and_sccache_with(
+        &mut repo_cmd,
+        &repo_dir,
+        &wt_dir,
+        &empty_env,
+        true,
+        &no_caller,
+        Some(fake_bin),
+    )
+    .expect("sccache should activate when main_checkout/.wt exists");
+    assert_eq!(repo_cfg.sccache_dir, repo_dir.join(".wt/sccache"));
+    assert!(
+        repo_dir.join(".wt/sccache").is_dir(),
+        ".wt/sccache should be created when main_checkout/.wt exists"
+    );
 }

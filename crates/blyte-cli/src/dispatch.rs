@@ -213,29 +213,54 @@ pub fn resolve_sccache_config(
 }
 
 /// Applies bounded default `CARGO_BUILD_JOBS` and optional repo-local `sccache` settings to `cmd`.
-pub(crate) fn apply_build_politeness_and_sccache(
+///
+/// Repo-local `.wt/sccache` activation requires an existing `.wt/` directory under `main_checkout`,
+/// so in-place runs in non-git folders without `.wt/` do not create `.wt/`.
+pub fn apply_build_politeness_and_sccache(
     cmd: &mut Command,
     main_checkout: &Path,
     worktree_dir: &Path,
     explicit_env: &std::collections::BTreeMap<String, String>,
     enable_sccache: bool,
 ) -> Option<SccacheConfig> {
+    apply_build_politeness_and_sccache_with(
+        cmd,
+        main_checkout,
+        worktree_dir,
+        explicit_env,
+        enable_sccache,
+        &|k| std::env::var_os(k),
+        find_sccache_on_path(),
+    )
+}
+
+/// Applies bounded default `CARGO_BUILD_JOBS` and optional repo-local `sccache` settings to `cmd`
+/// using explicit caller environment lookup and `sccache` binary path.
+pub fn apply_build_politeness_and_sccache_with(
+    cmd: &mut Command,
+    main_checkout: &Path,
+    worktree_dir: &Path,
+    explicit_env: &std::collections::BTreeMap<String, String>,
+    enable_sccache: bool,
+    caller_env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    sccache_bin: Option<PathBuf>,
+) -> Option<SccacheConfig> {
     if let Some(jobs) = resolve_cargo_build_jobs(
         explicit_env,
-        std::env::var_os("CARGO_BUILD_JOBS").as_deref(),
+        caller_env("CARGO_BUILD_JOBS").as_deref(),
         host_cpu_count(),
     ) {
         cmd.env("CARGO_BUILD_JOBS", jobs);
     }
-    if !enable_sccache {
+    if !enable_sccache || !main_checkout.join(".wt").is_dir() {
         return None;
     }
     let cfg = resolve_sccache_config(
         main_checkout,
         worktree_dir,
         explicit_env,
-        &|k| std::env::var_os(k),
-        find_sccache_on_path(),
+        caller_env,
+        sccache_bin,
     )?;
     if let Err(err) = std::fs::create_dir_all(&cfg.sccache_dir) {
         eprintln!(
