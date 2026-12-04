@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 use std::time::{Duration, Instant};
 
 use blyte_agent::shell::{LocalShell, PersistentShell, Shell};

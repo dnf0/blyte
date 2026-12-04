@@ -1,6 +1,5 @@
 //! The lean session protocol: exact bytes in and out, robust to what the model's own shell state
 //! (set -e, LC_ALL) and output look like.
-#![cfg(unix)]
 
 use std::path::PathBuf;
 use std::time::Duration;

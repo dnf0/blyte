@@ -1,0 +1,17 @@
+mod test_claim_gate;
+mod test_claims;
+mod test_folded;
+mod test_folder_lock;
+mod test_gate_output_summary;
+mod test_gate_steps;
+mod test_linux_read_allowlist;
+mod test_prompt_quick_checks;
+mod test_read_from_top;
+mod test_read_loop;
+mod test_research_quote_directive;
+mod test_research_reminder;
+mod test_research_stop_check;
+mod test_run;
+mod test_state;
+mod test_tool_event_input;
+mod test_unseen_paths;
