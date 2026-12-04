@@ -1,0 +1,17 @@
+mod test_base_check;
+mod test_bash_session_routing;
+mod test_empty_gate;
+mod test_fold_thrash;
+mod test_grep_long_lines;
+mod test_max_cost;
+mod test_native_grep;
+mod test_quote_expand;
+mod test_read_budget;
+mod test_read_long_lines;
+mod test_repo_rules;
+mod test_research_wrap_up;
+mod test_session_self_heal;
+mod test_turn_stream_timing;
+mod test_turns_left;
+mod test_ungated_recheck;
+mod test_unseen_change_refs;

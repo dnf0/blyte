@@ -1,6 +1,5 @@
 //! Persistent sessions: the harness's commands match a fresh process exactly, the model's shell
 //! keeps its directory and environment, and failures recover.
-#![cfg(unix)]
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
