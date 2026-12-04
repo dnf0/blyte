@@ -4106,9 +4106,23 @@ pub fn try_claim_background_clean_slot(root: &Path, now_secs: u64) -> Result<boo
     Ok(true)
 }
 
+/// Returns `true` only when `exe` is the `blyte` CLI executable (`blyte` or `blyte.exe`).
+pub(crate) fn is_blyte_cli_executable(exe: &Path) -> bool {
+    exe.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("blyte") || name.eq_ignore_ascii_case("blyte.exe")
+        })
+}
+
 /// Starts `blyte clean --quiet [--skip <ID>]` in the background without waiting for it.
 pub fn spawn_background_clean(root: &Path, skip_id: Option<&str>) {
     let res: Result<(), String> = (|| {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("failed to locate current executable: {e}"))?;
+        if !is_blyte_cli_executable(&exe) {
+            return Ok(());
+        }
         let now_secs = unix_timestamp_secs(std::time::SystemTime::now())?;
         if !try_claim_background_clean_slot(root, now_secs)
             .map_err(|e| format!("failed to claim background clean slot: {e}"))?
@@ -4125,9 +4139,8 @@ pub fn spawn_background_clean(root: &Path, skip_id: Option<&str>) {
         let stderr_file = log_file
             .try_clone()
             .map_err(|e| format!("failed to clone {}: {e}", log_path.display()))?;
-        let exe = std::env::current_exe()
-            .map_err(|e| format!("failed to locate current executable: {e}"))?;
-        let mut cmd = std::process::Command::new(exe);
+        let mut cmd =
+            blyte_agent::shell::nice_command(&exe, blyte_agent::shell::BACKGROUND_NICE_PRIORITY);
         cmd.arg("clean").arg("--quiet");
         if let Some(id) = skip_id {
             cmd.arg("--skip").arg(id);
@@ -4777,6 +4790,56 @@ mod tests {
         assert!(
             err.contains(".wt"),
             "error should name .wt directory: {err}"
+        );
+    }
+
+    #[test]
+    fn is_blyte_cli_executable_accepts_only_blyte_binary() {
+        use super::is_blyte_cli_executable;
+        use std::path::Path;
+
+        assert!(is_blyte_cli_executable(Path::new("/usr/local/bin/blyte")));
+        assert!(is_blyte_cli_executable(Path::new("blyte")));
+        assert!(is_blyte_cli_executable(Path::new("/opt/bin/blyte.exe")));
+        assert!(is_blyte_cli_executable(Path::new("BLYTE.EXE")));
+        assert!(is_blyte_cli_executable(Path::new("Blyte")));
+
+        assert!(!is_blyte_cli_executable(Path::new(
+            "/target/debug/deps/blyte-1234567890abcdef"
+        )));
+        assert!(!is_blyte_cli_executable(Path::new(
+            "/target/debug/deps/test_clean-1234567890abcdef"
+        )));
+        assert!(!is_blyte_cli_executable(Path::new(
+            "/usr/local/bin/blyte-agent"
+        )));
+        assert!(!is_blyte_cli_executable(Path::new("blyte.sh")));
+        assert!(!is_blyte_cli_executable(Path::new("")));
+        assert!(!is_blyte_cli_executable(Path::new("/")));
+    }
+
+    #[test]
+    fn spawn_background_clean_skips_when_running_under_test_binary() {
+        let exe = std::env::current_exe().expect("current_exe");
+        assert!(
+            !super::is_blyte_cli_executable(&exe),
+            "test binary {} must not be treated as blyte CLI",
+            exe.display()
+        );
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wt_dir = tmp.path().join(".wt");
+        std::fs::create_dir_all(&wt_dir).expect("create .wt");
+
+        super::spawn_background_clean(tmp.path(), Some("LOCKED1"));
+
+        assert!(
+            !wt_dir.join("clean.last").exists(),
+            "test binary must not claim debounce slot"
+        );
+        assert!(
+            !wt_dir.join("clean.log").exists(),
+            "test binary must not create .wt/clean.log"
         );
     }
 }
