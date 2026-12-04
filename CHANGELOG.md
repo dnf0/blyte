@@ -1,3 +1,9 @@
+## v0.97.1 (2026-12-04)
+
+### Perf
+
+- **build,land,dispatch**: disable test debuginfo, add LPT test scheduling, skip redundant land/base checks, and bound gate slots (#553)
+
 ## v0.97.0 (2026-12-03)
 
 ### Feat
