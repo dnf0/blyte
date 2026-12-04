@@ -1430,8 +1430,33 @@ fn test_clean_caches_flag_and_oversized_land_target_pruning() {
 
     let land_target = wt_dir.join("land-target");
     let base_target = wt_dir.join("base-check").join("target");
+    let sccache_dir = wt_dir.join("sccache");
     write_file(&land_target.join("big.bin"), "1234567890");
     write_file(&base_target.join("cached.bin"), "abcdefghij");
+    write_file(&sccache_dir.join("ab/object.bin"), "sccache-entry");
+
+    let clean_no_caches = blyte_output(root, &["clean"]);
+    assert!(
+        clean_no_caches.status.success(),
+        "clean without --caches failed: {}",
+        String::from_utf8_lossy(&clean_no_caches.stdout)
+    );
+    assert!(
+        sccache_dir.exists(),
+        "clean without --caches must keep .wt/sccache"
+    );
+
+    let dry_out = blyte_output(root, &["clean", "--caches", "--dry-run"]);
+    let dry_stdout = String::from_utf8_lossy(&dry_out.stdout);
+    assert!(
+        dry_out.status.success(),
+        "clean --caches --dry-run failed: {dry_stdout}"
+    );
+    assert!(
+        dry_stdout.contains("would remove .wt/sccache"),
+        "dry-run --caches must report .wt/sccache; stdout: {dry_stdout}"
+    );
+    assert!(sccache_dir.exists(), "dry-run must not remove .wt/sccache");
 
     let out = blyte_output(root, &["clean", "--caches"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1443,6 +1468,14 @@ fn test_clean_caches_flag_and_oversized_land_target_pruning() {
     assert!(
         !base_target.exists(),
         "--caches must remove .wt/base-check/target; stdout: {stdout}"
+    );
+    assert!(
+        !sccache_dir.exists(),
+        "--caches must remove .wt/sccache; stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("removed .wt/sccache"),
+        "--caches must report removed .wt/sccache; stdout: {stdout}"
     );
 
     write_file(&land_target.join("oversized.bin"), "0123456789abcdef");

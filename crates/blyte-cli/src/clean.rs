@@ -2989,7 +2989,7 @@ fn clean_repo_internal(
 pub const LAND_TARGET_AUTO_PRUNE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
 /// Prunes `.wt/land-target` when idle and oversized (or when `include_caches` is true),
-/// and prunes `.wt/base-check/target` when idle and `include_caches` is true.
+/// and prunes `.wt/base-check/target` and `.wt/sccache` when `include_caches` is true.
 pub fn clean_caches_with_threshold(
     root: &Path,
     include_caches: bool,
@@ -3114,6 +3114,30 @@ pub fn clean_caches_with_threshold(
                     }
                     Err(err) => {
                         eprintln!("error: {err}");
+                        had_errors = true;
+                    }
+                }
+            }
+        }
+
+        let sccache_dir = wt_dir.join("sccache");
+        if sccache_dir.exists() {
+            let size = dir_size(&sccache_dir);
+            if dry_run {
+                if !quiet {
+                    println!("would remove .wt/sccache (cache, {})", format_size(size));
+                }
+                freed_bytes += size;
+            } else {
+                match std::fs::remove_dir_all(&sccache_dir) {
+                    Ok(()) => {
+                        freed_bytes += size;
+                        if !quiet {
+                            println!("removed .wt/sccache (cache, {})", format_size(size));
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("error: could not remove .wt/sccache: {err}");
                         had_errors = true;
                     }
                 }
@@ -3931,6 +3955,17 @@ pub struct WorktreeLockGuard {
     _file: std::fs::File,
 }
 
+#[cfg(unix)]
+impl Drop for WorktreeLockGuard {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `self._file` is an open fd owned by this guard; unlocking releases the flock before close.
+        unsafe {
+            libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
 fn is_pid_lock_active(lock_path: &Path) -> bool {
     let Ok(contents) = std::fs::read_to_string(lock_path) else {
         return false;
@@ -3974,6 +4009,10 @@ pub fn is_worktree_lock_active(lock_path: &Path) -> Result<bool, String> {
     };
     let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if ret == 0 {
+        // SAFETY: `file` is an open fd we just locked; unlocking releases the flock before close.
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
         return Ok(false);
     }
     let err = std::io::Error::last_os_error();

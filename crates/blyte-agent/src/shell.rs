@@ -466,12 +466,42 @@ fn exec_command_cancellable(
     }
 }
 
+/// Default scheduling niceness applied to background build and check subprocesses.
+pub const BACKGROUND_NICE_PRIORITY: i32 = 10;
+
+#[cfg(unix)]
+fn find_nice_binary() -> Option<&'static Path> {
+    const CANDIDATES: &[&str] = &["/usr/bin/nice", "/bin/nice"];
+    CANDIDATES.iter().map(Path::new).find(|p| p.is_file())
+}
+
+/// Builds a [`Command`] that executes `program` at an increased Unix scheduling niceness.
+///
+/// On Unix, when `nice > 0` and a system `nice` binary (`/usr/bin/nice` or `/bin/nice`) is
+/// present, wraps `program` via `nice -n <nice> <program>` so child spawning stays
+/// `posix_spawn`-safe without `pre_exec` hooks. Falls back directly to `Command::new(program)`
+/// when `nice <= 0`, on non-Unix platforms, or if no system `nice` binary is available.
+pub fn nice_command(program: impl AsRef<std::ffi::OsStr>, nice: i32) -> Command {
+    #[cfg(unix)]
+    if nice > 0 {
+        if let Some(nice_bin) = find_nice_binary() {
+            let mut cmd = Command::new(nice_bin);
+            cmd.arg("-n").arg(nice.to_string()).arg(program);
+            return cmd;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = nice;
+    Command::new(program)
+}
+
 /// Commands run on this machine, in the workspace directory.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct LocalShell {
     pub profile: Option<Profile>,
     pub tmpdir: Option<PathBuf>,
     pub extra_env: Option<Vec<(String, String)>>,
+    pub nice: Option<i32>,
 }
 
 #[allow(non_upper_case_globals)]
@@ -479,6 +509,7 @@ pub const LocalShell: LocalShell = LocalShell {
     profile: None,
     tmpdir: None,
     extra_env: None,
+    nice: None,
 };
 
 impl LocalShell {
@@ -488,6 +519,7 @@ impl LocalShell {
             profile: None,
             tmpdir: None,
             extra_env: None,
+            nice: None,
         }
     }
 
@@ -497,6 +529,7 @@ impl LocalShell {
             profile: Some(profile.into()),
             tmpdir: None,
             extra_env: None,
+            nice: None,
         }
     }
 
@@ -516,19 +549,29 @@ impl LocalShell {
         self
     }
 
+    /// Sets a Unix scheduling niceness increment for commands executed by this shell.
+    pub fn with_nice(mut self, nice: Option<i32>) -> Self {
+        self.nice = nice;
+        self
+    }
+
     fn build_command(&self, command: &str, cwd: &Path) -> Result<Command, String> {
         let full_command = inherited_path_prefix() + command;
         let command = full_command.as_str();
+        let make_cmd = |program: &str| match self.nice {
+            Some(nice) => nice_command(program, nice),
+            None => Command::new(program),
+        };
         let mut cmd = match &self.profile {
             Some(Profile::Seatbelt(profile)) => {
-                let mut c = Command::new("/usr/bin/sandbox-exec");
+                let mut c = make_cmd("/usr/bin/sandbox-exec");
                 c.args(["-p", profile, "bash", "-lc", command]);
                 c
             }
             Some(Profile::Landlock(paths)) => {
                 #[cfg(target_os = "linux")]
                 {
-                    let mut c = Command::new("bash");
+                    let mut c = make_cmd("bash");
                     c.arg("-lc").arg(command);
                     crate::sandbox::landlock_pre_exec(&mut c, paths, None, false)
                         .map_err(|e| e.to_string())?;
@@ -547,7 +590,7 @@ impl LocalShell {
             Some(Profile::LandlockOffline(paths)) => {
                 #[cfg(target_os = "linux")]
                 {
-                    let mut c = Command::new("bash");
+                    let mut c = make_cmd("bash");
                     c.arg("-lc").arg(command);
                     crate::sandbox::landlock_pre_exec(&mut c, paths, None, true)
                         .map_err(|e| e.to_string())?;
@@ -570,7 +613,7 @@ impl LocalShell {
             }) => {
                 #[cfg(target_os = "linux")]
                 {
-                    let mut c = Command::new("bash");
+                    let mut c = make_cmd("bash");
                     c.arg("-lc").arg(command);
                     crate::sandbox::landlock_pre_exec(&mut c, write, Some(read), *block_tcp)
                         .map_err(|e| e.to_string())?;
@@ -587,7 +630,7 @@ impl LocalShell {
                 }
             }
             None => {
-                let mut c = Command::new("bash");
+                let mut c = make_cmd("bash");
                 c.arg("-lc").arg(command);
                 c
             }
