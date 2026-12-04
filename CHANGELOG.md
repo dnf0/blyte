@@ -1,3 +1,9 @@
+## v0.97.2 (2026-12-04)
+
+### Perf
+
+- **build,dispatch**: run background builds at nice priority with bounded CARGO_BUILD_JOBS and repo-local sccache (#555)
+
 ## v0.97.1 (2026-12-04)
 
 ### Perf
