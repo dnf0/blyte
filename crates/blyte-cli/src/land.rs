@@ -34,6 +34,68 @@ pub struct CheckReport {
 }
 
 pub const CHECK_OUTPUT_TAIL_BYTES: usize = 4000;
+pub const LAND_TREE_VERIFIED_ENV: &str = "BLYTE_LAND_TREE_VERIFIED";
+pub const WORKSPACE_PASSED_KEY: &str = "workspace";
+
+pub fn gate_covers_workspace(gate: &str) -> bool {
+    gate.contains("--workspace") && !gate.contains("test-changed.py")
+}
+
+pub fn tree_verified_for_land(root: &Path, commit: &str) -> bool {
+    let Ok(tree) = crate::passed_trees::tree_of(root, commit) else {
+        return false;
+    };
+    let Ok(Some((cfg, _))) = crate::config::load_with_fallback(root) else {
+        return false;
+    };
+    let Some(gate) = cfg.dispatch.gate.as_deref() else {
+        return false;
+    };
+    if gate.trim().is_empty() {
+        return false;
+    }
+    let gate_key = crate::passed_trees::check_key(gate, &cfg.dispatch.env);
+    let now = crate::passed_trees::now_secs();
+    if !matches!(
+        crate::passed_trees::has_passed(root, &tree, &gate_key, now),
+        Ok(true)
+    ) {
+        return false;
+    }
+    gate_covers_workspace(gate)
+        || matches!(
+            crate::passed_trees::has_passed(root, &tree, WORKSPACE_PASSED_KEY, now),
+            Ok(true)
+        )
+}
+
+pub fn record_land_passed(root: &Path, rev: &str) {
+    let Ok(tree) = crate::passed_trees::tree_of(root, rev) else {
+        return;
+    };
+    let main_checkout = crate::config::main_checkout(root).unwrap_or_else(|| root.to_path_buf());
+    let dot_git = main_checkout.join(".git");
+    let common_dir = dot_git.is_dir().then_some(dot_git.as_path());
+    let _ = crate::passed_trees::record_passed_in_main(
+        &main_checkout,
+        common_dir,
+        &tree,
+        WORKSPACE_PASSED_KEY,
+    );
+    if let Ok(Some((cfg, _))) = crate::config::load_with_fallback(root) {
+        if let Some(gate) = cfg.dispatch.gate.as_deref() {
+            if !gate.trim().is_empty() {
+                let gate_key = crate::passed_trees::check_key(gate, &cfg.dispatch.env);
+                let _ = crate::passed_trees::record_passed_in_main(
+                    &main_checkout,
+                    common_dir,
+                    &tree,
+                    &gate_key,
+                );
+            }
+        }
+    }
+}
 
 const PR_VIEW_JSON_FIELDS: &str =
     "number,state,isDraft,title,headRefName,headRefOid,baseRefName,mergeable";
@@ -294,7 +356,13 @@ pub fn run_land_check(
 
     let expanded = expand_check_command(command, number);
     let output_log = land_check_log_path(root, number);
-    let check_res = execute_check(&wt_path, &expanded, output_log);
+    let tree_verified = tree_verified_for_land(root, commit);
+    let check_res = execute_check(&wt_path, &expanded, output_log, tree_verified);
+    if let Ok(ref report) = check_res {
+        if report.passed {
+            record_land_passed(root, commit);
+        }
+    }
     if ephemeral {
         let remove_res = remove_land_worktree(root, &wt_rel, &wt_path);
         match (check_res, remove_res) {
@@ -313,6 +381,7 @@ fn execute_check(
     wt_path: &Path,
     expanded: &str,
     output_log: PathBuf,
+    tree_verified: bool,
 ) -> Result<CheckReport, String> {
     blyte_agent::gate_slots::enable();
     let _slot_guard = if blyte_agent::gate_slots::nested() {
@@ -342,6 +411,9 @@ fn execute_check(
         .stderr(Stdio::from(writer_err));
     blyte_agent::shell::scrub_harness(&mut command);
     command.env(blyte_agent::gate_slots::IN_GATE_ENV, "1");
+    if tree_verified {
+        command.env(LAND_TREE_VERIFIED_ENV, "1");
+    }
     let mut child = command
         .spawn()
         .map_err(|e| format!("could not run the land check: {e}"))?;
@@ -480,6 +552,7 @@ pub fn update_default_branch(root: &Path, base: &str) -> Result<String, String> 
         let detail = output_detail(&merge);
         return Err(format!("git merge --ff-only {remote_ref} failed: {detail}"));
     }
+    record_land_passed(root, "HEAD");
     Ok(format!(
         "fetched origin/{base} and fast-forwarded {base} in {}",
         root.display()
@@ -646,6 +719,7 @@ pub fn land_request(
             report.output_tail
         ));
     }
+    record_land_passed(&surface.root, &pushed_commit);
 
     let details = LandDetails {
         request: request.to_string(),
@@ -686,7 +760,10 @@ pub fn land_request(
     }
 
     let update_line = match lander.update(&surface.root, &info.base_ref_name) {
-        Ok(msg) => msg,
+        Ok(msg) => {
+            record_land_passed(&surface.root, "HEAD");
+            msg
+        }
         Err(err) => format!("could not update {}: {err}", surface.root.display()),
     };
 

@@ -869,3 +869,155 @@ fn base_worktree_guard_passes_root_os_path_on_acquire_and_drop() {
         "dropping BaseWorktreeGuard must remove ephemeral worktree using self.root"
     );
 }
+
+#[test]
+fn decide_base_check_skips_origin_main_ancestors_but_runs_unpushed_commits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("origin.git");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&bare).unwrap();
+    let init_bare = Command::new("git")
+        .args(["init", "--bare", "-b", "main", bare.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(init_bare.status.success());
+
+    init_repo(&work);
+    git(&work, &["branch", "-M", "main"]);
+    git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&work, &["push", "-u", "origin", "main"]);
+    let origin_head = String::from_utf8_lossy(
+        &Command::new("git")
+            .arg("-C")
+            .arg(&work)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    let env = std::collections::BTreeMap::new();
+    let now = blyte_cli::passed_trees::now_secs();
+    let (decision_on_origin, _) = blyte_cli::dispatch::decide_base_check(
+        &work,
+        &work,
+        &origin_head,
+        "true",
+        &env,
+        false,
+        false,
+        None,
+        now,
+    )
+    .unwrap();
+    assert_eq!(
+        decision_on_origin,
+        blyte_cli::dispatch::BaseCheckDecision::AlreadyPassed
+    );
+
+    let (decision_disabled, _) = blyte_cli::dispatch::decide_base_check(
+        &work,
+        &work,
+        &origin_head,
+        "true",
+        &env,
+        false,
+        true,
+        None,
+        now,
+    )
+    .unwrap();
+    assert_eq!(
+        decision_disabled,
+        blyte_cli::dispatch::BaseCheckDecision::Disabled
+    );
+
+    std::fs::write(work.join("local_unpushed.txt"), "unpushed\n").unwrap();
+    git(&work, &["add", "local_unpushed.txt"]);
+    git(&work, &["commit", "--no-gpg-sign", "-m", "local unpushed"]);
+    let unpushed_head = String::from_utf8_lossy(
+        &Command::new("git")
+            .arg("-C")
+            .arg(&work)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    let (decision_unpushed, _) = blyte_cli::dispatch::decide_base_check(
+        &work,
+        &work,
+        &unpushed_head,
+        "true",
+        &env,
+        false,
+        false,
+        None,
+        now,
+    )
+    .unwrap();
+    assert_eq!(
+        decision_unpushed,
+        blyte_cli::dispatch::BaseCheckDecision::Run
+    );
+}
+
+#[test]
+fn quick_steps_excludes_clippy_all_targets_and_gate_propagates_base_sha() {
+    let qs = blyte_cli::dispatch::quick_steps(
+        "cargo fmt --all --check\ncargo clippy --all-targets -- -D warnings\npython3 scripts/test-changed.py",
+    )
+    .expect("expected quick steps");
+    assert!(qs.contains("cargo fmt --all --check"), "{qs}");
+    assert!(!qs.contains("cargo clippy --all-targets"), "{qs}");
+
+    let only_clippy = blyte_cli::dispatch::quick_steps(
+        "cargo clippy --all-targets -- -D warnings\npython3 scripts/test-changed.py",
+    );
+    assert!(only_clippy.is_none(), "got: {only_clippy:?}");
+
+    let wrapped = blyte_cli::dispatch::gate_with_base_sha(
+        "cargo fmt --all --check\npython3 scripts/test-changed.py",
+        "deadbeef1234",
+    );
+    assert_eq!(
+        wrapped,
+        "export BLYTE_BASE_SHA='deadbeef1234'; cargo fmt --all --check\nexport BLYTE_BASE_SHA='deadbeef1234'; python3 scripts/test-changed.py"
+    );
+
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("scripts/test-changed.py");
+    let py_check = r#"
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("test_changed", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+os.environ["BLYTE_BASE_SHA"] = "abc123def"
+assert mod.resolve_base(None) == "abc123def"
+assert mod.resolve_base("explicit-ref") == "explicit-ref"
+os.environ["BLYTE_BASE_SHA"] = ""
+assert mod.resolve_base(None) == "origin/main"
+os.environ.pop("BLYTE_BASE_SHA", None)
+assert mod.resolve_base(None) == "origin/main"
+"#;
+    let out = Command::new("python3")
+        .args(["-B", "-c", py_check, script.to_str().unwrap()])
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

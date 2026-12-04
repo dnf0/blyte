@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
+import tempfile
+import time
 
 
 class ScriptError(Exception):
@@ -207,14 +210,76 @@ def affected_packages(
     return affected
 
 
+def resolve_base(cli_base: str | None) -> str:
+    if cli_base is not None:
+        return cli_base
+    env_base = (os.environ.get("BLYTE_BASE_SHA") or "").strip()
+    return env_base or "origin/main"
+
+
+def main_checkout_root(repo_root: Path) -> Path:
+    try:
+        out = run_capture(["git", "worktree", "list", "--porcelain"], cwd=repo_root)
+    except ScriptError:
+        return repo_root
+    for line in out.splitlines():
+        if line.startswith("worktree "):
+            candidate = line[len("worktree ") :].strip()
+            if candidate:
+                return Path(candidate).resolve()
+    return repo_root
+
+
+def record_workspace_passed(repo_root: Path) -> None:
+    try:
+        status = run_capture(["git", "status", "--porcelain"], cwd=repo_root)
+        if status.strip():
+            return
+        tree = run_capture(["git", "rev-parse", "HEAD^{tree}"], cwd=repo_root).strip()
+        if not tree:
+            return
+    except ScriptError:
+        return
+
+    wt_dir = main_checkout_root(repo_root) / ".wt"
+    if not wt_dir.is_dir():
+        return
+    passed_dir = wt_dir / "passed"
+    tmp_path: str | None = None
+    try:
+        passed_dir.mkdir(parents=True, exist_ok=True)
+        final_path = passed_dir / f"{tree}.workspace.json"
+        payload = json.dumps(
+            {"tree": tree, "key": "workspace", "ts": int(time.time())},
+            indent=2,
+        )
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=passed_dir,
+            prefix=f".{tree}.workspace.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            handle.write(f"{payload}\n")
+        os.replace(tmp_path, final_path)
+    except OSError:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Run cargo test only for workspace packages affected by changes."
     )
     parser.add_argument(
         "--base",
-        default="origin/main",
-        help="Git ref to measure changes from (default: origin/main).",
+        default=None,
+        help="Git ref to measure changes from (default: $BLYTE_BASE_SHA or origin/main).",
     )
     parser.add_argument(
         "--files-from",
@@ -233,7 +298,8 @@ def main(argv: list[str] | None = None) -> int:
             changed_files = read_files_from(args.files_from)
             repo_root, pkg_dirs, dependents = load_packages(Path.cwd(), None)
         else:
-            git_root, changed_files = git_changed_files(args.base)
+            base = resolve_base(args.base)
+            git_root, changed_files = git_changed_files(base)
             repo_root, pkg_dirs, dependents = load_packages(git_root, git_root)
     except ScriptError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -249,7 +315,8 @@ def main(argv: list[str] | None = None) -> int:
         print("no package affected; no tests run", flush=True)
         return 0
 
-    if affected == all_names:
+    ran_all_workspace = affected == all_names
+    if ran_all_workspace:
         print("packages: (all)", flush=True)
         if args.print_only:
             return 0
@@ -271,6 +338,8 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as exc:
         print(f"error: failed to run {' '.join(cmd)}: {exc}", file=sys.stderr)
         return 2
+    if proc.returncode == 0 and ran_all_workspace and args.files_from is None:
+        record_workspace_passed(repo_root)
     return proc.returncode
 
 

@@ -1,5 +1,130 @@
+use std::cell::RefCell;
 use std::path::Path;
 use std::process::Command;
+
+pub const DEFAULT_REVIEW_EFFORT: &str = "low";
+const DEFAULT_GEMINI_REVIEW_BASE_MODEL: &str = "gemini-3.8-flash";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixRoundReviewContext {
+    pub base_sha: String,
+    pub prior_findings: String,
+}
+
+thread_local! {
+    static FIX_ROUND_REVIEW_SCOPE: RefCell<Option<(String, FixRoundReviewContext)>> =
+        const { RefCell::new(None) };
+}
+
+pub struct FixRoundReviewGuard {
+    previous: Option<(String, FixRoundReviewContext)>,
+}
+
+impl Drop for FixRoundReviewGuard {
+    fn drop(&mut self) {
+        let prev = self.previous.take();
+        FIX_ROUND_REVIEW_SCOPE.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+pub fn format_prior_findings(
+    fallbacks: &[crate::fix_round::ConfirmedFallback],
+    concerns: &[Concern],
+) -> String {
+    let mut lines = Vec::new();
+    for fb in fallbacks {
+        lines.push(format!(
+            "- [fallback] {}:{} {}",
+            fb.file, fb.line, fb.reason
+        ));
+    }
+    for concern in concerns {
+        lines.push(format!("- {}", format_concern(concern)));
+    }
+    lines.join("\n")
+}
+
+pub fn scope_fix_round_review(
+    id: &str,
+    pre_round_sha: &str,
+    fallbacks: &[crate::fix_round::ConfirmedFallback],
+    concerns: &[Concern],
+) -> FixRoundReviewGuard {
+    let ctx = FixRoundReviewContext {
+        base_sha: pre_round_sha.to_string(),
+        prior_findings: format_prior_findings(fallbacks, concerns),
+    };
+    let previous =
+        FIX_ROUND_REVIEW_SCOPE.with(|slot| slot.borrow_mut().replace((id.to_string(), ctx)));
+    FixRoundReviewGuard { previous }
+}
+
+fn active_fix_round_review(id: &str) -> Option<FixRoundReviewContext> {
+    FIX_ROUND_REVIEW_SCOPE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|(scope_id, _)| scope_id == id)
+            .map(|(_, ctx)| ctx.clone())
+    })
+}
+
+pub fn review_effort() -> String {
+    if let Ok(raw) = std::env::var("BLYTE_REVIEW_EFFORT") {
+        let lowered = raw.trim().to_ascii_lowercase();
+        if matches!(lowered.as_str(), "low" | "medium" | "high") {
+            return lowered;
+        }
+    }
+    DEFAULT_REVIEW_EFFORT.to_string()
+}
+
+pub fn review_model_spec_with_env(
+    model: Option<&str>,
+    env_model: Option<&str>,
+    effort: &str,
+) -> Option<String> {
+    let candidate = model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_model.map(str::trim).filter(|s| !s.is_empty()));
+
+    if blyte_provider::detect_provider_kind(candidate) != blyte_provider::ProviderKind::Gemini {
+        return candidate.map(String::from);
+    }
+
+    match candidate {
+        None => Some(format!("{DEFAULT_GEMINI_REVIEW_BASE_MODEL}-{effort}")),
+        Some("vertex") => Some(format!(
+            "vertex/{DEFAULT_GEMINI_REVIEW_BASE_MODEL}-{effort}"
+        )),
+        Some("gemini") => Some(format!(
+            "gemini/{DEFAULT_GEMINI_REVIEW_BASE_MODEL}-{effort}"
+        )),
+        Some(spec) => {
+            let (prefix, rest) = if let Some(r) = spec.strip_prefix("vertex/") {
+                ("vertex/", r)
+            } else if let Some(r) = spec.strip_prefix("gemini/") {
+                ("gemini/", r)
+            } else {
+                ("", spec)
+            };
+            if rest.is_empty() {
+                return Some(format!(
+                    "{prefix}{DEFAULT_GEMINI_REVIEW_BASE_MODEL}-{effort}"
+                ));
+            }
+            let (base_model, _) = blyte_provider::gemini::split_effort(rest);
+            Some(format!("{prefix}{base_model}-{effort}"))
+        }
+    }
+}
+
+pub fn review_model_spec(model: Option<&str>, effort: &str) -> Option<String> {
+    let env_model = std::env::var("BLYTE_MODEL").ok();
+    review_model_spec_with_env(model, env_model.as_deref(), effort)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Concern {
@@ -177,6 +302,16 @@ pub fn build_request(
     diff: &str,
     candidates: &[crate::fallback_check::Finding],
 ) -> blyte_provider::Request {
+    build_request_with_prior(task, stat, diff, candidates, None)
+}
+
+pub fn build_request_with_prior(
+    task: &str,
+    stat: &str,
+    diff: &str,
+    candidates: &[crate::fallback_check::Finding],
+    prior_findings: Option<&str>,
+) -> blyte_provider::Request {
     let diff_text = if diff.chars().count() > 200_000 {
         let cutoff = diff
             .char_indices()
@@ -200,6 +335,15 @@ pub fn build_request(
         user_msg.push('\n');
     }
     user_msg.push('\n');
+
+    if let Some(prior) = prior_findings.map(str::trim).filter(|s| !s.is_empty()) {
+        user_msg.push_str("## Prior findings\n");
+        user_msg.push_str(
+            "This is a fix-round re-review. The diff below covers only the fix-round commits. Check whether these prior findings are resolved and flag any remaining or newly introduced issues:\n",
+        );
+        user_msg.push_str(prior);
+        user_msg.push_str("\n\n");
+    }
 
     let stat_trimmed = stat.trim();
     if !stat_trimmed.is_empty() {
@@ -485,13 +629,13 @@ pub fn run(root: &Path, id: &str, base: &str, wt: &Path) -> ModelReviewResult {
         }
     };
     let dispatch_cfg = repo_config.map(|c| c.dispatch).unwrap_or_default();
-    let model = dispatch_cfg.model.as_deref();
+    let effort = review_effort();
+    let review_model = review_model_spec(dispatch_cfg.model.as_deref(), &effort);
 
-    // One call over a whole diff at high effort can take minutes; allow 10 unless the user set a limit.
     if std::env::var_os("BLYTE_MODEL_TIMEOUT_SECS").is_none() {
         std::env::set_var("BLYTE_MODEL_TIMEOUT_SECS", "600");
     }
-    let provider = match blyte_provider::resolve_provider(model) {
+    let provider = match blyte_provider::resolve_provider(review_model.as_deref()) {
         Ok(p) => p,
         Err(blyte_provider::ProviderError::MissingKey(key)) => {
             return finish_failed(root, id, None, None, format!("no API key (set {key})"));
@@ -607,9 +751,15 @@ fn run_with_task_and_provider(
 ) -> ModelReviewResult {
     let model_id = provider.model_id();
     let review_session = resolve_review_session(root, id);
+    let fix_ctx = active_fix_round_review(id);
+    let diff_base = fix_ctx
+        .as_ref()
+        .map(|ctx| ctx.base_sha.as_str())
+        .unwrap_or(base);
+    let prior_findings = fix_ctx.as_ref().map(|ctx| ctx.prior_findings.as_str());
 
     let stat_out = match Command::new("git")
-        .args(["diff", "--stat", &format!("{base}..HEAD")])
+        .args(["diff", "--stat", &format!("{diff_base}..HEAD")])
         .current_dir(wt)
         .output()
     {
@@ -628,7 +778,7 @@ fn run_with_task_and_provider(
     };
 
     let diff_out = match Command::new("git")
-        .args(["diff", &format!("{base}..HEAD")])
+        .args(["diff", &format!("{diff_base}..HEAD")])
         .current_dir(wt)
         .output()
     {
@@ -655,7 +805,8 @@ fn run_with_task_and_provider(
 
     let candidates = crate::fallback_check::added_fallbacks(&diff_out);
     let expect_fallbacks = !candidates.is_empty();
-    let req = build_request(task_text, &stat_out, &diff_out, &candidates);
+    let req =
+        build_request_with_prior(task_text, &stat_out, &diff_out, &candidates, prior_findings);
     let sent_req = redactor.redact_request(&req);
     let resp = match provider.complete(&sent_req) {
         Ok(r) => r,

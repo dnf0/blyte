@@ -891,3 +891,183 @@ finally:
         String::from_utf8_lossy(&out_py.stderr)
     );
 }
+
+#[test]
+fn lpt_ordering_from_timings_json_and_atomic_persistence() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let wt_dir = root.join(".wt");
+    fs::create_dir_all(&wt_dir).expect("create .wt");
+    let order_log = root.join("order.log");
+
+    let fast = write_sh(
+        root,
+        "fast_suite-0123456789abcdef",
+        &format!(
+            "echo fast_suite >> '{}'\necho 'test result: ok. 1 passed'",
+            order_log.display()
+        ),
+    );
+    let mid = write_sh(
+        root,
+        "mid_suite-abcdef0123456789",
+        &format!(
+            "echo mid_suite >> '{}'\necho 'test result: ok. 1 passed'",
+            order_log.display()
+        ),
+    );
+    let slow = write_sh(
+        root,
+        "slow_suite-fedcba9876543210",
+        &format!(
+            "echo slow_suite >> '{}'\necho 'test result: ok. 1 passed'",
+            order_log.display()
+        ),
+    );
+    let list = write_list(root, &[(&fast, root), (&mid, root), (&slow, root)]);
+
+    fs::write(
+        wt_dir.join("test-timings.json"),
+        r#"{"fast_suite": 0.5, "mid_suite": 5.0, "slow_suite": 42.0, "untouched": 9.5}"#,
+    )
+    .expect("seed timings");
+
+    let out = run_parallel(&[
+        "--jobs",
+        "1",
+        "--root",
+        root.to_str().unwrap(),
+        "--executables-from",
+        list.to_str().unwrap(),
+    ]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let order: Vec<String> = fs::read_to_string(&order_log)
+        .expect("read order log")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(order, vec!["slow_suite", "mid_suite", "fast_suite"]);
+
+    let saved: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(wt_dir.join("test-timings.json")).expect("read persisted timings"),
+    )
+    .expect("parse persisted timings");
+    assert!(saved["slow_suite"].as_f64().is_some());
+    assert!(saved["mid_suite"].as_f64().is_some());
+    assert!(saved["fast_suite"].as_f64().is_some());
+    assert_eq!(saved["untouched"].as_f64(), Some(9.5));
+
+    let leftovers: Vec<_> = fs::read_dir(&wt_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "expected atomic replace to leave no .tmp files: {leftovers:?}"
+    );
+}
+
+#[test]
+fn lpt_static_slow_list_fallback_and_corrupt_timings_handling() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let order_log = root.join("order.log");
+
+    let unknown = write_sh(
+        root,
+        "aaa_unknown-0123456789abcdef",
+        &format!(
+            "echo aaa_unknown >> '{}'\necho 'test result: ok. 1 passed'",
+            order_log.display()
+        ),
+    );
+    let publish = write_sh(
+        root,
+        "test_publish_tool-abcdef0123456789",
+        &format!(
+            "echo test_publish_tool >> '{}'\necho 'test result: ok. 1 passed'",
+            order_log.display()
+        ),
+    );
+    let cli = write_sh(
+        root,
+        "blyte_cli-fedcba9876543210",
+        &format!(
+            "echo blyte_cli >> '{}'\necho 'test result: ok. 1 passed'",
+            order_log.display()
+        ),
+    );
+    let list = write_list(root, &[(&unknown, root), (&publish, root), (&cli, root)]);
+
+    let out_missing = run_parallel(&[
+        "--jobs",
+        "1",
+        "--root",
+        root.to_str().unwrap(),
+        "--executables-from",
+        list.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        out_missing.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_missing.stdout),
+        String::from_utf8_lossy(&out_missing.stderr)
+    );
+    assert!(
+        !root.join(".wt").exists(),
+        "must not create .wt when it does not already exist"
+    );
+    let order_missing: Vec<String> = fs::read_to_string(&order_log)
+        .expect("read order log")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        order_missing,
+        vec!["blyte_cli", "test_publish_tool", "aaa_unknown"]
+    );
+
+    fs::remove_file(&order_log).unwrap();
+    let wt_dir = root.join(".wt");
+    fs::create_dir_all(&wt_dir).unwrap();
+    fs::write(wt_dir.join("test-timings.json"), "{not valid json").unwrap();
+
+    let out_corrupt = run_parallel(&[
+        "--jobs",
+        "1",
+        "--root",
+        root.to_str().unwrap(),
+        "--executables-from",
+        list.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        out_corrupt.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_corrupt.stdout),
+        String::from_utf8_lossy(&out_corrupt.stderr)
+    );
+    let order_corrupt: Vec<String> = fs::read_to_string(&order_log)
+        .expect("read order log after corrupt")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        order_corrupt,
+        vec!["blyte_cli", "test_publish_tool", "aaa_unknown"]
+    );
+    let repaired: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(wt_dir.join("test-timings.json")).expect("read repaired timings"),
+    )
+    .expect("repaired timings must be valid JSON");
+    assert!(repaired["blyte_cli"].as_f64().is_some());
+}

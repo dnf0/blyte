@@ -113,6 +113,25 @@ pub fn gate_with_comment_step(gate: &str, step: &str) -> String {
     }
 }
 
+pub fn gate_with_base_sha(gate: &str, base_sha: &str) -> String {
+    let sha = base_sha.trim();
+    if sha.is_empty() || gate.trim().is_empty() {
+        return gate.to_string();
+    }
+    let escaped = sha.replace('\'', r"'\''");
+    gate.lines()
+        .map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                String::new()
+            } else {
+                format!("export BLYTE_BASE_SHA='{escaped}'; {trimmed}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub fn quick_steps(gate: &str) -> Option<String> {
     let lines: Vec<&str> = gate
         .lines()
@@ -122,7 +141,15 @@ pub fn quick_steps(gate: &str) -> Option<String> {
     if lines.len() < 2 {
         return None;
     }
-    let steps = lines[..lines.len() - 1]
+    let quick: Vec<&str> = lines[..lines.len() - 1]
+        .iter()
+        .copied()
+        .filter(|s| !(s.contains("cargo clippy") && s.contains("--all-targets")))
+        .collect();
+    if quick.is_empty() {
+        return None;
+    }
+    let steps = quick
         .iter()
         .map(|s| format!("`{s}`"))
         .collect::<Vec<_>>()
@@ -233,6 +260,21 @@ impl BaseCheckDecision {
     }
 }
 
+pub fn is_ancestor_of_origin_main(dir: &Path, base_sha: &str) -> bool {
+    Command::new("git")
+        .args([
+            "merge-base",
+            "--is-ancestor",
+            base_sha,
+            "refs/remotes/origin/main",
+        ])
+        .current_dir(dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn decide_base_check(
     root: &Path,
@@ -249,6 +291,9 @@ pub fn decide_base_check(
         return Ok((BaseCheckDecision::Disabled, None));
     }
     let tree = crate::passed_trees::tree_of(worktree_dir, base_sha)?;
+    if is_ancestor_of_origin_main(worktree_dir, base_sha) {
+        return Ok((BaseCheckDecision::AlreadyPassed, Some(tree)));
+    }
     let key = crate::passed_trees::check_key(configured_gate, env);
     if crate::passed_trees::has_passed_in_main(root, &tree, &key, now)? {
         Ok((BaseCheckDecision::AlreadyPassed, Some(tree)))
@@ -423,6 +468,32 @@ pub(crate) fn run_implementer_pass<F>(
 where
     F: FnOnce(u32),
 {
+    run_implementer_pass_with_base(
+        cfg,
+        log_path,
+        append_log_header,
+        report_path,
+        task_prompt,
+        base_check_dir,
+        None,
+        on_spawn,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_implementer_pass_with_base<F>(
+    cfg: &ImplementerConfig<'_>,
+    log_path: &Path,
+    append_log_header: Option<&str>,
+    report_path: &Path,
+    task_prompt: &str,
+    base_check_dir: Option<&Path>,
+    base_sha: Option<&str>,
+    on_spawn: F,
+) -> Result<(), String>
+where
+    F: FnOnce(u32),
+{
     if report_path.exists() {
         std::fs::remove_file(report_path)
             .map_err(|e| format!("error removing {}: {e}", report_path.display()))?;
@@ -452,7 +523,14 @@ where
     cmd.env("BLYTE_DISPATCH_ID", cfg.id);
     cmd.env_remove(blyte_agent::shell::MODEL_SHELL_ENV);
 
-    cmd.arg("--gate").arg(cfg.gate);
+    let gate_arg = match base_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sha) => {
+            cmd.env("BLYTE_BASE_SHA", sha);
+            gate_with_base_sha(cfg.gate, sha)
+        }
+        None => cfg.gate.to_string(),
+    };
+    cmd.arg("--gate").arg(&gate_arg);
     cmd.arg("--rollback=false");
     cmd.arg("--max-seconds").arg(cfg.max_seconds.to_string());
     cmd.arg("--max-turns").arg(cfg.max_turns.to_string());
@@ -849,6 +927,7 @@ fn execute_fix_round(
     fix_report_path: &Path,
     fixround_path: &Path,
     passed_key: Option<&str>,
+    base_sha: &str,
     original_task: &str,
     pre_round_sha: String,
     fallbacks_sent: Vec<crate::fix_round::ConfirmedFallback>,
@@ -872,13 +951,14 @@ fn execute_fix_round(
         })?;
     }
 
-    run_implementer_pass(
+    run_implementer_pass_with_base(
         impl_cfg,
         log_path,
         Some("== fix round"),
         fix_report_path,
         &round_prompt,
         None,
+        Some(base_sha),
         |pid| update_start_record_pid(start_path, pid),
     )?;
 
@@ -890,6 +970,12 @@ fn execute_fix_round(
 
     let (kept, round_outcome, done_commits, fallbacks_left, concerns_left) =
         if round_report.report_outcome == "verified" && !round_commits.is_empty() {
+            let _fix_review_scope = crate::model_review::scope_fix_round_review(
+                impl_cfg.id,
+                &pre_round_sha,
+                &fallbacks_sent,
+                &concerns_sent,
+            );
             let second_review = match crate::queue_actions::evaluate_verified_run(root, impl_cfg.id)
             {
                 Ok(mr) => mr,
@@ -901,6 +987,7 @@ fn execute_fix_round(
                     None
                 }
             };
+            drop(_fix_review_scope);
             let round_warnings = record_passed_after_run(
                 root,
                 impl_cfg.worktree_dir,
@@ -2163,6 +2250,7 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
                     &fix_report_path,
                     &fixround_path,
                     passed_key.as_deref(),
+                    &base_sha,
                     &task_content,
                     pre_round_sha,
                     fallbacks_sent,
@@ -2647,13 +2735,14 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
         }
     };
     let env_names: Vec<&str> = dispatch_cfg.env.keys().map(String::as_str).collect();
-    if let Err(e) = run_implementer_pass(
+    if let Err(e) = run_implementer_pass_with_base(
         &impl_cfg,
         &log_path,
         None,
         &report_path,
         &task_prompt,
         base_check_dir.as_deref(),
+        Some(&base_sha),
         |pid| {
             start_guard.armed = false;
             let mut start_json = serde_json::json!({
@@ -2929,6 +3018,7 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
                 &fix_report_path,
                 &fixround_path,
                 passed_key.as_deref(),
+                &base_sha,
                 &task_content,
                 pre_round_sha,
                 fallbacks_sent,

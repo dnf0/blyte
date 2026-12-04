@@ -15,14 +15,22 @@ use blyte_provider::{Provider, ProviderError, Request, Response, Usage};
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
-fn the_default_is_a_quarter_of_the_cores_and_at_least_two() {
+fn the_default_is_an_eighth_of_the_cores_and_at_least_one() {
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let prev = std::env::var_os("BLYTE_GATE_SLOTS");
     std::env::remove_var("BLYTE_GATE_SLOTS");
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    assert_eq!(gate_slots::slots(), (cores / 4).max(2));
+    assert_eq!(gate_slots::slots(), (cores / 8).max(1));
+    assert_eq!(gate_slots::default_slots_for_cpus(1), 1);
+    assert_eq!(gate_slots::default_slots_for_cpus(12), 1);
+    assert_eq!(gate_slots::default_slots_for_cpus(15), 1);
+    assert_eq!(gate_slots::default_slots_for_cpus(16), 2);
+    assert_eq!(gate_slots::default_slots_for_cpus(23), 2);
+    assert_eq!(gate_slots::default_slots_for_cpus(24), 3);
+    std::env::set_var("BLYTE_GATE_SLOTS", "4");
+    assert_eq!(gate_slots::slots(), 4);
     std::env::set_var("BLYTE_GATE_SLOTS", "1");
     assert_eq!(gate_slots::slots(), 1);
     match prev {

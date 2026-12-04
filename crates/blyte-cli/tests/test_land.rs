@@ -1107,3 +1107,140 @@ fn clean_keeps_locked_land_check_and_base_check_worktrees() {
         "locked .wt/base-check must not be removed"
     );
 }
+
+#[test]
+fn land_sh_skips_duplicate_fmt_lint_tests_when_tree_verified() {
+    let fixture = setup_land_sh_fixture();
+    let current_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![fixture.bin_dir.clone()];
+    paths.extend(std::env::split_paths(&current_path));
+    let joined_path = std::env::join_paths(paths).expect("join PATH");
+
+    let mkdocs_log = fixture.main_root.parent().unwrap().join("mkdocs.log");
+    let gh_log = fixture.main_root.parent().unwrap().join("gh.log");
+    let head_sha = git(&fixture.main_root, &["rev-parse", "HEAD"]);
+    let gh_json = format!(
+        r#"{{"state":"OPEN","isDraft":false,"title":"feat(land): skip dupes","headRefName":"feat/test","headRefOid":"{head_sha}","baseRefName":"main","mergeable":"MERGEABLE"}}"#
+    );
+    write_executable(
+        &fixture.bin_dir.join("mkdocs"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            mkdocs_log.display()
+        ),
+    );
+    write_executable(
+        &fixture.bin_dir.join("gh"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '%s\\n' '{gh_json}'\n",
+            gh_log.display()
+        ),
+    );
+
+    let out = Command::new("bash")
+        .args(["scripts/land.sh", "--check", "42"])
+        .current_dir(&fixture.wt_dir)
+        .env("PATH", joined_path)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("BLYTE_LAND_TREE_VERIFIED", "1")
+        .output()
+        .expect("run scripts/land.sh with BLYTE_LAND_TREE_VERIFIED=1");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let entries = read_cargo_env_log(&fixture.log_file);
+    let cmds: Vec<&str> = entries.iter().map(|(c, _)| c.as_str()).collect();
+    assert_eq!(cmds, vec!["deny", "doc"]);
+    assert!(gh_log.is_file(), "expected pull request title check to run");
+    assert!(
+        mkdocs_log.is_file(),
+        "expected mkdocs build --strict to run"
+    );
+}
+
+#[test]
+fn land_records_passed_trees_and_sets_tree_verified_only_when_workspace_covered() {
+    let (_tmp, bare, work) = setup_repo_with_bare_origin("main");
+    std::fs::write(
+        work.join("blyte.toml"),
+        "[dispatch]\ngate = \"cargo fmt --all --check\\npython3 scripts/test-changed.py\"\n",
+    )
+    .unwrap();
+    git(&work, &["add", "-f", "blyte.toml"]);
+    git(&work, &["commit", "--no-gpg-sign", "-m", "chore: config"]);
+    git(&work, &["push", "origin", "main"]);
+    let commit = git(&work, &["rev-parse", "HEAD"]);
+    let tree = blyte_cli::passed_trees::tree_of(&work, &commit).unwrap();
+    let gate_key = blyte_cli::passed_trees::check_key(
+        "cargo fmt --all --check\npython3 scripts/test-changed.py",
+        &std::collections::BTreeMap::new(),
+    );
+    let now = blyte_cli::passed_trees::now_secs();
+
+    assert!(!blyte_cli::land::tree_verified_for_land(&work, &commit));
+
+    let dot_git = work.join(".git");
+    blyte_cli::passed_trees::record_passed_in_main(&work, Some(&dot_git), &tree, &gate_key)
+        .unwrap();
+    assert!(
+        !blyte_cli::land::tree_verified_for_land(&work, &commit),
+        "partial package-only gate without workspace marker must not mark tree verified"
+    );
+
+    let report_unverified = run_land_check(
+        &work,
+        "printf 'verified=[%s]\\n' \"${BLYTE_LAND_TREE_VERIFIED:-}\"",
+        201,
+        &commit,
+    )
+    .unwrap();
+    assert!(report_unverified.passed);
+    assert_eq!(report_unverified.output_tail, "verified=[]\n");
+
+    assert!(
+        blyte_cli::passed_trees::has_passed_in_main(
+            &work,
+            &tree,
+            blyte_cli::land::WORKSPACE_PASSED_KEY,
+            now
+        )
+        .unwrap(),
+        "passing land check must record workspace passed tree"
+    );
+    assert!(
+        blyte_cli::passed_trees::has_passed_in_main(&work, &tree, &gate_key, now).unwrap(),
+        "passing land check must record dispatch gate passed tree"
+    );
+    assert!(blyte_cli::land::tree_verified_for_land(&work, &commit));
+
+    let report_verified = run_land_check(
+        &work,
+        "printf 'verified=[%s]\\n' \"${BLYTE_LAND_TREE_VERIFIED:-}\"",
+        202,
+        &commit,
+    )
+    .unwrap();
+    assert!(report_verified.passed);
+    assert_eq!(report_verified.output_tail, "verified=[1]\n");
+
+    let new_sha = push_commit_from_second_clone(&bare, "main", "remote_land.txt", "landed\n");
+    let _ = update_default_branch(&work, "main").unwrap();
+    let new_tree = blyte_cli::passed_trees::tree_of(&work, &new_sha).unwrap();
+    assert!(
+        blyte_cli::passed_trees::has_passed_in_main(
+            &work,
+            &new_tree,
+            blyte_cli::land::WORKSPACE_PASSED_KEY,
+            now
+        )
+        .unwrap(),
+        "update_default_branch must record passed tree for fast-forwarded HEAD"
+    );
+}

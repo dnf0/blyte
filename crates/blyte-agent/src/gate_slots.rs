@@ -24,10 +24,17 @@ pub fn nested() -> bool {
     std::env::var_os(IN_GATE_ENV).is_some()
 }
 
+/// Returns the default number of machine-wide gate slots for a given CPU count.
+///
+/// Uses `max(1, cpus / 8)` so hosts with up to 15 cores run one gate at a time,
+/// hosts with 16–23 cores run two, and so on.
+pub fn default_slots_for_cpus(cpus: usize) -> usize {
+    (cpus / 8).max(1)
+}
+
 /// Returns the maximum number of simultaneous gate slots allowed machine-wide.
 ///
-/// Configured via `BLYTE_GATE_SLOTS` when set to an integer ≥ 1. Defaults to a quarter of the
-/// available parallelism, at least 2: one slot serialised every gate on the machine.
+/// Configured via `BLYTE_GATE_SLOTS` when set to an integer ≥ 1. Defaults to `max(1, cpus / 8)`.
 pub fn slots() -> usize {
     if let Ok(val) = std::env::var("BLYTE_GATE_SLOTS") {
         if let Ok(n) = val.parse::<usize>() {
@@ -36,10 +43,10 @@ pub fn slots() -> usize {
             }
         }
     }
-    std::thread::available_parallelism()
-        .map(|n| n.get() / 4)
-        .unwrap_or(1)
-        .max(2)
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    default_slots_for_cpus(cpus)
 }
 
 /// Returns the directory used for machine-wide gate slot lock files.
@@ -161,4 +168,44 @@ pub fn acquire_cancellable(
         return Ok(None);
     }
     Ok(Some((SlotGuard { index: 0 }, Duration::ZERO)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn default_slots_scales_as_cpus_div_8_with_floor_1() {
+        assert_eq!(default_slots_for_cpus(0), 1);
+        assert_eq!(default_slots_for_cpus(1), 1);
+        assert_eq!(default_slots_for_cpus(8), 1);
+        assert_eq!(default_slots_for_cpus(12), 1);
+        assert_eq!(default_slots_for_cpus(15), 1);
+        assert_eq!(default_slots_for_cpus(16), 2);
+        assert_eq!(default_slots_for_cpus(23), 2);
+        assert_eq!(default_slots_for_cpus(24), 3);
+    }
+
+    #[test]
+    fn slots_respects_env_override() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("BLYTE_GATE_SLOTS");
+        std::env::remove_var("BLYTE_GATE_SLOTS");
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        assert_eq!(slots(), default_slots_for_cpus(cpus));
+
+        std::env::set_var("BLYTE_GATE_SLOTS", "3");
+        assert_eq!(slots(), 3);
+        std::env::set_var("BLYTE_GATE_SLOTS", "0");
+        assert_eq!(slots(), 1);
+        match prev {
+            Some(v) => std::env::set_var("BLYTE_GATE_SLOTS", v),
+            None => std::env::remove_var("BLYTE_GATE_SLOTS"),
+        }
+    }
 }

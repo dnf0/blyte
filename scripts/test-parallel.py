@@ -5,11 +5,14 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import math
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 try:
@@ -26,6 +29,124 @@ MAX_DEFAULT_JOBS = 6
 MIN_DEFAULT_TEST_THREADS = 2
 MAX_DEFAULT_TEST_THREADS = 4
 DEFAULT_TIMEOUT = 1200
+TIMINGS_FILENAME = "test-timings.json"
+HASH_SUFFIX_RE = re.compile(r"-[0-9a-f]{16}$")
+FALLBACK_SLOW_ORDER = (
+    "blyte_cli",
+    "test_requests",
+    "test_publish_tool",
+    "test_serve",
+    "test_surface_resume_memory",
+    "test_direct_edit",
+    "test_land_tool",
+    "test_clean",
+    "test_clean_surfaces",
+    "test_fix_round",
+)
+FALLBACK_SLOW_RANK = {name: idx for idx, name in enumerate(FALLBACK_SLOW_ORDER)}
+
+
+def binary_stem(executable: str) -> str:
+    stem = Path(executable).stem
+    return HASH_SUFFIX_RE.sub("", stem)
+
+
+def resolve_wt_dir(root: Path) -> Path | None:
+    direct = root / ".wt"
+    if direct.is_dir():
+        return direct
+    if (root / ".git").is_file():
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            raw = proc.stdout.strip()
+            if raw:
+                common = Path(raw)
+                if not common.is_absolute():
+                    common = (root / common).resolve()
+                candidate = common.parent / ".wt"
+                if candidate.is_dir():
+                    return candidate
+    return None
+
+
+def load_timings(root: Path) -> dict[str, float]:
+    wt_dir = resolve_wt_dir(root)
+    if wt_dir is None:
+        return {}
+    path = wt_dir / TIMINGS_FILENAME
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    timings: dict[str, float] = {}
+    for key, value in data.items():
+        if (
+            isinstance(key, str)
+            and isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            and value >= 0
+        ):
+            timings[key] = float(value)
+    return timings
+
+
+def sort_entries_lpt(
+    entries: list[tuple[str, str]], timings: dict[str, float]
+) -> list[tuple[str, str]]:
+    default_rank = len(FALLBACK_SLOW_ORDER)
+
+    def sort_key(entry: tuple[str, str]) -> tuple[int, float, int]:
+        executable = entry[0]
+        stem = binary_stem(executable)
+        fallback = FALLBACK_SLOW_RANK.get(stem, default_rank)
+        duration = timings.get(stem)
+        if duration is None:
+            duration = timings.get(Path(executable).name)
+        if duration is not None:
+            return (0, -duration, fallback)
+        return (1, 0.0, fallback)
+
+    return sorted(entries, key=sort_key)
+
+
+def save_timings(root: Path, measured: dict[str, float]) -> None:
+    wt_dir = resolve_wt_dir(root)
+    if wt_dir is None or not measured:
+        return
+    merged = load_timings(root)
+    for stem, elapsed in measured.items():
+        if math.isfinite(elapsed) and elapsed >= 0:
+            merged[stem] = round(elapsed, 4)
+    timings_path = wt_dir / TIMINGS_FILENAME
+    tmp_path: str | None = None
+    try:
+        payload = json.dumps(merged, indent=2, sort_keys=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=wt_dir,
+            prefix=".test-timings.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            handle.write(f"{payload}\n")
+        os.replace(tmp_path, timings_path)
+    except OSError:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def default_jobs(cpu_count: int | None = None) -> int:
@@ -290,8 +411,12 @@ def main(argv: list[str] | None = None) -> int:
         print("error: no test binaries found", file=sys.stderr)
         return 2
 
+    timings = load_timings(root)
+    entries = sort_entries_lpt(entries, timings)
+
     total_start = time.monotonic()
     failed: list[str] = []
+    measured: dict[str, float] = {}
     test_threads = default_test_threads(jobs)
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
@@ -303,6 +428,7 @@ def main(argv: list[str] | None = None) -> int:
         ]
         for future in as_completed(futures):
             executable, passed, elapsed, output, timed_out = future.result()
+            measured[binary_stem(executable)] = elapsed
             name = Path(executable).name
             if passed:
                 results = test_result_lines(output)
@@ -331,6 +457,8 @@ def main(argv: list[str] | None = None) -> int:
                         if not output.endswith("\n"):
                             sys.stdout.write("\n")
                         sys.stdout.flush()
+
+    save_timings(root, measured)
 
     total_elapsed = time.monotonic() - total_start
     if failed:
