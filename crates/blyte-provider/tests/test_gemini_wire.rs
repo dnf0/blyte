@@ -264,8 +264,16 @@ fn effort_suffix_becomes_thinking_level_and_leaves_the_model_id() {
         b["generationConfig"]["thinkingConfig"]["thinkingLevel"],
         "high"
     );
+    assert!(b["generationConfig"]["thinkingConfig"]
+        .get("includeThoughts")
+        .is_none());
+
+    let b_with_summaries = g.with_thought_summaries(true).body(&Request {
+        messages: vec![Message::User("hi".into())],
+        ..Default::default()
+    });
     assert_eq!(
-        b["generationConfig"]["thinkingConfig"]["includeThoughts"],
+        b_with_summaries["generationConfig"]["thinkingConfig"]["includeThoughts"],
         true
     );
 }
@@ -278,20 +286,20 @@ fn a_bare_model_sends_no_generation_config() {
         messages: vec![Message::User("hi".into())],
         ..Default::default()
     });
-    assert!(b["generationConfig"]["thinkingConfig"]
-        .get("thinkingLevel")
-        .is_none());
-    assert_eq!(
-        b["generationConfig"]["thinkingConfig"]["includeThoughts"],
-        true
-    );
+    assert!(b.get("generationConfig").is_none());
 
-    let g_no_summaries = g.with_thought_summaries(false);
-    let b_no_summaries = g_no_summaries.body(&Request {
+    let g_with_summaries = g.with_thought_summaries(true);
+    let b_with_summaries = g_with_summaries.body(&Request {
         messages: vec![Message::User("hi".into())],
         ..Default::default()
     });
-    assert!(b_no_summaries.get("generationConfig").is_none());
+    assert!(b_with_summaries["generationConfig"]["thinkingConfig"]
+        .get("thinkingLevel")
+        .is_none());
+    assert_eq!(
+        b_with_summaries["generationConfig"]["thinkingConfig"]["includeThoughts"],
+        true
+    );
 }
 
 #[test]

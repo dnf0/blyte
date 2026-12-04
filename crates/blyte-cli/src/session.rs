@@ -892,6 +892,7 @@ pub struct AgentRunner {
     conversation_store: Option<crate::conversation_store::ConversationStore>,
     mcp: Option<Arc<crate::mcp::McpManager>>,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    run_cache: Arc<blyte_agent::run::RunSessionCache>,
 }
 
 impl AgentRunner {
@@ -922,6 +923,7 @@ impl AgentRunner {
             conversation_store,
             mcp: None,
             cancel: None,
+            run_cache: Arc::new(blyte_agent::run::RunSessionCache::new()),
         })
     }
 
@@ -1047,6 +1049,8 @@ impl PromptRunner for AgentRunner {
             blyte_agent::tools::set_mcp_tools(Some(mcp.tool_access(Some(self.approver.clone()))));
             McpToolsGuard { prev }
         });
+        let _run_cache_guard =
+            blyte_agent::run::RunSessionCache::install(Arc::clone(&self.run_cache));
         let run_result = crate::task_runner::run_task_with_approver_and_cancel(
             &task_config,
             &mut self.repl.state,
@@ -2149,12 +2153,8 @@ impl Session {
                 state = guard;
             }
         }
-        state
-            .entries
-            .iter()
-            .filter(|e| e.seq > after)
-            .cloned()
-            .collect()
+        let start = state.entries.partition_point(|e| e.seq <= after);
+        state.entries[start..].to_vec()
     }
 
     pub fn info(&self) -> SessionInfo {

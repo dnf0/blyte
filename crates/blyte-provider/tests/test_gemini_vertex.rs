@@ -172,8 +172,7 @@ fn test_vertex_token_cache() {
     assert_eq!(t2, "mock-token-0");
     assert_eq!(call_count.load(Ordering::SeqCst), 1);
 
-    // Third request at 44 minutes: still within 45 minutes
-    *current_time.lock().unwrap() = start + Duration::from_secs(44 * 60);
+    *current_time.lock().unwrap() = start + Duration::from_secs(34 * 60);
     let t3 = g.get_token().unwrap();
     assert_eq!(t3, "mock-token-0");
     assert_eq!(call_count.load(Ordering::SeqCst), 1);
@@ -369,4 +368,100 @@ fn vertex_401_retry_replays_identical_serialized_body() {
     assert_eq!(bodies[0], bodies[1]);
     let auths = captured_auth.lock().unwrap();
     assert_eq!(*auths, vec!["Bearer tok-0", "Bearer tok-1"]);
+}
+
+#[test]
+fn test_include_thoughts_defaults_to_omitted_and_opt_in_works() {
+    let g = Gemini::new_vertex("proj", "global").with_model("gemini-3.8-flash-high");
+    let req = Request {
+        messages: vec![Message::User("hi".into())],
+        ..Default::default()
+    };
+    let body_default = g.body(&req);
+    assert_eq!(
+        body_default["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        "high"
+    );
+    assert!(body_default["generationConfig"]["thinkingConfig"]
+        .get("includeThoughts")
+        .is_none());
+
+    let body_opt_in = g.with_thought_summaries(true).body(&req);
+    assert_eq!(
+        body_opt_in["generationConfig"]["thinkingConfig"]["includeThoughts"],
+        true
+    );
+}
+
+#[test]
+fn test_vertex_proactive_background_token_refresh_deduplicated_and_nonblocking() {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_bg = Arc::clone(&calls);
+
+    let (started_tx, started_rx) = mpsc::channel::<()>();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+
+    let base = Instant::now();
+    let offset_secs = Arc::new(AtomicU64::new(0));
+    let offset_bg = Arc::clone(&offset_secs);
+
+    let g = Gemini::new_vertex("proj", "global")
+        .with_token_source(move || {
+            let n = calls_bg.fetch_add(1, Ordering::SeqCst);
+            if n == 1 {
+                if let Some(tx) = started_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+            }
+            Ok(format!("tok-{n}"))
+        })
+        .with_clock(move || base + Duration::from_secs(offset_bg.load(Ordering::SeqCst)));
+
+    assert_eq!(g.get_token().unwrap(), "tok-0");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    offset_secs.store(36 * 60, Ordering::SeqCst);
+
+    let t0 = Instant::now();
+    assert_eq!(g.get_token().unwrap(), "tok-0");
+    assert_eq!(g.get_token().unwrap(), "tok-0");
+    assert_eq!(g.get_token().unwrap(), "tok-0");
+    assert!(
+        t0.elapsed() < Duration::from_millis(250),
+        "soft-refresh window must return cached token immediately without blocking"
+    );
+
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("background refresh thread should start");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "concurrent calls during soft-refresh window must spawn only one refresh"
+    );
+
+    let _ = release_tx.send(());
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if g.get_token().unwrap() == "tok-1" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for background refresh to populate tok-1"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
