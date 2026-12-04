@@ -223,7 +223,7 @@ fn accepted_job_is_chosen_over_newer_failed_job() {
 
 #[test]
 fn gate_line_in_task_detail() {
-    let page = include_str!("../assets/dashboard/index.html");
+    let page = include_str!("../../assets/dashboard/index.html");
     assert!(page.contains("passed on the first attempt"));
     assert!(page.contains(r#"gateText = "passed on attempt " + t.gate_attempts + " (" + (t.gate_attempts - 1) + " failed)""#));
     assert!(!page.contains(r#"gateText = t.gate_attempts + " of " + t.gate_attempts + " passed""#));

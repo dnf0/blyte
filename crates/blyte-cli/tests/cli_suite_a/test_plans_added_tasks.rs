@@ -173,7 +173,7 @@ fn follow_up_task_shows_as_added_during_the_work() {
 
 #[test]
 fn plans_view_added_task_ui_elements() {
-    let page = include_str!("../assets/dashboard/index.html");
+    let page = include_str!("../../assets/dashboard/index.html");
     assert!(
         page.contains("Added during the work: dispatched with this plan but not written in it.")
     );

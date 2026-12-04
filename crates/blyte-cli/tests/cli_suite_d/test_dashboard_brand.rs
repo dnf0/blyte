@@ -3,7 +3,7 @@
 
 use blyte_cli::dashboard::{route, Sources};
 
-const PAGE: &str = include_str!("../assets/dashboard/index.html");
+const PAGE: &str = include_str!("../../assets/dashboard/index.html");
 
 fn src() -> Sources {
     Sources {

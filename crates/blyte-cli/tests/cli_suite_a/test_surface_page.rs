@@ -2090,7 +2090,7 @@ assert.ok(bogusHtml.includes("unknown state: bogus"), bogusHtml);
 
 #[test]
 fn page_sets_document_title_from_surface_name() {
-    let html = include_str!("../assets/surface/index.html");
+    let html = include_str!("../../assets/surface/index.html");
     assert!(
         html.contains("data.surface_name") && html.contains("document.title"),
         "expected page source to set document.title from surface_name"
@@ -10235,7 +10235,7 @@ const assert = require("node:assert");
 
 #[test]
 fn shell_ux_placeholder_optimistic_running_busy_guard_and_card_controls() {
-    let html = include_str!("../assets/surface/index.html");
+    let html = include_str!("../../assets/surface/index.html");
     assert!(
         html.contains(r#".shell-cmd::before"#)
             && html.contains(r#"content: "$ ""#)

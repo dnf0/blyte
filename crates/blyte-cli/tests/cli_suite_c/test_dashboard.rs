@@ -441,7 +441,7 @@ fn corrupt_run_artifacts_record_problems() {
 
 #[test]
 fn dashboard_html_renders_job_problems() {
-    let html = include_str!("../assets/dashboard/index.html");
+    let html = include_str!("../../assets/dashboard/index.html");
     assert!(html.contains("job.problems"));
     assert!(html.contains("row-problems"));
 }
