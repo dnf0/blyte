@@ -1,6 +1,6 @@
 //! The dashboard page is one self-contained file that talks only to its own server (2026-09-30).
 
-const PAGE: &str = include_str!("../assets/dashboard/index.html");
+const PAGE: &str = include_str!("../../assets/dashboard/index.html");
 
 #[test]
 fn the_page_polls_its_own_api_and_loads_nothing_from_the_network() {

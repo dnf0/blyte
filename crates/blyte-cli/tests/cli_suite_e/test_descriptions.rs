@@ -18,7 +18,7 @@ fn help_describes_the_harness() {
 
 #[test]
 fn the_crate_description_no_longer_mentions_a_state_engine() {
-    let manifest = include_str!("../Cargo.toml");
+    let manifest = include_str!("../../Cargo.toml");
     assert!(manifest.contains(
         "description = \"The blyte coding-agent harness: headless runs with a sealed verification gate, and a REPL.\""
     ));

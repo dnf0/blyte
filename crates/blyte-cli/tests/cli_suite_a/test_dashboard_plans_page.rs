@@ -1,6 +1,6 @@
 //! The page has a Plans view fed by /api/plans (2026-10-01).
 
-const PAGE: &str = include_str!("../assets/dashboard/index.html");
+const PAGE: &str = include_str!("../../assets/dashboard/index.html");
 
 #[test]
 fn the_page_has_a_plans_view_that_polls_its_own_api() {

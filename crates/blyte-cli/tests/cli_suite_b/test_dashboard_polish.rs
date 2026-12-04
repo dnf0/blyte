@@ -84,6 +84,6 @@ fn the_task_is_its_section_of_the_plan_and_now_skips_headings() {
 
 #[test]
 fn the_page_skips_rerendering_the_list_while_text_is_selected() {
-    let page = include_str!("../assets/dashboard/index.html");
+    let page = include_str!("../../assets/dashboard/index.html");
     assert!(page.contains("getSelection"));
 }
