@@ -1,3 +1,9 @@
+## v0.97.3 (2026-12-04)
+
+### Perf
+
+- **tests**: consolidate blyte-provider and blyte-agent integration tests into grouped crates (#557)
+
 ## v0.97.2 (2026-12-04)
 
 ### Perf
