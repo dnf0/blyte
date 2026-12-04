@@ -1,3 +1,9 @@
+## v0.97.6 (2026-12-04)
+
+### Perf
+
+- **chat,provider,agent**: cut per-message overhead, disable unused includeThoughts, cache fold digests, and refresh ADC tokens in background (#563)
+
 ## v0.97.5 (2026-12-04)
 
 ### Perf
