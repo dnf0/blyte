@@ -778,6 +778,24 @@ fn deny_state_blyte_write(mut profile: String) -> String {
     profile
 }
 
+/// Returns the minimal repo-local `sccache` write paths to allow inside the sandbox for `root`.
+///
+/// Paths are returned only when `SCCACHE_DIR` is explicitly set to `<main_checkout>/.wt/sccache`.
+/// If `SCCACHE_DIR` is unset or points anywhere else (including outside the repository), nothing
+/// is granted.
+pub fn sccache_sandbox_paths(root: &Path) -> Vec<PathBuf> {
+    let Some(raw_dir) = std::env::var_os("SCCACHE_DIR").filter(|v| !v.is_empty()) else {
+        return Vec::new();
+    };
+    let expected = main_checkout_root(root).join(".wt").join("sccache");
+    let expected_real = canonicalize_existing_prefix(&expected);
+    let configured_real = canonicalize_existing_prefix(Path::new(&raw_dir));
+    if configured_real != expected_real {
+        return Vec::new();
+    }
+    vec![expected_real]
+}
+
 /// Computes the default list of write-allowed paths for a local workspace run.
 ///
 /// Includes the workspace root, the git common directory (if in a git repo), system temp dirs,
@@ -846,6 +864,8 @@ pub fn default_allowed(root: &Path) -> Vec<PathBuf> {
             }
         }
     }
+
+    allowed.extend(sccache_sandbox_paths(root));
 
     allowed
 }
@@ -1765,6 +1785,13 @@ fn default_profile_base(root: &Path, allow_read: &[PathBuf]) -> String {
         for sub in ["hooks", "config"] {
             let escaped = escape_path(&canonicalize_existing_prefix(&real_common.join(sub)));
             profile.push_str(&format!(r#"(deny file-write* (subpath "{escaped}"))"#));
+        }
+    }
+    for sccache_path in sccache_sandbox_paths(root) {
+        let covered_by_root = reallow_root && sccache_path.starts_with(&real_root);
+        if !covered_by_root && is_in_non_state_protected_home(&sccache_path) {
+            let escaped = escape_path(&sccache_path);
+            profile.push_str(&format!(r#"(allow file-write* (subpath "{escaped}"))"#));
         }
     }
     profile

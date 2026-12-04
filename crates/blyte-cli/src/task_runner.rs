@@ -294,11 +294,16 @@ impl BackgroundBaseCheck {
                             let (profile, tmpdir) = build_sandbox_for_root(config, &base_dir)?;
                             (
                                 blyte_agent::shell::LocalShell::sandboxed(profile)
-                                    .with_tmpdir(tmpdir.clone()),
+                                    .with_tmpdir(tmpdir.clone())
+                                    .with_nice(Some(blyte_agent::shell::BACKGROUND_NICE_PRIORITY)),
                                 tmpdir,
                             )
                         } else {
-                            (blyte_agent::shell::LocalShell::new(), None)
+                            (
+                                blyte_agent::shell::LocalShell::new()
+                                    .with_nice(Some(blyte_agent::shell::BACKGROUND_NICE_PRIORITY)),
+                                None,
+                            )
                         };
                     (
                         Box::new(blyte_agent::shell::CancellableLocalShell {

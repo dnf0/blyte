@@ -66,6 +66,40 @@ main_root="$(git worktree list --porcelain | sed -n '1s/^worktree //p')"
 if [ -z "${CARGO_TARGET_DIR:-}" ] && [ -n "$main_root" ]; then
     export CARGO_TARGET_DIR="$main_root/.wt/land-target"
 fi
+if [ -z "${CARGO_BUILD_JOBS:-}" ]; then
+    cpus="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
+    case "$cpus" in
+    '' | *[!0-9]*) cpus=4 ;;
+    esac
+    if [ "$cpus" -le 1 ]; then
+        export CARGO_BUILD_JOBS=1
+    else
+        half=$((cpus / 2))
+        if [ "$half" -lt 2 ]; then
+            export CARGO_BUILD_JOBS=2
+        else
+            export CARGO_BUILD_JOBS="$half"
+        fi
+    fi
+fi
+if [ "${BLYTE_NO_SCCACHE:-0}" != "1" ] && [ -z "${RUSTC_WRAPPER:-}" ] && [ -n "$main_root" ]; then
+    if sccache_bin="$(command -v sccache 2>/dev/null)"; then
+        sccache_dir="$main_root/.wt/sccache"
+        mkdir -p "$sccache_dir"
+        export RUSTC_WRAPPER="$sccache_bin"
+        export CARGO_INCREMENTAL=0
+        export SCCACHE_DIR="$sccache_dir"
+        export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-10G}"
+        if [ -z "${SCCACHE_SERVER_UDS:-}" ]; then
+            sccache_sock="$sccache_dir/land.sock"
+            if [ "${#sccache_sock}" -gt 100 ]; then
+                hash_cmd="$(printf '%s' "$sccache_dir" | (shasum -a 256 2>/dev/null || sha256sum 2>/dev/null || cksum) | awk '{print substr($1, 1, 16)}')"
+                sccache_sock="/tmp/blyte-sccache-land-${hash_cmd}.sock"
+            fi
+            export SCCACHE_SERVER_UDS="$sccache_sock"
+        fi
+    fi
+fi
 
 echo "land: #$pr $title ($head -> $base) at ${head_sha:0:8}"
 

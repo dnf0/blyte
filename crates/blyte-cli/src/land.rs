@@ -574,7 +574,8 @@ fn execute_check(
         .try_clone()
         .map_err(|e| format!("could not run the land check: {e}"))?;
 
-    let mut command = Command::new("sh");
+    let mut command =
+        blyte_agent::shell::nice_command("sh", blyte_agent::shell::BACKGROUND_NICE_PRIORITY);
     command
         .args(["-c", expanded])
         .current_dir(wt_path)
@@ -582,6 +583,21 @@ fn execute_check(
         .stdout(Stdio::from(writer))
         .stderr(Stdio::from(writer_err));
     blyte_agent::shell::scrub_harness(&mut command);
+    if let Some(no_sccache) = std::env::var_os("BLYTE_NO_SCCACHE").filter(|v| !v.is_empty()) {
+        command.env("BLYTE_NO_SCCACHE", no_sccache);
+    }
+    let main_checkout = match crate::config::main_checkout(wt_path) {
+        Some(main) => main,
+        None => wt_path.to_path_buf(),
+    };
+    let empty_env = std::collections::BTreeMap::new();
+    let sccache_cfg = crate::dispatch::apply_build_politeness_and_sccache(
+        &mut command,
+        &main_checkout,
+        wt_path,
+        &empty_env,
+        true,
+    );
     command.env(blyte_agent::gate_slots::IN_GATE_ENV, "1");
     if tree_verified {
         command.env(LAND_TREE_VERIFIED_ENV, "1");
@@ -595,9 +611,13 @@ fn execute_check(
 
     let mut output_bytes = Vec::new();
     let read_res = reader.read_to_end(&mut output_bytes);
-    let status = child
+    let wait_res = child
         .wait()
-        .map_err(|e| format!("could not run the land check: {e}"))?;
+        .map_err(|e| format!("could not run the land check: {e}"));
+    if let Some(ref sccache) = sccache_cfg {
+        crate::dispatch::stop_sccache_server(sccache);
+    }
+    let status = wait_res?;
     read_res.map_err(|e| format!("could not run the land check: {e}"))?;
 
     if let Some(parent) = output_log.parent() {

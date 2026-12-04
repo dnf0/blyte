@@ -8,6 +8,267 @@ use crate::cli::{DispatchArgs, ReviewArgs};
 
 pub const DEFAULT_MAX_COST_USD: f64 = 25.0;
 
+/// Default maximum disk size for the repo-local `sccache` directory under `.wt/sccache`.
+pub const DEFAULT_SCCACHE_CACHE_SIZE: &str = "10G";
+
+/// Safe upper bound for Unix domain socket paths (below macOS's 104-byte `sun_path` limit).
+pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 100;
+
+/// Computes the default `CARGO_BUILD_JOBS` cap for a host with `cpus` logical CPUs.
+///
+/// Uses `max(2, cpus / 2)` on multi-core hosts and `1` on single-core hosts so background
+/// builds leave half the machine responsive for interactive desktop work.
+pub fn default_cargo_build_jobs_for_cpus(cpus: usize) -> usize {
+    if cpus <= 1 {
+        1
+    } else {
+        (cpus / 2).max(2)
+    }
+}
+
+fn host_cpu_count() -> usize {
+    match std::thread::available_parallelism() {
+        Ok(n) => n.get(),
+        Err(_) => 1,
+    }
+}
+
+/// Returns the default `CARGO_BUILD_JOBS` cap for the current host.
+pub fn default_cargo_build_jobs() -> usize {
+    default_cargo_build_jobs_for_cpus(host_cpu_count())
+}
+
+/// Resolves the `CARGO_BUILD_JOBS` value to apply when neither `[dispatch.env]` nor the caller
+/// environment already specifies a non-empty `CARGO_BUILD_JOBS`.
+pub fn resolve_cargo_build_jobs(
+    explicit_env: &std::collections::BTreeMap<String, String>,
+    caller_val: Option<&std::ffi::OsStr>,
+    cpus: usize,
+) -> Option<String> {
+    if explicit_env
+        .get("CARGO_BUILD_JOBS")
+        .is_some_and(|v| !v.is_empty())
+    {
+        return None;
+    }
+    if caller_val.is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    Some(default_cargo_build_jobs_for_cpus(cpus).to_string())
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn canonical_or_original(path: &Path) -> PathBuf {
+    match path.canonicalize() {
+        Ok(canon) => canon,
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+/// Computes a per-worktree Unix domain socket path for the repo-local `sccache` daemon.
+///
+/// Prefers `<sccache_dir>/s-<hash>.sock` when it fits within [`MAX_UNIX_SOCKET_PATH_BYTES`],
+/// falling back to `/tmp/blyte-sccache-<hash>.sock` for long repository paths on macOS.
+pub fn sccache_socket_path(sccache_dir: &Path, worktree_dir: &Path) -> PathBuf {
+    let wt_canon = canonical_or_original(worktree_dir);
+    let dir_canon = canonical_or_original(sccache_dir);
+    let wt_hash = fnv1a_64(wt_canon.as_os_str().as_encoded_bytes()) as u32;
+    let candidate = sccache_dir.join(format!("s-{wt_hash:08x}.sock"));
+    if candidate.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES {
+        return candidate;
+    }
+    let mut combined = Vec::new();
+    combined.extend_from_slice(dir_canon.as_os_str().as_encoded_bytes());
+    combined.push(0);
+    combined.extend_from_slice(wt_canon.as_os_str().as_encoded_bytes());
+    let full_hash = fnv1a_64(&combined);
+    PathBuf::from(format!("/tmp/blyte-sccache-{full_hash:016x}.sock"))
+}
+
+/// Searches `path_var` for an executable `sccache` binary.
+pub fn find_sccache_in_path(path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let path_var = path_var?;
+    let exe_name = if cfg!(windows) {
+        "sccache.exe"
+    } else {
+        "sccache"
+    };
+    for dir in std::env::split_paths(path_var) {
+        let candidate = dir.join(exe_name);
+        let Ok(meta) = std::fs::metadata(&candidate) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+        }
+        return Some(candidate);
+    }
+    None
+}
+
+/// Searches the current process `PATH` for an executable `sccache` binary.
+pub fn find_sccache_on_path() -> Option<PathBuf> {
+    find_sccache_in_path(std::env::var_os("PATH").as_deref())
+}
+
+/// Resolved repo-local `sccache` configuration for a build subprocess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SccacheConfig {
+    pub rustc_wrapper: PathBuf,
+    pub cargo_incremental: String,
+    pub sccache_dir: PathBuf,
+    pub sccache_server_uds: Option<PathBuf>,
+    pub sccache_cache_size: Option<String>,
+}
+
+impl SccacheConfig {
+    /// Returns the environment variable pairs to apply to the child process.
+    pub fn env_pairs(&self) -> Vec<(String, String)> {
+        let mut pairs = vec![
+            (
+                "RUSTC_WRAPPER".to_string(),
+                self.rustc_wrapper.to_string_lossy().into_owned(),
+            ),
+            (
+                "CARGO_INCREMENTAL".to_string(),
+                self.cargo_incremental.clone(),
+            ),
+            (
+                "SCCACHE_DIR".to_string(),
+                self.sccache_dir.to_string_lossy().into_owned(),
+            ),
+        ];
+        if let Some(ref uds) = self.sccache_server_uds {
+            pairs.push((
+                "SCCACHE_SERVER_UDS".to_string(),
+                uds.to_string_lossy().into_owned(),
+            ));
+        }
+        if let Some(ref size) = self.sccache_cache_size {
+            pairs.push(("SCCACHE_CACHE_SIZE".to_string(), size.clone()));
+        }
+        pairs
+    }
+}
+
+/// Resolves repo-local `sccache` environment settings for `main_checkout` and `worktree_dir`.
+///
+/// Auto-activates only when `sccache_bin` is `Some`, `BLYTE_NO_SCCACHE` is not `"1"`, and
+/// `RUSTC_WRAPPER` is not already explicitly set in `explicit_env` or `caller_env`.
+pub fn resolve_sccache_config(
+    main_checkout: &Path,
+    worktree_dir: &Path,
+    explicit_env: &std::collections::BTreeMap<String, String>,
+    caller_env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    sccache_bin: Option<PathBuf>,
+) -> Option<SccacheConfig> {
+    let disabled = explicit_env
+        .get("BLYTE_NO_SCCACHE")
+        .is_some_and(|v| v == "1")
+        || caller_env("BLYTE_NO_SCCACHE").is_some_and(|v| v == "1");
+    if disabled {
+        return None;
+    }
+    let has_wrapper = explicit_env
+        .get("RUSTC_WRAPPER")
+        .is_some_and(|v| !v.is_empty())
+        || caller_env("RUSTC_WRAPPER").is_some_and(|v| !v.is_empty());
+    if has_wrapper {
+        return None;
+    }
+    let rustc_wrapper = sccache_bin?;
+    let sccache_dir = main_checkout.join(".wt").join("sccache");
+    let sccache_server_uds = cfg!(unix).then(|| sccache_socket_path(&sccache_dir, worktree_dir));
+    let has_cache_size = explicit_env
+        .get("SCCACHE_CACHE_SIZE")
+        .is_some_and(|v| !v.is_empty())
+        || caller_env("SCCACHE_CACHE_SIZE").is_some_and(|v| !v.is_empty());
+    let sccache_cache_size = if has_cache_size {
+        None
+    } else {
+        Some(DEFAULT_SCCACHE_CACHE_SIZE.to_string())
+    };
+    Some(SccacheConfig {
+        rustc_wrapper,
+        cargo_incremental: "0".to_string(),
+        sccache_dir,
+        sccache_server_uds,
+        sccache_cache_size,
+    })
+}
+
+/// Applies bounded default `CARGO_BUILD_JOBS` and optional repo-local `sccache` settings to `cmd`.
+pub(crate) fn apply_build_politeness_and_sccache(
+    cmd: &mut Command,
+    main_checkout: &Path,
+    worktree_dir: &Path,
+    explicit_env: &std::collections::BTreeMap<String, String>,
+    enable_sccache: bool,
+) -> Option<SccacheConfig> {
+    if let Some(jobs) = resolve_cargo_build_jobs(
+        explicit_env,
+        std::env::var_os("CARGO_BUILD_JOBS").as_deref(),
+        host_cpu_count(),
+    ) {
+        cmd.env("CARGO_BUILD_JOBS", jobs);
+    }
+    if !enable_sccache {
+        return None;
+    }
+    let cfg = resolve_sccache_config(
+        main_checkout,
+        worktree_dir,
+        explicit_env,
+        &|k| std::env::var_os(k),
+        find_sccache_on_path(),
+    )?;
+    if let Err(err) = std::fs::create_dir_all(&cfg.sccache_dir) {
+        eprintln!(
+            "blyte: warning: could not create sccache directory {}: {err}; continuing without sccache",
+            cfg.sccache_dir.display()
+        );
+        return None;
+    }
+    for (k, v) in cfg.env_pairs() {
+        cmd.env(k, v);
+    }
+    Some(cfg)
+}
+
+/// Stops the per-worktree `sccache` daemon if its socket exists and removes any stale socket file.
+pub(crate) fn stop_sccache_server(cfg: &SccacheConfig) {
+    let Some(ref sock) = cfg.sccache_server_uds else {
+        return;
+    };
+    if !sock.exists() {
+        return;
+    }
+    let _ = Command::new(&cfg.rustc_wrapper)
+        .arg("--stop-server")
+        .env("SCCACHE_DIR", &cfg.sccache_dir)
+        .env("SCCACHE_SERVER_UDS", sock)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let _ = std::fs::remove_file(sock);
+}
+
 pub(crate) fn resolve_max_cost(flag: Option<f64>, config: Option<f64>) -> f64 {
     match flag.or(config) {
         Some(v) => v,
@@ -515,7 +776,10 @@ where
         .try_clone()
         .map_err(|e| format!("error cloning log file handle: {e}"))?;
 
-    let mut cmd = Command::new(cfg.current_exe);
+    let mut cmd = blyte_agent::shell::nice_command(
+        cfg.current_exe,
+        blyte_agent::shell::BACKGROUND_NICE_PRIORITY,
+    );
     cmd.current_dir(cfg.worktree_dir);
     cmd.stdout(log_file);
     cmd.stderr(log_file_err);
@@ -523,6 +787,17 @@ where
     for (k, v) in cfg.env {
         cmd.env(k, v);
     }
+    let main_checkout = match crate::config::main_checkout(cfg.root) {
+        Some(main) => main,
+        None => cfg.root.to_path_buf(),
+    };
+    let sccache_cfg = apply_build_politeness_and_sccache(
+        &mut cmd,
+        &main_checkout,
+        cfg.worktree_dir,
+        cfg.env,
+        !cfg.research,
+    );
     if !cfg.research {
         let existing = cfg
             .env
@@ -601,9 +876,13 @@ where
         eprintln!("blyte: warning: {msg}; the machine may sleep during this run");
     }
 
-    child
+    let wait_res = child
         .wait()
-        .map_err(|e| format!("error waiting for child process (pid {pid}): {e}"))?;
+        .map_err(|e| format!("error waiting for child process (pid {pid}): {e}"));
+    if let Some(ref sccache) = sccache_cfg {
+        stop_sccache_server(sccache);
+    }
+    wait_res?;
 
     patch_report_gate_left_out(report_path, cfg.left_out)?;
 
