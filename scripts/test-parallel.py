@@ -103,6 +103,7 @@ def sort_entries_lpt(
     entries: list[tuple[str, str]], timings: dict[str, float]
 ) -> list[tuple[str, str]]:
     default_rank = len(FALLBACK_SLOW_ORDER)
+    known_slow_floor = max(timings.values(), default=0.0) + 1.0
 
     def sort_key(entry: tuple[str, str]) -> tuple[int, float, int]:
         executable = entry[0]
@@ -113,6 +114,8 @@ def sort_entries_lpt(
             duration = timings.get(Path(executable).name)
         if duration is not None:
             return (0, -duration, fallback)
+        if fallback < default_rank:
+            return (0, -(known_slow_floor + (default_rank - fallback)), fallback)
         return (1, 0.0, fallback)
 
     return sorted(entries, key=sort_key)

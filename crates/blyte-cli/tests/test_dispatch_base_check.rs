@@ -990,6 +990,27 @@ fn quick_steps_excludes_clippy_all_targets_and_gate_propagates_base_sha() {
         "export BLYTE_BASE_SHA='deadbeef1234'; cargo fmt --all --check\nexport BLYTE_BASE_SHA='deadbeef1234'; python3 scripts/test-changed.py"
     );
 
+    let (gate_no_base_check, env_no_base_check) =
+        blyte_cli::dispatch::implementer_gate_and_base_env(
+            "python3 scripts/test-changed.py",
+            Some("deadbeef1234"),
+            None,
+        );
+    assert_eq!(
+        gate_no_base_check,
+        "export BLYTE_BASE_SHA='deadbeef1234'; python3 scripts/test-changed.py"
+    );
+    assert_eq!(env_no_base_check, Some("deadbeef1234"));
+
+    let (gate_with_base_check, env_with_base_check) =
+        blyte_cli::dispatch::implementer_gate_and_base_env(
+            "python3 scripts/test-changed.py",
+            Some("deadbeef1234"),
+            Some(Path::new("/tmp/base-wt")),
+        );
+    assert_eq!(gate_with_base_check, "python3 scripts/test-changed.py");
+    assert_eq!(env_with_base_check, None);
+
     let script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -1020,4 +1041,94 @@ assert mod.resolve_base(None) == "origin/main"
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn base_check_does_not_receive_base_sha_for_unpushed_base_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("origin.git");
+    let work = tmp.path().join("work");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let init_bare = Command::new("git")
+        .args(["init", "--bare", "-b", "main", bare.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(init_bare.status.success());
+
+    init_repo(&work);
+    git(&work, &["branch", "-M", "main"]);
+    git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&work, &["push", "-u", "origin", "main"]);
+
+    let env_log = tmp.path().join("base_sha.log");
+    let gate_cmd = format!(
+        "printf '%s|%s\\n' \"$(git rev-parse HEAD)\" \"${{BLYTE_BASE_SHA:-}}\" >> '{}'",
+        env_log.display()
+    );
+    std::fs::write(
+        work.join("blyte.toml"),
+        format!("[dispatch]\ngate = {:?}\n", gate_cmd),
+    )
+    .unwrap();
+    git(&work, &["add", "-f", "blyte.toml"]);
+    git(&work, &["commit", "--no-gpg-sign", "-m", "unpushed base"]);
+    let unpushed_base = String::from_utf8_lossy(
+        &Command::new("git")
+            .arg("-C")
+            .arg(&work)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    let task_file = tmp.path().join("task.md");
+    std::fs::write(&task_file, "make one commit").unwrap();
+    let (port, _) = model_server_with(|n| {
+        if n == 1 {
+            COMMIT_CALL_BODY.to_string()
+        } else {
+            DONE_BODY.to_string()
+        }
+    });
+
+    let out = dispatch_command(&work, &home, port)
+        .args([
+            "dispatch",
+            "BASE_SHA_UNPUSHED",
+            task_file.to_str().unwrap(),
+            "--max-seconds",
+            "60",
+            "--sandbox",
+            "off",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let log = std::fs::read_to_string(&env_log).expect("read base_sha log");
+    let base_entries: Vec<&str> = log
+        .lines()
+        .filter(|line| line.starts_with(&format!("{unpushed_base}|")))
+        .collect();
+    assert!(
+        !base_entries.is_empty(),
+        "expected base_check to run at {unpushed_base}, got log:\n{log}"
+    );
+    for entry in base_entries {
+        assert_eq!(
+            entry,
+            format!("{unpushed_base}|"),
+            "base_check must not set BLYTE_BASE_SHA to HEAD/base_sha: {entry}"
+        );
+    }
 }

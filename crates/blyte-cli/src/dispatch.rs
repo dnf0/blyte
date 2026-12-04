@@ -132,6 +132,20 @@ pub fn gate_with_base_sha(gate: &str, base_sha: &str) -> String {
         .join("\n")
 }
 
+pub fn implementer_gate_and_base_env<'a>(
+    gate: &str,
+    base_sha: Option<&'a str>,
+    base_check_dir: Option<&Path>,
+) -> (String, Option<&'a str>) {
+    if base_check_dir.is_some() {
+        return (gate.to_string(), None);
+    }
+    match base_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sha) => (gate_with_base_sha(gate, sha), Some(sha)),
+        None => (gate.to_string(), None),
+    }
+}
+
 pub fn quick_steps(gate: &str) -> Option<String> {
     let lines: Vec<&str> = gate
         .lines()
@@ -523,13 +537,16 @@ where
     cmd.env("BLYTE_DISPATCH_ID", cfg.id);
     cmd.env_remove(blyte_agent::shell::MODEL_SHELL_ENV);
 
-    let gate_arg = match base_sha.map(str::trim).filter(|s| !s.is_empty()) {
+    let (gate_arg, base_sha_env) =
+        implementer_gate_and_base_env(cfg.gate, base_sha, base_check_dir);
+    match base_sha_env {
         Some(sha) => {
             cmd.env("BLYTE_BASE_SHA", sha);
-            gate_with_base_sha(cfg.gate, sha)
         }
-        None => cfg.gate.to_string(),
-    };
+        None => {
+            cmd.env_remove("BLYTE_BASE_SHA");
+        }
+    }
     cmd.arg("--gate").arg(&gate_arg);
     cmd.arg("--rollback=false");
     cmd.arg("--max-seconds").arg(cfg.max_seconds.to_string());

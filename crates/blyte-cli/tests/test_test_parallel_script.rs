@@ -1071,3 +1071,100 @@ fn lpt_static_slow_list_fallback_and_corrupt_timings_handling() {
     .expect("repaired timings must be valid JSON");
     assert!(repaired["blyte_cli"].as_f64().is_some());
 }
+
+#[test]
+fn lpt_schedules_unrecorded_fallback_slow_binaries_before_timed_fast_binaries() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let wt_dir = root.join(".wt");
+    fs::create_dir_all(&wt_dir).unwrap();
+    fs::write(
+        wt_dir.join("test-timings.json"),
+        r#"{"fast_a": 0.2, "fast_b": 1.5}"#,
+    )
+    .unwrap();
+
+    let order_log = root.join("order.log");
+    let fast_a = write_sh(
+        root,
+        "fast_a-0123456789abcdef",
+        &format!(
+            "echo fast_a >> '{}'\necho 'test result: ok. 1 passed'",
+            order_log.display()
+        ),
+    );
+    let fast_b = write_sh(
+        root,
+        "fast_b-1234567890abcdef",
+        &format!(
+            "echo fast_b >> '{}'\necho 'test result: ok. 1 passed'",
+            order_log.display()
+        ),
+    );
+    let publish = write_sh(
+        root,
+        "test_publish_tool-abcdef0123456789",
+        &format!(
+            "echo test_publish_tool >> '{}'\necho 'test result: ok. 1 passed'",
+            order_log.display()
+        ),
+    );
+    let cli = write_sh(
+        root,
+        "blyte_cli-fedcba9876543210",
+        &format!(
+            "echo blyte_cli >> '{}'\necho 'test result: ok. 1 passed'",
+            order_log.display()
+        ),
+    );
+    let unknown = write_sh(
+        root,
+        "unknown_new-aaaabbbbccccdddd",
+        &format!(
+            "echo unknown_new >> '{}'\necho 'test result: ok. 1 passed'",
+            order_log.display()
+        ),
+    );
+
+    let list = write_list(
+        root,
+        &[
+            (&fast_a, root),
+            (&fast_b, root),
+            (&unknown, root),
+            (&publish, root),
+            (&cli, root),
+        ],
+    );
+    let out = run_parallel(&[
+        "--jobs",
+        "1",
+        "--root",
+        root.to_str().unwrap(),
+        "--executables-from",
+        list.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let order: Vec<String> = fs::read_to_string(&order_log)
+        .expect("read order log")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            "blyte_cli",
+            "test_publish_tool",
+            "fast_b",
+            "fast_a",
+            "unknown_new"
+        ]
+    );
+}
