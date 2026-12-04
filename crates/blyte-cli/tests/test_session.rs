@@ -2647,3 +2647,213 @@ fn session_tags_harness_events_review_actions_and_interrupts() {
     assert!(saw_review);
     assert!(saw_interrupt);
 }
+
+#[test]
+fn entries_after_binary_search_handles_empty_zero_middle_end_and_past_end() {
+    let (runner, _) = ScriptedRunner::new(vec![
+        ScriptAction::Ok(vec![
+            EntryBody::Turn {
+                n: 1,
+                text: "reply 1".into(),
+                input_tokens: 1,
+                output_tokens: 1,
+                cost_usd: None,
+                cached_tokens: None,
+                thinking_tokens: None,
+                first_event_ms: None,
+                first_output_ms: None,
+                total_ms: None,
+                retries: None,
+                retry_wait_ms: None,
+            },
+            EntryBody::Turn {
+                n: 2,
+                text: "reply 2".into(),
+                input_tokens: 1,
+                output_tokens: 1,
+                cost_usd: None,
+                cached_tokens: None,
+                thinking_tokens: None,
+                first_event_ms: None,
+                first_output_ms: None,
+                total_ms: None,
+                retries: None,
+                retry_wait_ms: None,
+            },
+        ]),
+        ScriptAction::Ok(vec![EntryBody::Turn {
+            n: 3,
+            text: "reply 3".into(),
+            input_tokens: 1,
+            output_tokens: 1,
+            cost_usd: None,
+            cached_tokens: None,
+            thinking_tokens: None,
+            first_event_ms: None,
+            first_output_ms: None,
+            total_ms: None,
+            retries: None,
+            retry_wait_ms: None,
+        }]),
+    ]);
+    let session = Session::start(Box::new(runner), "gemini-2.5-pro".into());
+
+    assert!(session.entries_after(0, Duration::ZERO).is_empty());
+    assert!(session.entries_after(5, Duration::ZERO).is_empty());
+
+    session.submit("first", Vec::new()).unwrap();
+    session.submit("second", Vec::new()).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let all = loop {
+        let entries = session.entries_after(0, Duration::from_millis(20));
+        if entries.len() >= 7 {
+            break entries;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for entries");
+    };
+    let seqs: Vec<u64> = all.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, vec![1, 2, 3, 4, 5, 6, 7]);
+
+    let mid: Vec<u64> = session
+        .entries_after(3, Duration::ZERO)
+        .into_iter()
+        .map(|e| e.seq)
+        .collect();
+    assert_eq!(mid, vec![4, 5, 6, 7]);
+
+    let last_only: Vec<u64> = session
+        .entries_after(6, Duration::ZERO)
+        .into_iter()
+        .map(|e| e.seq)
+        .collect();
+    assert_eq!(last_only, vec![7]);
+
+    assert!(session.entries_after(7, Duration::ZERO).is_empty());
+    assert!(session.entries_after(999, Duration::ZERO).is_empty());
+}
+
+#[test]
+fn incremental_redaction_redacts_newly_added_secrets_across_turns() {
+    use blyte_agent::context::Folded;
+    use blyte_agent::fs::LocalFs;
+    use blyte_agent::run::{BaseCheck, Budget, RunSessionCache, Runner};
+    use blyte_agent::shell::LocalShell;
+    use blyte_agent::state::State;
+    use blyte_provider::{Message, Provider, ProviderError, Request, Response, Usage};
+
+    struct CapturingProvider {
+        seen_requests: Arc<Mutex<Vec<Vec<Message>>>>,
+    }
+
+    impl Provider for CapturingProvider {
+        fn model_id(&self) -> String {
+            "fake/capturing".into()
+        }
+
+        fn complete(&self, req: &Request) -> Result<Response, ProviderError> {
+            self.seen_requests
+                .lock()
+                .unwrap()
+                .push(req.messages.clone());
+            Ok(Response {
+                text: "acknowledged".into(),
+                tool_calls: Vec::new(),
+                usage: Usage::default(),
+                finish_reason: Some("stop".into()),
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let provider = CapturingProvider {
+        seen_requests: Arc::clone(&seen),
+    };
+    let shell = LocalShell::new();
+    let fs = LocalFs;
+    let context = Folded {
+        budget_tokens: 100_000,
+    };
+    let cache = Arc::new(RunSessionCache::new());
+    let _guard = RunSessionCache::install(Arc::clone(&cache));
+
+    let secret1 = concat!("gh", "p_", "1234567890abcdef1234567890abcdef1234");
+    let secret2 = concat!("sk", "-ant-", "api03-1234567890abcdef1234567890abcdef");
+    let secret3 = concat!("gh", "p_", "fedcba0987654321fedcba0987654321fedc");
+    let secret4 = concat!("gh", "p_", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+
+    let mut state = State::new("initial", "");
+    state.runtime.conversation = Some(vec![Message::User(format!("first secret {secret1}"))]);
+
+    let runner = Runner {
+        provider: &provider,
+        shell: &shell,
+        fs: &fs,
+        context: &context,
+        root: tmp.path().to_path_buf(),
+        budget: Budget {
+            max_turns: 1,
+            ..Budget::default()
+        },
+        rollback: false,
+        on_event: None,
+        research: false,
+        claim_check: false,
+        base_check: BaseCheck::None,
+    };
+    let _ = runner.run(&mut state);
+    let prefix_after_first = state.runtime.redacted_prefix_len();
+    assert!(prefix_after_first >= 2);
+
+    state
+        .runtime
+        .conversation
+        .as_mut()
+        .unwrap()
+        .push(Message::User(format!("second secret {secret2}")));
+    let _ = runner.run(&mut state);
+    let prefix_after_second = state.runtime.redacted_prefix_len();
+    assert!(prefix_after_second > prefix_after_first);
+
+    let mut other_state = State::new("second conversation", "");
+    other_state.runtime.conversation =
+        Some(vec![Message::User(format!("other conv secret {secret3}"))]);
+    let _ = runner.run(&mut other_state);
+
+    state.runtime.conversation = Some(vec![
+        Message::User(format!("replaced secret {secret4}")),
+        Message::Assistant("ok".into()),
+        Message::User("follow up".into()),
+        Message::Assistant("done".into()),
+    ]);
+    let _ = runner.run(&mut state);
+
+    let reqs = seen.lock().unwrap();
+    assert_eq!(reqs.len(), 4);
+    let rendered_turn2 = format!("{:?}", reqs[1]);
+    assert!(
+        !rendered_turn2.contains(secret1),
+        "secret1 leaked: {rendered_turn2}"
+    );
+    assert!(
+        !rendered_turn2.contains(secret2),
+        "secret2 leaked: {rendered_turn2}"
+    );
+    assert!(
+        rendered_turn2.contains("[redacted"),
+        "expected redaction marker in {rendered_turn2}"
+    );
+
+    let rendered_other = format!("{:?}", reqs[2]);
+    assert!(
+        !rendered_other.contains(secret3),
+        "secret3 leaked across conversations sharing RunSessionCache: {rendered_other}"
+    );
+
+    let rendered_replaced = format!("{:?}", reqs[3]);
+    assert!(
+        !rendered_replaced.contains(secret4),
+        "secret4 leaked after conversation replacement: {rendered_replaced}"
+    );
+}

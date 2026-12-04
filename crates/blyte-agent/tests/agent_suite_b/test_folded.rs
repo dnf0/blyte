@@ -219,3 +219,100 @@ fn digest_names_an_image_without_its_data() {
     assert!(first.contains("[image image/png]"), "{first}");
     assert!(!first.contains(secret_b64), "{first}");
 }
+
+#[test]
+fn cached_fold_plan_and_digests_match_across_growing_and_mutated_history() {
+    let st = State::new("refactor", "");
+    let strategy = Folded {
+        budget_tokens: 1_200,
+    };
+
+    let mut h = vec![Message::User("Begin. refactor".into())];
+    for i in 1..=35 {
+        h.push(Message::Assistant(format!("step {i}")));
+        h.push(call(i));
+        h.push(result(i, &"z".repeat(450)));
+
+        let (expected_built, expected_folds) = strategy.build_with_folds_uncached(&h);
+        let plan_only = strategy.folds(&h);
+        let built_only = strategy.build(&st, &h);
+        let (built_combined, plan_combined) = strategy.build_with_folds(&st, &h);
+
+        assert_eq!(plan_only, expected_folds, "plan mismatch at i={i}");
+        assert_eq!(built_only, expected_built, "build mismatch at i={i}");
+        assert_eq!(
+            plan_combined, expected_folds,
+            "combined plan mismatch at i={i}"
+        );
+        assert_eq!(
+            built_combined, expected_built,
+            "combined build mismatch at i={i}"
+        );
+        assert_eq!(
+            digests(&built_combined).len(),
+            plan_combined.len(),
+            "digest count mismatch at i={i}"
+        );
+    }
+
+    let before_mutation = strategy.build(&st, &h);
+    let mut mutated = h.clone();
+    mutated[2] = Message::ToolCall {
+        id: "c1".into(),
+        name: "read".into(),
+        arguments: serde_json::json!({"path": "mutated_file.rs"}),
+        signature: Some("sig1".into()),
+    };
+    let (expected_mutated_built, expected_mutated_folds) =
+        strategy.build_with_folds_uncached(&mutated);
+    let (after_mutation, after_mutation_folds) = strategy.build_with_folds(&st, &mutated);
+    assert_eq!(after_mutation, expected_mutated_built);
+    assert_eq!(after_mutation_folds, expected_mutated_folds);
+    assert_eq!(strategy.folds(&mutated), expected_mutated_folds);
+    assert_eq!(strategy.build(&st, &mutated), expected_mutated_built);
+    assert_ne!(before_mutation, after_mutation);
+    let mutated_digests = digests(&after_mutation);
+    assert!(
+        mutated_digests
+            .iter()
+            .any(|d| d.contains("mutated_file.rs")),
+        "expected mutated file in refreshed digest: {mutated_digests:?}"
+    );
+
+    let rewound = &h[..25];
+    let (expected_rewound_built, expected_rewound_folds) =
+        strategy.build_with_folds_uncached(rewound);
+    let (rewound_built, rewound_folds) = strategy.build_with_folds(&st, rewound);
+    assert_eq!(rewound_built, expected_rewound_built);
+    assert_eq!(rewound_folds, expected_rewound_folds);
+    assert_eq!(strategy.folds(rewound), expected_rewound_folds);
+    assert_eq!(strategy.build(&st, rewound), expected_rewound_built);
+
+    let shared_opening = Message::User("Begin. shared".into());
+    let shared_reply = Message::Assistant("initial shared step".into());
+    let mut session_a = vec![shared_opening.clone(), shared_reply.clone()];
+    let mut session_b = vec![shared_opening, shared_reply];
+    for i in 1..=25 {
+        session_a.push(Message::Assistant(format!("session A step {i}")));
+        session_a.push(call(i));
+        session_a.push(result(i, &"a".repeat(450)));
+
+        session_b.push(Message::Assistant(format!("session B step {i}")));
+        session_b.push(call(100 + i));
+        session_b.push(result(100 + i, &"b".repeat(450)));
+
+        let (exp_a_built, exp_a_folds) = strategy.build_with_folds_uncached(&session_a);
+        let (a_built, a_folds) = strategy.build_with_folds(&st, &session_a);
+        assert_eq!(a_built, exp_a_built, "session A build mismatch at i={i}");
+        assert_eq!(a_folds, exp_a_folds, "session A folds mismatch at i={i}");
+        assert_eq!(strategy.folds(&session_a), exp_a_folds);
+        assert_eq!(strategy.build(&st, &session_a), exp_a_built);
+
+        let (exp_b_built, exp_b_folds) = strategy.build_with_folds_uncached(&session_b);
+        let (b_built, b_folds) = strategy.build_with_folds(&st, &session_b);
+        assert_eq!(b_built, exp_b_built, "session B build mismatch at i={i}");
+        assert_eq!(b_folds, exp_b_folds, "session B folds mismatch at i={i}");
+        assert_eq!(strategy.folds(&session_b), exp_b_folds);
+        assert_eq!(strategy.build(&st, &session_b), exp_b_built);
+    }
+}

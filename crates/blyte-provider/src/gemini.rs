@@ -5,6 +5,7 @@
 //! 2. Vertex AI: uses Application Default Credentials (`Authorization: Bearer <token>`) to
 //!    `<location>-aiplatform.googleapis.com` (or `aiplatform.googleapis.com` when global).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -228,7 +229,29 @@ impl VertexCacheKey {
     }
 }
 
-type SharedTokenSlot = Arc<Mutex<Option<(String, Instant)>>>;
+struct CachedTokenState {
+    token: Option<(String, Instant)>,
+    generation: u64,
+}
+
+struct TokenSlot {
+    cached: Mutex<CachedTokenState>,
+    refresh_in_flight: AtomicBool,
+}
+
+impl TokenSlot {
+    fn new() -> Self {
+        Self {
+            cached: Mutex::new(CachedTokenState {
+                token: None,
+                generation: 0,
+            }),
+            refresh_in_flight: AtomicBool::new(false),
+        }
+    }
+}
+
+type SharedTokenSlot = Arc<TokenSlot>;
 type SharedTokenMap = Mutex<std::collections::HashMap<VertexCacheKey, SharedTokenSlot>>;
 
 enum TokenCacheSlot {
@@ -245,7 +268,7 @@ fn shared_vertex_token_slot_from(
     })?;
     Ok(guard
         .entry(key)
-        .or_insert_with(|| Arc::new(Mutex::new(None)))
+        .or_insert_with(|| Arc::new(TokenSlot::new()))
         .clone())
 }
 
@@ -261,6 +284,7 @@ pub struct VertexAuth {
     pub location: String,
     token_source: Arc<dyn TokenSource>,
     token_ttl: Duration,
+    soft_refresh_ttl: Duration,
     clock: Arc<dyn Fn() -> Instant + Send + Sync>,
     cached_token: TokenCacheSlot,
 }
@@ -275,6 +299,7 @@ impl VertexAuth {
             location,
             token_source: Arc::new(GcloudTokenSource),
             token_ttl: Duration::from_secs(45 * 60),
+            soft_refresh_ttl: Duration::from_secs(35 * 60),
             clock: Arc::new(Instant::now),
             cached_token: TokenCacheSlot::Shared(cache_key),
         }
@@ -293,27 +318,65 @@ impl VertexAuth {
 
     pub(crate) fn get_token_with_timeout(&self, limit: Duration) -> Result<String, ProviderError> {
         let slot = self.token_slot()?;
-        let mut lock = slot.lock().map_err(|_| {
+        let mut lock = slot.cached.lock().map_err(|_| {
             ProviderError::Auth("Vertex AI cached token lock is poisoned".to_string())
         })?;
         let now = (self.clock)();
-        if let Some((ref token, fetched_at)) = *lock {
+        if let Some((ref token, fetched_at)) = lock.token {
             if let Some(elapsed) = now.checked_duration_since(fetched_at) {
                 if elapsed < self.token_ttl {
-                    return Ok(token.clone());
+                    let result = token.clone();
+                    let needs_soft_refresh = elapsed >= self.soft_refresh_ttl;
+                    let generation = lock.generation;
+                    drop(lock);
+                    if needs_soft_refresh
+                        && slot
+                            .refresh_in_flight
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        let bg_slot = Arc::clone(&slot);
+                        let source = Arc::clone(&self.token_source);
+                        let clock = Arc::clone(&self.clock);
+                        let spawn_res = std::thread::Builder::new()
+                            .name("vertex-adc-refresh".to_string())
+                            .spawn(move || {
+                                struct InFlightGuard(Arc<TokenSlot>);
+                                impl Drop for InFlightGuard {
+                                    fn drop(&mut self) {
+                                        self.0.refresh_in_flight.store(false, Ordering::Release);
+                                    }
+                                }
+                                let _guard = InFlightGuard(Arc::clone(&bg_slot));
+                                if let Ok(fresh) = source.token_with_timeout(GCLOUD_TIMEOUT) {
+                                    let fetched_at = clock();
+                                    if let Ok(mut guard) = bg_slot.cached.lock() {
+                                        if guard.generation == generation {
+                                            guard.token = Some((fresh, fetched_at));
+                                        }
+                                    }
+                                }
+                            });
+                        if spawn_res.is_err() {
+                            slot.refresh_in_flight.store(false, Ordering::Release);
+                        }
+                    }
+                    return Ok(result);
                 }
             }
         }
         let token = self.token_source.token_with_timeout(limit)?;
         let fetched_at = (self.clock)();
-        *lock = Some((token.clone(), fetched_at));
+        lock.token = Some((token.clone(), fetched_at));
+        lock.generation = lock.generation.wrapping_add(1);
         Ok(token)
     }
 
     pub fn invalidate_token(&self) {
         if let Ok(slot) = self.token_slot() {
-            if let Ok(mut lock) = slot.lock() {
-                *lock = None;
+            if let Ok(mut lock) = slot.cached.lock() {
+                lock.token = None;
+                lock.generation = lock.generation.wrapping_add(1);
             }
         }
     }
@@ -333,7 +396,13 @@ fn push_part(contents: &mut [Value], part: Value) {
 }
 
 fn thought_summaries_from(val: Option<&str>) -> bool {
-    val.map(|s| s.trim() != "0").unwrap_or(true)
+    val.map(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+    .unwrap_or(false)
 }
 
 fn thought_summaries_from_env() -> bool {
@@ -442,7 +511,7 @@ impl Gemini {
             api_root: None,
             model,
             thinking_level,
-            thought_summaries: true,
+            thought_summaries: false,
             idle_timeout: None,
             stream_cap: None,
             helper_timeout_grace: DEFAULT_HELPER_TIMEOUT_GRACE,
@@ -458,7 +527,7 @@ impl Gemini {
             api_root: None,
             model,
             thinking_level,
-            thought_summaries: true,
+            thought_summaries: false,
             idle_timeout: None,
             stream_cap: None,
             helper_timeout_grace: DEFAULT_HELPER_TIMEOUT_GRACE,
@@ -501,7 +570,7 @@ impl Gemini {
     pub fn with_token_source(mut self, source: impl TokenSource + 'static) -> Self {
         if let Auth::Vertex(ref mut v) = self.auth {
             v.token_source = Arc::new(source);
-            v.cached_token = TokenCacheSlot::Local(Arc::new(Mutex::new(None)));
+            v.cached_token = TokenCacheSlot::Local(Arc::new(TokenSlot::new()));
         }
         self
     }
@@ -509,7 +578,7 @@ impl Gemini {
     pub fn with_clock(mut self, clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
         if let Auth::Vertex(ref mut v) = self.auth {
             v.clock = Arc::new(clock);
-            v.cached_token = TokenCacheSlot::Local(Arc::new(Mutex::new(None)));
+            v.cached_token = TokenCacheSlot::Local(Arc::new(TokenSlot::new()));
         }
         self
     }

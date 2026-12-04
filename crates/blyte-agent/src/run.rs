@@ -19,8 +19,10 @@
 //! solve (EXP-059). Rollback is on by default and switchable, because it is not free -- one run
 //! reset a worker's committed feature five times (FINDINGS 13.2).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use blyte_provider::{Message, Provider, ProviderError, Request, StreamTiming, Usage, UserPart};
@@ -509,13 +511,113 @@ impl<'a> Runner<'a> {
     }
 }
 
+/// Per-session cache reused across consecutive turns on an interactive session.
+#[derive(Default)]
+pub struct RunSessionCache {
+    inner: Mutex<RunSessionCacheInner>,
+}
+
+#[derive(Default)]
+struct RunSessionCacheInner {
+    root: Option<PathBuf>,
+    redactor: Option<crate::redact::Redactor>,
+    binaries_shell: Option<String>,
+    available_binaries: Option<Vec<String>>,
+}
+
+thread_local! {
+    static ACTIVE_RUN_SESSION_CACHE: RefCell<Option<Arc<RunSessionCache>>> = const { RefCell::new(None) };
+}
+
+/// Restores the previous thread-local [`RunSessionCache`] when dropped.
+pub struct RunSessionCacheGuard {
+    prev: Option<Arc<RunSessionCache>>,
+}
+
+impl Drop for RunSessionCacheGuard {
+    fn drop(&mut self) {
+        ACTIVE_RUN_SESSION_CACHE.with(|cell| {
+            *cell.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
+impl RunSessionCache {
+    /// Creates an empty session cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Installs `cache` for the current thread until the returned guard is dropped.
+    pub fn install(cache: Arc<Self>) -> RunSessionCacheGuard {
+        let prev = ACTIVE_RUN_SESSION_CACHE.with(|cell| cell.borrow_mut().replace(cache));
+        RunSessionCacheGuard { prev }
+    }
+
+    fn current() -> Option<Arc<Self>> {
+        ACTIVE_RUN_SESSION_CACHE.with(|cell| cell.borrow().clone())
+    }
+
+    fn available_binaries(
+        &self,
+        shell: &dyn Shell,
+        root: &Path,
+        where_: &str,
+    ) -> Result<Vec<String>, String> {
+        {
+            let guard = self.inner.lock().expect("RunSessionCache mutex poisoned");
+            if guard.root.as_deref() == Some(root)
+                && guard.binaries_shell.as_deref() == Some(where_)
+            {
+                if let Some(bins) = &guard.available_binaries {
+                    return Ok(bins.clone());
+                }
+            }
+        }
+        let bins = tools::available_binaries(shell, root)?;
+        let mut guard = self.inner.lock().expect("RunSessionCache mutex poisoned");
+        if guard.root.as_deref() != Some(root) {
+            guard.root = Some(root.to_path_buf());
+            guard.redactor = None;
+        }
+        guard.binaries_shell = Some(where_.to_string());
+        guard.available_binaries = Some(bins.clone());
+        Ok(bins)
+    }
+
+    fn redactor(&self, root: &Path) -> Result<crate::redact::Redactor, String> {
+        {
+            let guard = self.inner.lock().expect("RunSessionCache mutex poisoned");
+            if guard.root.as_deref() == Some(root) {
+                if let Some(redactor) = &guard.redactor {
+                    return Ok(redactor.clone());
+                }
+            }
+        }
+        let redactor = crate::redact::Redactor::for_root(root)?;
+        let mut guard = self.inner.lock().expect("RunSessionCache mutex poisoned");
+        if guard.root.as_deref() != Some(root) {
+            guard.root = Some(root.to_path_buf());
+            guard.binaries_shell = None;
+            guard.available_binaries = None;
+        }
+        guard.redactor = Some(redactor.clone());
+        Ok(redactor)
+    }
+}
+
 impl<'a> Runner<'a> {
     /// The immutable part of the prompt: who the worker is, what it may touch, where it runs.
     ///
     /// Held constant for the whole run so it caches.
     fn system_prompt(&self, state: &State, goal: Option<&str>) -> Result<String, String> {
-        let bins = tools::available_binaries(self.shell, &self.root)?.join(", ");
         let where_ = self.shell.describe();
+        let bins = if let Some(cache) = RunSessionCache::current() {
+            cache.available_binaries(self.shell, &self.root, &where_)?
+        } else {
+            tools::available_binaries(self.shell, &self.root)?
+        }
+        .join(", ");
 
         if let Some(text) = &state.brief.instructions {
             let request_section = match goal {
@@ -927,13 +1029,14 @@ impl<'a> Runner<'a> {
             }
         };
 
-        let mut history = match &state.runtime.conversation {
+        let has_conversation = state.runtime.conversation.is_some();
+        let mut history = match state.runtime.conversation.as_mut() {
             None => vec![make_user_message(format!("Begin. {}", state.brief.goal))],
             Some(prev) if prev.is_empty() => {
                 vec![make_user_message(format!("Begin. {}", state.brief.goal))]
             }
             Some(prev) => {
-                let mut h = prev.clone();
+                let mut h = std::mem::take(prev);
                 h.push(make_user_message(state.brief.goal.clone()));
                 h
             }
@@ -954,27 +1057,70 @@ impl<'a> Runner<'a> {
                 if let BaseCheck::Polled(handle) = self.base_check {
                     handle.stop();
                 }
-                if state.runtime.conversation.is_some() {
+                if has_conversation {
                     state.runtime.conversation = Some(history);
                 }
                 return (Outcome::Error(err), RunReport::default());
             }
         };
-        let redactor = match crate::redact::Redactor::for_root(&self.root) {
-            Ok(r) => r,
-            Err(err) => {
-                if let BaseCheck::Polled(handle) = self.base_check {
-                    handle.stop();
+        let session_cache = RunSessionCache::current();
+        let redactor = match &session_cache {
+            Some(cache) => match cache.redactor(&self.root) {
+                Ok(r) => r,
+                Err(err) => {
+                    if let BaseCheck::Polled(handle) = self.base_check {
+                        handle.stop();
+                    }
+                    if has_conversation {
+                        state.runtime.conversation = Some(history);
+                    }
+                    return (Outcome::Error(err), RunReport::default());
                 }
-                if state.runtime.conversation.is_some() {
-                    state.runtime.conversation = Some(history);
+            },
+            None => match crate::redact::Redactor::for_root(&self.root) {
+                Ok(r) => r,
+                Err(err) => {
+                    if let BaseCheck::Polled(handle) = self.base_check {
+                        handle.stop();
+                    }
+                    if has_conversation {
+                        state.runtime.conversation = Some(history);
+                    }
+                    return (Outcome::Error(err), RunReport::default());
                 }
-                return (Outcome::Error(err), RunReport::default());
-            }
+            },
         };
         let system = redactor.apply(&system);
-        for msg in &mut history {
+        let redactor_fp = redactor.fingerprint();
+        let redact_start = if has_conversation {
+            let wm = &mut state.runtime.redaction_watermark;
+            let valid = if wm.redactor_fingerprint == redactor_fp
+                && history.len() >= wm.prefix_hashes.len()
+            {
+                wm.prefix_hashes
+                    .iter()
+                    .zip(history.iter())
+                    .take_while(|(&saved, msg)| hash_message_for_redaction(msg) == saved)
+                    .count()
+            } else {
+                0
+            };
+            wm.prefix_hashes.truncate(valid);
+            wm.redactor_fingerprint = redactor_fp;
+            valid
+        } else {
+            state.runtime.redaction_watermark.clear();
+            0
+        };
+        for msg in &mut history[redact_start..] {
             redactor.redact_message_in_place(msg);
+        }
+        if has_conversation {
+            state.runtime.redaction_watermark.prefix_hashes.extend(
+                history[redact_start..]
+                    .iter()
+                    .map(hash_message_for_redaction),
+            );
         }
 
         let mut seen_names = HashSet::new();
@@ -992,8 +1138,13 @@ impl<'a> Runner<'a> {
             }
         }
 
-        let baseline = self.checkpoint();
-        let start_fp = if self.research {
+        let skip_git_probe = has_conversation && !self.rollback;
+        let baseline = if skip_git_probe {
+            None
+        } else {
+            self.checkpoint()
+        };
+        let start_fp = if self.research || skip_git_probe {
             None
         } else {
             self.fingerprint()
@@ -1066,7 +1217,16 @@ impl<'a> Runner<'a> {
             }
         }
 
-        if state.runtime.conversation.is_some() {
+        if has_conversation {
+            let wm = &mut state.runtime.redaction_watermark;
+            let prev_len = wm.prefix_hashes.len();
+            if wm.redactor_fingerprint == redactor_fp && history.len() >= prev_len {
+                wm.prefix_hashes
+                    .extend(history[prev_len..].iter().map(hash_message_for_redaction));
+            } else {
+                wm.redactor_fingerprint = redactor_fp;
+                wm.prefix_hashes = history.iter().map(hash_message_for_redaction).collect();
+            }
             state.runtime.conversation = Some(history);
         }
 
@@ -1349,8 +1509,7 @@ impl<'a> Runner<'a> {
                 Ok(specs) => specs,
                 Err(err) => return (Outcome::Error(err), report),
             };
-            let current_folds = self.context.folds(history);
-            let mut messages = self.context.build(state, history);
+            let (mut messages, current_folds) = self.context.build_with_folds(state, history);
             if !self.context.history_only() {
                 for msg in &mut messages {
                     redactor.redact_message_in_place(msg);
@@ -2235,6 +2394,106 @@ fn hash_message(msg: &Message) -> u64 {
             id.hash(&mut h);
             name.hash(&mut h);
             arguments.to_string().hash(&mut h);
+            signature.hash(&mut h);
+        }
+        Message::ToolResult {
+            id,
+            name,
+            content,
+            is_error,
+        } => {
+            4u8.hash(&mut h);
+            id.hash(&mut h);
+            name.hash(&mut h);
+            content.hash(&mut h);
+            is_error.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn hash_json_value<H: std::hash::Hasher>(val: &serde_json::Value, h: &mut H) {
+    use std::hash::Hash;
+    match val {
+        serde_json::Value::Null => 0u8.hash(h),
+        serde_json::Value::Bool(b) => {
+            1u8.hash(h);
+            b.hash(h);
+        }
+        serde_json::Value::Number(n) => {
+            2u8.hash(h);
+            if let Some(i) = n.as_i64() {
+                0u8.hash(h);
+                i.hash(h);
+            } else if let Some(u) = n.as_u64() {
+                1u8.hash(h);
+                u.hash(h);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(h);
+                f.to_bits().hash(h);
+            }
+        }
+        serde_json::Value::String(s) => {
+            3u8.hash(h);
+            s.hash(h);
+        }
+        serde_json::Value::Array(items) => {
+            4u8.hash(h);
+            items.len().hash(h);
+            for item in items {
+                hash_json_value(item, h);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            5u8.hash(h);
+            map.len().hash(h);
+            for (k, v) in map {
+                k.hash(h);
+                hash_json_value(v, h);
+            }
+        }
+    }
+}
+
+fn hash_message_for_redaction(m: &Message) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    match m {
+        Message::User(s) => {
+            0u8.hash(&mut h);
+            s.hash(&mut h);
+        }
+        Message::UserParts(parts) => {
+            1u8.hash(&mut h);
+            parts.len().hash(&mut h);
+            for p in parts {
+                match p {
+                    blyte_provider::UserPart::Text(t) => {
+                        0u8.hash(&mut h);
+                        t.hash(&mut h);
+                    }
+                    blyte_provider::UserPart::Image { mime_type, data } => {
+                        1u8.hash(&mut h);
+                        mime_type.hash(&mut h);
+                        data.len().hash(&mut h);
+                    }
+                }
+            }
+        }
+        Message::Assistant(s) => {
+            2u8.hash(&mut h);
+            s.hash(&mut h);
+        }
+        Message::ToolCall {
+            id,
+            name,
+            arguments,
+            signature,
+        } => {
+            3u8.hash(&mut h);
+            id.hash(&mut h);
+            name.hash(&mut h);
+            hash_json_value(arguments, &mut h);
             signature.hash(&mut h);
         }
         Message::ToolResult {

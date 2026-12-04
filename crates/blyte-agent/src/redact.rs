@@ -206,6 +206,19 @@ impl Redactor {
         }
     }
 
+    /// Deterministic fingerprint of this redactor's secret pairs, used to invalidate
+    /// per-conversation redaction watermarks whenever the active secret set changes.
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.pairs.len().hash(&mut h);
+        for (name, value) in &self.pairs {
+            name.hash(&mut h);
+            value.hash(&mut h);
+        }
+        h.finish()
+    }
+
     pub fn redact_message(&self, msg: &Message) -> Message {
         match msg {
             Message::User(text) => Message::User(self.apply(text)),

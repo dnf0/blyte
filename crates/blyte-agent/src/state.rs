@@ -33,6 +33,31 @@ pub struct Brief {
     pub instructions: Option<String>,
 }
 
+/// Per-conversation watermark of leading messages already redacted in place.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RedactionWatermark {
+    pub redactor_fingerprint: u64,
+    pub prefix_hashes: Vec<u64>,
+}
+
+impl RedactionWatermark {
+    /// Number of leading conversation messages currently recorded as redacted.
+    pub fn len(&self) -> usize {
+        self.prefix_hashes.len()
+    }
+
+    /// Whether no leading conversation messages are currently recorded as redacted.
+    pub fn is_empty(&self) -> bool {
+        self.prefix_hashes.is_empty()
+    }
+
+    /// Resets the watermark so the next run redacts from message 0.
+    pub fn clear(&mut self) {
+        self.redactor_fingerprint = 0;
+        self.prefix_hashes.clear();
+    }
+}
+
 /// Facts the harness observed. Not opinions, and not reported by the worker.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Runtime {
@@ -48,6 +73,16 @@ pub struct Runtime {
     /// Extra parts (such as images) attached to the next user prompt only; never serialised.
     #[serde(skip)]
     pub pending_user_parts: Vec<blyte_provider::UserPart>,
+    /// Per-conversation redaction watermark for [`Self::conversation`]; never serialised.
+    #[serde(skip)]
+    pub redaction_watermark: RedactionWatermark,
+}
+
+impl Runtime {
+    /// Number of leading conversation messages currently recorded as redacted.
+    pub fn redacted_prefix_len(&self) -> usize {
+        self.redaction_watermark.len()
+    }
 }
 
 /// Execution state across two regions: [`Brief`] and [`Runtime`].
