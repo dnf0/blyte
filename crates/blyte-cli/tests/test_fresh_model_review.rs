@@ -1495,3 +1495,179 @@ fn review_request_redacts_known_values_in_the_diff() {
         "expected redaction marker in request: {req_debug}"
     );
 }
+
+#[test]
+fn review_model_defaults_effort_to_low_for_gemini_models() {
+    assert_eq!(
+        blyte_cli::model_review::review_model_spec_with_env(
+            Some("gemini/gemini-3.8-flash"),
+            None,
+            "low",
+        ),
+        Some("gemini/gemini-3.8-flash-low".to_string())
+    );
+    assert_eq!(
+        blyte_cli::model_review::review_model_spec_with_env(
+            Some("gemini/gemini-3.8-pro-high"),
+            None,
+            "low",
+        ),
+        Some("gemini/gemini-3.8-pro-low".to_string())
+    );
+    assert_eq!(
+        blyte_cli::model_review::review_model_spec_with_env(
+            Some("vertex/gemini-2.5-pro"),
+            None,
+            "low",
+        ),
+        Some("vertex/gemini-2.5-pro-low".to_string())
+    );
+    assert_eq!(
+        blyte_cli::model_review::review_model_spec_with_env(
+            Some("anthropic/claude-sonnet-4-5"),
+            None,
+            "low",
+        ),
+        Some("anthropic/claude-sonnet-4-5".to_string())
+    );
+    assert_eq!(
+        blyte_cli::model_review::review_model_spec_with_env(
+            Some("gemini/gemini-3.8-flash"),
+            None,
+            "medium",
+        ),
+        Some("gemini/gemini-3.8-flash-medium".to_string())
+    );
+    assert_eq!(
+        blyte_cli::model_review::review_model_spec_with_env(
+            None,
+            Some("gemini/gemini-3.8-pro"),
+            "low",
+        ),
+        Some("gemini/gemini-3.8-pro-low".to_string())
+    );
+}
+
+#[test]
+fn review_model_derives_default_gemini_base_from_provider_constant() {
+    let (expected_base, _) =
+        blyte_provider::gemini::split_effort(blyte_provider::gemini::DEFAULT_MODEL);
+
+    assert_eq!(
+        blyte_cli::model_review::review_model_spec_with_env(None, None, "low"),
+        Some(format!("{expected_base}-low"))
+    );
+    assert_eq!(
+        blyte_cli::model_review::review_model_spec_with_env(None, None, "medium"),
+        Some(format!("{expected_base}-medium"))
+    );
+    assert_eq!(
+        blyte_cli::model_review::review_model_spec_with_env(Some("gemini"), None, "low"),
+        Some(format!("gemini/{expected_base}-low"))
+    );
+    assert_eq!(
+        blyte_cli::model_review::review_model_spec_with_env(Some("vertex"), None, "low"),
+        Some(format!("vertex/{expected_base}-low"))
+    );
+    assert_eq!(
+        blyte_cli::model_review::review_model_spec_with_env(Some("vertex"), None, "high"),
+        Some(format!("vertex/{expected_base}-high"))
+    );
+    assert_eq!(
+        blyte_cli::model_review::review_model_spec_with_env(None, Some("gemini"), "low"),
+        Some(format!("gemini/{expected_base}-low"))
+    );
+    assert_eq!(
+        blyte_cli::model_review::review_model_spec_with_env(None, Some("vertex"), "low"),
+        Some(format!("vertex/{expected_base}-low"))
+    );
+}
+
+#[test]
+fn fix_round_rereview_diffs_only_pre_round_sha_and_includes_prior_findings() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvRestore::set(&[("BLYTE_USAGE_LOG", Some("off"))]);
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    init_repo(&repo, None);
+
+    let (base, wt) = setup_worktree_run(
+        &repo,
+        "FIX_SCOPE1",
+        "Update `src/app.rs` and `src/other.rs`.\n",
+        &[
+            (
+                "src/other.rs",
+                "pub fn initial_only_marker() -> i32 { 1 }\n",
+            ),
+            ("src/app.rs", "pub fn greet() -> &'static str { \"v1\" }\n"),
+        ],
+    );
+    let pre_round_sha = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .arg("-C")
+            .arg(&wt)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    std::fs::write(
+        wt.join("src/app.rs"),
+        "pub fn greet() -> &'static str { \"fix_round_only_marker\" }\n",
+    )
+    .unwrap();
+    let add = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&wt)
+        .args(["add", "src/app.rs"])
+        .output()
+        .unwrap();
+    assert!(add.status.success());
+    let commit = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&wt)
+        .args(["commit", "--no-gpg-sign", "-m", "fix: round 1"])
+        .output()
+        .unwrap();
+    assert!(commit.status.success());
+
+    let prior_concerns = vec![blyte_cli::model_review::Concern {
+        file: "src/app.rs".to_string(),
+        line: Some(1),
+        severity: "high".to_string(),
+        text: "prior_finding_marker".to_string(),
+    }];
+    let _scope = blyte_cli::model_review::scope_fix_round_review(
+        "FIX_SCOPE1",
+        &pre_round_sha,
+        &[],
+        &prior_concerns,
+    );
+
+    let reply = serde_json::json!({"concerns": [], "fallbacks": []}).to_string();
+    let prov = SequenceProvider::new(
+        "gemini/gemini-3.8-flash-low",
+        vec![Ok(make_response(&reply, Some("STOP"), 1000, 100))],
+    );
+    let res = blyte_cli::model_review::run_with_provider(&repo, "FIX_SCOPE1", &base, &wt, &prov);
+    assert_eq!(res.status, "ok");
+
+    let seen = prov.seen.lock().unwrap();
+    let req_debug = format!("{:?}", seen[0]);
+    assert!(
+        req_debug.contains("fix_round_only_marker"),
+        "expected fix-round change in diff: {req_debug}"
+    );
+    assert!(
+        !req_debug.contains("initial_only_marker"),
+        "fix-round diff must not resend pre-round changes: {req_debug}"
+    );
+    assert!(
+        req_debug.contains("prior_finding_marker"),
+        "expected prior findings in re-review request: {req_debug}"
+    );
+}

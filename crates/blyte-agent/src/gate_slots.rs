@@ -24,22 +24,56 @@ pub fn nested() -> bool {
     std::env::var_os(IN_GATE_ENV).is_some()
 }
 
-/// Returns the maximum number of simultaneous gate slots allowed machine-wide.
+/// Returns the default number of machine-wide gate slots for a given CPU count.
 ///
-/// Configured via `BLYTE_GATE_SLOTS` when set to an integer ≥ 1. Defaults to a quarter of the
-/// available parallelism, at least 2: one slot serialised every gate on the machine.
-pub fn slots() -> usize {
-    if let Ok(val) = std::env::var("BLYTE_GATE_SLOTS") {
+/// Uses `max(1, cpus / 8)` so hosts with up to 15 cores run one gate at a time,
+/// hosts with 16–23 cores run two, and so on.
+pub fn default_slots_for_cpus(cpus: usize) -> usize {
+    (cpus / 8).max(1)
+}
+
+/// Resolves the maximum number of simultaneous gate slots allowed machine-wide from an optional
+/// environment override and CPU parallelism result.
+///
+/// Uses `env_override` when it parses as an integer ≥ 1. Otherwise computes
+/// `default_slots_for_cpus` from `parallelism`, returning an error if parallelism is unavailable.
+pub fn resolve_slots_with(
+    env_override: Option<&str>,
+    parallelism: std::io::Result<std::num::NonZeroUsize>,
+) -> Result<usize, String> {
+    if let Some(val) = env_override {
         if let Ok(n) = val.parse::<usize>() {
             if n >= 1 {
-                return n;
+                return Ok(n);
             }
         }
     }
-    std::thread::available_parallelism()
-        .map(|n| n.get() / 4)
-        .unwrap_or(1)
-        .max(2)
+    let cpus = parallelism.map(|n| n.get()).map_err(|e| {
+        format!("failed to determine available CPU parallelism for gate slots: {e}")
+    })?;
+    Ok(default_slots_for_cpus(cpus))
+}
+
+/// Returns the maximum number of simultaneous gate slots allowed machine-wide, or an error if
+/// `BLYTE_GATE_SLOTS` is not set to an integer ≥ 1 and available CPU parallelism cannot be queried.
+pub fn try_slots() -> Result<usize, String> {
+    let env_override = std::env::var("BLYTE_GATE_SLOTS").ok();
+    resolve_slots_with(
+        env_override.as_deref(),
+        std::thread::available_parallelism(),
+    )
+}
+
+/// Returns the maximum number of simultaneous gate slots allowed machine-wide.
+///
+/// Configured via `BLYTE_GATE_SLOTS` when set to an integer ≥ 1. Defaults to `max(1, cpus / 8)`.
+///
+/// # Panics
+///
+/// Panics if `BLYTE_GATE_SLOTS` is not set to an integer ≥ 1 and
+/// `std::thread::available_parallelism()` fails.
+pub fn slots() -> usize {
+    try_slots().unwrap_or_else(|err| panic!("{err}"))
 }
 
 /// Returns the directory used for machine-wide gate slot lock files.
@@ -161,4 +195,78 @@ pub fn acquire_cancellable(
         return Ok(None);
     }
     Ok(Some((SlotGuard { index: 0 }, Duration::ZERO)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn default_slots_scales_as_cpus_div_8_with_floor_1() {
+        assert_eq!(default_slots_for_cpus(0), 1);
+        assert_eq!(default_slots_for_cpus(1), 1);
+        assert_eq!(default_slots_for_cpus(8), 1);
+        assert_eq!(default_slots_for_cpus(12), 1);
+        assert_eq!(default_slots_for_cpus(15), 1);
+        assert_eq!(default_slots_for_cpus(16), 2);
+        assert_eq!(default_slots_for_cpus(23), 2);
+        assert_eq!(default_slots_for_cpus(24), 3);
+    }
+
+    #[test]
+    fn slots_respects_env_override() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("BLYTE_GATE_SLOTS");
+        std::env::remove_var("BLYTE_GATE_SLOTS");
+        let cpus = std::thread::available_parallelism()
+            .expect("available_parallelism")
+            .get();
+        let expected_default = default_slots_for_cpus(cpus);
+        assert_eq!(slots(), expected_default);
+
+        std::env::set_var("BLYTE_GATE_SLOTS", "3");
+        assert_eq!(slots(), 3);
+        std::env::set_var("BLYTE_GATE_SLOTS", "0");
+        assert_eq!(slots(), expected_default);
+        match prev {
+            Some(v) => std::env::set_var("BLYTE_GATE_SLOTS", v),
+            None => std::env::remove_var("BLYTE_GATE_SLOTS"),
+        }
+    }
+
+    #[test]
+    fn resolve_slots_errors_when_parallelism_is_unavailable() {
+        let err = resolve_slots_with(
+            None,
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "unsupported platform",
+            )),
+        )
+        .expect_err("missing available CPU parallelism must error");
+        assert!(
+            err.contains("available CPU parallelism"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.contains("unsupported platform"),
+            "unexpected error: {err}"
+        );
+
+        let ok_override = resolve_slots_with(
+            Some("4"),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "unsupported platform",
+            )),
+        )
+        .expect("explicit BLYTE_GATE_SLOTS should bypass parallelism lookup");
+        assert_eq!(ok_override, 4);
+
+        let sixteen = std::num::NonZeroUsize::new(16).unwrap();
+        assert_eq!(resolve_slots_with(Some("0"), Ok(sixteen)).unwrap(), 2);
+    }
 }

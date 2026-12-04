@@ -28,3 +28,9 @@ grep-searcher = "0.1.17"
 grep-regex = "0.1.14"
 ignore = "0.4.33"
 globset = "0.4.20"
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0

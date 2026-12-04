@@ -1023,7 +1023,7 @@ fn run_task_with_event_callback(
         None => None,
     };
     let mut _private_tmp_guard = TempDirGuard(None);
-    let (persistent, session_fs, root) = match &config.container {
+    let (mut persistent, session_fs, root) = match &config.container {
         Some(cid) => (
             blyte_agent::shell::PersistentShell::container(
                 cid.clone(),
@@ -1059,6 +1059,12 @@ fn run_task_with_event_callback(
             (shell, None, config.root.clone())
         }
     };
+    if let Ok(base_sha) = std::env::var("BLYTE_BASE_SHA") {
+        let trimmed = base_sha.trim();
+        if !trimmed.is_empty() {
+            persistent = persistent.with_env("BLYTE_BASE_SHA", trimmed);
+        }
+    }
     let shell: &dyn blyte_agent::shell::Shell = &persistent;
     let fs: &dyn blyte_agent::fs::Fs = match (&session_fs, &snapshot_fs) {
         (Some(f), _) => f,

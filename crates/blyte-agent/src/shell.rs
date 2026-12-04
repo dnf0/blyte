@@ -471,12 +471,14 @@ fn exec_command_cancellable(
 pub struct LocalShell {
     pub profile: Option<Profile>,
     pub tmpdir: Option<PathBuf>,
+    pub extra_env: Option<Vec<(String, String)>>,
 }
 
 #[allow(non_upper_case_globals)]
 pub const LocalShell: LocalShell = LocalShell {
     profile: None,
     tmpdir: None,
+    extra_env: None,
 };
 
 impl LocalShell {
@@ -485,6 +487,7 @@ impl LocalShell {
         Self {
             profile: None,
             tmpdir: None,
+            extra_env: None,
         }
     }
 
@@ -493,12 +496,23 @@ impl LocalShell {
         Self {
             profile: Some(profile.into()),
             tmpdir: None,
+            extra_env: None,
         }
     }
 
     /// Overrides `TMPDIR` for commands executed by this shell when `tmpdir` is `Some`.
     pub fn with_tmpdir(mut self, tmpdir: Option<PathBuf>) -> Self {
         self.tmpdir = tmpdir;
+        self
+    }
+
+    /// Sets additional environment variables for commands executed by this shell after scrubbing.
+    pub fn with_extra_env(mut self, extra_env: Vec<(String, String)>) -> Self {
+        self.extra_env = if extra_env.is_empty() {
+            None
+        } else {
+            Some(extra_env)
+        };
         self
     }
 
@@ -582,6 +596,11 @@ impl LocalShell {
         scrub(&mut cmd);
         if let Some(ref tmpdir) = self.tmpdir {
             cmd.env("TMPDIR", tmpdir);
+        }
+        if let Some(ref extra_env) = self.extra_env {
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
         }
         Ok(cmd)
     }
@@ -742,11 +761,13 @@ pub enum Launcher {
         root: PathBuf,
         profile: Option<Profile>,
         tmpdir: Option<PathBuf>,
+        extra_env: Vec<(String, String)>,
     },
     /// `bash -l` inside a running container, starting in `workdir`.
     Container {
         container_id: String,
         workdir: PathBuf,
+        extra_env: Vec<(String, String)>,
     },
 }
 
@@ -757,6 +778,7 @@ impl Launcher {
                 root,
                 profile,
                 tmpdir,
+                extra_env,
             } => {
                 let mut c = match profile {
                     Some(Profile::Seatbelt(p)) => {
@@ -838,16 +860,23 @@ impl Launcher {
                 if model_shell {
                     c.env(MODEL_SHELL_ENV, "1");
                 }
+                for (k, v) in extra_env {
+                    c.env(k, v);
+                }
                 Ok(c)
             }
             Launcher::Container {
                 container_id,
                 workdir,
+                extra_env,
             } => {
                 let mut c = Command::new("docker");
                 c.args(["exec", "-i"]);
                 if model_shell {
                     c.args(["-e", "BLYTE_MODEL_SHELL=1"]);
+                }
+                for (k, v) in extra_env {
+                    c.args(["-e", &format!("{k}={v}")]);
                 }
                 c.arg("-w")
                     .arg(workdir)
@@ -860,17 +889,25 @@ impl Launcher {
 
     fn with_profile(&self, profile: Profile) -> Self {
         match self {
-            Launcher::Local { root, tmpdir, .. } => Launcher::Local {
+            Launcher::Local {
+                root,
+                tmpdir,
+                extra_env,
+                ..
+            } => Launcher::Local {
                 root: root.clone(),
                 profile: Some(profile),
                 tmpdir: tmpdir.clone(),
+                extra_env: extra_env.clone(),
             },
             Launcher::Container {
                 container_id,
                 workdir,
+                extra_env,
             } => Launcher::Container {
                 container_id: container_id.clone(),
                 workdir: workdir.clone(),
+                extra_env: extra_env.clone(),
             },
         }
     }
@@ -880,14 +917,26 @@ impl Launcher {
     fn fallback(&self) -> Box<dyn Shell> {
         match self {
             Launcher::Local {
-                profile, tmpdir, ..
+                profile,
+                tmpdir,
+                extra_env,
+                ..
             } => match profile {
-                Some(p) => Box::new(LocalShell::sandboxed(p.clone()).with_tmpdir(tmpdir.clone())),
-                None => Box::new(LocalShell::new().with_tmpdir(tmpdir.clone())),
+                Some(p) => Box::new(
+                    LocalShell::sandboxed(p.clone())
+                        .with_tmpdir(tmpdir.clone())
+                        .with_extra_env(extra_env.clone()),
+                ),
+                None => Box::new(
+                    LocalShell::new()
+                        .with_tmpdir(tmpdir.clone())
+                        .with_extra_env(extra_env.clone()),
+                ),
             },
             Launcher::Container {
                 container_id,
                 workdir,
+                ..
             } => Box::new(ContainerShell {
                 container_id: container_id.clone(),
                 workdir: workdir.clone(),
@@ -1227,11 +1276,23 @@ impl PersistentShell {
         self
     }
 
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        let pair = (key.into(), value.into());
+        match &mut self.launcher {
+            Launcher::Local { extra_env, .. } | Launcher::Container { extra_env, .. } => {
+                extra_env.push(pair);
+            }
+        }
+        self.fallback = self.launcher.fallback();
+        self
+    }
+
     pub fn local(root: PathBuf) -> Self {
         Self::new(Launcher::Local {
             root,
             profile: None,
             tmpdir: None,
+            extra_env: Vec::new(),
         })
     }
 
@@ -1240,6 +1301,7 @@ impl PersistentShell {
             root,
             profile: Some(profile.into()),
             tmpdir: None,
+            extra_env: Vec::new(),
         })
     }
 
@@ -1247,6 +1309,7 @@ impl PersistentShell {
         Self::new(Launcher::Container {
             container_id,
             workdir,
+            extra_env: Vec::new(),
         })
     }
 

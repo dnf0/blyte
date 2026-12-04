@@ -84,9 +84,13 @@ title_check() {
 
 step "pull request title" title_check
 step "dependency licences" cargo deny check licenses
-step "format" cargo fmt --all --check
-step "lint" cargo clippy --all-targets -- -D warnings
-step "tests" python3 scripts/test-parallel.py -- --workspace --all-targets
+if [ "${BLYTE_LAND_TREE_VERIFIED:-0}" = "1" ]; then
+    echo "land: skipping format, lint, and tests (tree already verified)"
+else
+    step "format" cargo fmt --all --check
+    step "lint" cargo clippy --all-targets -- -D warnings
+    step "tests" python3 scripts/test-parallel.py -- --workspace --all-targets
+fi
 step "API docs" cargo doc --no-deps --workspace
 # The site is built outside the checkout so the build leaves nothing behind.
 site_dir="$(mktemp -d)"

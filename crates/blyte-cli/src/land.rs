@@ -34,6 +34,236 @@ pub struct CheckReport {
 }
 
 pub const CHECK_OUTPUT_TAIL_BYTES: usize = 4000;
+pub const LAND_TREE_VERIFIED_ENV: &str = "BLYTE_LAND_TREE_VERIFIED";
+pub const WORKSPACE_PASSED_KEY: &str = "workspace";
+
+fn gate_command_segments(gate: &str) -> Vec<Vec<&str>> {
+    let mut segments = Vec::new();
+    for line in gate.lines() {
+        for and_part in line.split("&&") {
+            for part in and_part.split(';') {
+                let mut tokens = part.split_whitespace().peekable();
+                while let Some(tok) = tokens.peek() {
+                    if let Some((name, _)) = tok.split_once('=') {
+                        if !name.is_empty()
+                            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        {
+                            tokens.next();
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                let cmd: Vec<&str> = tokens.collect();
+                if !cmd.is_empty() {
+                    segments.push(cmd);
+                }
+            }
+        }
+    }
+    segments
+}
+
+fn gate_has_fmt_check(gate: &str) -> bool {
+    gate_command_segments(gate).into_iter().any(|tokens| {
+        tokens.first() == Some(&"cargo")
+            && tokens.get(1) == Some(&"fmt")
+            && tokens.contains(&"--all")
+            && tokens.contains(&"--check")
+    })
+}
+
+fn gate_has_clippy_all_targets(gate: &str) -> bool {
+    gate_command_segments(gate).into_iter().any(|tokens| {
+        if tokens.first() != Some(&"cargo")
+            || tokens.get(1) != Some(&"clippy")
+            || !tokens.contains(&"--all-targets")
+        {
+            return false;
+        }
+        let Some(sep) = tokens.iter().position(|t| *t == "--") else {
+            return false;
+        };
+        let cargo_args = &tokens[..sep];
+        if cargo_args.iter().any(|t| {
+            *t == "-p"
+                || *t == "--package"
+                || t.starts_with("--package=")
+                || (t.starts_with("-p") && t.len() > 2)
+        }) {
+            return false;
+        }
+        let lint_args = &tokens[sep + 1..];
+        lint_args.contains(&"-Dwarnings") || lint_args.windows(2).any(|w| w == ["-D", "warnings"])
+    })
+}
+
+fn gate_has_workspace_tests(gate: &str) -> bool {
+    gate_command_segments(gate).into_iter().any(|tokens| {
+        if tokens.contains(&"--no-run")
+            || tokens.contains(&"-p")
+            || tokens.contains(&"--package")
+            || tokens.contains(&"--list")
+        {
+            return false;
+        }
+        let is_cargo_test = tokens.first() == Some(&"cargo")
+            && tokens.get(1) == Some(&"test")
+            && !tokens.contains(&"--doc")
+            && !tokens.contains(&"--lib")
+            && !tokens.contains(&"--bins")
+            && !tokens.contains(&"--tests")
+            && !tokens.contains(&"--examples")
+            && !tokens.contains(&"--benches");
+        let is_test_parallel = match (tokens.first().copied(), tokens.get(1).copied()) {
+            (Some(first), _) if first.ends_with("scripts/test-parallel.py") => true,
+            (Some("python" | "python3"), Some(second))
+                if second.ends_with("scripts/test-parallel.py") =>
+            {
+                true
+            }
+            _ => false,
+        };
+        (is_cargo_test || is_test_parallel)
+            && tokens.contains(&"--workspace")
+            && tokens.contains(&"--all-targets")
+    })
+}
+
+pub fn gate_covers_fmt_and_clippy(gate: &str) -> bool {
+    gate_has_fmt_check(gate) && gate_has_clippy_all_targets(gate)
+}
+
+pub fn gate_covers_workspace(gate: &str) -> bool {
+    gate_covers_fmt_and_clippy(gate) && gate_has_workspace_tests(gate)
+}
+
+pub fn tree_verified_for_land(root: &Path, commit: &str) -> bool {
+    let Ok(tree) = crate::passed_trees::tree_of(root, commit) else {
+        return false;
+    };
+    let Ok(Some((cfg, _))) = crate::config::load_with_fallback(root) else {
+        return false;
+    };
+    let Some(gate) = cfg.dispatch.gate.as_deref() else {
+        return false;
+    };
+    if gate.trim().is_empty() || !gate_covers_fmt_and_clippy(gate) {
+        return false;
+    }
+    let gate_key = crate::passed_trees::check_key(gate, &cfg.dispatch.env);
+    let now = crate::passed_trees::now_secs();
+    if !matches!(
+        crate::passed_trees::has_passed(root, &tree, &gate_key, now),
+        Ok(true)
+    ) {
+        return false;
+    }
+    gate_has_workspace_tests(gate)
+        || matches!(
+            crate::passed_trees::has_passed(root, &tree, WORKSPACE_PASSED_KEY, now),
+            Ok(true)
+        )
+}
+
+pub fn resolve_main_checkout(root: &Path) -> Result<PathBuf, String> {
+    let out = Command::new("git")
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+        ])
+        .current_dir(root)
+        .output()
+        .map_err(|e| {
+            format!(
+                "cannot resolve main checkout for {}: git rev-parse failed: {e}",
+                root.display()
+            )
+        })?;
+    if !out.status.success() {
+        let detail = output_detail(&out);
+        return Err(format!(
+            "cannot resolve main checkout for {}: git rev-parse failed: {detail}",
+            root.display()
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines();
+    let (Some(git_dir), Some(common_dir)) = (lines.next(), lines.next()) else {
+        return Err(format!(
+            "cannot resolve main checkout for {}: git rev-parse returned incomplete paths",
+            root.display()
+        ));
+    };
+    let git_dir_path = PathBuf::from(git_dir.trim());
+    let common_dir_path = PathBuf::from(common_dir.trim());
+    let git_dir_canon = git_dir_path.canonicalize().map_err(|e| {
+        format!(
+            "cannot resolve main checkout for {}: cannot canonicalize git dir {}: {e}",
+            root.display(),
+            git_dir_path.display()
+        )
+    })?;
+    let common_dir_canon = common_dir_path.canonicalize().map_err(|e| {
+        format!(
+            "cannot resolve main checkout for {}: cannot canonicalize git common dir {}: {e}",
+            root.display(),
+            common_dir_path.display()
+        )
+    })?;
+    if git_dir_canon == common_dir_canon {
+        return root.canonicalize().map_err(|e| {
+            format!(
+                "cannot resolve main checkout for {}: cannot canonicalize {}: {e}",
+                root.display(),
+                root.display()
+            )
+        });
+    }
+    let main = crate::config::main_checkout(root).ok_or_else(|| {
+        format!(
+            "cannot resolve main checkout for {}: git common dir {} has no main checkout",
+            root.display(),
+            common_dir_canon.display()
+        )
+    })?;
+    main.canonicalize().map_err(|e| {
+        format!(
+            "cannot resolve main checkout for {}: cannot canonicalize {}: {e}",
+            root.display(),
+            main.display()
+        )
+    })
+}
+
+pub fn record_land_passed(root: &Path, rev: &str) -> Result<(), String> {
+    let tree = crate::passed_trees::tree_of(root, rev)?;
+    let main_checkout = resolve_main_checkout(root)?;
+    let dot_git = main_checkout.join(".git");
+    let common_dir = dot_git.is_dir().then_some(dot_git.as_path());
+    crate::passed_trees::record_passed_in_main(
+        &main_checkout,
+        common_dir,
+        &tree,
+        WORKSPACE_PASSED_KEY,
+    )?;
+    if let Some((cfg, _)) = crate::config::load_with_fallback(root)? {
+        if let Some(gate) = cfg.dispatch.gate.as_deref() {
+            if !gate.trim().is_empty() {
+                let gate_key = crate::passed_trees::check_key(gate, &cfg.dispatch.env);
+                crate::passed_trees::record_passed_in_main(
+                    &main_checkout,
+                    common_dir,
+                    &tree,
+                    &gate_key,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
 
 const PR_VIEW_JSON_FIELDS: &str =
     "number,state,isDraft,title,headRefName,headRefOid,baseRefName,mergeable";
@@ -294,7 +524,15 @@ pub fn run_land_check(
 
     let expanded = expand_check_command(command, number);
     let output_log = land_check_log_path(root, number);
-    let check_res = execute_check(&wt_path, &expanded, output_log);
+    let tree_verified = tree_verified_for_land(root, commit);
+    let check_res = execute_check(&wt_path, &expanded, output_log, tree_verified);
+    let check_res = match check_res {
+        Ok(report) if report.passed => match record_land_passed(root, commit) {
+            Ok(()) => Ok(report),
+            Err(err) => Err(err),
+        },
+        other => other,
+    };
     if ephemeral {
         let remove_res = remove_land_worktree(root, &wt_rel, &wt_path);
         match (check_res, remove_res) {
@@ -313,13 +551,16 @@ fn execute_check(
     wt_path: &Path,
     expanded: &str,
     output_log: PathBuf,
+    tree_verified: bool,
 ) -> Result<CheckReport, String> {
     blyte_agent::gate_slots::enable();
     let _slot_guard = if blyte_agent::gate_slots::nested() {
         None
     } else {
+        let max_slots = blyte_agent::gate_slots::try_slots()
+            .map_err(|e| format!("could not acquire a gate slot for the land check: {e}"))?;
         let (guard, _waited) = blyte_agent::gate_slots::acquire(
-            blyte_agent::gate_slots::slots(),
+            max_slots,
             &blyte_agent::gate_slots::slot_dir(),
             std::time::Duration::from_millis(200),
         )
@@ -342,6 +583,11 @@ fn execute_check(
         .stderr(Stdio::from(writer_err));
     blyte_agent::shell::scrub_harness(&mut command);
     command.env(blyte_agent::gate_slots::IN_GATE_ENV, "1");
+    if tree_verified {
+        command.env(LAND_TREE_VERIFIED_ENV, "1");
+    } else {
+        command.env_remove(LAND_TREE_VERIFIED_ENV);
+    }
     let mut child = command
         .spawn()
         .map_err(|e| format!("could not run the land check: {e}"))?;
@@ -480,6 +726,7 @@ pub fn update_default_branch(root: &Path, base: &str) -> Result<String, String> 
         let detail = output_detail(&merge);
         return Err(format!("git merge --ff-only {remote_ref} failed: {detail}"));
     }
+    record_land_passed(root, "HEAD")?;
     Ok(format!(
         "fetched origin/{base} and fast-forwarded {base} in {}",
         root.display()
