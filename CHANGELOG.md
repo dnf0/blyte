@@ -1,3 +1,9 @@
+## v0.97.5 (2026-12-04)
+
+### Perf
+
+- **tests**: consolidate blyte-cli integration tests into grouped crates (#561)
+
 ## v0.97.4 (2026-12-04)
 
 ### Fix
