@@ -4,7 +4,9 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use blyte_agent::sandbox::{default_allowed, default_sandbox_net, sccache_sandbox_paths, Profile};
+#[cfg(target_os = "macos")]
+use blyte_agent::sandbox::Profile;
+use blyte_agent::sandbox::{default_allowed, default_sandbox_net, sccache_sandbox_paths};
 use blyte_agent::shell::{nice_command, LocalShell, Shell, BACKGROUND_NICE_PRIORITY};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
