@@ -426,7 +426,7 @@ fn is_pass_continue_or_return(s: &str) -> bool {
 
 fn matches_py_get_default(content: &str) -> bool {
     let bytes = content.as_bytes();
-    for i in 0..bytes.len() {
+    for (i, _) in content.char_indices() {
         let rest = &content[i..];
         let args_start = if let Some(after) = rest.strip_prefix(".get(") {
             Some(after)
@@ -516,7 +516,7 @@ fn matches_js_or_literal(content: &str) -> bool {
 
 fn matches_js_empty_catch(content: &str) -> bool {
     let bytes = content.as_bytes();
-    for i in 0..bytes.len() {
+    for (i, _) in content.char_indices() {
         let Some(after_catch) = content[i..].strip_prefix("catch") else {
             continue;
         };
@@ -605,5 +605,13 @@ mod tests {
         assert!(!flags[0].contains("unknown error"), "flag={}", flags[0]);
         assert!(!flags[0].contains('?'), "flag={}", flags[0]);
         assert!(flags[0].contains("test-model"), "flag={}", flags[0]);
+    }
+
+    #[test]
+    fn js_and_py_fallback_matchers_handle_multibyte_utf8_without_panicking() {
+        assert!(!matches_js_empty_catch("const label = 'Busy — wait';"));
+        assert!(matches_js_empty_catch("try { f('—'); } catch (e) {}"));
+        assert!(!matches_py_get_default("label = 'Busy — wait'"));
+        assert!(matches_py_get_default("x = d.get('—', 'default')"));
     }
 }
