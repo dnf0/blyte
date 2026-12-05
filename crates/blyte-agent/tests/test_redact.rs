@@ -1051,3 +1051,470 @@ fn runner_redacts_unknown_secret_patterns_in_outgoing_requests_without_known_sec
     );
     assert!(!tool_res.contains(&unknown_aws));
 }
+
+fn test_b64(input: &[u8], url_safe: bool, pad: bool) -> String {
+    let table: &[u8; 64] = if url_safe {
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    } else {
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    };
+    let mut out = String::new();
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(table[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(table[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(table[((triple >> 6) & 0x3F) as usize] as char);
+        } else if pad {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(table[(triple & 0x3F) as usize] as char);
+        } else if pad {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn test_hex(input: &[u8], upper: bool) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for &b in input {
+        if upper {
+            out.push_str(&format!("{b:02X}"));
+        } else {
+            out.push_str(&format!("{b:02x}"));
+        }
+    }
+    out
+}
+
+#[test]
+fn redacts_known_secret_base64_base64url_and_hex_encodings() {
+    let secret = "sec>>??secret1";
+    let redactor = Redactor::from_pairs(vec![
+        ("TEST_SECRET".into(), secret.into()),
+        ("SHORT_VAL".into(), "1234567".into()),
+    ]);
+
+    let std_padded = test_b64(secret.as_bytes(), false, true);
+    let std_unpadded = test_b64(secret.as_bytes(), false, false);
+    let url_padded = test_b64(secret.as_bytes(), true, true);
+    let url_unpadded = test_b64(secret.as_bytes(), true, false);
+    let hex_lower = test_hex(secret.as_bytes(), false);
+    let hex_upper = test_hex(secret.as_bytes(), true);
+    let with_nl_b64 = test_b64(format!("{secret}\n").as_bytes(), false, true);
+
+    assert!(std_padded.contains('+') || std_padded.contains('/'));
+    assert!(std_padded.ends_with('='));
+    assert!(url_padded.contains('-') || url_padded.contains('_'));
+    assert_ne!(std_padded, url_padded);
+    assert_ne!(std_padded, std_unpadded);
+    assert_ne!(hex_lower, hex_upper);
+
+    for encoded in [
+        &std_padded,
+        &std_unpadded,
+        &url_padded,
+        &url_unpadded,
+        &hex_lower,
+        &hex_upper,
+        &with_nl_b64,
+    ] {
+        let input = format!("payload={encoded} ok");
+        let out = redactor.apply(&input);
+        assert_eq!(
+            out, "payload=[redacted TEST_SECRET] ok",
+            "failed for {encoded}"
+        );
+        assert!(!out.contains(encoded));
+    }
+
+    let short_b64 = test_b64(b"1234567", false, true);
+    assert_eq!(redactor.apply(&short_b64), short_b64);
+}
+
+#[test]
+fn redacts_unknown_encoded_high_confidence_secrets() {
+    let redactor = Redactor::from_pairs(vec![]);
+
+    let unknown_ant = ["sk", "ant", "api03", "abcdefghijklmnopqrstuvwxyz012345"].join("-");
+    let unknown_slack = ["xoxp", "123456789012", "123456789012", "abcdef987654"].join("-");
+    let unknown_gh = ["ghp", "1234567890abcdef1234567890abcdef1234"].join("_");
+    let unknown_aws = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+    let unknown_google = ["AIza", "SyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe"].concat();
+    let unknown_pem = [
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "MIIEpAIBAAKCAQEA1234567890",
+        "-----END RSA PRIVATE KEY-----",
+    ]
+    .join("\n");
+
+    let ant_b64 = test_b64(unknown_ant.as_bytes(), false, true);
+    let ant_b64_unpadded = test_b64(unknown_ant.as_bytes(), false, false);
+    let ant_hex_lower = test_hex(unknown_ant.as_bytes(), false);
+    let ant_hex_upper = test_hex(unknown_ant.as_bytes(), true);
+    let slack_b64 = test_b64(unknown_slack.as_bytes(), false, true);
+    let slack_hex = test_hex(unknown_slack.as_bytes(), false);
+    let gh_b64 = test_b64(unknown_gh.as_bytes(), false, true);
+    let aws_b64 = test_b64(unknown_aws.as_bytes(), false, true);
+    let google_b64 = test_b64(unknown_google.as_bytes(), false, true);
+    let pem_b64 = test_b64(unknown_pem.as_bytes(), false, true);
+    let url_safe_secret = format!("q=?>>{unknown_ant}");
+    let url_safe_b64 = test_b64(url_safe_secret.as_bytes(), true, false);
+    assert!(url_safe_b64.contains('-') || url_safe_b64.contains('_'));
+
+    for encoded in [
+        &ant_b64,
+        &ant_b64_unpadded,
+        &ant_hex_lower,
+        &ant_hex_upper,
+        &slack_b64,
+        &slack_hex,
+        &gh_b64,
+        &aws_b64,
+        &google_b64,
+        &pem_b64,
+        &url_safe_b64,
+    ] {
+        let input = format!("blob={encoded};");
+        let out = redactor.apply(&input);
+        assert_eq!(
+            out, "blob=[redacted encoded secret];",
+            "failed for {encoded}"
+        );
+        assert!(!out.contains(encoded));
+    }
+
+    let hex_with_0x = format!("0x{ant_hex_lower}");
+    assert_eq!(redactor.apply(&hex_with_0x), "[redacted encoded secret]");
+
+    let split_b64 = format!("{}\n{}", &ant_b64[..28], &ant_b64[28..]);
+    assert_eq!(
+        redactor.apply(&format!("header\n{split_b64}\ndone")),
+        "header\n[redacted encoded secret]\ndone"
+    );
+
+    let split_hex = format!("{}\\\n  {}", &slack_hex[..30], &slack_hex[30..]);
+    assert_eq!(
+        redactor.apply(&format!("HEX={split_hex}\nnext")),
+        "HEX=[redacted encoded secret]\nnext"
+    );
+
+    let normal_b64 = test_b64(
+        b"hello world, this is ordinary non-secret data!",
+        false,
+        true,
+    );
+    let normal_json_b64 = test_b64(br#"{"user":"alice","role":"viewer"}"#, false, true);
+    assert_eq!(redactor.apply(&normal_b64), normal_b64);
+    assert_eq!(redactor.apply(&normal_json_b64), normal_json_b64);
+}
+
+#[test]
+fn redacts_line_split_known_and_unknown_secrets() {
+    let known = "my_super_secret_token_987654";
+    let redactor = Redactor::from_pairs(vec![("MY_TOKEN".into(), known.into())]);
+
+    let known_nl = format!("val={}\n{}", &known[..12], &known[12..]);
+    assert_eq!(redactor.apply(&known_nl), "val=[redacted MY_TOKEN]");
+
+    let known_crlf_indent = format!("val={}\r\n    {}", &known[..10], &known[10..]);
+    assert_eq!(
+        redactor.apply(&known_crlf_indent),
+        "val=[redacted MY_TOKEN]"
+    );
+
+    let known_bs = format!("val={}\\\n  {}", &known[..14], &known[14..]);
+    assert_eq!(redactor.apply(&known_bs), "val=[redacted MY_TOKEN]");
+
+    let known_b64 = test_b64(known.as_bytes(), false, true);
+    let known_b64_split = format!("{}\n  {}", &known_b64[..16], &known_b64[16..]);
+    assert_eq!(redactor.apply(&known_b64_split), "[redacted MY_TOKEN]");
+
+    let empty_redactor = Redactor::from_pairs(vec![]);
+
+    let split_sk_early = "Here is the key\nsk-ant-api03-abc\n  defghijklmnopqrstuvwxyz012345\ndone";
+    assert_eq!(
+        empty_redactor.apply(split_sk_early),
+        "Here is the key\n[redacted api key]\ndone"
+    );
+
+    let split_sk_late = "sk-ant-api03-1234567890abcdef1234\n567890abcdef12345678\ndone";
+    assert_eq!(
+        empty_redactor.apply(split_sk_late),
+        "[redacted api key]\ndone"
+    );
+
+    let split_sk_bs = "token=sk-ant-api03-1234567890\\\n  abcdefghij1234567890\nstatus=ok";
+    assert_eq!(
+        empty_redactor.apply(split_sk_bs),
+        "token=[redacted api key]\nstatus=ok"
+    );
+
+    let split_xoxp = "xoxp-123456789012\r\n  -123456789012-abcdef\nnext_key=value";
+    assert_eq!(
+        empty_redactor.apply(split_xoxp),
+        "[redacted api key]\nnext_key=value"
+    );
+
+    let split_ghp = "ghp_1234567890abcd\n  ef1234567890abcdef1234\nother=1";
+    assert_eq!(
+        empty_redactor.apply(split_ghp),
+        "[redacted github token]\nother=1"
+    );
+
+    let split_aws = "AKIAIOSFOD\nNN7EXAMPLE\nHELLO";
+    assert_eq!(empty_redactor.apply(split_aws), "[redacted aws key]\nHELLO");
+
+    let split_aiza = "AIzaSyDaGmWKa4JsXZ\\\n  -HjGw7ISLn_3namBGewQe";
+    assert_eq!(empty_redactor.apply(split_aiza), "[redacted api key]");
+
+    let non_secret_disk = "disk-\n0123456789abcdefghij";
+    assert_eq!(empty_redactor.apply(non_secret_disk), non_secret_disk);
+}
+
+#[test]
+fn redacts_opaque_high_entropy_tokens_in_secret_assignment_contexts() {
+    let redactor = Redactor::from_pairs(vec![]);
+    let opaque1 = "aB9xK2mP7qR4vW8zL3nT6yC1dF5hJ0";
+    let opaque2 = "mK9pL2vN8xQ4rT7wY1zB5cD3fG6hJ0";
+    let opaque_hex = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b";
+    let opaque_pw = "Tr0ub4dor&3!xK9#mP2@qW7z";
+
+    let cases = [
+        (
+            format!("API_SECRET={opaque1}"),
+            "API_SECRET=[redacted secret]".to_string(),
+        ),
+        (
+            format!(r#"{{"client_secret": "{opaque2}"}}"#),
+            r#"{"client_secret": "[redacted secret]"}"#.to_string(),
+        ),
+        (
+            format!(r#"api_key = "{opaque1}""#),
+            r#"api_key = "[redacted secret]""#.to_string(),
+        ),
+        (
+            format!("ACCESS_TOKEN: {opaque1}"),
+            "ACCESS_TOKEN: [redacted secret]".to_string(),
+        ),
+        (
+            format!("AUTH_TOKEN='{opaque_hex}'"),
+            "AUTH_TOKEN='[redacted secret]'".to_string(),
+        ),
+        (
+            format!("REFRESH_TOKEN={opaque1}"),
+            "REFRESH_TOKEN=[redacted secret]".to_string(),
+        ),
+        (
+            format!("PRIVATE_KEY={opaque2}"),
+            "PRIVATE_KEY=[redacted secret]".to_string(),
+        ),
+        (
+            format!("SECRET_KEY={opaque1}"),
+            "SECRET_KEY=[redacted secret]".to_string(),
+        ),
+        (
+            format!(r#"DB_PASSWORD="{opaque_pw}""#),
+            r#"DB_PASSWORD="[redacted secret]""#.to_string(),
+        ),
+        (
+            format!("BEARER_TOKEN={opaque1}"),
+            "BEARER_TOKEN=[redacted secret]".to_string(),
+        ),
+        (
+            format!(r#"const clientSecret = "{opaque2}";"#),
+            r#"const clientSecret = "[redacted secret]";"#.to_string(),
+        ),
+        (
+            format!("x-api-key: {opaque1}"),
+            "x-api-key: [redacted secret]".to_string(),
+        ),
+        (
+            format!(r#"let s = "API_SECRET={opaque1}";"#),
+            r#"let s = "API_SECRET=[redacted secret]";"#.to_string(),
+        ),
+        (
+            format!("Authorization: Bearer {opaque1}"),
+            "Authorization: Bearer [redacted bearer token]".to_string(),
+        ),
+        (
+            format!("Proxy-Authorization: Bearer {opaque2}"),
+            "Proxy-Authorization: Bearer [redacted bearer token]".to_string(),
+        ),
+    ];
+
+    for (input, expected) in cases {
+        let out = redactor.apply(&input);
+        assert_eq!(out, expected, "input: {input}");
+        assert_eq!(redactor.apply(&out), out, "not idempotent for: {input}");
+    }
+
+    let req = Request {
+        system: String::new(),
+        messages: vec![Message::ToolCall {
+            id: "c1".into(),
+            name: "configure".into(),
+            arguments: json!({
+                "client_secret": opaque1,
+                "normal_field": opaque2,
+                "api_key": "your_api_key_here_123456"
+            }),
+            signature: None,
+        }],
+        tools: vec![],
+        max_output_tokens: None,
+        timeout: None,
+    };
+    let redacted_req = redactor.redact_request(&req);
+    let Message::ToolCall { arguments, .. } = &redacted_req.messages[0] else {
+        panic!("expected ToolCall");
+    };
+    assert_eq!(arguments["client_secret"], "[redacted secret]");
+    assert_eq!(arguments["normal_field"], opaque2);
+    assert_eq!(arguments["api_key"], "your_api_key_here_123456");
+}
+
+#[test]
+fn does_not_redact_normal_code_hashes_uuids_paths_base64_or_placeholders() {
+    let redactor = Redactor::from_pairs(vec![]);
+
+    let rust_code = r#"
+pub struct AuthConfig {
+    api_key: EncryptedSecretProviderValue,
+    client_secret: MyCustomSecretStringType,
+}
+fn load() {
+    let api_key = get_v2_api_key_from_env;
+    let access_token = loadOAuth2ClientSecretValue;
+    let password = config.get_database_password_v2();
+    let api_key_path = "/etc/secrets/api_key_prod_v2.txt";
+    if api_key == "aB9xK2mP7qR4vW8zL3nT6yC1dF5hJ0" {
+        return;
+    }
+}
+"#;
+    assert_eq!(redactor.apply(rust_code), rust_code);
+
+    let ts_and_py_code = r#"
+const apiKey = process.env.MY_PRODUCTION_API_KEY;
+const apiKeyPath = "./certs/production_signing_key_v2.pem";
+const client_secret: RefreshableOAuthClientSecret = fetch_oauth2_client_secret();
+password = os.environ.get("DB_PASSWORD")
+refresh_token = "this_is_a_normal_snake_case_identifier"
+"#;
+    assert_eq!(redactor.apply(ts_and_py_code), ts_and_py_code);
+
+    let non_secrets = [
+        "commit 92b88e77fcceab5a0c36c5f86d3e94dd1290ead0",
+        "COMMIT_SHA=92b88e77fcceab5a0c36c5f86d3e94dd1290ead0",
+        "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+        "550e8400-e29b-41d4-a716-446655440000",
+        "API_KEY=550e8400-e29b-41d4-a716-446655440000",
+        r#"{"client_secret": "550e8400-e29b-41d4-a716-446655440000"}"#,
+        "PRIVATE_KEY=/home/alice/.ssh/id_ed25519_production_2025",
+        "PRIVATE_KEY=./certs/production_signing_key_v2.pem",
+        "AUTH_TOKEN=https://auth.example.com/oauth2/token/1234567890",
+        "API_KEY=true",
+        "API_KEY=false",
+        "API_KEY=${PRODUCTION_API_KEY_VALUE_V2}",
+        "API_KEY=your_api_key_here",
+        "API_KEY=your_api_key_here_12345678",
+        "API_KEY=example_token_1234567890",
+        r#"{"api_secret": "example_token_1234567890"}"#,
+        "API_SECRET=REDACTED",
+        "API_SECRET=REDACTED_SECRET_VALUE_1234",
+        "API_SECRET=EXAMPLE",
+        "API_SECRET=EXAMPLE_SECRET_1234567890",
+        "AUTH_TOKEN=test-token",
+        "AUTH_TOKEN=test-token-1234567890abcdef",
+        "CLIENT_SECRET=dummy_secret",
+        "CLIENT_SECRET=dummy_secret_value_12345678",
+        "PASSWORD=changeme",
+        "PASSWORD=changeme_password_12345678",
+        "Authorization: Bearer your_api_key_here",
+        "Authorization: Bearer example_token_1234567890",
+        "Authorization: Bearer REDACTED",
+        "data=SGVsbG8sIHdvcmxkISBUaGlzIGlzIG9yZGluYXJ5IGJhc2U2NCBkYXRhLg==",
+    ];
+
+    for sample in non_secrets {
+        assert_eq!(
+            redactor.apply(sample),
+            sample,
+            "false positive on: {sample}"
+        );
+    }
+}
+
+#[test]
+fn streaming_redactor_handles_encoded_line_split_and_assigned_opaque_secrets() {
+    use blyte_agent::redact::StreamingRedactor;
+    let secret = "streamed_secret_value_123456";
+    let redactor = Redactor::from_pairs(vec![("STREAM_KEY".into(), secret.into())]);
+
+    let encoded = test_b64(secret.as_bytes(), false, true);
+    let mut enc_stream = StreamingRedactor::new(&redactor);
+    let (d1, _) = enc_stream
+        .push(&format!("b64={}", &encoded[..10]))
+        .expect("prefix");
+    assert_eq!(d1, "b64=");
+    let (d2, full) = enc_stream
+        .push(&format!("{} end", &encoded[10..]))
+        .expect("rest");
+    assert_eq!(d2, "[redacted STREAM_KEY] end");
+    assert_eq!(full, "b64=[redacted STREAM_KEY] end");
+
+    let mut split_stream = StreamingRedactor::new(&redactor);
+    let (s1, _) = split_stream
+        .push(&format!("val={}\n  ", &secret[..10]))
+        .expect("prefix");
+    assert_eq!(s1, "val=");
+    let (s2, sfull) = split_stream
+        .push(&format!("{} ok", &secret[10..]))
+        .expect("rest");
+    assert_eq!(s2, "[redacted STREAM_KEY] ok");
+    assert_eq!(sfull, "val=[redacted STREAM_KEY] ok");
+
+    let empty = Redactor::from_pairs(vec![]);
+    let opaque = "aB9xK2mP7qR4vW8zL3nT6yC1dF5hJ0";
+    let mut assign_stream = StreamingRedactor::new(&empty);
+    let (a1, _) = assign_stream
+        .push(&format!("API_SECRET={}", &opaque[..12]))
+        .expect("prefix");
+    assert_eq!(a1, "API_SECRET=");
+    let (a2, afull) = assign_stream
+        .push(&format!("{} done", &opaque[12..]))
+        .expect("rest");
+    assert_eq!(a2, "[redacted secret] done");
+    assert_eq!(afull, "API_SECRET=[redacted secret] done");
+
+    let mut proxy_stream = StreamingRedactor::new(&empty);
+    let (p1, _) = proxy_stream
+        .push(&format!("Proxy-Authorization: Bearer {}", &opaque[..5]))
+        .expect("prefix");
+    assert_eq!(p1, "Proxy-Authorization: Bearer ");
+    let (p2, pfull) = proxy_stream
+        .push(&format!("{} ok", &opaque[5..]))
+        .expect("rest");
+    assert_eq!(p2, "[redacted bearer token] ok");
+    assert_eq!(
+        pfull,
+        "Proxy-Authorization: Bearer [redacted bearer token] ok"
+    );
+
+    let mut unknown_split_stream = StreamingRedactor::new(&empty);
+    let (u1, _) = unknown_split_stream
+        .push("key=sk-ant-api03-abc\n  ")
+        .expect("prefix");
+    assert_eq!(u1, "key=");
+    let (u2, ufull) = unknown_split_stream
+        .push("defghijklmnopqrstuvwxyz012345 done")
+        .expect("rest");
+    assert_eq!(u2, "[redacted api key] done");
+    assert_eq!(ufull, "key=[redacted api key] done");
+}

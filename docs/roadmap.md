@@ -6,21 +6,41 @@ is listed in `CHANGELOG.md`.
 
 ## In progress
 
-- **Remaining unknown-secret gaps:** high-confidence secret formats are redacted (`docs/security.md`),
-  while opaque unknown tokens and encoded forms (base64, hex, split across lines) remain outside
-  what static pattern redaction can catch without hurting edits and quote checks.
+- **Unknown-secret encoded, line-split, and opaque redaction:** wrapping up extended redaction for
+  opaque unknown tokens and encoded/split forms (base64, hex, line-split) without hurting edits or
+  quote checks (`docs/security.md`).
 
 ## Next
 
 The goal is a surface that does a whole change alone, on Gemini: plan, dispatch, review, publish
-and land. The full end-to-end loop is now proven on live PRs (#495, #497); next priorities:
+and land. The full end-to-end loop is proven on live PRs (#495, #497); next priorities:
 
-- **Remaining unknown-secret gaps:** strengthen redaction for opaque unknown tokens and encoded
-  forms without hurting edits and quote checks.
+- **Finish unknown-secret encoded/line-split/opaque redaction** and verify zero regressions on edits
+  and quote checks.
+- **Provider auth & multi-provider resilience:** expand proactive health probes and recovery flows
+  across remaining provider backends as new models land.
+- **Surface polish from daily self-hosting:** tighten remaining multi-run review, landing, and
+  long-session ergonomics as friction shows up in real use.
 
 ## Done
 
 Kept for about the last four weeks; older items are in `CHANGELOG.md` and the git history.
+
+- **2026-12-04 to 2026-12-05** Major `v0.95–v0.99` wave across build/test speed, prompts,
+  bookkeeping, and surface chat/review UX:
+  - **~12× faster builds, tests, and landing:** test profile `debug = 0`, LPT parallel test
+    scheduling, `nice +10` + bounded `CARGO_BUILD_JOBS` + repo-local `.wt/sccache`, integration
+    test consolidation from 327 to 109 binaries, and skipping redundant base/land checks.
+  - **Standardized `AGENTS.md` rules and ~65% trimmed prompts** for tighter, lower-latency agent
+    runs.
+  - **Bookkeeping integrity and automatic post-land worktree cleanup:** `Dismiss` and `Archive`
+    controls, automatic cleanup of landed worktrees, and fresh request IDs after land.
+  - **Chat latency and UX overhaul:** disabled unused Gemini `includeThoughts`, background Vertex
+    ADC token refresh, Vertex AI explicit context caching, incremental fold/digest caching,
+    end-to-end live SSE token-by-token streaming, live `Runs` pane, clickable context-window
+    popover with `Reset context` divider, auto-responding `!` bash commands, Review card metadata
+    with instant optimistic clearing, and the surface provider auth health banner
+    (`GET /api/health/provider`).
 
 - **2026-12-02** MCP integrations across CLI and surfaces: user `~/.config/blyte/mcp.json` and
   fingerprinted project `.mcp.json` trust approval, stdio and Streamable HTTP transports, OAuth 2.1
