@@ -532,7 +532,8 @@ struct ReloadTrigger {
     stop: StopTrigger,
 }
 
-fn handle_post_stop(stop_trigger: Option<&StopTrigger>) -> Response {
+fn handle_post_stop(surface: &Surface, stop_trigger: Option<&StopTrigger>) -> Response {
+    surface.session.cancel_active_turn();
     if let Some(trigger) = stop_trigger {
         let trigger = Arc::clone(trigger);
         std::thread::spawn(move || {
@@ -575,7 +576,7 @@ fn handle_post_api_stop(
             "cannot stop while a turn is in progress; pass force to stop anyway",
         );
     }
-    handle_post_stop(stop_trigger)
+    handle_post_stop(surface, stop_trigger)
 }
 
 fn handle_post_reload(surface: &Surface, reload_trigger: Option<&ReloadTrigger>) -> Response {
@@ -620,6 +621,11 @@ fn handle_post_shell(
     if command.trim().is_empty() {
         return json_error(400, "command cannot be blank");
     }
+    let wake_model = match parsed.get("wake_model") {
+        None => true,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(_) => return json_error(400, "field `wake_model` must be a boolean"),
+    };
     if reload_trigger.is_some_and(|t| t.requested.load(Ordering::SeqCst))
         || surface.session.is_reloading()
     {
@@ -628,10 +634,11 @@ fn handle_post_shell(
             "cannot run a shell command while reload is in progress",
         );
     }
-    match surface.session.run_shell(
+    match surface.session.run_shell_with_wake(
         surface.root.clone(),
         command,
         Some(Arc::clone(&surface.mcp)),
+        wake_model,
     ) {
         Ok(result) => match serde_json::to_value(&result) {
             Ok(value) => Response::json(200, &value),
@@ -642,6 +649,41 @@ fn handle_post_shell(
         }
         Err(crate::session::ShellRunError::Conflict(reason)) => json_error(409, reason),
         Err(crate::session::ShellRunError::Failed(reason)) => json_error(500, reason),
+    }
+}
+
+fn context_json(surface: &Surface) -> serde_json::Value {
+    let ctx = surface.session.context_snapshot();
+    let mcp_tool_count = surface.mcp.tool_specs().len();
+    serde_json::json!({
+        "input_tokens": ctx.input_tokens,
+        "context_window": ctx.context_window,
+        "fold_budget": ctx.fold_budget,
+        "message_count": ctx.message_count,
+        "folded_count": ctx.folded_count,
+        "mcp_tool_count": mcp_tool_count,
+        "model": ctx.model,
+        "effort": ctx.effort,
+    })
+}
+
+fn handle_post_clear(surface: &Surface, reload_trigger: Option<&ReloadTrigger>) -> Response {
+    if reload_trigger.is_some_and(|t| t.requested.load(Ordering::SeqCst))
+        || surface.session.is_reloading()
+    {
+        return json_error(409, "cannot clear context while reload is in progress");
+    }
+    match surface.session.clear_context() {
+        Ok(seq) => Response::json(
+            200,
+            &serde_json::json!({
+                "cleared": true,
+                "seq": seq,
+                "context": context_json(surface),
+            }),
+        ),
+        Err(crate::session::ClearContextError::Conflict(reason)) => json_error(409, reason),
+        Err(crate::session::ClearContextError::Failed(reason)) => json_error(500, reason),
     }
 }
 
@@ -684,6 +726,7 @@ fn session_response(surface: &Surface) -> Response {
             "queued": info.queued,
             "last_seq": info.last_seq,
             "state": info.state,
+            "context": context_json(surface),
         }),
     )
 }
@@ -1053,19 +1096,57 @@ fn handle_post_model(surface: &Surface, req: &Request) -> Response {
         Ok(o) => o,
         Err(resp) => return resp,
     };
+    let current_model = surface.session.info().model;
     let model = match obj.get("model") {
-        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return json_error(400, "field model must not be empty");
+            }
+            if trimmed != current_model {
+                if let Err(e) = blyte_provider::resolve_provider(Some(trimmed)) {
+                    return json_error(400, e.to_string());
+                }
+            }
+            Some(trimmed.to_string())
+        }
         Some(_) => return json_error(400, "field model must be a string"),
-        None => return json_error(400, "missing required field: model"),
+        None => None,
     };
-    if model.trim().is_empty() {
-        return json_error(400, "field model must not be empty");
+    let effort = match obj.get("effort") {
+        Some(serde_json::Value::Null) => Some(None),
+        Some(serde_json::Value::String(s)) => Some(Some(s.clone())),
+        Some(_) => return json_error(400, "field effort must be a string or null"),
+        None => None,
+    };
+    if model.is_none() && effort.is_none() {
+        return json_error(400, "missing required field: model");
     }
-    if let Err(e) = blyte_provider::resolve_provider(Some(&model)) {
-        return json_error(400, e.to_string());
+    let target_model = model.as_deref().unwrap_or(&current_model);
+    if let Some(ref eff) = effort {
+        if let Some(level) = eff.as_deref() {
+            if !matches!(level, "low" | "medium" | "high") {
+                return json_error(400, "effort must be low, medium or high");
+            }
+            if !crate::session::model_supports_effort(target_model) {
+                return json_error(
+                    400,
+                    format!("{target_model} does not take an effort setting"),
+                );
+            }
+        }
     }
-    if let Err(e) = surface.session.set_model(&model) {
-        return json_error(400, e);
+    if let Some(ref model) = model {
+        if model != &current_model {
+            if let Err(e) = surface.session.set_model(model) {
+                return json_error(400, e);
+            }
+        }
+    }
+    if let Some(effort) = effort {
+        if let Err(e) = surface.session.set_effort(effort.as_deref()) {
+            return json_error(400, e);
+        }
     }
     session_response(surface)
 }
@@ -2453,7 +2534,7 @@ fn route_inner(
             if req.method != "POST" {
                 return method_not_allowed(req);
             }
-            handle_post_stop(stop_trigger)
+            handle_post_stop(surface, stop_trigger)
         }
         "/api/stop" => {
             if req.method != "POST" {
@@ -2467,11 +2548,17 @@ fn route_inner(
             }
             handle_post_reload(surface, reload_trigger)
         }
-        "/api/shell" => {
+        "/api/shell" | "/api/session/shell" => {
             if req.method != "POST" {
                 return method_not_allowed(req);
             }
             handle_post_shell(surface, req, reload_trigger)
+        }
+        "/api/session/clear" => {
+            if req.method != "POST" {
+                return method_not_allowed(req);
+            }
+            handle_post_clear(surface, reload_trigger)
         }
         "/api/session/open-codes" => {
             if req.method != "POST" {
@@ -3569,6 +3656,19 @@ where
             }
         }
     };
+    if is_resume {
+        let entries_path = surface_record_dir.join("entries.jsonl");
+        if entries_path.exists()
+            && crate::session::has_unconsumed_context_reset_in_file(&entries_path).unwrap_or(false)
+        {
+            loaded_conversation = None;
+            if let Err(e) = conversation_store.rewrite(Some(&model), None, &[]) {
+                let _ = writeln!(err, "blyte: {e}");
+                let _ = err.flush();
+                return 1;
+            }
+        }
+    }
     let (resume_memory, needs_digest_rewrite) = match loaded_conversation.as_mut() {
         Some(loaded) if !loaded.messages.is_empty() => {
             if crate::conversation_store::digest_for_provider_in_memory(loaded, &model) {

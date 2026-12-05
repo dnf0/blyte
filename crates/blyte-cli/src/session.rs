@@ -168,6 +168,7 @@ pub enum EntryBody {
         truncated: bool,
         timed_out: bool,
     },
+    ContextReset,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -277,6 +278,7 @@ enum EntryBodyWire {
         #[serde(default)]
         timed_out: bool,
     },
+    ContextReset,
 }
 
 impl From<EntryBody> for EntryBodyWire {
@@ -438,6 +440,7 @@ impl From<EntryBody> for EntryBodyWire {
                 truncated,
                 timed_out,
             },
+            EntryBody::ContextReset => EntryBodyWire::ContextReset,
         }
     }
 }
@@ -610,6 +613,7 @@ impl TryFrom<EntryBodyWire> for EntryBody {
                 truncated,
                 timed_out,
             },
+            EntryBodyWire::ContextReset => EntryBody::ContextReset,
         };
         Ok(body)
     }
@@ -819,6 +823,40 @@ pub struct QueuedAttachment {
     pub path: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ContextStats {
+    pub fold_budget: usize,
+    pub message_count: usize,
+    pub folded_count: usize,
+}
+
+impl Default for ContextStats {
+    fn default() -> Self {
+        Self {
+            fold_budget: 100_000,
+            message_count: 0,
+            folded_count: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionContextSnapshot {
+    pub input_tokens: u64,
+    pub context_window: u64,
+    pub fold_budget: usize,
+    pub message_count: usize,
+    pub folded_count: usize,
+    pub model: String,
+    pub effort: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClearContextError {
+    Conflict(String),
+    Failed(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SessionInfo {
     pub model: String,
@@ -882,6 +920,14 @@ pub trait PromptRunner: Send + 'static {
     fn set_cancel_flag(&mut self, _cancel: Arc<std::sync::atomic::AtomicBool>) {}
 
     fn record_shell_command(&mut self, _record: &ShellCommandRecord<'_>) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn context_stats(&self) -> ContextStats {
+        ContextStats::default()
+    }
+
+    fn clear_context(&mut self) -> Result<(), String> {
         Ok(())
     }
 }
@@ -1117,6 +1163,45 @@ impl PromptRunner for AgentRunner {
         }
         Ok(())
     }
+
+    fn context_stats(&self) -> ContextStats {
+        let fold_budget = self.repl.fold_budget.unwrap_or(100_000);
+        let conversation = self
+            .repl
+            .state
+            .runtime
+            .conversation
+            .as_deref()
+            .unwrap_or(&[]);
+        let message_count = conversation.len();
+        let folded_count = if self.repl.context_strategy == "folded" && !conversation.is_empty() {
+            use blyte_agent::context::ContextStrategy;
+            let strategy = blyte_agent::context::Folded {
+                budget_tokens: fold_budget,
+            };
+            strategy.folds(conversation).len()
+        } else {
+            0
+        };
+        ContextStats {
+            fold_budget,
+            message_count,
+            folded_count,
+        }
+    }
+
+    fn clear_context(&mut self) -> Result<(), String> {
+        if let Some(conv) = self.repl.state.runtime.conversation.as_mut() {
+            conv.clear();
+        }
+        self.repl.state.runtime.conversation_goal = None;
+        self.repl.state.runtime.redaction_watermark = Default::default();
+        self.repl.state.runtime.pending_user_parts.clear();
+        if let Some(ref mut store) = self.conversation_store {
+            store.rewrite(Some(&self.repl.model), None, &[])?;
+        }
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1155,6 +1240,156 @@ pub fn build_redacted_shell_context(
     Ok(redacted)
 }
 
+fn redact_shell_strings(
+    root: &Path,
+    command: &str,
+    output: &str,
+    surface_mcp: Option<&crate::mcp::McpManager>,
+) -> Result<(String, String), String> {
+    let redactor = blyte_agent::redact::Redactor::for_root(root)?;
+    let mut redacted_command = redactor.apply(command);
+    let mut redacted_output = redactor.apply(output);
+    if let Some(mcp) = surface_mcp {
+        redacted_command = mcp.redact_text(&redacted_command, root);
+        redacted_output = mcp.redact_text(&redacted_output, root);
+    }
+    Ok((redacted_command, redacted_output))
+}
+
+fn shell_followup_prompt(command: &str, exit_code: i32, timed_out: bool) -> String {
+    let status = if timed_out {
+        format!("exit code {exit_code}, timed out")
+    } else {
+        format!("exit code {exit_code}")
+    };
+    if exit_code == 0 && !timed_out {
+        format!(
+            "[User shell command completed: `! {command}` ({status})]\nThe redacted output is in the conversation above. Briefly summarize what happened or address any relevant details."
+        )
+    } else {
+        format!(
+            "[User shell command failed: `! {command}` ({status})]\nThe redacted output is in the conversation above. Inspect the failure, explain what went wrong, and continue fixing or advising on next steps."
+        )
+    }
+}
+
+/// Returns a fallback context window size in tokens for a model when provider discovery
+/// metadata has not cached an explicit `input_token_limit`.
+pub fn default_context_window_for_model(model: &str) -> u64 {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.starts_with("gemini") {
+        1_048_576
+    } else if lower.starts_with("claude") {
+        200_000
+    } else if lower.starts_with("gpt-5") || lower.starts_with("gpt-4.1") {
+        1_047_576
+    } else if lower.starts_with("gpt-")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+    {
+        200_000
+    } else {
+        128_000
+    }
+}
+
+/// Returns the slice of entries strictly after the last `EntryBody::ContextReset`,
+/// or all entries if no context reset has occurred.
+pub fn entries_after_last_context_reset(entries: &[Entry]) -> &[Entry] {
+    match entries
+        .iter()
+        .rposition(|e| matches!(e.body, EntryBody::ContextReset))
+    {
+        Some(idx) => &entries[idx + 1..],
+        None => entries,
+    }
+}
+
+/// Loads `entries.jsonl` from `path` and returns `true` when it contains a `ContextReset`
+/// with no subsequent conversation activity.
+pub fn has_unconsumed_context_reset_in_file(path: &Path) -> Result<bool, String> {
+    let mut sink = std::io::sink();
+    let (entries, _, _) = load_entries_file(path, &mut sink)?;
+    Ok(has_unconsumed_context_reset(&entries))
+}
+
+/// Returns `true` when `entries` contains a `ContextReset` with no subsequent
+/// conversation activity (`Turn`, `UserMessage`, `PeerMessage`, or `ShellCommand`).
+pub fn has_unconsumed_context_reset(entries: &[Entry]) -> bool {
+    let Some(idx) = entries
+        .iter()
+        .rposition(|e| matches!(e.body, EntryBody::ContextReset))
+    else {
+        return false;
+    };
+    !entries[idx + 1..].iter().any(|e| {
+        matches!(
+            e.body,
+            EntryBody::Turn { .. }
+                | EntryBody::UserMessage { .. }
+                | EntryBody::PeerMessage { .. }
+                | EntryBody::ShellCommand { .. }
+        )
+    })
+}
+
+/// Reconstructs active conversation messages from `entries.jsonl`, starting strictly
+/// after the last `EntryBody::ContextReset` entry.
+pub fn replay_conversation_from_entries(entries: &[Entry]) -> Vec<blyte_provider::Message> {
+    let active = entries_after_last_context_reset(entries);
+    let mut messages = Vec::new();
+    for entry in active {
+        match &entry.body {
+            EntryBody::UserMessage { text, .. } => {
+                if !text.trim().is_empty() {
+                    messages.push(blyte_provider::Message::User(text.clone()));
+                }
+            }
+            EntryBody::PeerMessage {
+                from_name,
+                from_repository,
+                text,
+                ..
+            } => {
+                if !text.trim().is_empty() {
+                    messages.push(blyte_provider::Message::User(format!(
+                        "[From surface {from_name} ({from_repository})]: {text}"
+                    )));
+                }
+            }
+            EntryBody::ShellCommand {
+                command,
+                exit_code,
+                output,
+                truncated,
+                timed_out,
+                ..
+            } => {
+                let mut text = format!(
+                    "[User ran shell command in repository root]\n$ {command}\nexit code: {exit_code}"
+                );
+                if *timed_out {
+                    text.push_str(" (timed out)");
+                }
+                if !output.is_empty() {
+                    text.push_str("\noutput:\n");
+                    text.push_str(output);
+                }
+                if *truncated {
+                    text.push_str("\n[output truncated]");
+                }
+                messages.push(blyte_provider::Message::User(text));
+            }
+            EntryBody::Turn { text, .. } if !text.trim().is_empty() => {
+                messages.push(blyte_provider::Message::Assistant(text.clone()));
+            }
+            _ => {}
+        }
+    }
+    messages
+}
+
 fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> (&str, bool) {
     if text.len() <= max_bytes {
         return (text, false);
@@ -1171,7 +1406,12 @@ struct PendingShellRequest {
     command: String,
     timeout: Duration,
     mcp: Option<Arc<crate::mcp::McpManager>>,
+    wake_model: bool,
     reply: std::sync::mpsc::Sender<Result<ShellCommandResult, ShellRunError>>,
+}
+
+struct PendingClearRequest {
+    reply: std::sync::mpsc::Sender<Result<u64, ClearContextError>>,
 }
 
 struct ApprovalRecord {
@@ -1379,10 +1619,13 @@ struct SessionState {
     write_failure_noticed: bool,
     queue: VecDeque<QueuedMessage>,
     pending_shell: Option<PendingShellRequest>,
+    pending_clear: Option<PendingClearRequest>,
     session_prefix: String,
     request_seq: u64,
     model: String,
     effort: Option<String>,
+    last_input_tokens: u64,
+    context_stats: ContextStats,
     busy: bool,
     current_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     reloading: bool,
@@ -1555,10 +1798,13 @@ impl Shared {
                 write_failure_noticed: false,
                 queue: VecDeque::new(),
                 pending_shell: None,
+                pending_clear: None,
                 session_prefix: new_session_prefix(),
                 request_seq: 0,
                 model,
                 effort,
+                last_input_tokens: 0,
+                context_stats: ContextStats::default(),
                 busy: false,
                 current_cancel: None,
                 reloading: false,
@@ -1601,15 +1847,60 @@ impl Shared {
         let last_seq = entries.iter().map(|e| e.seq).max().unwrap_or(0);
         let next_approval_id = max_approval_id(&entries);
         let had_entries = !entries.is_empty();
+        let mut restored_model = model;
+        let mut restored_effort = effort;
+        for entry in &entries {
+            match &entry.body {
+                EntryBody::ModelChanged { model: m } => {
+                    let trimmed = m.trim();
+                    if !trimmed.is_empty() {
+                        if model_supports_effort(trimmed) {
+                            let (base, parsed_effort) =
+                                blyte_provider::gemini::split_effort(trimmed);
+                            restored_model = base;
+                            if let Some(eff) = parsed_effort {
+                                restored_effort = Some(eff);
+                            }
+                        } else {
+                            restored_model = trimmed.to_string();
+                            restored_effort = None;
+                        }
+                    }
+                }
+                EntryBody::EffortChanged { effort: eff } => {
+                    if model_supports_effort(&restored_model) {
+                        restored_effort = eff.clone();
+                    } else {
+                        restored_effort = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let last_input_tokens = entries_after_last_context_reset(&entries)
+            .iter()
+            .rev()
+            .find_map(|e| match e.body {
+                EntryBody::Turn { input_tokens, .. } => Some(input_tokens),
+                _ => None,
+            })
+            .unwrap_or(0);
         let trailing_entries = match entries
             .iter()
-            .rposition(|e| matches!(e.body, EntryBody::Idle { .. }))
+            .rposition(|e| matches!(e.body, EntryBody::Idle { .. } | EntryBody::ContextReset))
         {
             Some(idx) => &entries[idx + 1..],
             None => &entries[..],
         };
         let interrupted = trailing_entries.iter().any(|e| {
-            !is_restart_notice(&e.body) && !matches!(e.body, EntryBody::ShellCommand { .. })
+            !is_restart_notice(&e.body)
+                && !matches!(
+                    e.body,
+                    EntryBody::ShellCommand { .. }
+                        | EntryBody::ModelChanged { .. }
+                        | EntryBody::EffortChanged { .. }
+                        | EntryBody::ContextReset
+                )
         });
         let mut state = SessionState {
             entries,
@@ -1619,10 +1910,13 @@ impl Shared {
             write_failure_noticed: false,
             queue: VecDeque::new(),
             pending_shell: None,
+            pending_clear: None,
             session_prefix: new_session_prefix(),
             request_seq: 0,
-            model,
-            effort,
+            model: restored_model,
+            effort: restored_effort,
+            last_input_tokens,
+            context_stats: ContextStats::default(),
             busy: false,
             current_cancel: None,
             reloading: false,
@@ -1755,6 +2049,7 @@ impl Session {
             shared: Arc::clone(&shared),
         });
         let runner = build_runner(approver);
+        shared.lock_state().context_stats = runner.context_stats();
         let worker_shared = Arc::clone(&shared);
         std::thread::spawn(move || worker_loop(runner, worker_shared));
         Session {
@@ -1826,6 +2121,7 @@ impl Session {
             shared: Arc::clone(&shared),
         });
         let runner = build_runner(approver)?;
+        shared.lock_state().context_stats = runner.context_stats();
         let worker_shared = Arc::clone(&shared);
         std::thread::spawn(move || worker_loop(runner, worker_shared));
         Ok(Session {
@@ -1840,6 +2136,7 @@ impl Session {
     ) -> (Session, std::sync::mpsc::Sender<()>) {
         let (base_model, effort) = parse_model_and_effort(&model);
         let shared = Arc::new(Shared::new(base_model, effort));
+        shared.lock_state().context_stats = runner.context_stats();
         let (tx, rx) = std::sync::mpsc::channel();
         let worker_shared = Arc::clone(&shared);
         std::thread::spawn(move || {
@@ -2068,7 +2365,11 @@ impl Session {
 
     pub fn try_begin_reload(&self) -> Result<(), &'static str> {
         let mut state = self.guard.shared.lock_state();
-        if state.busy || !state.queue.is_empty() || state.pending_shell.is_some() {
+        if state.busy
+            || !state.queue.is_empty()
+            || state.pending_shell.is_some()
+            || state.pending_clear.is_some()
+        {
             return Err("cannot reload while a turn is in progress");
         }
         if state.reloading {
@@ -2082,13 +2383,100 @@ impl Session {
         self.guard.shared.lock_state().reloading
     }
 
+    pub fn cancel_active_turn(&self) {
+        let (denied, sync_needed) = {
+            let mut state = self.guard.shared.lock_state();
+            state.cancel_active_turn()
+        };
+        if denied {
+            self.guard.shared.approval_cv.notify_all();
+            self.guard.shared.log_cv.notify_all();
+        }
+        if sync_needed {
+            sync_activity_hook(&self.guard.shared);
+        }
+    }
+
+    pub fn clear_context(&self) -> Result<u64, ClearContextError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let mut state = self.guard.shared.lock_state();
+            if state.closed {
+                return Err(ClearContextError::Failed("session is closed".to_string()));
+            }
+            if state.reloading {
+                return Err(ClearContextError::Conflict(
+                    "cannot clear context while reload is in progress".to_string(),
+                ));
+            }
+            if state.busy
+                || !state.queue.is_empty()
+                || state.pending_shell.is_some()
+                || state.pending_clear.is_some()
+            {
+                return Err(ClearContextError::Conflict(
+                    "cannot clear context while a turn or shell command is in progress".to_string(),
+                ));
+            }
+            state.busy = true;
+            state.pending_clear = Some(PendingClearRequest { reply: tx });
+            self.guard.shared.work_cv.notify_one();
+        }
+        rx.recv()
+            .map_err(|_| ClearContextError::Failed("session worker stopped".to_string()))?
+    }
+
+    pub fn context_snapshot(&self) -> SessionContextSnapshot {
+        let (model, effort, input_tokens, stats) = {
+            let state = self.guard.shared.lock_state();
+            (
+                state.model.clone(),
+                state.effort.clone(),
+                state.last_input_tokens,
+                state.context_stats,
+            )
+        };
+        let cached_window = self.guard.shared.models_cache.lock().ok().and_then(|slot| {
+            slot.as_ref().and_then(|discovered| {
+                discovered.iter().find_map(|(_, res)| {
+                    res.as_ref().ok().and_then(|list| {
+                        list.iter()
+                            .find(|m| m.id == model)
+                            .and_then(|m| m.input_token_limit)
+                    })
+                })
+            })
+        });
+        let context_window =
+            cached_window.unwrap_or_else(|| default_context_window_for_model(&model));
+        SessionContextSnapshot {
+            input_tokens,
+            context_window,
+            fold_budget: stats.fold_budget,
+            message_count: stats.message_count,
+            folded_count: stats.folded_count,
+            model,
+            effort,
+        }
+    }
+
     pub fn run_shell(
         &self,
         root: PathBuf,
         command: &str,
         mcp: Option<Arc<crate::mcp::McpManager>>,
     ) -> Result<ShellCommandResult, ShellRunError> {
-        self.run_shell_with_timeout(root, command, SHELL_TIMEOUT, mcp)
+        self.run_shell_with_options(root, command, SHELL_TIMEOUT, mcp, true)
+    }
+
+    pub fn run_shell_with_wake(
+        &self,
+        root: PathBuf,
+        command: &str,
+        mcp: Option<Arc<crate::mcp::McpManager>>,
+        wake_model: bool,
+    ) -> Result<ShellCommandResult, ShellRunError> {
+        self.run_shell_with_options(root, command, SHELL_TIMEOUT, mcp, wake_model)
     }
 
     pub fn run_shell_with_timeout(
@@ -2097,6 +2485,17 @@ impl Session {
         command: &str,
         timeout: Duration,
         mcp: Option<Arc<crate::mcp::McpManager>>,
+    ) -> Result<ShellCommandResult, ShellRunError> {
+        self.run_shell_with_options(root, command, timeout, mcp, true)
+    }
+
+    pub fn run_shell_with_options(
+        &self,
+        root: PathBuf,
+        command: &str,
+        timeout: Duration,
+        mcp: Option<Arc<crate::mcp::McpManager>>,
+        wake_model: bool,
     ) -> Result<ShellCommandResult, ShellRunError> {
         let trimmed = command.trim();
         if trimmed.is_empty() {
@@ -2113,7 +2512,11 @@ impl Session {
                     "cannot run a shell command while reload is in progress".to_string(),
                 ));
             }
-            if state.busy || !state.queue.is_empty() || state.pending_shell.is_some() {
+            if state.busy
+                || !state.queue.is_empty()
+                || state.pending_shell.is_some()
+                || state.pending_clear.is_some()
+            {
                 return Err(ShellRunError::Conflict(
                     "cannot run a shell command while a turn or shell command is in progress"
                         .to_string(),
@@ -2127,6 +2530,7 @@ impl Session {
                 command: trimmed.to_string(),
                 timeout,
                 mcp,
+                wake_model,
                 reply: tx,
             });
             self.guard.shared.work_cv.notify_one();
@@ -2388,6 +2792,9 @@ enum WorkerJob {
         req: PendingShellRequest,
         effective_model: String,
     },
+    Clear {
+        req: PendingClearRequest,
+    },
 }
 
 fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
@@ -2397,6 +2804,9 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
             loop {
                 if state.closed {
                     return;
+                }
+                if let Some(req) = state.pending_clear.take() {
+                    break WorkerJob::Clear { req };
                 }
                 if let Some(req) = state.pending_shell.take() {
                     let effective_model = state.effective_model();
@@ -2426,6 +2836,30 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
         };
 
         let (msg, effective_model, started, cancel) = match job {
+            WorkerJob::Clear { req } => {
+                let clear_outcome = catch_unwind(AssertUnwindSafe(|| runner.clear_context()));
+                let stats = runner.context_stats();
+                let response = {
+                    let mut state = shared.lock_state();
+                    state.busy = false;
+                    state.surface_state = SurfaceState::Idle;
+                    state.current_doing = None;
+                    state.context_stats = stats;
+                    match clear_outcome {
+                        Ok(Ok(())) => {
+                            state.last_input_tokens = 0;
+                            let seq = state.push_entry(EntryBody::ContextReset);
+                            Ok(seq)
+                        }
+                        Ok(Err(err)) => Err(ClearContextError::Failed(err)),
+                        Err(payload) => Err(ClearContextError::Failed(panic_message(payload))),
+                    }
+                };
+                sync_activity_hook(&shared);
+                shared.log_cv.notify_all();
+                let _ = req.reply.send(response);
+                continue;
+            }
             WorkerJob::Shell {
                 req,
                 effective_model,
@@ -2439,6 +2873,33 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                 );
                 let response = match exec {
                     Ok(out) => {
+                        let (redacted_command, redacted_output) = match redact_shell_strings(
+                            &req.root,
+                            &req.command,
+                            &out.output,
+                            req.mcp.as_deref(),
+                        ) {
+                            Ok(redacted) => redacted,
+                            Err(err) => {
+                                {
+                                    let mut state = shared.lock_state();
+                                    state.push_entry(EntryBody::Error {
+                                        message: format!(
+                                            "blyte: could not redact shell output: {err}"
+                                        ),
+                                    });
+                                    state.surface_state = SurfaceState::Idle;
+                                    state.current_doing = None;
+                                    state.busy = false;
+                                }
+                                sync_activity_hook(&shared);
+                                shared.log_cv.notify_all();
+                                let _ = req.reply.send(Err(ShellRunError::Failed(format!(
+                                    "could not redact shell output: {err}"
+                                ))));
+                                continue;
+                            }
+                        };
                         let record = ShellCommandRecord {
                             root: &req.root,
                             command: &req.command,
@@ -2451,24 +2912,26 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                         };
                         let record_outcome =
                             catch_unwind(AssertUnwindSafe(|| runner.record_shell_command(&record)));
+                        let stats = runner.context_stats();
                         let seq = {
                             let mut state = shared.lock_state();
                             let seq = state.push_entry(EntryBody::ShellCommand {
-                                command: req.command.clone(),
+                                command: redacted_command.clone(),
                                 exit_code: out.exit_code,
-                                output: out.output.clone(),
+                                output: redacted_output.clone(),
                                 duration_ms: out.duration_ms,
                                 truncated: out.truncated,
                                 timed_out: out.timed_out,
                             });
-                            match record_outcome {
-                                Ok(Ok(())) => {}
+                            let record_ok = match record_outcome {
+                                Ok(Ok(())) => true,
                                 Ok(Err(err)) => {
                                     state.push_entry(EntryBody::Error {
                                         message: format!(
                                             "blyte: could not add shell output to conversation context: {err}"
                                         ),
                                     });
+                                    false
                                 }
                                 Err(payload) => {
                                     let msg = panic_message(payload);
@@ -2477,20 +2940,40 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                                             "blyte: could not add shell output to conversation context: {msg}"
                                         ),
                                     });
+                                    false
                                 }
+                            };
+                            state.context_stats = stats;
+                            if req.wake_model && record_ok {
+                                let followup = shell_followup_prompt(
+                                    &redacted_command,
+                                    out.exit_code,
+                                    out.timed_out,
+                                );
+                                let request_id = state.next_request_id();
+                                state.queue.push_front(QueuedMessage {
+                                    request_id,
+                                    prompt: followup,
+                                    reports: Vec::new(),
+                                    attachments: Vec::new(),
+                                    pastes: Vec::new(),
+                                    peer: None,
+                                });
+                                state.surface_state = SurfaceState::Working;
+                            } else {
+                                state.surface_state = SurfaceState::Idle;
+                                state.current_doing = None;
+                                state.busy = false;
                             }
-                            state.surface_state = SurfaceState::Idle;
-                            state.current_doing = None;
-                            state.busy = false;
                             seq
                         };
                         sync_activity_hook(&shared);
                         shared.log_cv.notify_all();
                         Ok(ShellCommandResult {
                             seq,
-                            command: req.command,
+                            command: redacted_command,
                             exit_code: out.exit_code,
-                            output: out.output,
+                            output: redacted_output,
                             duration_ms: out.duration_ms,
                             truncated: out.truncated,
                             timed_out: out.timed_out,
@@ -2567,6 +3050,9 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                 _ => {}
             }
             let mut state = emit_shared.lock_state();
+            if let EntryBody::Turn { input_tokens, .. } = &body {
+                state.last_input_tokens = *input_tokens;
+            }
             state.push_entry(body);
             emit_shared.log_cv.notify_all();
         };
@@ -2591,9 +3077,11 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
 
         let totals_result =
             lock_turn_totals(&totals).map(|t| (t.turns, t.cost_usd, t.first_output));
+        let stats = runner.context_stats();
         let finished = Instant::now();
         {
             let mut state = shared.lock_state();
+            state.context_stats = stats;
             let seen_recently = state.last_seen.is_some_and(|at| {
                 at >= started && finished.saturating_duration_since(at) <= SEEN_GRACE_WINDOW
             });

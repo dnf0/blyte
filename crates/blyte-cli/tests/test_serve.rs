@@ -363,6 +363,7 @@ fn session_info_shape() {
         "model",
         "effort",
         "effort_supported",
+        "context",
         "busy",
         "queued",
         "last_seq",
@@ -374,6 +375,29 @@ fn session_info_shape() {
     .into_iter()
     .collect();
     assert_eq!(keys, expected);
+    let ctx = obj.get("context").unwrap().as_object().unwrap();
+    let ctx_keys: BTreeSet<&str> = ctx.keys().map(String::as_str).collect();
+    let expected_ctx: BTreeSet<&str> = [
+        "input_tokens",
+        "context_window",
+        "fold_budget",
+        "message_count",
+        "folded_count",
+        "mcp_tool_count",
+        "model",
+        "effort",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(ctx_keys, expected_ctx);
+    assert_eq!(ctx["input_tokens"], 0);
+    assert_eq!(ctx["context_window"], 1_048_576);
+    assert_eq!(ctx["fold_budget"], 100_000);
+    assert_eq!(ctx["message_count"], 0);
+    assert_eq!(ctx["folded_count"], 0);
+    assert_eq!(ctx["mcp_tool_count"], 0);
+    assert_eq!(ctx["model"], "gemini-4-neon");
+    assert_eq!(ctx["effort"], serde_json::Value::Null);
     assert_eq!(obj.get("session_id").unwrap(), "sess-test-1");
     assert_eq!(obj.get("surface_name").unwrap(), "demo-repo");
     assert_eq!(obj.get("repo").unwrap(), "demo-repo");
@@ -4734,4 +4758,400 @@ fn health_does_not_show_the_message_credential() {
 
     running.stop.store(true, Ordering::Relaxed);
     assert_eq!(running.handle.join().unwrap(), 0);
+}
+
+struct ContextTrackingRunner {
+    messages: Arc<Mutex<Vec<String>>>,
+    folded_count: usize,
+    fold_budget: usize,
+}
+
+impl PromptRunner for ContextTrackingRunner {
+    fn run(
+        &mut self,
+        prompt: &str,
+        _model: &str,
+        emit: &(dyn Fn(EntryBody) + Sync),
+    ) -> Result<(), String> {
+        let mut msgs = self.messages.lock().unwrap();
+        msgs.push(format!("user:{prompt}"));
+        msgs.push(format!("assistant:reply:{prompt}"));
+        drop(msgs);
+        emit(EntryBody::Turn {
+            n: 1,
+            text: format!("reply:{prompt}"),
+            input_tokens: 4321,
+            output_tokens: 123,
+            cost_usd: None,
+            cached_tokens: None,
+            thinking_tokens: None,
+            first_event_ms: None,
+            first_output_ms: None,
+            total_ms: None,
+            retries: None,
+            retry_wait_ms: None,
+        });
+        Ok(())
+    }
+
+    fn context_stats(&self) -> blyte_cli::session::ContextStats {
+        blyte_cli::session::ContextStats {
+            fold_budget: self.fold_budget,
+            message_count: self.messages.lock().unwrap().len(),
+            folded_count: self.folded_count,
+        }
+    }
+
+    fn clear_context(&mut self) -> Result<(), String> {
+        self.messages.lock().unwrap().clear();
+        self.folded_count = 0;
+        Ok(())
+    }
+}
+
+#[test]
+fn context_breakdown_and_clear_endpoint_auth_conflict_and_resume() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("ctx-clear-repo");
+    init_git_repo(&repo);
+    let log_path = repo.join(".wt/entries.jsonl");
+    let tracked_messages = Arc::new(Mutex::new(Vec::new()));
+    let runner_messages = Arc::clone(&tracked_messages);
+
+    let mut err_buf = Vec::new();
+    let session = Session::start_with_log_io(
+        "gemini-4-neon".to_string(),
+        Some(log_path.clone()),
+        &mut err_buf,
+        |_approver| {
+            Box::new(ContextTrackingRunner {
+                messages: runner_messages,
+                folded_count: 2,
+                fold_budget: 100_000,
+            })
+        },
+    )
+    .unwrap();
+    let surface = Surface {
+        surface_id: "s00000000000000cc".to_string(),
+        surface_name: "ctx-clear-repo".to_string(),
+        root: repo.clone(),
+        repo: "ctx-clear-repo".to_string(),
+        session,
+        session_id: "sess-ctx-clear".to_string(),
+        started_at: 1_700_000_000,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
+        days: 14,
+        token: generate_token().unwrap(),
+        message_credential: generate_token().unwrap(),
+        open_codes: blyte_cli::serve::OpenCodes::new(),
+        requests: Arc::new(blyte_cli::requests::RequestsState::new()),
+        publisher: Arc::new(blyte_cli::requests::RealPublisher),
+        mcp: Arc::new(blyte_cli::mcp::McpManager::empty_in(&repo)),
+        reconcile_lock: Mutex::new(()),
+        reconcile_requested: std::sync::atomic::AtomicBool::new(false),
+    };
+
+    let unauth = route(
+        &surface,
+        &post_json_headers("/api/session/clear", &serde_json::json!({}), vec![]),
+        1_700_000_100,
+    );
+    assert_eq!(unauth.status, 403);
+
+    let bad_tok_str = flip_last_hex_char(&surface.token);
+    let bad_token = route(
+        &surface,
+        &post_json_headers(
+            "/api/session/clear",
+            &serde_json::json!({}),
+            vec![(TOKEN_HEADER, bad_tok_str.as_str())],
+        ),
+        1_700_000_100,
+    );
+    assert_eq!(bad_token.status, 403);
+
+    let wrong_method = route(
+        &surface,
+        &get(&surface, "/api/session/clear", vec![]),
+        1_700_000_100,
+    );
+    assert_eq!(wrong_method.status, 405);
+
+    let eff_resp = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/session/effort",
+            &serde_json::json!({ "effort": "high" }),
+        ),
+        1_700_000_100,
+    );
+    assert_eq!(eff_resp.status, 200);
+
+    let msg1 = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/session/messages",
+            &serde_json::json!({ "text": "before reset" }),
+        ),
+        1_700_000_100,
+    );
+    assert_eq!(msg1.status, 200);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if surface
+            .session
+            .entries_after(0, Duration::ZERO)
+            .iter()
+            .any(|e| matches!(e.body, EntryBody::Idle { .. }))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for turn 1");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let before_clear = parse_json(&route(
+        &surface,
+        &get(&surface, "/api/session", vec![]),
+        1_700_000_100,
+    ));
+    let ctx_before = &before_clear["context"];
+    assert_eq!(ctx_before["input_tokens"], 4321);
+    assert_eq!(ctx_before["context_window"], 1_048_576);
+    assert_eq!(ctx_before["fold_budget"], 100_000);
+    assert_eq!(ctx_before["message_count"], 2);
+    assert_eq!(ctx_before["folded_count"], 2);
+    assert_eq!(ctx_before["mcp_tool_count"], 0);
+    assert_eq!(ctx_before["model"], "gemini-4-neon");
+    assert_eq!(ctx_before["effort"], "high");
+
+    let clear_resp = route(
+        &surface,
+        &post_json(&surface, "/api/session/clear", &serde_json::json!({})),
+        1_700_000_100,
+    );
+    assert_eq!(clear_resp.status, 200);
+    let clear_val = parse_json(&clear_resp);
+    assert_eq!(clear_val["cleared"], true);
+    assert!(clear_val["seq"].as_u64().unwrap() > 0);
+    assert!(tracked_messages.lock().unwrap().is_empty());
+
+    let after_clear = parse_json(&route(
+        &surface,
+        &get(&surface, "/api/session", vec![]),
+        1_700_000_100,
+    ));
+    let ctx_after = &after_clear["context"];
+    assert_eq!(ctx_after["input_tokens"], 0);
+    assert_eq!(ctx_after["message_count"], 0);
+    assert_eq!(ctx_after["folded_count"], 0);
+    assert_eq!(ctx_after["model"], "gemini-4-neon");
+    assert_eq!(ctx_after["effort"], "high");
+    assert_eq!(after_clear["session_id"], "sess-ctx-clear");
+    assert_eq!(after_clear["surface_name"], "ctx-clear-repo");
+
+    let msg2 = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/session/messages",
+            &serde_json::json!({ "text": "after reset" }),
+        ),
+        1_700_000_100,
+    );
+    assert_eq!(msg2.status, 200);
+    let deadline2 = Instant::now() + WAIT;
+    loop {
+        let idle_count = surface
+            .session
+            .entries_after(0, Duration::ZERO)
+            .iter()
+            .filter(|e| matches!(e.body, EntryBody::Idle { .. }))
+            .count();
+        if idle_count >= 2 {
+            break;
+        }
+        assert!(Instant::now() < deadline2, "timed out waiting for turn 2");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let raw_log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        raw_log.contains("\"kind\":\"context_reset\""),
+        "entries.jsonl must contain context_reset: {raw_log}"
+    );
+    assert!(raw_log.contains("before reset"));
+    assert!(raw_log.contains("after reset"));
+
+    let all_entries = surface.session.entries_after(0, Duration::ZERO);
+    let replayed = blyte_cli::session::replay_conversation_from_entries(&all_entries);
+    let replayed_texts: Vec<String> = replayed
+        .iter()
+        .map(|m| match m {
+            blyte_provider::Message::User(t) => t.clone(),
+            blyte_provider::Message::Assistant(t) => t.clone(),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert!(
+        !replayed_texts.iter().any(|t| t.contains("before reset")),
+        "replay must not include messages before context_reset: {replayed_texts:?}"
+    );
+    assert!(
+        replayed_texts.iter().any(|t| t.contains("after reset")),
+        "replay must include messages after context_reset: {replayed_texts:?}"
+    );
+
+    assert!(surface.session.try_begin_reload().is_ok());
+    let reloading_clear = route(
+        &surface,
+        &post_json(&surface, "/api/session/clear", &serde_json::json!({})),
+        1_700_000_100,
+    );
+    assert_eq!(reloading_clear.status, 409);
+
+    let (busy_surface, busy_handle) = make_busy_surface(repo.clone());
+    let busy_clear = route(
+        &busy_surface,
+        &post_json(&busy_surface, "/api/session/clear", &serde_json::json!({})),
+        1_700_000_100,
+    );
+    assert_eq!(busy_clear.status, 409);
+    let _ = busy_handle.release.send(());
+}
+
+#[test]
+fn effort_switching_via_model_and_effort_endpoints_persists_across_resume() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("effort-resume-repo");
+    init_git_repo(&repo);
+    let log_path = repo.join(".wt/entries.jsonl");
+
+    let mut err_buf = Vec::new();
+    let session = Session::start_with_log_io(
+        "gemini-4-neon".to_string(),
+        Some(log_path.clone()),
+        &mut err_buf,
+        |_approver| Box::new(ScriptedRunner::new(Vec::new()).0),
+    )
+    .unwrap();
+    let surface = Surface {
+        surface_id: "s00000000000000ee".to_string(),
+        surface_name: "effort-resume-repo".to_string(),
+        root: repo.clone(),
+        repo: "effort-resume-repo".to_string(),
+        session,
+        session_id: "sess-effort".to_string(),
+        started_at: 1_700_000_000,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
+        days: 14,
+        token: generate_token().unwrap(),
+        message_credential: generate_token().unwrap(),
+        open_codes: blyte_cli::serve::OpenCodes::new(),
+        requests: Arc::new(blyte_cli::requests::RequestsState::new()),
+        publisher: Arc::new(blyte_cli::requests::RealPublisher),
+        mcp: Arc::new(blyte_cli::mcp::McpManager::empty_in(&repo)),
+        reconcile_lock: Mutex::new(()),
+        reconcile_requested: std::sync::atomic::AtomicBool::new(false),
+    };
+
+    let only_effort_on_model = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/session/model",
+            &serde_json::json!({ "effort": "low" }),
+        ),
+        1_700_000_100,
+    );
+    assert_eq!(only_effort_on_model.status, 200);
+    let v1 = parse_json(&only_effort_on_model);
+    assert_eq!(v1["model"], "gemini-4-neon");
+    assert_eq!(v1["effort"], "low");
+    assert_eq!(v1["context"]["effort"], "low");
+
+    let both_model_and_effort = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/session/model",
+            &serde_json::json!({ "model": "gemini-4-neon", "effort": "high" }),
+        ),
+        1_700_000_100,
+    );
+    assert_eq!(both_model_and_effort.status, 200);
+    let v2 = parse_json(&both_model_and_effort);
+    assert_eq!(v2["model"], "gemini-4-neon");
+    assert_eq!(v2["effort"], "high");
+    assert_eq!(v2["context"]["model"], "gemini-4-neon");
+    assert_eq!(v2["context"]["effort"], "high");
+
+    let bad_effort = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/session/model",
+            &serde_json::json!({ "model": "ollama/llama3", "effort": "high" }),
+        ),
+        1_700_000_100,
+    );
+    assert_eq!(bad_effort.status, 400);
+    assert_eq!(surface.session.info().model, "gemini-4-neon");
+    assert_eq!(surface.session.info().effort.as_deref(), Some("high"));
+
+    let effort_endpoint = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/session/effort",
+            &serde_json::json!({ "effort": "medium" }),
+        ),
+        1_700_000_100,
+    );
+    assert_eq!(effort_endpoint.status, 200);
+    let v3 = parse_json(&effort_endpoint);
+    assert_eq!(v3["effort"], "medium");
+    assert_eq!(v3["context"]["effort"], "medium");
+
+    drop(surface);
+
+    let mut err_buf2 = Vec::new();
+    let resumed_session = Session::start_with_log_io(
+        "gemini-4-neon".to_string(),
+        Some(log_path),
+        &mut err_buf2,
+        |_approver| Box::new(ScriptedRunner::new(Vec::new()).0),
+    )
+    .unwrap();
+    let resumed_surface = Surface {
+        surface_id: "s00000000000000ee".to_string(),
+        surface_name: "effort-resume-repo".to_string(),
+        root: repo.clone(),
+        repo: "effort-resume-repo".to_string(),
+        session: resumed_session,
+        session_id: "sess-effort-2".to_string(),
+        started_at: 1_700_000_200,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
+        days: 14,
+        token: generate_token().unwrap(),
+        message_credential: generate_token().unwrap(),
+        open_codes: blyte_cli::serve::OpenCodes::new(),
+        requests: Arc::new(blyte_cli::requests::RequestsState::new()),
+        publisher: Arc::new(blyte_cli::requests::RealPublisher),
+        mcp: Arc::new(blyte_cli::mcp::McpManager::empty_in(&repo)),
+        reconcile_lock: Mutex::new(()),
+        reconcile_requested: std::sync::atomic::AtomicBool::new(false),
+    };
+    let resumed = parse_json(&route(
+        &resumed_surface,
+        &get(&resumed_surface, "/api/session", vec![]),
+        1_700_000_200,
+    ));
+    assert_eq!(resumed["model"], "gemini-4-neon");
+    assert_eq!(resumed["effort"], "medium");
+    assert_eq!(resumed["context"]["model"], "gemini-4-neon");
+    assert_eq!(resumed["context"]["effort"], "medium");
 }

@@ -127,6 +127,7 @@ pub fn render_entry(entry: &Entry) -> Option<String> {
                 Some(format!("$ {command} [{status}]\n{output}"))
             }
         }
+        EntryBody::ContextReset => Some("--- Context reset ---".to_string()),
     }
 }
 

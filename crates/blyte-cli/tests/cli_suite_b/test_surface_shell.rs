@@ -330,7 +330,7 @@ fn shell_endpoint_returns_409_during_turn_concurrent_shell_or_reload() {
                 "POST",
                 "/api/shell",
                 Some(&token),
-                Some(json!({ "command": "sleep 0.35 && echo done" })),
+                Some(json!({ "command": "sleep 0.35 && echo done", "wake_model": false })),
             ),
             1_700_000_012,
         )
@@ -413,7 +413,7 @@ fn shell_endpoint_executes_in_repo_root_persists_to_entries_and_never_invokes_mo
             "POST",
             "/api/shell",
             Some(&surface.token),
-            Some(json!({ "command": "cat marker.txt && echo err-line >&2" })),
+            Some(json!({ "command": "cat marker.txt && echo err-line >&2", "wake_model": false })),
         ),
         1_700_000_010,
     );
@@ -432,7 +432,7 @@ fn shell_endpoint_executes_in_repo_root_persists_to_entries_and_never_invokes_mo
             "POST",
             "/api/shell",
             Some(&surface.token),
-            Some(json!({ "command": "echo failing-now && exit 7" })),
+            Some(json!({ "command": "echo failing-now && exit 7", "wake_model": false })),
         ),
         1_700_000_011,
     );
@@ -506,11 +506,22 @@ fn shell_context_injects_redacted_env_and_mcp_secrets_into_conversation_store_an
             "POST",
             "/api/shell",
             Some(&surface.token),
-            Some(json!({ "command": cmd })),
+            Some(json!({ "command": cmd, "wake_model": false })),
         ),
         1_700_000_010,
     );
     assert_eq!(resp.status, 200);
+    let resp_json = parse_json(&resp);
+    let resp_out = resp_json["output"].as_str().unwrap();
+    assert!(
+        !resp_out.contains(env_secret),
+        ".env secret leaked into HTTP shell response: {resp_out}"
+    );
+    assert!(
+        !resp_out.contains(mcp_secret),
+        "MCP secret leaked into HTTP shell response: {resp_out}"
+    );
+    assert!(resp_out.contains("[redacted"));
 
     let (_store2, loaded_opt) = ConversationStore::load(store_path).unwrap();
     let loaded = loaded_opt.expect("conversation must be saved");
@@ -595,4 +606,306 @@ fn peer_tell_messages_starting_with_bang_never_execute_shell() {
             .all(|e| !matches!(e.body, EntryBody::ShellCommand { .. })),
         "peer tell message must not produce shell_command entries"
     );
+}
+
+struct RecordingFollowupRunner {
+    prompts: Arc<Mutex<Vec<String>>>,
+}
+
+impl PromptRunner for RecordingFollowupRunner {
+    fn run(
+        &mut self,
+        prompt: &str,
+        _model: &str,
+        emit: &(dyn Fn(EntryBody) + Sync),
+    ) -> Result<(), String> {
+        self.prompts.lock().unwrap().push(prompt.to_string());
+        emit(EntryBody::Turn {
+            n: 1,
+            text: "inspected shell output".to_string(),
+            input_tokens: 250,
+            output_tokens: 40,
+            cost_usd: None,
+            cached_tokens: None,
+            thinking_tokens: None,
+            first_event_ms: None,
+            first_output_ms: None,
+            total_ms: None,
+            retries: None,
+            retry_wait_ms: None,
+        });
+        Ok(())
+    }
+}
+
+#[test]
+fn session_shell_auto_wakes_model_with_redacted_output_and_supports_wake_model_false() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".env"), "TOP_SECRET=shell-wake-secret-424242\n").unwrap();
+    let entries_path = tmp.path().join("entries.jsonl");
+
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let runner_prompts = Arc::clone(&prompts);
+    let mut err_buf = Vec::new();
+    let session = Session::start_with_log_io(
+        "gemini-4-neon".to_string(),
+        Some(entries_path.clone()),
+        &mut err_buf,
+        |_| {
+            Box::new(RecordingFollowupRunner {
+                prompts: runner_prompts,
+            })
+        },
+    )
+    .unwrap();
+    let mcp = Arc::new(McpManager::empty_in(&root));
+    let surface = make_surface(root, session, mcp);
+
+    let resp_ok = route(
+        &surface,
+        &req(
+            "POST",
+            "/api/session/shell",
+            Some(&surface.token),
+            Some(json!({ "command": "echo token=shell-wake-secret-424242" })),
+        ),
+        1_700_000_050,
+    );
+    assert_eq!(resp_ok.status, 200);
+    let ok_json = parse_json(&resp_ok);
+    assert_eq!(ok_json["exit_code"], 0);
+    assert!(!ok_json["output"]
+        .as_str()
+        .unwrap()
+        .contains("shell-wake-secret-424242"));
+    assert!(ok_json["output"].as_str().unwrap().contains("[redacted"));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if surface
+            .session
+            .entries_after(0, Duration::ZERO)
+            .iter()
+            .any(|e| matches!(e.body, EntryBody::Idle { .. }))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for auto-followup turn to finish"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let seen_after_ok = prompts.lock().unwrap().clone();
+    assert_eq!(seen_after_ok.len(), 1);
+    assert!(
+        !seen_after_ok[0].contains("shell-wake-secret-424242"),
+        "follow-up prompt must redact secrets: {:?}",
+        seen_after_ok[0]
+    );
+    assert!(
+        seen_after_ok[0].contains("completed"),
+        "expected completed follow-up prompt, got {:?}",
+        seen_after_ok[0]
+    );
+
+    let raw_log = std::fs::read_to_string(&entries_path).unwrap();
+    assert!(!raw_log.contains("shell-wake-secret-424242"));
+    assert!(raw_log.contains("\"kind\":\"shell_command\""));
+    assert!(raw_log.contains("inspected shell output"));
+
+    let resp_fail = route(
+        &surface,
+        &req(
+            "POST",
+            "/api/session/shell",
+            Some(&surface.token),
+            Some(json!({ "command": "echo oops >&2 && exit 3" })),
+        ),
+        1_700_000_051,
+    );
+    assert_eq!(resp_fail.status, 200);
+    assert_eq!(parse_json(&resp_fail)["exit_code"], 3);
+
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    loop {
+        if prompts.lock().unwrap().len() >= 2 && !surface.session.info().busy {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline2,
+            "timed out waiting for failure auto-followup turn"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        prompts.lock().unwrap()[1].contains("failed"),
+        "expected failure follow-up prompt, got {:?}",
+        prompts.lock().unwrap()[1]
+    );
+
+    let resp_silent = route(
+        &surface,
+        &req(
+            "POST",
+            "/api/session/shell",
+            Some(&surface.token),
+            Some(json!({ "command": "echo quiet", "wake_model": false })),
+        ),
+        1_700_000_052,
+    );
+    assert_eq!(resp_silent.status, 200);
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(prompts.lock().unwrap().len(), 2);
+}
+
+struct CancellableFollowupRunner {
+    started_tx: std::sync::mpsc::Sender<String>,
+    cancelled_prompts: Arc<Mutex<Vec<String>>>,
+    completed_prompts: Arc<Mutex<Vec<String>>>,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl PromptRunner for CancellableFollowupRunner {
+    fn set_cancel_flag(&mut self, cancel: Arc<std::sync::atomic::AtomicBool>) {
+        self.cancel = Some(cancel);
+    }
+
+    fn run(
+        &mut self,
+        prompt: &str,
+        _model: &str,
+        emit: &(dyn Fn(EntryBody) + Sync),
+    ) -> Result<(), String> {
+        let _ = self.started_tx.send(prompt.to_string());
+        if prompt.contains("User shell command") {
+            let cancel = self.cancel.as_ref().expect("cancel flag must be set");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if cancel.load(Ordering::Acquire) {
+                self.cancelled_prompts
+                    .lock()
+                    .unwrap()
+                    .push(prompt.to_string());
+                return Err("interrupted".to_string());
+            }
+        }
+        self.completed_prompts
+            .lock()
+            .unwrap()
+            .push(prompt.to_string());
+        emit(EntryBody::Turn {
+            n: 1,
+            text: format!("done:{prompt}"),
+            input_tokens: 10,
+            output_tokens: 5,
+            cost_usd: None,
+            cached_tokens: None,
+            thinking_tokens: None,
+            first_event_ms: None,
+            first_output_ms: None,
+            total_ms: None,
+            retries: None,
+            retry_wait_ms: None,
+        });
+        Ok(())
+    }
+}
+
+#[test]
+fn session_shell_followup_turn_is_interruptible_and_stoppable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let cancelled = Arc::new(Mutex::new(Vec::new()));
+    let completed = Arc::new(Mutex::new(Vec::new()));
+    let runner = CancellableFollowupRunner {
+        started_tx,
+        cancelled_prompts: Arc::clone(&cancelled),
+        completed_prompts: Arc::clone(&completed),
+        cancel: None,
+    };
+    let session = Session::start(Box::new(runner), "gemini-4-neon".to_string());
+    let mcp = Arc::new(McpManager::empty_in(&root));
+    let surface = make_surface(root, session, mcp);
+
+    let resp = route(
+        &surface,
+        &req(
+            "POST",
+            "/api/session/shell",
+            Some(&surface.token),
+            Some(json!({ "command": "echo first-run" })),
+        ),
+        1_700_000_060,
+    );
+    assert_eq!(resp.status, 200);
+    let first_prompt = started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(first_prompt.contains("User shell command"));
+
+    let interrupt_resp = route(
+        &surface,
+        &req(
+            "POST",
+            "/api/session/messages",
+            Some(&surface.token),
+            Some(json!({ "text": "actually do this instead", "interrupt": true })),
+        ),
+        1_700_000_061,
+    );
+    assert_eq!(interrupt_resp.status, 200);
+
+    let second_prompt = started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(second_prompt, "actually do this instead");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while surface.session.info().busy && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!surface.session.info().busy);
+    assert_eq!(cancelled.lock().unwrap().len(), 1);
+    assert_eq!(
+        completed.lock().unwrap().as_slice(),
+        ["actually do this instead"]
+    );
+
+    let resp2 = route(
+        &surface,
+        &req(
+            "POST",
+            "/api/session/shell",
+            Some(&surface.token),
+            Some(json!({ "command": "echo stop-me" })),
+        ),
+        1_700_000_062,
+    );
+    assert_eq!(resp2.status, 200);
+    let third_prompt = started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(third_prompt.contains("User shell command"));
+
+    let stop_resp = route(
+        &surface,
+        &req(
+            "POST",
+            "/api/session/stop",
+            Some(&surface.token),
+            Some(json!({})),
+        ),
+        1_700_000_063,
+    );
+    assert_eq!(stop_resp.status, 202);
+
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    while surface.session.info().busy && Instant::now() < deadline2 {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!surface.session.info().busy);
+    assert_eq!(cancelled.lock().unwrap().len(), 2);
 }

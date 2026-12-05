@@ -5,9 +5,10 @@
 //! 2. Vertex AI: uses Application Default Credentials (`Authorization: Bearer <token>`) to
 //!    `<location>-aiplatform.googleapis.com` (or `aiplatform.googleapis.com` when global).
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -380,6 +381,620 @@ impl VertexAuth {
             }
         }
     }
+
+    fn now(&self) -> Instant {
+        (self.clock)()
+    }
+}
+
+/// Minimum combined byte length of canonical `systemInstruction` + `tools` JSON required before
+/// attempting Vertex AI explicit context cache creation.
+pub const DEFAULT_VERTEX_CACHE_MIN_BYTES: usize = 8_192;
+
+const VERTEX_EXPLICIT_CACHE_CAPACITY: usize = 32;
+const VERTEX_CACHE_EXPIRY_MARGIN: Duration = Duration::from_secs(60);
+const VERTEX_DEFAULT_CACHE_TTL_SECS: u64 = 1800;
+const VERTEX_NEGATIVE_CACHE_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+const VERTEX_CACHE_CREATE_TIMEOUT: Duration = Duration::from_secs(30);
+const VERTEX_MAX_CACHE_LIFETIME: Duration = Duration::from_secs(30 * 24 * 3600);
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+struct Sha256 {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buffer: [0u8; 64],
+            buffer_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buffer_len > 0 {
+            let take = (64 - self.buffer_len).min(data.len());
+            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&data[..take]);
+            self.buffer_len += take;
+            data = &data[take..];
+            if self.buffer_len == 64 {
+                let block = self.buffer;
+                self.compress(&block);
+                self.buffer_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let block: [u8; 64] = data[..64].try_into().expect("64-byte SHA-256 chunk");
+            self.compress(&block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buffer[..data.len()].copy_from_slice(data);
+            self.buffer_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.update(&[0x80]);
+        let pad_len = if self.buffer_len <= 56 {
+            56 - self.buffer_len
+        } else {
+            120 - self.buffer_len
+        };
+        let zeros = [0u8; 64];
+        let mut remaining = pad_len;
+        while remaining > 0 {
+            let chunk = remaining.min(64);
+            self.update(&zeros[..chunk]);
+            remaining -= chunk;
+        }
+        self.update(&bit_len.to_be_bytes());
+        let mut digest = [0u8; 32];
+        for (i, &word) in self.state.iter().enumerate() {
+            digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        digest
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(h);
+    }
+}
+
+fn write_canonical_json(value: &Value, out: &mut String) {
+    match value {
+        Value::Object(map) => {
+            out.push('{');
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).expect("JSON string key serialization"));
+                out.push(':');
+                write_canonical_json(v, out);
+            }
+            out.push('}');
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        primitive => {
+            out.push_str(&serde_json::to_string(primitive).expect("JSON primitive serialization"));
+        }
+    }
+}
+
+fn canonical_json_string(value: &Value) -> String {
+    let mut out = String::new();
+    write_canonical_json(value, &mut out);
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ExplicitCacheKey([u8; 32]);
+
+impl ExplicitCacheKey {
+    fn compute(
+        vertex_base_url: &str,
+        model_id: &str,
+        canonical_system: Option<&str>,
+        canonical_tools: Option<&str>,
+    ) -> Self {
+        fn update_bytes(hasher: &mut Sha256, data: &[u8]) {
+            hasher.update(&(data.len() as u64).to_be_bytes());
+            hasher.update(data);
+        }
+
+        fn update_opt(hasher: &mut Sha256, opt: Option<&str>) {
+            match opt {
+                Some(s) => {
+                    hasher.update(&[1]);
+                    update_bytes(hasher, s.as_bytes());
+                }
+                None => hasher.update(&[0]),
+            }
+        }
+
+        let mut hasher = Sha256::new();
+        update_bytes(&mut hasher, vertex_base_url.as_bytes());
+        update_bytes(&mut hasher, model_id.as_bytes());
+        update_opt(&mut hasher, canonical_system);
+        update_opt(&mut hasher, canonical_tools);
+        Self(hasher.finalize())
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CachedContentEntry {
+    Active {
+        resource_name: String,
+        expires_at: Instant,
+        usable_until: Instant,
+        last_used: Instant,
+    },
+    Negative {
+        expires_at: Instant,
+        last_used: Instant,
+    },
+}
+
+impl CachedContentEntry {
+    fn last_used(&self) -> Instant {
+        match self {
+            Self::Active { last_used, .. } | Self::Negative { last_used, .. } => *last_used,
+        }
+    }
+
+    fn is_live(&self, now: Instant) -> bool {
+        match self {
+            Self::Active {
+                expires_at,
+                usable_until,
+                ..
+            } => now < *usable_until && now < *expires_at,
+            Self::Negative { expires_at, .. } => now < *expires_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CacheLookup {
+    Hit(String),
+    Negative,
+    Miss,
+}
+
+struct ExplicitContentCache {
+    entries: Mutex<HashMap<ExplicitCacheKey, CachedContentEntry>>,
+    capacity: usize,
+}
+
+impl ExplicitContentCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            capacity,
+        }
+    }
+
+    fn lookup(&self, key: &ExplicitCacheKey, now: Instant) -> CacheLookup {
+        let mut map = self
+            .entries
+            .lock()
+            .expect("Vertex AI explicit content cache lock poisoned");
+        let outcome = match map.get_mut(key) {
+            Some(CachedContentEntry::Active {
+                resource_name,
+                expires_at,
+                usable_until,
+                last_used,
+            }) if now < *usable_until && now < *expires_at => {
+                *last_used = now;
+                return CacheLookup::Hit(resource_name.clone());
+            }
+            Some(CachedContentEntry::Negative {
+                expires_at,
+                last_used,
+            }) if now < *expires_at => {
+                *last_used = now;
+                return CacheLookup::Negative;
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if outcome {
+            map.remove(key);
+        }
+        CacheLookup::Miss
+    }
+
+    fn insert(&self, key: ExplicitCacheKey, entry: CachedContentEntry, now: Instant) {
+        let mut map = self
+            .entries
+            .lock()
+            .expect("Vertex AI explicit content cache lock poisoned");
+        map.retain(|_, v| v.is_live(now));
+        while map.len() >= self.capacity && !map.contains_key(&key) {
+            let oldest = map
+                .iter()
+                .min_by_key(|(_, v)| v.last_used())
+                .map(|(k, _)| *k);
+            match oldest {
+                Some(old_key) => {
+                    map.remove(&old_key);
+                }
+                None => break,
+            }
+        }
+        map.insert(key, entry);
+    }
+
+    fn insert_active(
+        &self,
+        key: ExplicitCacheKey,
+        resource_name: String,
+        expires_at: Instant,
+        usable_until: Instant,
+        now: Instant,
+    ) {
+        if now < usable_until && now < expires_at {
+            self.insert(
+                key,
+                CachedContentEntry::Active {
+                    resource_name,
+                    expires_at,
+                    usable_until,
+                    last_used: now,
+                },
+                now,
+            );
+        }
+    }
+
+    fn insert_negative(&self, key: ExplicitCacheKey, expires_at: Instant, now: Instant) {
+        if now < expires_at {
+            self.insert(
+                key,
+                CachedContentEntry::Negative {
+                    expires_at,
+                    last_used: now,
+                },
+                now,
+            );
+        }
+    }
+
+    fn evict(&self, key: &ExplicitCacheKey) {
+        let mut map = self
+            .entries
+            .lock()
+            .expect("Vertex AI explicit content cache lock poisoned");
+        map.remove(key);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .expect("Vertex AI explicit content cache lock poisoned")
+            .len()
+    }
+}
+
+fn vertex_explicit_cache() -> &'static ExplicitContentCache {
+    static CACHE: OnceLock<ExplicitContentCache> = OnceLock::new();
+    CACHE.get_or_init(|| ExplicitContentCache::new(VERTEX_EXPLICIT_CACHE_CAPACITY))
+}
+
+fn vertex_explicit_cache_enabled_from(val: Option<&str>) -> bool {
+    match val {
+        Some(s) => !matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off"
+        ),
+        None => true,
+    }
+}
+
+fn vertex_explicit_cache_enabled_from_env() -> bool {
+    vertex_explicit_cache_enabled_from(std::env::var("BLYTE_VERTEX_EXPLICIT_CACHE").ok().as_deref())
+}
+
+fn vertex_cache_ttl_secs_from(val: Option<&str>) -> u64 {
+    val.and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(VERTEX_DEFAULT_CACHE_TTL_SECS)
+}
+
+fn vertex_cache_ttl_secs_from_env() -> u64 {
+    vertex_cache_ttl_secs_from(std::env::var("BLYTE_VERTEX_CACHE_TTL_SECS").ok().as_deref())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VertexCacheTarget {
+    location_base: String,
+    cached_contents_url: String,
+    model_resource: String,
+}
+
+fn derive_vertex_cache_target(
+    endpoint_url: &str,
+    project: &str,
+    location: &str,
+    model: &str,
+) -> VertexCacheTarget {
+    let without_query = endpoint_url.split('?').next().unwrap_or(endpoint_url);
+    let without_action = without_query
+        .strip_suffix(":streamGenerateContent")
+        .or_else(|| without_query.strip_suffix(":generateContent"))
+        .unwrap_or(without_query);
+
+    if let Some((base, model_tail)) = without_action.split_once("/publishers/google/models/") {
+        let location_base = base.trim_end_matches('/').to_string();
+        let cached_contents_url = format!("{location_base}/cachedContents");
+        let model_resource = if let Some(idx) = location_base.find("/projects/") {
+            format!(
+                "{}/publishers/google/models/{model_tail}",
+                &location_base[idx + 1..]
+            )
+        } else {
+            format!("projects/{project}/locations/{location}/publishers/google/models/{model_tail}")
+        };
+        return VertexCacheTarget {
+            location_base,
+            cached_contents_url,
+            model_resource,
+        };
+    }
+
+    let location_base = without_action
+        .rsplit_once('/')
+        .map(|(prefix, _)| prefix)
+        .unwrap_or(without_action)
+        .trim_end_matches('/')
+        .to_string();
+    let cached_contents_url = format!("{location_base}/cachedContents");
+    let model_resource =
+        format!("projects/{project}/locations/{location}/publishers/google/models/{model}");
+    VertexCacheTarget {
+        location_base,
+        cached_contents_url,
+        model_resource,
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn parse_rfc3339_utc(s: &str) -> Option<Duration> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let minute: i64 = s.get(14..16)?.parse().ok()?;
+    let second: i64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    let mut rest = &s[19..];
+    let mut nanos: u32 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len == 0 {
+            return None;
+        }
+        let frac = &after_dot[..digits_len];
+        let mut mul: u32 = 100_000_000;
+        for b in frac.bytes().take(9) {
+            nanos += u32::from(b - b'0') * mul;
+            mul /= 10;
+        }
+        rest = &after_dot[digits_len..];
+    }
+
+    let offset_secs: i64 = if matches!(rest, "Z" | "z") {
+        0
+    } else if rest.len() == 6 && rest.as_bytes()[3] == b':' {
+        let sign = match rest.as_bytes()[0] {
+            b'+' => 1i64,
+            b'-' => -1i64,
+            _ => return None,
+        };
+        let tz_h: i64 = rest.get(1..3)?.parse().ok()?;
+        let tz_m: i64 = rest.get(4..6)?.parse().ok()?;
+        if !(0..=23).contains(&tz_h) || !(0..=59).contains(&tz_m) {
+            return None;
+        }
+        sign * (tz_h * 3600 + tz_m * 60)
+    } else {
+        return None;
+    };
+
+    let days = days_from_civil(year, month, day);
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second)?
+        .checked_sub(offset_secs)?;
+    if secs < 0 {
+        return None;
+    }
+    Some(Duration::new(secs as u64, nanos))
+}
+
+fn compute_expires_at(now: Instant, ttl: Duration, expire_time: Option<&str>) -> Instant {
+    let remaining = expire_time
+        .and_then(parse_rfc3339_utc)
+        .and_then(|expire_unix| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .map(|now_unix| expire_unix.saturating_sub(now_unix))
+        })
+        .unwrap_or(ttl)
+        .min(VERTEX_MAX_CACHE_LIFETIME);
+    now.checked_add(remaining)
+        .unwrap_or(now + ttl.min(VERTEX_MAX_CACHE_LIFETIME))
+}
+
+fn compute_usable_until(now: Instant, expires_at: Instant) -> Instant {
+    let lifetime = expires_at.saturating_duration_since(now);
+    let margin = VERTEX_CACHE_EXPIRY_MARGIN.min(lifetime / 2);
+    expires_at.checked_sub(margin).unwrap_or(now)
+}
+
+fn build_system_instruction(req: &Request) -> Option<Value> {
+    if req.system.trim().is_empty() {
+        None
+    } else {
+        Some(json!({"parts": [{"text": req.system}]}))
+    }
+}
+
+fn build_tools_value(req: &Request) -> Option<Value> {
+    if req.tools.is_empty() {
+        None
+    } else {
+        let decls: Vec<Value> = req
+            .tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "parametersJsonSchema": t.parameters
+                })
+            })
+            .collect();
+        Some(json!([{ "functionDeclarations": decls }]))
+    }
+}
+
+fn is_vertex_auth_403(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    crate::health::has_explicit_gcloud_auth_marker(&lower)
+        || lower.contains("unauthenticated")
+        || lower.contains("invalid_credentials")
+        || lower.contains("access_token")
+}
+
+fn is_cached_content_error(status: u16, body: &str) -> bool {
+    if status == 404 {
+        return true;
+    }
+    if status == 400 {
+        let lower = body.to_ascii_lowercase();
+        return lower.contains("cachedcontent")
+            || lower.contains("cached_content")
+            || lower.contains("cached content")
+            || (lower.contains("cache")
+                && (lower.contains("expired")
+                    || lower.contains("not found")
+                    || lower.contains("invalid")));
+    }
+    false
 }
 
 /// Authentication credentials for Gemini: API key or Vertex AI.
@@ -438,6 +1053,9 @@ pub struct Gemini {
     idle_timeout: Option<Duration>,
     stream_cap: Option<Duration>,
     helper_timeout_grace: Duration,
+    vertex_explicit_cache: Option<bool>,
+    vertex_cache_min_bytes: usize,
+    vertex_cache_ttl: Option<Duration>,
     last_timing: Mutex<Option<StreamTiming>>,
 }
 
@@ -458,6 +1076,9 @@ impl Gemini {
             idle_timeout: None,
             stream_cap: None,
             helper_timeout_grace: DEFAULT_HELPER_TIMEOUT_GRACE,
+            vertex_explicit_cache: None,
+            vertex_cache_min_bytes: DEFAULT_VERTEX_CACHE_MIN_BYTES,
+            vertex_cache_ttl: None,
             last_timing: Mutex::new(None),
         })
     }
@@ -499,6 +1120,9 @@ impl Gemini {
             idle_timeout: None,
             stream_cap: None,
             helper_timeout_grace: DEFAULT_HELPER_TIMEOUT_GRACE,
+            vertex_explicit_cache: None,
+            vertex_cache_min_bytes: DEFAULT_VERTEX_CACHE_MIN_BYTES,
+            vertex_cache_ttl: None,
             last_timing: Mutex::new(None),
         })
     }
@@ -515,6 +1139,9 @@ impl Gemini {
             idle_timeout: None,
             stream_cap: None,
             helper_timeout_grace: DEFAULT_HELPER_TIMEOUT_GRACE,
+            vertex_explicit_cache: None,
+            vertex_cache_min_bytes: DEFAULT_VERTEX_CACHE_MIN_BYTES,
+            vertex_cache_ttl: None,
             last_timing: Mutex::new(None),
         }
     }
@@ -531,6 +1158,9 @@ impl Gemini {
             idle_timeout: None,
             stream_cap: None,
             helper_timeout_grace: DEFAULT_HELPER_TIMEOUT_GRACE,
+            vertex_explicit_cache: None,
+            vertex_cache_min_bytes: DEFAULT_VERTEX_CACHE_MIN_BYTES,
+            vertex_cache_ttl: None,
             last_timing: Mutex::new(None),
         }
     }
@@ -550,6 +1180,27 @@ impl Gemini {
     #[doc(hidden)]
     pub fn with_helper_timeout_grace(mut self, grace: Duration) -> Self {
         self.helper_timeout_grace = grace;
+        self
+    }
+
+    /// Override the minimum byte threshold for Vertex AI explicit context caching.
+    #[doc(hidden)]
+    pub fn with_vertex_cache_min_bytes(mut self, min_bytes: usize) -> Self {
+        self.vertex_cache_min_bytes = min_bytes;
+        self
+    }
+
+    /// Override the TTL sent when creating Vertex AI explicit context caches.
+    #[doc(hidden)]
+    pub fn with_vertex_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.vertex_cache_ttl = Some(ttl);
+        self
+    }
+
+    /// Explicitly enable or disable Vertex AI explicit context caching on this client.
+    #[doc(hidden)]
+    pub fn with_vertex_explicit_cache(mut self, enabled: bool) -> Self {
+        self.vertex_explicit_cache = Some(enabled);
         self
     }
 
@@ -628,6 +1279,13 @@ impl Gemini {
     /// Build the request body. Separated from the HTTP call so the wire shape is testable
     /// without a network or a key -- the mapping is where the bugs live, not the POST.
     pub fn body(&self, req: &Request) -> Value {
+        self.body_with_cached_content(req, None)
+    }
+
+    /// Build the request body, optionally referencing a Vertex AI explicit `cachedContent`
+    /// resource. When `cached_content` is `Some`, `systemInstruction`, `tools`, and `toolConfig`
+    /// are omitted because Vertex AI rejects requests combining them with `cachedContent`.
+    pub fn body_with_cached_content(&self, req: &Request, cached_content: Option<&str>) -> Value {
         let mut contents: Vec<Value> = Vec::new();
         let mut prev: Option<&Message> = None;
         for m in &req.messages {
@@ -702,22 +1360,15 @@ impl Gemini {
         }
 
         let mut body = json!({ "contents": contents });
-        if !req.system.trim().is_empty() {
-            body["systemInstruction"] = json!({"parts": [{"text": req.system}]});
-        }
-        if !req.tools.is_empty() {
-            let decls: Vec<Value> = req
-                .tools
-                .iter()
-                .map(|t| {
-                    json!({
-                        "name": t.name,
-                        "description": t.description,
-                        "parametersJsonSchema": t.parameters
-                    })
-                })
-                .collect();
-            body["tools"] = json!([{ "functionDeclarations": decls }]);
+        if let Some(name) = cached_content {
+            body["cachedContent"] = json!(name);
+        } else {
+            if let Some(sys) = build_system_instruction(req) {
+                body["systemInstruction"] = sys;
+            }
+            if let Some(tools) = build_tools_value(req) {
+                body["tools"] = tools;
+            }
         }
         let mut generation = serde_json::Map::new();
         if let Some(max) = req.max_output_tokens {
@@ -1364,7 +2015,322 @@ fn start_stream_request(
     }
 }
 
+fn fetch_vertex_token_with_deadline(
+    vertex: &VertexAuth,
+    deadline: Instant,
+    cap: Duration,
+    req_timeout: Option<Duration>,
+    started: Instant,
+    timing: &mut Option<StreamTiming>,
+) -> Result<String, ProviderError> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        *timing = Some(no_data_timing(started));
+        return Err(crate::with_request_timeout_message(
+            ProviderError::Transport(format!("timed out: stream exceeded {cap:?}")),
+            req_timeout,
+            started,
+        ));
+    }
+    match vertex.get_token_with_timeout(rem) {
+        Ok(t) => Ok(t),
+        Err(e) => {
+            if !e.is_auth_error() && Instant::now() >= deadline {
+                *timing = Some(no_data_timing(started));
+                return Err(crate::with_request_timeout_message(
+                    ProviderError::Transport(format!("timed out: stream exceeded {cap:?}")),
+                    req_timeout,
+                    started,
+                ));
+            }
+            Err(e)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_vertex_stream_request(
+    agent: &ureq::Agent,
+    url: &str,
+    vertex: &VertexAuth,
+    token: &mut String,
+    body_bytes: Arc<[u8]>,
+    timeouts: StreamTimeouts,
+    req_timeout: Option<Duration>,
+    started: Instant,
+    timing: &mut Option<StreamTiming>,
+) -> Result<HeadOutcome, ProviderError> {
+    let first = start_stream_request(
+        agent.clone(),
+        url.to_string(),
+        ("Authorization", format!("Bearer {token}")),
+        Arc::clone(&body_bytes),
+        timeouts,
+    );
+    if matches!(first, HeadOutcome::Api { status: 401, .. }) {
+        vertex.invalidate_token();
+        *token = fetch_vertex_token_with_deadline(
+            vertex,
+            timeouts.deadline,
+            timeouts.cap,
+            req_timeout,
+            started,
+            timing,
+        )?;
+        if timeouts
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .is_zero()
+        {
+            *timing = Some(no_data_timing(started));
+            return Err(crate::with_request_timeout_message(
+                ProviderError::Transport(format!("timed out: stream exceeded {:?}", timeouts.cap)),
+                req_timeout,
+                started,
+            ));
+        }
+        let second = start_stream_request(
+            agent.clone(),
+            url.to_string(),
+            ("Authorization", format!("Bearer {token}")),
+            body_bytes,
+            timeouts,
+        );
+        if let HeadOutcome::Api { status: 401, body } = second {
+            *timing = Some(no_data_timing(started));
+            return Err(ProviderError::Auth(format!(
+                "Vertex AI rejected credentials (HTTP 401) after token refresh: {}; run `{}`",
+                body.trim(),
+                crate::health::GCLOUD_ADC_RECOVERY_COMMAND
+            )));
+        }
+        if let HeadOutcome::Api { status: 403, body } = second {
+            if is_vertex_auth_403(&body) {
+                *timing = Some(no_data_timing(started));
+                return Err(ProviderError::Auth(format!(
+                    "Vertex AI authentication rejected (HTTP 403): {}; run `{}`",
+                    body.trim(),
+                    crate::health::GCLOUD_ADC_RECOVERY_COMMAND
+                )));
+            }
+            return Ok(HeadOutcome::Api { status: 403, body });
+        }
+        Ok(second)
+    } else if let HeadOutcome::Api { status: 403, body } = first {
+        if is_vertex_auth_403(&body) {
+            *timing = Some(no_data_timing(started));
+            return Err(ProviderError::Auth(format!(
+                "Vertex AI authentication rejected (HTTP 403): {}; run `{}`",
+                body.trim(),
+                crate::health::GCLOUD_ADC_RECOVERY_COMMAND
+            )));
+        }
+        Ok(HeadOutcome::Api { status: 403, body })
+    } else {
+        Ok(first)
+    }
+}
+
 impl Gemini {
+    fn vertex_explicit_cache_enabled(&self) -> bool {
+        self.vertex_explicit_cache
+            .unwrap_or_else(vertex_explicit_cache_enabled_from_env)
+    }
+
+    fn vertex_cache_ttl(&self) -> Duration {
+        self.vertex_cache_ttl
+            .unwrap_or_else(|| Duration::from_secs(vertex_cache_ttl_secs_from_env()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_vertex_cached_content(
+        &self,
+        agent: &ureq::Agent,
+        endpoint_url: &str,
+        vertex: &VertexAuth,
+        token: &mut String,
+        req: &Request,
+        timeouts: StreamTimeouts,
+        started: Instant,
+        timing: &mut Option<StreamTiming>,
+    ) -> Result<Option<(ExplicitCacheKey, String)>, ProviderError> {
+        if !self.vertex_explicit_cache_enabled() {
+            return Ok(None);
+        }
+        let system_val = build_system_instruction(req);
+        let tools_val = build_tools_value(req);
+        if system_val.is_none() && tools_val.is_none() {
+            return Ok(None);
+        }
+        let canonical_system = system_val.as_ref().map(canonical_json_string);
+        let canonical_tools = tools_val.as_ref().map(canonical_json_string);
+        let combined_bytes = canonical_system.as_ref().map_or(0, String::len)
+            + canonical_tools.as_ref().map_or(0, String::len);
+        if combined_bytes < self.vertex_cache_min_bytes {
+            return Ok(None);
+        }
+
+        let target = derive_vertex_cache_target(
+            endpoint_url,
+            &vertex.project,
+            &vertex.location,
+            &self.model,
+        );
+        let key = ExplicitCacheKey::compute(
+            &target.location_base,
+            &self.model,
+            canonical_system.as_deref(),
+            canonical_tools.as_deref(),
+        );
+        let cache = vertex_explicit_cache();
+        let now = vertex.now();
+        match cache.lookup(&key, now) {
+            CacheLookup::Hit(resource_name) => return Ok(Some((key, resource_name))),
+            CacheLookup::Negative => return Ok(None),
+            CacheLookup::Miss => {}
+        }
+
+        let ttl = self.vertex_cache_ttl();
+        let mut create_body = json!({
+            "model": target.model_resource,
+            "ttl": format!("{}s", ttl.as_secs().max(1)),
+        });
+        if let Some(sys) = system_val {
+            create_body["systemInstruction"] = sys;
+        }
+        if let Some(tools) = tools_val {
+            create_body["tools"] = tools;
+        }
+        let payload = serde_json::to_vec(&create_body).map_err(|e| {
+            ProviderError::Parse(format!("failed to serialize cachedContents body: {e}"))
+        })?;
+
+        let rem = timeouts.deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            *timing = Some(no_data_timing(started));
+            return Err(crate::with_request_timeout_message(
+                ProviderError::Transport(format!("timed out: stream exceeded {:?}", timeouts.cap)),
+                req.timeout,
+                started,
+            ));
+        }
+
+        let post_once =
+            |tok: &str, timeout: Duration| -> Result<ureq::Response, Box<ureq::Error>> {
+                agent
+                    .post(&target.cached_contents_url)
+                    .timeout(timeout)
+                    .set("Authorization", &format!("Bearer {tok}"))
+                    .set("content-type", "application/json")
+                    .send_bytes(&payload)
+                    .map_err(Box::new)
+            };
+
+        let first_timeout = rem.min(VERTEX_CACHE_CREATE_TIMEOUT);
+        let resp = match post_once(token, first_timeout) {
+            Err(err) if matches!(*err, ureq::Error::Status(401, _)) => {
+                vertex.invalidate_token();
+                *token = fetch_vertex_token_with_deadline(
+                    vertex,
+                    timeouts.deadline,
+                    timeouts.cap,
+                    req.timeout,
+                    started,
+                    timing,
+                )?;
+                let rem_retry = timeouts.deadline.saturating_duration_since(Instant::now());
+                if rem_retry.is_zero() {
+                    *timing = Some(no_data_timing(started));
+                    return Err(crate::with_request_timeout_message(
+                        ProviderError::Transport(format!(
+                            "timed out: stream exceeded {:?}",
+                            timeouts.cap
+                        )),
+                        req.timeout,
+                        started,
+                    ));
+                }
+                match post_once(token, rem_retry.min(VERTEX_CACHE_CREATE_TIMEOUT)) {
+                    Err(err) if matches!(*err, ureq::Error::Status(401, _)) => {
+                        let body = match *err {
+                            ureq::Error::Status(_, r) => r.into_string().unwrap_or_default(),
+                            _ => String::new(),
+                        };
+                        *timing = Some(no_data_timing(started));
+                        return Err(ProviderError::Auth(format!(
+                            "Vertex AI rejected credentials (HTTP 401) after token refresh: {}; run `{}`",
+                            body.trim(),
+                            crate::health::GCLOUD_ADC_RECOVERY_COMMAND
+                        )));
+                    }
+                    other => other,
+                }
+            }
+            other => other,
+        };
+
+        let finished_now = vertex.now();
+        match resp.map_err(|e| *e) {
+            Ok(r) => {
+                let Ok(v) = r.into_json::<Value>() else {
+                    return Ok(None);
+                };
+                let Some(name) = v
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                else {
+                    return Ok(None);
+                };
+                let expire_time = v.get("expireTime").and_then(|e| e.as_str());
+                let expires_at = compute_expires_at(finished_now, ttl, expire_time);
+                let usable_until = compute_usable_until(finished_now, expires_at);
+                cache.insert_active(key, name.clone(), expires_at, usable_until, finished_now);
+                Ok(Some((key, name)))
+            }
+            Err(ureq::Error::Status(403, r)) => {
+                let body = r.into_string().unwrap_or_default();
+                if is_vertex_auth_403(&body) {
+                    *timing = Some(no_data_timing(started));
+                    return Err(ProviderError::Auth(format!(
+                        "Vertex AI authentication rejected (HTTP 403): {}; run `{}`",
+                        body.trim(),
+                        crate::health::GCLOUD_ADC_RECOVERY_COMMAND
+                    )));
+                }
+                cache.insert_negative(
+                    key,
+                    finished_now + VERTEX_NEGATIVE_CACHE_COOLDOWN,
+                    finished_now,
+                );
+                Ok(None)
+            }
+            Err(ureq::Error::Status(status, _)) if (400..500).contains(&status) => {
+                cache.insert_negative(
+                    key,
+                    finished_now + VERTEX_NEGATIVE_CACHE_COOLDOWN,
+                    finished_now,
+                );
+                Ok(None)
+            }
+            Err(ureq::Error::Status(_, _)) | Err(ureq::Error::Transport(_)) => {
+                if Instant::now() >= timeouts.deadline {
+                    *timing = Some(no_data_timing(started));
+                    return Err(crate::with_request_timeout_message(
+                        ProviderError::Transport(format!(
+                            "timed out: stream exceeded {:?}",
+                            timeouts.cap
+                        )),
+                        req.timeout,
+                        started,
+                    ));
+                }
+                Ok(None)
+            }
+        }
+    }
+
     /// One streaming call. `timing` is set once the call has been sent, on success and on error.
     fn complete_timed(
         &self,
@@ -1373,9 +2339,6 @@ impl Gemini {
     ) -> Result<Response, ProviderError> {
         let url = self.endpoint_url();
         let agent = crate::streaming_http_client().clone();
-        let body_bytes: Arc<[u8]> = serde_json::to_vec(&self.body(req))
-            .map_err(|e| ProviderError::Parse(format!("failed to serialize request body: {e}")))?
-            .into();
         let base_idle = self
             .idle_timeout
             .unwrap_or_else(|| Duration::from_secs(crate::model_idle_timeout_secs()));
@@ -1396,115 +2359,77 @@ impl Gemini {
         };
 
         let outcome = match &self.auth {
-            Auth::ApiKey(key) => start_stream_request(
-                agent,
-                url,
-                ("x-goog-api-key", key.clone()),
-                body_bytes,
-                timeouts,
-            ),
+            Auth::ApiKey(key) => {
+                let body_bytes: Arc<[u8]> = serde_json::to_vec(&self.body(req))
+                    .map_err(|e| {
+                        ProviderError::Parse(format!("failed to serialize request body: {e}"))
+                    })?
+                    .into();
+                start_stream_request(
+                    agent,
+                    url,
+                    ("x-goog-api-key", key.clone()),
+                    body_bytes,
+                    timeouts,
+                )
+            }
             Auth::Vertex(vertex) => {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    *timing = Some(no_data_timing(started));
-                    return Err(crate::with_request_timeout_message(
-                        ProviderError::Transport(format!("timed out: stream exceeded {cap:?}")),
-                        req.timeout,
-                        started,
-                    ));
-                }
-                let token = match vertex.get_token_with_timeout(rem) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        if !e.is_auth_error() && Instant::now() >= deadline {
-                            *timing = Some(no_data_timing(started));
-                            return Err(crate::with_request_timeout_message(
-                                ProviderError::Transport(format!(
-                                    "timed out: stream exceeded {cap:?}"
-                                )),
+                let mut token = fetch_vertex_token_with_deadline(
+                    vertex,
+                    deadline,
+                    cap,
+                    req.timeout,
+                    started,
+                    timing,
+                )?;
+                let cached = self.resolve_vertex_cached_content(
+                    &agent, &url, vertex, &mut token, req, timeouts, started, timing,
+                )?;
+                let body_bytes: Arc<[u8]> = serde_json::to_vec(
+                    &self.body_with_cached_content(req, cached.as_ref().map(|(_, n)| n.as_str())),
+                )
+                .map_err(|e| {
+                    ProviderError::Parse(format!("failed to serialize request body: {e}"))
+                })?
+                .into();
+                let mut outcome = send_vertex_stream_request(
+                    &agent,
+                    &url,
+                    vertex,
+                    &mut token,
+                    body_bytes,
+                    timeouts,
+                    req.timeout,
+                    started,
+                    timing,
+                )?;
+                if let Some((cache_key, _)) = cached {
+                    if let HeadOutcome::Api { status, ref body } = outcome {
+                        if is_cached_content_error(status, body) {
+                            vertex_explicit_cache().evict(&cache_key);
+                            let fallback_bytes: Arc<[u8]> =
+                                serde_json::to_vec(&self.body_with_cached_content(req, None))
+                                    .map_err(|e| {
+                                        ProviderError::Parse(format!(
+                                            "failed to serialize request body: {e}"
+                                        ))
+                                    })?
+                                    .into();
+                            outcome = send_vertex_stream_request(
+                                &agent,
+                                &url,
+                                vertex,
+                                &mut token,
+                                fallback_bytes,
+                                timeouts,
                                 req.timeout,
                                 started,
-                            ));
+                                timing,
+                            )?;
                         }
-                        return Err(e);
                     }
-                };
-                let first = start_stream_request(
-                    agent.clone(),
-                    url.clone(),
-                    ("Authorization", format!("Bearer {token}")),
-                    Arc::clone(&body_bytes),
-                    timeouts,
-                );
-                if matches!(first, HeadOutcome::Api { status: 401, .. }) {
-                    let rem = deadline.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        *timing = Some(no_data_timing(started));
-                        return Err(crate::with_request_timeout_message(
-                            ProviderError::Transport(format!("timed out: stream exceeded {cap:?}")),
-                            req.timeout,
-                            started,
-                        ));
-                    }
-                    vertex.invalidate_token();
-                    let new_token = match vertex.get_token_with_timeout(rem) {
-                        Ok(t) => t,
-                        Err(e) => {
-                            if !e.is_auth_error() && Instant::now() >= deadline {
-                                *timing = Some(no_data_timing(started));
-                                return Err(crate::with_request_timeout_message(
-                                    ProviderError::Transport(format!(
-                                        "timed out: stream exceeded {cap:?}"
-                                    )),
-                                    req.timeout,
-                                    started,
-                                ));
-                            }
-                            return Err(e);
-                        }
-                    };
-                    if deadline.saturating_duration_since(Instant::now()).is_zero() {
-                        *timing = Some(no_data_timing(started));
-                        return Err(crate::with_request_timeout_message(
-                            ProviderError::Transport(format!("timed out: stream exceeded {cap:?}")),
-                            req.timeout,
-                            started,
-                        ));
-                    }
-                    let second = start_stream_request(
-                        agent,
-                        url,
-                        ("Authorization", format!("Bearer {new_token}")),
-                        body_bytes,
-                        timeouts,
-                    );
-                    if let HeadOutcome::Api { status: 401, body } = second {
-                        *timing = Some(no_data_timing(started));
-                        return Err(ProviderError::Auth(format!(
-                            "Vertex AI rejected credentials (HTTP 401) after token refresh: {}; run `{}`",
-                            body.trim(),
-                            crate::health::GCLOUD_ADC_RECOVERY_COMMAND
-                        )));
-                    }
-                    second
-                } else if let HeadOutcome::Api { status: 403, body } = first {
-                    let lower = body.to_ascii_lowercase();
-                    if crate::health::has_explicit_gcloud_auth_marker(&lower)
-                        || lower.contains("unauthenticated")
-                        || lower.contains("invalid_credentials")
-                        || lower.contains("access_token")
-                    {
-                        *timing = Some(no_data_timing(started));
-                        return Err(ProviderError::Auth(format!(
-                            "Vertex AI authentication rejected (HTTP 403): {}; run `{}`",
-                            body.trim(),
-                            crate::health::GCLOUD_ADC_RECOVERY_COMMAND
-                        )));
-                    }
-                    HeadOutcome::Api { status: 403, body }
-                } else {
-                    first
                 }
+                outcome
             }
         };
 
@@ -1740,5 +2665,282 @@ mod tests {
             Err(other) => panic!("expected Auth error, got {other:?}"),
             Ok(tok) => panic!("expected poisoned cached token lock to fail, got {tok}"),
         }
+    }
+
+    fn hex_digest(bytes: &[u8; 32]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(64);
+        for &b in bytes {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    #[test]
+    fn test_sha256_known_vectors() {
+        let h_empty = Sha256::new();
+        assert_eq!(
+            hex_digest(&h_empty.finalize()),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let mut h_abc = Sha256::new();
+        h_abc.update(b"abc");
+        assert_eq!(
+            hex_digest(&h_abc.finalize()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let mut h_long = Sha256::new();
+        h_long.update(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+        assert_eq!(
+            hex_digest(&h_long.finalize()),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn test_canonical_json_sorts_object_keys_recursively() {
+        let a: Value = serde_json::from_str(r#"{"b":1,"a":{"d":4,"c":3},"arr":[{"z":1,"y":2}]}"#)
+            .expect("parse a");
+        let b: Value = serde_json::from_str(r#"{"a":{"c":3,"d":4},"arr":[{"y":2,"z":1}],"b":1}"#)
+            .expect("parse b");
+        assert_eq!(canonical_json_string(&a), canonical_json_string(&b));
+        assert_eq!(
+            canonical_json_string(&a),
+            r#"{"a":{"c":3,"d":4},"arr":[{"y":2,"z":1}],"b":1}"#
+        );
+    }
+
+    #[test]
+    fn test_explicit_cache_key_determinism_and_sensitivity() {
+        let k1 = ExplicitCacheKey::compute("https://base", "m1", Some("sys"), Some("tools"));
+        let k2 = ExplicitCacheKey::compute("https://base", "m1", Some("sys"), Some("tools"));
+        assert_eq!(k1, k2);
+        assert_ne!(
+            k1,
+            ExplicitCacheKey::compute("https://other", "m1", Some("sys"), Some("tools"))
+        );
+        assert_ne!(
+            k1,
+            ExplicitCacheKey::compute("https://base", "m2", Some("sys"), Some("tools"))
+        );
+        assert_ne!(
+            k1,
+            ExplicitCacheKey::compute("https://base", "m1", Some("sys2"), Some("tools"))
+        );
+        assert_ne!(
+            k1,
+            ExplicitCacheKey::compute("https://base", "m1", Some("sys"), Some("tools2"))
+        );
+        assert_ne!(
+            ExplicitCacheKey::compute("https://base", "m1", None, Some("tools")),
+            ExplicitCacheKey::compute("https://base", "m1", Some(""), Some("tools"))
+        );
+    }
+
+    #[test]
+    fn test_derive_vertex_cache_target_variants() {
+        let global = derive_vertex_cache_target(
+            &vertex_url("my-proj", "global", "gemini-4-argon-high"),
+            "my-proj",
+            "global",
+            "gemini-4-argon",
+        );
+        assert_eq!(
+            global.location_base,
+            "https://aiplatform.googleapis.com/v1/projects/my-proj/locations/global"
+        );
+        assert_eq!(
+            global.cached_contents_url,
+            "https://aiplatform.googleapis.com/v1/projects/my-proj/locations/global/cachedContents"
+        );
+        assert_eq!(
+            global.model_resource,
+            "projects/my-proj/locations/global/publishers/google/models/gemini-4-argon"
+        );
+
+        let regional = derive_vertex_cache_target(
+            &vertex_url("my-proj", "us-central1", "gemini-3.8-flash"),
+            "my-proj",
+            "us-central1",
+            "gemini-3.8-flash",
+        );
+        assert_eq!(
+            regional.cached_contents_url,
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/my-proj/locations/us-central1/cachedContents"
+        );
+        assert_eq!(
+            regional.model_resource,
+            "projects/my-proj/locations/us-central1/publishers/google/models/gemini-3.8-flash"
+        );
+
+        let mock_publisher = derive_vertex_cache_target(
+            "http://127.0.0.1:9999/v1/projects/p/locations/us-east1/publishers/google/models/gemini-4-argon:streamGenerateContent?alt=sse",
+            "p",
+            "us-east1",
+            "gemini-4-argon",
+        );
+        assert_eq!(
+            mock_publisher.cached_contents_url,
+            "http://127.0.0.1:9999/v1/projects/p/locations/us-east1/cachedContents"
+        );
+        assert_eq!(
+            mock_publisher.model_resource,
+            "projects/p/locations/us-east1/publishers/google/models/gemini-4-argon"
+        );
+
+        let mock_bare = derive_vertex_cache_target(
+            "http://127.0.0.1:9999/gemini-4-argon:streamGenerateContent?alt=sse",
+            "p",
+            "global",
+            "gemini-4-argon",
+        );
+        assert_eq!(
+            mock_bare.cached_contents_url,
+            "http://127.0.0.1:9999/cachedContents"
+        );
+        assert_eq!(
+            mock_bare.model_resource,
+            "projects/p/locations/global/publishers/google/models/gemini-4-argon"
+        );
+    }
+
+    #[test]
+    fn test_vertex_explicit_cache_env_and_ttl_parsing() {
+        assert!(vertex_explicit_cache_enabled_from(None));
+        assert!(vertex_explicit_cache_enabled_from(Some("")));
+        assert!(vertex_explicit_cache_enabled_from(Some("1")));
+        assert!(vertex_explicit_cache_enabled_from(Some("true")));
+        assert!(!vertex_explicit_cache_enabled_from(Some("0")));
+        assert!(!vertex_explicit_cache_enabled_from(Some("false")));
+        assert!(!vertex_explicit_cache_enabled_from(Some("FALSE")));
+        assert!(!vertex_explicit_cache_enabled_from(Some(" off ")));
+        assert!(!vertex_explicit_cache_enabled_from(Some("Off")));
+
+        assert_eq!(vertex_cache_ttl_secs_from(None), 1800);
+        assert_eq!(vertex_cache_ttl_secs_from(Some("600")), 600);
+        assert_eq!(vertex_cache_ttl_secs_from(Some(" 3600 ")), 3600);
+        assert_eq!(vertex_cache_ttl_secs_from(Some("0")), 1800);
+        assert_eq!(vertex_cache_ttl_secs_from(Some("-10")), 1800);
+        assert_eq!(vertex_cache_ttl_secs_from(Some("invalid")), 1800);
+    }
+
+    #[test]
+    fn test_parse_rfc3339_utc_formats() {
+        assert_eq!(
+            parse_rfc3339_utc("1970-01-01T00:00:00Z"),
+            Some(Duration::from_secs(0))
+        );
+        assert_eq!(
+            parse_rfc3339_utc("2026-12-01T00:00:00Z"),
+            Some(Duration::from_secs(1_796_083_200))
+        );
+        assert_eq!(
+            parse_rfc3339_utc("2026-12-01T00:00:00.250000Z"),
+            Some(Duration::new(1_796_083_200, 250_000_000))
+        );
+        assert_eq!(
+            parse_rfc3339_utc("2026-12-01T02:00:00+02:00"),
+            Some(Duration::from_secs(1_796_083_200))
+        );
+        assert_eq!(parse_rfc3339_utc("not-a-timestamp"), None);
+        assert_eq!(parse_rfc3339_utc("2026-13-01T00:00:00Z"), None);
+    }
+
+    #[test]
+    fn test_explicit_content_cache_capacity_expiry_and_negative_cooldown() {
+        let cache = ExplicitContentCache::new(2);
+        let t0 = Instant::now();
+        let k1 = ExplicitCacheKey::compute("u", "m", Some("1"), None);
+        let k2 = ExplicitCacheKey::compute("u", "m", Some("2"), None);
+        let k3 = ExplicitCacheKey::compute("u", "m", Some("3"), None);
+
+        let exp = t0 + Duration::from_secs(1800);
+        let usable = compute_usable_until(t0, exp);
+        cache.insert_active(k1, "res/1".into(), exp, usable, t0);
+        cache.insert_active(k2, "res/2".into(), exp, usable, t0 + Duration::from_secs(1));
+        assert_eq!(cache.len(), 2);
+
+        assert_eq!(
+            cache.lookup(&k1, t0 + Duration::from_secs(2)),
+            CacheLookup::Hit("res/1".into())
+        );
+
+        cache.insert_active(k3, "res/3".into(), exp, usable, t0 + Duration::from_secs(3));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(
+            cache.lookup(&k2, t0 + Duration::from_secs(4)),
+            CacheLookup::Miss
+        );
+        assert_eq!(
+            cache.lookup(&k1, t0 + Duration::from_secs(4)),
+            CacheLookup::Hit("res/1".into())
+        );
+
+        assert_eq!(
+            cache.lookup(&k1, t0 + Duration::from_secs(1740)),
+            CacheLookup::Miss
+        );
+
+        let neg_exp = t0 + Duration::from_secs(600);
+        cache.insert_negative(k2, neg_exp, t0);
+        assert_eq!(
+            cache.lookup(&k2, t0 + Duration::from_secs(599)),
+            CacheLookup::Negative
+        );
+        assert_eq!(
+            cache.lookup(&k2, t0 + Duration::from_secs(600)),
+            CacheLookup::Miss
+        );
+    }
+
+    #[test]
+    fn test_is_cached_content_error_classification() {
+        assert!(is_cached_content_error(404, "not found"));
+        assert!(is_cached_content_error(
+            400,
+            r#"{"error":{"message":"CachedContent resource is expired"}}"#
+        ));
+        assert!(is_cached_content_error(400, "Invalid cached_content name"));
+        assert!(!is_cached_content_error(
+            400,
+            "Invalid thinkingLevel in generationConfig"
+        ));
+        assert!(!is_cached_content_error(
+            500,
+            "cachedContent internal error"
+        ));
+    }
+
+    #[test]
+    fn test_body_with_cached_content_omits_system_and_tools() {
+        let g = Gemini::new_vertex("p", "global").with_model("gemini-4-argon-high");
+        let req = Request {
+            system: "long system prompt".into(),
+            messages: vec![Message::User("hi".into())],
+            tools: vec![crate::ToolSpec {
+                name: "read".into(),
+                description: "read file".into(),
+                parameters: json!({"type": "object"}),
+            }],
+            max_output_tokens: Some(512),
+            timeout: None,
+        };
+        let uncached = g.body(&req);
+        assert!(uncached.get("cachedContent").is_none());
+        assert!(uncached.get("systemInstruction").is_some());
+        assert!(uncached.get("tools").is_some());
+
+        let cached = g
+            .body_with_cached_content(&req, Some("projects/p/locations/global/cachedContents/123"));
+        assert_eq!(
+            cached["cachedContent"],
+            "projects/p/locations/global/cachedContents/123"
+        );
+        assert!(cached.get("systemInstruction").is_none());
+        assert!(cached.get("tools").is_none());
+        assert!(cached.get("toolConfig").is_none());
+        assert!(cached.get("contents").is_some());
+        assert_eq!(cached["generationConfig"]["maxOutputTokens"], 512);
     }
 }
