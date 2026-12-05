@@ -38,6 +38,23 @@ pub type ProviderHealthChecker =
 /// Hook allowing callers and tests to override host provider re-authentication for a surface.
 pub type ProviderReauthRunner = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
+/// Hook allowing callers and tests to override custom CLI authentication checks for a surface.
+pub type CustomAuthChecker = Arc<
+    dyn Fn(
+            &crate::config::CustomAuthCheckConfig,
+            &Path,
+        ) -> crate::auth_checks::CustomAuthCheckResult
+        + Send
+        + Sync,
+>;
+
+/// Hook allowing callers and tests to override custom CLI re-authentication login commands for a surface.
+pub type CustomAuthLoginRunner = Arc<
+    dyn Fn(&crate::config::CustomAuthCheckConfig, &Path, Duration) -> Result<(), String>
+        + Send
+        + Sync,
+>;
+
 /// Per-provider health entry included in `GET /api/health/provider`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ProviderHealthEntry {
@@ -83,6 +100,7 @@ impl ProviderHealthPayload {
 struct CachedProviderHealth {
     surface_model: String,
     dispatch_model: Option<String>,
+    custom_auth_checks: Result<Vec<crate::config::CustomAuthCheckConfig>, String>,
     checked_at: u64,
     payload: ProviderHealthPayload,
 }
@@ -183,6 +201,9 @@ pub struct OpenCodes {
     provider_health_checker: Mutex<Option<ProviderHealthChecker>>,
     provider_reauth_state: Arc<Mutex<ProviderReauthState>>,
     provider_reauth_runner: Mutex<Option<ProviderReauthRunner>>,
+    custom_auth_checker: Mutex<Option<CustomAuthChecker>>,
+    custom_auth_login_runner: Mutex<Option<CustomAuthLoginRunner>>,
+    custom_auth_user_path: Mutex<Option<Option<PathBuf>>>,
 }
 
 impl OpenCodes {
@@ -196,6 +217,9 @@ impl OpenCodes {
             provider_health_checker: Mutex::new(None),
             provider_reauth_state: Arc::new(Mutex::new(ProviderReauthState::default())),
             provider_reauth_runner: Mutex::new(None),
+            custom_auth_checker: Mutex::new(None),
+            custom_auth_login_runner: Mutex::new(None),
+            custom_auth_user_path: Mutex::new(None),
         }
     }
 
@@ -344,6 +368,29 @@ impl Surface {
         if let Ok(mut guard) = self.open_codes.provider_reauth_runner.lock() {
             *guard = Some(runner);
         }
+    }
+
+    /// Installs a custom CLI authentication checker for this surface and clears any cached status.
+    pub fn set_custom_auth_checker(&self, checker: CustomAuthChecker) {
+        if let Ok(mut guard) = self.open_codes.custom_auth_checker.lock() {
+            *guard = Some(checker);
+        }
+        self.invalidate_provider_health_cache();
+    }
+
+    /// Installs a custom CLI re-authentication login runner for this surface.
+    pub fn set_custom_auth_login_runner(&self, runner: CustomAuthLoginRunner) {
+        if let Ok(mut guard) = self.open_codes.custom_auth_login_runner.lock() {
+            *guard = Some(runner);
+        }
+    }
+
+    /// Overrides the user-level `auth-checks.toml` path for this surface and clears any cached status.
+    pub fn set_custom_auth_checks_user_path(&self, path: Option<PathBuf>) {
+        if let Ok(mut guard) = self.open_codes.custom_auth_user_path.lock() {
+            *guard = Some(path);
+        }
+        self.invalidate_provider_health_cache();
     }
 
     /// Clears any cached `/api/health/provider` result for this surface.
@@ -3115,6 +3162,54 @@ fn check_single_provider(
     }
 }
 
+fn load_custom_auth_checks_for_surface(
+    surface: &Surface,
+) -> Result<Vec<crate::config::CustomAuthCheckConfig>, String> {
+    let override_user_path = surface
+        .open_codes
+        .custom_auth_user_path
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    match override_user_path {
+        Some(path_opt) => {
+            crate::config::load_auth_checks_with_user_path(&surface.root, path_opt.as_deref())
+        }
+        None => crate::config::load_auth_checks(&surface.root),
+    }
+}
+
+fn check_single_custom_auth(
+    custom_checker: Option<&CustomAuthChecker>,
+    cfg: &crate::config::CustomAuthCheckConfig,
+    cwd: &Path,
+) -> crate::auth_checks::CustomAuthCheckResult {
+    match custom_checker {
+        Some(checker) => checker(cfg, cwd),
+        None => crate::auth_checks::run_custom_auth_check(cfg, cwd),
+    }
+}
+
+fn custom_auth_entry_from_result(
+    surface: &Surface,
+    cfg: &crate::config::CustomAuthCheckConfig,
+    result: crate::auth_checks::CustomAuthCheckResult,
+) -> ProviderHealthEntry {
+    let status = if result.healthy {
+        "healthy"
+    } else {
+        "auth_expired"
+    };
+    ProviderHealthEntry {
+        scope: "custom".to_string(),
+        provider: redact_provider_health_text(surface, &cfg.name),
+        status: status.to_string(),
+        message: redact_provider_health_text(surface, &result.message),
+        remediation: redact_provider_health_text(surface, &result.login_command),
+        can_reauth: result.can_reauth,
+    }
+}
+
 fn current_reauth_snapshot(surface: &Surface) -> Result<(bool, Option<String>), String> {
     surface
         .open_codes
@@ -3131,11 +3226,13 @@ fn evaluate_provider_health(
 ) -> Result<ProviderHealthPayload, String> {
     let surface_model = surface.session.info().model;
     let dispatch_model = distinct_dispatch_model(surface, &surface_model);
+    let custom_auth_checks = load_custom_auth_checks_for_surface(surface);
     if !force {
         if let Ok(guard) = surface.open_codes.provider_health_cache.lock() {
             if let Some(cached) = guard.as_ref() {
                 if cached.surface_model == surface_model
                     && cached.dispatch_model == dispatch_model
+                    && cached.custom_auth_checks == custom_auth_checks
                     && now >= cached.checked_at
                     && now - cached.checked_at < PROVIDER_HEALTH_CACHE_TTL_SECS
                 {
@@ -3151,6 +3248,12 @@ fn evaluate_provider_health(
     let custom_checker = surface
         .open_codes
         .provider_health_checker
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let custom_auth_checker = surface
+        .open_codes
+        .custom_auth_checker
         .lock()
         .ok()
         .and_then(|g| g.clone());
@@ -3170,14 +3273,33 @@ fn evaluate_provider_health(
             dispatch_status,
         ));
     }
+    match &custom_auth_checks {
+        Ok(checks) => {
+            for cfg in checks {
+                let result =
+                    check_single_custom_auth(custom_auth_checker.as_ref(), cfg, &surface.root);
+                entries.push(custom_auth_entry_from_result(surface, cfg, result));
+            }
+        }
+        Err(err) => {
+            entries.push(ProviderHealthEntry {
+                scope: "custom".to_string(),
+                provider: "auth_checks".to_string(),
+                status: "misconfigured".to_string(),
+                message: redact_provider_health_text(surface, err),
+                remediation: String::new(),
+                can_reauth: false,
+            });
+        }
+    }
     let primary = if entries[0].status != "healthy" {
         entries[0].clone()
-    } else if let Some(unhealthy_dispatch) = entries
+    } else if let Some(unhealthy) = entries
         .iter()
         .skip(1)
         .find(|entry| entry.status != "healthy")
     {
-        unhealthy_dispatch.clone()
+        unhealthy.clone()
     } else {
         entries[0].clone()
     };
@@ -3204,6 +3326,7 @@ fn evaluate_provider_health(
         *guard = Some(CachedProviderHealth {
             surface_model,
             dispatch_model,
+            custom_auth_checks,
             checked_at: now,
             payload: payload.clone(),
         });
@@ -3314,21 +3437,76 @@ fn parse_reauth_provider_from_body(body: &[u8]) -> Result<Option<String>, String
     }
 }
 
+enum ReauthTarget {
+    Builtin(&'static str),
+    Custom(crate::config::CustomAuthCheckConfig),
+}
+
+impl ReauthTarget {
+    fn provider_name(&self) -> &str {
+        match self {
+            Self::Builtin(name) => name,
+            Self::Custom(cfg) => cfg.name.as_str(),
+        }
+    }
+}
+
+fn resolve_custom_reauth_target(
+    name: &str,
+    custom_checks: &[crate::config::CustomAuthCheckConfig],
+) -> Option<ReauthTarget> {
+    let trimmed = name.trim();
+    custom_checks
+        .iter()
+        .find(|cfg| cfg.name.trim() == trimmed && !cfg.login.trim().is_empty())
+        .cloned()
+        .map(ReauthTarget::Custom)
+}
+
+fn resolve_entry_reauth_target(
+    scope: &str,
+    provider: &str,
+    custom_checks: &[crate::config::CustomAuthCheckConfig],
+) -> Option<ReauthTarget> {
+    if scope == "custom" {
+        resolve_custom_reauth_target(provider, custom_checks)
+    } else {
+        canonical_reauth_provider(provider).map(ReauthTarget::Builtin)
+    }
+}
+
 fn handle_post_provider_reauth(surface: &Surface, req: &Request, now: u64) -> Response {
     let requested = match parse_reauth_provider_from_body(&req.body) {
         Ok(provider) => provider,
         Err(err) => return json_error(400, &err),
     };
+    let (custom_checks, custom_checks_err) = match load_custom_auth_checks_for_surface(surface) {
+        Ok(checks) => (checks, None),
+        Err(err) => (Vec::new(), Some(err)),
+    };
     let explicit_target = if let Some(ref raw) = requested {
-        match canonical_reauth_provider(raw) {
-            Some(canonical) => Some(canonical),
-            None => {
+        if let Some(canonical) = canonical_reauth_provider(raw) {
+            Some(ReauthTarget::Builtin(canonical))
+        } else if let Some(cfg) = custom_checks
+            .iter()
+            .find(|cfg| cfg.name.trim() == raw.trim())
+        {
+            if cfg.login.trim().is_empty() {
                 let safe = redact_provider_health_text(surface, raw);
                 return json_error(
                     400,
-                    format!("provider `{safe}` does not support browser re-authentication"),
+                    format!("auth check `{safe}` has no login command configured"),
                 );
             }
+            Some(ReauthTarget::Custom(cfg.clone()))
+        } else if let Some(ref err) = custom_checks_err {
+            return json_error(500, redact_provider_health_text(surface, err));
+        } else {
+            let safe = redact_provider_health_text(surface, raw);
+            return json_error(
+                400,
+                format!("provider `{safe}` does not support browser re-authentication"),
+            );
         }
     } else {
         None
@@ -3340,32 +3518,35 @@ fn handle_post_provider_reauth(surface: &Surface, req: &Request, now: u64) -> Re
         }
     }
 
-    let target_provider = match explicit_target {
-        Some(p) => p,
+    let target = match explicit_target {
+        Some(t) => t,
         None => {
             let health = match evaluate_provider_health(surface, now, false) {
                 Ok(payload) => payload,
                 Err(err) => return json_error(500, err),
             };
             let inferred = if health.status != "healthy" {
-                canonical_reauth_provider(&health.provider).or_else(|| {
-                    health
-                        .providers
-                        .iter()
-                        .filter(|e| e.status != "healthy")
-                        .find_map(|e| canonical_reauth_provider(&e.provider))
-                })
+                resolve_entry_reauth_target(&health.scope, &health.provider, &custom_checks)
+                    .or_else(|| {
+                        health
+                            .providers
+                            .iter()
+                            .filter(|e| e.status != "healthy")
+                            .find_map(|e| {
+                                resolve_entry_reauth_target(&e.scope, &e.provider, &custom_checks)
+                            })
+                    })
             } else {
-                canonical_reauth_provider(&health.provider)
+                resolve_entry_reauth_target(&health.scope, &health.provider, &custom_checks)
             };
             match inferred {
-                Some(p) => p,
+                Some(t) => t,
                 None => {
                     return json_error(
                         400,
                         format!(
                             "provider `{}` does not support browser re-authentication",
-                            health.provider
+                            redact_provider_health_text(surface, &health.provider)
                         ),
                     );
                 }
@@ -3393,20 +3574,37 @@ fn handle_post_provider_reauth(surface: &Surface, req: &Request, now: u64) -> Re
         .lock()
         .ok()
         .and_then(|g| g.clone());
+    let custom_login_runner = surface
+        .open_codes
+        .custom_auth_login_runner
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
     let mcp = Arc::clone(&surface.mcp);
     let root = surface.root.clone();
     let token = surface.token.clone();
     let message_credential = surface.message_credential.clone();
-    let provider_name = target_provider.to_string();
+    let response_provider = redact_provider_health_text(surface, target.provider_name());
 
     let spawn_result = std::thread::Builder::new()
         .name("blyte-provider-reauth".to_string())
         .spawn(move || {
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match custom_runner {
-                    Some(runner) => runner(&provider_name),
-                    None => run_host_provider_reauth(&provider_name),
-                }));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match target {
+                ReauthTarget::Builtin(provider_name) => match custom_runner {
+                    Some(runner) => runner(provider_name),
+                    None => run_host_provider_reauth(provider_name),
+                },
+                ReauthTarget::Custom(cfg) => match custom_login_runner {
+                    Some(runner) => {
+                        runner(&cfg, &root, crate::auth_checks::DEFAULT_AUTH_LOGIN_TIMEOUT)
+                    }
+                    None => crate::auth_checks::run_custom_auth_login(
+                        &cfg,
+                        &root,
+                        crate::auth_checks::DEFAULT_AUTH_LOGIN_TIMEOUT,
+                    ),
+                },
+            }));
             let outcome = match result {
                 Ok(res) => res,
                 Err(_) => Err("provider re-authentication panicked unexpectedly".to_string()),
@@ -3442,7 +3640,7 @@ fn handle_post_provider_reauth(surface: &Surface, req: &Request, now: u64) -> Re
         202,
         &serde_json::json!({
             "started": true,
-            "provider": target_provider,
+            "provider": response_provider,
         }),
     )
 }
@@ -5919,6 +6117,7 @@ mod tests {
             reconcile_lock: Mutex::new(()),
             reconcile_requested: AtomicBool::new(false),
         };
+        surface.set_custom_auth_checks_user_path(None);
         surface.set_provider_health_checker(Arc::new(|_| {
             blyte_provider::health::ProviderHealthStatus::Healthy
         }));

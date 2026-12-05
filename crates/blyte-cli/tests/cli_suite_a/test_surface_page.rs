@@ -12780,6 +12780,262 @@ async function flushMicrotasks() {
 }
 
 #[test]
+fn provider_health_banner_handles_custom_auth_check_copy_reauth_and_clear() {
+    let harness = r##"
+const assert = require("assert");
+
+function makeEl(id, tag = "DIV") {
+  const listeners = {};
+  const classes = new Set();
+  const el = {
+    id,
+    tagName: tag,
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    hidden: false,
+    disabled: false,
+    style: {},
+    dataset: {},
+    classList: {
+      add(...cs) { cs.forEach((c) => classes.add(c)); },
+      remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (classes.has(c)) classes.delete(c); else classes.add(c);
+        } else if (force) classes.add(c); else classes.delete(c);
+      },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute() {},
+    getAttribute() { return ""; },
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    dispatch(type, evt) { for (const fn of listeners[type] || []) fn(evt || { target: el, preventDefault() {} }); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    focus() {},
+    closest() { return null; },
+  };
+  return el;
+}
+
+const elements = {};
+function getEl(id) {
+  if (!elements[id]) {
+    elements[id] = makeEl(id);
+  }
+  return elements[id];
+}
+
+global.document = {
+  title: "",
+  body: makeEl("body", "BODY"),
+  documentElement: { style: { setProperty() {} } },
+  getElementById(id) { return getEl(id); },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+global.window = {
+  location: { search: "", hash: "", pathname: "/", origin: "http://127.0.0.1:8080", reload() {} },
+  history: { replaceState() {} },
+  addEventListener() {},
+  requestAnimationFrame(fn) { fn(); return 1; },
+  cancelAnimationFrame() {},
+};
+global.CSS = { escape(s) { return String(s); } };
+global.ResizeObserver = class { observe() {} disconnect() {} };
+
+const copied = [];
+Object.defineProperty(global, "navigator", {
+  configurable: true,
+  value: {
+    clipboard: {
+      async writeText(text) {
+        copied.push(text);
+      },
+    },
+  },
+});
+
+const realSetTimeout = global.setTimeout;
+const realClearTimeout = global.clearTimeout;
+const pendingTimers = [];
+let nextTimerId = 1;
+global.setTimeout = (fn, ms) => {
+  const id = nextTimerId++;
+  pendingTimers.push({ id, fn, ms, cleared: false });
+  return id;
+};
+global.clearTimeout = (id) => {
+  const entry = pendingTimers.find((t) => t.id === id);
+  if (entry) entry.cleared = true;
+};
+
+async function flushMicrotasks() {
+  await new Promise((r) => realSetTimeout(r, 0));
+}
+
+(async () => {
+  surfaceToken = "tok-custom-auth";
+  pollingStopped = false;
+  bindEvents();
+
+  const healthQueue = [];
+  const fetchLog = [];
+
+  global.fetch = async (url, opts) => {
+    fetchLog.push({
+      url,
+      method: (opts && opts.method) || "GET",
+      headers: (opts && opts.headers) || {},
+      body: opts && opts.body ? JSON.parse(opts.body) : null,
+    });
+    if (url === "/api/health/provider/reauth") {
+      return {
+        ok: true,
+        status: 202,
+        async json() {
+          return { started: true, provider: "AWS SSO" };
+        },
+      };
+    }
+    if (url === "/api/health/provider" || url === "/api/health/provider?force=1") {
+      const next = healthQueue.shift();
+      assert.ok(next, "unexpected health fetch: " + url);
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return next;
+        },
+      };
+    }
+    throw new Error("unexpected fetch: " + url);
+  };
+
+  const banner = getEl("provider-health-banner");
+  const badge = getEl("provider-health-badge");
+  const msg = getEl("provider-health-message");
+  const cmd = getEl("provider-health-remediation");
+  const copyBtn = getEl("provider-health-copy");
+  const reauthBtn = getEl("provider-health-reauth");
+
+  healthQueue.push({
+    status: "auth_expired",
+    provider: "AWS SSO",
+    scope: "custom",
+    message: "SSO token expired",
+    remediation: "aws-sso login -S default",
+    can_reauth: true,
+    reauth_in_progress: false,
+    reauth_error: null,
+    providers: [
+      {
+        scope: "surface",
+        provider: "gemini",
+        status: "healthy",
+        message: "",
+        remediation: "",
+        can_reauth: false,
+      },
+      {
+        scope: "custom",
+        provider: "AWS SSO",
+        status: "auth_expired",
+        message: "SSO token expired",
+        remediation: "aws-sso login -S default",
+        can_reauth: true,
+      },
+    ],
+  });
+
+  await checkProviderHealth(false);
+  assert.strictEqual(banner.hidden, false, "banner must show for unhealthy custom auth check");
+  assert.strictEqual(banner.dataset.status, "auth_expired");
+  assert.strictEqual(banner.dataset.scope, "custom");
+  assert.strictEqual(badge.textContent, "AWS SSO auth expired");
+  assert.strictEqual(msg.textContent, "SSO token expired");
+  assert.strictEqual(cmd.hidden, false);
+  assert.strictEqual(cmd.textContent, "aws-sso login -S default");
+  assert.strictEqual(copyBtn.hidden, false);
+  assert.strictEqual(reauthBtn.hidden, false);
+  assert.strictEqual(reauthBtn.disabled, false);
+  assert.strictEqual(reauthBtn.textContent, "Re-authenticate");
+
+  copyBtn.dispatch("click");
+  await flushMicrotasks();
+  assert.deepStrictEqual(copied, ["aws-sso login -S default"]);
+  assert.strictEqual(copyBtn.textContent, "Copied");
+  const copyResetTimers = pendingTimers.filter((t) => !t.cleared);
+  assert.strictEqual(copyResetTimers.length, 1);
+  copyResetTimers[0].cleared = true;
+  copyResetTimers[0].fn();
+  assert.strictEqual(copyBtn.textContent, "Copy");
+
+  reauthBtn.dispatch("click");
+  await flushMicrotasks();
+
+  const postCall = fetchLog.find((c) => c.url === "/api/health/provider/reauth");
+  assert.ok(postCall, "clicking Re-authenticate must POST /api/health/provider/reauth");
+  assert.strictEqual(postCall.method, "POST");
+  assert.strictEqual(postCall.headers["X-Blyte-Token"], "tok-custom-auth");
+  assert.deepStrictEqual(postCall.body, { provider: "AWS SSO" });
+  assert.strictEqual(reauthBtn.disabled, true);
+  assert.strictEqual(reauthBtn.textContent, "Waiting for sign-in\u2026");
+
+  const activeTimers = pendingTimers.filter((t) => !t.cleared);
+  assert.strictEqual(activeTimers.length, 1, "expected poll timer while re-authenticating");
+
+  healthQueue.push({
+    status: "healthy",
+    provider: "gemini",
+    scope: "surface",
+    message: "",
+    remediation: "",
+    can_reauth: false,
+    reauth_in_progress: false,
+    reauth_error: null,
+    providers: [
+      {
+        scope: "surface",
+        provider: "gemini",
+        status: "healthy",
+        message: "",
+        remediation: "",
+        can_reauth: false,
+      },
+      {
+        scope: "custom",
+        provider: "AWS SSO",
+        status: "healthy",
+        message: "",
+        remediation: "aws-sso login -S default",
+        can_reauth: true,
+      },
+    ],
+  });
+
+  const pollTimer = activeTimers[0];
+  pollTimer.cleared = true;
+  await pollTimer.fn();
+  assert.strictEqual(fetchLog[fetchLog.length - 1].url, "/api/health/provider?force=1");
+  assert.strictEqual(banner.hidden, true, "banner must hide cleanly once all checks are healthy");
+  assert.strictEqual(pendingTimers.filter((t) => !t.cleared).length, 0);
+
+  stopAllPolling();
+  global.setTimeout = realSetTimeout;
+  global.clearTimeout = realClearTimeout;
+})().catch(err => {
+  global.setTimeout = realSetTimeout;
+  global.clearTimeout = realClearTimeout;
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
 fn session_stream_escapes_html_and_script_tags_in_deltas_and_tools() {
     let harness = r##"
 const assert = require("assert");

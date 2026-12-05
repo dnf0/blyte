@@ -570,6 +570,8 @@
         lower.includes("reauth") ||
         lower.includes("gcloud") ||
         lower.includes("codex login") ||
+        lower.includes("aws-sso") ||
+        lower.includes("expiredtoken") ||
         lower.includes("token expired") ||
         lower.includes("401") ||
         lower.includes("403")
@@ -633,7 +635,10 @@
         providerHealthState.status !== "healthy";
       if (!unhealthy) {
         banner.hidden = true;
-        if (banner.dataset) banner.dataset.status = "";
+        if (banner.dataset) {
+          banner.dataset.status = "";
+          banner.dataset.scope = "";
+        }
         if (badgeEl) badgeEl.textContent = "";
         if (msgEl) msgEl.textContent = "";
         if (cmdEl) {
@@ -657,12 +662,20 @@
         return;
       }
       banner.hidden = false;
-      if (banner.dataset) banner.dataset.status = providerHealthState.status;
+      if (banner.dataset) {
+        banner.dataset.status = providerHealthState.status;
+        banner.dataset.scope = typeof providerHealthState.scope === "string"
+          ? providerHealthState.scope
+          : "";
+      }
       if (badgeEl) badgeEl.textContent = formatProviderHealthBadge(providerHealthState);
       if (msgEl) {
+        const defaultMsg = providerHealthState.scope === "custom"
+          ? "Authentication check failed."
+          : "Provider health check failed.";
         msgEl.textContent = (typeof providerHealthState.message === "string" && providerHealthState.message.trim().length > 0)
           ? providerHealthState.message.trim()
-          : "Provider health check failed.";
+          : defaultMsg;
       }
       const remediation = typeof providerHealthState.remediation === "string"
         ? providerHealthState.remediation.trim()

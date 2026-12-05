@@ -25,6 +25,7 @@ Commands:
   surfaces    List the surfaces running on this machine
   open        Open a running surface's page by name
   reload      Reload a running surface onto the installed blyte binary
+  rebuild     Rebuild and install blyte from the current blyte checkout
   stop        Stop one or more running surfaces
   tell        Send a message to a running surface
   undo        Restore a folder to its state before an in-place run
@@ -441,6 +442,20 @@ Options:
 
 Sends an authenticated `POST /api/reload` request to the target surface (or the current repository's running surface when `[NAME]` is omitted, or every running surface with `--all`). The surface refuses to reload with HTTP 409 Conflict if a model turn is in flight, verifies that the installed `blyte` binary on disk is executable, frees its listener port, and re-execs directly with `--foreground` in its existing session onto the same port, auth token, and resumed surface without disturbing running background dispatches.
 
+## blyte rebuild
+
+```text
+Rebuild and install blyte from the current blyte checkout
+
+Usage: blyte rebuild [OPTIONS]
+
+Options:
+      --reload  Gracefully reload stale running surfaces after installing
+  -h, --help    Print help
+```
+
+Locates the `blyte` workspace root from the current working directory, runs `cargo install --path crates/blyte-cli --locked --force`, and verifies the newly installed binary with `blyte --version`. Pass `--reload` to automatically reload every stale running surface onto the freshly installed binary afterward.
+
 ## blyte stop
 
 ```text
@@ -568,6 +583,38 @@ Running surfaces expose an **Integrations** button in the top bar displaying the
 - add custom Remote HTTP or Local stdio integrations directly from the drawer.
 
 While the drawer is open or an OAuth flow is in progress, the panel refreshes automatically so completing browser sign-in updates the server to `connected` and populates its tool list without reloading the page.
+
+## Custom CLI auth checks (`[[surface.auth_checks]]`)
+
+The web surface's provider health endpoint (`GET /api/health/provider`) and health banner can also monitor custom CLI sessions (such as AWS SSO, Vault, or internal CLIs) alongside LLM provider credentials.
+
+Configure repository-level checks in `blyte.toml` using `[[surface.auth_checks]]`:
+
+```toml
+[[surface.auth_checks]]
+name = "AWS SSO"
+check = "aws sts get-caller-identity >/dev/null"
+login = "aws-sso login -S default"
+timeout_secs = 15
+```
+
+| field | required | meaning |
+|---|---|---|
+| `name` | yes | Display label shown in the health banner (e.g. `AWS SSO auth expired`) and passed to `POST /api/health/provider/reauth`. |
+| `check` | yes | Shell command run via `sh -c`; exit code `0` means healthy, non-zero (or timeout) surfaces `status = "auth_expired"` with secret-redacted output. |
+| `login` | yes | Shell command shown with **Copy** and executed asynchronously when clicking **Re-authenticate** (`POST /api/health/provider/reauth`). |
+| `timeout_secs` | no | Timeout in seconds for `check` (default `15`, clamped to `1..=60`). |
+
+To apply custom auth checks across every repository on your machine without modifying each `blyte.toml`, define them in `~/.config/blyte/auth-checks.toml` (or `$XDG_CONFIG_HOME/blyte/auth-checks.toml`) using either `[[auth_checks]]` or `[[surface.auth_checks]]`:
+
+```toml
+[[auth_checks]]
+name = "AWS SSO"
+check = "aws sts get-caller-identity >/dev/null"
+login = "aws-sso login -S default"
+```
+
+User-level and repository-level checks are merged by `name`, with entries in `blyte.toml` overriding user-level entries of the same name. Results are cached for 60 seconds (`?force=1` or **Re-check** bypasses the cache). When multiple checks are unhealthy, top-level banner priority is surface LLM provider, then dispatch LLM provider, then the first unhealthy custom auth check.
 
 ## Environment
 
