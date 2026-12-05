@@ -1,10 +1,179 @@
 //! `blyte dispatch` and `blyte review` commands.
 
+use blyte_provider::health::{
+    check_provider_health, check_provider_health_with_probe, GcloudProbe, HealthTarget,
+    ProviderHealthConfig, ProviderHealthStatus, DEFAULT_HEALTH_TIMEOUT,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use crate::cli::{DispatchArgs, ReviewArgs};
+
+/// Environment variable that disables the pre-dispatch provider auth health check when truthy.
+pub const SKIP_AUTH_HEALTH_CHECK_ENV: &str = "BLYTE_SKIP_AUTH_HEALTH_CHECK";
+
+/// Returns `true` when `raw` points at a loopback or local mock HTTP endpoint.
+pub fn is_local_mock_endpoint(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let after_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower == "::1" || lower == "0.0.0.0" {
+        return true;
+    }
+    if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
+        return ip.is_loopback() || ip.is_unspecified();
+    }
+    false
+}
+
+fn env_var_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn resolve_effective_model(model: Option<&str>) -> Option<String> {
+    model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("BLYTE_MODEL")
+                .ok()
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+        })
+}
+
+fn is_mock_endpoint_for_target(target: HealthTarget) -> bool {
+    match target {
+        HealthTarget::OpenAi => std::env::var("OPENAI_BASE_URL")
+            .ok()
+            .is_some_and(|u| is_local_mock_endpoint(&u)),
+        HealthTarget::Ollama => std::env::var("OLLAMA_HOST")
+            .ok()
+            .is_some_and(|u| is_local_mock_endpoint(&u)),
+        _ => false,
+    }
+}
+
+fn redact_token_prefix(text: &str, prefix: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find(prefix) {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + prefix.len()..];
+        let token_len = after
+            .bytes()
+            .take_while(|b| {
+                !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b';' | b')')
+            })
+            .count();
+        if token_len > 0 {
+            out.push_str("[REDACTED]");
+            rest = &after[token_len..];
+        } else {
+            out.push_str(prefix);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_auth_secrets(text: &str) -> String {
+    let mut out = text.to_string();
+    for prefix in ["ya29.", "Bearer ", "bearer ", "sk-", "AIza", "ghp_", "gho_"] {
+        out = redact_token_prefix(&out, prefix);
+    }
+    out
+}
+
+/// Evaluates a [`ProviderHealthStatus`] to decide whether `blyte dispatch` should fast-fail
+/// before creating a worktree, branch, or `.wt/<id>.start.json` record.
+pub fn evaluate_pre_dispatch_health(
+    status: &ProviderHealthStatus,
+    explicit_model: bool,
+) -> Result<(), String> {
+    match status {
+        ProviderHealthStatus::Healthy | ProviderHealthStatus::ConnectivityError { .. } => Ok(()),
+        ProviderHealthStatus::AuthExpired {
+            provider,
+            message,
+            recovery_command,
+        } => {
+            let safe_msg = redact_auth_secrets(message);
+            let detail = match recovery_command {
+                Some(cmd) if !cmd.trim().is_empty() && !safe_msg.contains(cmd.trim()) => {
+                    format!("{safe_msg}; run `{}`", cmd.trim())
+                }
+                _ => safe_msg,
+            };
+            Err(format!(
+                "provider auth check failed for {provider}: {detail}"
+            ))
+        }
+        ProviderHealthStatus::Misconfigured { provider, message } => {
+            if !explicit_model {
+                return Ok(());
+            }
+            let safe_msg = redact_auth_secrets(message);
+            Err(format!(
+                "provider configuration check failed for {provider}: {safe_msg}"
+            ))
+        }
+    }
+}
+
+/// Runs the pre-dispatch provider auth health check using a caller-supplied health probe closure.
+pub fn check_pre_dispatch_auth_with<F>(model: Option<&str>, check: F) -> Result<(), String>
+where
+    F: FnOnce(ProviderHealthConfig, Duration) -> ProviderHealthStatus,
+{
+    if env_var_truthy(SKIP_AUTH_HEALTH_CHECK_ENV) {
+        return Ok(());
+    }
+    let effective_model = resolve_effective_model(model);
+    let config = ProviderHealthConfig::from_model(effective_model.as_deref());
+    if is_mock_endpoint_for_target(config.target) {
+        return Ok(());
+    }
+    let status = check(config, DEFAULT_HEALTH_TIMEOUT);
+    evaluate_pre_dispatch_health(&status, effective_model.is_some())
+}
+
+/// Runs the pre-dispatch provider auth health check with a custom [`GcloudProbe`] for offline tests.
+pub fn check_pre_dispatch_auth_with_probe(
+    model: Option<&str>,
+    probe: &dyn GcloudProbe,
+) -> Result<(), String> {
+    check_pre_dispatch_auth_with(model, |config, timeout| {
+        check_provider_health_with_probe(config, timeout, probe)
+    })
+}
+
+/// Runs the deterministic pre-dispatch provider auth health check for `blyte dispatch`.
+pub fn check_pre_dispatch_auth(model: Option<&str>) -> Result<(), String> {
+    check_pre_dispatch_auth_with(model, check_provider_health)
+}
 
 pub const DEFAULT_MAX_COST_USD: f64 = 25.0;
 
@@ -2260,6 +2429,10 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
     };
 
     let model = args.model.as_ref().or(dispatch_cfg.model.as_ref());
+    if let Err(e) = check_pre_dispatch_auth(model.map(String::as_str)) {
+        eprintln!("error: {e}");
+        return 2;
+    }
     let (max_seconds, max_turns) = if args.research {
         research_budgets(args)
     } else {
@@ -4586,5 +4759,100 @@ mod tests {
             std::fs::read_to_string(d.path().join(&rel).join("A1.refused.json")).unwrap(),
             content
         );
+    }
+
+    #[test]
+    fn is_local_mock_endpoint_recognizes_loopback_and_rejects_remote_hosts() {
+        assert!(is_local_mock_endpoint("http://127.0.0.1:8080/v1"));
+        assert!(is_local_mock_endpoint("http://127.0.0.1:9"));
+        assert!(is_local_mock_endpoint("https://127.0.0.1:8443/v1"));
+        assert!(is_local_mock_endpoint("http://localhost:11434"));
+        assert!(is_local_mock_endpoint("localhost:11434"));
+        assert!(is_local_mock_endpoint("http://[::1]:8080/v1"));
+        assert!(is_local_mock_endpoint("http://0.0.0.0:8080"));
+        assert!(!is_local_mock_endpoint(""));
+        assert!(!is_local_mock_endpoint("https://api.openai.com/v1"));
+        assert!(!is_local_mock_endpoint("https://ollama.com/api"));
+        assert!(!is_local_mock_endpoint("https://localhost.example.com/v1"));
+        assert!(!is_local_mock_endpoint("http://127.0.0.1.example.com/v1"));
+    }
+
+    #[test]
+    fn evaluate_pre_dispatch_health_handles_all_statuses_and_redacts_secrets() {
+        assert!(evaluate_pre_dispatch_health(&ProviderHealthStatus::Healthy, true).is_ok());
+        assert!(evaluate_pre_dispatch_health(
+            &ProviderHealthStatus::ConnectivityError {
+                provider: "vertex".to_string(),
+                message: "temporary DNS failure".to_string(),
+            },
+            true,
+        )
+        .is_ok());
+
+        let expired = ProviderHealthStatus::AuthExpired {
+            provider: "vertex".to_string(),
+            message: "Vertex AI ADC expired (token ya29.super_secret_token_value)".to_string(),
+            recovery_command: Some("gcloud auth application-default login".to_string()),
+        };
+        let err = evaluate_pre_dispatch_health(&expired, true).unwrap_err();
+        assert!(
+            err.contains("gcloud auth application-default login"),
+            "missing remediation command: {err}"
+        );
+        assert!(
+            !err.contains("ya29.super_secret_token_value"),
+            "secret must not leak in error: {err}"
+        );
+        assert!(
+            err.contains("[REDACTED]"),
+            "expected redaction marker: {err}"
+        );
+
+        let misconfigured = ProviderHealthStatus::Misconfigured {
+            provider: "gemini".to_string(),
+            message: "GEMINI_API_KEY (or GOOGLE_API_KEY) is not set".to_string(),
+        };
+        assert!(
+            evaluate_pre_dispatch_health(&misconfigured, true).is_err(),
+            "explicit model with missing credentials must fast-fail"
+        );
+        assert!(
+            evaluate_pre_dispatch_health(&misconfigured, false).is_ok(),
+            "implicit default without model or keys defers to worker error reporting"
+        );
+    }
+
+    #[test]
+    fn check_pre_dispatch_auth_with_passes_resolved_vertex_target_to_probe() {
+        let mut seen_target = None;
+        let err = check_pre_dispatch_auth_with(Some("vertex/gemini-2.5-pro"), |cfg, _timeout| {
+            seen_target = Some(cfg.target);
+            ProviderHealthStatus::AuthExpired {
+                provider: "vertex".to_string(),
+                message: "Reauthentication is needed".to_string(),
+                recovery_command: Some("gcloud auth application-default login".to_string()),
+            }
+        })
+        .unwrap_err();
+        assert_eq!(seen_target, Some(HealthTarget::Vertex));
+        assert!(
+            err.contains("gcloud auth application-default login"),
+            "{err}"
+        );
+
+        let ok = check_pre_dispatch_auth_with(Some("vertex/gemini-2.5-pro"), |cfg, _timeout| {
+            assert_eq!(cfg.target, HealthTarget::Vertex);
+            ProviderHealthStatus::Healthy
+        });
+        assert!(ok.is_ok(), "{ok:?}");
+
+        let conn_ok =
+            check_pre_dispatch_auth_with(Some("vertex/gemini-2.5-pro"), |_cfg, _timeout| {
+                ProviderHealthStatus::ConnectivityError {
+                    provider: "vertex".to_string(),
+                    message: "probe timed out".to_string(),
+                }
+            });
+        assert!(conn_ok.is_ok(), "{conn_ok:?}");
     }
 }
