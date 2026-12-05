@@ -608,6 +608,74 @@ pub fn format_concern(c: &Concern) -> String {
     }
 }
 
+/// Maximum number of provider attempts for a single model-review request.
+pub const MODEL_REVIEW_MAX_ATTEMPTS: usize = 3;
+
+const MODEL_REVIEW_RETRY_BACKOFFS: &[std::time::Duration] = &[
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(3),
+];
+
+/// Returns whether a provider error during model review is a transient transport or gateway/overload 5xx failure.
+pub fn is_retryable_review_error(err: &blyte_provider::ProviderError) -> bool {
+    if err.is_auth_error() {
+        return false;
+    }
+    match err {
+        blyte_provider::ProviderError::Transport(_) => true,
+        blyte_provider::ProviderError::Api { status, .. } => {
+            matches!(status, 502 | 503 | 504 | 529)
+        }
+        blyte_provider::ProviderError::MissingKey(_)
+        | blyte_provider::ProviderError::Auth(_)
+        | blyte_provider::ProviderError::Parse(_)
+        | blyte_provider::ProviderError::NoAnswer { .. } => false,
+    }
+}
+
+fn format_retry_delay(delay: std::time::Duration) -> String {
+    if delay.is_zero() {
+        "0s".to_string()
+    } else if delay.subsec_nanos() == 0 {
+        format!("{}s", delay.as_secs())
+    } else {
+        format!("{delay:?}")
+    }
+}
+
+fn complete_with_retry(
+    provider: &dyn blyte_provider::Provider,
+    req: &blyte_provider::Request,
+    max_attempts: usize,
+    backoffs: &[std::time::Duration],
+) -> Result<blyte_provider::Response, blyte_provider::ProviderError> {
+    let total_attempts = max_attempts.max(1);
+    let mut attempt = 1usize;
+    loop {
+        match provider.complete(req) {
+            Ok(resp) => return Ok(resp),
+            Err(err) => {
+                if attempt >= total_attempts || !is_retryable_review_error(&err) {
+                    return Err(err);
+                }
+                let delay = backoffs
+                    .get(attempt - 1)
+                    .copied()
+                    .or_else(|| backoffs.last().copied())
+                    .unwrap_or(std::time::Duration::ZERO);
+                eprintln!(
+                    "model review: transient error on attempt {attempt}/{total_attempts} ({err}); retrying in {}",
+                    format_retry_delay(delay)
+                );
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                attempt += 1;
+            }
+        }
+    }
+}
+
 pub fn run(root: &Path, id: &str, base: &str, wt: &Path) -> ModelReviewResult {
     let start_path = root.join(".wt").join(format!("{id}.start.json"));
     let task_text = match read_task_text(root, &start_path) {
@@ -645,7 +713,15 @@ pub fn run(root: &Path, id: &str, base: &str, wt: &Path) -> ModelReviewResult {
         }
     };
 
-    run_with_task_and_provider(root, id, base, wt, &task_text, provider.as_ref())
+    run_with_task_and_provider(
+        root,
+        id,
+        base,
+        wt,
+        &task_text,
+        provider.as_ref(),
+        MODEL_REVIEW_RETRY_BACKOFFS,
+    )
 }
 
 pub fn run_with_provider(
@@ -654,6 +730,18 @@ pub fn run_with_provider(
     base: &str,
     wt: &Path,
     provider: &dyn blyte_provider::Provider,
+) -> ModelReviewResult {
+    run_with_provider_and_backoffs(root, id, base, wt, provider, MODEL_REVIEW_RETRY_BACKOFFS)
+}
+
+/// Runs model review with an explicit provider and custom retry backoff durations.
+pub fn run_with_provider_and_backoffs(
+    root: &Path,
+    id: &str,
+    base: &str,
+    wt: &Path,
+    provider: &dyn blyte_provider::Provider,
+    retry_backoffs: &[std::time::Duration],
 ) -> ModelReviewResult {
     let start_path = root.join(".wt").join(format!("{id}.start.json"));
     let task_text = match read_task_text(root, &start_path) {
@@ -668,7 +756,7 @@ pub fn run_with_provider(
             );
         }
     };
-    run_with_task_and_provider(root, id, base, wt, &task_text, provider)
+    run_with_task_and_provider(root, id, base, wt, &task_text, provider, retry_backoffs)
 }
 
 fn is_max_tokens(finish_reason: Option<&str>) -> bool {
@@ -748,6 +836,7 @@ fn run_with_task_and_provider(
     wt: &Path,
     task_text: &str,
     provider: &dyn blyte_provider::Provider,
+    retry_backoffs: &[std::time::Duration],
 ) -> ModelReviewResult {
     let model_id = provider.model_id();
     let review_session = resolve_review_session(root, id);
@@ -808,7 +897,12 @@ fn run_with_task_and_provider(
     let req =
         build_request_with_prior(task_text, &stat_out, &diff_out, &candidates, prior_findings);
     let sent_req = redactor.redact_request(&req);
-    let resp = match provider.complete(&sent_req) {
+    let resp = match complete_with_retry(
+        provider,
+        &sent_req,
+        MODEL_REVIEW_MAX_ATTEMPTS,
+        retry_backoffs,
+    ) {
         Ok(r) => r,
         Err(e) => {
             return finish_failed(root, id, Some(model_id), None, e.to_string());
@@ -831,7 +925,12 @@ fn run_with_task_and_provider(
             let mut retry_req = req.clone();
             retry_req.max_output_tokens = retry_req.max_output_tokens.map(|n| n.saturating_mul(2));
             let sent_retry_req = redactor.redact_request(&retry_req);
-            let resp2 = match provider.complete(&sent_retry_req) {
+            let resp2 = match complete_with_retry(
+                provider,
+                &sent_retry_req,
+                MODEL_REVIEW_MAX_ATTEMPTS,
+                retry_backoffs,
+            ) {
                 Ok(r) => r,
                 Err(e2) => {
                     let err_msg = format!("{e2} (after one retry)");
@@ -1417,5 +1516,210 @@ Overall looks okay otherwise.
             res_err.contains(&expected_path.display().to_string()),
             "res_err={res_err}"
         );
+    }
+
+    struct StubReviewProvider {
+        model: String,
+        responses: std::sync::Mutex<
+            std::collections::VecDeque<
+                Result<blyte_provider::Response, blyte_provider::ProviderError>,
+            >,
+        >,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl StubReviewProvider {
+        fn new(
+            responses: Vec<Result<blyte_provider::Response, blyte_provider::ProviderError>>,
+        ) -> Self {
+            Self {
+                model: "test/review-model".to_string(),
+                responses: std::sync::Mutex::new(responses.into()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl blyte_provider::Provider for StubReviewProvider {
+        fn complete(
+            &self,
+            _req: &blyte_provider::Request,
+        ) -> Result<blyte_provider::Response, blyte_provider::ProviderError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("stub provider ran out of queued responses")
+        }
+
+        fn model_id(&self) -> String {
+            self.model.clone()
+        }
+    }
+
+    fn stub_request() -> blyte_provider::Request {
+        blyte_provider::Request {
+            system: "sys".to_string(),
+            messages: vec![blyte_provider::Message::User("hi".to_string())],
+            tools: Vec::new(),
+            max_output_tokens: Some(1024),
+            timeout: None,
+        }
+    }
+
+    fn stub_ok_response(text: &str) -> blyte_provider::Response {
+        blyte_provider::Response {
+            text: text.to_string(),
+            tool_calls: Vec::new(),
+            usage: blyte_provider::Usage::default(),
+            finish_reason: Some("STOP".to_string()),
+        }
+    }
+
+    #[test]
+    fn test_is_retryable_review_error_classifies_transient_and_non_retryable() {
+        assert!(is_retryable_review_error(
+            &blyte_provider::ProviderError::Transport(
+                "connection reset by peer (os error 54)".into()
+            )
+        ));
+        assert!(is_retryable_review_error(
+            &blyte_provider::ProviderError::Transport("request timed out".into())
+        ));
+        for status in [502, 503, 504, 529] {
+            assert!(
+                is_retryable_review_error(&blyte_provider::ProviderError::Api {
+                    status,
+                    body: "upstream unavailable".into(),
+                }),
+                "expected status {status} to be retryable"
+            );
+        }
+
+        for status in [400, 401, 403, 404, 422, 429, 500, 501] {
+            assert!(
+                !is_retryable_review_error(&blyte_provider::ProviderError::Api {
+                    status,
+                    body: "non-retryable error".into(),
+                }),
+                "expected status {status} not to be retryable"
+            );
+        }
+        assert!(!is_retryable_review_error(
+            &blyte_provider::ProviderError::Auth("token expired".into())
+        ));
+        assert!(!is_retryable_review_error(
+            &blyte_provider::ProviderError::MissingKey("OPENAI_API_KEY")
+        ));
+        assert!(!is_retryable_review_error(
+            &blyte_provider::ProviderError::Parse("unexpected json".into())
+        ));
+        assert!(!is_retryable_review_error(
+            &blyte_provider::ProviderError::NoAnswer {
+                block_reason: Some("SAFETY".into()),
+                block_reason_message: None,
+                usage: blyte_provider::Usage::default(),
+            }
+        ));
+    }
+
+    #[test]
+    fn test_complete_with_retry_succeeds_after_transient_transport_or_503() {
+        let zero_backoffs = [std::time::Duration::ZERO, std::time::Duration::ZERO];
+        let req = stub_request();
+
+        let p_transport = StubReviewProvider::new(vec![
+            Err(blyte_provider::ProviderError::Transport(
+                "connection reset by peer (os error 54)".into(),
+            )),
+            Ok(stub_ok_response(r#"{"concerns":[]}"#)),
+        ]);
+        let resp = complete_with_retry(
+            &p_transport,
+            &req,
+            MODEL_REVIEW_MAX_ATTEMPTS,
+            &zero_backoffs,
+        )
+        .expect("should recover on attempt 2");
+        assert_eq!(resp.text, r#"{"concerns":[]}"#);
+        assert_eq!(p_transport.calls(), 2);
+
+        let p_503 = StubReviewProvider::new(vec![
+            Err(blyte_provider::ProviderError::Api {
+                status: 503,
+                body: "service unavailable".into(),
+            }),
+            Ok(stub_ok_response(r#"{"concerns":[]}"#)),
+        ]);
+        let resp2 = complete_with_retry(&p_503, &req, MODEL_REVIEW_MAX_ATTEMPTS, &zero_backoffs)
+            .expect("should recover from 503 on attempt 2");
+        assert_eq!(resp2.text, r#"{"concerns":[]}"#);
+        assert_eq!(p_503.calls(), 2);
+    }
+
+    #[test]
+    fn test_complete_with_retry_exhausts_three_transient_attempts() {
+        let zero_backoffs = [std::time::Duration::ZERO, std::time::Duration::ZERO];
+        let req = stub_request();
+        let provider = StubReviewProvider::new(vec![
+            Err(blyte_provider::ProviderError::Api {
+                status: 502,
+                body: "bad gateway".into(),
+            }),
+            Err(blyte_provider::ProviderError::Transport(
+                "timed out waiting for response".into(),
+            )),
+            Err(blyte_provider::ProviderError::Api {
+                status: 504,
+                body: "gateway timeout".into(),
+            }),
+        ]);
+        let err = complete_with_retry(&provider, &req, MODEL_REVIEW_MAX_ATTEMPTS, &zero_backoffs)
+            .expect_err("expected failure after exhausting 3 attempts");
+        assert_eq!(provider.calls(), 3);
+        assert!(err.to_string().contains("504"), "err={err}");
+    }
+
+    #[test]
+    fn test_complete_with_retry_does_not_retry_client_or_auth_errors() {
+        let zero_backoffs = [std::time::Duration::ZERO, std::time::Duration::ZERO];
+        let req = stub_request();
+        let non_retryable = vec![
+            blyte_provider::ProviderError::Api {
+                status: 400,
+                body: "bad request".into(),
+            },
+            blyte_provider::ProviderError::Api {
+                status: 401,
+                body: "unauthorized".into(),
+            },
+            blyte_provider::ProviderError::Api {
+                status: 403,
+                body: "forbidden".into(),
+            },
+            blyte_provider::ProviderError::Auth("AuthExpired".into()),
+            blyte_provider::ProviderError::MissingKey("ANTHROPIC_API_KEY"),
+            blyte_provider::ProviderError::Parse("invalid response payload".into()),
+        ];
+
+        for expected in non_retryable {
+            let provider = StubReviewProvider::new(vec![
+                Err(expected),
+                Ok(stub_ok_response(r#"{"concerns":[]}"#)),
+            ]);
+            let err =
+                complete_with_retry(&provider, &req, MODEL_REVIEW_MAX_ATTEMPTS, &zero_backoffs)
+                    .expect_err("non-retryable error must fail immediately");
+            assert_eq!(
+                provider.calls(),
+                1,
+                "must not retry non-retryable error: {err}"
+            );
+        }
     }
 }

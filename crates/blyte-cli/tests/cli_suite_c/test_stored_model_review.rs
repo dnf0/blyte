@@ -343,3 +343,261 @@ fn blyte_review_prints_confirmed_fallbacks_with_reasons_and_dismissed_count() {
         "{stdout}"
     );
 }
+
+struct SequenceReviewProvider {
+    model: String,
+    outcomes: std::sync::Mutex<
+        std::collections::VecDeque<Result<blyte_provider::Response, blyte_provider::ProviderError>>,
+    >,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl SequenceReviewProvider {
+    fn new(
+        model: &str,
+        outcomes: Vec<Result<blyte_provider::Response, blyte_provider::ProviderError>>,
+    ) -> Self {
+        Self {
+            model: model.to_string(),
+            outcomes: std::sync::Mutex::new(outcomes.into()),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl blyte_provider::Provider for SequenceReviewProvider {
+    fn complete(
+        &self,
+        _req: &blyte_provider::Request,
+    ) -> Result<blyte_provider::Response, blyte_provider::ProviderError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.outcomes
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("provider ran out of queued outcomes")
+    }
+
+    fn model_id(&self) -> String {
+        self.model.clone()
+    }
+}
+
+fn git_rev_parse_head(dir: &Path) -> String {
+    let out = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn setup_review_worktree(repo: &Path, id: &str) -> (String, std::path::PathBuf) {
+    let base = git_rev_parse_head(repo);
+    let wt = repo.join(".wt").join(id);
+    std::fs::create_dir_all(repo.join(".wt")).unwrap();
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            &format!("work/{id}"),
+            wt.to_str().unwrap(),
+            &base,
+        ],
+    );
+    std::fs::create_dir_all(wt.join("src")).unwrap();
+    std::fs::write(wt.join("src/a.rs"), "pub fn value() -> i32 { 42 }\n").unwrap();
+    git(&wt, &["add", "."]);
+    git(&wt, &["commit", "-m", "update value", "--no-gpg-sign"]);
+
+    let task_path = repo.join(format!("task-{id}.md"));
+    std::fs::write(&task_path, "Update `src/a.rs` to return 42.\n").unwrap();
+    std::fs::write(
+        repo.join(".wt").join(format!("{id}.start.json")),
+        serde_json::json!({
+            "task_file": task_path.to_str().unwrap(),
+            "base": base,
+            "branch": format!("work/{id}"),
+            "started_at": "2026-01-01T00:00:00Z",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    (base, wt)
+}
+
+fn ok_review_response(text: &str) -> blyte_provider::Response {
+    blyte_provider::Response {
+        text: text.to_string(),
+        tool_calls: Vec::new(),
+        usage: blyte_provider::Usage {
+            input: 1000,
+            cached: 0,
+            output: 200,
+            thinking: 0,
+        },
+        finish_reason: Some("STOP".to_string()),
+    }
+}
+
+#[test]
+fn model_review_retries_transient_transport_and_503_errors_and_succeeds() {
+    let r = init_repo();
+    let zero_backoffs = [std::time::Duration::ZERO, std::time::Duration::ZERO];
+    let valid_reply = serde_json::json!({
+        "concerns": [{
+            "file": "src/a.rs",
+            "line": 1,
+            "severity": "low",
+            "text": "check constant"
+        }]
+    })
+    .to_string();
+
+    let (base1, wt1) = setup_review_worktree(r.path(), "RETRY_TRANSPORT");
+    let prov1 = SequenceReviewProvider::new(
+        "gemini/gemini-3.8-flash",
+        vec![
+            Err(blyte_provider::ProviderError::Transport(
+                "connection reset by peer (os error 54)".into(),
+            )),
+            Ok(ok_review_response(&valid_reply)),
+        ],
+    );
+    let res1 = blyte_cli::model_review::run_with_provider_and_backoffs(
+        r.path(),
+        "RETRY_TRANSPORT",
+        &base1,
+        &wt1,
+        &prov1,
+        &zero_backoffs,
+    );
+    assert_eq!(prov1.calls(), 2);
+    assert_eq!(res1.status, "ok", "res1={res1:?}");
+    assert_eq!(res1.concerns.len(), 1);
+    assert!(res1.error.is_none());
+
+    let saved_path1 = r.path().join(".wt/RETRY_TRANSPORT.model-review.json");
+    let stored1: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&saved_path1).unwrap()).unwrap();
+    assert!(stored1["error"].is_null(), "stored1={stored1}");
+    assert_eq!(stored1["concerns"].as_array().unwrap().len(), 1);
+
+    let (base2, wt2) = setup_review_worktree(r.path(), "RETRY_503");
+    let prov2 = SequenceReviewProvider::new(
+        "gemini/gemini-3.8-flash",
+        vec![
+            Err(blyte_provider::ProviderError::Api {
+                status: 503,
+                body: "service temporarily unavailable".into(),
+            }),
+            Ok(ok_review_response(&valid_reply)),
+        ],
+    );
+    let res2 = blyte_cli::model_review::run_with_provider_and_backoffs(
+        r.path(),
+        "RETRY_503",
+        &base2,
+        &wt2,
+        &prov2,
+        &zero_backoffs,
+    );
+    assert_eq!(prov2.calls(), 2);
+    assert_eq!(res2.status, "ok", "res2={res2:?}");
+    assert_eq!(res2.concerns.len(), 1);
+}
+
+#[test]
+fn model_review_returns_final_error_after_exhausting_three_transient_attempts() {
+    let r = init_repo();
+    let zero_backoffs = [std::time::Duration::ZERO, std::time::Duration::ZERO];
+    let (base, wt) = setup_review_worktree(r.path(), "RETRY_EXHAUST");
+    let prov = SequenceReviewProvider::new(
+        "gemini/gemini-3.8-flash",
+        vec![
+            Err(blyte_provider::ProviderError::Api {
+                status: 502,
+                body: "bad gateway".into(),
+            }),
+            Err(blyte_provider::ProviderError::Transport(
+                "connection reset by peer (os error 54)".into(),
+            )),
+            Err(blyte_provider::ProviderError::Api {
+                status: 504,
+                body: "gateway timeout".into(),
+            }),
+        ],
+    );
+    let res = blyte_cli::model_review::run_with_provider_and_backoffs(
+        r.path(),
+        "RETRY_EXHAUST",
+        &base,
+        &wt,
+        &prov,
+        &zero_backoffs,
+    );
+    assert_eq!(prov.calls(), 3);
+    assert_eq!(res.status, "failed");
+    let err = res.error.as_deref().unwrap_or("");
+    assert!(err.contains("504"), "err={err}");
+
+    let saved_path = r.path().join(".wt/RETRY_EXHAUST.model-review.json");
+    let stored: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&saved_path).unwrap()).unwrap();
+    assert!(
+        stored["error"].as_str().unwrap_or("").contains("504"),
+        "stored={stored}"
+    );
+}
+
+#[test]
+fn model_review_fails_immediately_on_non_retryable_client_or_auth_error() {
+    let r = init_repo();
+    let zero_backoffs = [std::time::Duration::ZERO, std::time::Duration::ZERO];
+    let valid_reply = serde_json::json!({"concerns": []}).to_string();
+
+    for (id, err) in [
+        (
+            "NO_RETRY_401",
+            blyte_provider::ProviderError::Api {
+                status: 401,
+                body: "invalid api key".into(),
+            },
+        ),
+        (
+            "NO_RETRY_403",
+            blyte_provider::ProviderError::Api {
+                status: 403,
+                body: "forbidden".into(),
+            },
+        ),
+        (
+            "NO_RETRY_AUTH",
+            blyte_provider::ProviderError::Auth("AuthExpired".into()),
+        ),
+    ] {
+        let (base, wt) = setup_review_worktree(r.path(), id);
+        let prov = SequenceReviewProvider::new(
+            "gemini/gemini-3.8-flash",
+            vec![Err(err), Ok(ok_review_response(&valid_reply))],
+        );
+        let res = blyte_cli::model_review::run_with_provider_and_backoffs(
+            r.path(),
+            id,
+            &base,
+            &wt,
+            &prov,
+            &zero_backoffs,
+        );
+        assert_eq!(prov.calls(), 1, "must not retry {id}");
+        assert_eq!(res.status, "failed", "res={res:?}");
+        assert!(res.error.is_some());
+    }
+}
