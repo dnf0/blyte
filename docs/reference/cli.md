@@ -29,6 +29,7 @@ Commands:
   stop        Stop one or more running surfaces
   tell        Send a message to a running surface
   undo        Restore a folder to its state before an in-place run
+  mcp         Manage Model Context Protocol (MCP) server configurations
   help        Print this message or the help of the given subcommand(s)
 
 Arguments:
@@ -231,10 +232,11 @@ Options:
       --dry-run            Show what would be removed without deleting anything
       --older-than <DAYS>  Worktrees older than this many days are removable without a verdict (default 14) [default: 14]
       --all                Clean every repository in the registry
+      --caches             Reclaim cached build target directories (.wt/land-target and .wt/base-check/target)
   -h, --help               Print help
 ```
 
-A run's worktree is removed once its work is merged or discarded. `blyte clean` reports each worktree with a reason text:
+A run's worktree is removed once its work is merged or discarded. Landing a pull request through the surface also triggers post-land cleanup automatically, removing the combine worktree/branch and merged run worktrees/branches and pruning git worktree metadata. Pass `--caches` to reclaim cached build target directories (`.wt/land-target` and `.wt/base-check/target`) without touching active runs. `blyte clean` reports each worktree with a reason text:
 
 Removable:
 - `merged`: work is on the default branch (or `origin/<default>`).
@@ -380,7 +382,8 @@ Show conversation model and implementer costs
 Usage: blyte cost [OPTIONS]
 
 Options:
-      --session <ID>       Session identifier to filter by
+      --session <ID>       Session identifier to filter by (an unknown session prints zero totals and exits 0)
+      --by-session         Break down totals by session id
       --since <UNIX_SECS>  Filter runs at or after this Unix timestamp in seconds
       --repo <PATH>        Repository path to filter by
       --json               Output totals as JSON
@@ -561,7 +564,7 @@ You can also configure or update `Client ID`, `Client Secret`, `Callback Port`, 
 
 When the remote server advertises OAuth 2.1 Protected Resource Metadata (`RFC 9728`) and Authorization Server Metadata (`RFC 8414`), `blyte mcp auth` uses the configured `oauth.client_id` (skipping Dynamic Client Registration) or performs Dynamic Client Registration if supported, opens the PKCE authorization URL in your browser, listens on `127.0.0.1:<callback_port>` (or an ephemeral loopback port when unset), exchanges the callback code using `client_secret_post` when a `client_secret` is configured, and stores the access/refresh tokens in `~/.config/blyte/mcp-auth.json`. Configured `client_secret` values are redacted from logs, model output, and API responses.
 
-### Approval modes
+### Approval modes and per-tool overrides
 
 Every MCP server has an `approval` policy controlling how the conversation model may invoke its tools:
 
@@ -570,6 +573,25 @@ Every MCP server has an `approval` policy controlling how the conversation model
 | `read_only` (default) | Tools whose MCP annotations mark them `readOnlyHint: true` (and non-destructive) run automatically; mutating or unannotated tools require approval. |
 | `auto` | All tools exposed by the server run without per-call approval. |
 | `ask` | Every tool call on the server requires explicit approval. |
+
+Individual tools can override the server's policy using `tool_approvals` in `mcp.json` / `.mcp.json` (or from the web surface's **Integrations** drawer):
+
+```json
+{
+  "mcpServers": {
+    "github": {
+      "url": "https://api.githubcopilot.com/mcp/",
+      "approval": "read_only",
+      "tool_approvals": {
+        "create_issue": "auto",
+        "delete_branch": "deny"
+      }
+    }
+  }
+}
+```
+
+Valid per-tool override values are `"auto"` (run without prompting), `"ask"` (always prompt), and `"deny"` (refuse execution). Changing `tool_approvals` in a project `.mcp.json` updates its trust fingerprint and requires re-approval.
 
 When connected MCP servers expose a large tool catalog (more than 10 tools or more than 16 KB of serialized tool schemas), Blyte automatically switches to deferred schema loading: instead of sending every MCP tool's full JSON schema on every turn, the conversation model sees a compact `mcp_load_tools` catalog tool and activates full schemas on demand (up to 16 active tools with LRU eviction).
 
@@ -584,7 +606,27 @@ Running surfaces expose an **Integrations** button in the top bar displaying the
 
 While the drawer is open or an OAuth flow is in progress, the panel refreshes automatically so completing browser sign-in updates the server to `connected` and populates its tool list without reloading the page.
 
-## Custom CLI auth checks (`[[surface.auth_checks]]`)
+## Surface configuration (`[surface]` in `blyte.toml`)
+
+Configure live surface behavior per repository under `[surface]` in `blyte.toml`:
+
+```toml
+[surface]
+publish = "auto"
+land_check = "gh pr checks {pr}"
+web = true
+include_default_process = true
+```
+
+| key | default | meaning |
+|---|---|---|
+| `publish` | `"auto"` | Controls the surface's `publish` tool: `"auto"` pushes combined branches and opens pull requests without prompting; `"ask"` requires explicit user approval first. |
+| `land_check` | none | Shell command required before the surface's `land` tool merges a pull request (`{pr}` is replaced with the pull request number). |
+| `web` | `true` | Enables the built-in surface-only `web_fetch` and `web_search` tools (also toggleable live in the web surface UI; always disabled for dispatched implementers and `tell` turns). |
+| `include_default_process` | `true` | Includes blyte's built-in default workflow process prompt (`process.md`) in the surface conversation model's instructions. Set to `false` to omit it and steer the surface solely with the blyte tool reference and your `AGENTS.md` files (`~/.config/blyte/AGENTS.md` and `<repo>/AGENTS.md`). |
+| `[[surface.auth_checks]]` | `[]` | Repeatable list of custom CLI authentication health checks (see below). |
+
+### Custom CLI auth checks (`[[surface.auth_checks]]`)
 
 The web surface's provider health endpoint (`GET /api/health/provider`) and health banner can also monitor custom CLI sessions (such as AWS SSO, Vault, or internal CLIs) alongside LLM provider credentials.
 
@@ -623,13 +665,16 @@ User-level and repository-level checks are merged by `name`, with entries in `bl
 | `BLYTE_MODEL` | default for `--model` |
 | `BLYTE_OPEN_IN` | default for `--open-in` on `blyte` and `blyte open`: `app` (default) opens a Chrome, Chromium, Edge or Brave app window (falling back to the default browser with a notice on stderr if none is installed); `browser` opens the default browser without the notice |
 | `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENROUTER_API_KEY`, `OLLAMA_HOST`, `OLLAMA_API_KEY` | provider credentials and endpoints; never passed to commands |
+| `BRAVE_SEARCH_API_KEY`, `TAVILY_API_KEY` | optional search API keys for the surface's `web_search` tool (uses Brave first, then Tavily, then falls back to DuckDuckGo HTML); never passed to commands |
 | `GOOGLE_CLOUD_PROJECT`, `CLOUDSDK_CORE_PROJECT`, `GOOGLE_CLOUD_LOCATION` | project and location for Vertex AI models (`vertex/<model>`); never passed to commands |
 | `CODEX_HOME` | where the ChatGPT provider looks for `auth.json` (default `~/.codex`) |
 | `GOOGLE_API_KEY` | read for Gemini when `GEMINI_API_KEY` is not set; never passed to commands |
 | `BLYTE_ENV_FILE` | the file provider keys are loaded from (default `~/.config/blyte/env`); empty turns loading off |
 | `BLYTE_MODEL_TIMEOUT_SECS` | limit for one model call: 180 s by default, 1800 s for a streamed Gemini call |
 | `BLYTE_MODEL_IDLE_TIMEOUT_SECS` | how long a streamed Gemini call may stay silent before it fails (default 300 s) |
-| `BLYTE_GEMINI_THOUGHT_SUMMARIES` | `0` turns off Gemini's thought summaries |
+| `BLYTE_GEMINI_THOUGHT_SUMMARIES` | `1` / `true` / `on` turns on Gemini's thought summaries (`includeThoughts`, off by default) |
+| `BLYTE_VERTEX_EXPLICIT_CACHE` | `0` / `false` / `off` disables Vertex AI explicit context caching (`cachedContents`, enabled by default) |
+| `BLYTE_VERTEX_CACHE_TTL_SECS` | TTL in seconds for Vertex AI explicit cached content (default `1800`) |
 | `BLYTE_GATE_SLOTS` | how many gates may run at once on the machine (default a quarter of the cores, at least 2) |
 | `BLYTE_STATE_DIR` | where blyte keeps its state, such as the list of repositories the dashboard reads (default `$XDG_STATE_HOME/blyte` or `~/.local/state/blyte`) |
 | `BLYTE_STATUSLINE_AFTER_TIMEOUT_MS` | timeout in milliseconds for `blyte statusline --after` (default `5000`; must be a whole number greater than 0) |

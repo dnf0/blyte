@@ -3,53 +3,54 @@ hide:
   - navigation
 ---
 
-# blyte documentation
+# Talk to your repo. Ship verified PRs.
 
-Run `blyte` in a repository to start a live surface in an app window, or in the terminal with `blyte --terminal`. You talk to a conversation model that follows a short, fixed process: it answers small questions, edits documentation and one-file changes directly, and hands any other clear change to one implementer run in its own git worktree. Tasks from a written plan run in parallel. The repository's own checks decide when each run is done. From the same surface you review each diff, combine passed runs onto a branch, publish a pull request and land it. Outside a git repository, runs edit the folder in place and can be reversed with `blyte undo`.
+`blyte` is a local web and terminal workstation paired with a sealed-gate coding-agent implementer. Start `blyte` in any repository to chat over live SSE token streams, run `! <cmd>` workspace commands, connect MCP tools and zero-key web search, and hand clear changes to parallel implementer runs in isolated `.wt/<id>` git worktrees. Your repository's own test, format, and lint suite runs outside the model's tools and decides when each run is done — then you review diffs, combine branches, publish, and land with your approval.
 
-## Start
+Outside a git repository, runs edit the folder in place with automatic snapshots you can roll back via `blyte undo`.
 
-1. Install blyte: `cargo install blyte --locked`
-2. Add a provider key to your shell or `~/.config/blyte/env` (see [Providers](providers.md)).
-3. Inside a repository, detect its checks and write `blyte.toml`:
+## Start in 60 seconds
 
-   ```bash
-   blyte init
-   ```
+```bash
+cargo install blyte --locked
+export GEMINI_API_KEY=...          # or Vertex, Anthropic, OpenAI, OpenRouter, Ollama, ChatGPT
+cd your-repo
+blyte init && blyte                # detects checks, writes blyte.toml, opens the live surface
+```
 
-4. Start the live surface:
+Prefer the terminal? Run `blyte --terminal`. Pass `--open-in browser` to open in your default browser, or `--no-open` to print the URL only.
 
-   ```bash
-   blyte
-   ```
+[Getting started](getting-started.md) walks through installation, credentials, integrations, and your first landed pull request.
 
-   Pass `blyte --terminal` to stay in the terminal instead of opening a window.
-
-[Getting started](getting-started.md) walks through setup and your first landed change.
-
-## Find what you need
+## Explore the docs
 
 <div class="b-cards">
-<a class="b-card b-card-wide" href="workflow/"><strong>The workflow: plan, dispatch, review, land</strong><span>Plan in the live surface, hand changes to implementer runs in their own worktrees, review diffs, combine branches, publish and land pull requests, run several surfaces, or drive blyte from another harness.</span></a>
-<a class="b-card" href="getting-started/"><strong>Get set up</strong><span>Install blyte, add a provider key, generate <code>blyte.toml</code> with <code>blyte init</code>, and start your first surface.</span></a>
-<a class="b-card" href="writing-tasks/"><strong>Write a task</strong><span>How to size and structure implementation tasks, checks and research briefs.</span></a>
-<a class="b-card" href="usage/"><strong>Run and configure blyte</strong><span>Commands, <code>blyte.toml</code>, multi-step gates, budgets, rollback, containers, research runs, <code>blyte dashboard</code> and single-shot runs.</span></a>
-<a class="b-card" href="providers/"><strong>Choose a model and provider</strong><span>Supported providers, credentials, model routing, retries and cost in USD.</span></a>
-<a class="b-card" href="security/"><strong>Know what commands can touch</strong><span>The host sandbox on macOS (Seatbelt) and Linux (Landlock): write limits, credential read blocks, environment filtering and <code>--network=off</code>.</span></a>
-<a class="b-card" href="reports/"><strong>Read a run report</strong><span>Every field of <code>--report</code>: outcome, turns, cost in USD, timing and sandbox settings.</span></a>
-<a class="b-card" href="how-it-works/"><strong>Understand the design</strong><span>The surface, conversation loop, worktrees, sealed gate, folded context and tools.</span></a>
-<a class="b-card" href="reference/cli/"><strong>Look up a command or flag</strong><span>Every subcommand, flag and environment variable.</span></a>
+<a class="b-card b-card-wide" href="workflow/"><strong>The workflow: plan, dispatch, review, land</strong><span>Live SSE streaming, <code>!</code> composer shell mode, <code>Cmd+K</code> palette, live run log tailing, MCP &amp; web integrations, <code>AGENTS.md</code> rules, diffstat review, multi-surface switching, and human-approved merges.</span></a>
+<a class="b-card" href="getting-started/"><strong>Get set up</strong><span>Install <code>blyte</code>, store credentials, run <code>blyte init</code>, check provider health, and land your first change.</span></a>
+<a class="b-card" href="writing-tasks/"><strong>Write a task</strong><span>How to size direct edits versus implementer runs, structure task files, split parallel work, and write research briefs.</span></a>
+<a class="b-card" href="usage/"><strong>Run and configure blyte</strong><span>Subcommands, <code>blyte.toml</code>, <code>[[surface.auth_checks]]</code>, prompt ablation, MCP CLI, <code>blyte rebuild --reload</code>, containers, and single-shot runs.</span></a>
+<a class="b-card" href="providers/"><strong>Choose a model and provider</strong><span>Gemini, Vertex AI, Anthropic, OpenAI, OpenRouter, Ollama, and ChatGPT OAuth — routing, context caching, and USD spend.</span></a>
+<a class="b-card" href="security/"><strong>Security and the sandbox</strong><span>macOS Seatbelt and Linux Landlock write isolation, secret redaction, SSRF-safe web tools, and <code>--network=off</code>.</span></a>
+<a class="b-card" href="reports/"><strong>Read a run report</strong><span>Every field of <code>--report</code>: outcome, turns, cost in USD, timing, and sandbox settings.</span></a>
+<a class="b-card" href="how-it-works/"><strong>Understand the design</strong><span>The live surface, conversation loop, isolated worktrees, sealed verification gate, and folded context.</span></a>
+<a class="b-card" href="reference/cli/"><strong>CLI reference</strong><span>Every subcommand, flag, and environment variable in one place.</span></a>
 </div>
 
 ## Under another harness
 
-If you already plan in Claude Code or Codex, install the blyte skill with `blyte skill install` (add `--harness codex` for Codex, or `--harness all` for both). That harness then delegates implementation tasks to `blyte dispatch`, reviews the diffs and merges them. See [The workflow](workflow.md) and [Getting started](getting-started.md).
+Already planning in Claude Code or Codex CLI? Install the `blyte` skill so that harness delegates implementation to `blyte dispatch`, reviews diffs, and merges them:
+
+```bash
+blyte skill install                    # Claude Code
+blyte skill install --harness codex    # Codex CLI (or --harness all)
+```
+
+See [Getting started](getting-started.md#using-blyte-under-another-harness) and [The workflow](workflow.md).
 
 ## Background
 
-- [Evidence](evidence.md): measured runs, pass rates, cost in USD and caveats.
-- [Architecture](architecture.md): crate layout and internals.
-- [Manifesto](manifesto.md): the design rules and why they exist.
+- [Architecture](architecture.md): crate layout, runtime loop, and internals.
+- [Manifesto](manifesto.md): the design rules behind one loop and a sealed gate.
 - [Roadmap](roadmap.md): planned work and open priorities.
-- [ADR 0003](adr/0003-one-loop-implementer.md) and [harness research](research/2026-09-24-harness-research.md): the single-loop decision and what was removed after measuring it.
-- [Contributing](contributing.md): building, testing and sending changes.
+- [ADR 0003](adr/0003-one-loop-implementer.md): the single-loop implementer decision.
+- [Contributing](contributing.md): building from source, running checks, and sending changes.
