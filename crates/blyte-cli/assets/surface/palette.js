@@ -153,6 +153,30 @@
         run: () => handleSurfaceReload()
       });
 
+      const staleSurfacesCount = cachedRunningSurfaces.filter(
+        s => isPlainObject(s) && s.stale === true
+      ).length;
+      if (staleSurfacesCount > 0) {
+        const reloadAllDisabled = !surfaceToken || reloadAllStaleInFlight || surfaceReloading;
+        let reloadAllHint = "";
+        if (!surfaceToken) {
+          reloadAllHint = "Token required";
+        } else if (reloadAllStaleInFlight || surfaceReloading) {
+          reloadAllHint = "Reloading...";
+        }
+        items.push({
+          id: "action-reload-all-stale-surfaces",
+          group: "Session Actions",
+          title: "Reload all stale surfaces",
+          badge: String(staleSurfacesCount),
+          shortcut: "",
+          keywords: "reload all stale surfaces restart update",
+          disabled: reloadAllDisabled,
+          hint: reloadAllHint,
+          run: () => handleReloadAllStale()
+        });
+      }
+
       const healthDisabled = !surfaceToken || providerHealthInFlight;
       let healthHint = "";
       if (!surfaceToken) {

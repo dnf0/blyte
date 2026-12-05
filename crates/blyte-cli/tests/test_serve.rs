@@ -6997,3 +6997,377 @@ fn serve_fails_when_blyte_toml_is_malformed() {
         "expected blyte.toml configuration load error, got: {err_str}"
     );
 }
+
+#[test]
+fn surfaces_stop_endpoint_auth_not_found_and_stops_only_target_surface() {
+    use blyte_cli::serve::{PeerReloadOutcome, PeerStopOutcome, SurfaceControlOps};
+    use blyte_cli::surface_registry::{RegistryEntry, SurfaceState};
+    use blyte_cli::surface_version::SurfaceRuntimeInfo;
+
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("surfaces-stop-repo");
+    init_repo_with_commit(&repo);
+    let (surface, _calls) = make_surface(repo.clone(), Vec::new());
+
+    let unauth = route(
+        &surface,
+        &Request {
+            method: "POST".to_string(),
+            path: "/api/surfaces/stop".to_string(),
+            query: Vec::new(),
+            headers: Vec::new(),
+            body: br#"{"id":"surf-b"}"#.to_vec(),
+        },
+        1_700_000_000,
+    );
+    assert_eq!(unauth.status, 403);
+
+    let wrong_tok = flip_last_hex_char(&surface.token);
+    let bad_auth = route(
+        &surface,
+        &Request {
+            method: "POST".to_string(),
+            path: "/api/surfaces/stop".to_string(),
+            query: Vec::new(),
+            headers: vec![(TOKEN_HEADER.to_ascii_lowercase(), wrong_tok)],
+            body: br#"{"id":"surf-b"}"#.to_vec(),
+        },
+        1_700_000_000,
+    );
+    assert_eq!(bad_auth.status, 403);
+
+    let wrong_method = route(
+        &surface,
+        &get(&surface, "/api/surfaces/stop", vec![]),
+        1_700_000_000,
+    );
+    assert_eq!(wrong_method.status, 405);
+
+    let runtime = SurfaceRuntimeInfo::current().unwrap();
+    let entry_self = RegistryEntry {
+        id: surface.surface_id.clone(),
+        name: surface.surface_name.clone(),
+        root: repo.clone(),
+        branch: Some("main".to_string()),
+        port: 4100,
+        pid: std::process::id(),
+        started_at: 1_700_000_000,
+        doing: "working".to_string(),
+        state: SurfaceState::Idle,
+        runtime: runtime.clone(),
+    };
+    let entry_b = RegistryEntry {
+        id: "surf-b".to_string(),
+        name: "beta".to_string(),
+        root: repo.join("beta"),
+        branch: Some("feat/beta".to_string()),
+        port: 4101,
+        pid: std::process::id(),
+        started_at: 1_700_000_001,
+        doing: "idle".to_string(),
+        state: SurfaceState::Idle,
+        runtime: runtime.clone(),
+    };
+    let entry_c = RegistryEntry {
+        id: "surf-c".to_string(),
+        name: "gamma".to_string(),
+        root: repo.join("gamma"),
+        branch: Some("feat/gamma".to_string()),
+        port: 4102,
+        pid: std::process::id(),
+        started_at: 1_700_000_002,
+        doing: "busy".to_string(),
+        state: SurfaceState::Working,
+        runtime,
+    };
+
+    let live = Arc::new(Mutex::new(vec![entry_self, entry_b, entry_c]));
+    let stopped_calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let live_cb = Arc::clone(&live);
+    let stopped_cb = Arc::clone(&stopped_calls);
+
+    surface.set_surface_control_ops(SurfaceControlOps {
+        list_live: Arc::new(move || Ok(live_cb.lock().unwrap().clone())),
+        is_stale: Arc::new(|_| Ok(false)),
+        stop_peer: Arc::new(move |entry, force| {
+            stopped_cb.lock().unwrap().push((entry.id.clone(), force));
+            if entry.id == "surf-c" && !force {
+                return PeerStopOutcome::Busy("surface gamma is busy with a turn".to_string());
+            }
+            PeerStopOutcome::Stopped
+        }),
+        reload_peer: Arc::new(|_| PeerReloadOutcome::Reloaded),
+    });
+
+    let empty_id = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/surfaces/stop",
+            &serde_json::json!({ "id": "   " }),
+        ),
+        1_700_000_001,
+    );
+    assert_eq!(empty_id.status, 400);
+
+    let bad_force = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/surfaces/stop",
+            &serde_json::json!({ "id": "surf-b", "force": "yes" }),
+        ),
+        1_700_000_001,
+    );
+    assert_eq!(bad_force.status, 400);
+
+    let missing = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/surfaces/stop",
+            &serde_json::json!({ "id": "does-not-exist" }),
+        ),
+        1_700_000_002,
+    );
+    assert_eq!(missing.status, 404);
+    assert!(stopped_calls.lock().unwrap().is_empty());
+
+    let stop_b = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/surfaces/stop",
+            &serde_json::json!({ "id": "surf-b" }),
+        ),
+        1_700_000_003,
+    );
+    assert_eq!(stop_b.status, 200);
+    let stop_b_json = parse_json(&stop_b);
+    assert_eq!(stop_b_json["stopped"], true);
+    assert_eq!(stop_b_json["id"], "surf-b");
+    assert_eq!(
+        *stopped_calls.lock().unwrap(),
+        vec![("surf-b".to_string(), false)]
+    );
+
+    let busy_c = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/surfaces/stop",
+            &serde_json::json!({ "id": "surf-c", "force": false }),
+        ),
+        1_700_000_004,
+    );
+    assert_eq!(busy_c.status, 409);
+
+    let force_c = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/surfaces/stop",
+            &serde_json::json!({ "id": "surf-c", "force": true }),
+        ),
+        1_700_000_005,
+    );
+    assert_eq!(force_c.status, 200);
+    let force_c_json = parse_json(&force_c);
+    assert_eq!(force_c_json["stopped"], true);
+    assert_eq!(force_c_json["id"], "surf-c");
+    assert_eq!(
+        *stopped_calls.lock().unwrap(),
+        vec![
+            ("surf-b".to_string(), false),
+            ("surf-c".to_string(), false),
+            ("surf-c".to_string(), true),
+        ]
+    );
+
+    let stop_self = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/surfaces/stop",
+            &serde_json::json!({ "id": surface.surface_id }),
+        ),
+        1_700_000_006,
+    );
+    assert_eq!(stop_self.status, 202);
+    assert_eq!(parse_json(&stop_self)["stopping"], true);
+    assert_eq!(stopped_calls.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn surfaces_reload_all_endpoint_auth_reloads_stale_skips_fresh_and_reports_self_reloading() {
+    use blyte_cli::serve::{PeerReloadOutcome, PeerStopOutcome, SurfaceControlOps};
+    use blyte_cli::surface_registry::{RegistryEntry, SurfaceState};
+    use blyte_cli::surface_version::SurfaceRuntimeInfo;
+    use std::collections::HashSet;
+
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("surfaces-reload-all-repo");
+    init_repo_with_commit(&repo);
+    let (surface, _calls) = make_surface(repo.clone(), Vec::new());
+
+    let unauth = route(
+        &surface,
+        &Request {
+            method: "POST".to_string(),
+            path: "/api/surfaces/reload-all".to_string(),
+            query: Vec::new(),
+            headers: Vec::new(),
+            body: b"{}".to_vec(),
+        },
+        1_700_000_000,
+    );
+    assert_eq!(unauth.status, 403);
+
+    let wrong_method = route(
+        &surface,
+        &get(&surface, "/api/surfaces/reload-all", vec![]),
+        1_700_000_000,
+    );
+    assert_eq!(wrong_method.status, 405);
+
+    let runtime = SurfaceRuntimeInfo::current().unwrap();
+    let entry_self = RegistryEntry {
+        id: surface.surface_id.clone(),
+        name: surface.surface_name.clone(),
+        root: repo.clone(),
+        branch: Some("main".to_string()),
+        port: 4200,
+        pid: std::process::id(),
+        started_at: 1_700_000_000,
+        doing: "idle".to_string(),
+        state: SurfaceState::Idle,
+        runtime: runtime.clone(),
+    };
+    let entry_fresh = RegistryEntry {
+        id: "surf-fresh".to_string(),
+        name: "alpha-fresh".to_string(),
+        root: repo.join("fresh"),
+        branch: None,
+        port: 4201,
+        pid: std::process::id(),
+        started_at: 1_700_000_001,
+        doing: "idle".to_string(),
+        state: SurfaceState::Idle,
+        runtime: runtime.clone(),
+    };
+    let entry_stale_ok = RegistryEntry {
+        id: "surf-stale-ok".to_string(),
+        name: "beta-stale".to_string(),
+        root: repo.join("stale-ok"),
+        branch: None,
+        port: 4202,
+        pid: std::process::id(),
+        started_at: 1_700_000_002,
+        doing: "idle".to_string(),
+        state: SurfaceState::Idle,
+        runtime: runtime.clone(),
+    };
+    let entry_stale_busy = RegistryEntry {
+        id: "surf-stale-busy".to_string(),
+        name: "gamma-busy".to_string(),
+        root: repo.join("stale-busy"),
+        branch: None,
+        port: 4203,
+        pid: std::process::id(),
+        started_at: 1_700_000_003,
+        doing: "working".to_string(),
+        state: SurfaceState::Working,
+        runtime,
+    };
+
+    let live = Arc::new(Mutex::new(vec![
+        entry_self,
+        entry_fresh,
+        entry_stale_ok,
+        entry_stale_busy,
+    ]));
+    let stale_ids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let reload_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let live_cb = Arc::clone(&live);
+    let stale_cb = Arc::clone(&stale_ids);
+    let reload_cb = Arc::clone(&reload_calls);
+    surface.set_surface_control_ops(SurfaceControlOps {
+        list_live: Arc::new(move || Ok(live_cb.lock().unwrap().clone())),
+        is_stale: Arc::new(move |entry| Ok(stale_cb.lock().unwrap().contains(&entry.id))),
+        stop_peer: Arc::new(|_, _| PeerStopOutcome::Stopped),
+        reload_peer: Arc::new(move |entry| {
+            reload_cb.lock().unwrap().push(entry.id.clone());
+            if entry.id == "surf-stale-busy" {
+                return PeerReloadOutcome::Skipped("turn in progress".to_string());
+            }
+            PeerReloadOutcome::Reloaded
+        }),
+    });
+
+    let none_stale = route(
+        &surface,
+        &post_json(&surface, "/api/surfaces/reload-all", &serde_json::json!({})),
+        1_700_000_001,
+    );
+    assert_eq!(none_stale.status, 200);
+    let none_json = parse_json(&none_stale);
+    assert_eq!(none_json["reloaded"], serde_json::json!([]));
+    assert_eq!(none_json["self_reloading"], false);
+    assert_eq!(none_json["skipped"], serde_json::json!([]));
+    assert_eq!(none_json["failed"], serde_json::json!([]));
+    assert!(reload_calls.lock().unwrap().is_empty());
+
+    {
+        let mut s = stale_ids.lock().unwrap();
+        s.insert("surf-stale-ok".to_string());
+        s.insert("surf-stale-busy".to_string());
+    }
+    let peers_only = route(
+        &surface,
+        &post_json(&surface, "/api/surfaces/reload-all", &serde_json::json!({})),
+        1_700_000_002,
+    );
+    assert_eq!(peers_only.status, 200);
+    let peers_json = parse_json(&peers_only);
+    assert_eq!(peers_json["self_reloading"], false);
+    assert_eq!(peers_json["reloaded"].as_array().unwrap().len(), 1);
+    assert_eq!(peers_json["reloaded"][0]["id"], "surf-stale-ok");
+    assert_eq!(peers_json["skipped"].as_array().unwrap().len(), 1);
+    assert_eq!(peers_json["skipped"][0]["id"], "surf-stale-busy");
+    assert_eq!(peers_json["failed"], serde_json::json!([]));
+    assert_eq!(
+        *reload_calls.lock().unwrap(),
+        vec!["surf-stale-ok".to_string(), "surf-stale-busy".to_string()]
+    );
+
+    reload_calls.lock().unwrap().clear();
+    {
+        let mut s = stale_ids.lock().unwrap();
+        s.clear();
+        s.insert("surf-stale-ok".to_string());
+        s.insert(surface.surface_id.clone());
+    }
+    let with_self = route(
+        &surface,
+        &post_json(&surface, "/api/surfaces/reload-all", &serde_json::json!({})),
+        1_700_000_003,
+    );
+    assert_eq!(with_self.status, 200);
+    let with_self_json = parse_json(&with_self);
+    assert_eq!(with_self_json["self_reloading"], true);
+    let reloaded_ids: Vec<&str> = with_self_json["reloaded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        reloaded_ids,
+        vec!["surf-stale-ok", surface.surface_id.as_str()]
+    );
+    assert_eq!(
+        *reload_calls.lock().unwrap(),
+        vec!["surf-stale-ok".to_string()]
+    );
+}

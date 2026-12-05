@@ -15119,3 +15119,344 @@ fn integrations_panel_renders_web_access_card_and_posts_toggle() {
 "#;
     run_surface_script(harness);
 }
+
+#[test]
+fn surface_switcher_stop_non_current_redirect_on_current_and_reload_all_stale() {
+    let harness = r#"
+(async () => {
+  const assert = require("assert");
+
+  function makeNode(tag) {
+    const listeners = {};
+    const attrs = {};
+    let _textContent = "";
+    const node = {
+      tagName: String(tag || "DIV").toUpperCase(),
+      type: "",
+      className: "",
+      innerHTML: "",
+      value: "",
+      disabled: false,
+      hidden: false,
+      style: {},
+      dataset: {},
+      children: [],
+      attributes: attrs,
+      get textContent() { return _textContent; },
+      set textContent(v) {
+        _textContent = String(v == null ? "" : v);
+        if (_textContent === "") {
+          this.children = [];
+        }
+      },
+      classList: {
+        _set: new Set(),
+        add(c) { this._set.add(c); node.className = Array.from(this._set).join(" "); },
+        remove(c) { this._set.delete(c); node.className = Array.from(this._set).join(" "); },
+        toggle(c, force) {
+          const on = force === undefined ? !this._set.has(c) : !!force;
+          if (on) this._set.add(c); else this._set.delete(c);
+          node.className = Array.from(this._set).join(" ");
+          return on;
+        },
+        contains(c) { return this._set.has(c); },
+      },
+      appendChild(child) { this.children.push(child); return child; },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+      addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+      async trigger(ev, eventObj) {
+        const evt = Object.assign({
+          preventDefault() {},
+          stopPropagation() {},
+          target: node,
+        }, eventObj || {});
+        for (const fn of (listeners[ev] || [])) {
+          await fn(evt);
+        }
+        await new Promise(r => setTimeout(r, 0));
+      },
+      focus() {},
+    };
+    return node;
+  }
+
+  function collectAll(node, pred, out) {
+    out = out || [];
+    if (!node) return out;
+    if (pred(node)) out.push(node);
+    for (const c of (node.children || [])) collectAll(c, pred, out);
+    return out;
+  }
+
+  const elements = {};
+  function getEl(id) {
+    if (!elements[id]) {
+      elements[id] = makeNode("div");
+      elements[id].id = id;
+    }
+    return elements[id];
+  }
+
+  getEl("surface-stopped").hidden = true;
+  getEl("lost-server").hidden = true;
+  getEl("header-error").hidden = true;
+  getEl("surface-switcher-list").hidden = false;
+
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    activeElement: null,
+    getElementById(id) { return getEl(id); },
+    createElement(tag) { return makeNode(tag); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+
+  let navigatedHref = null;
+  let reloadedCount = 0;
+  global.window = {
+    location: {
+      origin: "http://127.0.0.1:4100",
+      href: "http://127.0.0.1:4100/#token=tok-cur",
+      reload() { reloadedCount += 1; },
+      assign(u) { navigatedHref = u; },
+    },
+    addEventListener() {},
+  };
+  Object.defineProperty(global.window.location, "href", {
+    get() { return navigatedHref || "http://127.0.0.1:4100/#token=tok-cur"; },
+    set(v) { navigatedHref = v; },
+    configurable: true,
+  });
+
+  let liveSurfaces = [
+    {
+      id: "s-cur",
+      name: "alpha",
+      root: "/tmp/alpha",
+      branch: "main",
+      doing: "editing",
+      state: "idle",
+      current: true,
+      url: "http://127.0.0.1:4100/#token=tok-cur",
+      error: null,
+      version: "0.90.0",
+      boot_id: "boot-cur-1",
+      stale: false,
+    },
+    {
+      id: "s-other",
+      name: "beta",
+      root: "/tmp/beta",
+      branch: "feat/beta",
+      doing: "idle",
+      state: "idle",
+      current: false,
+      url: "http://127.0.0.1:4101/#token=tok-beta",
+      error: null,
+      version: "0.90.0",
+      boot_id: "boot-beta-1",
+      stale: false,
+    },
+  ];
+
+  const requests = [];
+  let reloadAllResponse = { reloaded: [], self_reloading: false, skipped: [], failed: [] };
+
+  global.fetch = async (url, opts) => {
+    opts = opts || {};
+    const method = opts.method || "GET";
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    requests.push({ url, method, headers: opts.headers || {}, body });
+
+    if (url === "/api/surfaces" && method === "GET") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { surfaces: liveSurfaces, stopped: [], folders: [] };
+        },
+      };
+    }
+    if (url === "/api/surfaces/stop" && method === "POST") {
+      liveSurfaces = liveSurfaces.filter(s => s.id !== body.id);
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { stopped: true, id: body.id };
+        },
+      };
+    }
+    if (url === "/api/stop" && method === "POST") {
+      return {
+        ok: true,
+        status: 202,
+        async json() {
+          return { stopping: true };
+        },
+      };
+    }
+    if (url === "/api/surfaces/reload-all" && method === "POST") {
+      liveSurfaces = liveSurfaces.map(s => Object.assign({}, s, { stale: false }));
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return reloadAllResponse;
+        },
+      };
+    }
+    throw new Error("unexpected fetch: " + method + " " + url);
+  };
+
+  surfaceToken = "tok-cur";
+  pollingStopped = false;
+  surfaceSwitcherOpen = true;
+  cachedRunningSurfaces = liveSurfaces.slice();
+  const listEl = getEl("surface-switcher-list");
+
+  renderSurfaceList(listEl, liveSurfaces, [], []);
+  assert.strictEqual(
+    collectAll(listEl, n => n.getAttribute("data-reload-all-stale") === "true").length,
+    0,
+    "Reload all stale button must be hidden when 0 surfaces are stale"
+  );
+  assert.strictEqual(
+    buildCommandPaletteItems().some(i => i.title === "Reload all stale surfaces"),
+    false,
+    "Cmd+K must hide Reload all stale surfaces when 0 surfaces are stale"
+  );
+
+  const betaStopBtn = collectAll(listEl, n => n.getAttribute("data-stop-surface-id") === "s-other")[0];
+  assert.ok(betaStopBtn, "switcher must render a Stop button on non-current surfaces");
+  assert.strictEqual(betaStopBtn.textContent, "Stop");
+
+  await betaStopBtn.trigger("click");
+  assert.strictEqual(betaStopBtn.textContent, "Stop this surface?");
+  assert.strictEqual(requests.filter(r => r.url === "/api/surfaces/stop").length, 0);
+
+  await betaStopBtn.trigger("click");
+  const stopOtherReqs = requests.filter(r => r.url === "/api/surfaces/stop");
+  assert.strictEqual(stopOtherReqs.length, 1);
+  assert.deepStrictEqual(stopOtherReqs[0].body, { id: "s-other", force: false });
+  assert.strictEqual(stopOtherReqs[0].headers["X-Blyte-Token"], "tok-cur");
+  assert.strictEqual(getEl("surface-stopped").hidden, true, "stopping another surface must not stop current page");
+  assert.strictEqual(navigatedHref, null, "stopping another surface must not navigate away");
+  assert.strictEqual(
+    collectAll(listEl, n => n.getAttribute("data-surface-id") === "s-other").length,
+    0,
+    "stopped peer surface must disappear from switcher after refresh"
+  );
+
+  liveSurfaces = [
+    {
+      id: "s-cur",
+      name: "alpha",
+      root: "/tmp/alpha",
+      branch: "main",
+      doing: "editing",
+      state: "idle",
+      current: true,
+      url: "http://127.0.0.1:4100/#token=tok-cur",
+      error: null,
+      version: "0.90.0",
+      boot_id: "boot-cur-1",
+      stale: true,
+    },
+    {
+      id: "s-gamma",
+      name: "gamma",
+      root: "/tmp/gamma",
+      branch: "main",
+      doing: "idle",
+      state: "idle",
+      current: false,
+      url: "http://127.0.0.1:4102/#token=tok-gamma",
+      error: null,
+      version: "0.90.0",
+      boot_id: "boot-gamma-1",
+      stale: true,
+    },
+  ];
+  cachedRunningSurfaces = liveSurfaces.slice();
+  renderSurfaceList(listEl, liveSurfaces, [], []);
+
+  const reloadAllBtn = collectAll(listEl, n => n.getAttribute("data-reload-all-stale") === "true")[0];
+  assert.ok(reloadAllBtn, "Reload all stale button must render when stale surfaces exist");
+  assert.strictEqual(reloadAllBtn.textContent, "Reload all stale (2)");
+
+  const paletteItem = buildCommandPaletteItems().find(i => i.title === "Reload all stale surfaces");
+  assert.ok(paletteItem, "Cmd+K must include Reload all stale surfaces when cached surfaces are stale");
+  assert.strictEqual(paletteItem.badge, "2");
+
+  reloadAllResponse = {
+    reloaded: [{ id: "s-gamma", name: "gamma" }],
+    self_reloading: false,
+    skipped: [],
+    failed: [],
+  };
+  await reloadAllBtn.trigger("click");
+  const reloadAllReqs = requests.filter(r => r.url === "/api/surfaces/reload-all");
+  assert.strictEqual(reloadAllReqs.length, 1);
+  assert.strictEqual(reloadAllReqs[0].headers["X-Blyte-Token"], "tok-cur");
+  assert.strictEqual(
+    collectAll(listEl, n => n.getAttribute("data-reload-all-stale") === "true").length,
+    0,
+    "Reload all stale button must disappear once refreshed surfaces are no longer stale"
+  );
+
+  const curStopBtnWithPeer = collectAll(listEl, n => n.getAttribute("data-stop-surface-id") === "s-cur")[0];
+  assert.ok(curStopBtnWithPeer);
+  await curStopBtnWithPeer.trigger("click");
+  await curStopBtnWithPeer.trigger("click");
+  assert.strictEqual(
+    navigatedHref,
+    "http://127.0.0.1:4102/#token=tok-gamma",
+    "stopping current surface when another live surface exists must redirect to it"
+  );
+  assert.strictEqual(getEl("surface-stopped").hidden, true);
+
+  navigatedHref = null;
+  pollingStopped = false;
+  surfaceSwitcherOpen = true;
+  const soloSurfaces = [
+    {
+      id: "s-cur",
+      name: "alpha",
+      root: "/tmp/alpha",
+      branch: "main",
+      doing: "editing",
+      state: "idle",
+      current: true,
+      url: "http://127.0.0.1:4100/#token=tok-cur",
+      error: null,
+      version: "0.90.0",
+      boot_id: "boot-cur-1",
+      stale: false,
+    },
+  ];
+  cachedRunningSurfaces = soloSurfaces.slice();
+  renderSurfaceList(listEl, soloSurfaces, [], []);
+  const soloStopBtn = collectAll(listEl, n => n.getAttribute("data-stop-surface-id") === "s-cur")[0];
+  assert.ok(soloStopBtn);
+  await soloStopBtn.trigger("click");
+  await soloStopBtn.trigger("click");
+  assert.strictEqual(navigatedHref, null, "stopping last running surface must not redirect");
+  assert.strictEqual(getEl("surface-stopped").hidden, false, "stopping last running surface must show #surface-stopped");
+  assert.strictEqual(
+    getEl("surface-stopped").textContent,
+    "This surface has stopped. Resume it with: blyte --resume alpha"
+  );
+  assert.strictEqual(reloadedCount, 0);
+
+  stopAllPolling();
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+    run_surface_script(harness);
+}

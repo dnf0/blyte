@@ -685,12 +685,12 @@
       color: var(--color-text);
     }
 
-    button.surface-switcher-item {
+    .surface-switcher-item {
       cursor: pointer;
     }
 
-    button.surface-switcher-item:hover,
-    button.surface-switcher-item:focus-visible {
+    .surface-switcher-item:hover,
+    .surface-switcher-item:focus-visible {
       background: var(--color-page);
       border-color: var(--brand-rust);
     }
@@ -700,9 +700,46 @@
       border-color: var(--color-line);
     }
 
-    button.surface-switcher-disabled {
+    .surface-switcher-disabled {
       opacity: 0.65;
       cursor: default;
+    }
+
+    .surface-switcher-stale-bar {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 6px 9px;
+      border-bottom: 1px solid var(--color-line);
+      margin-bottom: 2px;
+    }
+
+    .surface-switcher-reload-all-btn {
+      align-self: flex-start;
+      padding: 3px 9px;
+      border-radius: 4px;
+      border: 1px solid var(--amber);
+      background: var(--amber-soft);
+      color: var(--color-strong);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .surface-switcher-reload-all-btn:hover:not(:disabled) {
+      filter: brightness(0.96);
+    }
+
+    .surface-switcher-reload-all-btn:disabled {
+      opacity: 0.6;
+      cursor: default;
+    }
+
+    .surface-switcher-stale-summary {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--color-muted);
     }
 
     .surface-switcher-head {
