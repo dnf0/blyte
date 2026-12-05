@@ -435,3 +435,54 @@ fn test_auth_checks_run_login_ok_err_and_timeout() {
         "expected empty login error, got: {empty_err}"
     );
 }
+
+#[test]
+fn test_auth_checks_redactor_failure_fails_loudly_without_leaking_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env_dir = tmp.path().join(".env");
+    std::fs::create_dir(&env_dir).unwrap();
+    let env_dir_str = env_dir.display().to_string();
+
+    let cfg = CustomAuthCheckConfig {
+        name: "RedactorFail".to_string(),
+        check: "echo 'RAW_UNREDACTED_CHECK_SECRET_987654321' >&2; exit 2".to_string(),
+        login: "echo 'RAW_UNREDACTED_LOGIN_SECRET_987654321' >&2; exit 3".to_string(),
+        timeout_secs: Some(5),
+    };
+
+    let check_res = run_custom_auth_check(&cfg, tmp.path());
+    assert!(!check_res.healthy);
+    assert!(
+        check_res
+            .message
+            .contains("failed to initialize secret redactor"),
+        "expected redactor error in check message, got: {}",
+        check_res.message
+    );
+    assert!(
+        check_res.message.contains(&env_dir_str),
+        "expected unreadable .env path `{env_dir_str}` in check message, got: {}",
+        check_res.message
+    );
+    assert!(
+        !check_res
+            .message
+            .contains("RAW_UNREDACTED_CHECK_SECRET_987654321"),
+        "unredacted check output must not leak when redactor fails, got: {}",
+        check_res.message
+    );
+
+    let login_err = run_custom_auth_login(&cfg, tmp.path(), Duration::from_secs(5)).unwrap_err();
+    assert!(
+        login_err.contains("failed to initialize secret redactor"),
+        "expected redactor error in login error, got: {login_err}"
+    );
+    assert!(
+        login_err.contains(&env_dir_str),
+        "expected unreadable .env path `{env_dir_str}` in login error, got: {login_err}"
+    );
+    assert!(
+        !login_err.contains("RAW_UNREDACTED_LOGIN_SECRET_987654321"),
+        "unredacted login output must not leak when redactor fails, got: {login_err}"
+    );
+}

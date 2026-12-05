@@ -217,29 +217,14 @@ fn redact_token_prefix(text: &str, prefix: &str) -> String {
     out
 }
 
-fn env_secret_pairs() -> Vec<(String, String)> {
-    let mut pairs = Vec::new();
-    for &name in blyte_agent::shell::HARNESS_ENV {
-        if let Some(value) = std::env::var_os(name) {
-            pairs.push((name.to_string(), value.to_string_lossy().into_owned()));
-        }
-    }
-    for name in blyte_agent::shell::withheld_env() {
-        if let Some(value) = std::env::var_os(&name) {
-            pairs.push((name, value.to_string_lossy().into_owned()));
-        }
-    }
-    pairs
-}
-
-fn redact_output(raw: &str, cwd: &Path) -> String {
+fn redact_output(raw: &str, cwd: &Path) -> Result<String, String> {
     let redactor = blyte_agent::redact::Redactor::for_root(cwd)
-        .unwrap_or_else(|_| blyte_agent::redact::Redactor::from_pairs(env_secret_pairs()));
+        .map_err(|err| format!("failed to initialize secret redactor: {err}"))?;
     let mut text = redactor.apply(raw);
     for prefix in ["ya29.", "Bearer ", "bearer "] {
         text = redact_token_prefix(&text, prefix);
     }
-    text
+    Ok(text)
 }
 
 fn truncate_collapsed(raw: &str, max_chars: usize) -> String {
@@ -255,7 +240,7 @@ fn truncate_collapsed(raw: &str, max_chars: usize) -> String {
     out
 }
 
-fn summarize_output(stderr: &[u8], stdout: &[u8], cwd: &Path) -> String {
+fn summarize_output(stderr: &[u8], stdout: &[u8], cwd: &Path) -> Result<String, String> {
     let raw_stderr = String::from_utf8_lossy(stderr);
     let raw_stdout = String::from_utf8_lossy(stdout);
     let chosen = if !raw_stderr.trim().is_empty() {
@@ -263,10 +248,10 @@ fn summarize_output(stderr: &[u8], stdout: &[u8], cwd: &Path) -> String {
     } else if !raw_stdout.trim().is_empty() {
         raw_stdout.as_ref()
     } else {
-        return String::new();
+        return Ok(String::new());
     };
-    let redacted = redact_output(chosen, cwd);
-    truncate_collapsed(&redacted, MAX_SUMMARY_CHARS)
+    let redacted = redact_output(chosen, cwd)?;
+    Ok(truncate_collapsed(&redacted, MAX_SUMMARY_CHARS))
 }
 
 /// Runs a custom CLI authentication check command via `sh -c` in `cwd` with a bounded timeout.
@@ -299,15 +284,16 @@ pub fn run_custom_auth_check(cfg: &CustomAuthCheckConfig, cwd: &Path) -> CustomA
             stdout,
             stderr,
         }) => {
-            let summary = summarize_output(&stderr, &stdout, cwd);
-            let message = if summary.is_empty() {
-                format!(
-                    "auth check `{}` failed ({})",
-                    cfg.name,
-                    format_exit_status(status)
-                )
-            } else {
-                summary
+            let code = format_exit_status(status);
+            let message = match summarize_output(&stderr, &stdout, cwd) {
+                Ok(summary) if summary.is_empty() => {
+                    format!("auth check `{}` failed ({code})", cfg.name)
+                }
+                Ok(summary) => summary,
+                Err(err) => format!(
+                    "auth check `{}` failed ({code}); output withheld: {err}",
+                    cfg.name
+                ),
             };
             CustomAuthCheckResult {
                 name,
@@ -372,15 +358,19 @@ pub fn run_custom_auth_login(
             stdout,
             stderr,
         }) => {
-            let summary = summarize_output(&stderr, &stdout, cwd);
             let code = format_exit_status(status);
-            if summary.is_empty() {
-                Err(format!("login command for `{}` failed ({code})", cfg.name))
-            } else {
-                Err(format!(
+            match summarize_output(&stderr, &stdout, cwd) {
+                Ok(summary) if summary.is_empty() => {
+                    Err(format!("login command for `{}` failed ({code})", cfg.name))
+                }
+                Ok(summary) => Err(format!(
                     "login command for `{}` failed ({code}): {summary}",
                     cfg.name
-                ))
+                )),
+                Err(err) => Err(format!(
+                    "login command for `{}` failed ({code}); output withheld: {err}",
+                    cfg.name
+                )),
             }
         }
         Ok(ShellRunOutcome::TimedOut) => Err(format!(
