@@ -1,3 +1,9 @@
+## v0.98.0 (2026-12-05)
+
+### Feat
+
+- **provider,surface**: add Vertex explicit context caching and UX-3/4 surface backend (#565)
+
 ## v0.97.6 (2026-12-04)
 
 ### Perf
