@@ -230,6 +230,7 @@ fn make_surface(
         reconcile_lock: Mutex::new(()),
         reconcile_requested: std::sync::atomic::AtomicBool::new(false),
     };
+    surface.set_custom_auth_checks_user_path(None);
     (surface, calls)
 }
 
@@ -6124,6 +6125,385 @@ fn provider_reauth_endpoint_enforces_auth_validation_concurrency_cache_invalidat
     assert!(
         recovered_json["reauth_error"].is_null(),
         "reauth_error must clear once healthy"
+    );
+}
+
+#[test]
+fn provider_health_surfaces_custom_auth_check_and_preserves_llm_priority() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("custom-auth-health-repo");
+    init_repo_with_commit(&repo);
+    write_file(
+        &repo.join("blyte.toml"),
+        r#"[dispatch]
+model = "vertex/gemini-4-argon"
+
+[[surface.auth_checks]]
+name = "AWS SSO"
+check = "aws sts get-caller-identity >/dev/null"
+login = "aws-sso login -S default"
+"#,
+    );
+    let user_checks_file = d.path().join("user-auth-checks.toml");
+    write_file(
+        &user_checks_file,
+        r#"[[auth_checks]]
+name = "AWS SSO"
+check = "stale-user-check"
+login = "stale-user-login"
+
+[[auth_checks]]
+name = "Vault"
+check = "vault token lookup >/dev/null"
+login = "vault login -method=oidc"
+"#,
+    );
+
+    let (surface, _) = make_surface(repo.clone(), Vec::new());
+    surface.set_custom_auth_checks_user_path(Some(user_checks_file));
+
+    let dispatch_healthy = Arc::new(AtomicBool::new(true));
+    let dispatch_healthy_cb = Arc::clone(&dispatch_healthy);
+    surface.set_provider_health_checker(Arc::new(move |model| {
+        if model.starts_with("vertex/") && !dispatch_healthy_cb.load(Ordering::SeqCst) {
+            blyte_provider::health::ProviderHealthStatus::AuthExpired {
+                provider: "vertex".to_string(),
+                message: "Vertex ADC expired".to_string(),
+                recovery_command: Some("gcloud auth application-default login".to_string()),
+            }
+        } else {
+            blyte_provider::health::ProviderHealthStatus::Healthy
+        }
+    }));
+
+    let aws_healthy = Arc::new(AtomicBool::new(false));
+    let aws_healthy_cb = Arc::clone(&aws_healthy);
+    let custom_check_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let custom_check_calls_cb = Arc::clone(&custom_check_calls);
+    let leak_token = "ya29.aws_secret_leak_12345";
+    surface.set_custom_auth_checker(Arc::new(move |cfg, _cwd| {
+        custom_check_calls_cb.fetch_add(1, Ordering::SeqCst);
+        let login_command = cfg.login.trim().to_string();
+        let can_reauth = !login_command.is_empty();
+        if cfg.name == "AWS SSO" && !aws_healthy_cb.load(Ordering::SeqCst) {
+            blyte_cli::auth_checks::CustomAuthCheckResult {
+                name: cfg.name.clone(),
+                healthy: false,
+                message: format!("SSO token expired: Bearer {leak_token}"),
+                login_command,
+                can_reauth,
+            }
+        } else {
+            blyte_cli::auth_checks::CustomAuthCheckResult {
+                name: cfg.name.clone(),
+                healthy: true,
+                message: String::new(),
+                login_command,
+                can_reauth,
+            }
+        }
+    }));
+
+    let t0 = now_secs();
+    let resp = route(&surface, &get(&surface, "/api/health/provider", vec![]), t0);
+    assert_eq!(resp.status, 200);
+    let json = parse_json(&resp);
+    assert_eq!(json["status"], "auth_expired");
+    assert_eq!(json["scope"], "custom");
+    assert_eq!(json["provider"], "AWS SSO");
+    assert_eq!(json["can_reauth"], true);
+    assert_eq!(json["remediation"], "aws-sso login -S default");
+    let msg = json["message"].as_str().unwrap_or("");
+    assert!(!msg.contains(leak_token), "secret leaked in message: {msg}");
+    assert!(
+        msg.contains("[REDACTED]"),
+        "expected redaction marker: {msg}"
+    );
+
+    let providers = json["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 4);
+    assert_eq!(providers[0]["scope"], "surface");
+    assert_eq!(providers[0]["status"], "healthy");
+    assert_eq!(providers[1]["scope"], "dispatch");
+    assert_eq!(providers[1]["status"], "healthy");
+    assert_eq!(providers[2]["scope"], "custom");
+    assert_eq!(providers[2]["provider"], "AWS SSO");
+    assert_eq!(providers[2]["status"], "auth_expired");
+    assert_eq!(providers[2]["can_reauth"], true);
+    assert_eq!(providers[2]["remediation"], "aws-sso login -S default");
+    assert_eq!(providers[3]["scope"], "custom");
+    assert_eq!(providers[3]["provider"], "Vault");
+    assert_eq!(providers[3]["status"], "healthy");
+    assert_eq!(providers[3]["can_reauth"], true);
+    assert_eq!(providers[3]["remediation"], "vault login -method=oidc");
+    assert_eq!(custom_check_calls.load(Ordering::SeqCst), 2);
+
+    let cached = route(
+        &surface,
+        &get(&surface, "/api/health/provider", vec![]),
+        t0 + 10,
+    );
+    assert_eq!(cached.status, 200);
+    assert_eq!(custom_check_calls.load(Ordering::SeqCst), 2);
+
+    dispatch_healthy.store(false, Ordering::SeqCst);
+    let llm_priority = route(
+        &surface,
+        &get(&surface, "/api/health/provider", vec![("force", "1")]),
+        t0 + 11,
+    );
+    assert_eq!(llm_priority.status, 200);
+    let llm_json = parse_json(&llm_priority);
+    assert_eq!(llm_json["status"], "auth_expired");
+    assert_eq!(llm_json["scope"], "dispatch");
+    assert_eq!(llm_json["provider"], "vertex");
+    assert_eq!(custom_check_calls.load(Ordering::SeqCst), 4);
+
+    dispatch_healthy.store(true, Ordering::SeqCst);
+    aws_healthy.store(true, Ordering::SeqCst);
+    let all_healthy = route(
+        &surface,
+        &get(&surface, "/api/health/provider", vec![("force", "1")]),
+        t0 + 12,
+    );
+    assert_eq!(all_healthy.status, 200);
+    let healthy_json = parse_json(&all_healthy);
+    assert_eq!(healthy_json["status"], "healthy");
+    assert_eq!(healthy_json["scope"], "surface");
+}
+
+#[test]
+fn provider_reauth_runs_custom_auth_login_invalidates_cache_and_redacts_error() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("custom-auth-reauth-repo");
+    init_repo_with_commit(&repo);
+    write_file(
+        &repo.join("blyte.toml"),
+        r#"[[surface.auth_checks]]
+name = "AWS SSO"
+check = "aws sts get-caller-identity >/dev/null"
+login = "aws-sso login -S default"
+"#,
+    );
+
+    let (surface, _) = make_surface(repo.clone(), Vec::new());
+    surface.set_provider_health_checker(Arc::new(|_| {
+        blyte_provider::health::ProviderHealthStatus::Healthy
+    }));
+
+    let aws_healthy = Arc::new(AtomicBool::new(false));
+    let aws_healthy_cb = Arc::clone(&aws_healthy);
+    let check_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let check_calls_cb = Arc::clone(&check_calls);
+    surface.set_custom_auth_checker(Arc::new(move |cfg, _cwd| {
+        check_calls_cb.fetch_add(1, Ordering::SeqCst);
+        let login_command = cfg.login.trim().to_string();
+        let can_reauth = !login_command.is_empty();
+        if cfg.name == "AWS SSO" && !aws_healthy_cb.load(Ordering::SeqCst) {
+            blyte_cli::auth_checks::CustomAuthCheckResult {
+                name: cfg.name.clone(),
+                healthy: false,
+                message: "SSO session expired".to_string(),
+                login_command,
+                can_reauth,
+            }
+        } else {
+            blyte_cli::auth_checks::CustomAuthCheckResult {
+                name: cfg.name.clone(),
+                healthy: true,
+                message: String::new(),
+                login_command,
+                can_reauth,
+            }
+        }
+    }));
+
+    let t0 = now_secs();
+    let initial = route(&surface, &get(&surface, "/api/health/provider", vec![]), t0);
+    assert_eq!(initial.status, 200);
+    assert_eq!(parse_json(&initial)["provider"], "AWS SSO");
+    let calls_before_reauth = check_calls.load(Ordering::SeqCst);
+
+    let unknown_provider = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/health/provider/reauth",
+            &serde_json::json!({ "provider": "UnknownCheck" }),
+        ),
+        t0 + 1,
+    );
+    assert_eq!(unknown_provider.status, 400);
+
+    struct CustomLoginCall {
+        name: String,
+        login: String,
+        cwd: PathBuf,
+        timeout: Duration,
+    }
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let started = Arc::new((Mutex::new(false), Condvar::new()));
+    let next_result: Arc<Mutex<Result<(), String>>> = Arc::new(Mutex::new(Ok(())));
+    let recorded_invocations: Arc<Mutex<Vec<CustomLoginCall>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let gate_cb = Arc::clone(&gate);
+    let started_cb = Arc::clone(&started);
+    let next_result_cb = Arc::clone(&next_result);
+    let recorded_cb = Arc::clone(&recorded_invocations);
+    let aws_healthy_login = Arc::clone(&aws_healthy);
+    surface.set_custom_auth_login_runner(Arc::new(move |cfg, cwd, timeout| {
+        recorded_cb.lock().unwrap().push(CustomLoginCall {
+            name: cfg.name.clone(),
+            login: cfg.login.clone(),
+            cwd: cwd.to_path_buf(),
+            timeout,
+        });
+        {
+            let (lock, cv) = &*started_cb;
+            let mut flag = lock.lock().unwrap();
+            *flag = true;
+            cv.notify_all();
+        }
+        {
+            let (lock, cv) = &*gate_cb;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+        }
+        let res = next_result_cb.lock().unwrap().clone();
+        if res.is_ok() {
+            aws_healthy_login.store(true, Ordering::SeqCst);
+        }
+        res
+    }));
+
+    let start_resp = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/health/provider/reauth",
+            &serde_json::json!({ "provider": "AWS SSO" }),
+        ),
+        t0 + 2,
+    );
+    assert_eq!(start_resp.status, 202);
+    let start_json = parse_json(&start_resp);
+    assert_eq!(start_json["started"], true);
+    assert_eq!(start_json["provider"], "AWS SSO");
+
+    {
+        let (lock, cv) = &*started;
+        let mut flag = lock.lock().unwrap();
+        while !*flag {
+            flag = cv.wait_timeout(flag, WAIT).unwrap().0;
+        }
+    }
+
+    let conflict = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/health/provider/reauth",
+            &serde_json::json!({ "provider": "AWS SSO" }),
+        ),
+        t0 + 2,
+    );
+    assert_eq!(conflict.status, 409);
+
+    let in_flight = route(
+        &surface,
+        &get(&surface, "/api/health/provider", vec![]),
+        t0 + 3,
+    );
+    assert_eq!(in_flight.status, 200);
+    assert_eq!(parse_json(&in_flight)["reauth_in_progress"], true);
+
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    let deadline = Instant::now() + WAIT;
+    let mut after_ok = serde_json::Value::Null;
+    while Instant::now() < deadline {
+        let r = route(
+            &surface,
+            &get(&surface, "/api/health/provider", vec![]),
+            t0 + 4,
+        );
+        after_ok = parse_json(&r);
+        if after_ok["reauth_in_progress"] == false {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(after_ok["reauth_in_progress"], false);
+    assert_eq!(after_ok["status"], "healthy");
+    assert!(after_ok["reauth_error"].is_null());
+    assert!(
+        check_calls.load(Ordering::SeqCst) > calls_before_reauth,
+        "health cache must be invalidated after custom reauth succeeds"
+    );
+
+    {
+        let calls = recorded_invocations.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "AWS SSO");
+        assert_eq!(calls[0].login, "aws-sso login -S default");
+        assert_eq!(calls[0].cwd, repo);
+        assert_eq!(calls[0].timeout, Duration::from_secs(300));
+    }
+
+    aws_healthy.store(false, Ordering::SeqCst);
+    let expired_again = route(
+        &surface,
+        &get(&surface, "/api/health/provider", vec![("force", "1")]),
+        t0 + 5,
+    );
+    assert_eq!(parse_json(&expired_again)["provider"], "AWS SSO");
+
+    let secret = "ya29.custom_reauth_secret_98765";
+    *next_result.lock().unwrap() = Err(format!("aws-sso failed with token {secret}"));
+    let fail_start = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/health/provider/reauth",
+            &serde_json::json!({}),
+        ),
+        t0 + 6,
+    );
+    assert_eq!(fail_start.status, 202);
+    assert_eq!(parse_json(&fail_start)["provider"], "AWS SSO");
+
+    let deadline = Instant::now() + WAIT;
+    let mut after_err = serde_json::Value::Null;
+    while Instant::now() < deadline {
+        let r = route(
+            &surface,
+            &get(&surface, "/api/health/provider", vec![]),
+            t0 + 7,
+        );
+        after_err = parse_json(&r);
+        if after_err["reauth_in_progress"] == false && !after_err["reauth_error"].is_null() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(after_err["reauth_in_progress"], false);
+    assert_eq!(after_err["status"], "auth_expired");
+    let reauth_err = after_err["reauth_error"]
+        .as_str()
+        .expect("expected redacted reauth_error");
+    assert!(
+        !reauth_err.contains(secret),
+        "reauth_error must redact secrets, got: {reauth_err}"
+    );
+    assert!(
+        reauth_err.contains("[REDACTED]"),
+        "expected redaction marker in reauth_error, got: {reauth_err}"
     );
 }
 
