@@ -1,6 +1,5 @@
 fn load_surface_html() -> String {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/surface/index.html");
-    std::fs::read_to_string(path).unwrap_or_else(|e| panic!("failed to read {path}: {e}"))
+    blyte_cli::serve::surface_page_html().to_string()
 }
 
 #[test]
@@ -2091,7 +2090,7 @@ assert.ok(bogusHtml.includes("unknown state: bogus"), bogusHtml);
 
 #[test]
 fn page_sets_document_title_from_surface_name() {
-    let html = include_str!("../../assets/surface/index.html");
+    let html = blyte_cli::serve::surface_page_html();
     assert!(
         html.contains("data.surface_name") && html.contains("document.title"),
         "expected page source to set document.title from surface_name"
@@ -10236,7 +10235,7 @@ const assert = require("node:assert");
 
 #[test]
 fn shell_ux_placeholder_optimistic_running_busy_guard_and_card_controls() {
-    let html = include_str!("../../assets/surface/index.html");
+    let html = blyte_cli::serve::surface_page_html();
     assert!(
         html.contains(r#".shell-cmd::before"#)
             && html.contains(r#"content: "$ ""#)
@@ -14197,4 +14196,156 @@ global.ResizeObserver = class { observe() {} disconnect() {} };
 });
 "##;
     run_surface_script(script);
+}
+
+#[test]
+fn assistant_turn_footer_renders_local_timestamp_and_omits_when_missing_or_invalid() {
+    let harness = r##"
+const assert = require("assert");
+
+function makeNode(html) {
+  const seqMatch = html.match(/data-seq="([^"]*)"/);
+  const clsMatch = html.match(/class="([^"]*)"/);
+  const titleMatch = html.match(/title="([^"]*)"/);
+  const textContent = html.replace(/<[^>]+>/g, "");
+  const classes = new Set(clsMatch ? clsMatch[1].split(/\s+/).filter(Boolean) : []);
+  const seq = seqMatch ? seqMatch[1] : null;
+  const title = titleMatch ? titleMatch[1] : null;
+  return {
+    html,
+    seq,
+    textContent,
+    title,
+    classList: {
+      contains(c) { return classes.has(c); },
+    },
+    hasAttribute(name) {
+      if (name === "data-seq") return seq !== null;
+      if (name === "title") return title !== null;
+      return false;
+    },
+    getAttribute(name) {
+      if (name === "data-seq") return seq;
+      if (name === "title") return title;
+      return null;
+    },
+    querySelector() { return null; },
+    remove() {},
+  };
+}
+
+function makeContainer() {
+  return {
+    children: [],
+    scrollTop: 0,
+    scrollHeight: 0,
+    clientHeight: 100,
+    set innerHTML(v) {
+      this._innerHTML = v;
+      if (v === "") this.children = [];
+    },
+    get innerHTML() {
+      return this.children.map(c => c.html).join("");
+    },
+    appendChild(node) { this.children.push(node); },
+    insertBefore(node, ref) {
+      const idx = this.children.indexOf(ref);
+      if (idx === -1) this.children.push(node);
+      else this.children.splice(idx, 0, node);
+    },
+    querySelector(sel) {
+      const seqM = sel.match(/^\[data-seq="([^"]+)"\]$/);
+      if (seqM) {
+        return this.children.find(c => c.getAttribute("data-seq") === seqM[1]) || null;
+      }
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+}
+
+const threadEl = makeContainer();
+const activityEl = makeContainer();
+const elements = {
+  "conversation-thread": threadEl,
+  "activity-feed": activityEl,
+};
+
+global.document = {
+  title: "",
+  visibilityState: "visible",
+  getElementById(id) { return elements[id] || null; },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  createElement(tag) {
+    if (tag === "template") {
+      return {
+        _inner: "",
+        set innerHTML(v) { this._inner = v; },
+        get content() { return { firstElementChild: makeNode(this._inner) }; },
+      };
+    }
+    return makeContainer();
+  },
+};
+global.window = {
+  location: { search: "", hash: "", pathname: "/", origin: "http://127.0.0.1:8080" },
+  history: { replaceState() {} },
+};
+
+const localAfternoon = new Date(2026, 3, 15, 16, 42, 0);
+const tsSeconds = Math.floor(localAfternoon.getTime() / 1000);
+const localMorning = new Date(2026, 3, 15, 7, 5, 0);
+const tsMillis = localMorning.getTime();
+const isoDate = new Date(2026, 3, 15, 9, 8, 0).toISOString();
+
+applyLogEntries([
+  { seq: 1, ts: tsSeconds, kind: "user_message", text: "Check build", reports: [], queued: false },
+  { seq: 2, ts: tsSeconds, kind: "turn", n: 1, text: "All green.", input_tokens: 100, output_tokens: 20, cost_usd: 0.06 },
+  { seq: 3, ts: tsSeconds, kind: "idle", turns: 2, cost_usd: 0.06, seconds: 9.5, first_output_seconds: 4.6 },
+  { seq: 4, ts: tsMillis, kind: "idle", turns: 1, cost_usd: 0.01, seconds: 1.2 },
+  { seq: 5, ts: isoDate, kind: "idle", turns: 3, cost_usd: null },
+  { seq: 6, kind: "idle", turns: 2, cost_usd: 0.06, seconds: 9.5, first_output_seconds: 4.6 },
+  { seq: 7, ts: null, kind: "idle", turns: 2, cost_usd: 0.06, seconds: 9.5 },
+  { seq: 8, ts: NaN, kind: "idle", turns: 2, cost_usd: 0.06 },
+  { seq: 9, ts: 0, kind: "idle", turns: 1, cost_usd: 0.02 },
+  { seq: 10, ts: "not-a-date", kind: "idle", turns: 1, cost_usd: 0.02 },
+]);
+
+const nodeSec = threadEl.querySelector('[data-seq="3"]');
+assert.ok(nodeSec, "idle footer with Unix seconds must render in thread");
+assert.ok(nodeSec.classList.contains("entry-quiet"), nodeSec.html);
+assert.strictEqual(
+  nodeSec.textContent,
+  "16:42 · 2 turns · USD 0.06 · 9.5 s (first output 4.6 s)"
+);
+assert.strictEqual(nodeSec.title, localAfternoon.toLocaleString());
+
+const nodeMs = threadEl.querySelector('[data-seq="4"]');
+assert.ok(nodeMs, "idle footer with Unix milliseconds must render in thread");
+assert.strictEqual(nodeMs.textContent, "07:05 · 1 turns · USD 0.01 · 1.2 s");
+assert.strictEqual(nodeMs.title, localMorning.toLocaleString());
+
+const nodeIso = threadEl.querySelector('[data-seq="5"]');
+assert.ok(nodeIso, "idle footer with ISO timestamp must render in thread");
+assert.strictEqual(nodeIso.textContent, "09:08 · 3 turns · cost not known");
+
+for (const [seq, expected] of [
+  ["6", "2 turns · USD 0.06 · 9.5 s (first output 4.6 s)"],
+  ["7", "2 turns · USD 0.06 · 9.5 s"],
+  ["8", "2 turns · USD 0.06"],
+  ["9", "1 turns · USD 0.02"],
+  ["10", "1 turns · USD 0.02"],
+]) {
+  const node = threadEl.querySelector('[data-seq="' + seq + '"]');
+  assert.ok(node, "idle footer seq " + seq + " must render cleanly");
+  assert.ok(node.classList.contains("entry-quiet"), node.html);
+  assert.ok(!node.classList.contains("entry-error"), node.html);
+  assert.strictEqual(node.textContent, expected);
+  assert.ok(!node.textContent.includes("NaN"), node.textContent);
+  assert.ok(!node.textContent.startsWith("·"), node.textContent);
+  assert.strictEqual(node.title, null, "invalid/missing ts must not set title attribute");
+}
+"##;
+    run_surface_script(harness);
 }

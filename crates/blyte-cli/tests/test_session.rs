@@ -2334,7 +2334,7 @@ fn idle_entry_without_times_still_reads() {
 
 #[test]
 fn surface_page_shows_reply_time() {
-    let html = include_str!("../assets/surface/index.html");
+    let html = blyte_cli::serve::surface_page_html();
     assert!(html.contains("first_output_seconds"));
     assert!(html.contains("first output"));
 }
