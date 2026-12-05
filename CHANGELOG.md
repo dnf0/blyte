@@ -1,3 +1,9 @@
+## v0.104.0 (2026-12-05)
+
+### Feat
+
+- **surface**: add live run log drawer, context cache/TTFT telemetry, and click-only map changes view (#580)
+
 ## v0.103.0 (2026-12-05)
 
 ### Feat
