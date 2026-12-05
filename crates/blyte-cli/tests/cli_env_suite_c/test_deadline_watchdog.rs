@@ -8,10 +8,14 @@ use std::time::{Duration, Instant};
 use blyte_agent::run::Outcome;
 use blyte_cli::task_runner::{run_task_with_state_and_max_duration, TaskConfig};
 
-struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+struct EnvRestore {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
 
 impl EnvRestore {
     fn set(pairs: &[(&'static str, Option<&str>)]) -> Self {
+        let lock = crate::lock_env();
         let mut prev = Vec::with_capacity(pairs.len());
         for (k, v) in pairs {
             prev.push((*k, std::env::var_os(k)));
@@ -20,13 +24,13 @@ impl EnvRestore {
                 None => std::env::remove_var(k),
             }
         }
-        Self(prev)
+        Self { _lock: lock, prev }
     }
 }
 
 impl Drop for EnvRestore {
     fn drop(&mut self) {
-        for (k, v) in self.0.drain(..) {
+        for (k, v) in self.prev.drain(..).rev() {
             match v {
                 Some(val) => std::env::set_var(k, val),
                 None => std::env::remove_var(k),

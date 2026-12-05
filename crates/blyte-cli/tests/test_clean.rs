@@ -1569,6 +1569,241 @@ fn test_clean_caches_dry_run_does_not_double_count_or_double_print_oversized_lan
 }
 
 #[test]
+fn test_clean_prunes_oversized_base_check_target_when_unlocked_and_preserves_worktree() {
+    let repo = init_repo();
+    let root = repo.path();
+    let base_sha = git(root, &["rev-parse", "HEAD"]);
+    let wt_dir = root.join(".wt");
+    std::fs::create_dir_all(&wt_dir).unwrap();
+
+    let shared = blyte_cli::dispatch::BaseWorktreeGuard::acquire(root, &wt_dir, "BASE1", &base_sha)
+        .expect("acquire shared base-check");
+    let base_wt = shared.path().to_path_buf();
+    assert_eq!(base_wt, wt_dir.join("base-check"));
+    drop(shared);
+
+    let base_target = base_wt.join("target");
+    write_file(
+        &base_target.join("debug").join("artifact.bin"),
+        "0123456789abcdef",
+    );
+    let expected_size = blyte_cli::clean::dir_size(&base_target);
+    assert!(expected_size > 8);
+
+    let under_threshold_cfg = blyte_cli::clean::CachePruneConfig {
+        base_target_max_bytes: expected_size + 1024,
+        ..Default::default()
+    };
+    let stats_under = blyte_cli::clean::clean_repo_with_cache_config(
+        root,
+        0,
+        false,
+        None,
+        true,
+        false,
+        under_threshold_cfg,
+    );
+    assert!(!stats_under.had_errors);
+    assert_eq!(stats_under.freed_bytes, 0);
+    assert!(
+        base_target.exists(),
+        "fresh .wt/base-check/target under size threshold must be kept"
+    );
+    assert!(
+        base_wt.is_dir(),
+        ".wt/base-check worktree must never be deleted by normal clean"
+    );
+
+    let oversized_cfg = blyte_cli::clean::CachePruneConfig {
+        base_target_max_bytes: 8,
+        ..Default::default()
+    };
+    let lock_path = wt_dir.join("base-check.lock");
+    let lock_guard = blyte_cli::clean::try_acquire_worktree_lock(&lock_path)
+        .unwrap()
+        .expect("acquire base-check lock");
+
+    let (dry_locked_freed, dry_locked_err) =
+        blyte_cli::clean::clean_caches_with_config(root, false, oversized_cfg, true, true);
+    assert!(!dry_locked_err);
+    assert_eq!(dry_locked_freed, 0);
+
+    let stats_locked = blyte_cli::clean::clean_repo_with_cache_config(
+        root,
+        0,
+        false,
+        None,
+        true,
+        false,
+        oversized_cfg,
+    );
+    assert!(!stats_locked.had_errors);
+    assert_eq!(stats_locked.freed_bytes, 0);
+    assert!(
+        base_target.exists(),
+        "locked oversized .wt/base-check/target must not be pruned"
+    );
+    drop(lock_guard);
+
+    let (dry_unlocked_freed, dry_unlocked_err) =
+        blyte_cli::clean::clean_caches_with_config(root, false, oversized_cfg, true, true);
+    assert!(!dry_unlocked_err);
+    assert_eq!(dry_unlocked_freed, expected_size);
+    assert!(
+        base_target.exists(),
+        "dry-run must not remove .wt/base-check/target"
+    );
+
+    let stats_pruned = blyte_cli::clean::clean_repo_with_cache_config(
+        root,
+        0,
+        false,
+        None,
+        true,
+        false,
+        oversized_cfg,
+    );
+    assert!(!stats_pruned.had_errors);
+    assert_eq!(stats_pruned.freed_bytes, expected_size);
+    assert!(
+        !base_target.exists(),
+        "unlocked oversized .wt/base-check/target must be pruned"
+    );
+    assert!(
+        base_wt.is_dir(),
+        ".wt/base-check worktree itself must be preserved after pruning its target/"
+    );
+}
+
+#[test]
+fn test_clean_prunes_stale_base_check_target_when_unlocked_and_preserves_when_locked() {
+    let repo = init_repo();
+    let root = repo.path();
+    let base_sha = git(root, &["rev-parse", "HEAD"]);
+    let wt_dir = root.join(".wt");
+    std::fs::create_dir_all(&wt_dir).unwrap();
+
+    let shared = blyte_cli::dispatch::BaseWorktreeGuard::acquire(root, &wt_dir, "BASE2", &base_sha)
+        .expect("acquire shared base-check");
+    let base_wt = shared.path().to_path_buf();
+    drop(shared);
+
+    let base_target = base_wt.join("target");
+    write_file(&base_target.join("debug").join("small.bin"), "small");
+    let expected_size = blyte_cli::clean::dir_size(&base_target);
+
+    let now = std::time::SystemTime::now();
+    let not_stale_cfg = blyte_cli::clean::CachePruneConfig {
+        base_target_max_bytes: blyte_cli::clean::BASE_CHECK_TARGET_AUTO_PRUNE_BYTES,
+        base_target_stale_days: blyte_cli::clean::BASE_CHECK_TARGET_STALE_DAYS,
+        now: now + std::time::Duration::from_secs(7 * 86400 - 60),
+        ..Default::default()
+    };
+    let (fresh_freed, fresh_err) =
+        blyte_cli::clean::clean_caches_with_config(root, false, not_stale_cfg, false, true);
+    assert!(!fresh_err);
+    assert_eq!(fresh_freed, 0);
+    assert!(
+        base_target.exists(),
+        ".wt/base-check/target modified within 7 days must be preserved"
+    );
+
+    let stale_cfg = blyte_cli::clean::CachePruneConfig {
+        base_target_max_bytes: blyte_cli::clean::BASE_CHECK_TARGET_AUTO_PRUNE_BYTES,
+        base_target_stale_days: blyte_cli::clean::BASE_CHECK_TARGET_STALE_DAYS,
+        now: now + std::time::Duration::from_secs(8 * 86400),
+        ..Default::default()
+    };
+
+    let lock_path = wt_dir.join("base-check.lock");
+    let lock_guard = blyte_cli::clean::try_acquire_worktree_lock(&lock_path)
+        .unwrap()
+        .expect("acquire base-check lock");
+    let stats_locked = blyte_cli::clean::clean_repo_with_cache_config(
+        root, 0, false, None, true, false, stale_cfg,
+    );
+    assert!(!stats_locked.had_errors);
+    assert_eq!(stats_locked.freed_bytes, 0);
+    assert!(
+        base_target.exists(),
+        "locked stale .wt/base-check/target must be preserved"
+    );
+    drop(lock_guard);
+
+    let stats_pruned = blyte_cli::clean::clean_repo_with_cache_config(
+        root, 0, false, None, true, false, stale_cfg,
+    );
+    assert!(!stats_pruned.had_errors);
+    assert_eq!(stats_pruned.freed_bytes, expected_size);
+    assert!(
+        !base_target.exists(),
+        "unlocked stale (>7d) .wt/base-check/target must be pruned"
+    );
+    assert!(
+        base_wt.is_dir(),
+        ".wt/base-check worktree itself must be preserved after pruning stale target/"
+    );
+}
+
+#[test]
+fn test_clean_caches_cli_reports_base_check_target_reclaimed_and_in_use() {
+    let repo = init_repo();
+    let root = repo.path();
+    let base_sha = git(root, &["rev-parse", "HEAD"]);
+    let wt_dir = root.join(".wt");
+    std::fs::create_dir_all(&wt_dir).unwrap();
+
+    let shared = blyte_cli::dispatch::BaseWorktreeGuard::acquire(root, &wt_dir, "BASE3", &base_sha)
+        .expect("acquire shared base-check");
+    let base_wt = shared.path().to_path_buf();
+    let base_target = base_wt.join("target");
+    write_file(
+        &base_target.join("debug").join("artifact.bin"),
+        "0123456789abcdef",
+    );
+
+    let locked_out = blyte_output(root, &["clean", "--caches", "--dry-run"]);
+    let locked_stdout = String::from_utf8_lossy(&locked_out.stdout);
+    assert!(
+        locked_out.status.success(),
+        "clean --caches --dry-run while locked failed: {locked_stdout}"
+    );
+    assert!(
+        locked_stdout.contains("kept .wt/base-check/target (in use)"),
+        "expected in-use message for locked .wt/base-check/target: {locked_stdout}"
+    );
+    drop(shared);
+
+    let dry_out = blyte_output(root, &["clean", "--caches", "--dry-run"]);
+    let dry_stdout = String::from_utf8_lossy(&dry_out.stdout);
+    assert!(
+        dry_out.status.success(),
+        "clean --caches --dry-run failed: {dry_stdout}"
+    );
+    assert!(
+        dry_stdout.contains("would remove .wt/base-check/target (cache, "),
+        "expected dry-run message for .wt/base-check/target: {dry_stdout}"
+    );
+    assert!(base_target.exists());
+
+    let clean_out = blyte_output(root, &["clean", "--caches"]);
+    let clean_stdout = String::from_utf8_lossy(&clean_out.stdout);
+    assert!(
+        clean_out.status.success(),
+        "clean --caches failed: {clean_stdout}"
+    );
+    assert!(
+        clean_stdout.contains("removed .wt/base-check/target (cache, "),
+        "expected removed message for .wt/base-check/target: {clean_stdout}"
+    );
+    assert!(!base_target.exists());
+    assert!(
+        base_wt.is_dir(),
+        ".wt/base-check worktree itself must be preserved by blyte clean --caches"
+    );
+}
+
+#[test]
 fn test_clean_repo_and_clean_on_review_do_not_remove_dir_all_when_git_worktree_remove_fails() {
     let repo = init_repo();
     let root = repo.path();

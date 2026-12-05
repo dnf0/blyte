@@ -3,7 +3,7 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use blyte_cli::cli::SurfaceArgs;
@@ -44,11 +44,23 @@ impl Write for SharedBuf {
     }
 }
 
-fn ensure_isolated_state_home() {
-    static ISOLATED: OnceLock<tempfile::TempDir> = OnceLock::new();
-    let dir = ISOLATED.get_or_init(|| tempfile::tempdir().unwrap());
-    std::env::set_var("XDG_STATE_HOME", dir.path());
-    std::env::set_var("BLYTE_STATE_DIR", dir.path());
+struct IsolatedStateHome {
+    _dir: tempfile::TempDir,
+    _env: crate::EnvGuard,
+}
+
+impl IsolatedStateHome {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let env = crate::EnvGuard::new(&[
+            ("XDG_STATE_HOME", Some(dir.path().as_os_str())),
+            ("BLYTE_STATE_DIR", Some(dir.path().as_os_str())),
+        ]);
+        Self {
+            _dir: dir,
+            _env: env,
+        }
+    }
 }
 
 fn make_surface(root: PathBuf) -> Surface {
@@ -81,7 +93,6 @@ fn make_surface(root: PathBuf) -> Surface {
 }
 
 fn default_repl_config(repo_root: PathBuf) -> ReplConfig {
-    ensure_isolated_state_home();
     ReplConfig {
         repo_root,
         gate: None,
@@ -497,6 +508,7 @@ fn open_codes_routes_auth_single_use_expiry_and_capacity() {
 
 #[test]
 fn real_surface_opens_with_open_code_never_token_and_enforces_origin_on_api_open() {
+    let _state = IsolatedStateHome::new();
     let d = tempfile::tempdir().unwrap();
     let repo = d.path().join("open-code-surface");
     std::fs::create_dir_all(&repo).unwrap();

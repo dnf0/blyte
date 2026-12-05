@@ -24,6 +24,13 @@ fn parse_reads_names_and_values() {
 // The one test in this binary that touches the process environment.
 #[test]
 fn load_sets_only_unset_variables_and_refuses_a_file_others_can_read() {
+    let _env = crate::EnvGuard::new(&[
+        (
+            "ZZ_BLYTE_ENVFILE_SET",
+            Some(std::ffi::OsStr::new("from-env")),
+        ),
+        ("ZZ_BLYTE_ENVFILE_NEW", None),
+    ]);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("env");
     std::fs::write(
@@ -31,7 +38,6 @@ fn load_sets_only_unset_variables_and_refuses_a_file_others_can_read() {
         "ZZ_BLYTE_ENVFILE_NEW=from-file\nZZ_BLYTE_ENVFILE_SET=from-file\n",
     )
     .unwrap();
-    std::env::set_var("ZZ_BLYTE_ENVFILE_SET", "from-env");
 
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(load(&path).unwrap_err().contains("chmod 600"));
@@ -53,6 +59,7 @@ fn load_sets_only_unset_variables_and_refuses_a_file_others_can_read() {
 
 #[test]
 fn the_binary_loads_the_file_named_by_blyte_env_file() {
+    let _env = crate::lock_env();
     // Network-free: a file other users can read is refused with a warning, even for --version,
     // so the binary did look at it; an empty BLYTE_ENV_FILE turns the file off.
     let dir = tempfile::tempdir().unwrap();

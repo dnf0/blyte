@@ -23,8 +23,6 @@ use blyte_cli::surface_version::{BinaryFingerprint, SurfaceRuntimeInfo, CURRENT_
 use blyte_cli::surfaces_cmd::{run_surfaces, surfaces_payload};
 use blyte_cli::tell::SurfacePeerTools;
 
-static ENV_MUTEX: Mutex<()> = Mutex::new(());
-
 struct EnvGuard {
     _lock: MutexGuard<'static, ()>,
     prev_xdg: Option<OsString>,
@@ -33,7 +31,7 @@ struct EnvGuard {
 
 impl EnvGuard {
     fn set_state_root(state_root: &Path) -> Self {
-        let lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = crate::lock_env();
         let prev_xdg = std::env::var_os("XDG_STATE_HOME");
         let prev_blyte_state = std::env::var_os("BLYTE_STATE_DIR");
         std::env::set_var("XDG_STATE_HOME", state_root);
@@ -568,6 +566,7 @@ fn session_http_api_exposes_version_boot_id_and_stale_status() {
 #[cfg(unix)]
 #[test]
 fn real_surface_startup_records_version_fingerprint_and_boot_id_everywhere() {
+    let _env = crate::lock_env();
     struct ChildGuard(Option<std::process::Child>);
     impl Drop for ChildGuard {
         fn drop(&mut self) {

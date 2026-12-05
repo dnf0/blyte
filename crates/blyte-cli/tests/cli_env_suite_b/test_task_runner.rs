@@ -7,9 +7,6 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::Mutex;
 
-/// Global lock synchronizing tests that mutate environment variables.
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
 #[test]
 fn test_task_config_from_cli() {
     let cli = Cli::parse_from([
@@ -69,14 +66,13 @@ fn test_task_config_defaults() {
 
 #[test]
 fn test_run_task_missing_api_key_returns_clear_error() {
-    let _guard = ENV_LOCK.lock().unwrap();
-
-    // Ensure all provider keys are unset for deterministic fallback
-    std::env::remove_var("GEMINI_API_KEY");
-    std::env::remove_var("GOOGLE_API_KEY");
-    std::env::remove_var("ANTHROPIC_API_KEY");
-    std::env::remove_var("OLLAMA_API_KEY");
-    std::env::remove_var("OLLAMA_HOST");
+    let _guard = crate::EnvGuard::new(&[
+        ("GEMINI_API_KEY", None),
+        ("GOOGLE_API_KEY", None),
+        ("ANTHROPIC_API_KEY", None),
+        ("OLLAMA_API_KEY", None),
+        ("OLLAMA_HOST", None),
+    ]);
 
     let config = TaskConfig {
         prompt: "echo hello".to_string(),
@@ -117,11 +113,11 @@ fn test_run_task_missing_api_key_returns_clear_error() {
 
 #[test]
 fn test_run_task_missing_api_key_for_specified_provider() {
-    let _guard = ENV_LOCK.lock().unwrap();
-
-    std::env::remove_var("ANTHROPIC_API_KEY");
-    std::env::remove_var("OLLAMA_API_KEY");
-    std::env::remove_var("OLLAMA_HOST");
+    let _guard = crate::EnvGuard::new(&[
+        ("ANTHROPIC_API_KEY", None),
+        ("OLLAMA_API_KEY", None),
+        ("OLLAMA_HOST", None),
+    ]);
 
     let anthropic_config = TaskConfig {
         prompt: "echo hello".to_string(),
@@ -194,13 +190,13 @@ fn test_run_task_missing_api_key_for_specified_provider() {
 
 #[test]
 fn test_run_task_with_state_and_writer_preserves_state() {
-    let _guard = ENV_LOCK.lock().unwrap();
-
-    std::env::remove_var("GEMINI_API_KEY");
-    std::env::remove_var("GOOGLE_API_KEY");
-    std::env::remove_var("ANTHROPIC_API_KEY");
-    std::env::remove_var("OLLAMA_API_KEY");
-    std::env::remove_var("OLLAMA_HOST");
+    let _guard = crate::EnvGuard::new(&[
+        ("GEMINI_API_KEY", None),
+        ("GOOGLE_API_KEY", None),
+        ("ANTHROPIC_API_KEY", None),
+        ("OLLAMA_API_KEY", None),
+        ("OLLAMA_HOST", None),
+    ]);
 
     let config = TaskConfig {
         prompt: "task goal".to_string(),
@@ -241,13 +237,13 @@ fn test_run_task_with_state_and_writer_preserves_state() {
 
 #[test]
 fn test_repl_session_prompt_dispatch() {
-    let _guard = ENV_LOCK.lock().unwrap();
-
-    std::env::remove_var("GEMINI_API_KEY");
-    std::env::remove_var("GOOGLE_API_KEY");
-    std::env::remove_var("ANTHROPIC_API_KEY");
-    std::env::remove_var("OLLAMA_API_KEY");
-    std::env::remove_var("OLLAMA_HOST");
+    let _guard = crate::EnvGuard::new(&[
+        ("GEMINI_API_KEY", None),
+        ("GOOGLE_API_KEY", None),
+        ("ANTHROPIC_API_KEY", None),
+        ("OLLAMA_API_KEY", None),
+        ("OLLAMA_HOST", None),
+    ]);
 
     let config = blyte_cli::repl::ReplConfig::default();
     let mut session = blyte_cli::repl::ReplSession::new(&config);
@@ -324,7 +320,7 @@ fn mock_openai_server() -> u16 {
 
 #[test]
 fn test_run_task_with_state_and_events_emits_turn() {
-    let _guard = ENV_LOCK.lock().unwrap();
+    let _guard = crate::lock_env();
     let _restore = EnvRestore::capture(&["OPENAI_BASE_URL", "OPENAI_API_KEY", "BLYTE_USAGE_LOG"]);
 
     let port = mock_openai_server();

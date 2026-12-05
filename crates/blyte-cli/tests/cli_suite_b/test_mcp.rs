@@ -11,7 +11,7 @@ use blyte_cli::mcp::{
     add_user_server, expand_env_vars, load_config_file, load_configured_servers,
     project_config_path, remove_user_server, save_config_file, ApprovalPolicy, ContentBlock,
     EnvLookup, McpClient, McpConfigError, McpConfigFile, McpError, ProjectTrustStore, ServerConfig,
-    ServerSource, ServerTransport, StreamableHttpTransport, TransportKind,
+    ServerSource, ServerTransport, StreamableHttpTransport, ToolApprovalMode, TransportKind,
 };
 use serde_json::{json, Value};
 
@@ -1104,4 +1104,99 @@ fn cli_mcp_add_with_oauth_client_flags() {
     );
     assert!(!zero_port_rejected.status.success());
     assert!(String::from_utf8_lossy(&zero_port_rejected.stderr).contains("callback_port"));
+}
+
+#[test]
+fn config_tool_approvals_roundtrip_and_backward_compatibility() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy_path = dir.path().join("legacy-mcp.json");
+    std::fs::write(
+        &legacy_path,
+        r#"{
+          "mcpServers": {
+            "slack": {
+              "url": "https://mcp.slack.com/mcp",
+              "approval": "read_only"
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+
+    let legacy_loaded = load_config_file(&legacy_path).unwrap();
+    let legacy_slack = &legacy_loaded.mcp_servers["slack"];
+    assert!(legacy_slack.tool_approvals.is_empty());
+
+    let legacy_resaved = dir.path().join("legacy-resaved.json");
+    save_config_file(&legacy_resaved, &legacy_loaded).unwrap();
+    let legacy_text = std::fs::read_to_string(&legacy_resaved).unwrap();
+    assert!(!legacy_text.contains("tool_approvals"));
+
+    let baseline_fp = legacy_slack.trust_fingerprint();
+
+    let with_overrides_path = dir.path().join("overrides-mcp.json");
+    let mut cfg = McpConfigFile::default();
+    let mut slack = ServerConfig::http(
+        "https://mcp.slack.com/mcp",
+        BTreeMap::new(),
+        ApprovalPolicy::ReadOnly,
+    );
+    slack
+        .tool_approvals
+        .insert("slack_send_message".to_string(), ToolApprovalMode::Auto);
+    slack
+        .tool_approvals
+        .insert("slack_search_messages".to_string(), ToolApprovalMode::Ask);
+    slack
+        .tool_approvals
+        .insert("slack_delete_channel".to_string(), ToolApprovalMode::Deny);
+    cfg.mcp_servers.insert("slack".to_string(), slack);
+
+    save_config_file(&with_overrides_path, &cfg).unwrap();
+    let raw_saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(&with_overrides_path).unwrap()).unwrap();
+    assert_eq!(
+        raw_saved["mcpServers"]["slack"]["tool_approvals"],
+        json!({
+            "slack_delete_channel": "deny",
+            "slack_search_messages": "ask",
+            "slack_send_message": "auto"
+        })
+    );
+
+    let reloaded = load_config_file(&with_overrides_path).unwrap();
+    let reloaded_slack = &reloaded.mcp_servers["slack"];
+    assert_eq!(
+        reloaded_slack.tool_approvals.get("slack_send_message"),
+        Some(&ToolApprovalMode::Auto)
+    );
+    assert_eq!(
+        reloaded_slack.tool_approvals.get("slack_search_messages"),
+        Some(&ToolApprovalMode::Ask)
+    );
+    assert_eq!(
+        reloaded_slack.tool_approvals.get("slack_delete_channel"),
+        Some(&ToolApprovalMode::Deny)
+    );
+    assert_ne!(baseline_fp, reloaded_slack.trust_fingerprint());
+
+    let invalid_path = dir.path().join("invalid-override.json");
+    std::fs::write(
+        &invalid_path,
+        r#"{
+          "mcpServers": {
+            "slack": {
+              "url": "https://mcp.slack.com/mcp",
+              "tool_approvals": {
+                "slack_send_message": "allow_all"
+              }
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        load_config_file(&invalid_path),
+        Err(McpConfigError::Parse { .. })
+    ));
 }

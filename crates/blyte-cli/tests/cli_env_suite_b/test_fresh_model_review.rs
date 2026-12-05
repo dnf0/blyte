@@ -275,38 +275,48 @@ fn run_dispatch(
     id: &str,
     port: u16,
 ) -> serde_json::Value {
-    let out = Command::new(env!("CARGO_BIN_EXE_blyte"))
-        .args([
-            "dispatch",
-            id,
-            task_file.to_str().unwrap(),
-            "--gate",
-            "true",
-            "--no-base-check",
-            "--sandbox",
-            "off",
-        ])
-        .current_dir(repo)
-        .env("HOME", home)
-        .env("XDG_CONFIG_HOME", home)
-        .env("BLYTE_STATE_DIR", home.join("state"))
-        .env("BLYTE_NO_UPDATE_CHECK", "1")
-        .env("BLYTE_NO_KEEP_AWAKE", "1")
-        .env("BLYTE_GATE_SLOT_DIR", home.join("gate-slots"))
-        .env("BLYTE_GATE_SLOTS", "16")
-        .env("BLYTE_USAGE_LOG", "off")
-        .env("BLYTE_ENV_FILE", "")
-        .env_remove("GEMINI_API_KEY")
-        .env_remove("GOOGLE_API_KEY")
-        .env_remove("ANTHROPIC_API_KEY")
-        .env_remove("OPENROUTER_API_KEY")
-        .env_remove("OLLAMA_HOST")
-        .env_remove("OLLAMA_API_KEY")
-        .env("OPENAI_BASE_URL", format!("http://127.0.0.1:{port}/v1"))
-        .env("OPENAI_API_KEY", "test")
-        .env("BLYTE_MODEL", "openai/gemini-3.8-flash")
-        .output()
-        .unwrap();
+    let child = {
+        let _env = crate::lock_env();
+        Command::new(env!("CARGO_BIN_EXE_blyte"))
+            .args([
+                "dispatch",
+                id,
+                task_file.to_str().unwrap(),
+                "--gate",
+                "true",
+                "--no-base-check",
+                "--sandbox",
+                "off",
+            ])
+            .current_dir(repo)
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home)
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("BLYTE_STATE_DIR", home.join("state"))
+            .env("BLYTE_NO_UPDATE_CHECK", "1")
+            .env("BLYTE_NO_KEEP_AWAKE", "1")
+            .env("BLYTE_GATE_SLOT_DIR", home.join("gate-slots"))
+            .env("BLYTE_GATE_SLOTS", "16")
+            .env("BLYTE_USAGE_LOG", "off")
+            .env("BLYTE_ENV_FILE", "")
+            .env_remove("BLYTE_SESSION")
+            .env_remove("BLYTE_CLAUDE_SESSION")
+            .env_remove("BLYTE_MODEL_TIMEOUT_SECS")
+            .env_remove("GEMINI_API_KEY")
+            .env_remove("GOOGLE_API_KEY")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENROUTER_API_KEY")
+            .env_remove("OLLAMA_HOST")
+            .env_remove("OLLAMA_API_KEY")
+            .env("OPENAI_BASE_URL", format!("http://127.0.0.1:{port}/v1"))
+            .env("OPENAI_API_KEY", "test")
+            .env("BLYTE_MODEL", "openai/gemini-3.8-flash")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let out = child.wait_with_output().unwrap();
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -906,8 +916,6 @@ fn parse_validates_object_format_fallbacks_key_and_verdict() {
     assert!(bad_verdict.contains("verdict"), "{bad_verdict}");
 }
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
 struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
 impl EnvRestore {
@@ -937,7 +945,7 @@ impl Drop for EnvRestore {
 
 #[test]
 fn fallback_flags_reflect_review_verdicts_and_errors() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::lock_env();
     let _env = EnvRestore::set(&[("BLYTE_USAGE_LOG", Some("off"))]);
     let d = tempfile::tempdir().unwrap();
     let repo = d.path().join("repo");
@@ -1135,7 +1143,7 @@ fn fallback_flags_reflect_review_verdicts_and_errors() {
 
 #[test]
 fn cutoff_review_retries_once_and_sums_cost() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::lock_env();
     let _env = EnvRestore::set(&[("BLYTE_USAGE_LOG", Some("off"))]);
     let d = tempfile::tempdir().unwrap();
     let repo = d.path().join("repo");
@@ -1246,7 +1254,7 @@ fn old_model_review_json_without_fallbacks_still_loads() {
 
 #[test]
 fn a_review_writes_its_cost_to_the_ledger() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::lock_env();
     let d = tempfile::tempdir().unwrap();
     let repo = d.path().join("repo");
     let log_path = d.path().join("usage.jsonl");
@@ -1305,7 +1313,7 @@ fn a_review_writes_its_cost_to_the_ledger() {
 
 #[test]
 fn a_retried_review_writes_two_rows_that_sum_to_its_cost() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::lock_env();
     let d = tempfile::tempdir().unwrap();
     let repo = d.path().join("repo");
     let log_path = d.path().join("usage.jsonl");
@@ -1378,7 +1386,7 @@ fn a_retried_review_writes_two_rows_that_sum_to_its_cost() {
 
 #[test]
 fn the_session_comes_from_the_start_record_when_the_environment_has_none() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::lock_env();
     let d = tempfile::tempdir().unwrap();
     let repo = d.path().join("repo");
     let log_path = d.path().join("usage.jsonl");
@@ -1454,7 +1462,7 @@ fn the_session_comes_from_the_start_record_when_the_environment_has_none() {
 
 #[test]
 fn review_request_redacts_known_values_in_the_diff() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::lock_env();
     let _env = EnvRestore::set(&[("BLYTE_USAGE_LOG", Some("off"))]);
     let d = tempfile::tempdir().unwrap();
     let repo = d.path().join("repo");
@@ -1585,7 +1593,7 @@ fn review_model_derives_default_gemini_base_from_provider_constant() {
 
 #[test]
 fn fix_round_rereview_diffs_only_pre_round_sha_and_includes_prior_findings() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::lock_env();
     let _env = EnvRestore::set(&[("BLYTE_USAGE_LOG", Some("off"))]);
     let d = tempfile::tempdir().unwrap();
     let repo = d.path().join("repo");

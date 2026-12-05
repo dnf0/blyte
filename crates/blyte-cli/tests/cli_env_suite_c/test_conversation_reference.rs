@@ -16,7 +16,7 @@ fn conversation_prompt_stays_lean_under_target_size() {
         .unwrap()
         .success());
     let xdg = tempfile::tempdir().unwrap();
-    std::env::set_var("XDG_CONFIG_HOME", xdg.path());
+    let _env = crate::EnvGuard::new(&[("XDG_CONFIG_HOME", Some(xdg.path().as_os_str()))]);
 
     let built = build_with_sandbox(false, Answers::Person, repo.path(), true, 0).unwrap();
     let len = built.instructions.chars().count();

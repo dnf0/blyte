@@ -14,8 +14,6 @@ use blyte_cli::surface_dir::surface_dir;
 
 const WAIT: Duration = Duration::from_secs(30);
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
 struct EnvRestore {
     saved: Vec<(&'static str, Option<String>)>,
 }
@@ -236,7 +234,7 @@ fn start_surface(repo: &Path, args: SurfaceArgs) -> RunningSurface {
 
 #[test]
 fn clean_stop_prints_resume_line_and_failed_start_prints_none() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::lock_env();
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     init_git_repo(&repo);
@@ -290,7 +288,7 @@ fn clean_stop_prints_resume_line_and_failed_start_prints_none() {
 
 #[test]
 fn api_surfaces_lists_stopped_surface_for_folder_and_excludes_running_surface() {
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::lock_env();
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     init_git_repo(&repo);

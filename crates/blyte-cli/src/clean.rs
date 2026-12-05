@@ -140,6 +140,51 @@ fn read_child_summary_verified(path: &Path) -> Result<bool, String> {
     }
 }
 
+fn dir_size_and_newest_file_mtime(path: &Path) -> (u64, Option<std::time::SystemTime>) {
+    let mut total = 0u64;
+    let mut newest: Option<std::time::SystemTime> = None;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return (0, None);
+    };
+    if meta.file_type().is_symlink() {
+        return (0, None);
+    }
+    if meta.is_file() {
+        return (meta.len(), meta.modified().ok());
+    }
+    if meta.is_dir() {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return (0, None);
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            } else if ft.is_dir() {
+                let (sub_size, sub_mtime) = dir_size_and_newest_file_mtime(&entry.path());
+                total += sub_size;
+                if let Some(t) = sub_mtime {
+                    if newest.is_none_or(|cur| t > cur) {
+                        newest = Some(t);
+                    }
+                }
+            } else if ft.is_file() {
+                if let Ok(m) = entry.metadata() {
+                    total += m.len();
+                    if let Ok(t) = m.modified() {
+                        if newest.is_none_or(|cur| t > cur) {
+                            newest = Some(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (total, newest)
+}
+
 /// Recursively computes directory size in bytes without following symlinks.
 pub fn dir_size(path: &Path) -> u64 {
     let mut total = 0;
@@ -2004,6 +2049,9 @@ pub fn is_session_worktree(root: &Path, wt_path: &Path) -> bool {
         .canonicalize()
         .unwrap_or_else(|_| root_canon.join(".wt"));
     if wt_parent == wt_dir_canon {
+        if wt_name == "base-check" {
+            return false;
+        }
         let start_file = wt_dir_canon.join(format!("{wt_name}.start.json"));
         return !start_file.is_file();
     }
@@ -2559,7 +2607,7 @@ pub fn clean_repo_with_options(
         session_idle_days,
         process_cwds,
         false,
-        LAND_TARGET_AUTO_PRUNE_BYTES,
+        CachePruneConfig::default(),
     )
 }
 
@@ -2573,7 +2621,7 @@ fn clean_repo_internal(
     session_idle_days: u64,
     process_cwds: Option<Result<Vec<PathBuf>, String>>,
     include_caches: bool,
-    land_target_max_bytes: u64,
+    cache_config: CachePruneConfig,
 ) -> CleanRepoStats {
     let mut removed_worktrees = 0;
     let mut freed_bytes = 0;
@@ -2972,7 +3020,7 @@ fn clean_repo_internal(
     }
 
     let (cache_freed, cache_err) =
-        clean_caches_with_threshold(root, include_caches, land_target_max_bytes, dry_run, quiet);
+        clean_caches_with_config(root, include_caches, cache_config, dry_run, quiet);
     freed_bytes += cache_freed;
     if cache_err {
         had_errors = true;
@@ -2988,12 +3036,58 @@ fn clean_repo_internal(
 /// Default threshold above which an idle `.wt/land-target` directory is pruned automatically.
 pub const LAND_TARGET_AUTO_PRUNE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
-/// Prunes `.wt/land-target` when idle and oversized (or when `include_caches` is true),
-/// and prunes `.wt/base-check/target` and `.wt/sccache` when `include_caches` is true.
+/// Default threshold above which an idle `.wt/base-check/target` directory is pruned automatically.
+pub const BASE_CHECK_TARGET_AUTO_PRUNE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Default idle age in days after which `.wt/base-check/target` is pruned automatically.
+pub const BASE_CHECK_TARGET_STALE_DAYS: u64 = 7;
+
+/// Configurable thresholds and reference clock for automatic build-cache pruning.
+#[derive(Debug, Clone, Copy)]
+pub struct CachePruneConfig {
+    pub land_target_max_bytes: u64,
+    pub base_target_max_bytes: u64,
+    pub base_target_stale_days: u64,
+    pub now: std::time::SystemTime,
+}
+
+impl Default for CachePruneConfig {
+    fn default() -> Self {
+        Self {
+            land_target_max_bytes: LAND_TARGET_AUTO_PRUNE_BYTES,
+            base_target_max_bytes: BASE_CHECK_TARGET_AUTO_PRUNE_BYTES,
+            base_target_stale_days: BASE_CHECK_TARGET_STALE_DAYS,
+            now: std::time::SystemTime::now(),
+        }
+    }
+}
+
+/// Prunes `.wt/land-target` when idle and oversized, `.wt/base-check/target` when idle and
+/// oversized or stale, and all caches (including `.wt/sccache`) when `include_caches` is true.
 pub fn clean_caches_with_threshold(
     root: &Path,
     include_caches: bool,
     land_target_max_bytes: u64,
+    dry_run: bool,
+    quiet: bool,
+) -> (u64, bool) {
+    clean_caches_with_config(
+        root,
+        include_caches,
+        CachePruneConfig {
+            land_target_max_bytes,
+            ..CachePruneConfig::default()
+        },
+        dry_run,
+        quiet,
+    )
+}
+
+/// Prunes idle build caches using explicit size and staleness thresholds.
+pub fn clean_caches_with_config(
+    root: &Path,
+    include_caches: bool,
+    config: CachePruneConfig,
     dry_run: bool,
     quiet: bool,
 ) -> (u64, bool) {
@@ -3005,7 +3099,7 @@ pub fn clean_caches_with_threshold(
     if land_target.exists() {
         let land_lock = wt_dir.join("land-check.lock");
         let size = dir_size(&land_target);
-        let should_prune = include_caches || size > land_target_max_bytes;
+        let should_prune = include_caches || size > config.land_target_max_bytes;
         if should_prune {
             let reason = if include_caches {
                 "cache"
@@ -3064,11 +3158,33 @@ pub fn clean_caches_with_threshold(
         }
     }
 
-    if include_caches {
-        let base_target = wt_dir.join("base-check").join("target");
-        if base_target.exists() {
-            let base_lock = wt_dir.join("base-check.lock");
-            let size = dir_size(&base_target);
+    let base_target = wt_dir.join("base-check").join("target");
+    if base_target.exists() {
+        let base_lock = wt_dir.join("base-check.lock");
+        let (size, newest_file_mtime) = dir_size_and_newest_file_mtime(&base_target);
+        let last_modified = newest_file_mtime.or_else(|| {
+            std::fs::symlink_metadata(&base_target)
+                .ok()
+                .and_then(|m| m.modified().ok())
+        });
+        let is_oversized = size > config.base_target_max_bytes;
+        let stale_threshold =
+            std::time::Duration::from_secs(config.base_target_stale_days.saturating_mul(86400));
+        let is_stale = last_modified.is_some_and(|mtime| {
+            config
+                .now
+                .duration_since(mtime)
+                .is_ok_and(|age| age > stale_threshold)
+        });
+        let should_prune = include_caches || is_oversized || is_stale;
+        if should_prune {
+            let reason = if include_caches {
+                "cache"
+            } else if is_oversized {
+                "oversized cache"
+            } else {
+                "stale cache"
+            };
             if dry_run {
                 match is_worktree_lock_active(&base_lock) {
                     Ok(true) => {
@@ -3079,7 +3195,7 @@ pub fn clean_caches_with_threshold(
                     Ok(false) => {
                         if !quiet {
                             println!(
-                                "would remove .wt/base-check/target (cache, {})",
+                                "would remove .wt/base-check/target ({reason}, {})",
                                 format_size(size)
                             );
                         }
@@ -3097,7 +3213,7 @@ pub fn clean_caches_with_threshold(
                             freed_bytes += size;
                             if !quiet {
                                 println!(
-                                    "removed .wt/base-check/target (cache, {})",
+                                    "removed .wt/base-check/target ({reason}, {})",
                                     format_size(size)
                                 );
                             }
@@ -3119,7 +3235,9 @@ pub fn clean_caches_with_threshold(
                 }
             }
         }
+    }
 
+    if include_caches {
         let sccache_dir = wt_dir.join("sccache");
         if sccache_dir.exists() {
             let size = dir_size(&sccache_dir);
@@ -3166,7 +3284,7 @@ pub fn clean_repo_with_caches(
         DEFAULT_SESSION_IDLE_DAYS,
         None,
         include_caches,
-        LAND_TARGET_AUTO_PRUNE_BYTES,
+        CachePruneConfig::default(),
     )
 }
 
@@ -3189,7 +3307,33 @@ pub fn clean_repo_with_caches_and_threshold(
         DEFAULT_SESSION_IDLE_DAYS,
         None,
         include_caches,
-        land_target_max_bytes,
+        CachePruneConfig {
+            land_target_max_bytes,
+            ..CachePruneConfig::default()
+        },
+    )
+}
+
+/// Cleans one repository with an explicit [`CachePruneConfig`].
+pub fn clean_repo_with_cache_config(
+    root: &Path,
+    older_than_days: u64,
+    dry_run: bool,
+    skip_id: Option<&str>,
+    quiet: bool,
+    include_caches: bool,
+    cache_config: CachePruneConfig,
+) -> CleanRepoStats {
+    clean_repo_internal(
+        root,
+        older_than_days,
+        dry_run,
+        skip_id,
+        quiet,
+        DEFAULT_SESSION_IDLE_DAYS,
+        None,
+        include_caches,
+        cache_config,
     )
 }
 

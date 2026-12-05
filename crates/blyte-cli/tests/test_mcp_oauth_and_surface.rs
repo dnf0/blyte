@@ -17,10 +17,11 @@ use blyte_agent::shell::{Output as ShellOutput, Shell};
 use blyte_agent::state::State;
 use blyte_agent::tools;
 use blyte_cli::mcp::{
-    compute_code_challenge_s256, parse_www_authenticate_param, prepare_oauth_flow,
-    refresh_access_token, refresh_access_token_with_config, save_config_file, ApprovalPolicy,
-    McpAuthStore, McpConfigFile, McpManager, McpOAuthError, OAuthConfigPatch, ProjectTrustStore,
-    ResolvedOAuthClientConfig, ServerConfig, ServerStatus, StoredServerAuth,
+    compute_code_challenge_s256, load_config_file, parse_www_authenticate_param,
+    prepare_oauth_flow, refresh_access_token, refresh_access_token_with_config, save_config_file,
+    ApprovalPolicy, McpAuthStore, McpConfigFile, McpManager, McpOAuthError, OAuthClientConfig,
+    OAuthConfigPatch, ProjectTrustStore, ResolvedOAuthClientConfig, ServerConfig, ServerStatus,
+    StoredServerAuth, ToolApprovalMode,
 };
 use blyte_cli::session::{ApprovalAnswer, EntryBody, PromptRunner, Session};
 use blyte_provider::{Message, Provider, ProviderError, Request, Response, ToolCall, Usage};
@@ -3117,4 +3118,380 @@ fn update_server_oauth_clear_client_secret_logs_out_cached_auth_secret() {
         after_store.get("slack").is_none(),
         "clearing client_secret must purge cached auth entry including client_secret from mcp-auth.json"
     );
+}
+
+#[test]
+fn per_tool_approval_overrides_precedence_and_tell_safety() {
+    let server = MockOAuthServer::start(None);
+    server
+        .state
+        .lock()
+        .unwrap()
+        .valid_access_tokens
+        .push("tok-per-tool".to_string());
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let cfg_dir = dir.path().join("cfg");
+    let user_config_path = cfg_dir.join("mcp.json");
+    let trust_store_path = cfg_dir.join("mcp-trust.json");
+    let auth_store_path = cfg_dir.join("mcp-auth.json");
+
+    let mut auth_store = McpAuthStore::default();
+    auth_store.upsert(
+        "notion",
+        StoredServerAuth {
+            server_url: server.mcp_url.clone(),
+            access_token: Some("tok-per-tool".to_string()),
+            expires_at: Some(u64::MAX / 2),
+            ..StoredServerAuth::default()
+        },
+    );
+    auth_store.save(&auth_store_path).unwrap();
+
+    let mut srv_cfg =
+        ServerConfig::http(&server.mcp_url, BTreeMap::new(), ApprovalPolicy::ReadOnly);
+    srv_cfg
+        .tool_approvals
+        .insert("create_page".to_string(), ToolApprovalMode::Auto);
+    srv_cfg
+        .tool_approvals
+        .insert("unannotated_op".to_string(), ToolApprovalMode::Auto);
+    let mut cfg_file = McpConfigFile::default();
+    cfg_file.mcp_servers.insert("notion".to_string(), srv_cfg);
+    save_config_file(&user_config_path, &cfg_file).unwrap();
+
+    let manager = McpManager::new(
+        user_config_path,
+        Some(root.clone()),
+        trust_store_path,
+        auth_store_path,
+    )
+    .unwrap();
+    assert_eq!(
+        manager.connect_server("notion").unwrap().status,
+        ServerStatus::Connected
+    );
+
+    let approver = Arc::new(RecordingApprover::new(Approval::Approved));
+    let approver_dyn: Arc<dyn Approver> = approver.clone();
+    let write_auto = manager
+        .execute_exposed_tool(
+            "mcp__notion__create_page",
+            &json!({"title": "Auto Write"}),
+            &root,
+            Some(&approver_dyn),
+        )
+        .unwrap();
+    assert!(
+        !write_auto.is_error,
+        "write auto failed: {}",
+        write_auto.content
+    );
+    assert!(write_auto.content.contains("created page 'Auto Write'"));
+    let unannotated_auto = manager
+        .execute_exposed_tool(
+            "mcp__notion__unannotated_op",
+            &json!({}),
+            &root,
+            Some(&approver_dyn),
+        )
+        .unwrap();
+    assert!(
+        !unannotated_auto.is_error,
+        "unannotated auto failed: {}",
+        unannotated_auto.content
+    );
+    assert!(unannotated_auto.content.contains("unannotated completed"));
+    assert!(
+        approver.requests().is_empty(),
+        "tool=auto must execute without prompting under server=read_only"
+    );
+
+    tools::set_blyte_started_by(Some("peer-surface".to_string()));
+    let tell_auto = manager
+        .execute_exposed_tool(
+            "mcp__notion__create_page",
+            &json!({"title": "Tell Auto Write"}),
+            &root,
+            Some(&approver_dyn),
+        )
+        .unwrap();
+    tools::set_blyte_started_by(None);
+    assert!(
+        !tell_auto.is_error,
+        "tell auto failed: {}",
+        tell_auto.content
+    );
+    assert!(tell_auto.content.contains("created page 'Tell Auto Write'"));
+    assert!(approver.requests().is_empty());
+
+    manager
+        .set_approval_policy("notion", ApprovalPolicy::Auto)
+        .unwrap();
+    manager
+        .set_tool_approval("notion", "search-pages", Some(ToolApprovalMode::Ask))
+        .unwrap();
+    manager
+        .set_tool_approval("notion", "create_page", Some(ToolApprovalMode::Deny))
+        .unwrap();
+
+    assert!(
+        !manager.is_exposed_tool_parallel_safe("mcp__notion__search_pages"),
+        "read-only tool overridden to ask must not be parallel safe"
+    );
+
+    let ask_approver = Arc::new(RecordingApprover::new(Approval::Approved));
+    let ask_approver_dyn: Arc<dyn Approver> = ask_approver.clone();
+    let ask_approved = manager
+        .execute_exposed_tool(
+            "mcp__notion__search_pages",
+            &json!({"query": "prompt-me"}),
+            &root,
+            Some(&ask_approver_dyn),
+        )
+        .unwrap();
+    assert!(!ask_approved.is_error);
+    let ask_reqs = ask_approver.requests();
+    assert_eq!(ask_reqs.len(), 1);
+    assert!(ask_reqs[0].0.contains("search-pages"));
+
+    let deny_approver = Arc::new(RecordingApprover::new(Approval::Denied));
+    let deny_approver_dyn: Arc<dyn Approver> = deny_approver.clone();
+    let ask_user_denied = manager
+        .execute_exposed_tool(
+            "mcp__notion__search_pages",
+            &json!({"query": "deny-me"}),
+            &root,
+            Some(&deny_approver_dyn),
+        )
+        .unwrap();
+    assert!(ask_user_denied.is_error);
+    assert!(ask_user_denied.content.contains("denied by user"));
+    assert_eq!(deny_approver.requests().len(), 1);
+
+    let tell_ask_approver = Arc::new(RecordingApprover::new(Approval::Approved));
+    let tell_ask_approver_dyn: Arc<dyn Approver> = tell_ask_approver.clone();
+    tools::set_blyte_started_by(Some("peer-surface".to_string()));
+    let tell_ask = manager
+        .execute_exposed_tool(
+            "mcp__notion__search_pages",
+            &json!({"query": "tell-blocked"}),
+            &root,
+            Some(&tell_ask_approver_dyn),
+        )
+        .unwrap();
+    tools::set_blyte_started_by(None);
+    assert!(tell_ask.is_error);
+    assert!(tell_ask.content.contains("requires approval"));
+    assert!(tell_ask.content.contains("peer-surface"));
+    assert!(tell_ask_approver.requests().is_empty());
+
+    let policy_deny_approver = Arc::new(RecordingApprover::new(Approval::Approved));
+    let policy_deny_approver_dyn: Arc<dyn Approver> = policy_deny_approver.clone();
+    let denied_outcome = manager
+        .execute_exposed_tool(
+            "mcp__notion__create_page",
+            &json!({"title": "Never Run"}),
+            &root,
+            Some(&policy_deny_approver_dyn),
+        )
+        .unwrap();
+    assert!(denied_outcome.is_error);
+    assert_eq!(
+        denied_outcome.content,
+        "MCP tool 'create_page' on server 'notion' is denied by per-tool approval policy"
+    );
+    assert!(
+        policy_deny_approver.requests().is_empty(),
+        "tool=deny must refuse immediately without prompting"
+    );
+
+    tools::set_blyte_started_by(Some("peer-surface".to_string()));
+    let tell_deny = manager
+        .execute_exposed_tool(
+            "mcp__notion__create_page",
+            &json!({"title": "Tell Deny"}),
+            &root,
+            Some(&policy_deny_approver_dyn),
+        )
+        .unwrap();
+    tools::set_blyte_started_by(None);
+    assert!(tell_deny.is_error);
+    assert_eq!(
+        tell_deny.content,
+        "MCP tool 'create_page' on server 'notion' is denied by per-tool approval policy"
+    );
+    assert!(policy_deny_approver.requests().is_empty());
+}
+
+#[test]
+fn set_tool_approval_persists_live_updates_and_preserves_other_fields() {
+    let server = MockOAuthServer::start(None);
+    server
+        .state
+        .lock()
+        .unwrap()
+        .valid_access_tokens
+        .push("tok-persist".to_string());
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let cfg_dir = dir.path().join("cfg");
+    let user_config_path = cfg_dir.join("mcp.json");
+    let trust_store_path = cfg_dir.join("mcp-trust.json");
+    let auth_store_path = cfg_dir.join("mcp-auth.json");
+
+    let mut auth_store = McpAuthStore::default();
+    auth_store.upsert(
+        "notion",
+        StoredServerAuth {
+            server_url: server.mcp_url.clone(),
+            access_token: Some("tok-persist".to_string()),
+            expires_at: Some(u64::MAX / 2),
+            ..StoredServerAuth::default()
+        },
+    );
+    auth_store.save(&auth_store_path).unwrap();
+
+    let mut headers = BTreeMap::new();
+    headers.insert("X-Team".to_string(), "platform".to_string());
+    let mut srv_cfg = ServerConfig::http(&server.mcp_url, headers, ApprovalPolicy::ReadOnly);
+    srv_cfg.oauth = Some(OAuthClientConfig {
+        client_id: Some("notion-client-id".to_string()),
+        client_secret: Some("notion-super-secret".to_string()),
+        callback_port: Some(9876),
+        scopes: Some(vec!["read".to_string()]),
+    });
+    let mut cfg_file = McpConfigFile::default();
+    cfg_file.mcp_servers.insert("notion".to_string(), srv_cfg);
+    save_config_file(&user_config_path, &cfg_file).unwrap();
+
+    let manager = McpManager::new(
+        user_config_path.clone(),
+        Some(root.clone()),
+        trust_store_path.clone(),
+        auth_store_path.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        manager.connect_server("notion").unwrap().status,
+        ServerStatus::Connected
+    );
+    assert!(manager.list_servers()[0].tool_approvals.is_empty());
+
+    let before_override = manager
+        .execute_exposed_tool(
+            "mcp__notion__create_page",
+            &json!({"title": "Needs Prompt"}),
+            &root,
+            None,
+        )
+        .unwrap();
+    assert!(before_override.is_error);
+    assert!(before_override.content.contains("requires user approval"));
+
+    let updated = manager
+        .set_tool_approval("notion", "create_page", Some(ToolApprovalMode::Auto))
+        .unwrap();
+    assert_eq!(
+        updated.tool_approvals.get("create_page"),
+        Some(&ToolApprovalMode::Auto)
+    );
+    let listed = manager.list_servers();
+    assert_eq!(
+        listed[0].tool_approvals.get("create_page"),
+        Some(&ToolApprovalMode::Auto)
+    );
+
+    let after_override = manager
+        .execute_exposed_tool(
+            "mcp__notion__create_page",
+            &json!({"title": "Immediate Auto"}),
+            &root,
+            None,
+        )
+        .unwrap();
+    assert!(
+        !after_override.is_error,
+        "override should take effect immediately: {}",
+        after_override.content
+    );
+    assert!(after_override
+        .content
+        .contains("created page 'Immediate Auto'"));
+
+    let saved = load_config_file(&user_config_path).unwrap();
+    let saved_notion = &saved.mcp_servers["notion"];
+    assert_eq!(
+        saved_notion.tool_approvals.get("create_page"),
+        Some(&ToolApprovalMode::Auto)
+    );
+    assert_eq!(
+        saved_notion.headers.get("X-Team").map(String::as_str),
+        Some("platform")
+    );
+    let saved_oauth = saved_notion.oauth.as_ref().unwrap();
+    assert_eq!(saved_oauth.client_id.as_deref(), Some("notion-client-id"));
+    assert_eq!(
+        saved_oauth.client_secret.as_deref(),
+        Some("notion-super-secret")
+    );
+    assert_eq!(saved_oauth.callback_port, Some(9876));
+
+    let reloaded_manager = McpManager::new(
+        user_config_path.clone(),
+        Some(root.clone()),
+        trust_store_path,
+        auth_store_path,
+    )
+    .unwrap();
+    assert_eq!(
+        reloaded_manager
+            .get_server("notion")
+            .unwrap()
+            .tool_approvals
+            .get("create_page"),
+        Some(&ToolApprovalMode::Auto)
+    );
+
+    let cleared = manager
+        .set_tool_approval("notion", "create_page", None)
+        .unwrap();
+    assert!(cleared.tool_approvals.is_empty());
+    assert!(manager.list_servers()[0].tool_approvals.is_empty());
+
+    let restored_policy = manager
+        .execute_exposed_tool(
+            "mcp__notion__create_page",
+            &json!({"title": "Back To ReadOnly"}),
+            &root,
+            None,
+        )
+        .unwrap();
+    assert!(restored_policy.is_error);
+    assert!(restored_policy.content.contains("requires user approval"));
+
+    let saved_after_clear = load_config_file(&user_config_path).unwrap();
+    assert!(saved_after_clear.mcp_servers["notion"]
+        .tool_approvals
+        .is_empty());
+    assert_eq!(
+        saved_after_clear.mcp_servers["notion"]
+            .oauth
+            .as_ref()
+            .and_then(|o| o.client_secret.as_deref()),
+        Some("notion-super-secret")
+    );
+    let raw_after_clear = std::fs::read_to_string(&user_config_path).unwrap();
+    assert!(!raw_after_clear.contains("tool_approvals"));
+
+    assert!(manager
+        .set_tool_approval("missing", "create_page", Some(ToolApprovalMode::Auto))
+        .is_err());
+    assert!(manager
+        .set_tool_approval("notion", "   ", Some(ToolApprovalMode::Auto))
+        .is_err());
 }

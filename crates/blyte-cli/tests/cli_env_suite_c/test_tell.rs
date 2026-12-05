@@ -3,7 +3,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use blyte_agent::sandbox::surface_message_path_for_id;
@@ -78,17 +78,35 @@ impl RunningSurface {
     }
 }
 
-fn test_registry_dir() -> PathBuf {
-    static STATE_HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
-    STATE_HOME.get_or_init(|| {
-        let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
-        std::fs::create_dir_all(base).unwrap();
-        let dir = tempfile::tempdir_in(base).unwrap();
-        std::env::set_var("XDG_STATE_HOME", dir.path());
-        std::env::set_var("BLYTE_STATE_DIR", dir.path().join("blyte"));
-        dir
-    });
-    registry_dir().unwrap()
+struct TestRegistryDir {
+    _dir: tempfile::TempDir,
+    _env: crate::EnvGuard,
+    path: PathBuf,
+}
+
+impl std::ops::Deref for TestRegistryDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn test_registry_dir() -> TestRegistryDir {
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(base).unwrap();
+    let dir = tempfile::tempdir_in(base).unwrap();
+    let blyte_state = dir.path().join("blyte");
+    let env = crate::EnvGuard::new(&[
+        ("XDG_STATE_HOME", Some(dir.path().as_os_str())),
+        ("BLYTE_STATE_DIR", Some(blyte_state.as_os_str())),
+    ]);
+    let path = registry_dir().unwrap();
+    TestRegistryDir {
+        _dir: dir,
+        _env: env,
+        path,
+    }
 }
 
 fn init_git_repo(dir: &Path) {
@@ -106,7 +124,6 @@ fn init_git_repo(dir: &Path) {
 }
 
 fn default_repl_config(repo_root: PathBuf) -> ReplConfig {
-    let _ = test_registry_dir();
     ReplConfig {
         repo_root,
         gate: None,
@@ -135,7 +152,6 @@ fn parse_surface_ready_line(line: &str) -> Option<String> {
 }
 
 fn start_surface(repo: &Path, name: &str) -> RunningSurface {
-    let _ = test_registry_dir();
     let prompts = Arc::new(Mutex::new(Vec::new()));
     let runner = RecordingRunner {
         prompts: Arc::clone(&prompts),
@@ -409,7 +425,7 @@ fn a_surface_cannot_tell_itself() {
 
     let s = start_surface(&repo, "self-surface");
     let tools = SurfacePeerTools {
-        registry_dir: reg_dir,
+        registry_dir: reg_dir.to_path_buf(),
         surface_id: s.id.clone(),
         surface_name: s.name.clone(),
         repository: "self-repo".to_string(),
@@ -441,7 +457,7 @@ fn the_surfaces_tool_marks_this_surface() {
     let s2 = start_surface(&repo2, "mark-beta");
 
     let tools = SurfacePeerTools {
-        registry_dir: reg_dir,
+        registry_dir: reg_dir.to_path_buf(),
         surface_id: s1.id.clone(),
         surface_name: s1.name.clone(),
         repository: "mark-repo-a".to_string(),

@@ -64,6 +64,32 @@ impl fmt::Display for ApprovalPolicy {
     }
 }
 
+/// Per-tool approval override for an individual MCP tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+#[value(rename_all = "lowercase")]
+pub enum ToolApprovalMode {
+    Auto,
+    Ask,
+    Deny,
+}
+
+impl ToolApprovalMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ask => "ask",
+            Self::Deny => "deny",
+        }
+    }
+}
+
+impl fmt::Display for ToolApprovalMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Origin of a configured MCP server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -296,6 +322,8 @@ pub struct ServerConfig {
     pub enabled: bool,
     #[serde(default)]
     pub approval: ApprovalPolicy,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_approvals: BTreeMap<String, ToolApprovalMode>,
 }
 
 impl ServerConfig {
@@ -316,6 +344,7 @@ impl ServerConfig {
             oauth: None,
             enabled: true,
             approval,
+            tool_approvals: BTreeMap::new(),
         }
     }
 
@@ -335,6 +364,7 @@ impl ServerConfig {
             oauth: None,
             enabled: true,
             approval,
+            tool_approvals: BTreeMap::new(),
         }
     }
 
@@ -485,6 +515,14 @@ impl ServerConfig {
                     }
                     None => hasher.update([0u8]),
                 }
+            }
+        }
+        if !self.tool_approvals.is_empty() {
+            hasher.update(b"tool_approvals");
+            hasher.update((self.tool_approvals.len() as u64).to_be_bytes());
+            for (tool_name, mode) in &self.tool_approvals {
+                update_str(&mut hasher, tool_name);
+                update_str(&mut hasher, mode.as_str());
             }
         }
 

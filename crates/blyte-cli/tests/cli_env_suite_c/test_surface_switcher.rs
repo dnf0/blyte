@@ -15,8 +15,6 @@ use blyte_cli::session::{EntryBody, PromptRunner, Session};
 use blyte_cli::surface_registry::{registry_dir, write_entry, RegistryEntry, SurfaceState};
 use blyte_cli::surfaces_cmd::{surface_url, surfaces_payload};
 
-static ENV_MUTEX: Mutex<()> = Mutex::new(());
-
 struct EnvGuard {
     _lock: MutexGuard<'static, ()>,
     prev_xdg: Option<OsString>,
@@ -25,7 +23,7 @@ struct EnvGuard {
 
 impl EnvGuard {
     fn set_state_root(state_root: &Path) -> Self {
-        let lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = crate::lock_env();
         let prev_xdg = std::env::var_os("XDG_STATE_HOME");
         let prev_blyte_state = std::env::var_os("BLYTE_STATE_DIR");
         std::env::set_var("XDG_STATE_HOME", state_root);
