@@ -1,3 +1,9 @@
+## v0.103.0 (2026-12-05)
+
+### Feat
+
+- **cli,mcp,tests**: retry model-review blips, prune base-check cache, add per-tool MCP approvals, and group env tests (#579)
+
 ## v0.102.0 (2026-12-05)
 
 ### Feat
