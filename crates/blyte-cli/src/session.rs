@@ -972,18 +972,34 @@ pub struct StreamSubscription {
     rx: mpsc::Receiver<StreamEvent>,
 }
 
+fn lock_stream_hub_mutex(hub: &Mutex<StreamHub>) -> Result<MutexGuard<'_, StreamHub>, String> {
+    hub.lock()
+        .map_err(|_| "stream hub mutex is poisoned".to_string())
+}
+
 impl StreamSubscription {
     /// Waits up to `timeout` for the next live [`StreamEvent`].
     pub fn recv_timeout(&self, timeout: Duration) -> Result<StreamEvent, RecvTimeoutError> {
         self.rx.recv_timeout(timeout)
     }
+
+    fn unsubscribe(&self) -> Result<(), String> {
+        if let Some(hub) = self.hub.upgrade() {
+            let mut guard = lock_stream_hub_mutex(&hub)?;
+            guard.subscribers.retain(|(id, _)| *id != self.id);
+        }
+        Ok(())
+    }
 }
 
 impl Drop for StreamSubscription {
     fn drop(&mut self) {
-        if let Some(hub) = self.hub.upgrade() {
-            let mut guard = hub.lock().unwrap_or_else(|e| e.into_inner());
-            guard.subscribers.retain(|(id, _)| *id != self.id);
+        if let Err(err) = self.unsubscribe() {
+            if std::thread::panicking() {
+                eprintln!("blyte: failed to unsubscribe stream listener during unwind: {err}");
+            } else {
+                panic!("{err}");
+            }
         }
     }
 }
@@ -2082,12 +2098,12 @@ impl Shared {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn lock_stream_hub(&self) -> MutexGuard<'_, StreamHub> {
-        self.stream_hub.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock_stream_hub(&self) -> Result<MutexGuard<'_, StreamHub>, String> {
+        lock_stream_hub_mutex(&self.stream_hub)
     }
 
-    fn stream_start_turn(&self) -> u64 {
-        let mut hub = self.lock_stream_hub();
+    fn stream_start_turn(&self) -> Result<u64, String> {
+        let mut hub = self.lock_stream_hub()?;
         hub.next_turn_id += 1;
         let turn_id = hub.next_turn_id;
         hub.draft = StreamingDraft {
@@ -2097,13 +2113,13 @@ impl Shared {
             active: true,
         };
         hub.broadcast(StreamEvent::TurnStart { turn_id });
-        turn_id
+        Ok(turn_id)
     }
 
-    fn stream_text_delta(&self, turn_id: u64, delta: String, text: String) {
-        let mut hub = self.lock_stream_hub();
+    fn stream_text_delta(&self, turn_id: u64, delta: String, text: String) -> Result<(), String> {
+        let mut hub = self.lock_stream_hub()?;
         if !hub.draft.active || hub.draft.turn_id != turn_id {
-            return;
+            return Ok(());
         }
         hub.draft.text = text.clone();
         hub.draft.seq += 1;
@@ -2112,46 +2128,51 @@ impl Shared {
             delta,
             text,
         });
+        Ok(())
     }
 
-    fn stream_reset_draft_text(&self, turn_id: u64) {
-        let mut hub = self.lock_stream_hub();
+    fn stream_reset_draft_text(&self, turn_id: u64) -> Result<(), String> {
+        let mut hub = self.lock_stream_hub()?;
         if hub.draft.active && hub.draft.turn_id == turn_id {
             hub.draft.text.clear();
         }
+        Ok(())
     }
 
-    fn stream_tool_start(&self, turn_id: u64, tool: String) {
-        let mut hub = self.lock_stream_hub();
+    fn stream_tool_start(&self, turn_id: u64, tool: String) -> Result<(), String> {
+        let mut hub = self.lock_stream_hub()?;
         if !hub.draft.active || hub.draft.turn_id != turn_id {
-            return;
+            return Ok(());
         }
         hub.broadcast(StreamEvent::ToolStart { turn_id, tool });
+        Ok(())
     }
 
-    fn stream_end_turn(&self, turn_id: u64) {
-        let mut hub = self.lock_stream_hub();
+    fn stream_end_turn(&self, turn_id: u64) -> Result<(), String> {
+        let mut hub = self.lock_stream_hub()?;
         if !hub.draft.active || hub.draft.turn_id != turn_id {
-            return;
+            return Ok(());
         }
         hub.draft.active = false;
         hub.draft.text.clear();
         hub.broadcast(StreamEvent::TurnEnd { turn_id });
+        Ok(())
     }
 
-    fn stream_end_active_turn(&self) {
-        let mut hub = self.lock_stream_hub();
+    fn stream_end_active_turn(&self) -> Result<(), String> {
+        let mut hub = self.lock_stream_hub()?;
         if !hub.draft.active {
-            return;
+            return Ok(());
         }
         let turn_id = hub.draft.turn_id;
         hub.draft.active = false;
         hub.draft.text.clear();
         hub.broadcast(StreamEvent::TurnEnd { turn_id });
+        Ok(())
     }
 
-    fn close_streams(&self) {
-        let mut hub = self.lock_stream_hub();
+    fn close_streams(&self) -> Result<(), String> {
+        let mut hub = self.lock_stream_hub()?;
         if hub.draft.active {
             let turn_id = hub.draft.turn_id;
             hub.draft.active = false;
@@ -2160,6 +2181,7 @@ impl Shared {
         }
         hub.closed = true;
         hub.subscribers.clear();
+        Ok(())
     }
 }
 
@@ -2174,10 +2196,17 @@ impl Drop for SessionGuard {
             state.closed = true;
             state.deny_all_pending();
         }
-        self.shared.close_streams();
+        let close_result = self.shared.close_streams();
         self.shared.work_cv.notify_all();
         self.shared.log_cv.notify_all();
         self.shared.approval_cv.notify_all();
+        if let Err(err) = close_result {
+            if std::thread::panicking() {
+                eprintln!("blyte: failed to close session streams during unwind: {err}");
+            } else {
+                panic!("{err}");
+            }
+        }
     }
 }
 
@@ -2208,6 +2237,45 @@ fn lock_turn_totals(
     totals
         .lock()
         .map_err(|_| "turn totals mutex is poisoned".to_string())
+}
+
+fn lock_stream_redactor<'m, 'r>(
+    redactor: &'m Mutex<blyte_agent::redact::StreamingRedactor<'r>>,
+) -> Result<MutexGuard<'m, blyte_agent::redact::StreamingRedactor<'r>>, String> {
+    redactor
+        .lock()
+        .map_err(|_| "stream redactor mutex is poisoned".to_string())
+}
+
+fn push_stream_redactor_delta(
+    redactor: &Mutex<blyte_agent::redact::StreamingRedactor<'_>>,
+    delta: &str,
+    text: &str,
+) -> Result<Option<(String, String)>, String> {
+    let mut sr = lock_stream_redactor(redactor)?;
+    let emitted =
+        if !delta.is_empty() && text.ends_with(delta) && sr.raw_len() == text.len() - delta.len() {
+            sr.push(delta)
+        } else {
+            sr.replace_snapshot(text)
+        };
+    Ok(emitted)
+}
+
+fn flush_and_reset_stream_redactor(
+    redactor: &Mutex<blyte_agent::redact::StreamingRedactor<'_>>,
+) -> Result<Option<(String, String)>, String> {
+    let mut sr = lock_stream_redactor(redactor)?;
+    let emitted = sr.finish();
+    sr.reset();
+    Ok(emitted)
+}
+
+fn finish_stream_redactor(
+    redactor: &Mutex<blyte_agent::redact::StreamingRedactor<'_>>,
+) -> Result<Option<(String, String)>, String> {
+    let mut sr = lock_stream_redactor(redactor)?;
+    Ok(sr.finish())
 }
 
 impl Session {
@@ -2594,12 +2662,12 @@ impl Session {
         self.guard.shared.lock_state().reloading
     }
 
-    pub fn cancel_active_turn(&self) {
+    pub fn cancel_active_turn(&self) -> Result<(), String> {
         let (denied, sync_needed) = {
             let mut state = self.guard.shared.lock_state();
             state.cancel_active_turn()
         };
-        self.guard.shared.stream_end_active_turn();
+        let stream_result = self.guard.shared.stream_end_active_turn();
         if denied {
             self.guard.shared.approval_cv.notify_all();
             self.guard.shared.log_cv.notify_all();
@@ -2607,18 +2675,19 @@ impl Session {
         if sync_needed {
             sync_activity_hook(&self.guard.shared);
         }
+        stream_result
     }
 
     /// Returns the currently active in-flight streaming assistant draft, if any.
-    pub fn streaming_draft(&self) -> Option<StreamingDraft> {
-        let hub = self.guard.shared.lock_stream_hub();
-        hub.draft.active.then(|| hub.draft.clone())
+    pub fn streaming_draft(&self) -> Result<Option<StreamingDraft>, String> {
+        let hub = self.guard.shared.lock_stream_hub()?;
+        Ok(hub.draft.active.then(|| hub.draft.clone()))
     }
 
     /// Subscribes to live streaming events and atomically returns any currently active draft
     /// snapshot so mid-turn reconnects catch up immediately without missing subsequent deltas.
-    pub fn subscribe_stream(&self) -> (Option<StreamingDraft>, StreamSubscription) {
-        let mut hub = self.guard.shared.lock_stream_hub();
+    pub fn subscribe_stream(&self) -> Result<(Option<StreamingDraft>, StreamSubscription), String> {
+        let mut hub = self.guard.shared.lock_stream_hub()?;
         let snapshot = hub.draft.active.then(|| hub.draft.clone());
         hub.next_sub_id += 1;
         let id = hub.next_sub_id;
@@ -2631,12 +2700,12 @@ impl Session {
             hub: Arc::downgrade(&self.guard.shared.stream_hub),
             rx,
         };
-        (snapshot, sub)
+        Ok((snapshot, sub))
     }
 
     /// Closes all active stream subscriptions so connected SSE clients exit immediately.
-    pub fn close_streams(&self) {
-        self.guard.shared.close_streams();
+    pub fn close_streams(&self) -> Result<(), String> {
+        self.guard.shared.close_streams()
     }
 
     pub fn clear_context(&self) -> Result<u64, ClearContextError> {
@@ -3255,107 +3324,120 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
         }
         sync_activity_hook(&shared);
 
-        let turn_id = shared.stream_start_turn();
-        let fallback_redactor = blyte_agent::redact::Redactor::from_pairs(Vec::new());
-        let stream_redactor = Mutex::new(blyte_agent::redact::StreamingRedactor::new(
-            &fallback_redactor,
-        ));
         let totals = Mutex::new(TurnTotals {
             turns: 0,
             cost_usd: Some(0.0),
             first_output: None,
         });
-        let record_first_output = |at: Instant| {
-            let mut t = match lock_turn_totals(&totals) {
-                Ok(guard) => guard,
-                Err(err) => panic!("{err}"),
-            };
-            t.record_first_output(at);
-        };
-        let stream_shared = Arc::clone(&shared);
-        let on_text_delta = |delta: &str, text: &str| {
-            let mut sr = stream_redactor.lock().unwrap_or_else(|e| e.into_inner());
-            let emitted = if !delta.is_empty()
-                && text.ends_with(delta)
-                && sr.raw_len() == text.len() - delta.len()
-            {
-                sr.push(delta)
-            } else {
-                sr.replace_snapshot(text)
-            };
-            drop(sr);
-            if let Some((safe_delta, safe_text)) = emitted {
-                record_first_output(Instant::now());
-                stream_shared.stream_text_delta(turn_id, safe_delta, safe_text);
-            }
-        };
-        let emit_shared = Arc::clone(&shared);
-        let emit = |body: EntryBody| {
-            match &body {
-                EntryBody::Turn { cost_usd, .. } => {
-                    {
-                        let mut sr = stream_redactor.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some((safe_delta, safe_text)) = sr.finish() {
-                            emit_shared.stream_text_delta(turn_id, safe_delta, safe_text);
-                        }
-                        sr.reset();
-                    }
-                    emit_shared.stream_reset_draft_text(turn_id);
-                    let mut t = match lock_turn_totals(&totals) {
-                        Ok(guard) => guard,
-                        Err(err) => panic!("{err}"),
-                    };
-                    t.turns += 1;
-                    match (t.cost_usd, cost_usd) {
-                        (Some(acc), Some(c)) => t.cost_usd = Some(acc + c),
-                        _ => t.cost_usd = None,
-                    }
-                    t.record_first_output(Instant::now());
-                }
-                EntryBody::ToolStarted { name, .. } => {
-                    emit_shared.stream_tool_start(turn_id, name.clone());
-                    let mut t = match lock_turn_totals(&totals) {
-                        Ok(guard) => guard,
-                        Err(err) => panic!("{err}"),
-                    };
-                    t.record_first_output(Instant::now());
-                }
-                _ => {}
-            }
-            let mut state = emit_shared.lock_state();
-            if let EntryBody::Turn { input_tokens, .. } = &body {
-                state.last_input_tokens = *input_tokens;
-            }
-            state.push_entry(body);
-            emit_shared.log_cv.notify_all();
-        };
-
-        let outcome = match prepared {
-            Ok((model_prompt, image_parts)) => catch_unwind(AssertUnwindSafe(|| {
-                let _req_guard = RequestGuard::enter(&shared, msg.request_id, msg.peer);
-                runner.set_cancel_flag(Arc::clone(&cancel));
-                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                    return Ok(());
-                }
-                runner.set_pending_user_parts(image_parts);
-                runner.run_with_stream(
-                    &model_prompt,
-                    &effective_model,
-                    &emit,
-                    &record_first_output,
-                    &on_text_delta,
-                )
-            })),
-            Err(err) => Ok(Err(err)),
-        };
-
+        let (outcome, redactor_finish_result, stream_end_result) = match shared.stream_start_turn()
         {
-            let mut sr = stream_redactor.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((safe_delta, safe_text)) = sr.finish() {
-                shared.stream_text_delta(turn_id, safe_delta, safe_text);
+            Ok(turn_id) => {
+                let fallback_redactor = blyte_agent::redact::Redactor::from_pairs(Vec::new());
+                let stream_redactor = Mutex::new(blyte_agent::redact::StreamingRedactor::new(
+                    &fallback_redactor,
+                ));
+                let record_first_output = |at: Instant| {
+                    let mut t = match lock_turn_totals(&totals) {
+                        Ok(guard) => guard,
+                        Err(err) => panic!("{err}"),
+                    };
+                    t.record_first_output(at);
+                };
+                let stream_shared = Arc::clone(&shared);
+                let on_text_delta = |delta: &str, text: &str| {
+                    let emitted = match push_stream_redactor_delta(&stream_redactor, delta, text) {
+                        Ok(emitted) => emitted,
+                        Err(err) => panic!("{err}"),
+                    };
+                    if let Some((safe_delta, safe_text)) = emitted {
+                        record_first_output(Instant::now());
+                        if let Err(err) =
+                            stream_shared.stream_text_delta(turn_id, safe_delta, safe_text)
+                        {
+                            panic!("{err}");
+                        }
+                    }
+                };
+                let emit_shared = Arc::clone(&shared);
+                let emit = |body: EntryBody| {
+                    match &body {
+                        EntryBody::Turn { cost_usd, .. } => {
+                            let flushed = match flush_and_reset_stream_redactor(&stream_redactor) {
+                                Ok(flushed) => flushed,
+                                Err(err) => panic!("{err}"),
+                            };
+                            if let Some((safe_delta, safe_text)) = flushed {
+                                if let Err(err) =
+                                    emit_shared.stream_text_delta(turn_id, safe_delta, safe_text)
+                                {
+                                    panic!("{err}");
+                                }
+                            }
+                            if let Err(err) = emit_shared.stream_reset_draft_text(turn_id) {
+                                panic!("{err}");
+                            }
+                            let mut t = match lock_turn_totals(&totals) {
+                                Ok(guard) => guard,
+                                Err(err) => panic!("{err}"),
+                            };
+                            t.turns += 1;
+                            match (t.cost_usd, cost_usd) {
+                                (Some(acc), Some(c)) => t.cost_usd = Some(acc + c),
+                                _ => t.cost_usd = None,
+                            }
+                            t.record_first_output(Instant::now());
+                        }
+                        EntryBody::ToolStarted { name, .. } => {
+                            if let Err(err) = emit_shared.stream_tool_start(turn_id, name.clone()) {
+                                panic!("{err}");
+                            }
+                            let mut t = match lock_turn_totals(&totals) {
+                                Ok(guard) => guard,
+                                Err(err) => panic!("{err}"),
+                            };
+                            t.record_first_output(Instant::now());
+                        }
+                        _ => {}
+                    }
+                    let mut state = emit_shared.lock_state();
+                    if let EntryBody::Turn { input_tokens, .. } = &body {
+                        state.last_input_tokens = *input_tokens;
+                    }
+                    state.push_entry(body);
+                    emit_shared.log_cv.notify_all();
+                };
+
+                let outcome = match prepared {
+                    Ok((model_prompt, image_parts)) => catch_unwind(AssertUnwindSafe(|| {
+                        let _req_guard = RequestGuard::enter(&shared, msg.request_id, msg.peer);
+                        runner.set_cancel_flag(Arc::clone(&cancel));
+                        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                            return Ok(());
+                        }
+                        runner.set_pending_user_parts(image_parts);
+                        runner.run_with_stream(
+                            &model_prompt,
+                            &effective_model,
+                            &emit,
+                            &record_first_output,
+                            &on_text_delta,
+                        )
+                    })),
+                    Err(err) => Ok(Err(err)),
+                };
+
+                let redactor_finish_result = match finish_stream_redactor(&stream_redactor) {
+                    Ok(Some((safe_delta, safe_text))) => {
+                        shared.stream_text_delta(turn_id, safe_delta, safe_text)
+                    }
+                    Ok(None) => Ok(()),
+                    Err(err) => Err(err),
+                };
+                let stream_end_result = shared.stream_end_turn(turn_id);
+                (outcome, redactor_finish_result, stream_end_result)
             }
-        }
-        shared.stream_end_turn(turn_id);
+            Err(err) => (Ok(Err(err)), Ok(()), Ok(())),
+        };
 
         let totals_result =
             lock_turn_totals(&totals).map(|t| (t.turns, t.cost_usd, t.first_output));
@@ -3387,6 +3469,12 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                     let message = panic_message(payload);
                     state.push_entry(EntryBody::Error { message });
                 }
+            }
+            if let Err(message) = redactor_finish_result {
+                state.push_entry(EntryBody::Error { message });
+            }
+            if let Err(message) = stream_end_result {
+                state.push_entry(EntryBody::Error { message });
             }
             let (turns, cost_usd, first_output) = match totals_result {
                 Ok(values) => values,
@@ -3852,5 +3940,146 @@ mod tests {
             "unexpected panic: {panic_msg}"
         );
         assert!(!called.load(Ordering::SeqCst));
+    }
+
+    fn poison_stream_hub(hub: &Arc<Mutex<StreamHub>>) {
+        let poisoned = Arc::clone(hub);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("intentional stream hub poison");
+        })
+        .join();
+    }
+
+    #[test]
+    fn stream_subscription_fails_when_hub_mutex_is_poisoned() {
+        let hub = Arc::new(Mutex::new(StreamHub::new()));
+        let (tx, rx) = mpsc::sync_channel(4);
+        hub.lock().unwrap().subscribers.push((1, tx));
+        let sub = StreamSubscription {
+            id: 1,
+            hub: Arc::downgrade(&hub),
+            rx,
+        };
+
+        poison_stream_hub(&hub);
+
+        let err = sub.unsubscribe().unwrap_err();
+        assert!(
+            err.contains("stream hub") && err.contains("poisoned"),
+            "unexpected error: {err}"
+        );
+
+        let panic_err = catch_unwind(AssertUnwindSafe(|| drop(sub))).unwrap_err();
+        let panic_msg = panic_message(panic_err);
+        assert!(
+            panic_msg.contains("stream hub") && panic_msg.contains("poisoned"),
+            "unexpected panic: {panic_msg}"
+        );
+    }
+
+    #[test]
+    fn stream_hub_methods_fail_when_mutex_is_poisoned() {
+        struct NoopRunner;
+        impl PromptRunner for NoopRunner {
+            fn run(
+                &mut self,
+                _prompt: &str,
+                _model: &str,
+                _emit: &(dyn Fn(EntryBody) + Sync),
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+        let shared = Arc::clone(&session.guard.shared);
+        poison_stream_hub(&shared.stream_hub);
+
+        for (label, err) in [
+            ("lock_stream_hub", shared.lock_stream_hub().err().unwrap()),
+            ("stream_start_turn", shared.stream_start_turn().unwrap_err()),
+            (
+                "stream_text_delta",
+                shared
+                    .stream_text_delta(1, "a".to_string(), "a".to_string())
+                    .unwrap_err(),
+            ),
+            (
+                "stream_reset_draft_text",
+                shared.stream_reset_draft_text(1).unwrap_err(),
+            ),
+            (
+                "stream_tool_start",
+                shared.stream_tool_start(1, "read".to_string()).unwrap_err(),
+            ),
+            ("stream_end_turn", shared.stream_end_turn(1).unwrap_err()),
+            (
+                "stream_end_active_turn",
+                shared.stream_end_active_turn().unwrap_err(),
+            ),
+            ("close_streams", shared.close_streams().unwrap_err()),
+            ("streaming_draft", session.streaming_draft().unwrap_err()),
+            (
+                "subscribe_stream",
+                session.subscribe_stream().err().unwrap(),
+            ),
+            (
+                "cancel_active_turn",
+                session.cancel_active_turn().unwrap_err(),
+            ),
+            (
+                "session_close_streams",
+                session.close_streams().unwrap_err(),
+            ),
+        ] {
+            assert!(
+                err.contains("stream hub") && err.contains("poisoned"),
+                "{label} returned unexpected error: {err}"
+            );
+        }
+
+        drop(shared);
+        let panic_err = catch_unwind(AssertUnwindSafe(|| drop(session))).unwrap_err();
+        let panic_msg = panic_message(panic_err);
+        assert!(
+            panic_msg.contains("stream hub") && panic_msg.contains("poisoned"),
+            "unexpected drop panic: {panic_msg}"
+        );
+    }
+
+    #[test]
+    fn stream_redactor_helpers_fail_when_mutex_is_poisoned() {
+        let redactor = blyte_agent::redact::Redactor::from_pairs(Vec::new());
+        let stream_redactor = Mutex::new(blyte_agent::redact::StreamingRedactor::new(&redactor));
+
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = stream_redactor.lock().unwrap();
+            panic!("intentional stream redactor poison");
+        }));
+
+        for (label, err) in [
+            (
+                "lock_stream_redactor",
+                lock_stream_redactor(&stream_redactor).err().unwrap(),
+            ),
+            (
+                "push_stream_redactor_delta",
+                push_stream_redactor_delta(&stream_redactor, "hi", "hi").unwrap_err(),
+            ),
+            (
+                "flush_and_reset_stream_redactor",
+                flush_and_reset_stream_redactor(&stream_redactor).unwrap_err(),
+            ),
+            (
+                "finish_stream_redactor",
+                finish_stream_redactor(&stream_redactor).unwrap_err(),
+            ),
+        ] {
+            assert!(
+                err.contains("stream redactor") && err.contains("poisoned"),
+                "{label} returned unexpected error: {err}"
+            );
+        }
     }
 }

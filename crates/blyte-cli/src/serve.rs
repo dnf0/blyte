@@ -596,8 +596,12 @@ struct ReloadTrigger {
 }
 
 fn handle_post_stop(surface: &Surface, stop_trigger: Option<&StopTrigger>) -> Response {
-    surface.session.cancel_active_turn();
-    surface.session.close_streams();
+    if let Err(err) = surface.session.cancel_active_turn() {
+        return json_error(500, err);
+    }
+    if let Err(err) = surface.session.close_streams() {
+        return json_error(500, err);
+    }
     if let Some(trigger) = stop_trigger {
         let trigger = Arc::clone(trigger);
         std::thread::spawn(move || {
@@ -653,7 +657,9 @@ fn handle_post_reload(surface: &Surface, reload_trigger: Option<&ReloadTrigger>)
     if let Err(reason) = surface.session.try_begin_reload() {
         return json_error(409, reason);
     }
-    surface.session.close_streams();
+    if let Err(err) = surface.session.close_streams() {
+        return json_error(500, err);
+    }
     if let Some(trigger) = reload_trigger {
         if trigger.requested.swap(true, Ordering::SeqCst) {
             return json_error(409, "reload is already in progress");
@@ -773,12 +779,15 @@ fn session_response(surface: &Surface) -> Response {
         Ok(v) => v,
         Err(e) => return json_error(500, e),
     };
-    let streaming_draft = surface.session.streaming_draft().map(|draft| {
-        serde_json::json!({
-            "turn_id": draft.turn_id,
-            "text": draft.text,
-        })
-    });
+    let streaming_draft = match surface.session.streaming_draft() {
+        Ok(draft) => draft.map(|draft| {
+            serde_json::json!({
+                "turn_id": draft.turn_id,
+                "text": draft.text,
+            })
+        }),
+        Err(err) => return json_error(500, err),
+    };
     Response::json(
         200,
         &serde_json::json!({
@@ -803,12 +812,13 @@ fn session_response(surface: &Surface) -> Response {
     )
 }
 
-fn format_sse_frame(event_name: &str, data: &serde_json::Value) -> String {
-    let payload = serde_json::to_string(data).unwrap_or_else(|_| "{}".to_string());
-    format!("event: {event_name}\ndata: {payload}\n\n")
+fn format_sse_frame<T: serde::Serialize>(event_name: &str, data: &T) -> Result<String, String> {
+    let payload = serde_json::to_string(data)
+        .map_err(|err| format!("failed to serialize SSE '{event_name}' frame payload: {err}"))?;
+    Ok(format!("event: {event_name}\ndata: {payload}\n\n"))
 }
 
-fn format_stream_event(event: &StreamEvent) -> String {
+fn format_stream_event(event: &StreamEvent) -> Result<String, String> {
     match event {
         StreamEvent::TurnStart { turn_id } => {
             format_sse_frame("turn_start", &serde_json::json!({ "turn_id": turn_id }))
@@ -838,13 +848,13 @@ fn format_stream_event(event: &StreamEvent) -> String {
     }
 }
 
-fn format_snapshot_frames(snapshot: Option<&StreamingDraft>) -> String {
+fn format_snapshot_frames(snapshot: Option<&StreamingDraft>) -> Result<String, String> {
     let mut out = String::new();
     if let Some(draft) = snapshot {
         out.push_str(&format_sse_frame(
             "turn_start",
             &serde_json::json!({ "turn_id": draft.turn_id }),
-        ));
+        )?);
         if !draft.text.is_empty() {
             out.push_str(&format_sse_frame(
                 "text_delta",
@@ -853,10 +863,10 @@ fn format_snapshot_frames(snapshot: Option<&StreamingDraft>) -> String {
                     "delta": draft.text,
                     "text": draft.text,
                 }),
-            ));
+            )?);
         }
     }
-    out
+    Ok(out)
 }
 
 fn write_sse_chunk(stream: &mut TcpStream, bytes: &[u8]) -> bool {
@@ -866,41 +876,47 @@ fn write_sse_chunk(stream: &mut TcpStream, bytes: &[u8]) -> bool {
 fn drive_session_sse(
     stream: &mut TcpStream,
     stopping: &AtomicBool,
-    snapshot: Option<StreamingDraft>,
+    initial: String,
     sub: StreamSubscription,
-) {
-    let initial = format_snapshot_frames(snapshot.as_ref());
+) -> Result<(), String> {
     if !initial.is_empty() && !write_sse_chunk(stream, initial.as_bytes()) {
-        return;
+        return Ok(());
     }
     let mut last_write = Instant::now();
     loop {
         if stopping.load(Ordering::Acquire) || crate::http::is_peer_closed(stream) {
-            return;
+            return Ok(());
         }
         match sub.recv_timeout(SSE_POLL_SLICE) {
             Ok(event) => {
-                let frame = format_stream_event(&event);
+                let frame = format_stream_event(&event)?;
                 if !write_sse_chunk(stream, frame.as_bytes()) {
-                    return;
+                    return Ok(());
                 }
                 last_write = Instant::now();
             }
             Err(RecvTimeoutError::Timeout) => {
                 if last_write.elapsed() >= SSE_KEEPALIVE_INTERVAL {
                     if !write_sse_chunk(stream, b": ping\n\n") {
-                        return;
+                        return Ok(());
                     }
                     last_write = Instant::now();
                 }
             }
-            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
         }
     }
 }
 
 fn handle_session_stream_buffered(surface: &Surface) -> Response {
-    let body = format_snapshot_frames(surface.session.streaming_draft().as_ref());
+    let draft = match surface.session.streaming_draft() {
+        Ok(v) => v,
+        Err(err) => return json_error(500, err),
+    };
+    let body = match format_snapshot_frames(draft.as_ref()) {
+        Ok(v) => v,
+        Err(err) => return json_error(500, err),
+    };
     Response {
         status: 200,
         content_type: "text/event-stream",
@@ -909,9 +925,18 @@ fn handle_session_stream_buffered(surface: &Surface) -> Response {
 }
 
 fn handle_session_stream_sse(surface: &Surface) -> HandledResponse {
-    let (snapshot, sub) = surface.session.subscribe_stream();
+    let (snapshot, sub) = match surface.session.subscribe_stream() {
+        Ok(v) => v,
+        Err(err) => return HandledResponse::Buffered(json_error(500, err)),
+    };
+    let initial = match format_snapshot_frames(snapshot.as_ref()) {
+        Ok(v) => v,
+        Err(err) => return HandledResponse::Buffered(json_error(500, err)),
+    };
     HandledResponse::Sse(Box::new(move |stream, stopping| {
-        drive_session_sse(stream, stopping, snapshot, sub);
+        if let Err(err) = drive_session_sse(stream, stopping, initial, sub) {
+            eprintln!("blyte: session SSE stream failed: {err}");
+        }
     }))
 }
 
@@ -4317,7 +4342,9 @@ where
             Err(e) => HandledResponse::Buffered(json_error(500, e)),
         });
 
-    surface_for_reload.session.close_streams();
+    if let Err(e) = surface_for_reload.session.close_streams() {
+        let _ = writeln!(err, "blyte: {e}");
+    }
     drop(_land_tool_guard);
     drop(_publish_tool_guard);
     drop(timer_guard);
@@ -4905,6 +4932,27 @@ mod tests {
         assert!(
             worker_err.contains("poison"),
             "unexpected worker error: {worker_err}"
+        );
+    }
+
+    #[test]
+    fn format_sse_frame_errors_when_payload_serialization_fails() {
+        struct FailingPayload;
+        impl serde::Serialize for FailingPayload {
+            fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                Err(serde::ser::Error::custom(
+                    "simulated SSE serialization failure",
+                ))
+            }
+        }
+
+        let err = format_sse_frame("text_delta", &FailingPayload).unwrap_err();
+        assert!(
+            err.contains("text_delta") && err.contains("simulated SSE serialization failure"),
+            "unexpected error: {err}"
         );
     }
 }

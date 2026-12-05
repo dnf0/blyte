@@ -2972,7 +2972,7 @@ fn session_live_stream_broadcasts_redacted_deltas_clears_on_cancel_and_keeps_jso
     })
     .unwrap();
 
-    let (initial_snapshot, sub) = session.subscribe_stream();
+    let (initial_snapshot, sub) = session.subscribe_stream().unwrap();
     assert!(initial_snapshot.is_none());
 
     session.submit("first turn", Vec::new()).unwrap();
@@ -2987,6 +2987,7 @@ fn session_live_stream_broadcasts_redacted_deltas_clears_on_cancel_and_keeps_jso
 
     let draft = session
         .streaming_draft()
+        .unwrap()
         .expect("expected active streaming_draft mid-turn");
     assert!(draft.text.contains("hello "));
     assert!(draft.text.contains("[redacted github token]"));
@@ -3039,7 +3040,7 @@ fn session_live_stream_broadcasts_redacted_deltas_clears_on_cancel_and_keeps_jso
     }
     assert!(saw_tool_start, "expected ToolStart stream event");
     assert!(saw_turn_end, "expected TurnEnd stream event");
-    assert!(session.streaming_draft().is_none());
+    assert!(session.streaming_draft().unwrap().is_none());
 
     let disk = std::fs::read_to_string(&log_path).unwrap();
     assert!(
@@ -3055,8 +3056,8 @@ fn session_live_stream_broadcasts_redacted_deltas_clears_on_cancel_and_keeps_jso
             reached = cv.wait(reached).unwrap();
         }
     }
-    assert!(session.streaming_draft().is_some());
-    session.cancel_active_turn();
+    assert!(session.streaming_draft().unwrap().is_some());
+    session.cancel_active_turn().unwrap();
 
     let mut saw_cancel_end = false;
     let cancel_deadline = Instant::now() + Duration::from_secs(2);
@@ -3066,5 +3067,5 @@ fn session_live_stream_broadcasts_redacted_deltas_clears_on_cancel_and_keeps_jso
         }
     }
     assert!(saw_cancel_end, "expected TurnEnd after cancellation");
-    assert!(session.streaming_draft().is_none());
+    assert!(session.streaming_draft().unwrap().is_none());
 }
