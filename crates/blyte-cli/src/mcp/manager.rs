@@ -17,7 +17,7 @@ use super::config::{
     add_user_server, load_config_file, load_configured_servers, remove_user_server,
     save_config_file, trust_store_path, user_config_path, ApprovalPolicy, ConfiguredServer,
     EnvLookup, OAuthClientConfig, ProjectTrustStore, ServerConfig, ServerSource, ServerTransport,
-    TransportKind,
+    ToolApprovalMode, TransportKind,
 };
 use super::oauth::{
     logout_server as oauth_logout_server, prepare_oauth_flow_with_config,
@@ -98,6 +98,7 @@ pub struct McpServerSnapshot {
     pub enabled: bool,
     pub trusted: bool,
     pub approval: ApprovalPolicy,
+    pub tool_approvals: BTreeMap<String, ToolApprovalMode>,
     pub status: ServerStatus,
     pub tools: Vec<McpToolInfo>,
     pub auth_in_progress: bool,
@@ -188,6 +189,7 @@ impl ManagedServer {
             enabled: self.configured.enabled,
             trusted: self.configured.trusted,
             approval: self.configured.approval,
+            tool_approvals: self.configured.config.tool_approvals.clone(),
             status: self.status.clone(),
             tools: if self.is_live_connected() {
                 self.tools.clone()
@@ -1083,6 +1085,61 @@ impl McpManager {
         Ok(snapshot)
     }
 
+    /// Sets or removes (`None`) a per-tool approval override for `tool_name` on `server_name`.
+    pub fn set_tool_approval(
+        &self,
+        server_name: &str,
+        tool_name: &str,
+        mode: Option<ToolApprovalMode>,
+    ) -> Result<McpServerSnapshot, String> {
+        if tool_name.trim().is_empty() {
+            return Err("MCP tool name cannot be empty".to_string());
+        }
+        let source = {
+            let guard = self.lock_state()?;
+            let Some(srv) = guard.servers.get(server_name) else {
+                return Err(format!("MCP server '{server_name}' not found"));
+            };
+            srv.configured.source
+        };
+
+        if source == ServerSource::User {
+            let mut file = load_config_file(&self.user_config_path).map_err(|e| e.to_string())?;
+            if let Some(entry) = file.mcp_servers.get_mut(server_name) {
+                match mode {
+                    Some(m) => {
+                        entry.tool_approvals.insert(tool_name.to_string(), m);
+                    }
+                    None => {
+                        entry.tool_approvals.remove(tool_name);
+                    }
+                }
+                save_config_file(&self.user_config_path, &file).map_err(|e| e.to_string())?;
+            }
+        }
+
+        let snapshot = {
+            let mut guard = self.lock_state()?;
+            let Some(srv) = guard.servers.get_mut(server_name) else {
+                return Err(format!("MCP server '{server_name}' not found"));
+            };
+            match mode {
+                Some(m) => {
+                    srv.configured
+                        .config
+                        .tool_approvals
+                        .insert(tool_name.to_string(), m);
+                }
+                None => {
+                    srv.configured.config.tool_approvals.remove(tool_name);
+                }
+            }
+            srv.snapshot()
+        };
+        self.bump_config_generation();
+        Ok(snapshot)
+    }
+
     pub fn trust_project_server(&self, name: &str) -> Result<McpServerSnapshot, String> {
         let project_root = self
             .project_root
@@ -1669,7 +1726,7 @@ impl McpManager {
             }
         }
 
-        let mut candidates: Vec<(McpToolInfo, ApprovalPolicy)> = Vec::new();
+        let mut candidates: Vec<(McpToolInfo, EffectiveToolApproval)> = Vec::new();
         for srv in guard.servers.values() {
             if !srv.is_live_connected() {
                 continue;
@@ -1680,12 +1737,18 @@ impl McpManager {
                 }
             }
             for tool in &srv.tools {
-                candidates.push((tool.clone(), srv.configured.approval));
+                let effective = evaluate_tool_approval(
+                    srv.configured.approval,
+                    &srv.configured.config.tool_approvals,
+                    &tool.name,
+                    tool.read_only_hint,
+                );
+                candidates.push((tool.clone(), effective));
             }
         }
         candidates.sort_by(|a, b| a.0.exposed_name.cmp(&b.0.exposed_name));
 
-        let mut selected: Vec<(McpToolInfo, ApprovalPolicy)> = Vec::new();
+        let mut selected: Vec<(McpToolInfo, EffectiveToolApproval)> = Vec::new();
         let mut selected_names: HashSet<String> = HashSet::new();
         let mut not_found: Vec<String> = Vec::new();
 
@@ -1764,7 +1827,7 @@ impl McpManager {
             .filter(|name| !active_set.contains(name.as_str()))
             .collect();
         let active_count = guard.loaded_tools.len();
-        let active_selected: Vec<(McpToolInfo, ApprovalPolicy)> = selected
+        let active_selected: Vec<(McpToolInfo, EffectiveToolApproval)> = selected
             .into_iter()
             .filter(|(tool, _)| active_set.contains(tool.exposed_name.as_str()))
             .collect();
@@ -1778,12 +1841,12 @@ impl McpManager {
             lines.push(format!("Activated {} MCP tool(s):", active_selected.len()));
             let mut sorted_summary = active_selected;
             sorted_summary.sort_by(|a, b| a.0.exposed_name.cmp(&b.0.exposed_name));
-            for (tool, policy) in &sorted_summary {
+            for (tool, effective) in &sorted_summary {
                 lines.push(format!(
                     "- {} (server: {}, {}): {}",
                     tool.exposed_name,
                     tool.server,
-                    approval_note(*policy, tool.read_only_hint),
+                    approval_note(*effective, tool.read_only_hint),
                     first_line_summary(tool.description.as_deref())
                 ));
             }
@@ -1826,12 +1889,14 @@ impl McpManager {
                 continue;
             }
             if let Some(tool) = srv.tools.iter().find(|t| t.exposed_name == exposed_name) {
-                let requires_approval = match srv.configured.approval {
-                    ApprovalPolicy::Auto => false,
-                    ApprovalPolicy::ReadOnly => tool.read_only_hint != Some(true),
-                    ApprovalPolicy::Ask => true,
-                };
-                return !requires_approval && tool.read_only_hint == Some(true);
+                let effective = evaluate_tool_approval(
+                    srv.configured.approval,
+                    &srv.configured.config.tool_approvals,
+                    &tool.name,
+                    tool.read_only_hint,
+                );
+                return effective == EffectiveToolApproval::Auto
+                    && tool.read_only_hint == Some(true);
             }
         }
         false
@@ -1906,40 +1971,55 @@ impl McpManager {
             ExposedLookup::Unknown => return None,
         };
 
-        let requires_approval = match configured.approval {
-            ApprovalPolicy::Auto => false,
-            ApprovalPolicy::ReadOnly => tool.read_only_hint != Some(true),
-            ApprovalPolicy::Ask => true,
-        };
+        let effective = evaluate_tool_approval(
+            configured.approval,
+            &configured.config.tool_approvals,
+            &tool.name,
+            tool.read_only_hint,
+        );
 
-        if requires_approval {
-            if let Some(started_by) = blyte_agent::tools::blyte_started_by() {
+        match effective {
+            EffectiveToolApproval::Deny => {
                 return Some(ToolOutcome::err(format!(
-                    "cannot run MCP tool '{}/{}' that requires approval during a turn started by another surface ({started_by})",
-                    tool.server, tool.name
+                    "MCP tool '{}' on server '{}' is denied by per-tool approval policy",
+                    tool.name, tool.server
                 )));
             }
-            let Some(approver) = approver else {
-                return Some(ToolOutcome::err(format!(
-                    "MCP tool '{}/{}' requires user approval, but no interactive approver is available",
-                    tool.server, tool.name
-                )));
-            };
-            let args_summary = match self.format_args_for_approval_cached(args, root) {
-                Ok(summary) => summary,
-                Err(e) => return Some(ToolOutcome::err(e)),
-            };
-            let command = format!("mcp {}/{} {}", tool.server, tool.name, args_summary);
-            let reason = format!(
-                "MCP tool '{}' on server '{}' requires approval (policy: {})",
-                tool.name, tool.server, configured.approval
-            );
-            if approver.ask(&command, &reason) != Approval::Approved {
-                return Some(ToolOutcome::err(format!(
-                    "MCP tool '{}/{}' was denied by user",
-                    tool.server, tool.name
-                )));
+            EffectiveToolApproval::Ask => {
+                if let Some(started_by) = blyte_agent::tools::blyte_started_by() {
+                    return Some(ToolOutcome::err(format!(
+                        "cannot run MCP tool '{}/{}' that requires approval during a turn started by another surface ({started_by})",
+                        tool.server, tool.name
+                    )));
+                }
+                let Some(approver) = approver else {
+                    return Some(ToolOutcome::err(format!(
+                        "MCP tool '{}/{}' requires user approval, but no interactive approver is available",
+                        tool.server, tool.name
+                    )));
+                };
+                let args_summary = match self.format_args_for_approval_cached(args, root) {
+                    Ok(summary) => summary,
+                    Err(e) => return Some(ToolOutcome::err(e)),
+                };
+                let command = format!("mcp {}/{} {}", tool.server, tool.name, args_summary);
+                let policy_desc = if configured.config.tool_approvals.contains_key(&tool.name) {
+                    "tool override 'ask'".to_string()
+                } else {
+                    configured.approval.to_string()
+                };
+                let reason = format!(
+                    "MCP tool '{}' on server '{}' requires approval (policy: {policy_desc})",
+                    tool.name, tool.server
+                );
+                if approver.ask(&command, &reason) != Approval::Approved {
+                    return Some(ToolOutcome::err(format!(
+                        "MCP tool '{}/{}' was denied by user",
+                        tool.server, tool.name
+                    )));
+                }
             }
+            EffectiveToolApproval::Auto => {}
         }
 
         let call_result = client.call_tool(&tool.name, args.clone());
@@ -2262,8 +2342,39 @@ fn server_matches_filter(server_name: &str, filter: &str) -> bool {
         || sanitize_name_segment(server_name).eq_ignore_ascii_case(filter)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EffectiveToolApproval {
+    Auto,
+    Ask,
+    Deny,
+}
+
+fn evaluate_tool_approval(
+    server_policy: ApprovalPolicy,
+    tool_approvals: &BTreeMap<String, ToolApprovalMode>,
+    tool_name: &str,
+    read_only_hint: Option<bool>,
+) -> EffectiveToolApproval {
+    match tool_approvals.get(tool_name).copied() {
+        Some(ToolApprovalMode::Deny) => EffectiveToolApproval::Deny,
+        Some(ToolApprovalMode::Auto) => EffectiveToolApproval::Auto,
+        Some(ToolApprovalMode::Ask) => EffectiveToolApproval::Ask,
+        None => match server_policy {
+            ApprovalPolicy::Auto => EffectiveToolApproval::Auto,
+            ApprovalPolicy::ReadOnly => {
+                if read_only_hint == Some(true) {
+                    EffectiveToolApproval::Auto
+                } else {
+                    EffectiveToolApproval::Ask
+                }
+            }
+            ApprovalPolicy::Ask => EffectiveToolApproval::Ask,
+        },
+    }
+}
+
 fn find_matching_tools_by_name(
-    candidates: &[(McpToolInfo, ApprovalPolicy)],
+    candidates: &[(McpToolInfo, EffectiveToolApproval)],
     req_name: &str,
 ) -> Vec<usize> {
     let exact_exposed: Vec<usize> = candidates
@@ -2307,18 +2418,17 @@ fn find_matching_tools_by_name(
         .collect()
 }
 
-fn approval_note(policy: ApprovalPolicy, read_only_hint: Option<bool>) -> &'static str {
-    let requires_approval = match policy {
-        ApprovalPolicy::Auto => false,
-        ApprovalPolicy::ReadOnly => read_only_hint != Some(true),
-        ApprovalPolicy::Ask => true,
-    };
-    if requires_approval {
-        "requires approval"
-    } else if read_only_hint == Some(true) {
-        "read-only, auto-run"
-    } else {
-        "auto-run"
+fn approval_note(effective: EffectiveToolApproval, read_only_hint: Option<bool>) -> &'static str {
+    match effective {
+        EffectiveToolApproval::Deny => "denied by policy",
+        EffectiveToolApproval::Ask => "requires approval",
+        EffectiveToolApproval::Auto => {
+            if read_only_hint == Some(true) {
+                "read-only, auto-run"
+            } else {
+                "auto-run"
+            }
+        }
     }
 }
 

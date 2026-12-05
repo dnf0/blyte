@@ -15,7 +15,7 @@ pub use config::{
     project_config_path, remove_user_server, save_config_file, trust_store_path, user_config_dir,
     user_config_path, validate_server_name, ApprovalPolicy, ConfiguredServer, EnvLookup,
     McpConfigError, McpConfigFile, OAuthClientConfig, ProjectTrustStore, ResolvedOAuthClientConfig,
-    ServerConfig, ServerSource, ServerTransport, TransportKind,
+    ServerConfig, ServerSource, ServerTransport, ToolApprovalMode, TransportKind,
 };
 pub use http::StreamableHttpTransport;
 pub use manager::{
