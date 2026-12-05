@@ -252,12 +252,13 @@
       document.getElementById("map").addEventListener("click", (e) => {
         const runningItem = e.target.closest("[data-map-running-key]");
         if (runningItem) {
-          const runId = runningItem.dataset.mapRunId || runningItem.dataset.mapRunningKey || "";
+          const runId = runningItem.dataset.mapRunId || runningItem.dataset.mapRunningKey;
+          if (!runId) {
+            throw new Error("running map item is missing data-map-run-id and data-map-running-key");
+          }
           const runKey = runningItem.dataset.mapRunningKey || runId;
           const group = runningItem.dataset.mapGroup || "";
-          if (runId) {
-            openRunLog(runId, runKey, group);
-          }
+          openRunLog(runId, runKey, group);
           return;
         }
         const box = e.target.closest("[data-map-group]");
@@ -337,9 +338,14 @@
         }
         const diffBtn = e.target.closest("[data-map-change-diff-run-key]");
         if (diffBtn) {
-          const runKey = diffBtn.dataset.mapChangeDiffRunKey || "";
-          const runId = diffBtn.dataset.mapChangeDiffRunId || runKey;
-          const filePath = diffBtn.dataset.mapChangeDiffFile || "";
+          const runKey = diffBtn.dataset.mapChangeDiffRunKey;
+          if (!runKey) {
+            throw new Error("map change diff button is missing data-map-change-diff-run-key");
+          }
+          const filePath = diffBtn.dataset.mapChangeDiffFile;
+          if (!filePath) {
+            throw new Error("map change diff button is missing data-map-change-diff-file");
+          }
           const toggleKey = runKey + "::" + normalizeMapFilePath(filePath);
           if (openMapDetailDiffs.has(toggleKey)) {
             openMapDetailDiffs.delete(toggleKey);
@@ -347,11 +353,14 @@
               renderMapDetail(mapState.data);
             }
           } else {
+            const runObj = findRunByKey(runKey);
+            if (!runObj) {
+              throw new Error("unknown run for map change diff: " + runKey);
+            }
             openMapDetailDiffs.add(toggleKey);
             if (mapState && mapState.status === "ok") {
               renderMapDetail(mapState.data);
             }
-            const runObj = findRunByKey(runKey) || { key: runKey, id: runId };
             loadRunDiff(runObj).catch(err => {
               runDiffs.set(runKey, { error: "Failed to load diff: " + (err && err.message ? err.message : String(err)) });
               if (mapState && mapState.status === "ok") {
@@ -363,14 +372,20 @@
         }
         const openReviewBtn = e.target.closest("[data-map-change-open-review-key]");
         if (openReviewBtn) {
-          const runKey = openReviewBtn.dataset.mapChangeOpenReviewKey || "";
+          const runKey = openReviewBtn.dataset.mapChangeOpenReviewKey;
+          if (!runKey) {
+            throw new Error("map change review button is missing data-map-change-open-review-key");
+          }
           const group = openReviewBtn.dataset.mapChangeOpenReviewGroup || "";
           openRunInReview(runKey, group);
           return;
         }
         const openLogBtn = e.target.closest("[data-map-change-open-log-id]");
         if (openLogBtn) {
-          const runId = openLogBtn.dataset.mapChangeOpenLogId || "";
+          const runId = openLogBtn.dataset.mapChangeOpenLogId;
+          if (!runId) {
+            throw new Error("map change log button is missing data-map-change-open-log-id");
+          }
           const runKey = openLogBtn.dataset.mapChangeOpenLogKey || runId;
           const group = openLogBtn.dataset.mapChangeOpenLogGroup || "";
           openRunLog(runId, runKey, group);

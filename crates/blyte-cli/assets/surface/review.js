@@ -638,7 +638,7 @@
         if (restored) {
           restored.focus();
           if (activeSelStart !== null) {
-            try { restored.setSelectionRange(activeSelStart, activeSelStart); } catch (_) {}
+            restored.setSelectionRange(activeSelStart, activeSelStart);
           }
         }
       }
@@ -1132,9 +1132,7 @@
         if (restored) {
           restored.focus();
           if (activeSelStart !== null) {
-            try {
-              restored.setSelectionRange(activeSelStart, activeSelEnd !== null ? activeSelEnd : activeSelStart);
-            } catch (_) {}
+            restored.setSelectionRange(activeSelStart, activeSelEnd !== null ? activeSelEnd : activeSelStart);
           }
         }
       }

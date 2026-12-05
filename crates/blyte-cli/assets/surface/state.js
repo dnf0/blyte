@@ -470,11 +470,16 @@
     let surfaceToken = null;
     let openCodeRefused = false;
 
+    function requireSessionStorage(op) {
+      if (!window.sessionStorage) {
+        throw new Error("window.sessionStorage is unavailable for " + op);
+      }
+      return window.sessionStorage;
+    }
+
     function storeSurfaceToken(token) {
       if (typeof window === "undefined") return;
-      try {
-        window.sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
-      } catch (_) {}
+      requireSessionStorage("storeSurfaceToken").setItem(TOKEN_STORAGE_KEY, token);
     }
 
     function consumeHashParam(name) {
@@ -511,10 +516,8 @@
         storeSurfaceToken(token);
       }
       if (!token) {
-        try {
-          const stored = window.sessionStorage.getItem(TOKEN_STORAGE_KEY);
-          if (stored) token = stored;
-        } catch (_) {}
+        const stored = requireSessionStorage("readSurfaceToken").getItem(TOKEN_STORAGE_KEY);
+        if (stored) token = stored;
       }
       return token;
     }
@@ -558,9 +561,7 @@
     function clearSurfaceToken() {
       surfaceToken = null;
       if (typeof window !== "undefined") {
-        try {
-          window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-        } catch (_) {}
+        requireSessionStorage("clearSurfaceToken").removeItem(TOKEN_STORAGE_KEY);
       }
       updateMissingTokenUI();
     }
@@ -2365,14 +2366,31 @@
     }
 
     async function refreshSessionState() {
+      let res;
       try {
-        const res = await fetchWithRetry("/api/session");
-        if (!res.ok) return;
-        const data = await res.json();
-        if (!validateSession(data, "/api/session")) {
-          applySessionState(data, true);
-        }
-      } catch (_) {}
+        res = await fetchWithRetry("/api/session");
+      } catch (err) {
+        appendConversationError("Failed to fetch /api/session: " + (err && err.message ? err.message : String(err)));
+        return;
+      }
+      if (res.status === 403 || pollingStopped) return;
+      if (!res.ok) {
+        appendConversationError(await parseErrorPayload(res, "/api/session"));
+        return;
+      }
+      let data;
+      try {
+        data = await res.json();
+      } catch (err) {
+        appendConversationError("/api/session returned invalid JSON: " + (err && err.message ? err.message : String(err)));
+        return;
+      }
+      const err = validateSession(data, "/api/session");
+      if (err) {
+        appendConversationError(err);
+        return;
+      }
+      applySessionState(data, true);
     }
 
     function escapeAttrSelector(val) {

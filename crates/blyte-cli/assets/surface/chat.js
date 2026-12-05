@@ -175,9 +175,7 @@
       if (!node || !container) return false;
       if (node === container) return true;
       if (typeof container.contains === "function") {
-        try {
-          if (container.contains(node)) return true;
-        } catch (_) {}
+        if (container.contains(node)) return true;
       }
       let cur = node.parentNode || node.parentElement || null;
       while (cur) {
@@ -449,16 +447,14 @@
       ) {
         return;
       }
-      try {
-        const result = navigator.clipboard.writeText(text);
-        if (result && typeof result.then === "function") {
-          result.then(() => {
-            showCopyIndicator();
-          }).catch(() => {});
-        } else {
+      const result = navigator.clipboard.writeText(text);
+      if (result && typeof result.then === "function") {
+        result.then(() => {
           showCopyIndicator();
-        }
-      } catch (_) {}
+        }).catch(() => {});
+      } else {
+        showCopyIndicator();
+      }
     }
 
     let contextPopoverOpen = false;
@@ -2190,19 +2186,36 @@
 
     async function fetchSessionEventsOnce() {
       if (pollingStopped || typeof fetch !== "function") return;
+      const url = "/api/session/events?after=" + encodeURIComponent(String(lastSeqSeen)) + "&wait_ms=0";
+      let res;
       try {
-        const url = "/api/session/events?after=" + encodeURIComponent(String(lastSeqSeen)) + "&wait_ms=0";
-        const res = await fetchWithRetry(url);
-        if (!res || res.status === 403 || pollingStopped || !res.ok) return;
-        const data = await res.json();
-        if (!validateEvents(data)) {
-          applyLogEntries(data.entries, { isReplay: false });
-          if (data.last_seq > lastSeqSeen) {
-            lastSeqSeen = data.last_seq;
-          }
-          initialEventsLoaded = true;
-        }
-      } catch (_) {}
+        res = await fetchWithRetry(url);
+      } catch (err) {
+        appendConversationError("Failed to fetch /api/session/events: " + (err && err.message ? err.message : String(err)));
+        return;
+      }
+      if (!res || res.status === 403 || pollingStopped) return;
+      if (!res.ok) {
+        appendConversationError(await parseErrorPayload(res, "/api/session/events"));
+        return;
+      }
+      let data;
+      try {
+        data = await res.json();
+      } catch (err) {
+        appendConversationError("/api/session/events returned invalid JSON: " + (err && err.message ? err.message : String(err)));
+        return;
+      }
+      const validationErr = validateEvents(data);
+      if (validationErr) {
+        appendConversationError(validationErr);
+        return;
+      }
+      applyLogEntries(data.entries, { isReplay: false });
+      if (data.last_seq > lastSeqSeen) {
+        lastSeqSeen = data.last_seq;
+      }
+      initialEventsLoaded = true;
     }
 
     async function refreshAfterTurnEnd() {
@@ -2254,9 +2267,7 @@
         const es = sessionStreamSource;
         sessionStreamSource = null;
         if (typeof es.close === "function") {
-          try {
-            es.close();
-          } catch (_) {}
+          es.close();
         }
       }
     }
@@ -2308,9 +2319,7 @@
         if (sessionStreamSource !== es) return;
         sessionStreamSource = null;
         if (typeof es.close === "function") {
-          try {
-            es.close();
-          } catch (_) {}
+          es.close();
         }
         if (pollingStopped) return;
         const delay = STREAM_RECONNECT_DELAYS_MS[
@@ -3135,9 +3144,7 @@
       input.value = value.slice(0, start) + snippet + value.slice(end);
       const nextPos = start + snippet.length;
       if (typeof input.setSelectionRange === "function") {
-        try {
-          input.setSelectionRange(nextPos, nextPos);
-        } catch (_) {}
+        input.setSelectionRange(nextPos, nextPos);
       }
     }
 
@@ -3241,9 +3248,7 @@
 
     function setComposerSelection(input, pos) {
       if (typeof input.setSelectionRange === "function") {
-        try {
-          input.setSelectionRange(pos, pos);
-        } catch (_) {}
+        input.setSelectionRange(pos, pos);
       } else {
         input.selectionStart = pos;
         input.selectionEnd = pos;
