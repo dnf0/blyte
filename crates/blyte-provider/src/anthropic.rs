@@ -516,7 +516,15 @@ impl AnthropicStreamState {
                 }
             }
             Some("content_block_start") => {
-                let index = v.get("index").and_then(Value::as_u64).map(|n| n as usize);
+                let idx = v
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| {
+                        ProviderError::Parse(
+                            "Anthropic content_block_start missing index field".to_string(),
+                        )
+                    })?;
                 if let Some(block) = v.get("content_block") {
                     match block.get("type").and_then(Value::as_str) {
                         Some("text") => {
@@ -528,18 +536,27 @@ impl AnthropicStreamState {
                             }
                         }
                         Some("tool_use") => {
-                            let idx = index.unwrap_or_else(|| {
-                                self.pending_tools.keys().next_back().map_or(0, |k| k + 1)
-                            });
                             let id = block
                                 .get("id")
                                 .and_then(Value::as_str)
-                                .unwrap_or_default()
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| {
+                                    ProviderError::Parse(
+                                        "Anthropic content_block_start tool_use missing id field"
+                                            .to_string(),
+                                    )
+                                })?
                                 .to_string();
                             let name = block
                                 .get("name")
                                 .and_then(Value::as_str)
-                                .unwrap_or_default()
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| {
+                                    ProviderError::Parse(
+                                        "Anthropic content_block_start tool_use missing name field"
+                                            .to_string(),
+                                    )
+                                })?
                                 .to_string();
                             let initial_input = block.get("input").cloned();
                             self.pending_tools.insert(
@@ -678,6 +695,30 @@ fn anthropic_error_status(v: &Value) -> u16 {
         Some("overloaded_error") => 503,
         _ => 500,
     }
+}
+
+fn error_body_read_error(
+    status: u16,
+    e: std::io::Error,
+    req_timeout: Option<Duration>,
+    started: Instant,
+) -> ProviderError {
+    let msg = e.to_string();
+    let is_timeout = matches!(
+        e.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) || msg.to_ascii_lowercase().contains("timed out")
+        || req_timeout.is_some_and(|t| started.elapsed() >= t);
+    let err = if is_timeout {
+        ProviderError::Transport(format!(
+            "timed out reading HTTP {status} error response body: {msg}"
+        ))
+    } else {
+        ProviderError::Transport(format!(
+            "failed to read HTTP {status} error response body: {msg}"
+        ))
+    };
+    crate::with_request_timeout_message(err, req_timeout, started)
 }
 
 fn stream_io_error(
@@ -851,10 +892,12 @@ impl Provider for Anthropic {
                     parse_anthropic_sse_reader(reader, on_text, deadline, req.timeout, started, cap)
                 }
             }
-            Err(ureq::Error::Status(status, r)) => Err(ProviderError::Api {
-                status,
-                body: r.into_string().unwrap_or_default(),
-            }),
+            Err(ureq::Error::Status(status, r)) => {
+                let body = r
+                    .into_string()
+                    .map_err(|e| error_body_read_error(status, e, req.timeout, started))?;
+                Err(ProviderError::Api { status, body })
+            }
             Err(e) => Err(crate::with_request_timeout_message(
                 ProviderError::Transport(e.to_string()),
                 req.timeout,

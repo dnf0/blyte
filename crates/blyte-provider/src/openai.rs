@@ -659,21 +659,15 @@ impl OpenAiStreamState {
 
                 if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                     for tc in calls {
-                        let has_id = tc
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| !s.is_empty());
-                        let idx = tc
+                        let Some(idx) = tc
                             .get("index")
                             .and_then(Value::as_u64)
-                            .map(|n| n as usize)
-                            .unwrap_or_else(|| {
-                                if has_id {
-                                    self.pending_tools.keys().next_back().map_or(0, |k| k + 1)
-                                } else {
-                                    self.pending_tools.keys().next_back().copied().unwrap_or(0)
-                                }
-                            });
+                            .and_then(|n| usize::try_from(n).ok())
+                        else {
+                            return Err(ProviderError::Parse(
+                                "OpenAI SSE tool_calls delta missing index field".to_string(),
+                            ));
+                        };
                         let entry = self.pending_tools.entry(idx).or_default();
                         if let Some(id) = tc
                             .get("id")
@@ -770,6 +764,30 @@ impl OpenAiStreamState {
             finish_reason: self.finish_reason,
         })
     }
+}
+
+fn error_body_read_error(
+    status: u16,
+    e: std::io::Error,
+    req_timeout: Option<Duration>,
+    started: Instant,
+) -> ProviderError {
+    let msg = e.to_string();
+    let is_timeout = matches!(
+        e.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) || msg.to_ascii_lowercase().contains("timed out")
+        || req_timeout.is_some_and(|t| started.elapsed() >= t);
+    let err = if is_timeout {
+        ProviderError::Transport(format!(
+            "timed out reading HTTP {status} error response body: {msg}"
+        ))
+    } else {
+        ProviderError::Transport(format!(
+            "failed to read HTTP {status} error response body: {msg}"
+        ))
+    };
+    crate::with_request_timeout_message(err, req_timeout, started)
 }
 
 fn stream_io_error(
@@ -962,10 +980,12 @@ impl Provider for OpenAi {
                     parse_openai_sse_reader(reader, on_text, deadline, req.timeout, started, cap)
                 }
             }
-            Err(ureq::Error::Status(status, r)) => Err(ProviderError::Api {
-                status,
-                body: r.into_string().unwrap_or_default(),
-            }),
+            Err(ureq::Error::Status(status, r)) => {
+                let body = r
+                    .into_string()
+                    .map_err(|e| error_body_read_error(status, e, req.timeout, started))?;
+                Err(ProviderError::Api { status, body })
+            }
             Err(e) => Err(crate::with_request_timeout_message(
                 ProviderError::Transport(e.to_string()),
                 req.timeout,

@@ -730,3 +730,163 @@ fn streaming_accepts_json_response_when_server_replies_application_json() {
     assert_eq!(oai_resp.usage.input, 20);
     assert_eq!(oai_resp.usage.output, 5);
 }
+
+fn spawn_raw_response_server(raw_response: &'static [u8]) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = read_http_request(&mut stream);
+            let _ = stream.write_all(raw_response);
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    });
+
+    format!("http://{addr}")
+}
+
+#[test]
+fn anthropic_streaming_rejects_tool_use_missing_index_id_or_name() {
+    let missing_index_sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read_file\",\"input\":{}}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    )
+    .to_string();
+    let (url, _rx) = spawn_sse_server(missing_index_sse);
+    let err = Anthropic::new("sk-ant-test")
+        .with_api_root(url)
+        .complete_streaming(&sample_request(), &mut |_| {})
+        .unwrap_err();
+    match err {
+        ProviderError::Parse(msg) => assert!(
+            msg.contains("index"),
+            "expected missing index parse error, got: {msg}"
+        ),
+        other => panic!("expected ProviderError::Parse, got {other:?}"),
+    }
+
+    let missing_id_sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"name\":\"read_file\",\"input\":{}}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    )
+    .to_string();
+    let (url, _rx) = spawn_sse_server(missing_id_sse);
+    let err = Anthropic::new("sk-ant-test")
+        .with_api_root(url)
+        .complete_streaming(&sample_request(), &mut |_| {})
+        .unwrap_err();
+    match err {
+        ProviderError::Parse(msg) => assert!(
+            msg.contains("id"),
+            "expected missing id parse error, got: {msg}"
+        ),
+        other => panic!("expected ProviderError::Parse, got {other:?}"),
+    }
+
+    let missing_name_sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_3\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"input\":{}}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    )
+    .to_string();
+    let (url, _rx) = spawn_sse_server(missing_name_sse);
+    let err = Anthropic::new("sk-ant-test")
+        .with_api_root(url)
+        .complete_streaming(&sample_request(), &mut |_| {})
+        .unwrap_err();
+    match err {
+        ProviderError::Parse(msg) => assert!(
+            msg.contains("name"),
+            "expected missing name parse error, got: {msg}"
+        ),
+        other => panic!("expected ProviderError::Parse, got {other:?}"),
+    }
+}
+
+#[test]
+fn openai_streaming_rejects_tool_calls_delta_missing_index() {
+    let missing_index_first_sse = concat!(
+        "data: {\"id\":\"chatcmpl-ni1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    let (url, _rx) = spawn_sse_server(missing_index_first_sse);
+    let err = OpenAi::new("sk-test")
+        .with_base_url(url)
+        .complete_streaming(&sample_request(), &mut |_| {})
+        .unwrap_err();
+    match err {
+        ProviderError::Parse(msg) => assert!(
+            msg.contains("index"),
+            "expected missing index parse error, got: {msg}"
+        ),
+        other => panic!("expected ProviderError::Parse, got {other:?}"),
+    }
+
+    let missing_index_after_pending_sse = concat!(
+        "data: {\"id\":\"chatcmpl-ni2\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"chatcmpl-ni2\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"id\":\"call_2\",\"type\":\"function\",\"function\":{\"name\":\"pwd\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    let (url, _rx) = spawn_sse_server(missing_index_after_pending_sse);
+    let err = OpenAi::new("sk-test")
+        .with_base_url(url)
+        .complete_streaming(&sample_request(), &mut |_| {})
+        .unwrap_err();
+    match err {
+        ProviderError::Parse(msg) => assert!(
+            msg.contains("index"),
+            "expected missing index parse error, got: {msg}"
+        ),
+        other => panic!("expected ProviderError::Parse, got {other:?}"),
+    }
+}
+
+#[test]
+fn streaming_surfaces_unreadable_http_error_response_body() {
+    let bad_chunked_error = b"HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nZZZZ\r\n";
+
+    let ant_url = spawn_raw_response_server(bad_chunked_error);
+    let ant_err = Anthropic::new("sk-ant-test")
+        .with_api_root(ant_url)
+        .complete_streaming(&sample_request(), &mut |_| {})
+        .unwrap_err();
+    match ant_err {
+        ProviderError::Transport(msg) => {
+            assert!(
+                msg.contains("502") && msg.contains("error response body"),
+                "expected unreadable HTTP 502 error response body message, got: {msg}"
+            );
+        }
+        other => panic!("expected ProviderError::Transport, got {other:?}"),
+    }
+
+    let oai_url = spawn_raw_response_server(bad_chunked_error);
+    let oai_err = OpenAi::new("sk-test")
+        .with_base_url(oai_url)
+        .complete_streaming(&sample_request(), &mut |_| {})
+        .unwrap_err();
+    match oai_err {
+        ProviderError::Transport(msg) => {
+            assert!(
+                msg.contains("502") && msg.contains("error response body"),
+                "expected unreadable HTTP 502 error response body message, got: {msg}"
+            );
+        }
+        other => panic!("expected ProviderError::Transport, got {other:?}"),
+    }
+}
