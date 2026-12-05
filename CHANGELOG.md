@@ -1,3 +1,9 @@
+## v0.99.0 (2026-12-05)
+
+### Feat
+
+- **surface,agent**: add UX-3/4 web UI controls and live SSE assistant text streaming backend (#567)
+
 ## v0.98.0 (2026-12-05)
 
 ### Feat
