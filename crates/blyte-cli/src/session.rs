@@ -958,6 +958,7 @@ pub struct SessionInfo {
     pub queued: usize,
     pub last_seq: u64,
     pub state: SurfaceState,
+    pub web_enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -1147,6 +1148,7 @@ pub struct AgentRunner {
     approver: Arc<dyn blyte_agent::approval::Approver>,
     conversation_store: Option<crate::conversation_store::ConversationStore>,
     mcp: Option<Arc<crate::mcp::McpManager>>,
+    web_enabled: Arc<std::sync::atomic::AtomicBool>,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     run_cache: Arc<blyte_agent::run::RunSessionCache>,
 }
@@ -1178,6 +1180,7 @@ impl AgentRunner {
             approver,
             conversation_store,
             mcp: None,
+            web_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             cancel: None,
             run_cache: Arc::new(blyte_agent::run::RunSessionCache::new()),
         })
@@ -1192,6 +1195,10 @@ impl AgentRunner {
 
     pub fn set_mcp_manager(&mut self, mcp: Arc<crate::mcp::McpManager>) {
         self.mcp = Some(mcp);
+    }
+
+    pub fn set_web_enabled_flag(&mut self, web_enabled: Arc<std::sync::atomic::AtomicBool>) {
+        self.web_enabled = web_enabled;
     }
 
     pub fn new(
@@ -1327,6 +1334,19 @@ impl PromptRunner for AgentRunner {
             blyte_agent::tools::set_mcp_tools(Some(mcp.tool_access(Some(self.approver.clone()))));
             McpToolsGuard { prev }
         });
+        let _web_guard = {
+            let prev = blyte_agent::tools::web_tools_override();
+            let is_peer_turn = blyte_agent::tools::blyte_started_by().is_some();
+            if !is_peer_turn && self.web_enabled.load(std::sync::atomic::Ordering::Relaxed) {
+                let web_tools: Arc<dyn blyte_agent::tools::WebToolAccess> = Arc::new(
+                    crate::web_tools::SurfaceWebTools::new(Arc::clone(&self.web_enabled)),
+                );
+                blyte_agent::tools::set_web_tools(Some(web_tools));
+            } else {
+                blyte_agent::tools::set_web_tools(None);
+            }
+            WebToolsGuard { prev }
+        };
         let _run_cache_guard =
             blyte_agent::run::RunSessionCache::install(Arc::clone(&self.run_cache));
         let run_result = crate::task_runner::run_task_with_approver_and_cancel(
@@ -2113,6 +2133,7 @@ struct Shared {
     activity_hook: Mutex<Option<ActivityHook>>,
     hook_run_lock: Mutex<()>,
     models_cache: Mutex<Option<CachedModelsDiscovery>>,
+    web_enabled: Mutex<Arc<std::sync::atomic::AtomicBool>>,
     log_cv: Condvar,
     work_cv: Condvar,
     approval_cv: Condvar,
@@ -2166,6 +2187,7 @@ impl Shared {
             activity_hook: Mutex::new(None),
             hook_run_lock: Mutex::new(()),
             models_cache: Mutex::new(None),
+            web_enabled: Mutex::new(Arc::new(std::sync::atomic::AtomicBool::new(true))),
             log_cv: Condvar::new(),
             work_cv: Condvar::new(),
             approval_cv: Condvar::new(),
@@ -2288,6 +2310,7 @@ impl Shared {
             activity_hook: Mutex::new(None),
             hook_run_lock: Mutex::new(()),
             models_cache: Mutex::new(None),
+            web_enabled: Mutex::new(Arc::new(std::sync::atomic::AtomicBool::new(true))),
             log_cv: Condvar::new(),
             work_cv: Condvar::new(),
             approval_cv: Condvar::new(),
@@ -3091,7 +3114,48 @@ impl Session {
             queued: state.queue.len(),
             last_seq: state.last_seq,
             state: state.surface_state,
+            web_enabled: self.web_enabled(),
         }
+    }
+
+    pub fn web_enabled(&self) -> bool {
+        let flag = self
+            .guard
+            .shared
+            .web_enabled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        flag.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_web_enabled(&self, enabled: bool) {
+        let flag = self
+            .guard
+            .shared
+            .web_enabled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        flag.store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn replace_web_enabled_flag(&self, new_flag: Arc<std::sync::atomic::AtomicBool>) {
+        let mut flag = self
+            .guard
+            .shared
+            .web_enabled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *flag = new_flag;
+    }
+
+    pub fn web_enabled_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        let flag = self
+            .guard
+            .shared
+            .web_enabled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&flag)
     }
 
     pub fn set_model(&self, model: &str) -> Result<(), String> {
@@ -3245,6 +3309,16 @@ struct McpToolsGuard {
 impl Drop for McpToolsGuard {
     fn drop(&mut self) {
         blyte_agent::tools::restore_mcp_tools_override(self.prev.take());
+    }
+}
+
+struct WebToolsGuard {
+    prev: Option<Option<Arc<dyn blyte_agent::tools::WebToolAccess>>>,
+}
+
+impl Drop for WebToolsGuard {
+    fn drop(&mut self) {
+        blyte_agent::tools::restore_web_tools_override(self.prev.take());
     }
 }
 

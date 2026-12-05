@@ -120,7 +120,11 @@ impl CustomAuthCheckConfig {
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, serde::Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SurfaceConfig {
     #[serde(default)]
@@ -129,6 +133,19 @@ pub struct SurfaceConfig {
     pub land_check: Option<String>,
     #[serde(default)]
     pub auth_checks: Vec<CustomAuthCheckConfig>,
+    #[serde(default = "default_true")]
+    pub web: bool,
+}
+
+impl Default for SurfaceConfig {
+    fn default() -> Self {
+        Self {
+            publish: PublishApproval::default(),
+            land_check: None,
+            auth_checks: Vec::new(),
+            web: true,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, serde::Deserialize)]

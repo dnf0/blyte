@@ -373,6 +373,7 @@ fn session_info_shape() {
         "version",
         "boot_id",
         "stale",
+        "web_enabled",
     ]
     .into_iter()
     .collect();
@@ -6879,6 +6880,91 @@ fn api_session_context_exposes_cache_hit_and_ttft_and_resets_on_clear() {
     assert_eq!(c3["session_input_tokens"], 0);
     assert_eq!(c3["session_cached_tokens"], 0);
     assert!(c3["last_ttft_ms"].is_null());
-    assert!(c3["avg_ttft_ms"].is_null());
+    assert_eq!(c3["avg_ttft_ms"], serde_json::Value::Null);
     assert_eq!(c3["ttft_samples"], 0);
+}
+
+#[test]
+fn surface_web_endpoint_requires_auth_toggles_state_and_reflects_in_session_and_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    init_repo_with_commit(dir.path());
+    let (surface, _calls) = make_surface(dir.path().to_path_buf(), vec![]);
+    let t = now_secs();
+
+    let unauth = route(
+        &surface,
+        &post_json_headers(
+            "/api/surface/web",
+            &serde_json::json!({ "enabled": false }),
+            vec![],
+        ),
+        t,
+    );
+    assert_eq!(unauth.status, 403);
+
+    let wrong_tok = route(
+        &surface,
+        &post_json_headers(
+            "/api/surface/web",
+            &serde_json::json!({ "enabled": false }),
+            vec![(TOKEN_HEADER, "wrong-token")],
+        ),
+        t,
+    );
+    assert_eq!(wrong_tok.status, 403);
+
+    let s0 = route(&surface, &get(&surface, "/api/session", vec![]), t);
+    assert_eq!(s0.status, 200);
+    assert_eq!(parse_json(&s0)["web_enabled"], true);
+
+    let m0 = route(&surface, &get(&surface, "/api/mcp/servers", vec![]), t);
+    assert_eq!(m0.status, 200);
+    assert_eq!(parse_json(&m0)["web_enabled"], true);
+
+    let bad = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/surface/web",
+            &serde_json::json!({ "enabled": "yes" }),
+        ),
+        t,
+    );
+    assert_eq!(bad.status, 400);
+
+    let disable = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/surface/web",
+            &serde_json::json!({ "enabled": false }),
+        ),
+        t,
+    );
+    assert_eq!(disable.status, 200);
+    assert_eq!(parse_json(&disable)["web_enabled"], false);
+
+    let s1 = route(&surface, &get(&surface, "/api/session", vec![]), t);
+    assert_eq!(s1.status, 200);
+    assert_eq!(parse_json(&s1)["web_enabled"], false);
+
+    let m1 = route(&surface, &get(&surface, "/api/mcp/servers", vec![]), t);
+    assert_eq!(m1.status, 200);
+    assert_eq!(parse_json(&m1)["web_enabled"], false);
+
+    let enable = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/surface/web",
+            &serde_json::json!({ "enabled": true }),
+        ),
+        t,
+    );
+    assert_eq!(enable.status, 200);
+    assert_eq!(parse_json(&enable)["web_enabled"], true);
+
+    let s2 = route(&surface, &get(&surface, "/api/session", vec![]), t);
+    assert_eq!(s2.status, 200);
+    assert_eq!(parse_json(&s2)["web_enabled"], true);
 }

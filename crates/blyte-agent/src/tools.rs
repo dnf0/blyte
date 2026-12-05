@@ -43,6 +43,30 @@ pub trait McpToolAccess: Send + Sync {
     }
 }
 
+/// Built-in web tool backend (`web_fetch` and `web_search`), exposed only in
+/// [`ToolMode::Conversation`] when enabled on the surface.
+pub trait WebToolAccess: Send + Sync {
+    fn tool_specs(&self) -> Vec<ToolSpec>;
+    fn execute(&self, name: &str, args: &Value, root: &Path) -> Option<ToolOutcome>;
+    fn is_parallel_safe(&self, _name: &str) -> bool {
+        true
+    }
+}
+
+/// Execution mode determining which optional tool surfaces may be exposed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolMode {
+    Conversation,
+    Implementer,
+    Research,
+}
+
+impl ToolMode {
+    pub fn allows_surface_tools(self) -> bool {
+        matches!(self, ToolMode::Conversation)
+    }
+}
+
 pub const PUBLISH_TITLE_MAX_CHARS: usize = 200;
 pub const PUBLISH_BODY_MAX_BYTES: usize = 20_000;
 
@@ -62,6 +86,8 @@ static LAND_TOOL: std::sync::RwLock<Option<Arc<dyn LandTool>>> = std::sync::RwLo
 static WRITE_SCOPE: std::sync::RwLock<Option<WriteScope>> = std::sync::RwLock::new(None);
 static GLOBAL_MCP_TOOLS: std::sync::RwLock<Option<Arc<dyn McpToolAccess>>> =
     std::sync::RwLock::new(None);
+static GLOBAL_WEB_TOOLS: std::sync::RwLock<Option<Arc<dyn WebToolAccess>>> =
+    std::sync::RwLock::new(None);
 pub type RequestIdMinter = Arc<dyn Fn() -> String + Send + Sync>;
 
 #[derive(Clone)]
@@ -78,6 +104,7 @@ thread_local! {
     static BLYTE_REQUEST: std::cell::RefCell<Option<ActiveRequestHandle>> = const { std::cell::RefCell::new(None) };
     static BLYTE_STARTED_BY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static MCP_TOOLS: std::cell::RefCell<Option<Option<Arc<dyn McpToolAccess>>>> = const { std::cell::RefCell::new(None) };
+    static WEB_TOOLS: std::cell::RefCell<Option<Option<Arc<dyn WebToolAccess>>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Absolute, canonical directories where `write` and `edit` may write without user approval.
@@ -486,6 +513,44 @@ pub fn mcp_tools() -> Result<Option<Arc<dyn McpToolAccess>>, String> {
         return Ok(local);
     }
     global_mcp_tools()
+}
+
+pub fn set_global_web_tools(tools: Option<Arc<dyn WebToolAccess>>) {
+    match GLOBAL_WEB_TOOLS.write() {
+        Ok(mut lock) => *lock = tools,
+        Err(poisoned) => *poisoned.into_inner() = tools,
+    }
+}
+
+fn read_global_web_tools(
+    lock: &std::sync::RwLock<Option<Arc<dyn WebToolAccess>>>,
+) -> Result<Option<Arc<dyn WebToolAccess>>, String> {
+    lock.read()
+        .map(|r| r.clone())
+        .map_err(|e| format!("global web tools lock is poisoned: {e}"))
+}
+
+pub fn global_web_tools() -> Result<Option<Arc<dyn WebToolAccess>>, String> {
+    read_global_web_tools(&GLOBAL_WEB_TOOLS)
+}
+
+pub fn set_web_tools(tools: Option<Arc<dyn WebToolAccess>>) {
+    WEB_TOOLS.with(|cell| *cell.borrow_mut() = Some(tools));
+}
+
+pub fn web_tools_override() -> Option<Option<Arc<dyn WebToolAccess>>> {
+    WEB_TOOLS.with(|cell| cell.borrow().clone())
+}
+
+pub fn restore_web_tools_override(prev: Option<Option<Arc<dyn WebToolAccess>>>) {
+    WEB_TOOLS.with(|cell| *cell.borrow_mut() = prev);
+}
+
+pub fn web_tools() -> Result<Option<Arc<dyn WebToolAccess>>, String> {
+    if let Some(local) = WEB_TOOLS.with(|cell| cell.borrow().clone()) {
+        return Ok(local);
+    }
+    global_web_tools()
 }
 
 pub fn set_write_scope(scope: Option<WriteScope>) {
@@ -1237,6 +1302,15 @@ pub fn specs() -> Vec<ToolSpec> {
 }
 
 pub fn specs_for_mode(include_mcp: bool) -> Result<Vec<ToolSpec>, String> {
+    let mode = if include_mcp {
+        ToolMode::Conversation
+    } else {
+        ToolMode::Implementer
+    };
+    specs_for_tool_mode(mode)
+}
+
+pub fn specs_for_tool_mode(mode: ToolMode) -> Result<Vec<ToolSpec>, String> {
     let mut tools = vec![
         ToolSpec {
             name: "read".into(),
@@ -1428,10 +1502,19 @@ pub fn specs_for_mode(include_mcp: bool) -> Result<Vec<ToolSpec>, String> {
             }),
         });
     }
-    if include_mcp {
+    if mode.allows_surface_tools() {
+        let mut seen: std::collections::HashSet<String> =
+            tools.iter().map(|t| t.name.clone()).collect();
+        if blyte_started_by().is_none() {
+            if let Some(web) = web_tools()? {
+                for spec in web.tool_specs() {
+                    if seen.insert(spec.name.clone()) {
+                        tools.push(spec);
+                    }
+                }
+            }
+        }
         if let Some(mcp) = mcp_tools()? {
-            let mut seen: std::collections::HashSet<String> =
-                tools.iter().map(|t| t.name.clone()).collect();
             for spec in mcp.tool_specs() {
                 if seen.insert(spec.name.clone()) {
                     tools.push(spec);
@@ -1514,12 +1597,42 @@ pub(crate) fn is_parallel_safe_tool(name: &str, allow_mcp: bool) -> bool {
         "read" | "grep" | "glob" => true,
         "bash" | "write" | "edit" | "blyte" | "publish" | "land" | "tell" | "surfaces"
         | "dispatch" => false,
-        _ if allow_mcp => mcp_tools()
-            .ok()
-            .flatten()
-            .is_some_and(|mcp| mcp.is_parallel_safe(name)),
+        _ if allow_mcp => {
+            if blyte_started_by().is_none()
+                && web_tools()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|web| web.is_parallel_safe(name))
+            {
+                return true;
+            }
+            mcp_tools()
+                .ok()
+                .flatten()
+                .is_some_and(|mcp| mcp.is_parallel_safe(name))
+        }
         _ => false,
     }
+}
+
+pub fn execute_with_timeout_for_tool_mode(
+    root: &Path,
+    shell: &dyn Shell,
+    fs: &dyn Fs,
+    name: &str,
+    args: &Value,
+    timeout: Duration,
+    mode: ToolMode,
+) -> ToolOutcome {
+    execute_with_timeout_for_mode(
+        root,
+        shell,
+        fs,
+        name,
+        args,
+        timeout,
+        mode.allows_surface_tools(),
+    )
 }
 
 pub fn execute_with_timeout_for_mode(
@@ -2353,6 +2466,21 @@ fn execute_unbounded(
         }
         other => {
             if allow_mcp {
+                if blyte_started_by().is_none() {
+                    match web_tools() {
+                        Ok(Some(web)) => {
+                            if let Some(outcome) = web.execute(other, args, root) {
+                                return outcome;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => return ToolOutcome::err(err),
+                    }
+                } else if matches!(other, "web_fetch" | "web_search") {
+                    return ToolOutcome::err(
+                        "web tools are disabled during inter-surface peer turns",
+                    );
+                }
                 match mcp_tools() {
                     Ok(Some(mcp)) => {
                         if let Some(outcome) = mcp.execute(other, args, root) {
@@ -2965,6 +3093,138 @@ mod tests {
             outcome.content
         );
         assert_eq!(outcome.content, "profile:U77");
+    }
+
+    #[test]
+    fn web_tools_only_exposed_in_conversation_mode_and_not_during_peer_turns() {
+        struct StubShell;
+        impl Shell for StubShell {
+            fn exec(
+                &self,
+                _command: &str,
+                _cwd: &Path,
+                _timeout: Duration,
+            ) -> Result<crate::shell::Output, String> {
+                Ok(crate::shell::Output {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+
+            fn describe(&self) -> String {
+                "stub".to_string()
+            }
+        }
+
+        struct StubWebAccess;
+        impl WebToolAccess for StubWebAccess {
+            fn tool_specs(&self) -> Vec<ToolSpec> {
+                vec![
+                    ToolSpec {
+                        name: "web_fetch".to_string(),
+                        description: "Fetch a URL".to_string(),
+                        parameters: serde_json::json!({"type": "object"}),
+                    },
+                    ToolSpec {
+                        name: "web_search".to_string(),
+                        description: "Search the web".to_string(),
+                        parameters: serde_json::json!({"type": "object"}),
+                    },
+                ]
+            }
+
+            fn execute(&self, name: &str, args: &Value, _root: &Path) -> Option<ToolOutcome> {
+                match name {
+                    "web_fetch" => Some(ToolOutcome::ok(format!(
+                        "fetched:{}",
+                        args["url"].as_str().unwrap_or("")
+                    ))),
+                    "web_search" => Some(ToolOutcome::ok(format!(
+                        "searched:{}",
+                        args["query"].as_str().unwrap_or("")
+                    ))),
+                    _ => None,
+                }
+            }
+        }
+
+        let prev_global = global_web_tools().unwrap();
+        let prev_local = web_tools_override();
+        let prev_started = blyte_started_by();
+        set_global_web_tools(None);
+        set_web_tools(Some(Arc::new(StubWebAccess)));
+        set_blyte_started_by(None);
+
+        let conv_names: Vec<String> = specs_for_tool_mode(ToolMode::Conversation)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(conv_names.iter().any(|n| n == "web_fetch"));
+        assert!(conv_names.iter().any(|n| n == "web_search"));
+
+        for mode in [ToolMode::Implementer, ToolMode::Research] {
+            let names: Vec<String> = specs_for_tool_mode(mode)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+            assert!(!names.iter().any(|n| n == "web_fetch"));
+            assert!(!names.iter().any(|n| n == "web_search"));
+        }
+
+        assert!(is_parallel_safe_tool("web_fetch", true));
+        assert!(!is_parallel_safe_tool("web_fetch", false));
+
+        let root = tempfile::tempdir().unwrap();
+        let conv_outcome = execute_with_timeout_for_tool_mode(
+            root.path(),
+            &StubShell,
+            &crate::fs::LocalFs,
+            "web_fetch",
+            &serde_json::json!({"url": "https://example.com"}),
+            Duration::from_secs(5),
+            ToolMode::Conversation,
+        );
+        assert!(!conv_outcome.is_error);
+        assert_eq!(conv_outcome.content, "fetched:https://example.com");
+
+        let impl_outcome = execute_with_timeout_for_tool_mode(
+            root.path(),
+            &StubShell,
+            &crate::fs::LocalFs,
+            "web_fetch",
+            &serde_json::json!({"url": "https://example.com"}),
+            Duration::from_secs(5),
+            ToolMode::Implementer,
+        );
+        assert!(impl_outcome.is_error);
+        assert!(impl_outcome.content.contains("unknown tool"));
+
+        set_blyte_started_by(Some("peer-surface".to_string()));
+        let peer_names: Vec<String> = specs_for_tool_mode(ToolMode::Conversation)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(!peer_names.iter().any(|n| n == "web_fetch"));
+        assert!(!peer_names.iter().any(|n| n == "web_search"));
+        let peer_outcome = execute_with_timeout_for_tool_mode(
+            root.path(),
+            &StubShell,
+            &crate::fs::LocalFs,
+            "web_fetch",
+            &serde_json::json!({"url": "https://example.com"}),
+            Duration::from_secs(5),
+            ToolMode::Conversation,
+        );
+        assert!(peer_outcome.is_error);
+        assert!(peer_outcome.content.contains("inter-surface"));
+
+        set_blyte_started_by(prev_started);
+        set_global_web_tools(prev_global);
+        restore_web_tools_override(prev_local);
     }
 
     #[test]

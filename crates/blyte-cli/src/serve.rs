@@ -989,6 +989,7 @@ fn session_response(surface: &Surface) -> Response {
             "queued": info.queued,
             "last_seq": info.last_seq,
             "state": info.state,
+            "web_enabled": info.web_enabled,
             "context": context_json(surface),
             "streaming_draft": streaming_draft,
         }),
@@ -2435,9 +2436,27 @@ fn handle_mcp_list_servers(surface: &Surface) -> Response {
         .map(|snap| mcp_server_to_api(surface, snap, &auth_store))
         .collect();
     match serde_json::to_value(&servers) {
-        Ok(val) => Response::json(200, &serde_json::json!({ "servers": val })),
+        Ok(val) => Response::json(
+            200,
+            &serde_json::json!({
+                "servers": val,
+                "web_enabled": surface.session.web_enabled(),
+            }),
+        ),
         Err(e) => json_error(500, format!("failed to serialize MCP servers: {e}")),
     }
+}
+
+fn handle_post_surface_web(surface: &Surface, req: &Request) -> Response {
+    let body: serde_json::Value = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(e) => return json_error(400, format!("invalid JSON body: {e}")),
+    };
+    let Some(enabled) = body.get("enabled").and_then(|v| v.as_bool()) else {
+        return json_error(400, "field enabled must be a boolean");
+    };
+    surface.session.set_web_enabled(enabled);
+    Response::json(200, &serde_json::json!({ "web_enabled": enabled }))
 }
 
 fn parse_oauth_patch_object(
@@ -3945,6 +3964,12 @@ fn route_inner(
             }
             handle_runs_changed(surface)
         }
+        "/api/surface/web" => {
+            if req.method != "POST" {
+                return method_not_allowed(req);
+            }
+            handle_post_surface_web(surface, req)
+        }
         "/api/mcp/servers" => match req.method.as_str() {
             "GET" => handle_mcp_list_servers(surface),
             "POST" => handle_mcp_add_server(surface, req),
@@ -5216,7 +5241,23 @@ where
             blyte_agent::tools::set_global_mcp_tools(self.prev.take());
         }
     }
+    struct GlobalWebToolsGuard {
+        prev: Option<Arc<dyn blyte_agent::tools::WebToolAccess>>,
+    }
+    impl Drop for GlobalWebToolsGuard {
+        fn drop(&mut self) {
+            blyte_agent::tools::set_global_web_tools(self.prev.take());
+        }
+    }
+    let initial_web_enabled = crate::config::load_with_fallback(&main_checkout)
+        .ok()
+        .flatten()
+        .map(|(cfg, _)| cfg.surface.web)
+        .unwrap_or(true);
+    let web_enabled_flag = Arc::new(std::sync::atomic::AtomicBool::new(initial_web_enabled));
+    let web_enabled_for_session = Arc::clone(&web_enabled_flag);
     let mut _global_mcp_guard: Option<GlobalMcpToolsGuard> = None;
+    let mut _global_web_guard: Option<GlobalWebToolsGuard> = None;
     let mut _private_tmp_guard: Option<PrivateTmpDirGuard> = None;
     let mcp_for_session = Arc::clone(&mcp);
     let session = match Session::try_start_with_log_and_resume_io(
@@ -5267,13 +5308,24 @@ where
                     mcp_for_session.tool_access(Some(approver_for_mcp)),
                 ));
                 _global_mcp_guard = Some(GlobalMcpToolsGuard { prev: prev_global });
+                let prev_global_web = blyte_agent::tools::global_web_tools()?;
+                blyte_agent::tools::set_global_web_tools(Some(Arc::new(
+                    crate::web_tools::SurfaceWebTools::new(Arc::clone(&web_enabled_for_session)),
+                )));
+                _global_web_guard = Some(GlobalWebToolsGuard {
+                    prev: prev_global_web,
+                });
                 runner.set_conversation_store(conversation_store);
                 runner.set_mcp_manager(Arc::clone(&mcp_for_session));
+                runner.set_web_enabled_flag(Arc::clone(&web_enabled_for_session));
                 Ok(Box::new(runner) as Box<dyn crate::session::PromptRunner>)
             }
         },
     ) {
-        Ok(s) => s,
+        Ok(s) => {
+            s.replace_web_enabled_flag(Arc::clone(&web_enabled_flag));
+            s
+        }
         Err(e) => {
             let _ = writeln!(err, "blyte: {e}");
             let _ = err.flush();
