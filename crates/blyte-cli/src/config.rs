@@ -85,6 +85,41 @@ pub enum PublishApproval {
     Ask,
 }
 
+/// Default check timeout in seconds when `timeout_secs` is omitted on a custom auth check.
+pub const DEFAULT_CUSTOM_AUTH_CHECK_TIMEOUT_SECS: u64 = 15;
+/// Minimum allowed check timeout in seconds for a custom auth check.
+pub const MIN_CUSTOM_AUTH_CHECK_TIMEOUT_SECS: u64 = 1;
+/// Maximum allowed check timeout in seconds for a custom auth check.
+pub const MAX_CUSTOM_AUTH_CHECK_TIMEOUT_SECS: u64 = 60;
+
+/// Configuration for a custom CLI authentication check shown in the surface health banner.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomAuthCheckConfig {
+    pub name: String,
+    pub check: String,
+    pub login: String,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+impl CustomAuthCheckConfig {
+    /// Returns the effective check timeout in seconds, defaulting to 15s and clamped to `1..=60`.
+    pub fn effective_timeout_secs(&self) -> u64 {
+        self.timeout_secs
+            .unwrap_or(DEFAULT_CUSTOM_AUTH_CHECK_TIMEOUT_SECS)
+            .clamp(
+                MIN_CUSTOM_AUTH_CHECK_TIMEOUT_SECS,
+                MAX_CUSTOM_AUTH_CHECK_TIMEOUT_SECS,
+            )
+    }
+
+    /// Returns the effective check timeout as a [`std::time::Duration`].
+    pub fn effective_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.effective_timeout_secs())
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SurfaceConfig {
@@ -92,6 +127,24 @@ pub struct SurfaceConfig {
     pub publish: PublishApproval,
     #[serde(default)]
     pub land_check: Option<String>,
+    #[serde(default)]
+    pub auth_checks: Vec<CustomAuthCheckConfig>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserAuthChecksSurfaceSection {
+    #[serde(default)]
+    auth_checks: Vec<CustomAuthCheckConfig>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserAuthChecksFile {
+    #[serde(default)]
+    auth_checks: Vec<CustomAuthCheckConfig>,
+    #[serde(default)]
+    surface: UserAuthChecksSurfaceSection,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, serde::Deserialize)]
@@ -146,7 +199,7 @@ pub fn load(root: &Path) -> Result<Option<RepoConfig>, String> {
         return Ok(None);
     }
     let content = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let config: RepoConfig =
+    let mut config: RepoConfig =
         toml::from_str(&content).map_err(|e| format!("{}: {e}", path.display()))?;
     for (name, value) in &config.dispatch.env {
         if name.starts_with("BLYTE_") {
@@ -179,7 +232,138 @@ pub fn load(root: &Path) -> Result<Option<RepoConfig>, String> {
             ));
         }
     }
+    validate_auth_checks(
+        &mut config.surface.auth_checks,
+        &path.display().to_string(),
+        "[[surface.auth_checks]]",
+    )?;
     Ok(Some(config))
+}
+
+fn validate_auth_checks(
+    checks: &mut [CustomAuthCheckConfig],
+    source: &str,
+    section: &str,
+) -> Result<(), String> {
+    for (idx, check) in checks.iter_mut().enumerate() {
+        let name = check.name.trim();
+        if name.is_empty() {
+            return Err(format!(
+                "{source}: {section}[{idx}] `name` must not be empty"
+            ));
+        }
+        if check.check.trim().is_empty() {
+            return Err(format!(
+                "{source}: {section} `{name}`: `check` must not be empty"
+            ));
+        }
+        if check.login.trim().is_empty() {
+            return Err(format!(
+                "{source}: {section} `{name}`: `login` must not be empty"
+            ));
+        }
+        if let Some(secs) = check.timeout_secs {
+            check.timeout_secs = Some(secs.clamp(
+                MIN_CUSTOM_AUTH_CHECK_TIMEOUT_SECS,
+                MAX_CUSTOM_AUTH_CHECK_TIMEOUT_SECS,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves the user-level `auth-checks.toml` path from explicit `XDG_CONFIG_HOME` / `HOME` values.
+pub fn user_auth_checks_path_from(
+    xdg: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(dir) = xdg.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join("blyte").join("auth-checks.toml"));
+    }
+    home.filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".config/blyte/auth-checks.toml"))
+}
+
+/// Returns the user-level custom auth checks file path (`$XDG_CONFIG_HOME/blyte/auth-checks.toml`
+/// or `~/.config/blyte/auth-checks.toml`).
+pub fn user_auth_checks_path() -> Option<PathBuf> {
+    user_auth_checks_path_from(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+/// Loads and validates custom auth checks from a user-level TOML file.
+/// Returns an empty list if `path` does not exist; returns an error on I/O, parse, or validation failures.
+pub fn load_user_auth_checks_from(path: &Path) -> Result<Vec<CustomAuthCheckConfig>, String> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let mut parsed: UserAuthChecksFile =
+        toml::from_str(&content).map_err(|e| format!("{}: {e}", path.display()))?;
+    let source = path.display().to_string();
+    validate_auth_checks(&mut parsed.auth_checks, &source, "[[auth_checks]]")?;
+    validate_auth_checks(
+        &mut parsed.surface.auth_checks,
+        &source,
+        "[[surface.auth_checks]]",
+    )?;
+    Ok(merge_auth_checks(
+        parsed.auth_checks,
+        parsed.surface.auth_checks,
+    ))
+}
+
+/// Loads user-level custom auth checks from `$XDG_CONFIG_HOME/blyte/auth-checks.toml` or
+/// `~/.config/blyte/auth-checks.toml`.
+pub fn load_user_auth_checks() -> Result<Vec<CustomAuthCheckConfig>, String> {
+    let Some(path) = user_auth_checks_path() else {
+        return Ok(Vec::new());
+    };
+    load_user_auth_checks_from(&path)
+}
+
+/// Merges user-level and repo-level custom auth checks, deduplicated by `name` with repo entries
+/// overriding user entries of the same name.
+pub fn merge_auth_checks(
+    user_checks: Vec<CustomAuthCheckConfig>,
+    repo_checks: Vec<CustomAuthCheckConfig>,
+) -> Vec<CustomAuthCheckConfig> {
+    let mut merged: Vec<CustomAuthCheckConfig> = Vec::new();
+    for check in user_checks.into_iter().chain(repo_checks) {
+        let key = check.name.trim();
+        if let Some(existing) = merged.iter_mut().find(|c| c.name.trim() == key) {
+            *existing = check;
+        } else {
+            merged.push(check);
+        }
+    }
+    merged
+}
+
+/// Loads and merges custom auth checks from an explicit optional user config path and the
+/// repository's `blyte.toml` (falling back to the main checkout in worktrees).
+pub fn load_auth_checks_with_user_path(
+    root: &Path,
+    user_path: Option<&Path>,
+) -> Result<Vec<CustomAuthCheckConfig>, String> {
+    let user_checks = match user_path {
+        Some(path) => load_user_auth_checks_from(path)?,
+        None => Vec::new(),
+    };
+    let repo_checks = match load_with_fallback(root)? {
+        Some((cfg, _)) => cfg.surface.auth_checks,
+        None => Vec::new(),
+    };
+    Ok(merge_auth_checks(user_checks, repo_checks))
+}
+
+/// Loads and merges effective custom auth checks from user config (`~/.config/blyte/auth-checks.toml`)
+/// and repository config (`blyte.toml`), with repo entries overriding user entries by `name`.
+pub fn load_auth_checks(root: &Path) -> Result<Vec<CustomAuthCheckConfig>, String> {
+    load_auth_checks_with_user_path(root, user_auth_checks_path().as_deref())
 }
 
 pub fn expand_allow_read(

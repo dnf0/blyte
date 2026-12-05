@@ -1,3 +1,4 @@
+mod test_auth_checks;
 mod test_build_politeness;
 mod test_clean_start_race;
 mod test_cli_dispatch;
