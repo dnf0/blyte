@@ -1,3 +1,9 @@
+## v0.100.2 (2026-12-05)
+
+### Perf
+
+- **provider,scripts**: cache Vertex conversation prefix and narrowly route docs/UI tests (#572)
+
 ## v0.100.1 (2026-12-05)
 
 ### Fix
