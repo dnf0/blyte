@@ -10874,3 +10874,682 @@ fn standalone_requests_tab_removed_and_active_prs_strip_archive_flow() {
     );
     run_surface_script(&script);
 }
+
+#[test]
+fn runs_pane_displays_live_in_progress_runs_when_groups_empty() {
+    let script = format!(
+        r##"{}
+(async () => {{
+  allGroups = [];
+  mapTab = "runs";
+  mode = "design";
+  const mapEl = document.getElementById("map");
+
+  renderMap({{ inProgress: [], undecidedArrived: [] }}, true);
+  assert.ok(
+    mapEl.innerHTML.includes("No active or waiting runs."),
+    "empty inProgress and empty groups must show empty state"
+  );
+
+  const startedAt = new Date(Date.now() - 125000).toISOString();
+  const activeRun = {{
+    key: "grp-a/RUN_LIVE_1",
+    id: "RUN_LIVE_1",
+    group: "grp-a",
+    title: "Implement streaming delta parser",
+    turns: 4,
+    gate_running: false,
+    activity: "Running cargo test",
+    started_at: startedAt,
+  }};
+  const gateRun = {{
+    key: "grp-b/RUN_LIVE_2",
+    id: "RUN_LIVE_2",
+    group: "grp-b",
+    title: "Refactor surface renderer",
+    turns: 1,
+    gate_running: true,
+    activity: "cargo clippy",
+    started_at: startedAt,
+  }};
+
+  renderMap({{ inProgress: [activeRun, gateRun], undecidedArrived: [] }}, true);
+  assert.ok(
+    !mapEl.innerHTML.includes("No active or waiting runs."),
+    "active inProgress runs must not render empty message when allGroups is empty"
+  );
+  assert.ok(mapEl.innerHTML.includes("map-running-section"), "must render Running section");
+  assert.ok(mapEl.innerHTML.includes("RUN_LIVE_1"), "must display active run ID");
+  assert.ok(mapEl.innerHTML.includes("Implement streaming delta parser"), "must display active run title");
+  assert.ok(mapEl.innerHTML.includes("4 turns"), "must display turn count");
+  assert.ok(mapEl.innerHTML.includes("Running cargo test"), "must display last tool/activity");
+  assert.ok(mapEl.innerHTML.includes("RUN_LIVE_2"), "must display second active run");
+  assert.ok(mapEl.innerHTML.includes("gate running"), "must display gate running state");
+  assert.ok(mapEl.innerHTML.includes("1 turn"), "must display singular turn count");
+  assert.ok(mapEl.innerHTML.includes('data-map-running-key="grp-a/RUN_LIVE_1"'), "running item must be clickable");
+
+  const mapListeners = new Map();
+  const origGetEl = global.document.getElementById;
+  global.document.addEventListener = () => {{}};
+  global.window = {{ innerHeight: 900, addEventListener() {{}} }};
+  global.CSS = {{ escape(s) {{ return String(s); }} }};
+  global.document.getElementById = (id) => {{
+    const el = origGetEl(id);
+    if (!el.addEventListener) {{
+      el.addEventListener = (type, fn) => {{
+        const key = id + ":" + type;
+        if (!mapListeners.has(key)) mapListeners.set(key, []);
+        mapListeners.get(key).push(fn);
+      }};
+    }}
+    return el;
+  }};
+  bindEvents();
+  const mapClickListeners = mapListeners.get("map:click") || [];
+  assert.ok(mapClickListeners.length > 0, "map click listener must be bound");
+  for (const fn of mapClickListeners) {{
+    fn({{
+      target: {{
+        closest(sel) {{
+          if (sel === "[data-map-running-key]") {{
+            return {{ dataset: {{ mapRunningKey: "grp-a/RUN_LIVE_1", mapGroup: "grp-a" }} }};
+          }}
+          return null;
+        }},
+      }},
+    }});
+  }}
+  assert.strictEqual(mode, "review", "clicking running run must switch to review mode");
+  assert.strictEqual(focusedGroup, "grp-a", "clicking running run must focus its group");
+}})().catch(err => {{
+  console.error(err);
+  process.exit(1);
+}});
+"##,
+        review_queue_test_prelude()
+    );
+    run_surface_script(&script);
+}
+
+#[test]
+fn context_ring_popover_reset_flow_and_context_reset_divider() {
+    let html = load_surface_html();
+    assert!(
+        html.contains("id=\"context-popover\""),
+        "missing #context-popover"
+    );
+    assert!(
+        html.contains("id=\"context-reset-btn\""),
+        "missing #context-reset-btn"
+    );
+
+    let harness = r##"
+const assert = require("node:assert");
+
+function makeNode(id, tag = "DIV") {
+  const attrs = {};
+  const listeners = {};
+  const classes = new Set();
+  const children = [];
+  const el = {
+    id,
+    tagName: tag,
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    hidden: id === "context-popover" || id === "context-reset-error" || id === "context-reset-busy-note" || id === "composer-shell-indicator" || id === "composer-error" || id === "header-error" || id === "attached-reports" || id === "report-reader" || id === "active-requests-strip",
+    disabled: false,
+    dataset: {},
+    style: {},
+    children,
+    scrollTop: 0,
+    scrollHeight: 0,
+    clientHeight: 100,
+    _listeners: listeners,
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      toggle(c, on) { if (on === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (on) classes.add(c); else classes.delete(c); },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return attrs[k]; },
+    removeAttribute(k) { delete attrs[k]; },
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    dispatch(type, evt) { for (const fn of listeners[type] || []) fn(evt || { target: el, stopPropagation() {}, preventDefault() {} }); },
+    querySelector(sel) {
+      if (id === "context-ring" && sel === ".context-ring-fill") return fillEl;
+      if (id === "conversation-thread" && sel === ".thread-empty") return null;
+      return null;
+    },
+    querySelectorAll() { return []; },
+    insertAdjacentHTML(_pos, markup) { el.innerHTML += markup; },
+    appendChild(child) {
+      el.innerHTML += child.outerHTML || child.innerHTML || "";
+      children.push(child);
+      return child;
+    },
+    insertBefore(child, _ref) {
+      el.innerHTML += child.outerHTML || child.innerHTML || "";
+      children.push(child);
+      return child;
+    },
+    contains(target) {
+      if (target === el) return true;
+      if (id === "context-ring-wrap") {
+        return target === elements["context-ring"] || target === elements["context-popover"] || target === elements["context-reset-btn"];
+      }
+      return false;
+    },
+    focus() {},
+    closest() { return null; },
+  };
+  return el;
+}
+
+const fillAttrs = {};
+const fillEl = {
+  setAttribute(k, v) { fillAttrs[k] = String(v); },
+  getAttribute(k) { return fillAttrs[k]; },
+};
+
+const elements = {};
+function getEl(id) {
+  if (!elements[id]) {
+    const tag = id === "conversation-input" ? "TEXTAREA"
+      : id === "conversation-form" ? "FORM"
+      : (id === "model-select" || id === "effort-select" || id === "composer-effort-select") ? "SELECT"
+      : (id === "context-ring" || id === "context-reset-btn" || id === "composer-attach") ? "BUTTON"
+      : "DIV";
+    elements[id] = makeNode(id, tag);
+  }
+  return elements[id];
+}
+
+const docListeners = {};
+global.document = {
+  title: "",
+  body: makeNode("body", "BODY"),
+  documentElement: { style: { setProperty() {} } },
+  getElementById(id) { return getEl(id); },
+  createElement(tag) {
+    let html = "";
+    const firstChild = () => {
+      const m = html.match(/data-seq="(\d+)"/);
+      return {
+        outerHTML: html,
+        innerHTML: html,
+        dataset: m ? { seq: m[1] } : {},
+        getAttribute(k) { return k === "data-seq" && m ? m[1] : null; },
+      };
+    };
+    return {
+      tagName: tag.toUpperCase(),
+      get innerHTML() { return html; },
+      set innerHTML(v) { html = String(v); },
+      get firstElementChild() { return firstChild(); },
+      get content() { return { get firstElementChild() { return firstChild(); } }; },
+    };
+  },
+  querySelectorAll() { return []; },
+  addEventListener(type, fn) { (docListeners[type] = docListeners[type] || []).push(fn); },
+  dispatch(type, evt) { for (const fn of docListeners[type] || []) fn(evt); },
+};
+global.window = {
+  location: { search: "", hash: "", pathname: "/", origin: "http://127.0.0.1:8080", reload() {} },
+  history: { replaceState() {} },
+  addEventListener() {},
+  requestAnimationFrame(fn) { fn(); return 1; },
+  cancelAnimationFrame() {},
+  getComputedStyle() { return { lineHeight: "20px", paddingTop: "9px", paddingBottom: "9px" }; },
+};
+global.CSS = { escape(s) { return String(s); } };
+global.ResizeObserver = class { observe() {} disconnect() {} };
+
+(async () => {
+  surfaceToken = "tok-ctx-1";
+  bindEvents();
+
+  const initialSession = {
+    session_id: "sess-ctx-1",
+    repo: "/tmp/demo",
+    started_at: "2026-04-01T10:00:00Z",
+    queued: 0,
+    last_seq: 1,
+    model: "claude-opus-4-6",
+    effort: "high",
+    effort_supported: true,
+    busy: false,
+    working: false,
+    waiting: false,
+    repository: true,
+    surface_name: "demo",
+    boot_id: "boot-1",
+    context: {
+      input_tokens: 42000,
+      context_window: 1000000,
+      fold_budget: 100000,
+      message_count: 12,
+      folded_count: 3,
+      mcp_tool_count: 5,
+      model: "claude-opus-4-6",
+      effort: "high",
+    },
+  };
+  applySessionState(initialSession, true);
+
+  const ringBtn = getEl("context-ring");
+  const wrap = getEl("context-ring-wrap");
+  const popover = getEl("context-popover");
+  const rows = getEl("context-popover-rows");
+  const resetBtn = getEl("context-reset-btn");
+  const busyNote = getEl("context-reset-busy-note");
+
+  assert.strictEqual(popover.hidden, true, "popover starts closed");
+
+  wrap.dispatch("mouseenter");
+  assert.strictEqual(popover.hidden, false, "hovering ring opens popover");
+  wrap.dispatch("mouseleave");
+  assert.strictEqual(popover.hidden, true, "leaving ring closes unpinned popover");
+
+  ringBtn.dispatch("click");
+  assert.strictEqual(popover.hidden, false, "clicking ring pins popover open");
+  assert.strictEqual(ringBtn.getAttribute("aria-expanded"), "true");
+  assert.ok(rows.innerHTML.includes("42k / 1.0M (4%)"), "popover must show formatted tokens/window: " + rows.innerHTML);
+  assert.ok(rows.innerHTML.includes("100k"), "popover must show fold budget: " + rows.innerHTML);
+  assert.ok(rows.innerHTML.includes("12 active · 3 folded"), "popover must show active and folded message counts: " + rows.innerHTML);
+  assert.ok(rows.innerHTML.includes('data-context-field="mcp_tools"') && rows.innerHTML.includes(">5<"), "popover must show MCP tools count: " + rows.innerHTML);
+  assert.ok(rows.innerHTML.includes("claude-opus-4-6"), "popover must show model: " + rows.innerHTML);
+  assert.ok(rows.innerHTML.includes("high"), "popover must show effort: " + rows.innerHTML);
+
+  wrap.dispatch("mouseleave");
+  assert.strictEqual(popover.hidden, false, "pinned popover stays open on mouseleave");
+
+  document.dispatch("keydown", { key: "Escape" });
+  assert.strictEqual(popover.hidden, true, "Escape dismisses popover");
+
+  ringBtn.dispatch("click");
+  assert.strictEqual(popover.hidden, false);
+  document.dispatch("click", { target: getEl("conversation-thread") });
+  assert.strictEqual(popover.hidden, true, "outside click dismisses popover");
+
+  ringBtn.dispatch("click");
+  sessionBusy = true;
+  renderContextPopover();
+  assert.strictEqual(resetBtn.disabled, true, "Reset context must be disabled while busy");
+  assert.strictEqual(busyNote.hidden, false, "Busy note must be shown while busy");
+  assert.ok(resetBtn.getAttribute("title").includes("Busy"), "disabled button must explain busy state");
+
+  sessionBusy = false;
+  renderContextPopover();
+  assert.strictEqual(resetBtn.disabled, false, "Reset context must be enabled when idle");
+
+  applyLogEntries([
+    { seq: 1, ts: "2026-04-01T10:00:00Z", kind: "user_message", text: "Earlier conversation stays visible", reports: [], queued: false },
+    { seq: 2, ts: "2026-04-01T10:00:05Z", kind: "turn", n: 1, text: "Assistant reply stays visible too", tools: [], model: "claude-opus-4-6", input_tokens: 42000, output_tokens: 120, cost_usd: 0.02 },
+    { seq: 3, ts: "2026-04-01T10:00:06Z", kind: "idle", turns: 1 },
+  ]);
+  const threadEl = getEl("conversation-thread");
+  assert.ok(threadEl.innerHTML.includes("Earlier conversation stays visible"));
+  assert.ok(threadEl.innerHTML.includes("Assistant reply stays visible too"));
+
+  const fetchCalls = [];
+  global.fetch = async (url, opts) => {
+    fetchCalls.push({ url, opts });
+    if (url === "/api/session/clear") {
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { ok: true }; },
+      };
+    }
+    if (url === "/api/session") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return Object.assign({}, initialSession, {
+            context: Object.assign({}, initialSession.context, {
+              input_tokens: 0,
+              message_count: 0,
+              folded_count: 0,
+            }),
+          });
+        },
+      };
+    }
+    throw new Error("unexpected fetch: " + url);
+  };
+
+  await resetSessionContext();
+  assert.strictEqual(fetchCalls[0].url, "/api/session/clear");
+  assert.strictEqual(fetchCalls[0].opts.method, "POST");
+  assert.strictEqual(fetchCalls[0].opts.headers["X-Blyte-Token"], "tok-ctx-1");
+  assert.strictEqual(fetchCalls[1].url, "/api/session");
+  assert.strictEqual(getEl("context-popover-pct").textContent, "0%", "ring percentage drops to 0% after reset");
+  assert.ok(rows.innerHTML.includes("0 / 1.0M (0%)"), "tokens drop to 0 after reset: " + rows.innerHTML);
+  assert.ok(threadEl.innerHTML.includes("Earlier conversation stays visible"), "chat scrollback stays visible after reset");
+
+  applyLogEntries([
+    { seq: 4, ts: "2026-04-01T10:05:00Z", kind: "context_reset" },
+  ]);
+  assert.ok(threadEl.innerHTML.includes("entry-context-reset"), "context_reset entry must render divider");
+  assert.ok(threadEl.innerHTML.includes("Context reset"), "divider must show Context reset label");
+  assert.ok(threadEl.innerHTML.includes("Earlier conversation stays visible"), "prior messages remain above divider");
+  assert.ok(threadEl.innerHTML.includes("Assistant reply stays visible too"), "prior assistant turn remains above divider");
+
+  applySessionState({
+    session_id: "sess-ctx-1",
+    repo: "/tmp/demo",
+    started_at: "2026-04-01T10:00:00Z",
+    queued: 0,
+    last_seq: 2,
+    model: "claude-sonnet-4-6",
+    effort: "medium",
+    effort_supported: true,
+    busy: false,
+    working: false,
+    waiting: false,
+    repository: true,
+    surface_name: "demo",
+    boot_id: "boot-1",
+  }, true);
+  assert.ok(rows.innerHTML.includes("claude-sonnet-4-6"), "fallback works without context object");
+  assert.ok(rows.innerHTML.includes("medium"), "fallback effort works without context object");
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn review_card_renders_diffstat_model_gate_attempts_and_cost_metadata() {
+    let script = format!(
+        r##"{}
+(async () => {{
+  stubRunsFetch([
+    makeRun("META_CLEAN", {{
+      outcome: "verified",
+      card: "clean",
+      title: "Add context popover",
+      diffstat: {{ insertions: 148, deletions: 23 }},
+      model: "claude-opus-4-6",
+      gate_attempts: 2,
+      cost_usd: 0.42,
+      already_merged: null,
+    }}),
+    makeRun("META_EXC", {{
+      outcome: "check_failed",
+      card: "exception",
+      flags: ["check failed"],
+      insertions: 17,
+      deletions: 4,
+      model: "gpt-5.4",
+      gate_attempts: 1,
+      cost_usd: 0.0045,
+      already_merged: null,
+    }}),
+    makeRun("META_EMPTY", {{
+      outcome: "verified",
+      card: "clean",
+      cost_usd: null,
+      already_merged: null,
+    }}),
+  ]);
+
+  await fetchRuns();
+  switchMode("review");
+  const byId = new Map(liveRuns.runs.map(r => [r.id, r]));
+
+  const cleanHtml = renderRunCard(byId.get("META_CLEAN"));
+  assert.ok(cleanHtml.includes("run-meta-strip"), "clean card must render metadata strip");
+  assert.ok(cleanHtml.includes('<span class="diffstat-ins">+148</span>'), "must render green insertions: " + cleanHtml);
+  assert.ok(cleanHtml.includes('<span class="diffstat-del">-23</span>'), "must render red deletions: " + cleanHtml);
+  assert.ok(cleanHtml.includes("claude-opus-4-6"), "must render model name");
+  assert.ok(cleanHtml.includes("2 gate attempts"), "must render gate attempts");
+  assert.ok(cleanHtml.includes("$0.42"), "must render formatted cost");
+
+  const excHtml = renderRunCard(byId.get("META_EXC"));
+  assert.ok(excHtml.includes("run-meta-strip"), "exception card must render metadata strip");
+  assert.ok(excHtml.includes('<span class="diffstat-ins">+17</span>'), "must support top-level insertions");
+  assert.ok(excHtml.includes('<span class="diffstat-del">-4</span>'), "must support top-level deletions");
+  assert.ok(excHtml.includes("gpt-5.4"), "must render model on exception card");
+  assert.ok(excHtml.includes("1 gate attempt"), "must render singular gate attempt");
+  assert.ok(excHtml.includes("$0.0045"), "must render sub-cent cost cleanly");
+
+  const emptyHtml = renderRunCard(byId.get("META_EMPTY"));
+  assert.ok(!emptyHtml.includes("run-meta-strip"), "card without metadata omits strip");
+}})().catch(err => {{
+  console.error(err);
+  process.exit(1);
+}});
+"##,
+        review_queue_test_prelude()
+    );
+    run_surface_script(&script);
+}
+
+#[test]
+fn composer_attach_button_effort_selector_and_shell_mode_ux() {
+    let html = load_surface_html();
+    assert!(
+        html.contains("id=\"composer-attach\""),
+        "missing #composer-attach"
+    );
+    assert!(
+        html.contains("id=\"composer-file-input\""),
+        "missing #composer-file-input"
+    );
+    assert!(
+        html.contains("id=\"composer-effort-select\""),
+        "missing #composer-effort-select"
+    );
+    assert!(
+        html.contains("value=\"max\""),
+        "effort selectors must include max option"
+    );
+    assert!(
+        html.contains("triggers a model response when finished"),
+        "shell indicator note must reflect automatic model response"
+    );
+
+    let harness = r##"
+const assert = require("node:assert");
+
+function makeEl(id, tag = "DIV") {
+  const listeners = {};
+  const classes = new Set();
+  const el = {
+    id,
+    tagName: tag,
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    hidden: id === "composer-shell-indicator" || id === "composer-error" || id === "header-error" || id === "attached-reports" || id === "context-popover" || id === "context-reset-error" || id === "context-reset-busy-note",
+    disabled: false,
+    dataset: {},
+    style: {},
+    _clicked: 0,
+    _listeners: listeners,
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      toggle(c, on) { if (on === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (on) classes.add(c); else classes.delete(c); },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute() {},
+    getAttribute() { return ""; },
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    dispatch(type, evt) { for (const fn of listeners[type] || []) fn(evt || { target: el, preventDefault() {} }); },
+    click() { el._clicked += 1; },
+    querySelector(sel) {
+      if (id === "composer-shell-indicator" && sel === ".composer-shell-note") {
+        return getEl("composer-shell-note");
+      }
+      return null;
+    },
+    querySelectorAll() { return []; },
+    focus() {},
+    closest() { return null; },
+  };
+  return el;
+}
+
+const elements = {};
+function getEl(id) {
+  if (!elements[id]) {
+    const tag = id === "conversation-input" ? "TEXTAREA"
+      : id === "conversation-form" ? "FORM"
+      : (id === "effort-select" || id === "composer-effort-select" || id === "model-select") ? "SELECT"
+      : id === "composer-file-input" ? "INPUT"
+      : "DIV";
+    elements[id] = makeEl(id, tag);
+  }
+  return elements[id];
+}
+
+global.document = {
+  title: "",
+  body: makeEl("body", "BODY"),
+  documentElement: { style: { setProperty() {} } },
+  getElementById(id) { return getEl(id); },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+global.window = {
+  location: { search: "", hash: "", pathname: "/", origin: "http://127.0.0.1:8080", reload() {} },
+  history: { replaceState() {} },
+  addEventListener() {},
+  requestAnimationFrame(fn) { fn(); return 1; },
+  cancelAnimationFrame() {},
+  getComputedStyle() { return { lineHeight: "20px", paddingTop: "9px", paddingBottom: "9px" }; },
+};
+global.CSS = { escape(s) { return String(s); } };
+global.ResizeObserver = class { observe() {} disconnect() {} };
+
+(async () => {
+  surfaceToken = "tok-comp-1";
+  bindEvents();
+
+  const attachBtn = getEl("composer-attach");
+  const fileInput = getEl("composer-file-input");
+  const headerEffort = getEl("effort-select");
+  const composerEffort = getEl("composer-effort-select");
+
+  attachBtn.dispatch("click");
+  assert.strictEqual(fileInput._clicked, 1, "Attach button must trigger hidden file input click");
+
+  const calls = [];
+  global.fetch = async (url, opts) => {
+    calls.push({ url, opts });
+    if (url.startsWith("/api/session/attachments")) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            id: "att-1",
+            name: "screen.png",
+            mime_type: "image/png",
+            size: 512,
+            image: true,
+          };
+        },
+      };
+    }
+    if (url === "/api/session/effort") {
+      const body = JSON.parse(opts.body);
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            session_id: "sess-comp-1",
+            repo: "/tmp/demo",
+            started_at: "2026-04-01T10:00:00Z",
+            queued: 0,
+            last_seq: 1,
+            model: "claude-opus-4-6",
+            effort: body.effort,
+            effort_supported: true,
+            busy: false,
+            working: false,
+            waiting: false,
+            repository: true,
+            surface_name: "demo",
+            boot_id: "boot-1",
+            context: {
+              input_tokens: 1000,
+              context_window: 200000,
+              model: "claude-opus-4-6",
+              effort: body.effort,
+            },
+          };
+        },
+      };
+    }
+    throw new Error("unexpected fetch: " + url);
+  };
+
+  fileInput.dispatch("change", {
+    target: {
+      files: [{ name: "screen.png", type: "image/png", size: 512 }],
+      value: "C:\\fakepath\\screen.png",
+    },
+  });
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(calls.length, 1);
+  assert.ok(calls[0].url.includes("/api/session/attachments?name=screen.png"), "file input change must upload file");
+  assert.strictEqual(pendingAttachments.length, 1);
+
+  applySessionState({
+    session_id: "sess-comp-1",
+    repo: "/tmp/demo",
+    started_at: "2026-04-01T10:00:00Z",
+    queued: 0,
+    last_seq: 1,
+    model: "claude-opus-4-6",
+    effort: "low",
+    effort_supported: true,
+    busy: false,
+    working: false,
+    waiting: false,
+    repository: true,
+    surface_name: "demo",
+    boot_id: "boot-1",
+    context: {
+      input_tokens: 1000,
+      context_window: 200000,
+      model: "claude-opus-4-6",
+      effort: "high",
+    },
+  }, true);
+  assert.strictEqual(headerEffort.value, "high", "header effort syncs with context.effort");
+  assert.strictEqual(composerEffort.value, "high", "composer effort syncs with context.effort");
+
+  composerEffort.value = "max";
+  composerEffort.dispatch("change", { target: composerEffort });
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(calls[1].url, "/api/session/effort");
+  assert.strictEqual(calls[1].opts.method, "POST");
+  assert.deepStrictEqual(JSON.parse(calls[1].opts.body), { effort: "max" });
+  assert.strictEqual(headerEffort.value, "max", "header effort updates after composer change");
+  assert.strictEqual(composerEffort.value, "max", "composer effort stays max after change");
+
+  const input = getEl("conversation-input");
+  input.value = "! git status";
+  updateComposerMode();
+  assert.strictEqual(getEl("composer-shell-indicator").hidden, false);
+  assert.ok(
+    getEl("composer-shell-note").textContent.includes("triggers a model response"),
+    "shell indicator must describe auto model response"
+  );
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}

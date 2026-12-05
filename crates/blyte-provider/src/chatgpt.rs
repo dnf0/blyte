@@ -300,6 +300,17 @@ impl ChatGpt {
         cap: std::time::Duration,
         deadline: std::time::Instant,
     ) -> Result<Response, ProviderError> {
+        Self::parse_sse_reader_with_text(reader, idle, cap, deadline, None)
+    }
+
+    /// As [`Self::parse_sse_reader`], invoking `on_text` as output text deltas arrive.
+    pub fn parse_sse_reader_with_text<R: std::io::Read>(
+        reader: R,
+        idle: std::time::Duration,
+        cap: std::time::Duration,
+        deadline: std::time::Instant,
+        mut on_text: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<Response, ProviderError> {
         use std::io::BufRead;
 
         let mut buf = std::io::BufReader::new(reader);
@@ -362,7 +373,7 @@ impl ChatGpt {
                     continue;
                 }
 
-                if !should_parse_sse_event(current_event.as_deref()) {
+                if !should_parse_sse_event(current_event.as_deref(), on_text.is_some()) {
                     continue;
                 }
 
@@ -411,6 +422,19 @@ impl ChatGpt {
                         })
                         .unwrap_or_else(|| "error event".to_string());
                     return Err(ProviderError::Parse(msg));
+                }
+
+                if event_type == "response.output_text.delta" {
+                    if let Some(delta) = v
+                        .get("delta")
+                        .and_then(|d| d.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        if let Some(cb) = on_text.as_deref_mut() {
+                            cb(delta);
+                        }
+                    }
+                    continue;
                 }
 
                 if event_type == "response.output_item.done" {
@@ -508,9 +532,10 @@ impl ChatGpt {
     }
 }
 
-fn should_parse_sse_event(event_name: Option<&str>) -> bool {
+fn should_parse_sse_event(event_name: Option<&str>, want_text_deltas: bool) -> bool {
     match event_name {
         None => true,
+        Some("response.output_text.delta") => want_text_deltas,
         Some(ev) if ev.ends_with(".delta") => false,
         Some(
             "response.created"
@@ -634,9 +659,12 @@ impl std::io::Read for SseChannelReader {
     }
 }
 
-impl Provider for ChatGpt {
-    /// Executes a synchronous streaming Responses API request and aggregates the SSE body.
-    fn complete(&self, req: &Request) -> Result<Response, ProviderError> {
+impl ChatGpt {
+    fn complete_inner(
+        &self,
+        req: &Request,
+        on_text: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<Response, ProviderError> {
         let url = format!("{}/responses", self.base_url);
         let agent = crate::streaming_http_client().clone();
         let base_idle = self
@@ -728,7 +756,7 @@ impl Provider for ChatGpt {
                     deadline,
                     eof: false,
                 };
-                Self::parse_sse_reader(reader, idle, cap, deadline)
+                Self::parse_sse_reader_with_text(reader, idle, cap, deadline, on_text)
             }
             Ok(SseStreamEvent::ApiError { status, body }) => {
                 Err(ProviderError::Api { status, body })
@@ -755,6 +783,21 @@ impl Provider for ChatGpt {
         };
 
         result.map_err(|e| crate::with_request_timeout_message(e, req.timeout, started))
+    }
+}
+
+impl Provider for ChatGpt {
+    /// Executes a synchronous streaming Responses API request and aggregates the SSE body.
+    fn complete(&self, req: &Request) -> Result<Response, ProviderError> {
+        self.complete_inner(req, None)
+    }
+
+    fn complete_streaming(
+        &self,
+        req: &Request,
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<Response, ProviderError> {
+        self.complete_inner(req, Some(on_text))
     }
 
     /// Returns the provider telemetry identifier (e.g. `chatgpt/gpt-5.5`).

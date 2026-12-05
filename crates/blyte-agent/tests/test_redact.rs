@@ -385,6 +385,57 @@ fn redact_request_without_known_values_is_identity() {
     assert_eq!(redacted.timeout, req.timeout);
 }
 
+#[test]
+fn streaming_redactor_withholds_partial_secrets_across_chunks() {
+    use blyte_agent::redact::StreamingRedactor;
+
+    let custom_secret = "super_secret_token_987654321";
+    let redactor = Redactor::from_pairs(vec![("CUSTOM_KEY".into(), custom_secret.into())]);
+
+    let mut plain = StreamingRedactor::new(&redactor);
+    let (delta, text) = plain.push("Hello café world ").expect("plain delta");
+    assert_eq!(delta, "Hello café world ");
+    assert_eq!(text, "Hello café world ");
+
+    let p1 = &custom_secret[..10];
+    let p2 = &custom_secret[10..];
+    let mut env_stream = StreamingRedactor::new(&redactor);
+    let (_, mid) = env_stream.push(&format!("key={p1}")).expect("prefix");
+    assert_eq!(mid, "key=");
+    assert!(!mid.contains(p1));
+    let (_, full) = env_stream.push(&format!("{p2} done")).expect("completed");
+    assert_eq!(full, "key=[redacted CUSTOM_KEY] done");
+
+    let gh1 = concat!("gh", "p_1234567890abcd");
+    let gh2 = "ef1234567890abcdef1234";
+    let mut gh_stream = StreamingRedactor::new(&redactor);
+    let (_, mid_gh) = gh_stream.push(&format!("tok={gh1}")).expect("gh prefix");
+    assert_eq!(mid_gh, "tok=");
+    assert!(!mid_gh.contains(gh1));
+    let (_, full_gh) = gh_stream.push(&format!("{gh2}!")).expect("gh complete");
+    assert_eq!(full_gh, "tok=[redacted github token]!");
+
+    let hdr = format!("{}: {} ", "Authorization", "Bearer");
+    let b1 = "eyJhbGciOiJ";
+    let b2 = "IUzI1NiJ9.abcdef1234567890";
+    let mut bearer_stream = StreamingRedactor::new(&redactor);
+    if let Some((_, bearer_mid)) = bearer_stream.push(&format!("{hdr}{b1}")) {
+        assert!(
+            !bearer_mid.contains(b1),
+            "leaked bearer prefix: {bearer_mid}"
+        );
+    }
+    let (_, bearer_full) = bearer_stream
+        .push(&format!("{b2} ok"))
+        .expect("bearer complete");
+    assert!(
+        bearer_full.contains("[redacted bearer token]"),
+        "expected bearer redaction: {bearer_full}"
+    );
+    assert!(!bearer_full.contains(b1));
+    assert!(!bearer_full.contains(b2));
+}
+
 fn run_git(dir: &std::path::Path, args: &[&str]) {
     let out = Command::new("git")
         .args(args)

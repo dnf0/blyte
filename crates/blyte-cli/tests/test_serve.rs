@@ -368,6 +368,7 @@ fn session_info_shape() {
         "queued",
         "last_seq",
         "state",
+        "streaming_draft",
         "version",
         "boot_id",
         "stale",
@@ -375,6 +376,10 @@ fn session_info_shape() {
     .into_iter()
     .collect();
     assert_eq!(keys, expected);
+    assert_eq!(
+        obj.get("streaming_draft").unwrap(),
+        &serde_json::Value::Null
+    );
     let ctx = obj.get("context").unwrap().as_object().unwrap();
     let ctx_keys: BTreeSet<&str> = ctx.keys().map(String::as_str).collect();
     let expected_ctx: BTreeSet<&str> = [
@@ -5154,4 +5159,521 @@ fn effort_switching_via_model_and_effort_endpoints_persists_across_resume() {
     assert_eq!(resumed["effort"], "medium");
     assert_eq!(resumed["context"]["model"], "gemini-4-neon");
     assert_eq!(resumed["context"]["effort"], "medium");
+}
+
+struct LiveStreamTestRunner {
+    turn_index: usize,
+    turn1_mid: Arc<(Mutex<bool>, Condvar)>,
+    turn1_release: Arc<(Mutex<bool>, Condvar)>,
+    turn2_mid: Arc<(Mutex<bool>, Condvar)>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl PromptRunner for LiveStreamTestRunner {
+    fn run(
+        &mut self,
+        _prompt: &str,
+        _model: &str,
+        _emit: &(dyn Fn(EntryBody) + Sync),
+    ) -> Result<(), String> {
+        unreachable!("Session must call run_with_stream")
+    }
+
+    fn run_with_stream(
+        &mut self,
+        _prompt: &str,
+        _model: &str,
+        emit: &(dyn Fn(EntryBody) + Sync),
+        _on_first_output: &(dyn Fn(Instant) + Sync),
+        on_text_delta: &(dyn Fn(&str, &str) + Sync),
+    ) -> Result<(), String> {
+        self.turn_index += 1;
+        if self.turn_index == 1 {
+            let p1 = concat!("gh", "p_1234567890abcd");
+            let p2 = "ef1234567890abcdef1234";
+            on_text_delta("Streaming ", "Streaming ");
+            on_text_delta(&format!("tok={p1}"), &format!("Streaming tok={p1}"));
+            on_text_delta(
+                &format!("{p2} ready"),
+                &format!("Streaming tok={p1}{p2} ready"),
+            );
+
+            let (lock, cv) = &*self.turn1_mid;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+
+            let (rlock, rcv) = &*self.turn1_release;
+            let mut released = rlock.lock().unwrap();
+            while !*released {
+                released = rcv.wait(released).unwrap();
+            }
+
+            emit(EntryBody::ToolStarted {
+                name: "read".into(),
+                input: "README.md".into(),
+            });
+            emit(EntryBody::Turn {
+                n: 1,
+                text: "Streaming tok=[redacted github token] ready".into(),
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: None,
+                cached_tokens: None,
+                thinking_tokens: None,
+                first_event_ms: None,
+                first_output_ms: None,
+                total_ms: None,
+                retries: None,
+                retry_wait_ms: None,
+            });
+            Ok(())
+        } else {
+            on_text_delta("Will be cancelled", "Will be cancelled");
+            let (lock, cv) = &*self.turn2_mid;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+
+            while !self.cancelled.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err("cancelled".into())
+        }
+    }
+
+    fn set_cancel_flag(&mut self, flag: Arc<AtomicBool>) {
+        let target = Arc::clone(&self.cancelled);
+        std::thread::spawn(move || {
+            while !flag.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            target.store(true, Ordering::Release);
+        });
+    }
+}
+
+fn open_sse_stream(port: u16, request: &str) -> (std::io::BufReader<std::net::TcpStream>, String) {
+    use std::io::{BufRead, BufReader};
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.flush().unwrap();
+
+    let mut reader = BufReader::new(stream);
+    let mut headers = String::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "unexpected EOF reading SSE headers: {headers:?}");
+        headers.push_str(&line);
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+    }
+    (reader, headers)
+}
+
+fn read_sse_event(
+    reader: &mut std::io::BufReader<std::net::TcpStream>,
+) -> (String, serde_json::Value) {
+    use std::io::BufRead;
+    let mut event_name = String::new();
+    let mut data_lines = Vec::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "unexpected EOF waiting for SSE frame");
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            if !event_name.is_empty() || !data_lines.is_empty() {
+                let data_str = data_lines.join("\n");
+                let json: serde_json::Value = serde_json::from_str(&data_str)
+                    .unwrap_or_else(|e| panic!("invalid SSE JSON ({e}): {data_str:?}"));
+                return (event_name, json);
+            }
+            continue;
+        }
+        if trimmed.starts_with(':') {
+            continue;
+        }
+        if let Some(ev) = trimmed.strip_prefix("event:") {
+            event_name = ev.trim().to_string();
+        } else if let Some(data) = trimmed.strip_prefix("data:") {
+            data_lines.push(data.trim().to_string());
+        }
+    }
+}
+
+#[test]
+fn session_stream_sse_live_deltas_redaction_mid_turn_snapshot_and_cancel() {
+    let _reg_dir = test_registry_dir();
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("sse-live-repo");
+    init_git_repo(&repo);
+
+    let turn1_mid = Arc::new((Mutex::new(false), Condvar::new()));
+    let turn1_release = Arc::new((Mutex::new(false), Condvar::new()));
+    let turn2_mid = Arc::new((Mutex::new(false), Condvar::new()));
+    let cancelled = Arc::new(AtomicBool::new(false));
+
+    let runner = LiveStreamTestRunner {
+        turn_index: 0,
+        turn1_mid: Arc::clone(&turn1_mid),
+        turn1_release: Arc::clone(&turn1_release),
+        turn2_mid: Arc::clone(&turn2_mid),
+        cancelled: Arc::clone(&cancelled),
+    };
+
+    let running = start_stoppable_surface_with_runner(
+        &repo,
+        SurfaceArgs {
+            no_open: true,
+            ..SurfaceArgs::default()
+        },
+        Box::new(runner),
+    );
+
+    let (mut sse1, headers1) = open_sse_stream(
+        running.port,
+        &format!(
+            "GET /api/session/stream?token={} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            running.token, running.port
+        ),
+    );
+    assert!(
+        headers1.starts_with("HTTP/1.1 200"),
+        "expected 200 SSE headers, got: {headers1}"
+    );
+    let headers_lower = headers1.to_ascii_lowercase();
+    assert!(headers_lower.contains("content-type: text/event-stream"));
+    assert!(headers_lower.contains("cache-control: no-cache"));
+    assert!(headers_lower.contains("x-accel-buffering: no"));
+
+    let msg_body = r#"{"text":"stream please"}"#;
+    let post_resp = send_http(
+        running.port,
+        &format!(
+            "POST /api/session/messages HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\n{}: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            running.port,
+            running.port,
+            TOKEN_HEADER,
+            running.token,
+            msg_body.len(),
+            msg_body
+        ),
+    );
+    assert!(
+        post_resp.starts_with("HTTP/1.1 200"),
+        "POST failed: {post_resp}"
+    );
+
+    {
+        let (lock, cv) = &*turn1_mid;
+        let mut mid = lock.lock().unwrap();
+        while !*mid {
+            mid = cv.wait(mid).unwrap();
+        }
+    }
+
+    let (ev_name, ev_data) = read_sse_event(&mut sse1);
+    assert_eq!(ev_name, "turn_start");
+    let turn_id = ev_data["turn_id"].as_u64().expect("numeric turn_id");
+
+    let mut saw_redacted = false;
+    for _ in 0..4 {
+        let (name, data) = read_sse_event(&mut sse1);
+        assert_eq!(
+            name, "text_delta",
+            "unexpected event mid-turn: {name} {data}"
+        );
+        assert_eq!(data["turn_id"], turn_id);
+        let text = data["text"].as_str().unwrap();
+        let delta = data["delta"].as_str().unwrap();
+        assert!(
+            !text.contains("ghp_1234567890abcd"),
+            "leaked secret in text: {text}"
+        );
+        assert!(
+            !delta.contains("ghp_1234567890abcd"),
+            "leaked secret in delta: {delta}"
+        );
+        if text.contains("[redacted github token]") && text.contains("ready") {
+            saw_redacted = true;
+            break;
+        }
+    }
+    assert!(
+        saw_redacted,
+        "expected redacted text_delta while turn was still in progress"
+    );
+
+    let session_mid_raw = send_http(
+        running.port,
+        &format!(
+            "GET /api/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}: {}\r\nConnection: close\r\n\r\n",
+            running.port, TOKEN_HEADER, running.token
+        ),
+    );
+    let session_mid = http_json_body(&session_mid_raw);
+    assert_eq!(session_mid["streaming_draft"]["turn_id"], turn_id);
+    let draft_text = session_mid["streaming_draft"]["text"].as_str().unwrap();
+    assert!(draft_text.contains("[redacted github token]"));
+    assert!(!draft_text.contains("ghp_1234567890abcd"));
+
+    let (mut sse2, headers2) = open_sse_stream(
+        running.port,
+        &format!(
+            "GET /api/session/stream HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n\r\n",
+            running.port, running.token
+        ),
+    );
+    assert!(headers2.starts_with("HTTP/1.1 200"));
+    let (snap_start, snap_start_data) = read_sse_event(&mut sse2);
+    assert_eq!(snap_start, "turn_start");
+    assert_eq!(snap_start_data["turn_id"], turn_id);
+    let (snap_delta, snap_delta_data) = read_sse_event(&mut sse2);
+    assert_eq!(snap_delta, "text_delta");
+    assert_eq!(snap_delta_data["turn_id"], turn_id);
+    assert!(snap_delta_data["text"]
+        .as_str()
+        .unwrap()
+        .contains("[redacted github token]"));
+
+    let (_sse_cookie, headers_cookie) = open_sse_stream(
+        running.port,
+        &format!(
+            "GET /api/session/stream HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: blyte_token={}\r\n\r\n",
+            running.port, running.token
+        ),
+    );
+    assert!(headers_cookie.starts_with("HTTP/1.1 200"));
+
+    {
+        let (lock, cv) = &*turn1_release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    let (tool_ev, tool_data) = read_sse_event(&mut sse1);
+    assert_eq!(tool_ev, "tool_start");
+    assert_eq!(tool_data["turn_id"], turn_id);
+    assert_eq!(tool_data["tool"], "read");
+
+    let (end_ev, end_data) = read_sse_event(&mut sse1);
+    assert_eq!(end_ev, "turn_end");
+    assert_eq!(end_data["turn_id"], turn_id);
+
+    let (tool_ev2, _) = read_sse_event(&mut sse2);
+    assert_eq!(tool_ev2, "tool_start");
+    let (end_ev2, _) = read_sse_event(&mut sse2);
+    assert_eq!(end_ev2, "turn_end");
+
+    let session_done_raw = send_http(
+        running.port,
+        &format!(
+            "GET /api/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}: {}\r\nConnection: close\r\n\r\n",
+            running.port, TOKEN_HEADER, running.token
+        ),
+    );
+    let session_done = http_json_body(&session_done_raw);
+    assert!(session_done["streaming_draft"].is_null());
+
+    let msg2_body = r#"{"text":"cancel this turn"}"#;
+    let post2 = send_http(
+        running.port,
+        &format!(
+            "POST /api/session/messages HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\n{}: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            running.port,
+            running.port,
+            TOKEN_HEADER,
+            running.token,
+            msg2_body.len(),
+            msg2_body
+        ),
+    );
+    assert!(post2.starts_with("HTTP/1.1 200"), "POST 2 failed: {post2}");
+
+    {
+        let (lock, cv) = &*turn2_mid;
+        let mut mid = lock.lock().unwrap();
+        while !*mid {
+            mid = cv.wait(mid).unwrap();
+        }
+    }
+
+    let (start2, start2_data) = read_sse_event(&mut sse1);
+    assert_eq!(start2, "turn_start");
+    let turn2_id = start2_data["turn_id"].as_u64().unwrap();
+    let (delta2, delta2_data) = read_sse_event(&mut sse1);
+    assert_eq!(delta2, "text_delta");
+    assert_eq!(delta2_data["text"], "Will be cancelled");
+
+    let cancel_resp = send_http(
+        running.port,
+        &format!(
+            "POST /api/session/stop HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\n{}: {}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            running.port, running.port, TOKEN_HEADER, running.token
+        ),
+    );
+    assert!(
+        cancel_resp.starts_with("HTTP/1.1 202"),
+        "POST /api/session/stop failed: {cancel_resp}"
+    );
+
+    let (end2, end2_data) = read_sse_event(&mut sse1);
+    assert_eq!(end2, "turn_end");
+    assert_eq!(end2_data["turn_id"], turn2_id);
+
+    let session_after_cancel = http_json_body(&send_http(
+        running.port,
+        &format!(
+            "GET /api/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}: {}\r\nConnection: close\r\n\r\n",
+            running.port, TOKEN_HEADER, running.token
+        ),
+    ));
+    assert!(session_after_cancel["streaming_draft"].is_null());
+
+    running.stop.store(true, Ordering::Relaxed);
+    assert_eq!(running.handle.join().unwrap(), 0);
+}
+
+#[test]
+fn session_stream_auth_rejects_missing_or_invalid_token_and_does_not_block_shutdown() {
+    let _reg_dir = test_registry_dir();
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("sse-auth-shutdown-repo");
+    init_git_repo(&repo);
+
+    let running = start_stoppable_surface_with_args(
+        &repo,
+        SurfaceArgs {
+            no_open: true,
+            ..SurfaceArgs::default()
+        },
+        None,
+    );
+
+    let bad_token = flip_last_hex_char(&running.token);
+    for req in [
+        format!(
+            "GET /api/session/stream HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            running.port
+        ),
+        format!(
+            "GET /api/session/stream?token={bad_token} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            running.port
+        ),
+        format!(
+            "GET /api/session/stream HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {bad_token}\r\nConnection: close\r\n\r\n",
+            running.port
+        ),
+        format!(
+            "GET /api/session/stream HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: blyte_token={bad_token}\r\nConnection: close\r\n\r\n",
+            running.port
+        ),
+    ] {
+        let resp = send_http(running.port, &req);
+        let (status, _) = parse_http_status_and_body(&resp);
+        assert_eq!(status, 403, "expected 403 for {req:?}, got: {resp}");
+    }
+
+    let (_open_sse, headers) = open_sse_stream(
+        running.port,
+        &format!(
+            "GET /api/session/stream?token={} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            running.token, running.port
+        ),
+    );
+    assert!(headers.starts_with("HTTP/1.1 200"));
+
+    let stop_started = Instant::now();
+    let stop_resp = send_http(
+        running.port,
+        &format!(
+            "POST /api/stop HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\n{}: {}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            running.port, running.port, TOKEN_HEADER, running.token
+        ),
+    );
+    assert!(
+        stop_resp.starts_with("HTTP/1.1 202"),
+        "POST /api/stop failed: {stop_resp}"
+    );
+
+    let exit_code = running.handle.join().unwrap();
+    assert_eq!(exit_code, 0);
+    assert!(
+        stop_started.elapsed() < Duration::from_secs(3),
+        "open SSE connection delayed shutdown: {:?}",
+        stop_started.elapsed()
+    );
+}
+
+#[test]
+fn resume_does_not_swallow_unreadable_or_corrupt_entries_jsonl_on_context_reset_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let conv_path = dir.path().join("conversation.jsonl");
+    let mut fresh_store =
+        blyte_cli::conversation_store::ConversationStore::new_for_fresh(conv_path.clone()).unwrap();
+    fresh_store
+        .rewrite(
+            Some("gemini-4-neon"),
+            None,
+            &[blyte_provider::Message::User("kept".into())],
+        )
+        .unwrap();
+    drop(fresh_store);
+    let (mut store, mut loaded) =
+        blyte_cli::conversation_store::ConversationStore::load(conv_path).unwrap();
+    assert!(loaded.is_some());
+
+    let corrupt_path = dir.path().join("corrupt-entries.jsonl");
+    std::fs::write(&corrupt_path, "{not-valid-json\n{\"seq\":1}\n").unwrap();
+    let corrupt_err = blyte_cli::serve::apply_resume_context_reset(
+        &corrupt_path,
+        &mut loaded,
+        &mut store,
+        "gemini-4-neon",
+    )
+    .expect_err("corrupt entries.jsonl must not be silently swallowed");
+    assert!(
+        corrupt_err.contains("corrupt-entries.jsonl"),
+        "unexpected error: {corrupt_err}"
+    );
+    assert!(loaded.is_some());
+
+    let unreadable_dir_path = dir.path().join("unreadable-entries.jsonl");
+    std::fs::create_dir(&unreadable_dir_path).unwrap();
+    let unreadable_err = blyte_cli::serve::apply_resume_context_reset(
+        &unreadable_dir_path,
+        &mut loaded,
+        &mut store,
+        "gemini-4-neon",
+    )
+    .expect_err("unreadable entries.jsonl must not be silently swallowed");
+    assert!(
+        unreadable_err.contains("unreadable-entries.jsonl"),
+        "unexpected error: {unreadable_err}"
+    );
+
+    let reset_path = dir.path().join("reset-entries.jsonl");
+    let reset_entry = blyte_cli::session::Entry {
+        seq: 1,
+        ts: 1_700_000_000,
+        body: EntryBody::ContextReset,
+    };
+    std::fs::write(
+        &reset_path,
+        format!("{}\n", serde_json::to_string(&reset_entry).unwrap()),
+    )
+    .unwrap();
+    let cleared = blyte_cli::serve::apply_resume_context_reset(
+        &reset_path,
+        &mut loaded,
+        &mut store,
+        "gemini-4-neon",
+    )
+    .unwrap();
+    assert!(cleared);
+    assert!(loaded.is_none());
 }

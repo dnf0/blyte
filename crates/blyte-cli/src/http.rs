@@ -29,6 +29,23 @@ pub struct Response {
     pub body: Vec<u8>,
 }
 
+/// Callback that drives a long-lived SSE connection after the HTTP headers are sent.
+pub type SseStreamFn = Box<dyn FnOnce(&mut TcpStream, &AtomicBool) + Send>;
+
+/// Result of handling an HTTP request: either a normal buffered [`Response`] or a long-lived
+/// server-sent event stream written directly to the connection until the client disconnects or
+/// the server begins shutting down.
+pub enum HandledResponse {
+    Buffered(Response),
+    Sse(SseStreamFn),
+}
+
+impl From<Response> for HandledResponse {
+    fn from(response: Response) -> Self {
+        Self::Buffered(response)
+    }
+}
+
 impl Request {
     pub fn query_value(&self, name: &str) -> Option<&str> {
         self.query
@@ -187,6 +204,24 @@ where
     )
 }
 
+pub fn serve_until_handled<F, S>(
+    listener: TcpListener,
+    should_stop: S,
+    handler: F,
+) -> std::io::Result<()>
+where
+    F: Fn(&Request) -> HandledResponse + Send + Sync + 'static,
+    S: Fn() -> bool,
+{
+    serve_until_handled_with_timeouts(
+        listener,
+        should_stop,
+        handler,
+        READ_TIMEOUT,
+        KEEP_ALIVE_IDLE_TIMEOUT,
+    )
+}
+
 pub fn serve_until_with_timeouts<F, S>(
     listener: TcpListener,
     should_stop: S,
@@ -196,6 +231,26 @@ pub fn serve_until_with_timeouts<F, S>(
 ) -> std::io::Result<()>
 where
     F: Fn(&Request) -> Response + Send + Sync + 'static,
+    S: Fn() -> bool,
+{
+    serve_until_handled_with_timeouts(
+        listener,
+        should_stop,
+        move |req| HandledResponse::Buffered(handler(req)),
+        read_timeout,
+        keep_alive_idle_timeout,
+    )
+}
+
+pub fn serve_until_handled_with_timeouts<F, S>(
+    listener: TcpListener,
+    should_stop: S,
+    handler: F,
+    read_timeout: Duration,
+    keep_alive_idle_timeout: Duration,
+) -> std::io::Result<()>
+where
+    F: Fn(&Request) -> HandledResponse + Send + Sync + 'static,
     S: Fn() -> bool,
 {
     let port = listener.local_addr()?.port();
@@ -309,6 +364,58 @@ where
     }
 }
 
+/// Returns `true` when the remote peer has closed or reset the TCP connection.
+pub fn is_peer_closed(stream: &TcpStream) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc <= 0 {
+            return false;
+        }
+        if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            return true;
+        }
+        if pfd.revents & libc::POLLIN != 0 {
+            let mut byte = [0u8; 1];
+            let n = unsafe {
+                libc::recv(
+                    fd,
+                    byte.as_mut_ptr().cast(),
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            return n == 0;
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stream;
+        false
+    }
+}
+
+fn write_sse_headers(stream: &mut TcpStream) -> bool {
+    let head = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/event-stream\r\n",
+        "Cache-Control: no-cache\r\n",
+        "X-Accel-Buffering: no\r\n",
+        "Connection: close\r\n",
+        "\r\n",
+    );
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    stream.write_all(head.as_bytes()).is_ok() && stream.flush().is_ok()
+}
+
 fn is_shutdown_path(request: &Request) -> bool {
     request.method == "POST"
         && (request.path == "/api/reload" || request.path == "/api/session/stop")
@@ -323,7 +430,7 @@ fn handle_connection<F>(
     read_timeout: Duration,
     keep_alive_idle_timeout: Duration,
 ) where
-    F: Fn(&Request) -> Response,
+    F: Fn(&Request) -> HandledResponse,
 {
     let mut pending = Vec::new();
     let mut handled: usize = 0;
@@ -353,27 +460,44 @@ fn handle_connection<F>(
         handled += 1;
         let shutdown_trigger = is_shutdown_path(&parsed.request);
 
-        let (response, panicked) =
+        let (handled_response, panicked) =
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 handler_arc(&parsed.request)
             })) {
                 Ok(resp) => (resp, false),
-                Err(_) => (Response::text(500, "internal error"), true),
+                Err(_) => (
+                    HandledResponse::Buffered(Response::text(500, "internal error")),
+                    true,
+                ),
             };
         drop(handler_arc);
 
-        let keep_alive = parsed.keep_alive
-            && !panicked
-            && !shutdown_trigger
-            && handled < KEEP_ALIVE_MAX_REQUESTS
-            && !stopping.load(Ordering::Acquire);
+        match handled_response {
+            HandledResponse::Buffered(response) => {
+                let keep_alive = parsed.keep_alive
+                    && !panicked
+                    && !shutdown_trigger
+                    && handled < KEEP_ALIVE_MAX_REQUESTS
+                    && !stopping.load(Ordering::Acquire);
 
-        let wrote_ok = write_response(&mut stream, response, keep_alive, keep_alive_idle_timeout);
-        if shutdown_trigger {
-            wake.wake();
-        }
-        if !keep_alive || !wrote_ok {
-            return;
+                let wrote_ok =
+                    write_response(&mut stream, response, keep_alive, keep_alive_idle_timeout);
+                if shutdown_trigger {
+                    wake.wake();
+                }
+                if !keep_alive || !wrote_ok {
+                    return;
+                }
+            }
+            HandledResponse::Sse(stream_fn) => {
+                if write_sse_headers(&mut stream) {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        stream_fn(&mut stream, stopping);
+                    }));
+                }
+                let _ = stream.shutdown(Shutdown::Write);
+                return;
+            }
         }
     }
 }
