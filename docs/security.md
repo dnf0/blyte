@@ -208,13 +208,45 @@ one blyte combined from this surface's own verified runs, turns started by anoth
 refused, and nothing reaches the default branch without a person merging it. Set
 `[surface] publish = "ask"` in `blyte.toml` to require explicit user approval before every publish.
 
+## Built-in web tools (`web_fetch` and `web_search`)
+
+Surface conversations include built-in `web_fetch` and `web_search` tools for reading public
+documentation and searching the web (enabled by default via `[surface] web = true` in `blyte.toml`
+and toggleable live in the surface UI). They are isolated by strict SSRF and scope controls:
+
+- **Surface-only and disabled during `tell`:** `web_fetch` and `web_search` are only exposed to
+  direct user turns on a surface. Dispatched implementer runs never receive them, and turns
+  initiated by another surface via `tell` cannot invoke them (just as `tell` turns cannot call
+  `publish` or `land`).
+- **HTTPS-only and no embedded credentials:** `web_fetch` accepts only `https://` URLs; `http://`,
+  `file://`, and other schemes are rejected, as are URLs containing embedded credentials
+  (`user:pass@host`).
+- **DNS and per-redirect IP validation:** Before connecting—and again on every redirect hop (up to
+  5 redirects)—blyte resolves the host's DNS records and validates every returned IP address,
+  pinning the TCP/TLS connection to the validated address to prevent DNS rebinding. Requests are
+  blocked if any resolved address falls in:
+  - loopback (`127.0.0.0/8`, `::1`);
+  - private RFC 1918 networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`);
+  - link-local and cloud instance metadata ranges (`169.254.0.0/16`, `fe80::/10`);
+  - carrier-grade NAT / CGNAT (`100.64.0.0/10`);
+  - IPv6 Unique Local Addresses / ULA (`fc00::/7`);
+  - unspecified (`0.0.0.0/8`, `::`), multicast, broadcast, and reserved/documentation/benchmark
+    ranges;
+  - IPv4-mapped IPv6 addresses (`::ffff:0:0/96`), which are unwrapped and checked against the same
+    IPv4 blocklist.
+- **Bounded and redacted responses:** Fetches enforce a 15-second timeout, a 512 KB raw download
+  cap, and a 24 KB extracted text cap. `web_search` uses `BRAVE_SEARCH_API_KEY` or `TAVILY_API_KEY`
+  when configured (or falls back to DuckDuckGo HTML over HTTPS) through the same SSRF-checked
+  transport, and all web tool outputs pass through blyte's secret redactor before reaching the
+  model.
+
 ## MCP integrations
 
 Surfaces can connect external tools over the Model Context Protocol (stdio or Streamable HTTP with OAuth 2.1 PKCE). Three safeguards apply by default:
 
-- **Untrusted `.mcp.json` protection:** Servers defined in a repository's `.mcp.json` are never spawned or connected automatically. They load in an `untrusted_project` state and require explicit user trust (**Trust & Connect** in the web surface Integrations panel). Approvals are fingerprinted against the server definition and saved in `~/.config/blyte/mcp-trust.json`, so any change to a project server's command, arguments, environment, URL, or headers invalidates prior trust until you approve it again.
-- **Approval policies:** Every MCP server defaults to `approval = "read_only"`, which only allows tools annotated as read-only (`readOnlyHint: true` and non-destructive) to execute without asking; mutating or unannotated tools require approval. Set `approval = "ask"` to require approval for every tool call on a server, or `approval = "auto"` only for integrations you want the model to invoke freely.
-- **Secret redaction and isolation:** Configured MCP HTTP header values, stdio environment values, and stored OAuth tokens (`~/.config/blyte/mcp-auth.json`, written `0600`) are included in blyte's redaction set so they are scrubbed from tool results, logs, and outgoing model requests, and are never returned by the surface's `/api/mcp/*` HTTP endpoints.
+- **Untrusted `.mcp.json` protection:** Servers defined in a repository's `.mcp.json` are never spawned or connected automatically. They load in an `untrusted_project` state and require explicit user trust (**Trust & Connect** in the web surface Integrations panel). Approvals are fingerprinted against the server definition—including command, arguments, environment, URL, headers, and per-tool approval overrides—and saved in `~/.config/blyte/mcp-trust.json`, so any change invalidates prior trust until you approve it again.
+- **Approval policies and per-tool overrides:** Every MCP server defaults to `approval = "read_only"`, which only allows tools annotated as read-only (`readOnlyHint: true` and non-destructive) to execute without asking; mutating or unannotated tools require approval. Set `approval = "ask"` to require approval for every tool call on a server, or `approval = "auto"` only for integrations you want the model to invoke freely. Individual tools can override the server default via `tool_approvals` in `mcp.json`/`.mcp.json` (or in the web surface Integrations drawer) using `"auto"`, `"ask"`, or `"deny"`—so you can keep a server on `read_only` while explicitly approving one safe mutation or denying a dangerous tool altogether.
+- **Secret redaction and isolation:** Configured MCP HTTP header values, stdio environment values, OAuth `client_secret` values, and stored OAuth tokens (`~/.config/blyte/mcp-auth.json`, written `0600`) are included in blyte's redaction set so they are scrubbed from tool results, logs, and outgoing model requests, and are never returned by the surface's `/api/mcp/*` HTTP endpoints.
 
 ## Containers
 
