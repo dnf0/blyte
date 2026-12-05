@@ -1,3 +1,9 @@
+## v0.110.0 (2026-12-05)
+
+### Feat
+
+- **surface,config**: allow omitting built-in default process prompt via include_default_process = false (#603)
+
 ## v0.109.3 (2026-12-05)
 
 ### Refactor
