@@ -12,6 +12,11 @@
 //! - Tool specifications are declared under `tools` with `type: "function"`.
 //! - Output token limit is passed via `max_completion_tokens`.
 
+use std::collections::BTreeMap;
+use std::io::BufRead;
+use std::ops::ControlFlow;
+use std::time::{Duration, Instant};
+
 use serde_json::{json, Value};
 
 use crate::{
@@ -302,6 +307,22 @@ impl OpenAi {
         body
     }
 
+    /// Serializes a normalised [`Request`] into an OpenAI-compatible streaming Chat Completions request body JSON.
+    pub fn streaming_body(&self, req: &Request) -> Value {
+        let mut body = self.body(req);
+        body["stream"] = json!(true);
+        body["stream_options"] = json!({"include_usage": true});
+        body
+    }
+
+    /// Parses an OpenAI-compatible Chat Completions SSE stream from a buffered reader, invoking `on_text` on each content delta.
+    pub fn parse_sse_reader<R: BufRead>(
+        reader: R,
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<Response, ProviderError> {
+        parse_openai_sse_reader(reader, on_text, None, None, Instant::now(), Duration::ZERO)
+    }
+
     /// Parses an OpenAI Chat Completions response JSON payload into a normalised [`Response`].
     pub fn parse(v: &Value) -> Result<Response, ProviderError> {
         if let Some(err) = v.get("error") {
@@ -370,35 +391,11 @@ impl OpenAi {
             .and_then(|r| r.as_str())
             .map(String::from);
 
-        let usage = if let Some(u) = v.get("usage") {
-            let prompt_tokens = u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
-            let cached = u
-                .get("prompt_tokens_details")
-                .and_then(|d| d.get("cached_tokens"))
-                .and_then(|x| x.as_u64())
-                .unwrap_or(0);
-            let input = prompt_tokens.saturating_sub(cached);
-
-            let completion_tokens = u
-                .get("completion_tokens")
-                .and_then(|x| x.as_u64())
-                .unwrap_or(0);
-            let thinking = u
-                .get("completion_tokens_details")
-                .and_then(|d| d.get("reasoning_tokens"))
-                .and_then(|x| x.as_u64())
-                .unwrap_or(0);
-            let output = completion_tokens.saturating_sub(thinking);
-
-            Usage {
-                input,
-                cached,
-                output,
-                thinking,
-            }
-        } else {
-            Usage::default()
-        };
+        let usage = v
+            .get("usage")
+            .filter(|u| u.is_object())
+            .map(parse_usage)
+            .unwrap_or_default();
 
         Ok(Response {
             text,
@@ -523,12 +520,369 @@ fn apply_openrouter_message_cache(convo: &mut [Value]) {
     }
 }
 
+fn parse_usage(u: &Value) -> Usage {
+    let prompt_tokens = u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+    let cached = u
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let input = prompt_tokens.saturating_sub(cached);
+
+    let completion_tokens = u
+        .get("completion_tokens")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let thinking = u
+        .get("completion_tokens_details")
+        .and_then(|d| d.get("reasoning_tokens"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let output = completion_tokens.saturating_sub(thinking);
+
+    Usage {
+        input,
+        cached,
+        output,
+        thinking,
+    }
+}
+
+fn openai_error_status(err: &Value) -> u16 {
+    if let Some(code) = err
+        .get("code")
+        .and_then(Value::as_u64)
+        .and_then(|c| u16::try_from(c).ok())
+    {
+        return code;
+    }
+    if let Some(code_str) = err.get("code").and_then(Value::as_str) {
+        if let Ok(code) = code_str.parse::<u16>() {
+            return code;
+        }
+        match code_str {
+            "rate_limit_exceeded" => return 429,
+            "invalid_api_key" => return 401,
+            "model_not_found" => return 404,
+            "context_length_exceeded" => return 400,
+            _ => {}
+        }
+    }
+    match err.get("type").and_then(Value::as_str) {
+        Some("invalid_request_error") => 400,
+        Some("authentication_error") => 401,
+        Some("permission_error") => 403,
+        Some("not_found_error") => 404,
+        Some("rate_limit_error") | Some("insufficient_quota") => 429,
+        Some("overloaded_error") => 503,
+        _ => 500,
+    }
+}
+
+#[derive(Default)]
+struct PendingToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+    arguments_value: Option<Value>,
+}
+
+#[derive(Default)]
+struct OpenAiStreamState {
+    text: String,
+    pending_tools: BTreeMap<usize, PendingToolCall>,
+    usage: Usage,
+    finish_reason: Option<String>,
+    saw_choice: bool,
+    saw_done: bool,
+    non_sse_body: String,
+}
+
+impl OpenAiStreamState {
+    fn handle_payload(
+        &mut self,
+        payload: &str,
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<ControlFlow<()>, ProviderError> {
+        let data = payload.trim();
+        if data.is_empty() {
+            return Ok(ControlFlow::Continue(()));
+        }
+        if data == "[DONE]" {
+            self.saw_done = true;
+            return Ok(ControlFlow::Break(()));
+        }
+
+        let chunk: Value = serde_json::from_str(data)
+            .map_err(|e| ProviderError::Parse(format!("failed to parse OpenAI SSE data: {e}")))?;
+
+        if let Some(err) = chunk.get("error").filter(|e| !e.is_null()) {
+            return Err(ProviderError::Api {
+                status: openai_error_status(err),
+                body: data.to_string(),
+            });
+        }
+
+        if let Some(u) = chunk.get("usage").filter(|u| u.is_object()) {
+            self.usage = parse_usage(u);
+        }
+
+        if let Some(choice) = chunk
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+        {
+            if let Some(err) = choice.get("error").filter(|e| !e.is_null()) {
+                return Err(ProviderError::Api {
+                    status: openai_error_status(err),
+                    body: data.to_string(),
+                });
+            }
+
+            self.saw_choice = true;
+
+            if let Some(reason) = choice
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .filter(|r| !r.is_empty())
+            {
+                self.finish_reason = Some(reason.to_string());
+            }
+
+            if let Some(delta) = choice.get("delta") {
+                if let Some(content) = delta.get("content").and_then(Value::as_str) {
+                    if !content.is_empty() {
+                        self.text.push_str(content);
+                        on_text(content);
+                    }
+                }
+
+                if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for tc in calls {
+                        let has_id = tc
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty());
+                        let idx = tc
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .map(|n| n as usize)
+                            .unwrap_or_else(|| {
+                                if has_id {
+                                    self.pending_tools.keys().next_back().map_or(0, |k| k + 1)
+                                } else {
+                                    self.pending_tools.keys().next_back().copied().unwrap_or(0)
+                                }
+                            });
+                        let entry = self.pending_tools.entry(idx).or_default();
+                        if let Some(id) = tc
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if entry.id.is_empty() {
+                                entry.id = id.to_string();
+                            }
+                        }
+                        if let Some(func) = tc.get("function") {
+                            if let Some(name) = func
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                entry.name.push_str(name);
+                            }
+                            match func.get("arguments") {
+                                Some(Value::String(s)) => entry.arguments.push_str(s),
+                                Some(Value::Object(map)) => {
+                                    entry.arguments_value = Some(Value::Object(map.clone()));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn finish(self) -> Result<Response, ProviderError> {
+        if !self.saw_done {
+            if !self.non_sse_body.is_empty() {
+                if let Ok(v) = serde_json::from_str::<Value>(&self.non_sse_body) {
+                    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                        return Err(ProviderError::Api {
+                            status: openai_error_status(err),
+                            body: self.non_sse_body,
+                        });
+                    }
+                }
+            }
+            return Err(ProviderError::Parse(
+                "truncated OpenAI SSE stream: missing [DONE] sentinel".to_string(),
+            ));
+        }
+
+        if self.finish_reason.as_deref() == Some("error") {
+            return Err(ProviderError::Api {
+                status: 500,
+                body: "OpenAI SSE stream terminated with finish_reason=error".to_string(),
+            });
+        }
+
+        if !self.saw_choice {
+            return Err(ProviderError::Parse(
+                "empty OpenAI SSE stream: no choices received".to_string(),
+            ));
+        }
+
+        let mut tool_calls = Vec::with_capacity(self.pending_tools.len());
+        for (idx, tc) in self.pending_tools {
+            let id = if tc.id.is_empty() {
+                format!("call_{idx}")
+            } else {
+                tc.id
+            };
+            let arguments = if !tc.arguments.trim().is_empty() {
+                serde_json::from_str(&tc.arguments).map_err(|e| {
+                    ProviderError::Parse(format!(
+                        "invalid tool call arguments JSON for '{}': {e}",
+                        tc.name
+                    ))
+                })?
+            } else {
+                tc.arguments_value.unwrap_or_else(|| json!({}))
+            };
+            tool_calls.push(ToolCall {
+                id,
+                name: tc.name,
+                arguments,
+                signature: None,
+            });
+        }
+
+        Ok(Response {
+            text: self.text,
+            tool_calls,
+            usage: self.usage,
+            finish_reason: self.finish_reason,
+        })
+    }
+}
+
+fn stream_io_error(
+    e: std::io::Error,
+    req_timeout: Option<Duration>,
+    started: Instant,
+) -> ProviderError {
+    let msg = e.to_string();
+    let is_timeout = matches!(
+        e.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) || msg.to_ascii_lowercase().contains("timed out")
+        || req_timeout.is_some_and(|t| started.elapsed() >= t);
+    let err = if is_timeout {
+        ProviderError::Transport(format!("timed out: {msg}"))
+    } else {
+        ProviderError::Transport(format!("stream read error: {msg}"))
+    };
+    crate::with_request_timeout_message(err, req_timeout, started)
+}
+
+fn is_complete_sse_payload(joined: &str) -> bool {
+    let trimmed = joined.trim();
+    trimmed == "[DONE]" || serde_json::from_str::<Value>(trimmed).is_ok()
+}
+
+fn parse_openai_sse_reader<R: BufRead>(
+    mut reader: R,
+    on_text: &mut dyn FnMut(&str),
+    deadline: Option<Instant>,
+    req_timeout: Option<Duration>,
+    started: Instant,
+    cap: Duration,
+) -> Result<Response, ProviderError> {
+    let mut state = OpenAiStreamState::default();
+    let mut data_lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+
+    loop {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(crate::with_request_timeout_message(
+                ProviderError::Transport(format!("timed out: stream exceeded {cap:?}")),
+                req_timeout,
+                started,
+            ));
+        }
+
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| stream_io_error(e, req_timeout, started))?;
+
+        if n == 0 {
+            if !data_lines.is_empty() {
+                let data = data_lines.join("\n");
+                let _ = state.handle_payload(&data, on_text)?;
+            }
+            break;
+        }
+
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            if !data_lines.is_empty() {
+                let data = data_lines.join("\n");
+                data_lines.clear();
+                if matches!(
+                    state.handle_payload(&data, on_text)?,
+                    ControlFlow::Break(())
+                ) {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if trimmed.starts_with(':')
+            || trimmed.starts_with("event:")
+            || trimmed.starts_with("id:")
+            || trimmed.starts_with("retry:")
+        {
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("data:") {
+            let payload = rest.strip_prefix(' ').unwrap_or(rest);
+            if !data_lines.is_empty() {
+                let pending = data_lines.join("\n");
+                if is_complete_sse_payload(&pending) {
+                    data_lines.clear();
+                    if matches!(
+                        state.handle_payload(&pending, on_text)?,
+                        ControlFlow::Break(())
+                    ) {
+                        break;
+                    }
+                }
+            }
+            data_lines.push(payload.to_string());
+        } else if state.non_sse_body.len() < 4096 {
+            state.non_sse_body.push_str(trimmed);
+            state.non_sse_body.push('\n');
+        }
+    }
+
+    state.finish()
+}
+
 impl Provider for OpenAi {
     /// Executes a synchronous completion request to `{base}/chat/completions`.
     fn complete(&self, req: &Request) -> Result<Response, ProviderError> {
         let url = format!("{}/chat/completions", self.base_url);
         let agent = crate::http_client();
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let mut req_builder = crate::apply_request_timeout(
             agent.post(&url).set("content-type", "application/json"),
             req.timeout,
@@ -546,6 +900,67 @@ impl Provider for OpenAi {
                     .into_json()
                     .map_err(|e| crate::body_read_error(e, req.timeout, started))?;
                 Self::parse(&v)
+            }
+            Err(ureq::Error::Status(status, r)) => Err(ProviderError::Api {
+                status,
+                body: r.into_string().unwrap_or_default(),
+            }),
+            Err(e) => Err(crate::with_request_timeout_message(
+                ProviderError::Transport(e.to_string()),
+                req.timeout,
+                started,
+            )),
+        }
+    }
+
+    /// Executes a live SSE streaming completion request to `{base}/chat/completions`.
+    fn complete_streaming(
+        &self,
+        req: &Request,
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<Response, ProviderError> {
+        let url = format!("{}/chat/completions", self.base_url);
+        let agent = crate::streaming_http_client();
+        let started = Instant::now();
+        let stream_cap = Duration::from_secs(crate::model_stream_cap_secs());
+        let cap = req.timeout.map_or(stream_cap, |t| stream_cap.min(t));
+        let deadline = started.checked_add(cap);
+
+        let mut req_builder = agent
+            .post(&url)
+            .set("content-type", "application/json")
+            .set("accept", "text/event-stream");
+        if req.timeout.is_some() {
+            req_builder = req_builder.timeout(cap);
+        }
+        if let Some(ref key) = self.api_key {
+            req_builder = req_builder.set("Authorization", &format!("Bearer {key}"));
+        }
+
+        let resp = req_builder.send_json(self.streaming_body(req));
+
+        match resp {
+            Ok(r) => {
+                let content_type = r.content_type().to_ascii_lowercase();
+                if content_type == "application/json" || content_type.ends_with("+json") {
+                    let v: Value = r
+                        .into_json()
+                        .map_err(|e| crate::body_read_error(e, req.timeout, started))?;
+                    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                        return Err(ProviderError::Api {
+                            status: openai_error_status(err),
+                            body: v.to_string(),
+                        });
+                    }
+                    let parsed = Self::parse(&v)?;
+                    if !parsed.text.is_empty() {
+                        on_text(&parsed.text);
+                    }
+                    Ok(parsed)
+                } else {
+                    let reader = std::io::BufReader::new(r.into_reader());
+                    parse_openai_sse_reader(reader, on_text, deadline, req.timeout, started, cap)
+                }
             }
             Err(ureq::Error::Status(status, r)) => Err(ProviderError::Api {
                 status,

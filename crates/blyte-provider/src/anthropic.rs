@@ -11,6 +11,11 @@
 //! - Prompt caching marks cache breakpoints on the last tool and the newest message block; cache
 //!   writes count as input tokens, and cache reads are tracked via `cache_read_input_tokens`.
 
+use std::collections::BTreeMap;
+use std::io::BufRead;
+use std::ops::ControlFlow;
+use std::time::{Duration, Instant};
+
 use serde_json::{json, Value};
 
 use crate::{
@@ -250,6 +255,21 @@ impl Anthropic {
         body
     }
 
+    /// Serializes a normalised [`Request`] into Anthropic's streaming Messages API request body JSON.
+    pub fn streaming_body(&self, req: &Request) -> Value {
+        let mut body = self.body(req);
+        body["stream"] = json!(true);
+        body
+    }
+
+    /// Parses an Anthropic SSE stream from a buffered reader, invoking `on_text` on each `text_delta`.
+    pub fn parse_sse_reader<R: BufRead>(
+        reader: R,
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<Response, ProviderError> {
+        parse_anthropic_sse_reader(reader, on_text, None, None, Instant::now(), Duration::ZERO)
+    }
+
     /// Parses an Anthropic Messages API response JSON payload into a normalised [`Response`].
     ///
     /// # Parameters
@@ -401,11 +421,358 @@ fn mark_last_cacheable_block(msg: &mut Value) -> bool {
     true
 }
 
+struct PendingToolUse {
+    id: String,
+    name: String,
+    input_json: String,
+    initial_input: Option<Value>,
+}
+
+#[derive(Default)]
+struct AnthropicStreamState {
+    text: String,
+    pending_tools: BTreeMap<usize, PendingToolUse>,
+    input_tokens: u64,
+    cache_creation_input_tokens: u64,
+    cache_read_input_tokens: u64,
+    output_tokens: u64,
+    finish_reason: Option<String>,
+    saw_message_stop: bool,
+    non_sse_body: String,
+}
+
+impl AnthropicStreamState {
+    fn apply_usage(&mut self, u: &Value) {
+        if let Some(n) = u.get("input_tokens").and_then(Value::as_u64) {
+            self.input_tokens = n;
+        }
+        if let Some(n) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
+            self.cache_creation_input_tokens = n;
+        }
+        if let Some(n) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
+            self.cache_read_input_tokens = n;
+        }
+        if let Some(n) = u.get("output_tokens").and_then(Value::as_u64) {
+            self.output_tokens = n;
+        }
+    }
+
+    fn handle_event(
+        &mut self,
+        event_name: Option<&str>,
+        data: &str,
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<ControlFlow<()>, ProviderError> {
+        if data.trim().is_empty() {
+            if event_name == Some("error") {
+                return Err(ProviderError::Api {
+                    status: 500,
+                    body: "error event with empty data".to_string(),
+                });
+            }
+            if event_name == Some("message_stop") {
+                self.saw_message_stop = true;
+                return Ok(ControlFlow::Break(()));
+            }
+            return Ok(ControlFlow::Continue(()));
+        }
+
+        let v: Value = match serde_json::from_str(data) {
+            Ok(v) => v,
+            Err(e) => {
+                if event_name == Some("error") {
+                    return Err(ProviderError::Api {
+                        status: 500,
+                        body: data.to_string(),
+                    });
+                }
+                return Err(ProviderError::Parse(format!(
+                    "failed to parse Anthropic SSE data: {e}"
+                )));
+            }
+        };
+
+        let event_type = v.get("type").and_then(Value::as_str).or(event_name);
+
+        if event_name == Some("error")
+            || event_type == Some("error")
+            || v.get("error").is_some_and(|e| !e.is_null())
+        {
+            return Err(ProviderError::Api {
+                status: anthropic_error_status(&v),
+                body: data.to_string(),
+            });
+        }
+
+        match event_type {
+            Some("message_start") => {
+                if let Some(msg) = v.get("message") {
+                    if let Some(u) = msg.get("usage") {
+                        self.apply_usage(u);
+                    }
+                    if let Some(sr) = msg.get("stop_reason").and_then(Value::as_str) {
+                        self.finish_reason = Some(sr.to_string());
+                    }
+                }
+            }
+            Some("content_block_start") => {
+                let index = v.get("index").and_then(Value::as_u64).map(|n| n as usize);
+                if let Some(block) = v.get("content_block") {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if let Some(text) = block.get("text").and_then(Value::as_str) {
+                                if !text.is_empty() {
+                                    self.text.push_str(text);
+                                    on_text(text);
+                                }
+                            }
+                        }
+                        Some("tool_use") => {
+                            let idx = index.unwrap_or_else(|| {
+                                self.pending_tools.keys().next_back().map_or(0, |k| k + 1)
+                            });
+                            let id = block
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let name = block
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let initial_input = block.get("input").cloned();
+                            self.pending_tools.insert(
+                                idx,
+                                PendingToolUse {
+                                    id,
+                                    name,
+                                    input_json: String::new(),
+                                    initial_input,
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some("content_block_delta") => {
+                let index = v.get("index").and_then(Value::as_u64).map(|n| n as usize);
+                if let Some(delta) = v.get("delta") {
+                    match delta.get("type").and_then(Value::as_str) {
+                        Some("text_delta") => {
+                            if let Some(chunk) = delta.get("text").and_then(Value::as_str) {
+                                if !chunk.is_empty() {
+                                    self.text.push_str(chunk);
+                                    on_text(chunk);
+                                }
+                            }
+                        }
+                        Some("input_json_delta") => {
+                            if let Some(partial) = delta.get("partial_json").and_then(Value::as_str)
+                            {
+                                let Some(idx) = index else {
+                                    return Err(ProviderError::Parse(
+                                        "input_json_delta missing content block index".to_string(),
+                                    ));
+                                };
+                                let Some(tool) = self.pending_tools.get_mut(&idx) else {
+                                    return Err(ProviderError::Parse(format!(
+                                        "input_json_delta for unknown content block index {idx}"
+                                    )));
+                                };
+                                tool.input_json.push_str(partial);
+                            }
+                        }
+                        Some("thinking_delta") | Some("signature_delta") => {}
+                        _ => {}
+                    }
+                }
+            }
+            Some("content_block_stop") | Some("ping") => {}
+            Some("message_delta") => {
+                if let Some(delta) = v.get("delta") {
+                    if let Some(sr) = delta.get("stop_reason").and_then(Value::as_str) {
+                        self.finish_reason = Some(sr.to_string());
+                    }
+                }
+                if let Some(u) = v.get("usage") {
+                    self.apply_usage(u);
+                }
+            }
+            Some("message_stop") => {
+                self.saw_message_stop = true;
+                return Ok(ControlFlow::Break(()));
+            }
+            _ => {}
+        }
+
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn finish(self) -> Result<Response, ProviderError> {
+        if !self.saw_message_stop {
+            if !self.non_sse_body.is_empty() {
+                if let Ok(v) = serde_json::from_str::<Value>(&self.non_sse_body) {
+                    if v.get("type").and_then(Value::as_str) == Some("error")
+                        || v.get("error").is_some_and(|e| !e.is_null())
+                    {
+                        return Err(ProviderError::Api {
+                            status: anthropic_error_status(&v),
+                            body: self.non_sse_body,
+                        });
+                    }
+                }
+            }
+            return Err(ProviderError::Parse(
+                "incomplete Anthropic SSE stream: missing message_stop".to_string(),
+            ));
+        }
+
+        let mut tool_calls = Vec::with_capacity(self.pending_tools.len());
+        for (_, tool) in self.pending_tools {
+            let arguments = if !tool.input_json.trim().is_empty() {
+                serde_json::from_str(&tool.input_json).map_err(|e| {
+                    ProviderError::Parse(format!(
+                        "invalid tool_use input JSON for '{}': {e}",
+                        tool.name
+                    ))
+                })?
+            } else {
+                tool.initial_input.unwrap_or_else(|| json!({}))
+            };
+            tool_calls.push(ToolCall {
+                id: tool.id,
+                name: tool.name,
+                arguments,
+                signature: None,
+            });
+        }
+
+        Ok(Response {
+            text: self.text,
+            tool_calls,
+            usage: Usage {
+                input: self.input_tokens + self.cache_creation_input_tokens,
+                cached: self.cache_read_input_tokens,
+                output: self.output_tokens,
+                thinking: 0,
+            },
+            finish_reason: self.finish_reason,
+        })
+    }
+}
+
+fn anthropic_error_status(v: &Value) -> u16 {
+    let err_type = v
+        .get("error")
+        .and_then(|e| e.get("type"))
+        .and_then(Value::as_str);
+    match err_type {
+        Some("invalid_request_error") => 400,
+        Some("authentication_error") => 401,
+        Some("permission_error") => 403,
+        Some("not_found_error") => 404,
+        Some("request_too_large") => 413,
+        Some("rate_limit_error") => 429,
+        Some("overloaded_error") => 503,
+        _ => 500,
+    }
+}
+
+fn stream_io_error(
+    e: std::io::Error,
+    req_timeout: Option<Duration>,
+    started: Instant,
+) -> ProviderError {
+    let msg = e.to_string();
+    let is_timeout = matches!(
+        e.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) || msg.to_ascii_lowercase().contains("timed out")
+        || req_timeout.is_some_and(|t| started.elapsed() >= t);
+    let err = if is_timeout {
+        ProviderError::Transport(format!("timed out: {msg}"))
+    } else {
+        ProviderError::Transport(format!("stream read error: {msg}"))
+    };
+    crate::with_request_timeout_message(err, req_timeout, started)
+}
+
+fn parse_anthropic_sse_reader<R: BufRead>(
+    mut reader: R,
+    on_text: &mut dyn FnMut(&str),
+    deadline: Option<Instant>,
+    req_timeout: Option<Duration>,
+    started: Instant,
+    cap: Duration,
+) -> Result<Response, ProviderError> {
+    let mut state = AnthropicStreamState::default();
+    let mut event_name: Option<String> = None;
+    let mut data_lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+
+    loop {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(crate::with_request_timeout_message(
+                ProviderError::Transport(format!("timed out: stream exceeded {cap:?}")),
+                req_timeout,
+                started,
+            ));
+        }
+
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| stream_io_error(e, req_timeout, started))?;
+
+        if n == 0 {
+            if !data_lines.is_empty() || event_name.is_some() {
+                let data = data_lines.join("\n");
+                let _ = state.handle_event(event_name.as_deref(), &data, on_text)?;
+            }
+            break;
+        }
+
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            if !data_lines.is_empty() || event_name.is_some() {
+                let data = data_lines.join("\n");
+                let ev = event_name.take();
+                data_lines.clear();
+                if matches!(
+                    state.handle_event(ev.as_deref(), &data, on_text)?,
+                    ControlFlow::Break(())
+                ) {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if trimmed.starts_with(':') || trimmed.starts_with("id:") || trimmed.starts_with("retry:") {
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("event:") {
+            event_name = Some(rest.trim().to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("data:") {
+            let payload = rest.strip_prefix(' ').unwrap_or(rest);
+            data_lines.push(payload.to_string());
+        } else if state.non_sse_body.len() < 4096 {
+            state.non_sse_body.push_str(trimmed);
+            state.non_sse_body.push('\n');
+        }
+    }
+
+    state.finish()
+}
+
 impl Provider for Anthropic {
     fn complete(&self, req: &Request) -> Result<Response, ProviderError> {
         let url = format!("{}/messages", self.api_root);
         let agent = crate::http_client();
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let resp = crate::apply_request_timeout(
             agent
                 .post(&url)
@@ -422,6 +789,67 @@ impl Provider for Anthropic {
                     .into_json()
                     .map_err(|e| crate::body_read_error(e, req.timeout, started))?;
                 Self::parse(&v)
+            }
+            Err(ureq::Error::Status(status, r)) => Err(ProviderError::Api {
+                status,
+                body: r.into_string().unwrap_or_default(),
+            }),
+            Err(e) => Err(crate::with_request_timeout_message(
+                ProviderError::Transport(e.to_string()),
+                req.timeout,
+                started,
+            )),
+        }
+    }
+
+    fn complete_streaming(
+        &self,
+        req: &Request,
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<Response, ProviderError> {
+        let url = format!("{}/messages", self.api_root);
+        let agent = crate::streaming_http_client();
+        let started = Instant::now();
+        let stream_cap = Duration::from_secs(crate::model_stream_cap_secs());
+        let cap = req.timeout.map_or(stream_cap, |t| stream_cap.min(t));
+        let deadline = started.checked_add(cap);
+
+        let mut req_builder = agent
+            .post(&url)
+            .set("x-api-key", &self.api_key)
+            .set("anthropic-version", ANTHROPIC_VERSION)
+            .set("content-type", "application/json")
+            .set("accept", "text/event-stream");
+        if req.timeout.is_some() {
+            req_builder = req_builder.timeout(cap);
+        }
+
+        let resp = req_builder.send_json(self.streaming_body(req));
+
+        match resp {
+            Ok(r) => {
+                let content_type = r.content_type().to_ascii_lowercase();
+                if content_type == "application/json" || content_type.ends_with("+json") {
+                    let v: Value = r
+                        .into_json()
+                        .map_err(|e| crate::body_read_error(e, req.timeout, started))?;
+                    if v.get("type").and_then(Value::as_str) == Some("error")
+                        || v.get("error").is_some_and(|e| !e.is_null())
+                    {
+                        return Err(ProviderError::Api {
+                            status: anthropic_error_status(&v),
+                            body: v.to_string(),
+                        });
+                    }
+                    let parsed = Self::parse(&v)?;
+                    if !parsed.text.is_empty() {
+                        on_text(&parsed.text);
+                    }
+                    Ok(parsed)
+                } else {
+                    let reader = std::io::BufReader::new(r.into_reader());
+                    parse_anthropic_sse_reader(reader, on_text, deadline, req.timeout, started, cap)
+                }
             }
             Err(ureq::Error::Status(status, r)) => Err(ProviderError::Api {
                 status,
