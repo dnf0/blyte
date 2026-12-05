@@ -6968,3 +6968,32 @@ fn surface_web_endpoint_requires_auth_toggles_state_and_reflects_in_session_and_
     assert_eq!(s2.status, 200);
     assert_eq!(parse_json(&s2)["web_enabled"], true);
 }
+
+#[test]
+fn serve_fails_when_blyte_toml_is_malformed() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("malformed-config-repo");
+    init_repo_with_commit(&repo);
+    write_file(&repo.join("blyte.toml"), "[surface\nweb = invalid\n");
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut opener = |_: &str| {};
+    let code = run_with_hooks(
+        &SurfaceArgs {
+            no_open: true,
+            ..Default::default()
+        },
+        default_repl_config(repo),
+        &mut out,
+        &mut err,
+        &mut opener,
+        Arc::new(AtomicBool::new(false)),
+    );
+    assert_eq!(code, 1);
+    let err_str = String::from_utf8(err).unwrap();
+    assert!(
+        err_str.contains("blyte.toml") && err_str.contains("repository configuration"),
+        "expected blyte.toml configuration load error, got: {err_str}"
+    );
+}

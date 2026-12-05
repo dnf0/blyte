@@ -971,6 +971,10 @@ fn session_response(surface: &Surface) -> Response {
         }),
         Err(err) => return json_error(500, err),
     };
+    let web_enabled = match surface.session.web_enabled() {
+        Ok(v) => v,
+        Err(err) => return json_error(500, err),
+    };
     Response::json(
         200,
         &serde_json::json!({
@@ -989,7 +993,7 @@ fn session_response(surface: &Surface) -> Response {
             "queued": info.queued,
             "last_seq": info.last_seq,
             "state": info.state,
-            "web_enabled": info.web_enabled,
+            "web_enabled": web_enabled,
             "context": context_json(surface),
             "streaming_draft": streaming_draft,
         }),
@@ -2435,12 +2439,16 @@ fn handle_mcp_list_servers(surface: &Surface) -> Response {
         .into_iter()
         .map(|snap| mcp_server_to_api(surface, snap, &auth_store))
         .collect();
+    let web_enabled = match surface.session.web_enabled() {
+        Ok(v) => v,
+        Err(e) => return json_error(500, e),
+    };
     match serde_json::to_value(&servers) {
         Ok(val) => Response::json(
             200,
             &serde_json::json!({
                 "servers": val,
-                "web_enabled": surface.session.web_enabled(),
+                "web_enabled": web_enabled,
             }),
         ),
         Err(e) => json_error(500, format!("failed to serialize MCP servers: {e}")),
@@ -2455,7 +2463,9 @@ fn handle_post_surface_web(surface: &Surface, req: &Request) -> Response {
     let Some(enabled) = body.get("enabled").and_then(|v| v.as_bool()) else {
         return json_error(400, "field enabled must be a boolean");
     };
-    surface.session.set_web_enabled(enabled);
+    if let Err(e) = surface.session.set_web_enabled(enabled) {
+        return json_error(500, e);
+    }
     Response::json(200, &serde_json::json!({ "web_enabled": enabled }))
 }
 
@@ -5249,11 +5259,15 @@ where
             blyte_agent::tools::set_global_web_tools(self.prev.take());
         }
     }
-    let initial_web_enabled = crate::config::load_with_fallback(&main_checkout)
-        .ok()
-        .flatten()
-        .map(|(cfg, _)| cfg.surface.web)
-        .unwrap_or(true);
+    let initial_web_enabled = match crate::config::load_with_fallback(&main_checkout) {
+        Ok(Some((cfg, _))) => cfg.surface.web,
+        Ok(None) => true,
+        Err(e) => {
+            let _ = writeln!(err, "blyte: failed to load repository configuration: {e}");
+            let _ = err.flush();
+            return 1;
+        }
+    };
     let web_enabled_flag = Arc::new(std::sync::atomic::AtomicBool::new(initial_web_enabled));
     let web_enabled_for_session = Arc::clone(&web_enabled_flag);
     let mut _global_mcp_guard: Option<GlobalMcpToolsGuard> = None;
@@ -5323,7 +5337,11 @@ where
         },
     ) {
         Ok(s) => {
-            s.replace_web_enabled_flag(Arc::clone(&web_enabled_flag));
+            if let Err(e) = s.replace_web_enabled_flag(Arc::clone(&web_enabled_flag)) {
+                let _ = writeln!(err, "blyte: {e}");
+                let _ = err.flush();
+                return 1;
+            }
             s
         }
         Err(e) => {

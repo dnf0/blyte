@@ -536,8 +536,13 @@ fn build_pinned_agent(
         .build()
 }
 
-fn redactor_for_root(root: &Path) -> Redactor {
-    Redactor::for_root(root).unwrap_or_else(|_| Redactor::from_pairs(Vec::new()))
+fn redactor_for_root(root: &Path) -> Result<Redactor, String> {
+    Redactor::for_root(root).map_err(|e| {
+        format!(
+            "failed to initialize secret redactor for {}: {e}",
+            root.display()
+        )
+    })
 }
 
 /// Fetches a public HTTPS URL with SSRF protection, manual redirect validation,
@@ -553,6 +558,7 @@ pub fn web_fetch_with_config(
     root: &Path,
 ) -> Result<String, String> {
     let mut current = ParsedUrl::parse(url, config.allow_insecure_loopback)?;
+    let redactor = redactor_for_root(root)?;
     let mut redirects = 0usize;
 
     let response = loop {
@@ -623,7 +629,6 @@ pub fn web_fetch_with_config(
         normalize_plain_text(&body)
     };
 
-    let redactor = redactor_for_root(root);
     let formatted = format_extracted_output(
         &extracted,
         config.max_output_bytes,
@@ -769,6 +774,9 @@ pub fn html_to_text(html: &str) -> String {
                 i += end_rel + 1;
                 continue;
             }
+            out.push('<');
+            i += 1;
+            continue;
         }
 
         let next_tag = html[i..].find('<').map(|p| i + p).unwrap_or(len);
@@ -928,6 +936,7 @@ fn web_search_for_root(
     if trimmed_query.is_empty() {
         return Err("web_search query must not be empty".to_string());
     }
+    let redactor = redactor_for_root(root)?;
     let limit = max_results
         .unwrap_or(DEFAULT_SEARCH_MAX_RESULTS)
         .clamp(MIN_SEARCH_MAX_RESULTS, MAX_SEARCH_MAX_RESULTS);
@@ -955,7 +964,6 @@ fn web_search_for_root(
     let filtered = filter_search_results(raw_results, limit, normalized_domains.as_deref());
     let formatted = format_search_results(trimmed_query, provider_name, &filtered);
     let scrubbed = scrub_secret_value(&formatted, secret_used.as_deref());
-    let redactor = redactor_for_root(root);
     Ok(redactor.apply(&scrubbed))
 }
 

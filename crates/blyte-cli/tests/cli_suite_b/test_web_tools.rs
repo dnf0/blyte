@@ -12,8 +12,9 @@ use blyte_agent::shell::LocalShell;
 use blyte_agent::tools;
 use blyte_cli::config::RepoConfig;
 use blyte_cli::web_tools::{
-    extract_and_sanitize_html, filter_search_results, is_blocked_ip, parse_duckduckgo_html,
-    web_fetch, web_fetch_with_config, SurfaceWebTools, WebFetchConfig, DEFAULT_MAX_OUTPUT_BYTES,
+    extract_and_sanitize_html, filter_search_results, html_to_text, is_blocked_ip,
+    parse_duckduckgo_html, web_fetch, web_fetch_with_config, SurfaceWebTools, WebFetchConfig,
+    DEFAULT_MAX_OUTPUT_BYTES,
 };
 use serde_json::json;
 
@@ -319,4 +320,50 @@ fn web_tools_never_exposed_in_implementer_or_research_modes() {
     assert!(disabled_exec.is_error);
 
     tools::set_web_tools(None);
+}
+
+#[test]
+fn html_to_text_terminates_on_unclosed_angle_brackets() {
+    assert_eq!(html_to_text("a < b"), "a < b");
+    assert_eq!(html_to_text("a < b < c"), "a < b < c");
+    assert_eq!(html_to_text("<p>hello <unclosed"), "hello <unclosed");
+    assert_eq!(html_to_text("<<<"), "<<<");
+    assert_eq!(html_to_text("<"), "<");
+}
+
+#[test]
+fn web_fetch_and_web_search_fail_when_redactor_root_is_unreadable() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(tmp.path().join(".env")).unwrap();
+
+    let cfg = WebFetchConfig {
+        allow_insecure_loopback: true,
+        ..WebFetchConfig::default()
+    };
+    let fetch_err = web_fetch_with_config("http://127.0.0.1:9/page", &cfg, tmp.path())
+        .expect_err("expected web_fetch to fail when .env cannot be read by Redactor::for_root");
+    assert!(
+        fetch_err.contains("secret redactor") && fetch_err.contains(".env"),
+        "unexpected web_fetch error: {fetch_err}"
+    );
+
+    let enabled = Arc::new(AtomicBool::new(true));
+    let access = SurfaceWebTools::with_config(enabled, cfg);
+    let search_outcome = blyte_agent::tools::WebToolAccess::execute(
+        &access,
+        "web_search",
+        &json!({ "query": "rust" }),
+        tmp.path(),
+    )
+    .expect("expected web_search to be handled");
+    assert!(
+        search_outcome.is_error,
+        "expected web_search to fail when .env cannot be read"
+    );
+    assert!(
+        search_outcome.content.contains("secret redactor")
+            && search_outcome.content.contains(".env"),
+        "unexpected web_search error: {}",
+        search_outcome.content
+    );
 }

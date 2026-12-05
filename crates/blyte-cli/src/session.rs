@@ -958,7 +958,6 @@ pub struct SessionInfo {
     pub queued: usize,
     pub last_seq: u64,
     pub state: SurfaceState,
-    pub web_enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -2325,6 +2324,14 @@ impl Shared {
         lock_stream_hub_mutex(&self.stream_hub)
     }
 
+    fn lock_web_enabled(
+        &self,
+    ) -> Result<MutexGuard<'_, Arc<std::sync::atomic::AtomicBool>>, String> {
+        self.web_enabled
+            .lock()
+            .map_err(|_| "session web_enabled mutex is poisoned".to_string())
+    }
+
     fn stream_start_turn(&self) -> Result<u64, String> {
         let mut hub = self.lock_stream_hub()?;
         hub.next_turn_id += 1;
@@ -3114,48 +3121,32 @@ impl Session {
             queued: state.queue.len(),
             last_seq: state.last_seq,
             state: state.surface_state,
-            web_enabled: self.web_enabled(),
         }
     }
 
-    pub fn web_enabled(&self) -> bool {
-        let flag = self
-            .guard
-            .shared
-            .web_enabled
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        flag.load(std::sync::atomic::Ordering::Relaxed)
+    pub fn web_enabled(&self) -> Result<bool, String> {
+        let flag = self.guard.shared.lock_web_enabled()?;
+        Ok(flag.load(std::sync::atomic::Ordering::Relaxed))
     }
 
-    pub fn set_web_enabled(&self, enabled: bool) {
-        let flag = self
-            .guard
-            .shared
-            .web_enabled
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+    pub fn set_web_enabled(&self, enabled: bool) -> Result<(), String> {
+        let flag = self.guard.shared.lock_web_enabled()?;
         flag.store(enabled, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
-    pub fn replace_web_enabled_flag(&self, new_flag: Arc<std::sync::atomic::AtomicBool>) {
-        let mut flag = self
-            .guard
-            .shared
-            .web_enabled
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+    pub fn replace_web_enabled_flag(
+        &self,
+        new_flag: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), String> {
+        let mut flag = self.guard.shared.lock_web_enabled()?;
         *flag = new_flag;
+        Ok(())
     }
 
-    pub fn web_enabled_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
-        let flag = self
-            .guard
-            .shared
-            .web_enabled
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        Arc::clone(&flag)
+    pub fn web_enabled_flag(&self) -> Result<Arc<std::sync::atomic::AtomicBool>, String> {
+        let flag = self.guard.shared.lock_web_enabled()?;
+        Ok(Arc::clone(&flag))
     }
 
     pub fn set_model(&self, model: &str) -> Result<(), String> {
@@ -4361,6 +4352,53 @@ mod tests {
         ] {
             assert!(
                 err.contains("stream redactor") && err.contains("poisoned"),
+                "{label} returned unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn web_enabled_methods_fail_when_mutex_is_poisoned() {
+        struct NoopRunner;
+        impl PromptRunner for NoopRunner {
+            fn run(
+                &mut self,
+                _prompt: &str,
+                _model: &str,
+                _emit: &(dyn Fn(EntryBody) + Sync),
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+        let shared = Arc::clone(&session.guard.shared);
+        let poisoned = Arc::clone(&shared);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.web_enabled.lock().unwrap();
+            panic!("intentional web_enabled poison");
+        })
+        .join();
+
+        for (label, err) in [
+            ("web_enabled", session.web_enabled().unwrap_err()),
+            (
+                "set_web_enabled",
+                session.set_web_enabled(false).unwrap_err(),
+            ),
+            (
+                "replace_web_enabled_flag",
+                session
+                    .replace_web_enabled_flag(Arc::new(std::sync::atomic::AtomicBool::new(false)))
+                    .unwrap_err(),
+            ),
+            (
+                "web_enabled_flag",
+                session.web_enabled_flag().err().unwrap(),
+            ),
+        ] {
+            assert!(
+                err.contains("web_enabled") && err.contains("poisoned"),
                 "{label} returned unexpected error: {err}"
             );
         }
