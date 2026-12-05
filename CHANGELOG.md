@@ -1,3 +1,9 @@
+## v0.109.0 (2026-12-05)
+
+### Feat
+
+- **surface**: support stopping any surface, auto-redirect on stop, and one-click Reload all stale (#596)
+
 ## v0.108.0 (2026-12-05)
 
 ### Feat
