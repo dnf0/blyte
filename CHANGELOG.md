@@ -1,3 +1,9 @@
+## v0.100.1 (2026-12-05)
+
+### Fix
+
+- **dispatch**: fast-fail before worktree creation when provider auth is expired (#571)
+
 ## v0.100.0 (2026-12-05)
 
 ### Feat
