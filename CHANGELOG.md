@@ -1,3 +1,9 @@
+## v0.107.0 (2026-12-05)
+
+### Feat
+
+- **surface,docs**: wire custom [[surface.auth_checks]] into health banner and document blyte rebuild (#590)
+
 ## v0.106.0 (2026-12-05)
 
 ### Feat
