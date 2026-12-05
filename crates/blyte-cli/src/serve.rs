@@ -2912,16 +2912,20 @@ fn check_single_provider(
     }
 }
 
-fn current_reauth_snapshot(surface: &Surface) -> (bool, Option<String>) {
+fn current_reauth_snapshot(surface: &Surface) -> Result<(bool, Option<String>), String> {
     surface
         .open_codes
         .provider_reauth_state
         .lock()
         .map(|s| (s.in_progress, s.last_error.clone()))
-        .unwrap_or((false, None))
+        .map_err(|e| format!("provider_reauth_state lock poisoned: {e}"))
 }
 
-fn evaluate_provider_health(surface: &Surface, now: u64, force: bool) -> ProviderHealthPayload {
+fn evaluate_provider_health(
+    surface: &Surface,
+    now: u64,
+    force: bool,
+) -> Result<ProviderHealthPayload, String> {
     let surface_model = surface.session.info().model;
     let dispatch_model = distinct_dispatch_model(surface, &surface_model);
     if !force {
@@ -2932,11 +2936,11 @@ fn evaluate_provider_health(surface: &Surface, now: u64, force: bool) -> Provide
                     && now >= cached.checked_at
                     && now - cached.checked_at < PROVIDER_HEALTH_CACHE_TTL_SECS
                 {
-                    let (reauth_in_progress, reauth_error) = current_reauth_snapshot(surface);
+                    let (reauth_in_progress, reauth_error) = current_reauth_snapshot(surface)?;
                     let mut payload = cached.payload.clone();
                     payload.reauth_in_progress = reauth_in_progress;
                     payload.reauth_error = reauth_error;
-                    return payload;
+                    return Ok(payload);
                 }
             }
         }
@@ -2981,7 +2985,7 @@ fn evaluate_provider_health(surface: &Surface, now: u64, force: bool) -> Provide
             }
         }
     }
-    let (reauth_in_progress, reauth_error) = current_reauth_snapshot(surface);
+    let (reauth_in_progress, reauth_error) = current_reauth_snapshot(surface)?;
     let payload = ProviderHealthPayload {
         status: primary.status,
         provider: primary.provider,
@@ -3001,7 +3005,7 @@ fn evaluate_provider_health(surface: &Surface, now: u64, force: bool) -> Provide
             payload: payload.clone(),
         });
     }
-    payload
+    Ok(payload)
 }
 
 fn handle_provider_health(surface: &Surface, req: &Request, now: u64) -> Response {
@@ -3009,8 +3013,10 @@ fn handle_provider_health(surface: &Surface, req: &Request, now: u64) -> Respons
         req.query_value("force"),
         Some("1") | Some("true") | Some("yes")
     );
-    let payload = evaluate_provider_health(surface, now, force);
-    Response::json(200, &payload.to_json())
+    match evaluate_provider_health(surface, now, force) {
+        Ok(payload) => Response::json(200, &payload.to_json()),
+        Err(err) => json_error(500, err),
+    }
 }
 
 fn truncate_reauth_output(raw: &str, max_chars: usize) -> String {
@@ -3134,7 +3140,10 @@ fn handle_post_provider_reauth(surface: &Surface, req: &Request, now: u64) -> Re
     let target_provider = match explicit_target {
         Some(p) => p,
         None => {
-            let health = evaluate_provider_health(surface, now, false);
+            let health = match evaluate_provider_health(surface, now, false) {
+                Ok(payload) => payload,
+                Err(err) => return json_error(500, err),
+            };
             let inferred = if health.status != "healthy" {
                 canonical_reauth_provider(&health.provider).or_else(|| {
                     health
@@ -5634,6 +5643,90 @@ mod tests {
         assert!(
             err.contains("text_delta") && err.contains("simulated SSE serialization failure"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn provider_reauth_snapshot_and_health_error_when_lock_poisoned() {
+        struct NoopRunner;
+        impl crate::session::PromptRunner for NoopRunner {
+            fn run(
+                &mut self,
+                _prompt: &str,
+                _model: &str,
+                _emit: &(dyn Fn(crate::session::EntryBody) + Sync),
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let surface = Surface {
+            surface_id: "s0000000000000002".to_string(),
+            surface_name: "reauth-poison-test".to_string(),
+            root: dir.path().to_path_buf(),
+            repo: "reauth-poison-test".to_string(),
+            session: Session::start(Box::new(NoopRunner), "gemini-vertex/test".to_string()),
+            session_id: "sess-reauth-poison".to_string(),
+            started_at: 1_700_000_000,
+            runtime: crate::surface_version::SurfaceRuntimeInfo::current().unwrap(),
+            days: 14,
+            token: "tok".to_string(),
+            message_credential: "cred".to_string(),
+            open_codes: OpenCodes::new(),
+            requests: Arc::new(RequestsState::new()),
+            publisher: Arc::new(RealPublisher),
+            mcp: Arc::new(crate::mcp::McpManager::empty_in(dir.path())),
+            reconcile_lock: Mutex::new(()),
+            reconcile_requested: AtomicBool::new(false),
+        };
+        surface.set_provider_health_checker(Arc::new(|_| {
+            blyte_provider::health::ProviderHealthStatus::Healthy
+        }));
+
+        assert!(evaluate_provider_health(&surface, 1_700_000_001, false).is_ok());
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = surface.open_codes.provider_reauth_state.lock().unwrap();
+            panic!("poison");
+        }));
+
+        let snapshot_err = current_reauth_snapshot(&surface).unwrap_err();
+        assert!(
+            snapshot_err.contains("provider_reauth_state"),
+            "unexpected error: {snapshot_err}"
+        );
+        assert!(
+            snapshot_err.contains("poison"),
+            "unexpected error: {snapshot_err}"
+        );
+
+        let cached_err = evaluate_provider_health(&surface, 1_700_000_002, false).unwrap_err();
+        assert!(
+            cached_err.contains("provider_reauth_state") && cached_err.contains("poison"),
+            "unexpected cached error: {cached_err}"
+        );
+
+        let uncached_err = evaluate_provider_health(&surface, 1_700_000_002, true).unwrap_err();
+        assert!(
+            uncached_err.contains("provider_reauth_state") && uncached_err.contains("poison"),
+            "unexpected uncached error: {uncached_err}"
+        );
+
+        let req = Request {
+            method: "GET".to_string(),
+            path: "/api/health/provider".to_string(),
+            query: vec![],
+            headers: vec![],
+            body: vec![],
+        };
+        let resp = handle_provider_health(&surface, &req, 1_700_000_002);
+        assert_eq!(resp.status, 500);
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let err_msg = body["error"].as_str().unwrap_or("");
+        assert!(
+            err_msg.contains("provider_reauth_state") && err_msg.contains("poison"),
+            "unexpected HTTP error body: {body}"
         );
     }
 }
