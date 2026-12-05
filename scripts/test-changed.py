@@ -16,6 +16,23 @@ class ScriptError(Exception):
     pass
 
 
+SURFACE_UI_PACKAGE = "blyte"
+SURFACE_UI_ASSET_PREFIX = ("crates", "blyte-cli", "assets", "surface")
+SURFACE_UI_TEST_FILES = frozenset(
+    {
+        ("crates", "blyte-cli", "tests", "cli_suite_a", "test_surface_page.rs"),
+    }
+)
+SURFACE_UI_TESTS = (
+    "cli_suite_a",
+    "cli_suite_b",
+    "cli_suite_d",
+    "cli_suite_e",
+    "test_serve",
+    "test_session",
+)
+
+
 def run_capture(cmd: list[str], cwd: Path | None = None) -> str:
     try:
         proc = subprocess.run(
@@ -170,12 +187,37 @@ def match_package(
     return None
 
 
+def path_parts(raw_path: str) -> tuple[str, ...]:
+    return PurePosixPath(raw_path.replace("\\", "/")).parts
+
+
 def is_ignored_doc(file_parts: tuple[str, ...]) -> bool:
-    if len(file_parts) >= 2 and file_parts[0] == "docs":
+    if not file_parts or ".." in file_parts:
+        return False
+    if file_parts[0] == "docs" and len(file_parts) >= 2:
         return True
-    if len(file_parts) == 1 and file_parts[0].endswith(".md"):
+    if len(file_parts) == 1 and (
+        file_parts[0].endswith(".md") or file_parts[0].startswith("LICENSE")
+    ):
         return True
     return False
+
+
+def is_surface_ui_file(file_parts: tuple[str, ...]) -> bool:
+    if not file_parts or ".." in file_parts:
+        return False
+    if (
+        len(file_parts) > len(SURFACE_UI_ASSET_PREFIX)
+        and file_parts[: len(SURFACE_UI_ASSET_PREFIX)] == SURFACE_UI_ASSET_PREFIX
+    ):
+        return True
+    return file_parts in SURFACE_UI_TEST_FILES
+
+
+def is_surface_ui_only(changed_files: list[str], affected: set[str]) -> bool:
+    if not changed_files or affected != {SURFACE_UI_PACKAGE}:
+        return False
+    return all(is_surface_ui_file(path_parts(raw_path)) for raw_path in changed_files)
 
 
 def affected_packages(
@@ -190,7 +232,9 @@ def affected_packages(
     affected: set[str] = set()
 
     for raw_path in changed_files:
-        parts = PurePosixPath(raw_path.replace("\\", "/")).parts
+        parts = path_parts(raw_path)
+        if ".." in parts:
+            return set(all_names)
         matched = match_package(parts, sorted_pkg_dirs)
         if matched is not None:
             affected.add(matched)
@@ -310,6 +354,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if not affected:
         print("packages: (none)", flush=True)
+        if changed_files:
+            noun = "file" if len(changed_files) == 1 else "files"
+            print(
+                f"test-changed: docs-only change ({len(changed_files)} {noun}), skipping cargo tests",
+                flush=True,
+            )
+            return 0
         if args.print_only:
             return 0
         print("no package affected; no tests run", flush=True)
@@ -318,18 +369,28 @@ def main(argv: list[str] | None = None) -> int:
     ran_all_workspace = affected == all_names
     if ran_all_workspace:
         print("packages: (all)", flush=True)
-        if args.print_only:
-            return 0
         test_args = ["--workspace", "--all-targets"]
+    elif is_surface_ui_only(changed_files, affected):
+        print(f"packages: {SURFACE_UI_PACKAGE}", flush=True)
+        noun = "file" if len(changed_files) == 1 else "files"
+        print(
+            f"test-changed: surface-UI-only change ({len(changed_files)} {noun}), running targeted tests: {' '.join(SURFACE_UI_TESTS)}",
+            flush=True,
+        )
+        test_args = ["-p", SURFACE_UI_PACKAGE]
+        for test_name in SURFACE_UI_TESTS:
+            test_args.extend(["--test", test_name])
     else:
         sorted_names = sorted(affected)
         print(f"packages: {' '.join(sorted_names)}", flush=True)
-        if args.print_only:
-            return 0
         test_args = []
         for name in sorted_names:
             test_args.extend(["-p", name])
         test_args.append("--all-targets")
+
+    if args.print_only:
+        print(f"args: {' '.join(test_args)}", flush=True)
+        return 0
 
     parallel_script = Path(__file__).resolve().parent / "test-parallel.py"
     cmd = [sys.executable, str(parallel_script), "--", *test_args]
