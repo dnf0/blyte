@@ -725,7 +725,8 @@ fn persistent_shell_skips_profile_rebuild_until_open_edits_change() {
     }
     let _lock = ENV_LOCK.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().to_path_buf();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
     let init = std::process::Command::new("git")
         .args(["init", "-q"])
         .current_dir(&root)
