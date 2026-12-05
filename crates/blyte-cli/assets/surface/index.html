@@ -238,14 +238,32 @@
       cursor: pointer;
     }
 
+    .context-ring-wrap {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+    }
+
     .context-ring {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      width: 18px;
-      height: 18px;
+      width: 24px;
+      height: 24px;
+      padding: 0;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      background: transparent;
       flex-shrink: 0;
       color: var(--color-strong);
+      cursor: pointer;
+    }
+
+    .context-ring:hover,
+    .context-ring:focus-visible,
+    .context-ring[aria-expanded="true"] {
+      background: var(--color-page);
+      border-color: var(--color-line-dark);
     }
 
     .context-ring svg {
@@ -281,6 +299,125 @@
 
     .context-ring[data-level="danger"] {
       color: var(--status-red);
+    }
+
+    .context-popover {
+      position: absolute;
+      top: calc(100% + 6px);
+      right: 0;
+      z-index: 60;
+      width: 280px;
+      padding: 12px;
+      border-radius: 6px;
+      border: 1px solid var(--color-line-dark);
+      background: var(--color-card);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--color-text);
+    }
+
+    .context-popover[hidden] {
+      display: none;
+    }
+
+    .context-popover-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--color-line);
+    }
+
+    .context-popover-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--color-strong);
+    }
+
+    .context-popover-pct {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--color-muted);
+    }
+
+    .context-popover-rows {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .context-popover-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 11.5px;
+    }
+
+    .context-popover-label {
+      color: var(--color-muted);
+      flex-shrink: 0;
+    }
+
+    .context-popover-val {
+      font-family: var(--font-mono);
+      color: var(--color-strong);
+      text-align: right;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+
+    .context-popover-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-top: 8px;
+      border-top: 1px solid var(--color-line);
+    }
+
+    .context-popover-busy-note {
+      font-size: 11px;
+      color: var(--amber);
+    }
+
+    .context-popover-busy-note[hidden] {
+      display: none;
+    }
+
+    .entry-context-reset {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin: 8px 0;
+      color: var(--color-muted);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      user-select: none;
+    }
+
+    .context-reset-line {
+      flex: 1;
+      height: 1px;
+      background: var(--color-line-dark);
+    }
+
+    .context-reset-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+      color: var(--color-muted);
+    }
+
+    .context-reset-time {
+      opacity: 0.75;
     }
 
     .lost-server {
@@ -1796,11 +1933,63 @@
     .composer {
       border-top: 1px solid var(--color-line);
       background: var(--color-card);
-      padding: 10px 16px;
+      padding: 10px 16px 8px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      gap: 6px 8px;
+      flex-shrink: 0;
+    }
+
+    .composer-row {
       display: flex;
       align-items: flex-end;
       gap: 8px;
-      flex-shrink: 0;
+      flex: 1 0 100%;
+      width: 100%;
+    }
+
+    .composer-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex: 1 0 100%;
+      flex-wrap: wrap;
+    }
+
+    .composer-footer-left,
+    .composer-footer-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .composer-attach-btn {
+      padding: 3px 8px;
+      font-size: 11.5px;
+      font-family: var(--font-mono);
+    }
+
+    .composer-effort-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--color-muted);
+    }
+
+    .composer-effort-select {
+      padding: 2px 6px;
+      font-size: 11.5px;
+    }
+
+    .composer-hint {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--color-muted);
     }
 
     .composer.shell-mode {
@@ -2200,6 +2389,143 @@
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+
+    .clean-main-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .run-meta-strip {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--color-muted);
+    }
+
+    .run-meta-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 1px 5px;
+      border-radius: 3px;
+      background: var(--color-card);
+      border: 1px solid var(--color-line);
+      white-space: nowrap;
+    }
+
+    .run-meta-diffstat {
+      gap: 4px;
+    }
+
+    .diffstat-ins {
+      color: var(--pass);
+      font-weight: 600;
+    }
+
+    .diffstat-del {
+      color: var(--status-red);
+      font-weight: 600;
+    }
+
+    .map-running-section {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+
+    .map-running-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--brand-rust);
+    }
+
+    .map-running-item {
+      width: 100%;
+      text-align: left;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--color-line-dark);
+      border-left: 3px solid var(--brand-rust);
+      background: var(--color-card);
+      color: var(--color-text);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font: inherit;
+    }
+
+    .map-running-item:hover {
+      border-color: var(--brand-rust);
+      background: var(--brand-rust-soft);
+    }
+
+    .map-running-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .map-running-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .map-running-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--color-strong);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .map-running-meta {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--color-muted);
+    }
+
+    .map-running-activity {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--color-text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .map-groups-head {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--color-muted);
+      margin-bottom: 6px;
     }
 
     .row-actions {
@@ -4326,17 +4652,32 @@
 
         <div class="bar-group">
           <select id="model-select" class="ctrl-select" aria-label="Model"></select>
-          <span id="context-ring" class="context-ring" role="img" aria-label="Context: no model call yet" title="Context: no model call yet" data-state="empty">
-            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
-              <circle class="context-ring-track" cx="10" cy="10" r="7" fill="none" stroke-width="2.5"></circle>
-              <circle class="context-ring-fill" cx="10" cy="10" r="7" fill="none" stroke-width="2.5" stroke-dasharray="43.982" stroke-dashoffset="43.982" transform="rotate(-90 10 10)"></circle>
-            </svg>
-          </span>
+          <div id="context-ring-wrap" class="context-ring-wrap">
+            <button id="context-ring" class="context-ring" type="button" aria-label="Context: no model call yet" title="Context: no model call yet" aria-haspopup="dialog" aria-expanded="false" aria-controls="context-popover" data-state="empty">
+              <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+                <circle class="context-ring-track" cx="10" cy="10" r="7" fill="none" stroke-width="2.5"></circle>
+                <circle class="context-ring-fill" cx="10" cy="10" r="7" fill="none" stroke-width="2.5" stroke-dasharray="43.982" stroke-dashoffset="43.982" transform="rotate(-90 10 10)"></circle>
+              </svg>
+            </button>
+            <div id="context-popover" class="context-popover" role="dialog" aria-label="Context window details" hidden>
+              <div class="context-popover-head">
+                <span class="context-popover-title">Context window</span>
+                <span id="context-popover-pct" class="context-popover-pct nums">0%</span>
+              </div>
+              <div id="context-popover-rows" class="context-popover-rows"></div>
+              <div id="context-reset-error" class="inline-error" role="alert" hidden></div>
+              <div class="context-popover-actions">
+                <span id="context-reset-busy-note" class="context-popover-busy-note" hidden>Busy — wait or stop turn</span>
+                <button id="context-reset-btn" class="btn btn-warn" type="button">Reset context</button>
+              </div>
+            </div>
+          </div>
           <select id="effort-select" class="ctrl-select" aria-label="Effort">
             <option value="">effort: default</option>
             <option value="low">low</option>
             <option value="medium">medium</option>
             <option value="high">high</option>
+            <option value="max">max</option>
           </select>
           <span id="header-error" class="inline-error" hidden></span>
           <div id="wip" class="metric nums"><span class="metric-label">wip</span><span class="metric-val">0 / 3</span></div>
@@ -4477,11 +4818,32 @@
           <div id="composer-error" class="inline-error composer-error" hidden></div>
           <div id="composer-shell-indicator" class="composer-shell-indicator" hidden>
             <span class="composer-shell-badge">$ shell</span>
-            <span class="composer-shell-note">Runs directly in the repository root without invoking the model</span>
+            <span class="composer-shell-note">Runs in the repository root and triggers a model response when finished</span>
           </div>
           <form id="conversation-form" class="composer">
-            <textarea id="conversation-input" rows="3" placeholder="Message the conversation model... (Shift+Return for a new line, or start with ! to run a shell command)" autocomplete="off"></textarea>
-            <button type="submit" id="conversation-send" class="btn btn-primary">Send</button>
+            <div class="composer-row">
+              <textarea id="conversation-input" rows="3" placeholder="Message the conversation model... (Shift+Return for a new line, or start with ! to run a shell command)" autocomplete="off"></textarea>
+              <button type="submit" id="conversation-send" class="btn btn-primary">Send</button>
+            </div>
+            <div class="composer-footer">
+              <div class="composer-footer-left">
+                <input type="file" id="composer-file-input" multiple hidden>
+                <button type="button" id="composer-attach" class="btn btn-ghost composer-attach-btn" aria-label="Attach files">Attach</button>
+                <label class="composer-effort-label">
+                  <span>Effort</span>
+                  <select id="composer-effort-select" class="ctrl-select composer-effort-select" aria-label="Thinking effort">
+                    <option value="">default</option>
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                    <option value="max">max</option>
+                  </select>
+                </label>
+              </div>
+              <div class="composer-footer-right">
+                <span class="composer-hint">Enter send · Shift+Enter newline · Ctrl+Enter interrupt · ! shell</span>
+              </div>
+            </div>
           </form>
         </div>
 
@@ -5062,13 +5424,21 @@
       }
       const sendBtn = document.getElementById("conversation-send");
       if (sendBtn) sendBtn.disabled = missing || uploadsInFlight > 0 || shellInFlight;
+      const attachBtn = document.getElementById("composer-attach");
+      if (attachBtn) attachBtn.disabled = missing || uploadsInFlight > 0;
       updateComposerMode();
       const modelEl = document.getElementById("model-select");
       if (modelEl) modelEl.disabled = missing;
+      const effortDisabled = missing || !(sessionState && sessionState.effort_supported);
       const effortEl = document.getElementById("effort-select");
       if (effortEl) {
-        effortEl.disabled = missing || !(sessionState && sessionState.effort_supported);
+        effortEl.disabled = effortDisabled;
       }
+      const composerEffortEl = document.getElementById("composer-effort-select");
+      if (composerEffortEl) {
+        composerEffortEl.disabled = effortDisabled;
+      }
+      renderContextPopover();
       const approvalBtns = document.querySelectorAll(".entry-approval:not(.approval-answered) .approval-btn");
       for (const btn of approvalBtns) {
         const id = btn.dataset.approvalId;
@@ -5573,7 +5943,7 @@
     let pendingShellCardEl = null;
     let pendingShellTimer = null;
 
-    const SHELL_INDICATOR_DEFAULT_NOTE = "Runs directly in the repository root without invoking the model";
+    const SHELL_INDICATOR_DEFAULT_NOTE = "Runs in the repository root and triggers a model response when finished";
     const SHELL_INDICATOR_BUSY_NOTE = "Wait for the current turn to finish before running a shell command";
 
     function removePendingShellCard() {
@@ -5719,6 +6089,7 @@
       }
       updateComposerMode();
       updateDocumentTitle();
+      renderContextPopover();
     }
 
     function isSurfaceWaiting(s) {
@@ -7028,10 +7399,21 @@
       }
       renderModelsSelect();
       renderContextRing();
+      renderContextPopover();
+      const syncedEffort = (isPlainObject(data.context) && hasOwn(data.context, "effort"))
+        ? data.context.effort
+        : data.effort;
+      const effortValue = syncedEffort === null || syncedEffort === undefined ? "" : syncedEffort;
+      const effortDisabled = !surfaceToken || !data.effort_supported;
       const effortEl = document.getElementById("effort-select");
       if (effortEl) {
-        effortEl.value = data.effort === null ? "" : data.effort;
-        effortEl.disabled = !surfaceToken || !data.effort_supported;
+        effortEl.value = effortValue;
+        effortEl.disabled = effortDisabled;
+      }
+      const composerEffortEl = document.getElementById("composer-effort-select");
+      if (composerEffortEl) {
+        composerEffortEl.value = effortValue;
+        composerEffortEl.disabled = effortDisabled;
       }
       syncSurfaceRuntime(data);
       updateWorkingState();
@@ -7126,21 +7508,81 @@
       return { limit: null, reason: null };
     }
 
+    let contextPopoverOpen = false;
+    let contextPopoverPinned = false;
+    let contextResetInFlight = false;
+    let contextResetError = "";
+
+    function formatContextTokens(tokens) {
+      if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens < 0) return "0";
+      if (tokens >= 1000000) {
+        return (tokens / 1000000).toFixed(1) + "M";
+      }
+      if (tokens >= 1000) {
+        return Math.round(tokens / 1000) + "k";
+      }
+      return String(Math.round(tokens));
+    }
+
+    function resolveContextBreakdown() {
+      const ctx = sessionState && isPlainObject(sessionState.context) ? sessionState.context : null;
+      const modelId = (ctx && typeof ctx.model === "string" && ctx.model)
+        ? ctx.model
+        : ((lastTurnContext && lastTurnContext.model) || (sessionState && sessionState.model ? sessionState.model : ""));
+      const effort = (ctx && hasOwn(ctx, "effort"))
+        ? ctx.effort
+        : (sessionState && hasOwn(sessionState, "effort") ? sessionState.effort : null);
+      const hasCtxTokens = Boolean(ctx && typeof ctx.input_tokens === "number" && Number.isFinite(ctx.input_tokens));
+      const inputTokens = hasCtxTokens
+        ? ctx.input_tokens
+        : (lastTurnContext ? lastTurnContext.inputTokens : null);
+      const ctxWindow = ctx && typeof ctx.context_window === "number" && Number.isFinite(ctx.context_window) && ctx.context_window > 0
+        ? ctx.context_window
+        : null;
+      const info = ctxWindow !== null
+        ? { limit: ctxWindow, reason: null }
+        : lookupModelInputTokenLimit(modelId);
+      const foldBudget = ctx && typeof ctx.fold_budget === "number" && Number.isFinite(ctx.fold_budget) && ctx.fold_budget > 0
+        ? ctx.fold_budget
+        : null;
+      const messageCount = ctx && typeof ctx.message_count === "number" && Number.isFinite(ctx.message_count)
+        ? ctx.message_count
+        : null;
+      const foldedCount = ctx && typeof ctx.folded_count === "number" && Number.isFinite(ctx.folded_count)
+        ? ctx.folded_count
+        : null;
+      const mcpToolCount = ctx && typeof ctx.mcp_tool_count === "number" && Number.isFinite(ctx.mcp_tool_count)
+        ? ctx.mcp_tool_count
+        : null;
+      return {
+        hasContextObj: Boolean(ctx),
+        inputTokens,
+        contextWindow: info.limit,
+        limitReason: info.reason,
+        foldBudget,
+        messageCount,
+        foldedCount,
+        mcpToolCount,
+        modelId,
+        effort,
+      };
+    }
+
     function computeContextRingState() {
-      if (!lastTurnContext) {
+      const info = resolveContextBreakdown();
+      if (info.inputTokens === null) {
         return {
           state: "empty",
           level: "normal",
           ratio: 0,
+          pct: 0,
           dashOffset: CONTEXT_RING_CIRCUMFERENCE,
           label: "Context: no model call yet",
         };
       }
-      const tokens = lastTurnContext.inputTokens;
-      const modelId = lastTurnContext.model || (sessionState && sessionState.model ? sessionState.model : "");
-      const info = lookupModelInputTokenLimit(modelId);
-      if (info.limit !== null) {
-        const rawRatio = tokens / info.limit;
+      const tokens = info.inputTokens;
+      if (info.contextWindow !== null) {
+        const rawRatio = tokens / info.contextWindow;
         const ratio = Math.min(1, Math.max(0, rawRatio));
         const pct = Math.round(rawRatio * 100);
         let level = "normal";
@@ -7153,17 +7595,19 @@
           state: "known",
           level,
           ratio,
+          pct,
           dashOffset: CONTEXT_RING_CIRCUMFERENCE * (1 - ratio),
-          label: "Context: " + formatShortTokens(tokens) + " of " + formatShortTokens(info.limit) + " tokens (" + pct + "%), last model call",
+          label: "Context: " + formatShortTokens(tokens) + " of " + formatShortTokens(info.contextWindow) + " tokens (" + pct + "%), last model call",
         };
       }
-      const suffix = info.reason
-        ? "limit unknown: " + info.reason
-        : "limit unknown for " + (modelId || "unknown model");
+      const suffix = info.limitReason
+        ? "limit unknown: " + info.limitReason
+        : "limit unknown for " + (info.modelId || "unknown model");
       return {
         state: "unknown",
         level: "normal",
         ratio: 0,
+        pct: null,
         dashOffset: CONTEXT_RING_CIRCUMFERENCE,
         label: "Context: " + formatShortTokens(tokens) + " tokens (" + suffix + ")",
       };
@@ -7183,6 +7627,157 @@
         fillEl.setAttribute("stroke-dasharray", CONTEXT_RING_CIRCUMFERENCE.toFixed(3));
         fillEl.setAttribute("stroke-dashoffset", ring.dashOffset.toFixed(3));
       }
+      renderContextPopover();
+    }
+
+    function renderContextPopover() {
+      if (typeof document === "undefined") return;
+      const popover = document.getElementById("context-popover");
+      const ringBtn = document.getElementById("context-ring");
+      if (ringBtn) {
+        ringBtn.setAttribute("aria-expanded", contextPopoverOpen ? "true" : "false");
+      }
+      if (!popover) return;
+      popover.hidden = !contextPopoverOpen;
+
+      const info = resolveContextBreakdown();
+      const ring = computeContextRingState();
+
+      const pctEl = document.getElementById("context-popover-pct");
+      if (pctEl) {
+        pctEl.textContent = ring.state === "known"
+          ? String(ring.pct) + "%"
+          : (ring.state === "empty" ? "0%" : "—");
+      }
+
+      const rowsEl = document.getElementById("context-popover-rows");
+      if (rowsEl) {
+        const rows = [];
+        let tokensText;
+        if (info.inputTokens === null) {
+          tokensText = "No model call yet";
+        } else if (info.contextWindow !== null) {
+          tokensText = formatContextTokens(info.inputTokens) + " / " + formatContextTokens(info.contextWindow) + " (" + ring.pct + "%)";
+        } else {
+          tokensText = formatContextTokens(info.inputTokens) + " tokens";
+        }
+        rows.push({ key: "tokens", label: "Active tokens", value: tokensText });
+        if (info.foldBudget !== null) {
+          rows.push({ key: "fold_budget", label: "Fold budget", value: formatContextTokens(info.foldBudget) });
+        }
+        if (info.messageCount !== null || info.foldedCount !== null) {
+          const activeCount = info.messageCount !== null ? info.messageCount : 0;
+          const folded = info.foldedCount !== null ? info.foldedCount : 0;
+          const msgText = folded > 0
+            ? String(activeCount) + " active · " + String(folded) + " folded"
+            : String(activeCount) + " active";
+          rows.push({ key: "messages", label: "Messages", value: msgText });
+        }
+        if (info.mcpToolCount !== null) {
+          rows.push({ key: "mcp_tools", label: "MCP tools", value: String(info.mcpToolCount) });
+        }
+        rows.push({ key: "model", label: "Model", value: info.modelId || "—" });
+        rows.push({ key: "effort", label: "Thinking effort", value: info.effort ? String(info.effort) : "default" });
+
+        rowsEl.innerHTML = rows.map(row =>
+          '<div class="context-popover-row" data-context-field="' + escapeHtml(row.key) + '">' +
+            '<span class="context-popover-label">' + escapeHtml(row.label) + '</span>' +
+            '<span class="context-popover-val" title="' + escapeHtml(row.value) + '">' + escapeHtml(row.value) + '</span>' +
+          '</div>'
+        ).join("");
+      }
+
+      const errEl = document.getElementById("context-reset-error");
+      if (errEl) {
+        errEl.textContent = contextResetError;
+        errEl.hidden = !contextResetError;
+      }
+
+      const busyNoteEl = document.getElementById("context-reset-busy-note");
+      if (busyNoteEl) {
+        busyNoteEl.hidden = !sessionBusy;
+      }
+
+      const resetBtn = document.getElementById("context-reset-btn");
+      if (resetBtn) {
+        resetBtn.disabled = !surfaceToken || sessionBusy || contextResetInFlight;
+        resetBtn.textContent = contextResetInFlight ? "Resetting..." : "Reset context";
+        if (sessionBusy) {
+          resetBtn.setAttribute("title", "Busy — wait or stop turn");
+        } else if (!surfaceToken) {
+          resetBtn.setAttribute("title", MISSING_TOKEN_MSG);
+        } else {
+          resetBtn.setAttribute("title", "Clear model context while keeping chat scrollback");
+        }
+      }
+    }
+
+    function openContextPopover(pinned) {
+      contextPopoverOpen = true;
+      if (pinned) contextPopoverPinned = true;
+      renderContextPopover();
+    }
+
+    function closeContextPopover() {
+      contextPopoverOpen = false;
+      contextPopoverPinned = false;
+      renderContextPopover();
+    }
+
+    async function resetSessionContext() {
+      if (contextResetInFlight || sessionBusy) return;
+      if (!surfaceToken) {
+        contextResetError = MISSING_TOKEN_MSG;
+        renderContextPopover();
+        return;
+      }
+      contextResetInFlight = true;
+      contextResetError = "";
+      renderContextPopover();
+      try {
+        const res = await fetchWithRetry("/api/session/clear", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({})
+        });
+        if (!res.ok) {
+          contextResetError = await parseErrorPayload(res, "/api/session/clear");
+          return;
+        }
+        lastTurnContext = null;
+        if (sessionState && isPlainObject(sessionState.context)) {
+          sessionState.context.input_tokens = 0;
+          sessionState.context.message_count = 0;
+          sessionState.context.folded_count = 0;
+        }
+        try {
+          const data = await res.json();
+          if (isPlainObject(data) && !validateSession(data, "/api/session/clear")) {
+            applySessionState(data, true);
+          } else {
+            await refreshSessionState();
+          }
+        } catch (_) {
+          await refreshSessionState();
+        }
+        renderContextRing();
+      } catch (err) {
+        contextResetError = "Failed to reset context: " + (err && err.message ? err.message : String(err));
+      } finally {
+        contextResetInFlight = false;
+        renderContextPopover();
+      }
+    }
+
+    async function refreshSessionState() {
+      try {
+        const res = await fetchWithRetry("/api/session");
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!validateSession(data, "/api/session")) {
+          applySessionState(data, true);
+        }
+      } catch (_) {}
     }
 
     function isOptionalNonNegativeNumber(entry, field) {
@@ -7940,6 +8535,19 @@
             '</div>'
           );
         }
+        case "context_reset": {
+          const timeText = isTimestamp(entry.ts) ? formatActivityTime(entry.ts) : "";
+          const timeHtml = timeText
+            ? '<span class="context-reset-time">' + escapeHtml(timeText) + '</span>'
+            : "";
+          return (
+            '<div class="entry entry-context-reset" data-seq="' + seqAttr + '" data-kind="context_reset" role="separator" aria-label="Context reset">' +
+              '<span class="context-reset-line" aria-hidden="true"></span>' +
+              '<span class="context-reset-label">Context reset' + timeHtml + '</span>' +
+              '<span class="context-reset-line" aria-hidden="true"></span>' +
+            '</div>'
+          );
+        }
         default:
           return renderEntryError(entry.seq, "unknown entry kind " + entry.kind);
       }
@@ -8371,6 +8979,9 @@
             inputTokens: entry.input_tokens,
             model: sessionState && sessionState.model ? sessionState.model : null,
           };
+          if (sessionState && isPlainObject(sessionState.context)) {
+            sessionState.context.input_tokens = entry.input_tokens;
+          }
           renderContextRing();
           const reply = ensureActiveReply(entry.ts);
           ensureActivityHeading(activityEl, reply, entry.seq);
@@ -8451,6 +9062,15 @@
           updateWorkingState();
         }
 
+        if (isPlainObject(entry) && entry.kind === "context_reset") {
+          lastTurnContext = null;
+          if (sessionState && isPlainObject(sessionState.context)) {
+            sessionState.context.input_tokens = 0;
+            sessionState.context.message_count = 0;
+            sessionState.context.folded_count = 0;
+          }
+          renderContextRing();
+        }
         if (isPlainObject(entry) && entry.kind === "shell_command") {
           removePendingShellCard();
         }
@@ -9116,8 +9736,10 @@
         : defaultAttachmentName(file);
       const url = "/api/session/attachments?name=" + encodeURIComponent(rawName);
       const sendBtn = document.getElementById("conversation-send");
+      const attachBtn = document.getElementById("composer-attach");
       uploadsInFlight += 1;
       if (sendBtn) sendBtn.disabled = true;
+      if (attachBtn) attachBtn.disabled = true;
       try {
         let res;
         try {
@@ -9151,6 +9773,7 @@
       } finally {
         uploadsInFlight = Math.max(0, uploadsInFlight - 1);
         if (sendBtn) sendBtn.disabled = !surfaceToken || uploadsInFlight > 0;
+        if (attachBtn) attachBtn.disabled = !surfaceToken || uploadsInFlight > 0;
       }
     }
 
@@ -9600,6 +10223,77 @@
       return '<div class="card-error" data-undo-error="' + escapeHtml(r.key) + '">' + escapeHtml(res.message) + '</div>';
     }
 
+    function extractRunDiffstat(r) {
+      if (!r) return null;
+      if (isPlainObject(r.diffstat)) {
+        const ins = typeof r.diffstat.insertions === "number" && Number.isFinite(r.diffstat.insertions)
+          ? r.diffstat.insertions
+          : (typeof r.diffstat.added === "number" && Number.isFinite(r.diffstat.added) ? r.diffstat.added : null);
+        const del = typeof r.diffstat.deletions === "number" && Number.isFinite(r.diffstat.deletions)
+          ? r.diffstat.deletions
+          : (typeof r.diffstat.removed === "number" && Number.isFinite(r.diffstat.removed) ? r.diffstat.removed : null);
+        if (ins !== null || del !== null) {
+          return { insertions: ins || 0, deletions: del || 0 };
+        }
+      }
+      const topIns = typeof r.insertions === "number" && Number.isFinite(r.insertions) ? r.insertions : null;
+      const topDel = typeof r.deletions === "number" && Number.isFinite(r.deletions) ? r.deletions : null;
+      if (topIns !== null || topDel !== null) {
+        return { insertions: topIns || 0, deletions: topDel || 0 };
+      }
+      if (typeof r.diffstat === "string" && r.diffstat.trim()) {
+        const insMatch = r.diffstat.match(/\+(\d+)/);
+        const delMatch = r.diffstat.match(/-(\d+)/);
+        if (insMatch || delMatch) {
+          return {
+            insertions: insMatch ? Number(insMatch[1]) : 0,
+            deletions: delMatch ? Number(delMatch[1]) : 0,
+          };
+        }
+        return { raw: r.diffstat.trim() };
+      }
+      return null;
+    }
+
+    function formatRunCostUsd(cost) {
+      if (typeof cost !== "number" || !Number.isFinite(cost) || cost < 0) return "";
+      if (cost === 0) return "$0.00";
+      if (cost < 0.01) return "$" + cost.toFixed(4);
+      return "$" + cost.toFixed(2);
+    }
+
+    function renderRunMetaStripHtml(r) {
+      const parts = [];
+      const diffstat = extractRunDiffstat(r);
+      if (diffstat) {
+        if (typeof diffstat.raw === "string") {
+          parts.push('<span class="run-meta-item run-meta-diffstat nums" data-meta="diffstat">' + escapeHtml(diffstat.raw) + '</span>');
+        } else {
+          parts.push(
+            '<span class="run-meta-item run-meta-diffstat nums" data-meta="diffstat">' +
+              '<span class="diffstat-ins">+' + escapeHtml(String(diffstat.insertions)) + '</span>' +
+              '<span class="diffstat-del">-' + escapeHtml(String(diffstat.deletions)) + '</span>' +
+            '</span>'
+          );
+        }
+      }
+      if (typeof r.model === "string" && r.model.trim()) {
+        parts.push('<span class="run-meta-item run-meta-model" data-meta="model" title="' + escapeHtml(r.model) + '">' + escapeHtml(r.model) + '</span>');
+      }
+      if (typeof r.gate_attempts === "number" && Number.isFinite(r.gate_attempts) && r.gate_attempts > 0) {
+        const gateLabel = r.gate_attempts === 1 ? "1 gate attempt" : String(r.gate_attempts) + " gate attempts";
+        parts.push('<span class="run-meta-item run-meta-gates nums" data-meta="gate_attempts">' + escapeHtml(gateLabel) + '</span>');
+      }
+      if (typeof r.cost_usd === "number" && Number.isFinite(r.cost_usd)) {
+        const costStr = formatRunCostUsd(r.cost_usd);
+        if (costStr) {
+          parts.push('<span class="run-meta-item run-meta-cost nums" data-meta="cost">' + escapeHtml(costStr) + '</span>');
+        }
+      }
+      if (parts.length === 0) return "";
+      return '<div class="run-meta-strip">' + parts.join("") + '</div>';
+    }
+
     function renderRunCard(r) {
       const held = isHeld(r);
       const alreadyMerged = isAlreadyMerged(r);
@@ -9645,6 +10339,7 @@
                 '<span class="outcome-pill ' + outcomeClass + '">' + escapeHtml(r.outcome) + '</span>' +
               '</div>' +
             '</div>' +
+            renderRunMetaStripHtml(r) +
             renderResearchPreviewHtml(r) +
             '<div class="exc-footer">' +
               '<div class="row-actions">' +
@@ -9672,9 +10367,12 @@
           : "";
         return '<div>' +
           '<div class="clean-row' + (busy ? " is-busy" : "") + '">' +
-            '<div class="clean-main">' +
-              '<span class="run-id">' + escapeHtml(r.id) + '</span>' +
-              '<span class="run-title" title="' + escapeHtml(r.title) + '">' + escapeHtml(r.title) + '</span>' +
+            '<div class="clean-main-stack">' +
+              '<div class="clean-main">' +
+                '<span class="run-id">' + escapeHtml(r.id) + '</span>' +
+                '<span class="run-title" title="' + escapeHtml(r.title) + '">' + escapeHtml(r.title) + '</span>' +
+              '</div>' +
+              renderRunMetaStripHtml(r) +
             '</div>' +
             '<div class="row-actions">' +
               '<button type="button" class="btn btn-ghost" data-toggle-details="' + escapeHtml(r.key) + '">' + (isOpen ? "Hide details" : "Details") + '</button>' +
@@ -9743,6 +10441,7 @@
             '</div>' +
             pillsHtml +
           '</div>' +
+          renderRunMetaStripHtml(r) +
           (alreadyMerged ? "" : '<div class="exc-flags">' + renderExceptionFlagsHtml(r) + '</div>') +
           '<div class="exc-footer">' +
             '<div class="row-actions">' +
@@ -9771,7 +10470,11 @@
 
       const mergedArrived = Array.isArray(state.alreadyMergedArrived) ? state.alreadyMergedArrived : [];
       const runningSig = state.inProgress.map(r => r.key + ":" + r.turns + ":" + r.activity + ":" + (r.gate_running ? "1" : "0")).join(",");
-      const runsSig = state.undecidedArrived.map(r => r.key + ":" + (r.hold ? r.hold.note : "") + ":" + (r.undone ? "1" : "0") + ":" + (r.already_merged || "")).join(",");
+      const runsSig = state.undecidedArrived.map(r => {
+        const ds = extractRunDiffstat(r);
+        const dsSig = ds ? (ds.raw || (String(ds.insertions) + ":" + String(ds.deletions))) : "";
+        return r.key + ":" + (r.hold ? r.hold.note : "") + ":" + (r.undone ? "1" : "0") + ":" + (r.already_merged || "") + ":" + (r.model || "") + ":" + (r.gate_attempts || "") + ":" + (r.cost_usd == null ? "" : r.cost_usd) + ":" + dsSig;
+      }).join(",");
       const mergedSig = mergedArrived.map(r => r.key + ":" + (r.hold ? r.hold.note : "") + ":" + (r.already_merged || "")).join(",");
       const detailsSig = Array.from(openDetails).map(k => {
         const d = runDiffs.get(k);
@@ -9926,44 +10629,109 @@
       }
     }
 
+    function formatElapsedSince(startedAt) {
+      if (typeof startedAt !== "string" || !startedAt) return "";
+      const startMs = Date.parse(startedAt);
+      if (!Number.isFinite(startMs)) return "";
+      const sec = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+      if (sec < 60) return sec + "s";
+      const mins = Math.floor(sec / 60);
+      const remSec = sec % 60;
+      if (mins < 60) return mins + "m" + (remSec > 0 ? " " + remSec + "s" : "");
+      const hrs = Math.floor(mins / 60);
+      const remMin = mins % 60;
+      return hrs + "h" + (remMin > 0 ? " " + remMin + "m" : "");
+    }
+
     function renderMap(state, force) {
       if (mapTab !== "runs") return;
+      const inProgress = Array.isArray(state && state.inProgress) ? state.inProgress : [];
+      const undecidedArrived = Array.isArray(state && state.undecidedArrived) ? state.undecidedArrived : [];
       const counts = new Map();
       for (const g of allGroups) {
         counts.set(g, { running: 0, waiting: 0 });
       }
-      for (const r of state.inProgress) {
+      for (const r of inProgress) {
         const g = runningGroupName(r);
         if (!counts.has(g)) counts.set(g, { running: 0, waiting: 0 });
         counts.get(g).running += 1;
       }
-      for (const r of state.undecidedArrived) {
+      for (const r of undecidedArrived) {
         const g = runGroupName(r);
         if (!counts.has(g)) counts.set(g, { running: 0, waiting: 0 });
         counts.get(g).waiting += 1;
       }
 
-      const sig = Array.from(counts.entries()).map(([g, c]) => g + ":" + c.running + ":" + c.waiting).join("|") + "||" + (focusedGroup || "");
+      const groupKeys = allGroups.slice();
+      for (const g of counts.keys()) {
+        if (!groupKeys.includes(g)) groupKeys.push(g);
+      }
+
+      const runningSig = inProgress.map(r =>
+        (r.key || r.id || "") + ":" + (r.turns || 0) + ":" + (r.gate_running ? "1" : "0") + ":" + (r.activity || "") + ":" + (r.started_at || "") + ":" + (r.title || "")
+      ).join(";");
+      const sig = Array.from(counts.entries()).map(([g, c]) => g + ":" + c.running + ":" + c.waiting).join("|") + "||" + runningSig + "||" + (focusedGroup || "");
       if (!force && sig === lastMapSig) return;
       lastMapSig = sig;
 
       const mapEl = document.getElementById("map");
-      if (allGroups.length === 0) {
+      if (inProgress.length === 0 && groupKeys.length === 0) {
         mapEl.innerHTML = '<div class="thread-empty">No active or waiting runs.</div>';
         return;
       }
 
-      mapEl.innerHTML = allGroups.map(g => {
-        const c = counts.get(g) || { running: 0, waiting: 0 };
-        const isFocused = focusedGroup === g;
-        return '<button type="button" class="map-box' + (isFocused ? " focused" : "") + '" data-map-group="' + escapeHtml(g) + '" aria-pressed="' + (isFocused ? "true" : "false") + '">' +
-          '<span class="map-box-name">' + escapeHtml(g) + '</span>' +
-          '<span class="map-box-stats nums">' +
-            '<span class="' + (c.running > 0 ? "map-stat-running" : "") + '">' + c.running + ' in progress</span>' +
-            '<span class="' + (c.waiting > 0 ? "map-stat-waiting" : "") + '">' + c.waiting + ' waiting</span>' +
-          '</span>' +
-        '</button>';
-      }).join("");
+      const sections = [];
+      if (inProgress.length > 0) {
+        const itemsHtml = inProgress.map(r => {
+          const g = runningGroupName(r);
+          const runKey = r.key || (g + "/" + r.id);
+          const elapsed = formatElapsedSince(r.started_at);
+          const turnsLabel = typeof r.turns === "number" && Number.isFinite(r.turns)
+            ? (r.turns === 1 ? "1 turn" : String(r.turns) + " turns")
+            : "";
+          const stateLabel = r.gate_running ? "gate running" : (r.state || "running");
+          const metaParts = [];
+          metaParts.push('<span class="map-stat-running">' + escapeHtml(stateLabel) + '</span>');
+          if (turnsLabel) metaParts.push('<span>' + escapeHtml(turnsLabel) + '</span>');
+          if (elapsed) metaParts.push('<span>' + escapeHtml(elapsed) + '</span>');
+          const summaryText = r.activity || r.last_tool || r.summary || "";
+          const titleText = r.title || r.id;
+          return '<button type="button" class="map-running-item" data-map-running-key="' + escapeHtml(runKey) + '" data-map-run-id="' + escapeHtml(r.id) + '" data-map-group="' + escapeHtml(g) + '">' +
+            '<div class="map-running-top">' +
+              '<span class="map-running-title-wrap">' +
+                '<span class="run-id">' + escapeHtml(r.id) + '</span>' +
+                '<span class="map-running-title" title="' + escapeHtml(titleText) + '">' + escapeHtml(titleText) + '</span>' +
+              '</span>' +
+            '</div>' +
+            '<div class="map-running-meta nums">' + metaParts.join('<span>·</span>') + '</div>' +
+            (summaryText ? '<div class="map-running-activity" title="' + escapeHtml(summaryText) + '">' + escapeHtml(summaryText) + '</div>' : '') +
+          '</button>';
+        }).join("");
+        sections.push(
+          '<section class="map-running-section" aria-label="Running">' +
+            '<div class="map-running-head"><span>Running</span><span class="nums">' + inProgress.length + '</span></div>' +
+            itemsHtml +
+          '</section>'
+        );
+      }
+
+      if (groupKeys.length > 0) {
+        const groupsHeading = inProgress.length > 0 ? '<div class="map-groups-head">Groups</div>' : '';
+        const groupsHtml = groupKeys.map(g => {
+          const c = counts.get(g) || { running: 0, waiting: 0 };
+          const isFocused = focusedGroup === g;
+          return '<button type="button" class="map-box' + (isFocused ? " focused" : "") + '" data-map-group="' + escapeHtml(g) + '" aria-pressed="' + (isFocused ? "true" : "false") + '">' +
+            '<span class="map-box-name">' + escapeHtml(g) + '</span>' +
+            '<span class="map-box-stats nums">' +
+              '<span class="' + (c.running > 0 ? "map-stat-running" : "") + '">' + c.running + ' in progress</span>' +
+              '<span class="' + (c.waiting > 0 ? "map-stat-waiting" : "") + '">' + c.waiting + ' waiting</span>' +
+            '</span>' +
+          '</button>';
+        }).join("");
+        sections.push(groupsHeading + groupsHtml);
+      }
+
+      mapEl.innerHTML = sections.join("");
     }
 
     function unitShortName(id) {
@@ -11899,6 +12667,77 @@
         changeEffort(e.target.value === "" ? null : e.target.value);
       });
 
+      const composerEffortEl = document.getElementById("composer-effort-select");
+      if (composerEffortEl) {
+        composerEffortEl.addEventListener("change", (e) => {
+          changeEffort(e.target.value === "" ? null : e.target.value);
+        });
+      }
+
+      const attachBtn = document.getElementById("composer-attach");
+      const fileInput = document.getElementById("composer-file-input");
+      if (attachBtn && fileInput) {
+        attachBtn.addEventListener("click", () => {
+          if (attachBtn.disabled) return;
+          fileInput.click();
+        });
+        fileInput.addEventListener("change", (e) => {
+          const files = e.target && e.target.files ? Array.from(e.target.files) : [];
+          if (files.length > 0) {
+            uploadAttachmentFiles(files);
+          }
+          if (e.target) {
+            e.target.value = "";
+          }
+        });
+      }
+
+      const contextRingWrap = document.getElementById("context-ring-wrap");
+      const contextRingBtn = document.getElementById("context-ring");
+      const contextResetBtn = document.getElementById("context-reset-btn");
+      if (contextRingBtn) {
+        contextRingBtn.addEventListener("click", (e) => {
+          if (e && typeof e.stopPropagation === "function") e.stopPropagation();
+          if (contextPopoverOpen && contextPopoverPinned) {
+            closeContextPopover();
+          } else {
+            openContextPopover(true);
+          }
+        });
+      }
+      if (contextRingWrap) {
+        contextRingWrap.addEventListener("mouseenter", () => {
+          if (!contextPopoverOpen) {
+            openContextPopover(false);
+          }
+        });
+        contextRingWrap.addEventListener("mouseleave", () => {
+          if (!contextPopoverPinned) {
+            closeContextPopover();
+          }
+        });
+      }
+      if (contextResetBtn) {
+        contextResetBtn.addEventListener("click", () => {
+          resetSessionContext();
+        });
+      }
+      if (typeof document.addEventListener === "function") {
+        document.addEventListener("click", (e) => {
+          if (!contextPopoverOpen) return;
+          const wrap = document.getElementById("context-ring-wrap");
+          if (wrap && e.target && typeof wrap.contains === "function" && wrap.contains(e.target)) {
+            return;
+          }
+          closeContextPopover();
+        });
+        document.addEventListener("keydown", (e) => {
+          if (e && e.key === "Escape" && contextPopoverOpen) {
+            closeContextPopover();
+          }
+        });
+      }
+
       const reloadBtn = document.getElementById("surface-reload");
       if (reloadBtn) {
         reloadBtn.addEventListener("click", () => {
@@ -12033,6 +12872,17 @@
       document.getElementById("report-reader").addEventListener("dblclick", handleInlineCodeDblClick);
 
       document.getElementById("map").addEventListener("click", (e) => {
+        const runningItem = e.target.closest("[data-map-running-key]");
+        if (runningItem) {
+          const group = runningItem.dataset.mapGroup || "";
+          focusedGroup = group || null;
+          if (mode !== "review") {
+            switchMode("review", null);
+          } else {
+            renderAll(true);
+          }
+          return;
+        }
         const box = e.target.closest("[data-map-group]");
         if (!box) return;
         setFocusGroup(box.dataset.mapGroup);
@@ -13745,10 +14595,18 @@
 
     async function changeEffort(nextEffort) {
       const select = document.getElementById("effort-select");
-      const prevEffort = sessionState ? sessionState.effort : null;
+      const composerSelect = document.getElementById("composer-effort-select");
+      const prevEffort = sessionState
+        ? ((isPlainObject(sessionState.context) && hasOwn(sessionState.context, "effort")) ? sessionState.context.effort : sessionState.effort)
+        : null;
+      const prevValue = prevEffort === null || prevEffort === undefined ? "" : prevEffort;
+      const revertSelects = () => {
+        if (select) select.value = prevValue;
+        if (composerSelect) composerSelect.value = prevValue;
+      };
       if (!surfaceToken) {
         setHeaderError(MISSING_TOKEN_MSG);
-        select.value = prevEffort === null ? "" : prevEffort;
+        revertSelects();
         return;
       }
       const res = await fetchWithRetry("/api/session/effort", {
@@ -13759,7 +14617,7 @@
       if (!res.ok) {
         const errMsg = await parseErrorPayload(res, "/api/session/effort");
         setHeaderError(errMsg);
-        select.value = prevEffort === null ? "" : prevEffort;
+        revertSelects();
         return;
       }
       let data;
@@ -13767,13 +14625,13 @@
         data = await res.json();
       } catch (err) {
         setHeaderError("/api/session/effort returned invalid JSON: " + (err && err.message ? err.message : String(err)));
-        select.value = prevEffort === null ? "" : prevEffort;
+        revertSelects();
         return;
       }
       const err = validateSession(data, "/api/session/effort");
       if (err) {
         setHeaderError(err);
-        select.value = prevEffort === null ? "" : prevEffort;
+        revertSelects();
         return;
       }
       setHeaderError("");
