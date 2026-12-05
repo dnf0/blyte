@@ -28,6 +28,38 @@ pub const MESSAGE_HEADER: &str = "X-Blyte-Message-Credential";
 pub const RECONCILE_SAFETY_NET_INTERVAL: Duration = Duration::from_secs(30);
 pub const OPEN_CODE_TTL_SECS: u64 = 60;
 pub const MAX_OPEN_CODES: usize = 16;
+pub const PROVIDER_HEALTH_CACHE_TTL_SECS: u64 = 60;
+
+/// Hook allowing callers and tests to override provider health probing for a surface.
+pub type ProviderHealthChecker =
+    Arc<dyn Fn(&str) -> blyte_provider::health::ProviderHealthStatus + Send + Sync>;
+
+/// JSON response payload returned by `GET /api/health/provider`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProviderHealthPayload {
+    pub status: String,
+    pub provider: String,
+    pub message: String,
+    pub remediation: String,
+}
+
+impl ProviderHealthPayload {
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "status": self.status,
+            "provider": self.provider,
+            "message": self.message,
+            "remediation": self.remediation,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedProviderHealth {
+    model: String,
+    checked_at: u64,
+    payload: ProviderHealthPayload,
+}
 
 const INDEX_HTML: &str = include_str!("../assets/surface/index.html");
 const USAGE_HTML: &str = include_str!("../assets/usage/index.html");
@@ -81,6 +113,8 @@ pub struct OpenCodes {
     cached_is_repo: Mutex<CachedRepoState>,
     repo_probes: AtomicUsize,
     combine_triggers: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    provider_health_cache: Mutex<Option<CachedProviderHealth>>,
+    provider_health_checker: Mutex<Option<ProviderHealthChecker>>,
 }
 
 impl OpenCodes {
@@ -90,6 +124,8 @@ impl OpenCodes {
             cached_is_repo: Mutex::new(None),
             repo_probes: AtomicUsize::new(0),
             combine_triggers: Mutex::new(Vec::new()),
+            provider_health_cache: Mutex::new(None),
+            provider_health_checker: Mutex::new(None),
         }
     }
 
@@ -223,6 +259,21 @@ impl Surface {
 
     pub fn repo_probe_count(&self) -> usize {
         self.open_codes.repo_probes.load(Ordering::Relaxed)
+    }
+
+    /// Installs a custom provider health checker for this surface and clears any cached status.
+    pub fn set_provider_health_checker(&self, checker: ProviderHealthChecker) {
+        if let Ok(mut guard) = self.open_codes.provider_health_checker.lock() {
+            *guard = Some(checker);
+        }
+        self.invalidate_provider_health_cache();
+    }
+
+    /// Clears any cached `/api/health/provider` result for this surface.
+    pub fn invalidate_provider_health_cache(&self) {
+        if let Ok(mut guard) = self.open_codes.provider_health_cache.lock() {
+            *guard = None;
+        }
     }
 
     pub fn join_combine_triggers(&self) -> Result<(), String> {
@@ -1350,6 +1401,7 @@ fn handle_post_model(surface: &Surface, req: &Request) -> Response {
             if let Err(e) = surface.session.set_model(model) {
                 return json_error(400, e);
             }
+            surface.invalidate_provider_health_cache();
         }
     }
     if let Some(effort) = effort {
@@ -2563,6 +2615,206 @@ fn handle_mcp_logout_server(surface: &Surface, name: &str) -> Response {
     }
 }
 
+fn provider_label_for_model(model: &str) -> &'static str {
+    match blyte_provider::health::ProviderHealthConfig::from_model(Some(model)).target {
+        blyte_provider::health::HealthTarget::Vertex => "vertex",
+        blyte_provider::health::HealthTarget::GeminiApiKey => "gemini",
+        blyte_provider::health::HealthTarget::Anthropic => "anthropic",
+        blyte_provider::health::HealthTarget::OpenAi => "openai",
+        blyte_provider::health::HealthTarget::OpenRouter => "openrouter",
+        blyte_provider::health::HealthTarget::ChatGpt => "chatgpt",
+        blyte_provider::health::HealthTarget::Ollama => "ollama",
+    }
+}
+
+fn redact_token_word(word: &str) -> Option<String> {
+    let prefixes = [
+        "ya29.",
+        "sk-",
+        "AIza",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "eyJ",
+    ];
+    for prefix in prefixes {
+        if let Some(idx) = word.find(prefix) {
+            let tail = &word[idx..];
+            let end = tail
+                .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '_' | '-' | '/'))
+                .unwrap_or(tail.len());
+            if end >= prefix.len() + 4 {
+                let mut out = String::with_capacity(word.len());
+                out.push_str(&word[..idx]);
+                out.push_str("[REDACTED]");
+                out.push_str(&tail[end..]);
+                return Some(out);
+            }
+        }
+    }
+    None
+}
+
+fn redact_key_value_secret(word: &str) -> Option<String> {
+    let lower = word.to_ascii_lowercase();
+    for key in [
+        "access_token=",
+        "refresh_token=",
+        "api_key=",
+        "apikey=",
+        "token=",
+        "secret=",
+        "authorization=",
+    ] {
+        if let Some(idx) = lower.find(key) {
+            let val_start = idx + key.len();
+            if val_start < word.len() {
+                let mut out = String::with_capacity(word.len());
+                out.push_str(&word[..val_start]);
+                out.push_str("[REDACTED]");
+                return Some(out);
+            }
+        }
+    }
+    None
+}
+
+fn redact_provider_health_text(surface: &Surface, raw: &str) -> String {
+    let mut text = surface.mcp.redact_text(raw, &surface.root);
+    if !surface.token.is_empty() {
+        text = text.replace(&surface.token, "[REDACTED]");
+    }
+    if !surface.message_credential.is_empty() {
+        text = text.replace(&surface.message_credential, "[REDACTED]");
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut redact_next_bearer = false;
+    let mut chars = text.char_indices().peekable();
+    while let Some((start, ch)) = chars.peek().copied() {
+        if ch.is_whitespace() {
+            out.push(ch);
+            chars.next();
+            continue;
+        }
+        let mut end = start;
+        while let Some((i, c)) = chars.peek().copied() {
+            if c.is_whitespace() {
+                break;
+            }
+            end = i + c.len_utf8();
+            chars.next();
+        }
+        let token = &text[start..end];
+        if redact_next_bearer {
+            out.push_str("[REDACTED]");
+            redact_next_bearer = false;
+            continue;
+        }
+        if token.eq_ignore_ascii_case("bearer") {
+            out.push_str(token);
+            redact_next_bearer = true;
+            continue;
+        }
+        if let Some(replaced) = redact_key_value_secret(token) {
+            out.push_str(&replaced);
+        } else if let Some(replaced) = redact_token_word(token) {
+            out.push_str(&replaced);
+        } else {
+            out.push_str(token);
+        }
+    }
+    out
+}
+
+fn provider_health_payload_from_status(
+    surface: &Surface,
+    model: &str,
+    status: blyte_provider::health::ProviderHealthStatus,
+) -> ProviderHealthPayload {
+    match status {
+        blyte_provider::health::ProviderHealthStatus::Healthy => ProviderHealthPayload {
+            status: "healthy".to_string(),
+            provider: provider_label_for_model(model).to_string(),
+            message: String::new(),
+            remediation: String::new(),
+        },
+        blyte_provider::health::ProviderHealthStatus::AuthExpired {
+            provider,
+            message,
+            recovery_command,
+        } => ProviderHealthPayload {
+            status: "auth_expired".to_string(),
+            provider: redact_provider_health_text(surface, &provider),
+            message: redact_provider_health_text(surface, &message),
+            remediation: redact_provider_health_text(
+                surface,
+                recovery_command.as_deref().unwrap_or(""),
+            ),
+        },
+        blyte_provider::health::ProviderHealthStatus::ConnectivityError { provider, message } => {
+            ProviderHealthPayload {
+                status: "connectivity_error".to_string(),
+                provider: redact_provider_health_text(surface, &provider),
+                message: redact_provider_health_text(surface, &message),
+                remediation: String::new(),
+            }
+        }
+        blyte_provider::health::ProviderHealthStatus::Misconfigured { provider, message } => {
+            ProviderHealthPayload {
+                status: "misconfigured".to_string(),
+                provider: redact_provider_health_text(surface, &provider),
+                message: redact_provider_health_text(surface, &message),
+                remediation: String::new(),
+            }
+        }
+    }
+}
+
+fn handle_provider_health(surface: &Surface, req: &Request, now: u64) -> Response {
+    let force = matches!(
+        req.query_value("force"),
+        Some("1") | Some("true") | Some("yes")
+    );
+    let model = surface.session.info().model;
+    if !force {
+        if let Ok(guard) = surface.open_codes.provider_health_cache.lock() {
+            if let Some(cached) = guard.as_ref() {
+                if cached.model == model
+                    && now >= cached.checked_at
+                    && now - cached.checked_at < PROVIDER_HEALTH_CACHE_TTL_SECS
+                {
+                    return Response::json(200, &cached.payload.to_json());
+                }
+            }
+        }
+    }
+    let custom_checker = surface
+        .open_codes
+        .provider_health_checker
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let status = match custom_checker {
+        Some(checker) => checker(&model),
+        None => blyte_provider::health::check_provider_health(
+            blyte_provider::health::ProviderHealthConfig::from_model(Some(&model)),
+            blyte_provider::health::DEFAULT_HEALTH_TIMEOUT,
+        ),
+    };
+    let payload = provider_health_payload_from_status(surface, &model, status);
+    if let Ok(mut guard) = surface.open_codes.provider_health_cache.lock() {
+        *guard = Some(CachedProviderHealth {
+            model,
+            checked_at: now,
+            payload: payload.clone(),
+        });
+    }
+    Response::json(200, &payload.to_json())
+}
+
 #[derive(Clone, Copy)]
 enum ApiGetHandler {
     Session,
@@ -2574,6 +2826,7 @@ enum ApiGetHandler {
     Map,
     RunDiff,
     Usage,
+    ProviderHealth,
 }
 
 const API_GET_ROUTES: &[(&str, ApiGetHandler)] = &[
@@ -2586,6 +2839,7 @@ const API_GET_ROUTES: &[(&str, ApiGetHandler)] = &[
     ("/api/map", ApiGetHandler::Map),
     ("/api/runs/{id}/diff", ApiGetHandler::RunDiff),
     ("/api/usage", ApiGetHandler::Usage),
+    ("/api/health/provider", ApiGetHandler::ProviderHealth),
 ];
 
 pub fn authenticated_api_get_routes() -> Vec<&'static str> {
@@ -2756,6 +3010,7 @@ fn route_inner(
                 ApiGetHandler::Map => handle_map(surface),
                 ApiGetHandler::RunDiff => handle_run_diff(surface, id.unwrap_or("")),
                 ApiGetHandler::Usage => handle_usage(req, now),
+                ApiGetHandler::ProviderHealth => handle_provider_health(surface, req, now),
             };
         }
     }

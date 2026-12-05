@@ -12124,6 +12124,341 @@ const assert = require("assert");
 }
 
 #[test]
+fn review_card_accept_dismiss_and_accept_all_clear_instantly_guard_stale_polls_and_rollback_on_error(
+) {
+    let script = format!(
+        r##"{prelude}
+global.document.visibilityState = "visible";
+global.document.addEventListener = () => {{}};
+global.window = {{
+  innerHeight: 800,
+  addEventListener() {{}},
+  location: {{ origin: "http://127.0.0.1:0", href: "http://127.0.0.1:0/", reload() {{}} }},
+}};
+
+(async () => {{
+  surfaceToken = "tok-instant-review";
+  pollingStopped = false;
+  mode = "review";
+  document.getElementById("header-error").hidden = true;
+
+  let serverRuns = [
+    makeRun("R1"),
+    makeRun("R2"),
+    makeRun("R3"),
+  ];
+
+  const makeRunsResponse = (runsSnapshot, gen) => ({{
+    ok: true,
+    status: 200,
+    async json() {{
+      return {{
+        generated_at: gen,
+        repo: "demo",
+        running: [],
+        runs: JSON.parse(JSON.stringify(runsSnapshot)),
+        skipped: [],
+      }};
+    }},
+  }});
+
+  let resolveStalePoll;
+  const stalePollPromise = new Promise(r => {{ resolveStalePoll = r; }});
+  let resolveAcceptR1;
+  const acceptR1Gate = new Promise(r => {{ resolveAcceptR1 = r; }});
+  let resolveBatchAccept;
+  const batchAcceptGate = new Promise(r => {{ resolveBatchAccept = r; }});
+  let runsGetCount = 0;
+  let serverReflectsR1 = false;
+  const postLog = [];
+
+  global.fetch = async (url, opts) => {{
+    const method = (opts && opts.method) || "GET";
+    if (url === "/api/runs" && method === "GET") {{
+      runsGetCount += 1;
+      if (runsGetCount === 1) {{
+        return makeRunsResponse(serverRuns, 100);
+      }}
+      if (runsGetCount === 2) {{
+        return await stalePollPromise;
+      }}
+      const snap = serverRuns.map(r => {{
+        if (r.id === "R1" && !serverReflectsR1) {{
+          return Object.assign({{}}, r, {{ verdict: null }});
+        }}
+        return Object.assign({{}}, r);
+      }});
+      return makeRunsResponse(snap, 100 + runsGetCount);
+    }}
+    if (url === "/api/requests" && method === "GET") {{
+      return {{ ok: true, status: 200, async json() {{ return []; }} }};
+    }}
+    if (url.endsWith("/decision") && method === "POST") {{
+      const body = JSON.parse(opts.body);
+      postLog.push({{ url, body }});
+      if (url === "/api/runs/R1/decision" && body.action === "accept") {{
+        await acceptR1Gate;
+        serverRuns = serverRuns.map(r => r.id === "R1" ? Object.assign({{}}, r, {{ verdict: "accepted" }}) : r);
+        return {{
+          ok: true,
+          status: 200,
+          async json() {{
+            return {{ seq: 1, decision: {{ run: "R1", action: "accept", note: null, conversation_message: null }} }};
+          }},
+        }};
+      }}
+      if (url === "/api/runs/R2/decision" && body.action === "dismiss") {{
+        return {{
+          ok: false,
+          status: 500,
+          async json() {{ return {{ error: "disk write failed" }}; }},
+        }};
+      }}
+      if (body.action === "accept" && (url === "/api/runs/R2/decision" || url === "/api/runs/R3/decision")) {{
+        await batchAcceptGate;
+        const targetId = url === "/api/runs/R2/decision" ? "R2" : "R3";
+        serverRuns = serverRuns.map(r => r.id === targetId ? Object.assign({{}}, r, {{ verdict: "accepted" }}) : r);
+        return {{
+          ok: true,
+          status: 200,
+          async json() {{
+            return {{ seq: 2, decision: {{ run: targetId, action: "accept", note: null, conversation_message: null }} }};
+          }},
+        }};
+      }}
+    }}
+    throw new Error("unexpected fetch: " + method + " " + url);
+  }};
+
+  await fetchRuns();
+
+  const reviewBadge = document.getElementById("mode-review");
+  const queueEl = document.getElementById("queue");
+  assert.strictEqual(reviewBadge.textContent, "Review (3)", "initial Review badge must be Review (3)");
+  assert.ok(queueEl.innerHTML.includes('data-run-key="R1"'));
+  assert.ok(queueEl.innerHTML.includes('data-run-key="R2"'));
+  assert.ok(queueEl.innerHTML.includes('data-run-key="R3"'));
+
+  const stalePollTask = fetchRuns();
+
+  const acceptR1Task = postDecision("R1", "accept", "", true);
+  assert.strictEqual(reviewBadge.textContent, "Review (2)", "Accept must decrement Review badge immediately before POST resolves");
+  assert.ok(!queueEl.innerHTML.includes('data-run-key="R1"'), "Accept must remove card immediately without waiting for poll");
+
+  resolveStalePoll(makeRunsResponse(serverRuns, 101));
+  await stalePollTask;
+  assert.strictEqual(reviewBadge.textContent, "Review (2)", "in-flight stale poll must not re-insert just-accepted run");
+  assert.ok(!queueEl.innerHTML.includes('data-run-key="R1"'), "stale poll must not re-render R1");
+
+  resolveAcceptR1();
+  await acceptR1Task;
+  assert.strictEqual(reviewBadge.textContent, "Review (2)", "lagging server poll must not re-insert settled R1");
+  assert.ok(!queueEl.innerHTML.includes('data-run-key="R1"'), "settled R1 stays hidden while server lags");
+
+  serverReflectsR1 = true;
+  await fetchRuns();
+  assert.strictEqual(optimisticDecisionKeys.has("R1"), false, "settled key clears once server state catches up");
+  assert.strictEqual(reviewBadge.textContent, "Review (2)");
+
+  const dismissOk = await postDecision("R2", "dismiss", "", true);
+  assert.strictEqual(dismissOk, false, "failed Dismiss POST must return false");
+  assert.strictEqual(reviewBadge.textContent, "Review (2)", "failed Dismiss must roll back Review badge count");
+  assert.ok(queueEl.innerHTML.includes('data-run-key="R2"'), "failed Dismiss must restore card to Review list");
+  assert.strictEqual(document.getElementById("header-error").hidden, false);
+  assert.ok(
+    document.getElementById("header-error").textContent.includes("disk write failed"),
+    "failed Dismiss must surface clear inline error: " + document.getElementById("header-error").textContent
+  );
+
+  const batchGroup = runGroupName(serverRuns[1]);
+  const batchTask = acceptAllCleanInGroup(batchGroup);
+  assert.strictEqual(reviewBadge.textContent, "Review (0)", "Accept all clean must clear all targeted cards immediately");
+  assert.ok(!queueEl.innerHTML.includes('data-run-key="R2"'), "R2 removed immediately on Accept all clean");
+  assert.ok(!queueEl.innerHTML.includes('data-run-key="R3"'), "R3 removed immediately on Accept all clean");
+
+  resolveBatchAccept();
+  await batchTask;
+  assert.strictEqual(reviewBadge.textContent, "Review (0)");
+  assert.strictEqual(postLog.filter(p => p.body.action === "accept").length, 3);
+}})().catch(err => {{
+  console.error(err);
+  process.exit(1);
+}});
+"##,
+        prelude = review_queue_test_prelude()
+    );
+    run_surface_script(&script);
+}
+
+#[test]
+fn provider_health_banner_renders_auth_expired_remediation_copy_and_clears_on_recheck() {
+    let html = load_surface_html();
+    assert!(
+        html.contains("id=\"provider-health-banner\""),
+        "missing #provider-health-banner"
+    );
+    assert!(
+        html.contains("id=\"provider-health-remediation\""),
+        "missing #provider-health-remediation"
+    );
+    assert!(
+        html.contains("id=\"provider-health-copy\""),
+        "missing #provider-health-copy"
+    );
+    assert!(
+        html.contains("id=\"provider-health-recheck\""),
+        "missing #provider-health-recheck"
+    );
+
+    let harness = r##"
+const assert = require("node:assert");
+
+function makeEl(id, tag = "DIV") {
+  const listeners = {};
+  const classes = new Set();
+  const el = {
+    id,
+    tagName: tag,
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    hidden: id === "provider-health-banner" || id === "provider-health-remediation" || id === "provider-health-copy",
+    disabled: false,
+    dataset: {},
+    style: {},
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      toggle(c, on) { if (on === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (on) classes.add(c); else classes.delete(c); },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute() {},
+    getAttribute() { return ""; },
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    dispatch(type, evt) { for (const fn of listeners[type] || []) fn(evt || { target: el, preventDefault() {} }); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    focus() {},
+    closest() { return null; },
+  };
+  return el;
+}
+
+const elements = {};
+function getEl(id) {
+  if (!elements[id]) {
+    elements[id] = makeEl(id);
+  }
+  return elements[id];
+}
+
+global.document = {
+  title: "",
+  body: makeEl("body", "BODY"),
+  documentElement: { style: { setProperty() {} } },
+  getElementById(id) { return getEl(id); },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+global.window = {
+  location: { search: "", hash: "", pathname: "/", origin: "http://127.0.0.1:8080", reload() {} },
+  history: { replaceState() {} },
+  addEventListener() {},
+  requestAnimationFrame(fn) { fn(); return 1; },
+  cancelAnimationFrame() {},
+};
+global.CSS = { escape(s) { return String(s); } };
+global.ResizeObserver = class { observe() {} disconnect() {} };
+
+let copiedText = "";
+Object.defineProperty(global, "navigator", {
+  configurable: true,
+  value: {
+    clipboard: {
+      async writeText(text) {
+        copiedText = text;
+      },
+    },
+  },
+});
+
+(async () => {
+  surfaceToken = "tok-health-1";
+  pollingStopped = false;
+  bindEvents();
+
+  const requestedUrls = [];
+  global.fetch = async (url) => {
+    requestedUrls.push(url);
+    if (url === "/api/health/provider") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            status: "auth_expired",
+            provider: "vertex",
+            message: "Vertex AI ADC credentials expired",
+            remediation: "gcloud auth application-default login",
+          };
+        },
+      };
+    }
+    if (url === "/api/health/provider?force=1") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            status: "healthy",
+            provider: "vertex",
+            message: "Vertex AI ADC credentials valid",
+            remediation: "",
+          };
+        },
+      };
+    }
+    throw new Error("unexpected fetch: " + url);
+  };
+
+  await checkProviderHealth(false);
+
+  const banner = getEl("provider-health-banner");
+  const badge = getEl("provider-health-badge");
+  const msg = getEl("provider-health-message");
+  const cmd = getEl("provider-health-remediation");
+  const copyBtn = getEl("provider-health-copy");
+  const recheckBtn = getEl("provider-health-recheck");
+
+  assert.strictEqual(banner.hidden, false, "banner must be visible on auth_expired");
+  assert.strictEqual(banner.dataset.status, "auth_expired");
+  assert.ok(badge.textContent.toLowerCase().includes("vertex"), badge.textContent);
+  assert.strictEqual(msg.textContent, "Vertex AI ADC credentials expired");
+  assert.strictEqual(cmd.hidden, false);
+  assert.strictEqual(cmd.textContent, "gcloud auth application-default login");
+  assert.strictEqual(copyBtn.hidden, false);
+
+  copyBtn.dispatch("click");
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(copiedText, "gcloud auth application-default login");
+  assert.strictEqual(copyBtn.textContent, "Copied");
+
+  recheckBtn.dispatch("click");
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepStrictEqual(requestedUrls, ["/api/health/provider", "/api/health/provider?force=1"]);
+  assert.strictEqual(banner.hidden, true, "banner must clear immediately once Re-check returns healthy");
+  assert.strictEqual(cmd.hidden, true);
+  assert.strictEqual(copyBtn.hidden, true);
+  stopAllPolling();
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
 fn session_stream_escapes_html_and_script_tags_in_deltas_and_tools() {
     let harness = r##"
 const assert = require("assert");

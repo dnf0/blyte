@@ -459,6 +459,95 @@
       flex-shrink: 0;
     }
 
+    .provider-health-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      background: #FEF3C7;
+      color: #78350F;
+      border-bottom: 1px solid #F59E0B;
+      padding: 7px 14px;
+      font-size: 12px;
+      line-height: 1.4;
+      flex-shrink: 0;
+    }
+
+    .provider-health-banner[data-status="auth_expired"] {
+      background: #FEF2F2;
+      color: #7F1D1D;
+      border-bottom-color: #FCA5A5;
+    }
+
+    .provider-health-banner[hidden] {
+      display: none;
+    }
+
+    .provider-health-main {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .provider-health-badge {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: rgba(127, 29, 29, 0.12);
+      white-space: nowrap;
+    }
+
+    .provider-health-message {
+      font-weight: 500;
+    }
+
+    .provider-health-cmd {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      padding: 2px 7px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.85);
+      border: 1px solid rgba(127, 29, 29, 0.22);
+      color: var(--color-strong);
+      user-select: all;
+      white-space: nowrap;
+    }
+
+    .provider-health-cmd[hidden] {
+      display: none;
+    }
+
+    .provider-health-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .provider-health-btn {
+      font-size: 11.5px;
+      padding: 3px 9px;
+      background: #FFFFFF;
+      border: 1px solid rgba(127, 29, 29, 0.28);
+      color: inherit;
+    }
+
+    .provider-health-btn:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.72);
+    }
+
+    .provider-health-btn[hidden] {
+      display: none;
+    }
+
     .surface-stopped[hidden] {
       display: none;
     }
@@ -4651,6 +4740,17 @@
     <div id="lost-server" class="lost-server" role="status" hidden>No answer from blyte. Trying again.</div>
     <div id="missing-token" class="missing-token" role="status" hidden>Cannot send until this page is opened from the URL blyte printed.</div>
     <div id="surface-stopped" class="surface-stopped" role="status" hidden></div>
+    <div id="provider-health-banner" class="provider-health-banner" role="alert" hidden>
+      <div class="provider-health-main">
+        <span id="provider-health-badge" class="provider-health-badge"></span>
+        <span id="provider-health-message" class="provider-health-message"></span>
+        <code id="provider-health-remediation" class="provider-health-cmd" hidden></code>
+      </div>
+      <div class="provider-health-actions">
+        <button id="provider-health-copy" class="btn provider-health-btn" type="button" hidden>Copy</button>
+        <button id="provider-health-recheck" class="btn provider-health-btn" type="button">Re-check</button>
+      </div>
+    </div>
     <header id="bar">
       <div class="bar-row">
         <div class="bar-group">
@@ -4929,6 +5029,8 @@
     const RETRY_DELAYS_MS = [1000, 2000, 4000, 8000];
     const RUNS_POLL_MS = 5000;
     const SURFACES_POLL_MS = 15000;
+    const PROVIDER_HEALTH_POLL_MS = 60000;
+    const OPTIMISTIC_SETTLED_TTL_MS = 30000;
     const MCP_POLL_MS = 2000;
     const MCP_PRESETS = {
       notion: { name: "notion", url: "https://mcp.notion.com/mcp", label: "Notion" },
@@ -5062,7 +5164,12 @@
     let lastReportReaderKey = null;
     let reportReaderError = "";
     const optimisticDecisionKeys = new Map();
+    let runsDecisionEpoch = 0;
     let decisionHeaderError = "";
+    let providerHealthState = null;
+    let providerHealthInFlight = false;
+    let providerHealthLastCheckedAt = 0;
+    let providerHealthCopyTimer = null;
     const attachedReports = [];
     const pendingAttachments = [];
     const pendingPastes = new Map();
@@ -5521,6 +5628,10 @@
         clearInterval(mcpPollTimer);
         mcpPollTimer = null;
       }
+      if (providerHealthCopyTimer !== null) {
+        clearTimeout(providerHealthCopyTimer);
+        providerHealthCopyTimer = null;
+      }
       disconnectSessionStream();
       cancelStreamingDraftFrame();
     }
@@ -5813,9 +5924,14 @@
       return run.outcome !== "verified";
     }
 
+    function isRunUndecidedOnServer(run) {
+      if (!run) return false;
+      return run.verdict === null && !(run.combined && run.card === "clean" && run.hold === null);
+    }
+
     function isUndecided(run) {
       if (optimisticDecisionKeys.has(run.key)) return false;
-      return run.verdict === null && !(run.combined && run.card === "clean" && run.hold === null);
+      return isRunUndecidedOnServer(run);
     }
 
     function isHeld(run) {
@@ -5959,6 +6075,9 @@
         refreshSurfacesInBackground();
         if (shouldPollMcp()) {
           fetchMcpServers();
+        }
+        if (providerHealthLastCheckedAt > 0 && Date.now() - providerHealthLastCheckedAt >= PROVIDER_HEALTH_POLL_MS) {
+          checkProviderHealth(false);
         }
       }
     }
@@ -7233,6 +7352,9 @@
         if (list) {
           renderSurfaceList(list, data.surfaces, data.stopped, data.folders);
         }
+      }
+      if (providerHealthLastCheckedAt > 0 && Date.now() - providerHealthLastCheckedAt >= PROVIDER_HEALTH_POLL_MS) {
+        checkProviderHealth(false);
       }
     }
 
@@ -9635,6 +9757,9 @@
             clearStreamingDraft();
           }
           finalizeReply(threadEl, activeReply);
+          if (!isReplay && isLikelyAuthErrorText(entry.message)) {
+            checkProviderHealth(true);
+          }
         } else if (entry.kind === "idle" && typeof entry.turns === "number") {
           if (!isReplay && state.streamingDraft) {
             clearStreamingDraft();
@@ -12650,6 +12775,7 @@
         return;
       }
       runsFetchInFlight = true;
+      const fetchStartEpoch = runsDecisionEpoch;
       try {
         const res = await fetchWithRetry("/api/runs");
         if (res.status === 403) {
@@ -12675,10 +12801,18 @@
         runsError = "";
         setQueueError("");
         liveRuns = data;
-        if (!runsRefetchNeeded) {
-          for (const [k, status] of optimisticDecisionKeys.entries()) {
-            if (status === "settled") {
-              optimisticDecisionKeys.delete(k);
+        const runsByKey = new Map();
+        for (const r of liveRuns.runs) {
+          runsByKey.set(r.key, r);
+        }
+        const nowMs = Date.now();
+        for (const [k, entry] of optimisticDecisionKeys.entries()) {
+          if (entry && typeof entry === "object" && entry.status === "settled") {
+            if (fetchStartEpoch >= entry.epoch) {
+              const serverRun = runsByKey.get(k);
+              if (!isRunUndecidedOnServer(serverRun) || (nowMs - entry.settledAt >= OPTIMISTIC_SETTLED_TTL_MS)) {
+                optimisticDecisionKeys.delete(k);
+              }
             }
           }
         }
@@ -13005,14 +13139,14 @@
             ? "redone"
             : (action === "dismiss" ? "dismissed" : "accepted");
         }
+        runsDecisionEpoch += 1;
+        optimisticDecisionKeys.set(runKey, {
+          status: "settled",
+          epoch: runsDecisionEpoch,
+          settledAt: Date.now()
+        });
         if (shouldRefresh) {
-          optimisticDecisionKeys.set(runKey, "settled");
           await fetchRuns();
-          if (!runsFetchInFlight && !runsRefetchNeeded) {
-            optimisticDecisionKeys.delete(runKey);
-          }
-        } else {
-          optimisticDecisionKeys.delete(runKey);
         }
       } else {
         const currentRun = findRunByKey(runKey);
@@ -13095,19 +13229,46 @@
         return;
       }
       acceptAllCleanInFlight.add(groupName);
+      const state = computeState();
+      const targets = state.undecidedArrived.filter(
+        r => r.card === "clean" && !isHeld(r) && canAcceptRun(r) && runGroupName(r) === groupName
+      );
+      if (surfaceToken && targets.length > 0) {
+        for (const r of targets) {
+          if (!optimisticDecisionKeys.has(r.key)) {
+            optimisticDecisionKeys.set(r.key, "queued");
+          }
+        }
+        allGroups = computeGroups();
+        if (focusedGroup !== null && !allGroups.includes(focusedGroup)) {
+          focusedGroup = null;
+        }
+      }
       renderAll(true);
       try {
-        const state = computeState();
-        const targets = state.undecidedArrived.filter(
-          r => r.card === "clean" && !isHeld(r) && canAcceptRun(r) && runGroupName(r) === groupName
-        );
-        for (const r of targets) {
+        for (let i = 0; i < targets.length; i += 1) {
+          const r = targets[i];
           const ok = await postDecision(r.key, "accept", "", false);
-          if (!ok) break;
+          if (!ok) {
+            for (let j = i + 1; j < targets.length; j += 1) {
+              if (optimisticDecisionKeys.get(targets[j].key) === "queued") {
+                optimisticDecisionKeys.delete(targets[j].key);
+              }
+            }
+            allGroups = computeGroups();
+            renderAll(true);
+            break;
+          }
         }
         await fetchRuns();
       } finally {
+        for (const r of targets) {
+          if (optimisticDecisionKeys.get(r.key) === "queued") {
+            optimisticDecisionKeys.delete(r.key);
+          }
+        }
         acceptAllCleanInFlight.delete(groupName);
+        allGroups = computeGroups();
         renderAll(true);
       }
     }
@@ -13117,17 +13278,41 @@
         return;
       }
       dismissAllMergedInFlight = true;
+      const state = computeState();
+      const targets = Array.isArray(state.alreadyMergedArrived) ? state.alreadyMergedArrived.slice() : [];
+      if (surfaceToken && targets.length > 0) {
+        for (const r of targets) {
+          if (!optimisticDecisionKeys.has(r.key)) {
+            optimisticDecisionKeys.set(r.key, "queued");
+          }
+        }
+        allGroups = computeGroups();
+      }
       renderAll(true);
       try {
-        const state = computeState();
-        const targets = Array.isArray(state.alreadyMergedArrived) ? state.alreadyMergedArrived.slice() : [];
-        for (const r of targets) {
+        for (let i = 0; i < targets.length; i += 1) {
+          const r = targets[i];
           const ok = await postDecision(r.key, "dismiss", "", false);
-          if (!ok) break;
+          if (!ok) {
+            for (let j = i + 1; j < targets.length; j += 1) {
+              if (optimisticDecisionKeys.get(targets[j].key) === "queued") {
+                optimisticDecisionKeys.delete(targets[j].key);
+              }
+            }
+            allGroups = computeGroups();
+            renderAll(true);
+            break;
+          }
         }
         await fetchRuns();
       } finally {
+        for (const r of targets) {
+          if (optimisticDecisionKeys.get(r.key) === "queued") {
+            optimisticDecisionKeys.delete(r.key);
+          }
+        }
         dismissAllMergedInFlight = false;
+        allGroups = computeGroups();
         renderAll(true);
       }
     }
@@ -13150,6 +13335,20 @@
           setFocusGroup(focusedGroup);
         }
       });
+
+      const recheckHealthBtn = document.getElementById("provider-health-recheck");
+      if (recheckHealthBtn) {
+        recheckHealthBtn.addEventListener("click", () => {
+          checkProviderHealth(true);
+        });
+      }
+
+      const copyHealthBtn = document.getElementById("provider-health-copy");
+      if (copyHealthBtn) {
+        copyHealthBtn.addEventListener("click", () => {
+          copyProviderHealthRemediation();
+        });
+      }
 
       document.getElementById("model-select").addEventListener("change", (e) => {
         changeModel(e.target.value);
@@ -15086,6 +15285,7 @@
       }
       setHeaderError("");
       applySessionState(data, false);
+      checkProviderHealth(true);
     }
 
     async function changeEffort(nextEffort) {
@@ -15256,6 +15456,164 @@
       renderContextRing();
     }
 
+    function isLikelyAuthErrorText(msg) {
+      if (typeof msg !== "string" || msg.length === 0) return false;
+      const lower = msg.toLowerCase();
+      return (
+        lower.includes("auth") ||
+        lower.includes("credential") ||
+        lower.includes("invalid_grant") ||
+        lower.includes("unauthenticated") ||
+        lower.includes("reauth") ||
+        lower.includes("gcloud") ||
+        lower.includes("codex login") ||
+        lower.includes("token expired") ||
+        lower.includes("401") ||
+        lower.includes("403")
+      );
+    }
+
+    function formatProviderHealthBadge(state) {
+      const provider = state && typeof state.provider === "string" && state.provider.trim().length > 0
+        ? state.provider.trim()
+        : "";
+      const status = state && typeof state.status === "string" ? state.status : "";
+      if (status === "auth_expired") {
+        return provider ? provider + " auth expired" : "Auth expired";
+      }
+      if (status === "connectivity_error") {
+        return provider ? provider + " connectivity" : "Connectivity error";
+      }
+      if (status === "misconfigured") {
+        return provider ? provider + " misconfigured" : "Misconfigured";
+      }
+      return provider ? provider + " health" : "Provider health";
+    }
+
+    function renderProviderHealthBanner() {
+      if (typeof document === "undefined") return;
+      const banner = document.getElementById("provider-health-banner");
+      if (!banner) return;
+      const badgeEl = document.getElementById("provider-health-badge");
+      const msgEl = document.getElementById("provider-health-message");
+      const cmdEl = document.getElementById("provider-health-remediation");
+      const copyBtn = document.getElementById("provider-health-copy");
+      const recheckBtn = document.getElementById("provider-health-recheck");
+      const unhealthy = providerHealthState &&
+        typeof providerHealthState.status === "string" &&
+        providerHealthState.status !== "healthy";
+      if (!unhealthy) {
+        banner.hidden = true;
+        if (banner.dataset) banner.dataset.status = "";
+        if (badgeEl) badgeEl.textContent = "";
+        if (msgEl) msgEl.textContent = "";
+        if (cmdEl) {
+          cmdEl.textContent = "";
+          cmdEl.hidden = true;
+        }
+        if (copyBtn) copyBtn.hidden = true;
+        if (recheckBtn) {
+          recheckBtn.disabled = false;
+          recheckBtn.textContent = "Re-check";
+        }
+        return;
+      }
+      banner.hidden = false;
+      if (banner.dataset) banner.dataset.status = providerHealthState.status;
+      if (badgeEl) badgeEl.textContent = formatProviderHealthBadge(providerHealthState);
+      if (msgEl) {
+        msgEl.textContent = (typeof providerHealthState.message === "string" && providerHealthState.message.trim().length > 0)
+          ? providerHealthState.message.trim()
+          : "Provider health check failed.";
+      }
+      const remediation = typeof providerHealthState.remediation === "string"
+        ? providerHealthState.remediation.trim()
+        : "";
+      if (cmdEl) {
+        cmdEl.textContent = remediation;
+        cmdEl.hidden = remediation.length === 0;
+      }
+      if (copyBtn) {
+        copyBtn.hidden = remediation.length === 0;
+      }
+      if (recheckBtn) {
+        recheckBtn.disabled = providerHealthInFlight;
+        recheckBtn.textContent = providerHealthInFlight ? "Checking..." : "Re-check";
+      }
+    }
+
+    async function copyProviderHealthRemediation() {
+      const remediation = providerHealthState && typeof providerHealthState.remediation === "string"
+        ? providerHealthState.remediation.trim()
+        : "";
+      if (!remediation) return false;
+      let copied = false;
+      try {
+        if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          await navigator.clipboard.writeText(remediation);
+          copied = true;
+        }
+      } catch (_err) {
+        copied = false;
+      }
+      if (typeof document !== "undefined") {
+        const copyBtn = document.getElementById("provider-health-copy");
+        if (copyBtn && copied) {
+          copyBtn.textContent = "Copied";
+          if (providerHealthCopyTimer !== null) {
+            clearTimeout(providerHealthCopyTimer);
+          }
+          providerHealthCopyTimer = setTimeout(() => {
+            providerHealthCopyTimer = null;
+            if (copyBtn) copyBtn.textContent = "Copy";
+          }, 1500);
+        }
+      }
+      return copied;
+    }
+
+    async function checkProviderHealth(force) {
+      if (pollingStopped || !surfaceToken || typeof fetch !== "function") {
+        return null;
+      }
+      if (providerHealthInFlight) {
+        return providerHealthState;
+      }
+      providerHealthInFlight = true;
+      providerHealthLastCheckedAt = Date.now();
+      renderProviderHealthBanner();
+      const url = force ? "/api/health/provider?force=1" : "/api/health/provider";
+      const headers = {};
+      headers[TOKEN_HEADER] = surfaceToken;
+      try {
+        const res = await fetch(url, { headers });
+        if (res.status === 403 || !res.ok) {
+          return providerHealthState;
+        }
+        let data;
+        try {
+          data = await res.json();
+        } catch (_err) {
+          return providerHealthState;
+        }
+        if (!isPlainObject(data) || typeof data.status !== "string") {
+          return providerHealthState;
+        }
+        providerHealthState = {
+          status: data.status,
+          provider: typeof data.provider === "string" ? data.provider : "",
+          message: typeof data.message === "string" ? data.message : "",
+          remediation: typeof data.remediation === "string" ? data.remediation : ""
+        };
+        return providerHealthState;
+      } catch (_err) {
+        return providerHealthState;
+      } finally {
+        providerHealthInFlight = false;
+        renderProviderHealthBanner();
+      }
+    }
+
     function startPolling() {
       pollingStopped = false;
       if (runsPollTimer === null) {
@@ -15295,6 +15653,7 @@
                 if (!pollingStopped) {
                   loadModels();
                   loadMcpServers();
+                  checkProviderHealth(false);
                   startPolling();
                 }
               } else {
@@ -15335,6 +15694,7 @@
       }
       loadModels();
       loadMcpServers();
+      checkProviderHealth(false);
       startPolling();
     }
 

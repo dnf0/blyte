@@ -5677,3 +5677,108 @@ fn resume_does_not_swallow_unreadable_or_corrupt_entries_jsonl_on_context_reset_
     assert!(cleared);
     assert!(loaded.is_none());
 }
+
+#[test]
+fn provider_health_endpoint_requires_auth_caches_supports_force_and_redacts_secrets() {
+    use blyte_provider::health::ProviderHealthStatus;
+
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("health-repo");
+    init_git_repo(&repo);
+    let (surface, _calls) = make_surface(repo, vec![]);
+
+    let unauth = route(
+        &surface,
+        &Request {
+            method: "GET".to_string(),
+            path: "/api/health/provider".to_string(),
+            query: Vec::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        },
+        1_700_000_000,
+    );
+    assert_eq!(unauth.status, 403);
+
+    let wrong_tok = flip_last_hex_char(&surface.token);
+    let bad_auth = route(
+        &surface,
+        &Request {
+            method: "GET".to_string(),
+            path: "/api/health/provider".to_string(),
+            query: Vec::new(),
+            headers: vec![(TOKEN_HEADER.to_ascii_lowercase(), wrong_tok)],
+            body: Vec::new(),
+        },
+        1_700_000_000,
+    );
+    assert_eq!(bad_auth.status, 403);
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let secret = concat!("ya29.", "test_access_token_secret_1234567890");
+    let next_result = Arc::new(Mutex::new(ProviderHealthStatus::AuthExpired {
+        provider: "vertex".to_string(),
+        message: format!("Vertex ADC token expired (debug {secret})"),
+        recovery_command: Some("gcloud auth application-default login".to_string()),
+    }));
+
+    let calls_cb = Arc::clone(&calls);
+    let next_cb = Arc::clone(&next_result);
+    surface.set_provider_health_checker(Arc::new(move |_model: &str| {
+        calls_cb.fetch_add(1, Ordering::SeqCst);
+        next_cb.lock().unwrap().clone()
+    }));
+
+    let t0 = 1_700_000_000;
+    let first = route(&surface, &get(&surface, "/api/health/provider", vec![]), t0);
+    assert_eq!(first.status, 200);
+    let first_json = parse_json(&first);
+    assert_eq!(first_json["status"], "auth_expired");
+    assert_eq!(first_json["provider"], "vertex");
+    assert_eq!(
+        first_json["remediation"],
+        "gcloud auth application-default login"
+    );
+    let first_msg = first_json["message"].as_str().unwrap();
+    assert!(
+        !first_msg.contains(secret),
+        "health message must redact secrets, got: {first_msg}"
+    );
+    assert!(
+        first_msg.contains("[REDACTED]"),
+        "expected redaction marker, got: {first_msg}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    *next_result.lock().unwrap() = ProviderHealthStatus::Healthy;
+
+    let cached = route(
+        &surface,
+        &get(&surface, "/api/health/provider", vec![]),
+        t0 + 15,
+    );
+    assert_eq!(cached.status, 200);
+    let cached_json = parse_json(&cached);
+    assert_eq!(cached_json["status"], "auth_expired");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let forced = route(
+        &surface,
+        &get(&surface, "/api/health/provider", vec![("force", "1")]),
+        t0 + 20,
+    );
+    assert_eq!(forced.status, 200);
+    let forced_json = parse_json(&forced);
+    assert_eq!(forced_json["status"], "healthy");
+    assert_eq!(forced_json["remediation"], "");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let expired_ttl = route(
+        &surface,
+        &get(&surface, "/api/health/provider", vec![]),
+        t0 + 90,
+    );
+    assert_eq!(expired_ttl.status, 200);
+    assert_eq!(parse_json(&expired_ttl)["status"], "healthy");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
