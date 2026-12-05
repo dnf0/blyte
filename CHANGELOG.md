@@ -1,3 +1,9 @@
+## v0.101.0 (2026-12-05)
+
+### Feat
+
+- **provider,redact,surface**: stream Anthropic/OpenAI, redact encoded/opaque secrets, instant review clearing, and auth health banner (#575)
+
 ## v0.100.2 (2026-12-05)
 
 ### Perf
