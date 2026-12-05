@@ -1,3 +1,9 @@
+## v0.102.0 (2026-12-05)
+
+### Feat
+
+- **surface**: check dispatch provider health and add one-click provider re-authentication (#577)
+
 ## v0.101.0 (2026-12-05)
 
 ### Feat
