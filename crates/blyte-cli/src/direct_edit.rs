@@ -63,11 +63,11 @@ pub struct EditReviewFindingsOutput {
 }
 
 pub fn direct_edit_scope(changed: &[String]) -> Result<(), String> {
-    if changed.len() <= 1 || changed.iter().all(|p| is_documentation_path(p)) {
+    if changed.len() <= 3 || changed.iter().all(|p| is_documentation_path(p)) {
         return Ok(());
     }
     Err(format!(
-        "direct edits are for documentation or a change confined to one file; this edit changes {} files ({}): hand it to a run with blyte dispatch",
+        "direct edits are for documentation or up to three files; this edit changes {} files ({}): hand it to a run with blyte dispatch",
         changed.len(),
         changed.join(", ")
     ))

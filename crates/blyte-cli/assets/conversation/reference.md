@@ -12,7 +12,7 @@ The `blyte` tool runs `dispatch`, `wait`, `status`, `review`, `plan`, `init`, `c
 
 ### Direct edits
 - `blyte edit-start <id> --task "<text>" [--base <ref>]` creates `.wt/<id>` on `wip/<id>`, runs `[dispatch].setup`, and returns `{ "id", "path", "base_sha" }`. Edit inside `path` with `write` or `edit`.
-- `blyte edit-finish <id> --message "<conventional commit subject>"` commits changes, checks scope (documentation or one file; `out_of_scope` exits 2), runs the gate (`gate_failed` exits 1), and runs post-run checks plus a fresh model review. On `review_findings` (exit 1), fix the findings and call `edit-finish` once more. On success, exits 0 with the summary JSON.
+- `blyte edit-finish <id> --message "<conventional commit subject>"` commits changes, checks scope (documentation or up to three files; `out_of_scope` exits 2), runs the gate (`gate_failed` exits 1), and runs post-run checks plus a fresh model review. On `review_findings` (exit 1), fix the findings and call `edit-finish` once more. On success, exits 0 with the summary JSON.
 
 ### Running and inspecting
 - Start dispatches in the background: `{"args": ["dispatch", "T1", ".wt/tasks/T1.md"], "background": true}`.

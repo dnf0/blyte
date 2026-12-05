@@ -1367,71 +1367,112 @@ fn edit_finish_reports_error_naming_path_and_resumes_when_report_or_log_write_fa
 }
 
 #[test]
-fn scope_allows_one_file_and_documentation_only() {
+fn scope_allows_up_to_three_files_and_documentation_only() {
     let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
 
     assert_eq!(direct_edit_scope(&s(&[])), Ok(()));
     assert_eq!(direct_edit_scope(&s(&["src/a.rs"])), Ok(()));
+    assert_eq!(direct_edit_scope(&s(&["src/a.rs", "src/b.rs"])), Ok(()));
     assert_eq!(
-        direct_edit_scope(&s(&["docs/x.md", "README.md", "notes.TXT"])),
+        direct_edit_scope(&s(&["src/a.rs", "src/b.rs", "src/c.rs"])),
         Ok(())
     );
-    assert_eq!(direct_edit_scope(&s(&["docs/a.png", "docs/b.md"])), Ok(()));
-
-    let err_two_code = direct_edit_scope(&s(&["src/a.rs", "src/b.rs"])).unwrap_err();
+    assert_eq!(direct_edit_scope(&s(&["src/a.rs", "README.md"])), Ok(()));
     assert_eq!(
-        err_two_code,
-        "direct edits are for documentation or a change confined to one file; this edit changes 2 files (src/a.rs, src/b.rs): hand it to a run with blyte dispatch"
+        direct_edit_scope(&s(&["src/a.rs", "src/b.rs", "README.md"])),
+        Ok(())
+    );
+    assert_eq!(
+        direct_edit_scope(&s(&["docs/x.md", "README.md", "notes.TXT", "docs/a.png"])),
+        Ok(())
     );
 
-    let err_mixed = direct_edit_scope(&s(&["src/a.rs", "README.md"])).unwrap_err();
+    let err_four_code =
+        direct_edit_scope(&s(&["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs"])).unwrap_err();
+    assert_eq!(
+        err_four_code,
+        "direct edits are for documentation or up to three files; this edit changes 4 files (src/a.rs, src/b.rs, src/c.rs, src/d.rs): hand it to a run with blyte dispatch"
+    );
+
+    let err_mixed =
+        direct_edit_scope(&s(&["src/a.rs", "src/b.rs", "src/c.rs", "README.md"])).unwrap_err();
     assert_eq!(
         err_mixed,
-        "direct edits are for documentation or a change confined to one file; this edit changes 2 files (src/a.rs, README.md): hand it to a run with blyte dispatch"
+        "direct edits are for documentation or up to three files; this edit changes 4 files (src/a.rs, src/b.rs, src/c.rs, README.md): hand it to a run with blyte dispatch"
     );
 }
 
 #[test]
-fn a_two_file_code_edit_is_refused_before_the_gate() {
+fn a_three_file_code_edit_passes_and_four_files_is_refused_before_the_gate() {
     let marker_dir = TempDir::new().unwrap();
     let marker = marker_dir.path().join("gate.ran");
     let gate_cmd = format!("touch '{}'", marker.display());
     let repo = setup_repo(&format!("[dispatch]\ngate = \"{gate_cmd}\"\n"));
     let root = repo.path();
 
-    let start_out = run_blyte(root, &["edit-start", "e-scope", "--task", "Edit two files"]);
-    assert!(start_out.status.success());
-    let wt = root.join(".wt/e-scope");
-    std::fs::create_dir_all(wt.join("src")).unwrap();
-    std::fs::write(wt.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
-    std::fs::write(wt.join("src/b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
-
-    let finish_out = run_blyte(
+    let start_four = run_blyte(
         root,
-        &["edit-finish", "e-scope", "--message", "feat: two files"],
+        &["edit-start", "e-scope", "--task", "Edit four files"],
+    );
+    assert!(start_four.status.success());
+    let wt_four = root.join(".wt/e-scope");
+    std::fs::create_dir_all(wt_four.join("src")).unwrap();
+    std::fs::write(wt_four.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+    std::fs::write(wt_four.join("src/b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+    std::fs::write(wt_four.join("src/c.rs"), "pub fn c() -> i32 { 3 }\n").unwrap();
+    std::fs::write(wt_four.join("src/d.rs"), "pub fn d() -> i32 { 4 }\n").unwrap();
+
+    let finish_four = run_blyte(
+        root,
+        &["edit-finish", "e-scope", "--message", "feat: four files"],
     );
     assert_eq!(
-        finish_out.status.code(),
+        finish_four.status.code(),
         Some(2),
         "stdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&finish_out.stdout),
-        String::from_utf8_lossy(&finish_out.stderr)
+        String::from_utf8_lossy(&finish_four.stdout),
+        String::from_utf8_lossy(&finish_four.stderr)
     );
     let parsed: serde_json::Value =
-        serde_json::from_slice(&finish_out.stdout).expect("out_of_scope json");
+        serde_json::from_slice(&finish_four.stdout).expect("out_of_scope json");
     assert_eq!(parsed["id"], "e-scope");
     assert_eq!(parsed["outcome"], "out_of_scope");
     assert_eq!(
         parsed["changed_files"],
-        serde_json::json!(["src/a.rs", "src/b.rs"])
+        serde_json::json!(["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs"])
     );
     assert_eq!(
         parsed["error"],
-        "direct edits are for documentation or a change confined to one file; this edit changes 2 files (src/a.rs, src/b.rs): hand it to a run with blyte dispatch"
+        "direct edits are for documentation or up to three files; this edit changes 4 files (src/a.rs, src/b.rs, src/c.rs, src/d.rs): hand it to a run with blyte dispatch"
     );
     assert!(!marker.exists(), "gate must not run when out of scope");
     assert!(root.join(".wt/e-scope.edit.json").is_file());
     assert!(!root.join(".wt/e-scope.json").exists());
+
+    let start_three = run_blyte(
+        root,
+        &["edit-start", "e-three", "--task", "Edit three files"],
+    );
+    assert!(start_three.status.success());
+    let wt_three = root.join(".wt/e-three");
+    std::fs::create_dir_all(wt_three.join("src")).unwrap();
+    std::fs::write(wt_three.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+    std::fs::write(wt_three.join("src/b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+    std::fs::write(wt_three.join("src/c.rs"), "pub fn c() -> i32 { 3 }\n").unwrap();
+
+    let finish_three = run_blyte(
+        root,
+        &["edit-finish", "e-three", "--message", "feat: three files"],
+    );
+    assert_eq!(
+        finish_three.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&finish_three.stdout),
+        String::from_utf8_lossy(&finish_three.stderr)
+    );
+    assert!(marker.exists(), "gate must run for a 3-file direct edit");
+    assert!(root.join(".wt/e-three.json").is_file());
 }
 
 #[test]

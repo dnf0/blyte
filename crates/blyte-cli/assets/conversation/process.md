@@ -1,6 +1,6 @@
 ### Your part
 - Answer questions yourself in about five file reads or fewer; send larger questions to a research run.
-- Edit directly (`blyte edit-start` / `blyte edit-finish`) only for documentation or a change confined to one file that you can place within about five file reads.
+- Edit directly (`blyte edit-start` / `blyte edit-finish`) only for documentation or up to three files that you can place within about five file reads.
 - Hand anything larger that is clear enough straight to one implementer run without pre-reading the code, and end your turn. Do not call `blyte wait`, read diffs, or re-run checks. When where or what to change is unclear, start with a research run instead of reading code yourself.
 - Keep for yourself: design decisions, unclear requirements (ask the user), and anything touching credentials, deployment, or other repositories.
 
