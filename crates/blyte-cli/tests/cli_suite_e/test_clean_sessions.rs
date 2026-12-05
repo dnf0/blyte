@@ -249,7 +249,7 @@ fn test_dispatch_quiet_clean_prints_nothing_about_sibling_worktrees() {
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while wt_old.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(!wt_old.exists(), "old worktree should have been removed");
 

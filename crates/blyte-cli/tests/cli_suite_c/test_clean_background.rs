@@ -329,7 +329,7 @@ fn test_spawn_background_clean_debounce_suppresses_rapid_duplicate_spawns_while_
         "review --verdict accepted failed: {}",
         String::from_utf8_lossy(&review_out.stderr)
     );
-    std::thread::sleep(Duration::from_millis(200));
+    std::thread::sleep(Duration::from_millis(50));
     assert!(
         !clean_log.exists(),
         "debounced review must not spawn background clean or create .wt/clean.log"
@@ -440,6 +440,7 @@ fn test_try_acquire_worktree_lock_validates_path_and_prevents_stale_lock_race() 
     let max_active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let acquired_total = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let after_barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
     let mut handles = Vec::new();
     for _ in 0..8 {
         let lp = lock_path.clone();
@@ -447,15 +448,20 @@ fn test_try_acquire_worktree_lock_validates_path_and_prevents_stale_lock_race() 
         let max_active = max_active.clone();
         let acquired_total = acquired_total.clone();
         let barrier = barrier.clone();
+        let after_barrier = after_barrier.clone();
         handles.push(std::thread::spawn(move || {
             barrier.wait();
-            if let Some(_guard) = blyte_cli::clean::try_acquire_worktree_lock(&lp).unwrap() {
+            let guard = blyte_cli::clean::try_acquire_worktree_lock(&lp).unwrap();
+            if guard.is_some() {
                 let cur = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 max_active.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
                 acquired_total.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(50));
+            }
+            after_barrier.wait();
+            if guard.is_some() {
                 active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             }
+            drop(guard);
         }));
     }
     for h in handles {

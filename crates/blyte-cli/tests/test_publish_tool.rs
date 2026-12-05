@@ -435,7 +435,6 @@ fn approval_requested_wire_format_reads_with_and_without_publish() {
 
 #[test]
 fn publish_tool_refuses_unknown_other_surface_unready_combining_and_duplicate_pending() {
-    let _guard = ToolLockGuard::acquire();
     let (dir, base_sha, _) = init_repo_with_origin("true");
     let root = dir.path();
 
@@ -562,7 +561,6 @@ fn publish_tool_refuses_unknown_other_surface_unready_combining_and_duplicate_pe
 
 #[test]
 fn publish_yes_no_moved_branch_and_retry_after_pr_failure() {
-    let _guard = ToolLockGuard::acquire();
     let (dir, base_sha, remote_url) = init_repo_with_origin("true");
     let root = dir.path();
 
@@ -916,7 +914,6 @@ fn peer_started_turn_refuses_publish_and_logs_no_approval() {
 
 #[test]
 fn publish_defaults_to_auto_without_surface_table_and_records_notice() {
-    let _guard = ToolLockGuard::acquire();
     let (dir, base_sha, _) = init_repo_with_origin_toml("[dispatch]\ngate = \"true\"\n");
     let root = dir.path();
 
@@ -982,7 +979,6 @@ fn publish_defaults_to_auto_without_surface_table_and_records_notice() {
 
 #[test]
 fn publish_auto_still_refuses_other_surface_uncombined_peer_turn_and_moved_branch() {
-    let _guard = ToolLockGuard::acquire();
     let (dir, base_sha, _) = init_repo_with_origin_toml("[dispatch]\ngate = \"true\"\n");
     let root = dir.path();
 
@@ -1059,7 +1055,6 @@ fn publish_auto_still_refuses_other_surface_uncombined_peer_turn_and_moved_branc
 
 #[test]
 fn publish_ask_records_notice_without_not_asked_and_invalid_config_errors() {
-    let _guard = ToolLockGuard::acquire();
     let (dir, base_sha, _) = init_repo_with_origin("true");
     let root = dir.path();
 
@@ -1143,7 +1138,6 @@ fn auto_publish_branch_check_errors_when_combine_record_is_missing() {
 
 #[test]
 fn auto_publish_refuses_while_another_publish_of_the_request_is_in_flight() {
-    let _guard = ToolLockGuard::acquire();
     let (dir, base_sha, _) = init_repo_with_origin_toml(
         "[dispatch]\ngate = \"true\"\n\n[surface]\npublish = \"auto\"\n",
     );
@@ -1210,7 +1204,6 @@ fn auto_publish_refuses_while_another_publish_of_the_request_is_in_flight() {
 
 #[test]
 fn auto_publish_releases_the_guard_after_a_failure() {
-    let _guard = ToolLockGuard::acquire();
     let (dir, base_sha, _) = init_repo_with_origin_toml(
         "[dispatch]\ngate = \"true\"\n\n[surface]\npublish = \"auto\"\n",
     );

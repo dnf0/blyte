@@ -75,6 +75,8 @@ pub enum Command {
     },
     /// Reload a running surface onto the installed blyte binary
     Reload(ReloadArgs),
+    /// Rebuild and install blyte from the current blyte checkout
+    Rebuild(RebuildArgs),
     /// Stop one or more running surfaces
     Stop(StopArgs),
     /// Send a message to a running surface
@@ -186,6 +188,13 @@ pub struct ReloadArgs {
     /// Reload every running surface
     #[arg(long)]
     pub all: bool,
+}
+
+#[derive(clap::Args, Debug, PartialEq, Clone)]
+pub struct RebuildArgs {
+    /// Gracefully reload stale running surfaces after installing
+    #[arg(long)]
+    pub reload: bool,
 }
 
 #[derive(clap::Args, Debug, PartialEq, Clone)]

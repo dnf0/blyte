@@ -199,6 +199,15 @@ pub(crate) fn run_gh(
     Ok(out)
 }
 
+/// Outcome of opening a pull request, including best-effort closure of superseded PRs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenPullRequestResult {
+    pub url: String,
+    pub pr_number: Option<u64>,
+    pub closed_superseded: Vec<u64>,
+    pub warnings: Vec<String>,
+}
+
 fn extract_pr_url(stdout: &str) -> Option<String> {
     stdout
         .lines()
@@ -206,6 +215,96 @@ fn extract_pr_url(stdout: &str) -> Option<String> {
         .map(str::trim)
         .find(|line| line.starts_with("https://") || line.starts_with("http://"))
         .map(String::from)
+}
+
+/// Extract a pull request number from a GitHub pull request URL such as
+/// `https://github.com/owner/repo/pull/520`.
+pub fn extract_pr_number_from_url(url: &str) -> Option<u64> {
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    let mut segments = without_query.trim_end_matches('/').split('/');
+    while let Some(seg) = segments.next() {
+        if seg == "pull" {
+            let num_str = segments.next()?;
+            if !num_str.is_empty() && num_str.bytes().all(|b| b.is_ascii_digit()) {
+                let num: u64 = num_str.parse().ok()?;
+                if num > 0 {
+                    return Some(num);
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Parse deduplicated superseded PR numbers from `Supersedes #<digits>` references in `body`,
+/// matching case-insensitively and ignoring `new_pr` itself.
+pub fn parse_superseded_pr_numbers(body: &str, new_pr: Option<u64>) -> Vec<u64> {
+    let lower = body.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let needle = b"supersedes";
+    let mut result = Vec::new();
+    let mut pos = 0;
+
+    while pos + needle.len() <= bytes.len() {
+        let Some(rel) = lower[pos..].find("supersedes") else {
+            break;
+        };
+        let start = pos + rel;
+        let after_kw = start + needle.len();
+        pos = after_kw;
+
+        if start > 0 && is_word_byte(bytes[start - 1]) {
+            continue;
+        }
+
+        let mut i = after_kw;
+        let mut saw_separator = false;
+        if i < bytes.len() && bytes[i] == b':' {
+            saw_separator = true;
+            i += 1;
+        }
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            saw_separator = true;
+            i += 1;
+        }
+        if !saw_separator || i >= bytes.len() || bytes[i] != b'#' {
+            continue;
+        }
+        i += 1;
+
+        let digits_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == digits_start {
+            continue;
+        }
+        if i < bytes.len() && is_word_byte(bytes[i]) {
+            continue;
+        }
+
+        let Ok(pr_num) = lower[digits_start..i].parse::<u64>() else {
+            continue;
+        };
+        if pr_num == 0 || Some(pr_num) == new_pr {
+            continue;
+        }
+        if !result.contains(&pr_num) {
+            result.push(pr_num);
+        }
+        pos = i;
+    }
+
+    result
 }
 
 pub fn push_branch(root: &Path, branch: &str) -> Result<(), String> {
@@ -243,6 +342,27 @@ pub fn open_pull_request_with_gh(
     body: &str,
     gh_bin: &OsStr,
 ) -> Result<String, String> {
+    open_pull_request_with_gh_detailed(root, branch, title, body, gh_bin).map(|res| res.url)
+}
+
+/// Open a pull request and best-effort close any `Supersedes #<old_pr>` PRs referenced in `body`.
+pub fn open_pull_request_detailed(
+    root: &Path,
+    branch: &str,
+    title: &str,
+    body: &str,
+) -> Result<OpenPullRequestResult, String> {
+    open_pull_request_with_gh_detailed(root, branch, title, body, OsStr::new("gh"))
+}
+
+/// Open a pull request with an explicit `gh` binary path and best-effort close any superseded PRs.
+pub fn open_pull_request_with_gh_detailed(
+    root: &Path,
+    branch: &str,
+    title: &str,
+    body: &str,
+    gh_bin: &OsStr,
+) -> Result<OpenPullRequestResult, String> {
     let title = title.trim();
     if title.is_empty() {
         return Err("pull request title must not be empty".to_string());
@@ -276,12 +396,55 @@ pub fn open_pull_request_with_gh(
     )?;
 
     let stdout = String::from_utf8_lossy(&out.stdout);
-    extract_pr_url(&stdout).ok_or_else(|| {
+    let url = extract_pr_url(&stdout).ok_or_else(|| {
         let trimmed = stdout.trim();
         if trimmed.is_empty() {
             "gh pr create succeeded but returned no pull request URL".to_string()
         } else {
             format!("gh pr create did not return a pull request URL: {trimmed}")
         }
+    })?;
+
+    let pr_number = extract_pr_number_from_url(&url);
+    let superseded = parse_superseded_pr_numbers(body, pr_number);
+    let mut closed_superseded = Vec::new();
+    let mut warnings = Vec::new();
+
+    if !superseded.is_empty() {
+        if let Some(new_pr) = pr_number {
+            let comment = format!("Superseded by #{new_pr}.");
+            for old_pr in superseded {
+                let old_pr_str = old_pr.to_string();
+                let label = format!("gh pr close {old_pr}");
+                match run_gh(
+                    root,
+                    gh_bin,
+                    &["pr", "close", &old_pr_str, "--comment", &comment],
+                    &label,
+                ) {
+                    Ok(_) => closed_superseded.push(old_pr),
+                    Err(e) => {
+                        let warning = format!(
+                            "could not close superseded PR #{old_pr} (superseded by #{new_pr}): {e}"
+                        );
+                        eprintln!("blyte: warning: {warning}");
+                        warnings.push(warning);
+                    }
+                }
+            }
+        } else {
+            let warning = format!(
+                "could not determine new PR number from '{url}' to auto-close superseded PR(s)"
+            );
+            eprintln!("blyte: warning: {warning}");
+            warnings.push(warning);
+        }
+    }
+
+    Ok(OpenPullRequestResult {
+        url,
+        pr_number,
+        closed_superseded,
+        warnings,
     })
 }

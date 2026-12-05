@@ -233,6 +233,35 @@ fn main() {
                     &mut err,
                 ));
             }
+            blyte_cli::cli::Command::Rebuild(args) => {
+                let dir = if args.reload {
+                    match blyte_cli::surface_registry::registry_dir() {
+                        Ok(dir) => dir,
+                        Err(e) => {
+                            eprintln!("blyte: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                } else {
+                    std::path::PathBuf::new()
+                };
+                let cwd = match std::env::current_dir() {
+                    Ok(dir) => dir,
+                    Err(e) => {
+                        eprintln!("blyte: cannot read current directory: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                let mut out = std::io::stdout();
+                let mut err = std::io::stderr();
+                std::process::exit(blyte_cli::reload::run_rebuild(
+                    &dir,
+                    &cwd,
+                    args.reload,
+                    &mut out,
+                    &mut err,
+                ));
+            }
             blyte_cli::cli::Command::Stop(args) => {
                 let dir = match blyte_cli::surface_registry::registry_dir() {
                     Ok(dir) => dir,
