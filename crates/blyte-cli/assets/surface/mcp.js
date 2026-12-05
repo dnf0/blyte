@@ -1,3 +1,115 @@
+    let surfaceWebEnabled = true;
+    let surfaceWebBusy = false;
+
+    function syncSurfaceWebState(enabled) {
+      surfaceWebEnabled = Boolean(enabled);
+      if (mcpPanelOpen) {
+        renderSurfaceWebCard();
+      }
+    }
+
+    function buildSurfaceWebCard() {
+      const card = document.createElement("div");
+      card.className = "mcp-server-card surface-web-card";
+      card.setAttribute("data-surface-web-card", "true");
+
+      const head = document.createElement("div");
+      head.className = "mcp-server-head";
+
+      const idWrap = document.createElement("div");
+      idWrap.className = "mcp-server-id";
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "mcp-server-name";
+      nameEl.textContent = "Web access";
+      idWrap.appendChild(nameEl);
+
+      const statusEl = document.createElement("span");
+      statusEl.className = "mcp-status-pill " + (surfaceWebEnabled ? "mcp-status-connected" : "mcp-status-disabled");
+      statusEl.setAttribute("data-surface-web-status", surfaceWebEnabled ? "enabled" : "disabled");
+      statusEl.textContent = surfaceWebEnabled ? "Enabled" : "Disabled";
+      idWrap.appendChild(statusEl);
+
+      const toggleLabel = document.createElement("label");
+      toggleLabel.className = "mcp-toggle-wrap";
+      const toggleInput = document.createElement("input");
+      toggleInput.type = "checkbox";
+      toggleInput.className = "mcp-toggle-input";
+      toggleInput.checked = Boolean(surfaceWebEnabled);
+      toggleInput.disabled = surfaceWebBusy;
+      toggleInput.setAttribute("data-surface-web-toggle", "true");
+      toggleInput.setAttribute("aria-label", "Toggle Web access");
+      if (typeof toggleInput.addEventListener === "function") {
+        toggleInput.addEventListener("change", () => {
+          toggleSurfaceWeb(Boolean(toggleInput.checked));
+        });
+      }
+      const toggleText = document.createElement("span");
+      toggleText.textContent = surfaceWebEnabled ? "on" : "off";
+      toggleLabel.appendChild(toggleInput);
+      toggleLabel.appendChild(toggleText);
+
+      head.appendChild(idWrap);
+      head.appendChild(toggleLabel);
+      card.appendChild(head);
+
+      const descEl = document.createElement("div");
+      descEl.className = "mcp-server-target";
+      descEl.textContent = "Built-in web_fetch & web_search for this surface";
+      card.appendChild(descEl);
+
+      return card;
+    }
+
+    function renderSurfaceWebCard() {
+      const container = document.getElementById("surface-web-card");
+      if (!container) return;
+      container.replaceChildren(buildSurfaceWebCard());
+    }
+
+    async function toggleSurfaceWeb(enabled) {
+      if (!surfaceToken) {
+        setMcpError(MISSING_TOKEN_MSG);
+        renderSurfaceWebCard();
+        return;
+      }
+      setMcpError("");
+      surfaceWebBusy = true;
+      renderSurfaceWebCard();
+      try {
+        let res;
+        try {
+          res = await fetchWithRetry("/api/surface/web", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: Boolean(enabled) }),
+          });
+        } catch (err) {
+          setMcpError("/api/surface/web request failed: " + (err && err.message ? err.message : String(err)));
+          return;
+        }
+        if (!res.ok) {
+          setMcpError(await parseErrorPayload(res, "/api/surface/web"));
+          return;
+        }
+        let data;
+        try {
+          data = await res.json();
+        } catch (err) {
+          setMcpError("/api/surface/web returned invalid JSON: " + (err && err.message ? err.message : String(err)));
+          return;
+        }
+        if (isPlainObject(data) && typeof data.web_enabled === "boolean") {
+          surfaceWebEnabled = data.web_enabled;
+        } else {
+          surfaceWebEnabled = Boolean(enabled);
+        }
+      } finally {
+        surfaceWebBusy = false;
+        renderIntegrationsPanel();
+      }
+    }
+
     function mcpStatusLabel(status) {
       switch (status) {
         case "connected":
@@ -647,6 +759,7 @@
       if (backdrop) backdrop.hidden = !mcpPanelOpen;
       renderIntegrationsButton();
       if (mcpPanelOpen) {
+        renderSurfaceWebCard();
         renderIntegrationsList();
       }
       const errEl = document.getElementById("integrations-error");
@@ -714,6 +827,9 @@
           return;
         }
         mcpServers = data.servers;
+        if (typeof data.web_enabled === "boolean") {
+          surfaceWebEnabled = data.web_enabled;
+        }
         pruneMcpPendingAuthUrls();
         setMcpError("");
         renderIntegrationsPanel();

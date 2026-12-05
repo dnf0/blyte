@@ -26,3 +26,4 @@ mod test_surface_registry;
 mod test_surface_reload;
 mod test_surface_shell;
 mod test_usage_page;
+mod test_web_tools;

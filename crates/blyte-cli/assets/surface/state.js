@@ -2270,6 +2270,9 @@
         composerEffortEl.disabled = effortDisabled;
       }
       syncSurfaceRuntime(data);
+      if (typeof data.web_enabled === "boolean" && typeof syncSurfaceWebState === "function") {
+        syncSurfaceWebState(data.web_enabled);
+      }
       if (hasOwn(data, "streaming_draft")) {
         syncStreamingDraftFromSession(data.streaming_draft);
       }

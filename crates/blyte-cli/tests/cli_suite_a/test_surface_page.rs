@@ -14947,3 +14947,175 @@ const assert = require("assert");
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn integrations_panel_renders_web_access_card_and_posts_toggle() {
+    let html = load_surface_html();
+    assert!(
+        html.contains("id=\"surface-web-card\""),
+        "surface page must include #surface-web-card container at top of Integrations drawer"
+    );
+
+    let harness = r#"
+(async () => {
+  const assert = require("assert");
+
+  function makeNode(tag) {
+    const listeners = {};
+    const attrs = {};
+    const node = {
+      tagName: String(tag || "DIV").toUpperCase(),
+      type: "",
+      className: "",
+      textContent: "",
+      value: "",
+      checked: false,
+      disabled: false,
+      hidden: false,
+      style: {},
+      dataset: {},
+      children: [],
+      attributes: attrs,
+      classList: {
+        _set: new Set(),
+        add(c) { this._set.add(c); node.className = Array.from(this._set).join(" "); },
+        remove(c) { this._set.delete(c); node.className = Array.from(this._set).join(" "); },
+        toggle(c, force) {
+          const on = force === undefined ? !this._set.has(c) : !!force;
+          if (on) this._set.add(c); else this._set.delete(c);
+          node.className = Array.from(this._set).join(" ");
+          return on;
+        },
+        contains(c) { return this._set.has(c); },
+      },
+      appendChild(child) { this.children.push(child); return child; },
+      replaceChildren(...items) { this.children = items.slice(); },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+      addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+      async trigger(ev, eventObj) {
+        const evt = Object.assign({
+          preventDefault() {},
+          stopPropagation() {},
+          target: node,
+        }, eventObj || {});
+        for (const fn of (listeners[ev] || [])) {
+          await fn(evt);
+        }
+        await new Promise(r => setTimeout(r, 0));
+      },
+      focus() {},
+    };
+    return node;
+  }
+
+  function collectAll(root, pred, out = []) {
+    if (!root) return out;
+    if (pred(root)) out.push(root);
+    for (const child of (root.children || [])) {
+      collectAll(child, pred, out);
+    }
+    return out;
+  }
+
+  const elements = {};
+  function getEl(id) {
+    if (!elements[id]) {
+      elements[id] = makeNode("div");
+      elements[id].id = id;
+    }
+    return elements[id];
+  }
+
+  getEl("integrations-panel").hidden = true;
+  getEl("integrations-backdrop").hidden = true;
+  getEl("integrations-alert-dot").hidden = true;
+  getEl("integrations-error").hidden = true;
+
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    createElement(tag) { return makeNode(tag); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+  global.window = {
+    addEventListener() {},
+  };
+
+  surfaceToken = "tok-web-toggle";
+  let serverWebEnabled = true;
+  const requests = [];
+
+  global.fetch = async (url, opts) => {
+    const method = (opts && opts.method) || "GET";
+    const headers = (opts && opts.headers) || {};
+    const body = opts && opts.body ? JSON.parse(opts.body) : null;
+    requests.push({ url, method, headers, body });
+    if (url === "/api/mcp/servers" && method === "GET") {
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { servers: [], web_enabled: serverWebEnabled }; },
+      };
+    }
+    if (url === "/api/surface/web" && method === "POST") {
+      serverWebEnabled = Boolean(body && body.enabled);
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { web_enabled: serverWebEnabled }; },
+      };
+    }
+    throw new Error("unexpected fetch: " + method + " " + url);
+  };
+
+  await openMcpPanel();
+
+  const webContainer = getEl("surface-web-card");
+  const card = collectAll(webContainer, n => n.getAttribute("data-surface-web-card") === "true")[0];
+  assert.ok(card, "Web access card must render inside #surface-web-card");
+
+  const statusBefore = collectAll(card, n => n.getAttribute("data-surface-web-status") !== null)[0];
+  assert.strictEqual(statusBefore.textContent, "Enabled");
+
+  const descNode = collectAll(card, n => typeof n.textContent === "string" && n.textContent.includes("Built-in web_fetch & web_search for this surface"))[0];
+  assert.ok(descNode, "Web access card must show description");
+
+  const toggle = collectAll(card, n => n.getAttribute("data-surface-web-toggle") === "true")[0];
+  assert.ok(toggle, "Web access card must include toggle checkbox");
+  assert.strictEqual(toggle.checked, true);
+
+  toggle.checked = false;
+  await toggle.trigger("change");
+
+  const disableReq = requests.find(r => r.url === "/api/surface/web" && r.method === "POST");
+  assert.ok(disableReq, "toggling must POST to /api/surface/web");
+  assert.strictEqual(disableReq.headers["X-Blyte-Token"], "tok-web-toggle");
+  assert.deepStrictEqual(disableReq.body, { enabled: false });
+
+  const statusAfter = collectAll(webContainer, n => n.getAttribute("data-surface-web-status") !== null)[0];
+  assert.strictEqual(statusAfter.textContent, "Disabled");
+  const toggleAfter = collectAll(webContainer, n => n.getAttribute("data-surface-web-toggle") === "true")[0];
+  assert.strictEqual(toggleAfter.checked, false);
+
+  toggleAfter.checked = true;
+  await toggleAfter.trigger("change");
+
+  const webPosts = requests.filter(r => r.url === "/api/surface/web" && r.method === "POST");
+  assert.strictEqual(webPosts.length, 2);
+  assert.deepStrictEqual(webPosts[1].body, { enabled: true });
+
+  const statusReenabled = collectAll(webContainer, n => n.getAttribute("data-surface-web-status") !== null)[0];
+  assert.strictEqual(statusReenabled.textContent, "Enabled");
+
+  stopAllPolling();
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+    run_surface_script(harness);
+}
