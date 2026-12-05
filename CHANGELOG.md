@@ -1,3 +1,9 @@
+## v0.105.0 (2026-12-05)
+
+### Feat
+
+- **surface,mcp**: add Cmd+K command palette and one-click Always allow on MCP approval cards (#583)
+
 ## v0.104.0 (2026-12-05)
 
 ### Feat
