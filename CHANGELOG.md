@@ -1,3 +1,9 @@
+## v0.105.1 (2026-12-05)
+
+### Fix
+
+- **fallback-check**: iterate char_indices instead of byte indices in JS/Python matchers (#585)
+
 ## v0.105.0 (2026-12-05)
 
 ### Feat
