@@ -1,3 +1,9 @@
+## v0.110.1 (2026-12-05)
+
+### Refactor
+
+- **surface**: replace obsolete wip/waiting top-bar gauges with conditional running pill (#607)
+
 ## v0.110.0 (2026-12-05)
 
 ### Feat
