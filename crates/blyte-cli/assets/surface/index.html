@@ -1327,6 +1327,35 @@
       max-width: 85%;
     }
 
+    .msg-line.assistant.streaming-draft {
+      border-style: dashed;
+      border-color: var(--color-line-dark);
+    }
+
+    .streaming-draft-meta {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 6px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--color-muted);
+    }
+
+    .streaming-draft-cursor {
+      display: inline-block;
+      width: 7px;
+      height: 12px;
+      background: var(--color-muted);
+      border-radius: 1px;
+      animation: streaming-cursor-blink 1s steps(1, end) infinite;
+    }
+
+    @keyframes streaming-cursor-blink {
+      0%, 49% { opacity: 1; }
+      50%, 100% { opacity: 0.15; }
+    }
+
     .msg-line.peer {
       background: var(--research-soft);
       border-color: var(--research);
@@ -4968,6 +4997,19 @@
     let runsPollTimer = null;
     let eventsPollRunning = false;
 
+    const state = {
+      streamingDraft: null,
+    };
+    const STREAM_RECONNECT_DELAYS_MS = [500, 1000, 2000, 5000, 10000];
+    let sessionStreamSource = null;
+    let sessionStreamReconnectTimer = null;
+    let sessionStreamReconnectAttempt = 0;
+    let streamingDraftFrameId = null;
+    let streamingDraftPendingRender = false;
+    let streamingDraftEl = null;
+    let streamingDraftTurnEndRefreshInFlight = false;
+    let streamingDraftTurnEndRefreshNeeded = false;
+
     let liveRequests = [];
     let requestsError = "";
     let requestsFetchInFlight = false;
@@ -5479,6 +5521,8 @@
         clearInterval(mcpPollTimer);
         mcpPollTimer = null;
       }
+      disconnectSessionStream();
+      cancelStreamingDraftFrame();
     }
 
     async function fetchWithRetry(url, options) {
@@ -5584,6 +5628,16 @@
       }
       if (hasOwn(data, "stale") && data.stale !== undefined && typeof data.stale !== "boolean") {
         return route + ": invalid field stale";
+      }
+      if (hasOwn(data, "streaming_draft") && data.streaming_draft !== null && data.streaming_draft !== undefined) {
+        if (
+          !isPlainObject(data.streaming_draft) ||
+          typeof data.streaming_draft.turn_id !== "number" ||
+          !Number.isFinite(data.streaming_draft.turn_id) ||
+          typeof data.streaming_draft.text !== "string"
+        ) {
+          return route + ": invalid field streaming_draft";
+        }
       }
       return null;
     }
@@ -7416,6 +7470,9 @@
         composerEffortEl.disabled = effortDisabled;
       }
       syncSurfaceRuntime(data);
+      if (hasOwn(data, "streaming_draft")) {
+        syncStreamingDraftFromSession(data.streaming_draft);
+      }
       updateWorkingState();
     }
 
@@ -8832,6 +8889,418 @@
       syncReplySummary(threadEl, reply, null);
     }
 
+    function isStreamingDraftNode(node) {
+      return Boolean(
+        node &&
+        typeof node.getAttribute === "function" &&
+        node.getAttribute("data-streaming-draft") === "1"
+      );
+    }
+
+    function detachNodeFromParent(node, fallbackParent) {
+      if (!node) return;
+      if (typeof node.remove === "function") {
+        node.remove();
+        return;
+      }
+      const parent = node.parentNode || fallbackParent;
+      if (parent && typeof parent.removeChild === "function") {
+        parent.removeChild(node);
+        return;
+      }
+      if (parent && Array.isArray(parent.children)) {
+        const idx = parent.children.indexOf(node);
+        if (idx !== -1) {
+          parent.children.splice(idx, 1);
+        }
+      }
+    }
+
+    function isNearThreadBottom(threadEl) {
+      if (!threadEl) return false;
+      if (
+        typeof threadEl.scrollHeight !== "number" ||
+        typeof threadEl.scrollTop !== "number" ||
+        typeof threadEl.clientHeight !== "number"
+      ) {
+        return false;
+      }
+      return threadEl.scrollHeight - threadEl.scrollTop - threadEl.clientHeight < 40;
+    }
+
+    function cancelStreamingDraftFrame() {
+      if (streamingDraftFrameId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(streamingDraftFrameId);
+      }
+      streamingDraftFrameId = null;
+      streamingDraftPendingRender = false;
+    }
+
+    function removeStreamingDraftBubble() {
+      const threadEl = typeof document !== "undefined"
+        ? document.getElementById("conversation-thread")
+        : null;
+      if (streamingDraftEl) {
+        detachNodeFromParent(streamingDraftEl, threadEl);
+        streamingDraftEl = null;
+      }
+      if (threadEl && typeof threadEl.querySelectorAll === "function") {
+        for (const el of threadEl.querySelectorAll('[data-streaming-draft="1"]')) {
+          detachNodeFromParent(el, threadEl);
+        }
+      }
+      if (threadEl && Array.isArray(threadEl.children)) {
+        for (let i = threadEl.children.length - 1; i >= 0; i--) {
+          if (isStreamingDraftNode(threadEl.children[i])) {
+            detachNodeFromParent(threadEl.children[i], threadEl);
+          }
+        }
+      }
+    }
+
+    function clearStreamingDraft() {
+      state.streamingDraft = null;
+      cancelStreamingDraftFrame();
+      removeStreamingDraftBubble();
+    }
+
+    function renderStreamingDraftInnerHtml(draft) {
+      const bodyHtml = draft.text ? renderReportMarkdown(draft.text) : "";
+      const statusText = draft.activeTool
+        ? "Running " + draft.activeTool + "\u2026"
+        : "Streaming\u2026";
+      return (
+        '<div class="turn-body report-body streaming-draft-body">' + bodyHtml + '</div>' +
+        '<div class="streaming-draft-meta">' +
+          '<span class="streaming-draft-status">' + escapeHtml(statusText) + '</span>' +
+          '<span class="streaming-draft-cursor" aria-hidden="true"></span>' +
+        '</div>'
+      );
+    }
+
+    function ensureStreamingDraftElement(threadEl) {
+      if (!threadEl) return null;
+      if (streamingDraftEl) {
+        const inThread = streamingDraftEl.parentNode === threadEl ||
+          (threadEl.children && Array.prototype.indexOf.call(threadEl.children, streamingDraftEl) !== -1);
+        if (inThread) {
+          return streamingDraftEl;
+        }
+      }
+      if (typeof threadEl.querySelector === "function") {
+        const existing = threadEl.querySelector('[data-streaming-draft="1"]');
+        if (existing) {
+          streamingDraftEl = existing;
+          return existing;
+        }
+      }
+      if (typeof document === "undefined" || typeof document.createElement !== "function") {
+        return null;
+      }
+      const el = document.createElement("div");
+      el.className = "entry msg-line assistant streaming-draft";
+      if (typeof el.setAttribute === "function") {
+        el.setAttribute("data-streaming-draft", "1");
+      }
+      streamingDraftEl = el;
+      return el;
+    }
+
+    function renderStreamingDraftNow() {
+      if (typeof document === "undefined") return;
+      const draft = state.streamingDraft;
+      const hasVisibleContent = Boolean(
+        draft &&
+        ((typeof draft.text === "string" && draft.text.length > 0) ||
+          (typeof draft.activeTool === "string" && draft.activeTool.length > 0))
+      );
+      if (!hasVisibleContent) {
+        removeStreamingDraftBubble();
+        return;
+      }
+      const threadEl = document.getElementById("conversation-thread");
+      if (!threadEl) return;
+      const atBottom = isNearThreadBottom(threadEl);
+      if (typeof threadEl.querySelector === "function") {
+        const emptyEl = threadEl.querySelector(".thread-empty");
+        if (emptyEl) {
+          detachNodeFromParent(emptyEl, threadEl);
+        }
+      }
+      const el = ensureStreamingDraftElement(threadEl);
+      if (!el) return;
+      if (typeof el.setAttribute === "function") {
+        el.setAttribute("data-streaming-draft", "1");
+        if (draft.turnId !== null && draft.turnId !== undefined) {
+          el.setAttribute("data-turn-id", String(draft.turnId));
+        } else if (typeof el.removeAttribute === "function") {
+          el.removeAttribute("data-turn-id");
+        }
+      }
+      el.innerHTML = renderStreamingDraftInnerHtml(draft);
+      const children = threadEl.children;
+      const isLast = Boolean(children && children.length > 0 && children[children.length - 1] === el);
+      if (!isLast && typeof threadEl.appendChild === "function") {
+        if (children && Array.prototype.indexOf.call(children, el) !== -1) {
+          detachNodeFromParent(el, threadEl);
+        }
+        threadEl.appendChild(el);
+      }
+      if (atBottom) {
+        threadEl.scrollTop = threadEl.scrollHeight;
+      }
+    }
+
+    function scheduleStreamingDraftRender() {
+      if (streamingDraftPendingRender) return;
+      streamingDraftPendingRender = true;
+      if (typeof requestAnimationFrame === "function") {
+        streamingDraftFrameId = requestAnimationFrame(() => {
+          streamingDraftFrameId = null;
+          streamingDraftPendingRender = false;
+          renderStreamingDraftNow();
+        });
+      } else {
+        Promise.resolve().then(() => {
+          if (!streamingDraftPendingRender) return;
+          streamingDraftPendingRender = false;
+          renderStreamingDraftNow();
+        });
+      }
+    }
+
+    function syncStreamingDraftFromSession(rawDraft) {
+      if (isPlainObject(rawDraft) && typeof rawDraft.text === "string") {
+        const turnId = typeof rawDraft.turn_id === "number" && Number.isFinite(rawDraft.turn_id)
+          ? rawDraft.turn_id
+          : null;
+        const preservedTool = state.streamingDraft && state.streamingDraft.turnId === turnId
+          ? state.streamingDraft.activeTool
+          : null;
+        state.streamingDraft = {
+          turnId,
+          text: rawDraft.text,
+          activeTool: preservedTool,
+        };
+        cancelStreamingDraftFrame();
+        renderStreamingDraftNow();
+      } else if (rawDraft === null) {
+        clearStreamingDraft();
+      }
+    }
+
+    function parseSseJson(event) {
+      if (!event || typeof event.data !== "string") return null;
+      try {
+        const parsed = JSON.parse(event.data);
+        return isPlainObject(parsed) ? parsed : null;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function handleStreamTurnStart(payload) {
+      const turnId = isPlainObject(payload) && typeof payload.turn_id === "number" && Number.isFinite(payload.turn_id)
+        ? payload.turn_id
+        : null;
+      state.streamingDraft = {
+        turnId,
+        text: "",
+        activeTool: null,
+      };
+      cancelStreamingDraftFrame();
+      removeStreamingDraftBubble();
+    }
+
+    function handleStreamTextDelta(payload) {
+      if (!isPlainObject(payload)) return;
+      const turnId = typeof payload.turn_id === "number" && Number.isFinite(payload.turn_id)
+        ? payload.turn_id
+        : (state.streamingDraft ? state.streamingDraft.turnId : null);
+      if (
+        !state.streamingDraft ||
+        (turnId !== null && state.streamingDraft.turnId !== null && state.streamingDraft.turnId !== turnId)
+      ) {
+        state.streamingDraft = {
+          turnId,
+          text: "",
+          activeTool: null,
+        };
+      } else if (turnId !== null && state.streamingDraft.turnId === null) {
+        state.streamingDraft.turnId = turnId;
+      }
+      if (typeof payload.text === "string") {
+        state.streamingDraft.text = payload.text;
+      } else if (typeof payload.delta === "string") {
+        state.streamingDraft.text += payload.delta;
+      }
+      scheduleStreamingDraftRender();
+    }
+
+    function handleStreamToolStart(payload) {
+      if (!isPlainObject(payload)) return;
+      const tool = typeof payload.tool === "string" ? payload.tool.trim() : "";
+      if (!tool) return;
+      const turnId = typeof payload.turn_id === "number" && Number.isFinite(payload.turn_id)
+        ? payload.turn_id
+        : (state.streamingDraft ? state.streamingDraft.turnId : null);
+      if (
+        !state.streamingDraft ||
+        (turnId !== null && state.streamingDraft.turnId !== null && state.streamingDraft.turnId !== turnId)
+      ) {
+        state.streamingDraft = {
+          turnId,
+          text: "",
+          activeTool: tool,
+        };
+      } else {
+        if (turnId !== null && state.streamingDraft.turnId === null) {
+          state.streamingDraft.turnId = turnId;
+        }
+        state.streamingDraft.activeTool = tool;
+      }
+      scheduleStreamingDraftRender();
+    }
+
+    async function fetchSessionEventsOnce() {
+      if (pollingStopped || typeof fetch !== "function") return;
+      try {
+        const url = "/api/session/events?after=" + encodeURIComponent(String(lastSeqSeen)) + "&wait_ms=0";
+        const res = await fetchWithRetry(url);
+        if (!res || res.status === 403 || pollingStopped || !res.ok) return;
+        const data = await res.json();
+        if (!validateEvents(data)) {
+          applyLogEntries(data.entries, { isReplay: false });
+          if (data.last_seq > lastSeqSeen) {
+            lastSeqSeen = data.last_seq;
+          }
+          initialEventsLoaded = true;
+        }
+      } catch (_) {}
+    }
+
+    async function refreshAfterTurnEnd() {
+      if (pollingStopped || typeof fetch !== "function") return;
+      if (streamingDraftTurnEndRefreshInFlight) {
+        streamingDraftTurnEndRefreshNeeded = true;
+        return;
+      }
+      streamingDraftTurnEndRefreshInFlight = true;
+      try {
+        do {
+          streamingDraftTurnEndRefreshNeeded = false;
+          await Promise.all([
+            fetchSessionEventsOnce(),
+            refreshSessionState(),
+          ]);
+        } while (streamingDraftTurnEndRefreshNeeded && !pollingStopped);
+      } finally {
+        streamingDraftTurnEndRefreshInFlight = false;
+      }
+    }
+
+    function handleStreamTurnEnd(payload) {
+      const turnId = isPlainObject(payload) && typeof payload.turn_id === "number" && Number.isFinite(payload.turn_id)
+        ? payload.turn_id
+        : null;
+      if (
+        state.streamingDraft &&
+        (turnId === null || state.streamingDraft.turnId === null || state.streamingDraft.turnId === turnId)
+      ) {
+        clearStreamingDraft();
+      }
+      refreshAfterTurnEnd();
+    }
+
+    function buildSessionStreamUrl() {
+      if (surfaceToken) {
+        return "/api/session/stream?token=" + encodeURIComponent(surfaceToken);
+      }
+      return "/api/session/stream";
+    }
+
+    function disconnectSessionStream() {
+      if (sessionStreamReconnectTimer !== null) {
+        clearTimeout(sessionStreamReconnectTimer);
+        sessionStreamReconnectTimer = null;
+      }
+      if (sessionStreamSource) {
+        const es = sessionStreamSource;
+        sessionStreamSource = null;
+        if (typeof es.close === "function") {
+          try {
+            es.close();
+          } catch (_) {}
+        }
+      }
+    }
+
+    function connectSessionStream() {
+      if (pollingStopped || typeof EventSource === "undefined") {
+        return null;
+      }
+      if (sessionStreamSource && sessionStreamSource.readyState !== 2) {
+        return sessionStreamSource;
+      }
+      if (sessionStreamReconnectTimer !== null) {
+        clearTimeout(sessionStreamReconnectTimer);
+        sessionStreamReconnectTimer = null;
+      }
+      const es = new EventSource(buildSessionStreamUrl());
+      sessionStreamSource = es;
+      const bindListener = (name, fn) => {
+        if (typeof es.addEventListener === "function") {
+          es.addEventListener(name, fn);
+        }
+      };
+      bindListener("open", () => {
+        if (sessionStreamSource !== es) return;
+        const wasReconnect = sessionStreamReconnectAttempt > 0;
+        sessionStreamReconnectAttempt = 0;
+        if (wasReconnect && !pollingStopped) {
+          refreshSessionState();
+          fetchSessionEventsOnce();
+        }
+      });
+      bindListener("turn_start", (event) => {
+        if (sessionStreamSource !== es) return;
+        handleStreamTurnStart(parseSseJson(event));
+      });
+      bindListener("text_delta", (event) => {
+        if (sessionStreamSource !== es) return;
+        handleStreamTextDelta(parseSseJson(event));
+      });
+      bindListener("tool_start", (event) => {
+        if (sessionStreamSource !== es) return;
+        handleStreamToolStart(parseSseJson(event));
+      });
+      bindListener("turn_end", (event) => {
+        if (sessionStreamSource !== es) return;
+        handleStreamTurnEnd(parseSseJson(event));
+      });
+      bindListener("error", () => {
+        if (sessionStreamSource !== es) return;
+        sessionStreamSource = null;
+        if (typeof es.close === "function") {
+          try {
+            es.close();
+          } catch (_) {}
+        }
+        if (pollingStopped) return;
+        const delay = STREAM_RECONNECT_DELAYS_MS[
+          Math.min(sessionStreamReconnectAttempt, STREAM_RECONNECT_DELAYS_MS.length - 1)
+        ];
+        sessionStreamReconnectAttempt += 1;
+        sessionStreamReconnectTimer = setTimeout(() => {
+          sessionStreamReconnectTimer = null;
+          if (!pollingStopped) {
+            connectSessionStream();
+          }
+        }, delay);
+      });
+      return es;
+    }
+
     function insertEntryHtml(threadEl, seq, html) {
       if (!threadEl) return null;
       const emptyEl = threadEl.querySelector(".thread-empty");
@@ -8840,10 +9309,14 @@
       tpl.innerHTML = html.trim();
       const node = tpl.content.firstElementChild;
       if (!node) return null;
+      const children = threadEl.children;
       if (typeof seq === "number" && Number.isFinite(seq)) {
-        const children = threadEl.children;
         for (let i = children.length - 1; i >= 0; i--) {
-          const existingSeq = Number(children[i].getAttribute("data-seq"));
+          if (isStreamingDraftNode(children[i])) continue;
+          const rawSeq = typeof children[i].getAttribute === "function"
+            ? children[i].getAttribute("data-seq")
+            : null;
+          const existingSeq = rawSeq !== null && rawSeq !== "" ? Number(rawSeq) : NaN;
           if (Number.isFinite(existingSeq) && existingSeq <= seq) {
             if (i === children.length - 1) {
               threadEl.appendChild(node);
@@ -8853,10 +9326,17 @@
             return node;
           }
         }
-        if (children.length > 0 && children[0].hasAttribute("data-seq")) {
+        if (children.length > 0 && typeof children[0].hasAttribute === "function" && children[0].hasAttribute("data-seq")) {
           threadEl.insertBefore(node, children[0]);
           return node;
         }
+      }
+      const draftNode = children.length > 0 && isStreamingDraftNode(children[children.length - 1])
+        ? children[children.length - 1]
+        : null;
+      if (draftNode && typeof threadEl.insertBefore === "function") {
+        threadEl.insertBefore(node, draftNode);
+        return node;
       }
       threadEl.appendChild(node);
       return node;
@@ -8988,6 +9468,9 @@
           insertActivityEntryHtml(activityEl, entry.seq, renderTurnActivityLabel(entry), reply);
           sawActivityEntry = true;
           if (entry.text.trim().length > 0) {
+            if (!isReplay && state.streamingDraft) {
+              clearStreamingDraft();
+            }
             if (reply.firstTurnSeq === null) reply.firstTurnSeq = entry.seq;
             insertEntryHtml(threadEl, entry.seq, renderTurn(entry));
           }
@@ -9148,8 +9631,14 @@
             if (hasValidSeq) composerHistorySeqs.add(entry.seq);
           }
         } else if (entry.kind === "error" && typeof entry.message === "string") {
+          if (!isReplay && state.streamingDraft) {
+            clearStreamingDraft();
+          }
           finalizeReply(threadEl, activeReply);
         } else if (entry.kind === "idle" && typeof entry.turns === "number") {
+          if (!isReplay && state.streamingDraft) {
+            clearStreamingDraft();
+          }
           pendingApprovalFromSession = false;
           finalizeReply(threadEl, activeReply);
           activeReply = queuedReplies.length > 0 ? queuedReplies.shift() : null;
@@ -9182,6 +9671,9 @@
       }
       if (isReplay) {
         pendingApprovalFromSession = false;
+        if (!sessionBusy && state.streamingDraft) {
+          clearStreamingDraft();
+        }
         if (wasBusyBeforeReplay && !sessionBusy) {
           if (isPageVisible()) {
             waitingReplyUnseen = false;
@@ -13005,6 +13497,9 @@
         }
       });
 
+      window.addEventListener("beforeunload", disconnectSessionStream);
+      window.addEventListener("pagehide", disconnectSessionStream);
+
       const switcherBtn = document.getElementById("surface-switcher");
       if (switcherBtn) {
         switcherBtn.addEventListener("click", () => {
@@ -14775,6 +15270,7 @@
         refreshSurfacesInBackground();
         surfacesPollTimer = setInterval(refreshSurfacesInBackground, SURFACES_POLL_MS);
       }
+      connectSessionStream();
       pollEvents();
     }
 
@@ -14801,6 +15297,9 @@
                   loadMcpServers();
                   startPolling();
                 }
+              } else {
+                disconnectSessionStream();
+                connectSessionStream();
               }
             } else {
               surfaceToken = null;
@@ -14816,6 +15315,9 @@
             updateMissingTokenUI();
             if (pollingStopped) {
               startPolling();
+            } else {
+              disconnectSessionStream();
+              connectSessionStream();
             }
           }
         });
