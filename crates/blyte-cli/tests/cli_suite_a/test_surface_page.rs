@@ -13491,3 +13491,710 @@ fn system_map_is_click_only_and_shows_module_changes_with_inline_diff() {
     );
     run_surface_script(&script);
 }
+
+#[test]
+fn command_palette_shortcuts_filtering_navigation_actions_and_escape_layering() {
+    let html = load_surface_html();
+    assert!(html.contains("id=\"palette-backdrop\""));
+    assert!(html.contains("role=\"dialog\""));
+    assert!(html.contains("aria-modal=\"true\""));
+    assert!(html.contains("aria-label=\"Command palette\""));
+    assert!(html.contains("id=\"palette-input\""));
+    assert!(html.contains("id=\"palette-list\""));
+    assert!(html.contains("role=\"listbox\""));
+    assert!(html.contains("id=\"status-toast\""));
+
+    let script = r##"
+const assert = require("node:assert");
+
+function makeEl(id, tag = "DIV") {
+  const listeners = {};
+  const classes = new Set();
+  const attrs = {};
+  const el = {
+    id,
+    tagName: tag,
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    hidden:
+      id === "palette-backdrop" ||
+      id === "context-popover" ||
+      id === "surface-switcher-menu" ||
+      id === "integrations-backdrop" ||
+      id === "run-log-drawer" ||
+      id === "report-reader" ||
+      id === "map-detail" ||
+      id === "status-toast" ||
+      id === "provider-health-banner",
+    disabled: false,
+    dataset: {},
+    style: {},
+    focusCount: 0,
+    selectCount: 0,
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      toggle(c, on) {
+        if (on === undefined) {
+          if (classes.has(c)) classes.delete(c);
+          else classes.add(c);
+        } else if (on) classes.add(c);
+        else classes.delete(c);
+      },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : ""; },
+    removeAttribute(k) { delete attrs[k]; },
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    dispatch(type, evt) { for (const fn of listeners[type] || []) fn(evt || { target: el, preventDefault() {} }); },
+    querySelector(sel) {
+      if (!el._children) el._children = {};
+      if (!el._children[sel]) el._children[sel] = makeEl(id + "::" + sel);
+      return el._children[sel];
+    },
+    querySelectorAll() { return []; },
+    focus() { el.focusCount += 1; global.document.activeElement = el; },
+    select() { el.selectCount += 1; },
+    closest() { return null; },
+    contains() { return false; },
+    appendChild() {},
+    replaceChildren() {},
+    scrollIntoView() {},
+    getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 40, right: 100, bottom: 40 }; },
+  };
+  return el;
+}
+
+const elements = {};
+function getEl(id, tag) {
+  if (!elements[id]) {
+    elements[id] = makeEl(id, tag || (id === "composer-input" ? "TEXTAREA" : id === "palette-input" ? "INPUT" : "DIV"));
+  }
+  return elements[id];
+}
+
+const docListeners = {};
+const navUrls = [];
+global.document = {
+  title: "",
+  visibilityState: "visible",
+  body: makeEl("body", "BODY"),
+  activeElement: null,
+  documentElement: { style: { setProperty() {} } },
+  getElementById(id) { return getEl(id); },
+  createElement(tag) { return makeEl("", tag); },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  addEventListener(type, fn) { (docListeners[type] = docListeners[type] || []).push(fn); },
+  dispatch(type, evt) { for (const fn of docListeners[type] || []) fn(evt); },
+};
+let currentPlatform = "MacIntel";
+Object.defineProperty(global, "navigator", {
+  configurable: true,
+  value: {
+    get platform() { return currentPlatform; },
+    userAgent: "",
+  },
+});
+let currentHref = "http://127.0.0.1:8080/";
+global.window = {
+  location: {
+    search: "",
+    hash: "",
+    pathname: "/",
+    origin: "http://127.0.0.1:8080",
+    get href() { return currentHref; },
+    set href(url) { currentHref = String(url); navUrls.push(String(url)); },
+    assign(url) { currentHref = String(url); navUrls.push(String(url)); },
+    reload() {},
+  },
+  history: { replaceState() {} },
+  addEventListener() {},
+  requestAnimationFrame(fn) { fn(); return 1; },
+  cancelAnimationFrame() {},
+};
+global.CSS = { escape(s) { return String(s); } };
+global.ResizeObserver = class { observe() {} disconnect() {} };
+
+(async () => {
+  surfaceToken = "tok-palette-1";
+  pollingStopped = false;
+  sessionState = { name: "alpha", branch: "main", model: "claude", busy: false, repository: true };
+  let surfacesFetchCount = 0;
+  let healthForceCount = 0;
+  let resetCalls = 0;
+  let reloadCalls = 0;
+
+  global.fetch = async (url, opts) => {
+    const s = String(url);
+    if (s === "/api/surfaces") {
+      surfacesFetchCount += 1;
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            surfaces: [
+              { id: "surf-1", name: "alpha", root: "/repo/alpha", doing: "", branch: "main", url: "http://127.0.0.1:8080/", error: null, current: true, state: "idle" },
+              { id: "surf-2", name: "beta-api", root: "/repo/beta", doing: "Running tests", branch: "feat/auth", url: "http://127.0.0.1:8081/", error: null, current: false, state: "working" },
+              { id: "surf-3", name: "gamma-no-url", root: "/repo/gamma", doing: "", branch: "main", url: null, error: "unreachable", current: false, state: "idle" },
+            ],
+            stopped: [],
+            folders: [],
+          };
+        },
+      };
+    }
+    if (s === "/api/health/provider?force=1") {
+      healthForceCount += 1;
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            status: "healthy",
+            provider: "anthropic",
+            scope: "surface",
+            message: "",
+            remediation: "",
+            can_reauth: false,
+            reauth_in_progress: false,
+            reauth_error: null,
+          };
+        },
+      };
+    }
+    if (s === "/api/session/reset") {
+      resetCalls += 1;
+      return { ok: true, status: 200, async json() { return { seq: 10 }; } };
+    }
+    if (s === "/api/surface/reload") {
+      reloadCalls += 1;
+      return { ok: true, status: 200, async json() { return { reloading: true }; } };
+    }
+    if (s === "/api/mcp/servers") {
+      return { ok: true, status: 200, async json() { return { servers: [] }; } };
+    }
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+
+  bindEvents();
+
+  await refreshSurfacesInBackground();
+  assert.strictEqual(surfacesFetchCount, 1);
+  assert.strictEqual(cachedRunningSurfaces.length, 3, "surfaces must be cached from background refresh");
+
+  const composer = getEl("composer-input", "TEXTAREA");
+  composer.focus();
+
+  let prevented = false;
+  global.document.dispatch("keydown", {
+    key: "k",
+    ctrlKey: true,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+    target: composer,
+    preventDefault() { prevented = true; },
+  });
+  assert.strictEqual(commandPaletteOpen, false, "Ctrl+K inside textarea on macOS must not open palette (Emacs kill-line)");
+  assert.strictEqual(prevented, false);
+
+  global.document.dispatch("keydown", {
+    key: "k",
+    metaKey: true,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    isComposing: true,
+    target: composer,
+    preventDefault() { prevented = true; },
+  });
+  assert.strictEqual(commandPaletteOpen, false, "IME composing Cmd+K must be ignored");
+
+  global.document.dispatch("keydown", {
+    key: "k",
+    metaKey: true,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    keyCode: 229,
+    target: composer,
+    preventDefault() { prevented = true; },
+  });
+  assert.strictEqual(commandPaletteOpen, false, "keyCode 229 must be ignored");
+
+  prevented = false;
+  global.document.dispatch("keydown", {
+    key: "k",
+    metaKey: true,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    target: composer,
+    preventDefault() { prevented = true; },
+  });
+  assert.strictEqual(prevented, true);
+  assert.strictEqual(commandPaletteOpen, true, "Cmd+K must open command palette even from composer");
+  assert.strictEqual(getEl("palette-backdrop").hidden, false);
+  assert.strictEqual(surfacesFetchCount, 1, "fresh cached surfaces should render instantaneously without immediate refetch");
+
+  const listHtml = getEl("palette-list").innerHTML;
+  assert.ok(listHtml.includes("beta-api"), "non-current running surface must be listed");
+  assert.ok(listHtml.includes("feat/auth"), "running surface branch must be listed");
+  assert.ok(listHtml.includes("working"), "running surface state badge must be listed");
+  assert.ok(!listHtml.includes("gamma-no-url"), "surfaces without url must not be listed");
+  assert.ok(getEl("palette-input").getAttribute("aria-activedescendant").startsWith("palette-option-"));
+
+  const initialCount = commandPaletteItems.length;
+  assert.ok(initialCount >= 10, "expected panes, session actions, and running surfaces");
+  const startIdx = commandPaletteActiveIndex;
+  global.document.dispatch("keydown", { key: "ArrowUp", preventDefault() {} });
+  assert.strictEqual(commandPaletteActiveIndex, initialCount - 1, "ArrowUp from first item must wrap to last");
+  global.document.dispatch("keydown", { key: "ArrowDown", preventDefault() {} });
+  assert.strictEqual(commandPaletteActiveIndex, startIdx, "ArrowDown from last item must wrap to first");
+
+  const inputEl = getEl("palette-input");
+  inputEl.value = "beta-api";
+  inputEl.dispatch("input");
+  assert.strictEqual(commandPaletteItems.length, 1);
+  assert.strictEqual(commandPaletteItems[0].title, "beta-api");
+  global.document.dispatch("keydown", { key: "Enter", preventDefault() {} });
+  assert.strictEqual(commandPaletteOpen, false);
+  assert.deepStrictEqual(navUrls, ["http://127.0.0.1:8081/"]);
+
+  openCommandPalette();
+  inputEl.value = "re-check provider auth";
+  inputEl.dispatch("input");
+  assert.strictEqual(commandPaletteItems.length, 1);
+  global.document.dispatch("keydown", { key: "Enter", preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.strictEqual(healthForceCount, 1);
+  assert.strictEqual(getEl("status-toast").hidden, false);
+  assert.strictEqual(getEl("status-toast").textContent, "Provider auth healthy (anthropic)");
+
+  sessionBusy = true;
+  surfaceReloading = true;
+  openCommandPalette();
+  inputEl.value = "reset context";
+  inputEl.dispatch("input");
+  assert.strictEqual(commandPaletteItems.length, 1);
+  assert.strictEqual(commandPaletteItems[0].disabled, true, "Reset context must be disabled while busy");
+  assert.ok(commandPaletteItems[0].hint.length > 0);
+  global.document.dispatch("keydown", { key: "Enter", preventDefault() {} });
+  assert.strictEqual(resetCalls, 0, "Enter on disabled Reset context must not execute");
+  assert.strictEqual(commandPaletteOpen, true, "disabled item must keep palette open");
+
+  inputEl.value = "reload surface";
+  inputEl.dispatch("input");
+  assert.strictEqual(commandPaletteItems.length, 1);
+  assert.strictEqual(commandPaletteItems[0].disabled, true, "Reload surface must be disabled while reloading");
+  global.document.dispatch("keydown", { key: "Enter", preventDefault() {} });
+  assert.strictEqual(reloadCalls, 0);
+  closeCommandPalette(false);
+  sessionBusy = false;
+  surfaceReloading = false;
+
+  openReportKey = "rep-1";
+  getEl("report-reader").hidden = false;
+  openRunLogId = "RUN_1";
+  getEl("run-log-drawer").hidden = false;
+  openCommandPalette();
+  inputEl.value = "runs";
+  inputEl.dispatch("input");
+  assert.strictEqual(commandPaletteItems[0].id, "nav-runs");
+  global.document.dispatch("keydown", { key: "Enter", preventDefault() {} });
+  assert.strictEqual(mapTab, "runs");
+  assert.strictEqual(openReportKey, null, "Runs palette command must close open report drawer");
+  assert.strictEqual(openRunLogId, null, "Runs palette command must close open run log drawer");
+
+  currentPlatform = "Linux x86_64";
+  global.document.dispatch("keydown", {
+    key: "k",
+    ctrlKey: true,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+    target: composer,
+    preventDefault() {},
+  });
+  assert.strictEqual(commandPaletteOpen, true, "Ctrl+K inside textarea on non-macOS must open palette");
+  global.document.dispatch("keydown", {
+    key: "k",
+    ctrlKey: true,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+    target: composer,
+    preventDefault() {},
+  });
+  assert.strictEqual(commandPaletteOpen, false, "Ctrl+K again must toggle palette closed");
+
+  global.document.dispatch("keydown", { key: "2", altKey: true, target: composer, preventDefault() {} });
+  assert.notStrictEqual(mode, "review", "Alt+2 inside textarea must not hijack typing");
+
+  const nonInputTarget = makeEl("canvas", "DIV");
+  global.document.dispatch("keydown", { key: "2", altKey: true, target: nonInputTarget, preventDefault() {} });
+  assert.strictEqual(mode, "review");
+  global.document.dispatch("keydown", { key: "3", altKey: true, target: nonInputTarget, preventDefault() {} });
+  assert.strictEqual(mode, "activity");
+  global.document.dispatch("keydown", { key: "1", altKey: true, target: nonInputTarget, preventDefault() {} });
+  assert.strictEqual(mode, "design");
+  global.document.dispatch("keydown", { key: "4", altKey: true, target: nonInputTarget, preventDefault() {} });
+  assert.strictEqual(mapTab, "runs");
+  global.document.dispatch("keydown", { key: "i", altKey: true, target: nonInputTarget, preventDefault() {} });
+  assert.strictEqual(mcpPanelOpen, true);
+  closeMcpPanel();
+
+  liveRuns = {
+    runs: [{ key: "report-x", id: "r1", title: "Report X", kind: "research", status: "done", report: "hello", final_message: null, flags: [], task: "Question", hold: null, files: [] }],
+    running: [],
+  };
+  mapTab = "system";
+  selectedMapUnit = "cli::serve";
+  openReportKey = "report-x";
+  getEl("report-reader").hidden = false;
+  openRunLogId = "run-x";
+  getEl("run-log-drawer").hidden = false;
+  mcpPanelOpen = true;
+  getEl("integrations-backdrop").hidden = false;
+  surfaceSwitcherOpen = true;
+  getEl("surface-switcher-menu").hidden = false;
+  contextPopoverOpen = true;
+  getEl("context-popover").hidden = false;
+  composer.focus();
+  const focusCountBeforePalette = composer.focusCount;
+  openCommandPalette();
+  assert.strictEqual(commandPaletteOpen, true);
+
+  global.document.dispatch("keydown", { key: "Escape", preventDefault() {} });
+  assert.strictEqual(commandPaletteOpen, false, "Escape #1 closes Palette");
+  assert.strictEqual(composer.focusCount, focusCountBeforePalette + 1, "Closing palette via Escape restores previous focus");
+  assert.strictEqual(contextPopoverOpen, true);
+
+  global.document.dispatch("keydown", { key: "Escape", preventDefault() {} });
+  assert.strictEqual(contextPopoverOpen, false, "Escape #2 closes Context popover");
+  assert.strictEqual(surfaceSwitcherOpen, true);
+
+  global.document.dispatch("keydown", { key: "Escape", preventDefault() {} });
+  assert.strictEqual(surfaceSwitcherOpen, false, "Escape #3 closes Surface switcher");
+  assert.strictEqual(mcpPanelOpen, true);
+
+  global.document.dispatch("keydown", { key: "Escape", preventDefault() {} });
+  assert.strictEqual(mcpPanelOpen, false, "Escape #4 closes Integrations panel");
+  assert.strictEqual(openRunLogId, "run-x");
+
+  global.document.dispatch("keydown", { key: "Escape", preventDefault() {} });
+  assert.strictEqual(openRunLogId, null, "Escape #5 closes Run log drawer");
+  assert.strictEqual(openReportKey, "report-x");
+
+  global.document.dispatch("keydown", { key: "Escape", preventDefault() {} });
+  assert.strictEqual(openReportKey, null, "Escape #6 closes Report reader");
+  assert.strictEqual(selectedMapUnit, "cli::serve");
+
+  global.document.dispatch("keydown", { key: "Escape", preventDefault() {} });
+  assert.strictEqual(selectedMapUnit, null, "Escape #7 clears Map module detail");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(script);
+}
+
+#[test]
+fn mcp_approval_card_always_allow_order_integrations_sync_and_error_recovery() {
+    let script = r##"
+const assert = require("node:assert");
+
+function makeApprovalCardMock(id) {
+  const mkClassList = () => {
+    const s = new Set();
+    return {
+      add(...cs) { for (const c of cs) s.add(c); },
+      remove(...cs) { for (const c of cs) s.delete(c); },
+      toggle(c, on) { if (on === undefined) { if (s.has(c)) s.delete(c); else s.add(c); } else if (on) s.add(c); else s.delete(c); },
+      contains(c) { return s.has(c); },
+    };
+  };
+  const errEl = { textContent: "", hidden: true, classList: mkClassList() };
+  const badgeEl = { textContent: "Waiting for approval", className: "approval-badge approval-badge-pending", classList: mkClassList() };
+  const actionsEl = { hidden: false, classList: mkClassList() };
+  const buttons = [
+    { disabled: false, dataset: { approvalId: id, approvalAnswer: "yes" } },
+    { disabled: false, dataset: { approvalId: id, approvalAnswer: "always", mcpServer: "notion", mcpTool: "create_page" } },
+    { disabled: false, dataset: { approvalId: id, approvalAnswer: "no" } },
+  ];
+  return {
+    id,
+    errEl,
+    badgeEl,
+    actionsEl,
+    buttons,
+    classList: mkClassList(),
+    getAttribute(k) { return k === "data-approval-card" ? id : ""; },
+    querySelector(sel) {
+      if (sel === ".approval-error") return errEl;
+      if (sel === ".approval-badge") return badgeEl;
+      if (sel === ".approval-actions") return actionsEl;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === ".approval-btn") return buttons;
+      return [];
+    },
+  };
+}
+
+function makeEl(id, tag = "DIV") {
+  const listeners = {};
+  const classes = new Set();
+  const cards = new Map();
+  const el = {
+    id,
+    tagName: tag,
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    hidden: false,
+    disabled: false,
+    dataset: {},
+    style: {},
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      toggle(c, on) {
+        if (on === undefined) {
+          if (classes.has(c)) classes.delete(c);
+          else classes.add(c);
+        } else if (on) classes.add(c);
+        else classes.delete(c);
+      },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute() {},
+    getAttribute() { return ""; },
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    dispatch(type, evt) { for (const fn of listeners[type] || []) fn(evt || { target: el, preventDefault() {} }); },
+    registerCard(card) { cards.set(card.id, card); },
+    querySelector(sel) {
+      const m = /\[data-approval-card="([^"]+)"\]/.exec(sel || "");
+      if (m) return cards.get(m[1]) || null;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === "[data-approval-card]") return Array.from(cards.values());
+      return [];
+    },
+    focus() {},
+    closest() { return null; },
+    contains() { return false; },
+  };
+  return el;
+}
+
+const elements = {};
+function getEl(id) {
+  if (!elements[id]) elements[id] = makeEl(id);
+  return elements[id];
+}
+
+global.document = {
+  title: "",
+  body: makeEl("body", "BODY"),
+  documentElement: { style: { setProperty() {} } },
+  getElementById(id) { return getEl(id); },
+  querySelectorAll(sel) { return getEl("conversation-thread").querySelectorAll(sel); },
+  addEventListener() {},
+};
+global.window = {
+  location: { search: "", hash: "", pathname: "/", origin: "http://127.0.0.1:8080", reload() {} },
+  history: { replaceState() {} },
+  addEventListener() {},
+  requestAnimationFrame(fn) { fn(); return 1; },
+  cancelAnimationFrame() {},
+};
+global.CSS = { escape(s) { return String(s); } };
+global.ResizeObserver = class { observe() {} disconnect() {} };
+
+(async () => {
+  surfaceToken = "tok-mcp-approval";
+  pollingStopped = false;
+  mcpServers = [
+    {
+      name: "notion",
+      source: "global",
+      transport: "http",
+      target: "https://mcp.notion.example",
+      trusted: true,
+      enabled: true,
+      approval: "read_only",
+      tool_approvals: {},
+      status: "connected",
+      tools: [
+        { name: "create_page", exposed_name: "mcp__notion__create_page", description: "Create page", read_only: false },
+      ],
+    },
+  ];
+
+  const shellHtml = renderEntry({
+    seq: 10,
+    ts: 1700000000,
+    kind: "approval_requested",
+    id: "apr-shell-1",
+    command: "rm -rf /tmp/foo",
+    reason: "shell write outside sandbox",
+  });
+  assert.ok(shellHtml.includes("Approve once"), shellHtml);
+  assert.ok(shellHtml.includes("Refuse"), shellHtml);
+  assert.ok(!shellHtml.includes("Always allow this tool"), "plain shell approval must NEVER render Always allow this tool");
+  assert.ok(!shellHtml.includes("data-approval-answer=\"always\""), shellHtml);
+
+  const mcpHtml = renderEntry({
+    seq: 11,
+    ts: 1700000001,
+    kind: "approval_requested",
+    id: "apr-mcp-1",
+    command: "MCP notion/create_page {\"title\":\"<script>x</script>\"}",
+    reason: "MCP tool create_page on notion requires approval",
+    mcp_tool: {
+      server: "notion",
+      tool: "create_page",
+      args_summary: "{\"title\":\"<script>x</script>\"}",
+      policy: "read_only",
+    },
+  });
+  assert.ok(mcpHtml.includes("MCP tool: notion/create_page"), mcpHtml);
+  assert.ok(mcpHtml.includes("MCP tool create_page on notion requires approval"), mcpHtml);
+  assert.ok(mcpHtml.includes("&lt;script&gt;x&lt;/script&gt;"), "args_summary must be HTML escaped");
+  assert.ok(!mcpHtml.includes("<script>x</script>"), "raw script tag must not render");
+  assert.ok(mcpHtml.includes("Approve once"), mcpHtml);
+  assert.ok(mcpHtml.includes("Always allow this tool"), mcpHtml);
+  assert.ok(mcpHtml.includes("data-approval-answer=\"always\""), mcpHtml);
+  assert.ok(mcpHtml.includes("data-mcp-server=\"notion\""), mcpHtml);
+  assert.ok(mcpHtml.includes("data-mcp-tool=\"create_page\""), mcpHtml);
+  assert.ok(mcpHtml.includes("Refuse"), mcpHtml);
+
+  const threadEl = getEl("conversation-thread");
+
+  const failCard = makeApprovalCardMock("apr-fail-persist");
+  threadEl.registerCard(failCard);
+  approvalsById.set("apr-fail-persist", {
+    seq: 1,
+    answer: null,
+    inFlight: false,
+    mcp_tool: { server: "notion", tool: "create_page", args_summary: "{}", policy: "read_only" },
+  });
+
+  const callsFail = [];
+  global.fetch = async (url, opts) => {
+    callsFail.push({ url: String(url), method: opts && opts.method, body: opts && opts.body ? JSON.parse(opts.body) : null });
+    return {
+      ok: false,
+      status: 500,
+      async json() { return { error: "disk full" }; },
+    };
+  };
+
+  await submitMcpAlwaysAllowApproval("apr-fail-persist", "notion", "create_page");
+  assert.strictEqual(callsFail.length, 1, "must NOT answer approval if rule persistence fails");
+  assert.strictEqual(callsFail[0].url, "/api/mcp/servers/notion/tools/create_page/approval");
+  assert.deepStrictEqual(callsFail[0].body, { approval: "auto" });
+  const failRec = approvalsById.get("apr-fail-persist");
+  assert.strictEqual(failRec.inFlight, false);
+  assert.strictEqual(failRec.answer, null);
+  assert.strictEqual(failCard.errEl.hidden, false);
+  assert.ok(failCard.errEl.textContent.includes("disk full"), failCard.errEl.textContent);
+  assert.ok(failCard.buttons.every((b) => b.disabled === false), "buttons must re-enable after persistence error");
+
+  const okCard = makeApprovalCardMock("apr-ok");
+  threadEl.registerCard(okCard);
+  approvalsById.set("apr-ok", {
+    seq: 2,
+    answer: null,
+    inFlight: false,
+    mcp_tool: { server: "notion", tool: "create_page", args_summary: "{\"title\":\"Spec\"}", policy: "read_only" },
+  });
+
+  const callsOk = [];
+  global.fetch = async (url, opts) => {
+    const entry = { url: String(url), method: opts && opts.method, body: opts && opts.body ? JSON.parse(opts.body) : null };
+    callsOk.push(entry);
+    if (entry.url === "/api/mcp/servers/notion/tools/create_page/approval") {
+      assert.strictEqual(approvalsById.get("apr-ok").inFlight, true);
+      assert.ok(okCard.buttons.every((b) => b.disabled === true), "buttons must be disabled while in flight");
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            server: {
+              name: "notion",
+              source: "global",
+              transport: "http",
+              target: "https://mcp.notion.example",
+              trusted: true,
+              enabled: true,
+              approval: "read_only",
+              tool_approvals: { create_page: "auto" },
+              status: "connected",
+              tools: [
+                { name: "create_page", exposed_name: "mcp__notion__create_page", description: "Create page", read_only: false },
+              ],
+            },
+          };
+        },
+      };
+    }
+    if (entry.url === "/api/session/approvals/apr-ok") {
+      assert.strictEqual(mcpServers[0].tool_approvals.create_page, "auto", "Integrations state must be updated before answering approval");
+      return { ok: true, status: 200, async json() { return { answered: "yes" }; } };
+    }
+    throw new Error("unexpected fetch: " + entry.url);
+  };
+
+  await submitMcpAlwaysAllowApproval("apr-ok", "notion", "create_page");
+  assert.strictEqual(callsOk.length, 2);
+  assert.strictEqual(callsOk[0].url, "/api/mcp/servers/notion/tools/create_page/approval");
+  assert.deepStrictEqual(callsOk[0].body, { approval: "auto" });
+  assert.strictEqual(callsOk[1].url, "/api/session/approvals/apr-ok");
+  assert.deepStrictEqual(callsOk[1].body, { answer: "yes" });
+  const okRec = approvalsById.get("apr-ok");
+  assert.strictEqual(okRec.inFlight, false);
+  assert.strictEqual(okRec.answer, "yes");
+  assert.strictEqual(okCard.errEl.hidden, true);
+  assert.strictEqual(mcpServers[0].tool_approvals.create_page, "auto");
+
+  const conflictCard = makeApprovalCardMock("apr-409");
+  threadEl.registerCard(conflictCard);
+  approvalsById.set("apr-409", {
+    seq: 3,
+    answer: null,
+    inFlight: false,
+    mcp_tool: { server: "notion", tool: "create_page", args_summary: "{}", policy: "read_only" },
+  });
+
+  global.fetch = async (url) => {
+    if (String(url) === "/api/mcp/servers/notion/tools/create_page/approval") {
+      return { ok: true, status: 200, async json() { return { server: mcpServers[0] }; } };
+    }
+    if (String(url) === "/api/session/approvals/apr-409") {
+      return { ok: false, status: 409, async json() { return { error: "already resolved" }; } };
+    }
+    throw new Error("unexpected fetch: " + url);
+  };
+
+  await submitMcpAlwaysAllowApproval("apr-409", "notion", "create_page");
+  const conflictRec = approvalsById.get("apr-409");
+  assert.strictEqual(conflictRec.inFlight, false);
+  assert.strictEqual(conflictRec.answer, "yes");
+  assert.strictEqual(conflictCard.errEl.hidden, true);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(script);
+}
