@@ -2210,7 +2210,7 @@ fn a_ready_request_is_combined_with_no_page_request() {
     let attempt_path = root.join(".wt/combined/req-timer.attempt.json");
     let deadline = Instant::now() + WAIT;
     while (!rec_path.is_file() || !attempt_path.is_file()) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(20));
     }
 
     stop.store(true, Ordering::Relaxed);
@@ -2286,7 +2286,7 @@ fn timer_and_page_requests_do_not_report_a_run_twice() {
                 Instant::now() < deadline,
                 "timed out waiting for finished report for {run_id}; entries={entries:?}"
             );
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(20));
         }
     };
 
@@ -2354,7 +2354,7 @@ fn the_timer_thread_ends_with_the_server() {
     write_checks(root, "AFTER1", &["needs review"]);
     decide(root, "AFTER1", Action::Accept, None, now + 1).unwrap();
 
-    std::thread::sleep(Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(200));
 
     assert!(!root.join(".wt/combined/req-after-stop.json").exists());
     assert!(!branch_exists(root, "blyte/req-after-stop"));

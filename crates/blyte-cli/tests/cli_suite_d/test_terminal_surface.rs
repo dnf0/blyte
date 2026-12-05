@@ -194,7 +194,7 @@ fn terminal_surface_is_listed_while_running_and_removed_after_exit() {
             listed = true;
             break;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(20));
     }
     assert!(
         listed,

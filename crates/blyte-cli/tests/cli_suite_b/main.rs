@@ -1,3 +1,4 @@
+mod test_auth_checks;
 mod test_build_politeness;
 mod test_clean_start_race;
 mod test_cli_dispatch;
@@ -17,9 +18,11 @@ mod test_mcp;
 mod test_mcp_api;
 mod test_model_shell_refusals;
 mod test_one_word_prompt;
+mod test_publish;
 mod test_run_liveness;
 mod test_surface_dir;
 mod test_surface_page_runs_working;
 mod test_surface_registry;
+mod test_surface_reload;
 mod test_surface_shell;
 mod test_usage_page;

@@ -1,6 +1,5 @@
 fn load_surface_html() -> String {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/surface/index.html");
-    std::fs::read_to_string(path).unwrap_or_else(|e| panic!("failed to read {path}: {e}"))
+    blyte_cli::serve::surface_page_html().to_string()
 }
 
 #[test]
@@ -2091,7 +2090,7 @@ assert.ok(bogusHtml.includes("unknown state: bogus"), bogusHtml);
 
 #[test]
 fn page_sets_document_title_from_surface_name() {
-    let html = include_str!("../../assets/surface/index.html");
+    let html = blyte_cli::serve::surface_page_html();
     assert!(
         html.contains("data.surface_name") && html.contains("document.title"),
         "expected page source to set document.title from surface_name"
@@ -10236,7 +10235,7 @@ const assert = require("node:assert");
 
 #[test]
 fn shell_ux_placeholder_optimistic_running_busy_guard_and_card_controls() {
-    let html = include_str!("../../assets/surface/index.html");
+    let html = blyte_cli::serve::surface_page_html();
     assert!(
         html.contains(r#".shell-cmd::before"#)
             && html.contains(r#"content: "$ ""#)
@@ -14197,4 +14196,498 @@ global.ResizeObserver = class { observe() {} disconnect() {} };
 });
 "##;
     run_surface_script(script);
+}
+
+#[test]
+fn assistant_turn_footer_renders_local_timestamp_and_omits_when_missing_or_invalid() {
+    let harness = r##"
+const assert = require("assert");
+
+function makeNode(html) {
+  const seqMatch = html.match(/data-seq="([^"]*)"/);
+  const clsMatch = html.match(/class="([^"]*)"/);
+  const titleMatch = html.match(/title="([^"]*)"/);
+  const textContent = html.replace(/<[^>]+>/g, "");
+  const classes = new Set(clsMatch ? clsMatch[1].split(/\s+/).filter(Boolean) : []);
+  const seq = seqMatch ? seqMatch[1] : null;
+  const title = titleMatch ? titleMatch[1] : null;
+  return {
+    html,
+    seq,
+    textContent,
+    title,
+    classList: {
+      contains(c) { return classes.has(c); },
+    },
+    hasAttribute(name) {
+      if (name === "data-seq") return seq !== null;
+      if (name === "title") return title !== null;
+      return false;
+    },
+    getAttribute(name) {
+      if (name === "data-seq") return seq;
+      if (name === "title") return title;
+      return null;
+    },
+    querySelector() { return null; },
+    remove() {},
+  };
+}
+
+function makeContainer() {
+  return {
+    children: [],
+    scrollTop: 0,
+    scrollHeight: 0,
+    clientHeight: 100,
+    set innerHTML(v) {
+      this._innerHTML = v;
+      if (v === "") this.children = [];
+    },
+    get innerHTML() {
+      return this.children.map(c => c.html).join("");
+    },
+    appendChild(node) { this.children.push(node); },
+    insertBefore(node, ref) {
+      const idx = this.children.indexOf(ref);
+      if (idx === -1) this.children.push(node);
+      else this.children.splice(idx, 0, node);
+    },
+    querySelector(sel) {
+      const seqM = sel.match(/^\[data-seq="([^"]+)"\]$/);
+      if (seqM) {
+        return this.children.find(c => c.getAttribute("data-seq") === seqM[1]) || null;
+      }
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+}
+
+const threadEl = makeContainer();
+const activityEl = makeContainer();
+const elements = {
+  "conversation-thread": threadEl,
+  "activity-feed": activityEl,
+};
+
+global.document = {
+  title: "",
+  visibilityState: "visible",
+  getElementById(id) { return elements[id] || null; },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  createElement(tag) {
+    if (tag === "template") {
+      return {
+        _inner: "",
+        set innerHTML(v) { this._inner = v; },
+        get content() { return { firstElementChild: makeNode(this._inner) }; },
+      };
+    }
+    return makeContainer();
+  },
+};
+global.window = {
+  location: { search: "", hash: "", pathname: "/", origin: "http://127.0.0.1:8080" },
+  history: { replaceState() {} },
+};
+
+const localAfternoon = new Date(2026, 3, 15, 16, 42, 0);
+const tsSeconds = Math.floor(localAfternoon.getTime() / 1000);
+const localMorning = new Date(2026, 3, 15, 7, 5, 0);
+const tsMillis = localMorning.getTime();
+const isoDate = new Date(2026, 3, 15, 9, 8, 0).toISOString();
+
+applyLogEntries([
+  { seq: 1, ts: tsSeconds, kind: "user_message", text: "Check build", reports: [], queued: false },
+  { seq: 2, ts: tsSeconds, kind: "turn", n: 1, text: "All green.", input_tokens: 100, output_tokens: 20, cost_usd: 0.06 },
+  { seq: 3, ts: tsSeconds, kind: "idle", turns: 2, cost_usd: 0.06, seconds: 9.5, first_output_seconds: 4.6 },
+  { seq: 4, ts: tsMillis, kind: "idle", turns: 1, cost_usd: 0.01, seconds: 1.2 },
+  { seq: 5, ts: isoDate, kind: "idle", turns: 3, cost_usd: null },
+  { seq: 6, kind: "idle", turns: 2, cost_usd: 0.06, seconds: 9.5, first_output_seconds: 4.6 },
+  { seq: 7, ts: null, kind: "idle", turns: 2, cost_usd: 0.06, seconds: 9.5 },
+  { seq: 8, ts: NaN, kind: "idle", turns: 2, cost_usd: 0.06 },
+  { seq: 9, ts: 0, kind: "idle", turns: 1, cost_usd: 0.02 },
+  { seq: 10, ts: "not-a-date", kind: "idle", turns: 1, cost_usd: 0.02 },
+]);
+
+const nodeSec = threadEl.querySelector('[data-seq="3"]');
+assert.ok(nodeSec, "idle footer with Unix seconds must render in thread");
+assert.ok(nodeSec.classList.contains("entry-quiet"), nodeSec.html);
+assert.strictEqual(
+  nodeSec.textContent,
+  "16:42 · 2 turns · USD 0.06 · 9.5 s (first output 4.6 s)"
+);
+assert.strictEqual(nodeSec.title, localAfternoon.toLocaleString());
+
+const nodeMs = threadEl.querySelector('[data-seq="4"]');
+assert.ok(nodeMs, "idle footer with Unix milliseconds must render in thread");
+assert.strictEqual(nodeMs.textContent, "07:05 · 1 turns · USD 0.01 · 1.2 s");
+assert.strictEqual(nodeMs.title, localMorning.toLocaleString());
+
+const nodeIso = threadEl.querySelector('[data-seq="5"]');
+assert.ok(nodeIso, "idle footer with ISO timestamp must render in thread");
+assert.strictEqual(nodeIso.textContent, "09:08 · 3 turns · cost not known");
+
+for (const [seq, expected] of [
+  ["6", "2 turns · USD 0.06 · 9.5 s (first output 4.6 s)"],
+  ["7", "2 turns · USD 0.06 · 9.5 s"],
+  ["8", "2 turns · USD 0.06"],
+  ["9", "1 turns · USD 0.02"],
+  ["10", "1 turns · USD 0.02"],
+]) {
+  const node = threadEl.querySelector('[data-seq="' + seq + '"]');
+  assert.ok(node, "idle footer seq " + seq + " must render cleanly");
+  assert.ok(node.classList.contains("entry-quiet"), node.html);
+  assert.ok(!node.classList.contains("entry-error"), node.html);
+  assert.strictEqual(node.textContent, expected);
+  assert.ok(!node.textContent.includes("NaN"), node.textContent);
+  assert.ok(!node.textContent.startsWith("·"), node.textContent);
+  assert.strictEqual(node.title, null, "invalid/missing ts must not set title attribute");
+}
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn map_click_handlers_throw_when_required_dataset_attributes_or_run_are_missing() {
+    let harness = r##"
+const assert = require("assert");
+
+const listeners = new Map();
+const elements = Object.create(null);
+function makeEl(id) {
+  return {
+    id,
+    innerHTML: "",
+    textContent: "",
+    hidden: false,
+    value: "",
+    style: {},
+    dataset: {},
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    setAttribute() {},
+    getAttribute() { return null; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener(type, fn) {
+      const key = id + ":" + type;
+      if (!listeners.has(key)) listeners.set(key, []);
+      listeners.get(key).push(fn);
+    },
+  };
+}
+
+global.window = {
+  innerHeight: 800,
+  location: { pathname: "/", search: "", hash: "" },
+  sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+  addEventListener() {},
+};
+global.document = {
+  title: "",
+  activeElement: null,
+  body: makeEl("body"),
+  getElementById(id) {
+    if (!elements[id]) elements[id] = makeEl(id);
+    return elements[id];
+  },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+
+liveRuns = { groups: [], runs: [], running: [] };
+mapState = { status: "ok", data: { units: [], edges: [], data_structures: [] } };
+
+bindEvents();
+
+const mapClicks = listeners.get("map:click") || [];
+assert.ok(mapClicks.length > 0, "map must bind click listener");
+assert.throws(
+  () => {
+    for (const fn of mapClicks) {
+      fn({
+        target: {
+          closest(sel) {
+            if (sel === "[data-map-running-key]") return { dataset: {} };
+            return null;
+          },
+        },
+      });
+    }
+  },
+  /data-map-run-id.*data-map-running-key/
+);
+
+const detailClicks = listeners.get("map-detail:click") || [];
+assert.ok(detailClicks.length > 0, "map-detail must bind click listener");
+
+function fireDetailClick(matcher) {
+  for (const fn of detailClicks) {
+    fn({ target: { closest: matcher } });
+  }
+}
+
+assert.throws(
+  () => fireDetailClick(sel => (sel === "[data-map-change-diff-run-key]" ? { dataset: { mapChangeDiffFile: "a.rs" } } : null)),
+  /data-map-change-diff-run-key/
+);
+assert.throws(
+  () => fireDetailClick(sel => (sel === "[data-map-change-diff-run-key]" ? { dataset: { mapChangeDiffRunKey: "g/R1" } } : null)),
+  /data-map-change-diff-file/
+);
+assert.throws(
+  () => fireDetailClick(sel => (sel === "[data-map-change-diff-run-key]" ? { dataset: { mapChangeDiffRunKey: "g/MISSING", mapChangeDiffFile: "a.rs" } } : null)),
+  /unknown run.*g\/MISSING/
+);
+assert.throws(
+  () => fireDetailClick(sel => (sel === "[data-map-change-open-review-key]" ? { dataset: {} } : null)),
+  /data-map-change-open-review-key/
+);
+assert.throws(
+  () => fireDetailClick(sel => (sel === "[data-map-change-open-log-id]" ? { dataset: {} } : null)),
+  /data-map-change-open-log-id/
+);
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn surface_helpers_propagate_errors_instead_of_silently_swallowing_them() {
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  const threadChildren = [];
+  const elements = Object.create(null);
+  const docListeners = new Map();
+  let currentSelection = null;
+
+  function makeNode(id, tag) {
+    const node = {
+      id,
+      tagName: tag || "DIV",
+      innerHTML: "",
+      textContent: "",
+      hidden: false,
+      value: "",
+      style: {},
+      dataset: {},
+      scrollHeight: 100,
+      scrollTop: 100,
+      clientHeight: 100,
+      children: id === "conversation-thread" ? threadChildren : [],
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      setAttribute() {},
+      getAttribute() { return null; },
+      appendChild(child) {
+        this.children.push(child);
+        return child;
+      },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      addEventListener() {},
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === node) return true;
+          cur = cur.parentNode || null;
+        }
+        return false;
+      },
+    };
+    return node;
+  }
+
+  global.CSS = { escape(s) { return String(s); } };
+  global.window = {
+    innerHeight: 800,
+    location: { pathname: "/", search: "", hash: "" },
+    getSelection() { return currentSelection; },
+    addEventListener() {},
+  };
+  global.document = {
+    title: "",
+    activeElement: null,
+    body: makeNode("body", "BODY"),
+    getElementById(id) {
+      if (!elements[id]) elements[id] = makeNode(id, "DIV");
+      return elements[id];
+    },
+    createElement(tag) {
+      return makeNode("", tag.toUpperCase());
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+  };
+
+  assert.throws(
+    () => nodeInsideContainer({ parentNode: null }, {
+      contains() { throw new Error("contains failed"); },
+    }),
+    /contains failed/
+  );
+
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      clipboard: {
+        writeText() { throw new Error("sync clipboard failure"); },
+      },
+    },
+  });
+  bindEvents();
+  const thread = document.getElementById("conversation-thread");
+  const msgNode = makeNode("msg-1", "P");
+  msgNode.parentNode = thread;
+  const textNode = { nodeType: 3, parentNode: msgNode };
+  currentSelection = {
+    isCollapsed: false,
+    anchorNode: textNode,
+    focusNode: textNode,
+    toString() { return "copy me"; },
+  };
+  const mouseupHandlers = docListeners.get("mouseup") || [];
+  assert.ok(mouseupHandlers.length > 0);
+  assert.throws(
+    () => {
+      for (const fn of mouseupHandlers) fn({ target: msgNode });
+    },
+    /sync clipboard failure/
+  );
+
+  assert.throws(() => storeSurfaceToken("tok"), /window\.sessionStorage/);
+  assert.throws(() => readSurfaceToken(), /window\.sessionStorage/);
+  assert.throws(() => clearSurfaceToken(), /window\.sessionStorage/);
+
+  global.window.sessionStorage = {
+    setItem() { throw new Error("storage set failed"); },
+    getItem() { throw new Error("storage get failed"); },
+    removeItem() { throw new Error("storage remove failed"); },
+  };
+  assert.throws(() => storeSurfaceToken("tok"), /storage set failed/);
+  assert.throws(() => readSurfaceToken(), /storage get failed/);
+  assert.throws(() => clearSurfaceToken(), /storage remove failed/);
+
+  const throwingInput = {
+    value: "hello",
+    selectionStart: 5,
+    selectionEnd: 5,
+    setSelectionRange() { throw new Error("selection range failed"); },
+  };
+  assert.throws(() => insertAtCursor(throwingInput, " world"), /selection range failed/);
+  assert.throws(() => setComposerSelection(throwingInput, 2), /selection range failed/);
+
+  const queueEl = document.getElementById("queue");
+  const restoredNote = {
+    focus() {},
+    setSelectionRange() { throw new Error("queue selection range failed"); },
+  };
+  queueEl.querySelector = (sel) => (sel.includes('data-preserve-id="note-1"') ? restoredNote : null);
+  global.document.activeElement = {
+    dataset: { preserveId: "note-1" },
+    selectionStart: 3,
+    selectionEnd: 3,
+  };
+  mode = "review";
+  assert.throws(
+    () => renderQueue({
+      inProgress: [{ key: "g/R1", id: "R1", title: "Work", turns: 1, activity: "running", gate_running: false }],
+      undecidedArrived: [],
+      alreadyMergedArrived: [],
+    }, true),
+    /queue selection range failed/
+  );
+
+  const reqsEl = document.getElementById("requests");
+  const restoredReqInput = {
+    focus() {},
+    setSelectionRange() { throw new Error("requests selection range failed"); },
+  };
+  reqsEl.querySelector = (sel) => (sel.includes('data-preserve-id="req-1"') ? restoredReqInput : null);
+  global.document.activeElement = {
+    dataset: { preserveId: "req-1" },
+    selectionStart: 1,
+    selectionEnd: 2,
+  };
+  liveRequests = [];
+  requestsError = "request load error";
+  activeRequestsExpanded = true;
+  assert.throws(() => renderRequestsPanel(true), /requests selection range failed/);
+  global.document.activeElement = null;
+
+  class ThrowingEventSource {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.listeners = new Map();
+    }
+    addEventListener(name, fn) {
+      this.listeners.set(name, fn);
+    }
+    close() {
+      throw new Error("es close failed");
+    }
+  }
+  global.EventSource = ThrowingEventSource;
+  surfaceToken = "tok-1";
+  pollingStopped = false;
+  connectSessionStream();
+  assert.throws(() => disconnectSessionStream(), /es close failed/);
+
+  const es2 = connectSessionStream();
+  assert.throws(() => es2.listeners.get("error")(), /es close failed/);
+  delete global.EventSource;
+
+  threadChildren.length = 0;
+  fetchWithRetry = async () => ({
+    ok: true,
+    status: 200,
+    async json() { throw new Error("bad events json"); },
+  });
+  await fetchSessionEventsOnce();
+  assert.ok(
+    threadChildren.some(c => c.textContent.includes("/api/session/events") && c.textContent.includes("bad events json")),
+    "fetchSessionEventsOnce must surface JSON parse errors"
+  );
+
+  threadChildren.length = 0;
+  fetchWithRetry = async () => { throw new Error("events network down"); };
+  await fetchSessionEventsOnce();
+  assert.ok(
+    threadChildren.some(c => c.textContent.includes("/api/session/events") && c.textContent.includes("events network down")),
+    "fetchSessionEventsOnce must surface fetch errors"
+  );
+
+  threadChildren.length = 0;
+  fetchWithRetry = async () => ({
+    ok: true,
+    status: 200,
+    async json() { throw new Error("bad session json"); },
+  });
+  await refreshSessionState();
+  assert.ok(
+    threadChildren.some(c => c.textContent.includes("/api/session") && c.textContent.includes("bad session json")),
+    "refreshSessionState must surface JSON parse errors"
+  );
+
+  threadChildren.length = 0;
+  fetchWithRetry = async () => { throw new Error("session network down"); };
+  await refreshSessionState();
+  assert.ok(
+    threadChildren.some(c => c.textContent.includes("/api/session") && c.textContent.includes("session network down")),
+    "refreshSessionState must surface fetch errors"
+  );
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
 }

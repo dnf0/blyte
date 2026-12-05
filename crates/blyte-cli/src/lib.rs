@@ -1,5 +1,6 @@
 pub mod approval_file;
 pub mod attachments;
+pub mod auth_checks;
 pub mod clean;
 pub mod cli;
 pub mod combine;
@@ -39,6 +40,7 @@ pub mod provenance;
 pub mod publish;
 pub mod queue_actions;
 pub mod registry;
+pub mod reload;
 pub mod removal_record;
 pub mod repl;
 pub mod replay;

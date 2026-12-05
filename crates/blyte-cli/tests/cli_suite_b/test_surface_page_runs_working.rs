@@ -1,6 +1,5 @@
 fn load_surface_html() -> String {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/surface/index.html");
-    std::fs::read_to_string(path).unwrap_or_else(|e| panic!("failed to read {path}: {e}"))
+    blyte_cli::serve::surface_page_html().to_string()
 }
 
 fn extract_inline_script(html: &str) -> &str {

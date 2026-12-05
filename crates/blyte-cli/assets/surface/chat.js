@@ -1,0 +1,3847 @@
+    function isShellModeValue(value) {
+      return typeof value === "string" && value.startsWith("!");
+    }
+
+    function parseShellCommand(value) {
+      if (!isShellModeValue(value)) return "";
+      return value.slice(1).trim();
+    }
+
+    let shellInFlight = false;
+    let pendingShellCardEl = null;
+    let pendingShellTimer = null;
+    const SHELL_INDICATOR_DEFAULT_NOTE = "Runs in the repository root and triggers a model response when finished";
+    const SHELL_INDICATOR_BUSY_NOTE = "Wait for the current turn to finish before running a shell command";
+
+    function removePendingShellCard() {
+      if (pendingShellTimer !== null) {
+        clearInterval(pendingShellTimer);
+        pendingShellTimer = null;
+      }
+      if (pendingShellCardEl) {
+        if (typeof pendingShellCardEl.remove === "function") {
+          pendingShellCardEl.remove();
+        } else if (pendingShellCardEl.parentNode && typeof pendingShellCardEl.parentNode.removeChild === "function") {
+          pendingShellCardEl.parentNode.removeChild(pendingShellCardEl);
+        }
+        pendingShellCardEl = null;
+      }
+      if (typeof document !== "undefined") {
+        const threadEl = document.getElementById("conversation-thread");
+        if (threadEl && typeof threadEl.querySelectorAll === "function") {
+          for (const el of threadEl.querySelectorAll('[data-shell-pending="1"]')) {
+            if (typeof el.remove === "function") {
+              el.remove();
+            } else if (el.parentNode && typeof el.parentNode.removeChild === "function") {
+              el.parentNode.removeChild(el);
+            }
+          }
+        }
+      }
+    }
+
+    function insertPendingShellCard(command) {
+      removePendingShellCard();
+      if (typeof document === "undefined") return null;
+      const threadEl = document.getElementById("conversation-thread");
+      if (!threadEl) return null;
+      if (typeof threadEl.querySelector === "function") {
+        const empty = threadEl.querySelector(".thread-empty");
+        if (empty && typeof empty.remove === "function") {
+          empty.remove();
+        }
+      }
+      const startedAt = Date.now();
+      const cardHtml =
+        '<div class="entry entry-shell shell-running" data-shell-pending="1">' +
+          '<div class="shell-header">' +
+            '<span class="shell-cmd">' + escapeHtml(command) + '</span>' +
+            '<span class="shell-meta">' +
+              '<span class="shell-exit-pill shell-exit-running">running</span>' +
+              '<span class="shell-duration" data-shell-elapsed="1">0.0s</span>' +
+            '</span>' +
+          '</div>' +
+        '</div>';
+      let cardEl = null;
+      if (typeof document.createElement === "function" && typeof threadEl.appendChild === "function") {
+        const wrap = document.createElement("div");
+        wrap.innerHTML = cardHtml;
+        cardEl = wrap.firstElementChild || (Array.isArray(wrap.children) ? wrap.children[0] : null);
+        if (cardEl) {
+          threadEl.appendChild(cardEl);
+        }
+      } else if (typeof threadEl.insertAdjacentHTML === "function") {
+        threadEl.insertAdjacentHTML("beforeend", cardHtml);
+        if (typeof threadEl.querySelector === "function") {
+          cardEl = threadEl.querySelector('[data-shell-pending="1"]');
+        }
+      }
+      pendingShellCardEl = cardEl;
+      if (typeof threadEl.scrollHeight === "number") {
+        threadEl.scrollTop = threadEl.scrollHeight;
+      }
+      pendingShellTimer = setInterval(() => {
+        const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1) + "s";
+        const target = pendingShellCardEl && typeof pendingShellCardEl.querySelector === "function"
+          ? pendingShellCardEl.querySelector('[data-shell-elapsed="1"]')
+          : (typeof threadEl.querySelector === "function" ? threadEl.querySelector('[data-shell-elapsed="1"]') : null);
+        if (target) {
+          target.textContent = elapsedSec;
+        }
+      }, 200);
+      return cardEl;
+    }
+
+    function syncShellOutputExpandButtons(rootEl) {
+      if (!rootEl || typeof rootEl.querySelectorAll !== "function") return;
+      const cards = rootEl.querySelectorAll(".entry-shell");
+      for (const card of cards) {
+        if (!card || typeof card.querySelector !== "function") continue;
+        const pre = card.querySelector(".shell-output");
+        const btn = card.querySelector("[data-shell-toggle-output]");
+        if (!pre || !btn) continue;
+        if (typeof pre.clientHeight === "number" && pre.clientHeight > 0 && typeof pre.scrollHeight === "number") {
+          const expanded = Boolean(pre.classList && pre.classList.contains("shell-output-expanded"));
+          const overflows = pre.scrollHeight > pre.clientHeight + 2;
+          btn.hidden = !expanded && !overflows;
+        }
+      }
+    }
+
+    function updateComposerMode() {
+      if (typeof document === "undefined") return;
+      const input = document.getElementById("conversation-input");
+      const form = document.getElementById("conversation-form");
+      const indicator = document.getElementById("composer-shell-indicator");
+      const sendBtn = document.getElementById("conversation-send");
+      const shellMode = Boolean(input && isShellModeValue(input.value));
+      const shellBusy = shellMode && sessionBusy;
+      if (form && form.classList && typeof form.classList.toggle === "function") {
+        form.classList.toggle("shell-mode", shellMode);
+      }
+      if (indicator) {
+        indicator.hidden = !shellMode;
+        if (indicator.classList && typeof indicator.classList.toggle === "function") {
+          indicator.classList.toggle("shell-busy", shellBusy);
+        }
+        const noteEl = typeof indicator.querySelector === "function"
+          ? indicator.querySelector(".composer-shell-note")
+          : null;
+        if (noteEl) {
+          noteEl.textContent = shellBusy ? SHELL_INDICATOR_BUSY_NOTE : SHELL_INDICATOR_DEFAULT_NOTE;
+        }
+      }
+      if (sendBtn) {
+        sendBtn.textContent = shellMode ? "Run" : (sessionBusy ? "Queue" : "Send");
+        sendBtn.disabled = !surfaceToken || uploadsInFlight > 0 || shellInFlight || shellBusy;
+      }
+    }
+
+    function formatShellDuration(ms) {
+      if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "0ms";
+      if (ms < 1000) return Math.round(ms) + "ms";
+      if (ms < 60000) return (ms / 1000).toFixed(1) + "s";
+      const mins = Math.floor(ms / 60000);
+      const secs = Math.round((ms % 60000) / 1000);
+      return mins + "m " + secs + "s";
+    }
+
+    let copyIndicatorTimer = null;
+
+    function isEditableNode(node) {
+      let cur = node;
+      while (cur) {
+        const tag = typeof cur.tagName === "string" ? cur.tagName.toUpperCase() : "";
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+          return true;
+        }
+        if (cur.isContentEditable) {
+          return true;
+        }
+        if (cur.id === "conversation-form" || cur.id === "conversation-input") {
+          return true;
+        }
+        if (typeof cur.closest === "function") {
+          if (cur.closest("input, textarea, select, [contenteditable], #conversation-form")) {
+            return true;
+          }
+        }
+        cur = cur.parentNode || cur.parentElement || null;
+      }
+      return false;
+    }
+
+    function nodeInsideContainer(node, container) {
+      if (!node || !container) return false;
+      if (node === container) return true;
+      if (typeof container.contains === "function") {
+        if (container.contains(node)) return true;
+      }
+      let cur = node.parentNode || node.parentElement || null;
+      while (cur) {
+        if (cur === container) return true;
+        cur = cur.parentNode || cur.parentElement || null;
+      }
+      return false;
+    }
+
+    function showCopyIndicator() {
+      const el = document.getElementById("copy-indicator");
+      if (!el) return;
+      el.textContent = "Copied";
+      el.hidden = false;
+      if (copyIndicatorTimer !== null) {
+        clearTimeout(copyIndicatorTimer);
+      }
+      copyIndicatorTimer = setTimeout(() => {
+        el.hidden = true;
+        copyIndicatorTimer = null;
+      }, 1400);
+    }
+
+    let chatPointerDown = null;
+
+    function handleChatPointerDown(e) {
+      if (e && typeof e.clientX === "number" && typeof e.clientY === "number") {
+        chatPointerDown = { x: e.clientX, y: e.clientY };
+      } else {
+        chatPointerDown = null;
+      }
+    }
+
+    function isInteractiveNode(node) {
+      let cur = node;
+      while (cur) {
+        const tag = typeof cur.tagName === "string" ? cur.tagName.toUpperCase() : "";
+        if (
+          tag === "A" ||
+          tag === "BUTTON" ||
+          tag === "SUMMARY" ||
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          tag === "OPTION" ||
+          tag === "LABEL"
+        ) {
+          return true;
+        }
+        if (typeof cur.getAttribute === "function" && cur.getAttribute("role") === "button") {
+          return true;
+        }
+        if (typeof cur.closest === "function") {
+          if (cur.closest('a[href], button, summary, [role="button"], input, textarea, select')) {
+            return true;
+          }
+        }
+        cur = cur.parentNode || cur.parentElement || null;
+      }
+      return false;
+    }
+
+    function copyTextToClipboard(text) {
+      if (
+        typeof navigator === "undefined" ||
+        !navigator.clipboard ||
+        typeof navigator.clipboard.writeText !== "function"
+      ) {
+        return Promise.resolve(false);
+      }
+      try {
+        const result = navigator.clipboard.writeText(String(text));
+        if (result && typeof result.then === "function") {
+          return result.then(() => true).catch(() => false);
+        }
+        return Promise.resolve(true);
+      } catch (_) {
+        return Promise.resolve(false);
+      }
+    }
+
+    function flashButtonLabel(btn, tempLabel, origLabel, ms) {
+      if (!btn) return;
+      const restore = typeof origLabel === "string" ? origLabel : (btn.dataset && btn.dataset.origLabel ? btn.dataset.origLabel : btn.textContent);
+      if (btn.dataset && !btn.dataset.origLabel) {
+        btn.dataset.origLabel = restore;
+      }
+      if (btn._flashTimer !== undefined && btn._flashTimer !== null) {
+        clearTimeout(btn._flashTimer);
+      }
+      btn.textContent = tempLabel;
+      btn._flashTimer = setTimeout(() => {
+        btn.textContent = restore;
+        btn._flashTimer = null;
+      }, typeof ms === "number" ? ms : 1500);
+    }
+
+    function extractRunnableShellCommand(rawCode) {
+      const lines = String(rawCode || "").replace(/\r\n?/g, "\n").split("\n");
+      const cleaned = [];
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        cleaned.push(trimmed.replace(/^(?:!\s*|\$\s+)/, ""));
+      }
+      return cleaned.join("\n").trim();
+    }
+
+    function populateComposerShellCommand(cmd) {
+      if (typeof document === "undefined") return;
+      const trimmed = String(cmd || "").trim();
+      if (!trimmed) return;
+      if (mode !== "design" && typeof switchMode === "function") {
+        switchMode("design");
+      }
+      const input = document.getElementById("conversation-input");
+      if (!input) return;
+      input.value = "! " + trimmed;
+      resetComposerHistoryNavigation(false);
+      setComposerError("");
+      resizeComposer();
+      updateComposerMode();
+      if (typeof input.focus === "function") {
+        input.focus();
+      }
+      setComposerSelection(input, input.value.length);
+    }
+
+    function handleCodeBlockClick(e) {
+      if (!e || !e.target || typeof e.target.closest !== "function") return false;
+      const copyBtn = e.target.closest("[data-copy-code]");
+      if (copyBtn) {
+        const block = typeof copyBtn.closest === "function" ? copyBtn.closest(".code-block") : null;
+        const codeEl = block && typeof block.querySelector === "function" ? block.querySelector("pre code") : null;
+        const raw = codeEl ? (codeEl.textContent || "") : "";
+        copyTextToClipboard(raw).then((ok) => {
+          if (ok) {
+            flashButtonLabel(copyBtn, "Copied", "Copy", 1500);
+          }
+        });
+        return true;
+      }
+      const runBtn = e.target.closest("[data-run-code]");
+      if (runBtn) {
+        const block = typeof runBtn.closest === "function" ? runBtn.closest(".code-block") : null;
+        const codeEl = block && typeof block.querySelector === "function" ? block.querySelector("pre code") : null;
+        const cmd = extractRunnableShellCommand(codeEl ? codeEl.textContent : "");
+        if (cmd) {
+          populateComposerShellCommand(cmd);
+        }
+        return true;
+      }
+      return false;
+    }
+
+    function handleShellCardClick(e) {
+      if (!e || !e.target || typeof e.target.closest !== "function") return false;
+      const copyCmdBtn = e.target.closest("[data-shell-copy-cmd]");
+      if (copyCmdBtn) {
+        const card = typeof copyCmdBtn.closest === "function" ? copyCmdBtn.closest(".entry-shell") : null;
+        const cmdEl = card && typeof card.querySelector === "function" ? card.querySelector(".shell-cmd") : null;
+        const cmd = cmdEl ? (cmdEl.textContent || "") : "";
+        copyTextToClipboard(cmd).then((ok) => {
+          if (ok) {
+            flashButtonLabel(copyCmdBtn, "Copied", "Copy cmd", 1500);
+          }
+        });
+        return true;
+      }
+      const copyOutBtn = e.target.closest("[data-shell-copy-output]");
+      if (copyOutBtn) {
+        const card = typeof copyOutBtn.closest === "function" ? copyOutBtn.closest(".entry-shell") : null;
+        const outEl = card && typeof card.querySelector === "function" ? card.querySelector(".shell-output") : null;
+        const out = outEl ? (outEl.textContent || "") : "";
+        copyTextToClipboard(out).then((ok) => {
+          if (ok) {
+            flashButtonLabel(copyOutBtn, "Copied", "Copy output", 1500);
+          }
+        });
+        return true;
+      }
+      const rerunBtn = e.target.closest("[data-shell-rerun]");
+      if (rerunBtn) {
+        const card = typeof rerunBtn.closest === "function" ? rerunBtn.closest(".entry-shell") : null;
+        const cmdEl = card && typeof card.querySelector === "function" ? card.querySelector(".shell-cmd") : null;
+        const cmd = cmdEl ? (cmdEl.textContent || "").trim() : "";
+        if (cmd) {
+          populateComposerShellCommand(cmd);
+        }
+        return true;
+      }
+      const toggleBtn = e.target.closest("[data-shell-toggle-output]");
+      if (toggleBtn) {
+        const card = typeof toggleBtn.closest === "function" ? toggleBtn.closest(".entry-shell") : null;
+        const outEl = card && typeof card.querySelector === "function" ? card.querySelector(".shell-output") : null;
+        if (outEl && outEl.classList && typeof outEl.classList.toggle === "function") {
+          const expanded = outEl.classList.toggle("shell-output-expanded");
+          toggleBtn.textContent = expanded ? "Collapse" : "Expand";
+          toggleBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
+        }
+        return true;
+      }
+      return false;
+    }
+
+    function handleInlineCodeDblClick(e) {
+      if (!e || !e.target || typeof e.target.closest !== "function") return;
+      const codeEl = e.target.closest("code");
+      if (!codeEl) return;
+      if (typeof codeEl.closest === "function" && codeEl.closest("pre")) return;
+      const sel =
+        typeof window !== "undefined" && typeof window.getSelection === "function"
+          ? window.getSelection()
+          : typeof document !== "undefined" && typeof document.getSelection === "function"
+            ? document.getSelection()
+            : null;
+      if (!sel || typeof document === "undefined" || typeof document.createRange !== "function") return;
+      const range = document.createRange();
+      range.selectNodeContents(codeEl);
+      if (typeof sel.removeAllRanges === "function") sel.removeAllRanges();
+      if (typeof sel.addRange === "function") sel.addRange(range);
+      if (typeof e.preventDefault === "function") e.preventDefault();
+    }
+
+    function handleChatSelectionCopy(e) {
+      if (e && typeof e.button === "number" && e.button !== 0) {
+        chatPointerDown = null;
+        return;
+      }
+      if (e && e.target && (isEditableNode(e.target) || isInteractiveNode(e.target))) {
+        chatPointerDown = null;
+        return;
+      }
+      const down = chatPointerDown;
+      chatPointerDown = null;
+      if (down && e && typeof e.clientX === "number" && typeof e.clientY === "number") {
+        const dist = Math.hypot(e.clientX - down.x, e.clientY - down.y);
+        const detail = typeof e.detail === "number" ? e.detail : 1;
+        if (dist < 4 && detail < 2) {
+          return;
+        }
+      }
+      const thread = document.getElementById("conversation-thread");
+      if (!thread) return;
+      const sel =
+        typeof window !== "undefined" && typeof window.getSelection === "function"
+          ? window.getSelection()
+          : typeof document !== "undefined" && typeof document.getSelection === "function"
+            ? document.getSelection()
+            : null;
+      if (!sel || sel.isCollapsed) return;
+      const text = typeof sel.toString === "function" ? sel.toString() : "";
+      if (!text || !text.trim()) return;
+      const anchor = sel.anchorNode || null;
+      const focus = sel.focusNode || null;
+      if (anchor && isEditableNode(anchor)) return;
+      if (focus && isEditableNode(focus)) return;
+      if (anchor && focus) {
+        if (!nodeInsideContainer(anchor, thread) || !nodeInsideContainer(focus, thread)) return;
+      } else if (anchor) {
+        if (!nodeInsideContainer(anchor, thread)) return;
+      } else if (!e || !e.target || !nodeInsideContainer(e.target, thread)) {
+        return;
+      }
+      if (
+        typeof navigator === "undefined" ||
+        !navigator.clipboard ||
+        typeof navigator.clipboard.writeText !== "function"
+      ) {
+        return;
+      }
+      const result = navigator.clipboard.writeText(text);
+      if (result && typeof result.then === "function") {
+        result.then(() => {
+          showCopyIndicator();
+        }).catch(() => {});
+      } else {
+        showCopyIndicator();
+      }
+    }
+
+    let contextPopoverOpen = false;
+    let contextPopoverPinned = false;
+    let contextResetInFlight = false;
+    let contextResetError = "";
+
+    function formatContextTokens(tokens) {
+      if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens < 0) return "0";
+      if (tokens >= 1000000) {
+        return (tokens / 1000000).toFixed(1) + "M";
+      }
+      if (tokens >= 1000) {
+        return Math.round(tokens / 1000) + "k";
+      }
+      return String(Math.round(tokens));
+    }
+
+    function resolveContextBreakdown() {
+      const ctx = sessionState && isPlainObject(sessionState.context) ? sessionState.context : null;
+      const modelId = (ctx && typeof ctx.model === "string" && ctx.model)
+        ? ctx.model
+        : ((lastTurnContext && lastTurnContext.model) || (sessionState && sessionState.model ? sessionState.model : ""));
+      const effort = (ctx && hasOwn(ctx, "effort"))
+        ? ctx.effort
+        : (sessionState && hasOwn(sessionState, "effort") ? sessionState.effort : null);
+      const sessionSeq = sessionState && typeof sessionState.last_seq === "number" && Number.isFinite(sessionState.last_seq)
+        ? sessionState.last_seq
+        : -1;
+      const preferLiveTelemetry = liveTelemetry.hasData && telemetryLastSeq > sessionSeq;
+      const hasCtxTokens = Boolean(ctx && typeof ctx.input_tokens === "number" && Number.isFinite(ctx.input_tokens));
+      const inputTokens = (preferLiveTelemetry && lastTurnContext && typeof lastTurnContext.inputTokens === "number")
+        ? lastTurnContext.inputTokens
+        : (hasCtxTokens
+          ? ctx.input_tokens
+          : (lastTurnContext ? lastTurnContext.inputTokens : null));
+      const ctxWindow = ctx && typeof ctx.context_window === "number" && Number.isFinite(ctx.context_window) && ctx.context_window > 0
+        ? ctx.context_window
+        : null;
+      const info = ctxWindow !== null
+        ? { limit: ctxWindow, reason: null }
+        : lookupModelInputTokenLimit(modelId);
+      const foldBudget = ctx && typeof ctx.fold_budget === "number" && Number.isFinite(ctx.fold_budget) && ctx.fold_budget > 0
+        ? ctx.fold_budget
+        : null;
+      const messageCount = ctx && typeof ctx.message_count === "number" && Number.isFinite(ctx.message_count)
+        ? ctx.message_count
+        : null;
+      const foldedCount = ctx && typeof ctx.folded_count === "number" && Number.isFinite(ctx.folded_count)
+        ? ctx.folded_count
+        : null;
+      const mcpToolCount = ctx && typeof ctx.mcp_tool_count === "number" && Number.isFinite(ctx.mcp_tool_count)
+        ? ctx.mcp_tool_count
+        : null;
+      const pickNum = (ctxKey, liveVal) => {
+        if (preferLiveTelemetry) {
+          return typeof liveVal === "number" && Number.isFinite(liveVal) ? liveVal : null;
+        }
+        if (ctx && typeof ctx[ctxKey] === "number" && Number.isFinite(ctx[ctxKey])) {
+          return ctx[ctxKey];
+        }
+        return liveTelemetry.hasData && typeof liveVal === "number" && Number.isFinite(liveVal) ? liveVal : null;
+      };
+      const cachedTokens = pickNum("cached_tokens", liveTelemetry.cachedTokens);
+      let cacheHitPct = pickNum("cache_hit_pct", liveTelemetry.cacheHitPct);
+      if (cacheHitPct === null && cachedTokens !== null && inputTokens !== null && inputTokens > 0) {
+        cacheHitPct = Math.min(100, Math.max(0, Math.round((cachedTokens / inputTokens) * 100)));
+      }
+      const sessionInputTokens = pickNum("session_input_tokens", liveTelemetry.sessionInputTokens);
+      const sessionCachedTokens = pickNum("session_cached_tokens", liveTelemetry.sessionCachedTokens);
+      let sessionCacheHitPct = pickNum("session_cache_hit_pct", liveTelemetry.sessionCacheHitPct);
+      if (sessionCacheHitPct === null && sessionCachedTokens !== null && sessionInputTokens !== null && sessionInputTokens > 0) {
+        sessionCacheHitPct = Math.min(100, Math.max(0, Math.round((sessionCachedTokens / sessionInputTokens) * 100)));
+      }
+      const lastTtftMs = pickNum("last_ttft_ms", liveTelemetry.lastTtftMs);
+      const avgTtftMs = pickNum("avg_ttft_ms", liveTelemetry.avgTtftMs);
+      const ttftSamples = pickNum("ttft_samples", liveTelemetry.ttftSamples);
+      return {
+        hasContextObj: Boolean(ctx),
+        inputTokens,
+        contextWindow: info.limit,
+        limitReason: info.reason,
+        foldBudget,
+        messageCount,
+        foldedCount,
+        mcpToolCount,
+        modelId,
+        effort,
+        cachedTokens,
+        cacheHitPct,
+        sessionCacheHitPct,
+        sessionInputTokens,
+        sessionCachedTokens,
+        lastTtftMs,
+        avgTtftMs,
+        ttftSamples,
+      };
+    }
+
+    function computeContextRingState() {
+      const info = resolveContextBreakdown();
+      if (info.inputTokens === null) {
+        return {
+          state: "empty",
+          level: "normal",
+          ratio: 0,
+          pct: 0,
+          dashOffset: CONTEXT_RING_CIRCUMFERENCE,
+          label: "Context: no model call yet",
+        };
+      }
+      const tokens = info.inputTokens;
+      if (info.contextWindow !== null) {
+        const rawRatio = tokens / info.contextWindow;
+        const ratio = Math.min(1, Math.max(0, rawRatio));
+        const pct = Math.round(rawRatio * 100);
+        let level = "normal";
+        if (rawRatio >= 0.9) {
+          level = "danger";
+        } else if (rawRatio >= 0.7) {
+          level = "warning";
+        }
+        return {
+          state: "known",
+          level,
+          ratio,
+          pct,
+          dashOffset: CONTEXT_RING_CIRCUMFERENCE * (1 - ratio),
+          label: "Context: " + formatShortTokens(tokens) + " of " + formatShortTokens(info.contextWindow) + " tokens (" + pct + "%), last model call",
+        };
+      }
+      const suffix = info.limitReason
+        ? "limit unknown: " + info.limitReason
+        : "limit unknown for " + (info.modelId || "unknown model");
+      return {
+        state: "unknown",
+        level: "normal",
+        ratio: 0,
+        pct: null,
+        dashOffset: CONTEXT_RING_CIRCUMFERENCE,
+        label: "Context: " + formatShortTokens(tokens) + " tokens (" + suffix + ")",
+      };
+    }
+
+    function renderContextRing() {
+      if (typeof document === "undefined") return;
+      const el = document.getElementById("context-ring");
+      if (!el) return;
+      const ring = computeContextRingState();
+      el.setAttribute("data-state", ring.state);
+      el.setAttribute("data-level", ring.level);
+      el.setAttribute("aria-label", ring.label);
+      el.setAttribute("title", ring.label);
+      const fillEl = typeof el.querySelector === "function" ? el.querySelector(".context-ring-fill") : null;
+      if (fillEl) {
+        fillEl.setAttribute("stroke-dasharray", CONTEXT_RING_CIRCUMFERENCE.toFixed(3));
+        fillEl.setAttribute("stroke-dashoffset", ring.dashOffset.toFixed(3));
+      }
+      renderContextPopover();
+    }
+
+    function renderContextPopover() {
+      if (typeof document === "undefined") return;
+      const popover = document.getElementById("context-popover");
+      const ringBtn = document.getElementById("context-ring");
+      if (ringBtn) {
+        ringBtn.setAttribute("aria-expanded", contextPopoverOpen ? "true" : "false");
+      }
+      if (!popover) return;
+      popover.hidden = !contextPopoverOpen;
+
+      const info = resolveContextBreakdown();
+      const ring = computeContextRingState();
+
+      const pctEl = document.getElementById("context-popover-pct");
+      if (pctEl) {
+        pctEl.textContent = ring.state === "known"
+          ? String(ring.pct) + "%"
+          : (ring.state === "empty" ? "0%" : "—");
+      }
+
+      const rowsEl = document.getElementById("context-popover-rows");
+      if (rowsEl) {
+        const rows = [];
+        let tokensText;
+        if (info.inputTokens === null) {
+          tokensText = "No model call yet";
+        } else if (info.contextWindow !== null) {
+          tokensText = formatContextTokens(info.inputTokens) + " / " + formatContextTokens(info.contextWindow) + " (" + ring.pct + "%)";
+        } else {
+          tokensText = formatContextTokens(info.inputTokens) + " tokens";
+        }
+        rows.push({ key: "tokens", label: "Active tokens", value: tokensText });
+        if (info.foldBudget !== null) {
+          rows.push({ key: "fold_budget", label: "Fold budget", value: formatContextTokens(info.foldBudget) });
+        }
+        if (info.messageCount !== null || info.foldedCount !== null) {
+          const activeCount = info.messageCount !== null ? info.messageCount : 0;
+          const folded = info.foldedCount !== null ? info.foldedCount : 0;
+          const msgText = folded > 0
+            ? String(activeCount) + " active · " + String(folded) + " folded"
+            : String(activeCount) + " active";
+          rows.push({ key: "messages", label: "Messages", value: msgText });
+        }
+        if (info.mcpToolCount !== null) {
+          rows.push({ key: "mcp_tools", label: "MCP tools", value: String(info.mcpToolCount) });
+        }
+        let promptCacheText = "—";
+        if (info.cacheHitPct !== null && info.cachedTokens !== null && info.inputTokens !== null && info.inputTokens > 0) {
+          promptCacheText = Math.round(info.cacheHitPct) + "% cached (" +
+            formatContextTokens(info.cachedTokens) + " / " + formatContextTokens(info.inputTokens) + ")";
+          if (info.sessionCacheHitPct !== null) {
+            promptCacheText += " · " + Math.round(info.sessionCacheHitPct) + "% session";
+          }
+        } else if (info.sessionCacheHitPct !== null) {
+          promptCacheText = Math.round(info.sessionCacheHitPct) + "% session";
+        }
+        rows.push({ key: "prompt_cache", label: "Prompt cache", value: promptCacheText });
+
+        let ttftText = "—";
+        const lastTtftStr = formatTtftSec(info.lastTtftMs);
+        const avgTtftStr = formatTtftSec(info.avgTtftMs);
+        if (lastTtftStr !== null) {
+          ttftText = lastTtftStr + " last" + (avgTtftStr !== null ? " · " + avgTtftStr + " avg" : "");
+        } else if (avgTtftStr !== null) {
+          ttftText = avgTtftStr + " avg";
+        }
+        rows.push({ key: "ttft", label: "TTFT latency", value: ttftText });
+
+        rows.push({ key: "model", label: "Model", value: info.modelId || "—" });
+        rows.push({ key: "effort", label: "Thinking effort", value: info.effort ? String(info.effort) : "default" });
+
+        rowsEl.innerHTML = rows.map(row =>
+          '<div class="context-popover-row" data-context-field="' + escapeHtml(row.key) + '">' +
+            '<span class="context-popover-label">' + escapeHtml(row.label) + '</span>' +
+            '<span class="context-popover-val" title="' + escapeHtml(row.value) + '">' + escapeHtml(row.value) + '</span>' +
+          '</div>'
+        ).join("");
+      }
+
+      const errEl = document.getElementById("context-reset-error");
+      if (errEl) {
+        errEl.textContent = contextResetError;
+        errEl.hidden = !contextResetError;
+      }
+
+      const busyNoteEl = document.getElementById("context-reset-busy-note");
+      if (busyNoteEl) {
+        busyNoteEl.hidden = !sessionBusy;
+      }
+
+      const resetBtn = document.getElementById("context-reset-btn");
+      if (resetBtn) {
+        resetBtn.disabled = !surfaceToken || sessionBusy || contextResetInFlight;
+        resetBtn.textContent = contextResetInFlight ? "Resetting..." : "Reset context";
+        if (sessionBusy) {
+          resetBtn.setAttribute("title", "Busy — wait or stop turn");
+        } else if (!surfaceToken) {
+          resetBtn.setAttribute("title", MISSING_TOKEN_MSG);
+        } else {
+          resetBtn.setAttribute("title", "Clear model context while keeping chat scrollback");
+        }
+      }
+    }
+
+    function openContextPopover(pinned) {
+      contextPopoverOpen = true;
+      if (pinned) contextPopoverPinned = true;
+      renderContextPopover();
+    }
+
+    function closeContextPopover() {
+      contextPopoverOpen = false;
+      contextPopoverPinned = false;
+      renderContextPopover();
+    }
+
+    async function resetSessionContext() {
+      if (contextResetInFlight || sessionBusy) return;
+      if (!surfaceToken) {
+        contextResetError = MISSING_TOKEN_MSG;
+        renderContextPopover();
+        return;
+      }
+      contextResetInFlight = true;
+      contextResetError = "";
+      renderContextPopover();
+      try {
+        const res = await fetchWithRetry("/api/session/clear", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({})
+        });
+        if (!res.ok) {
+          contextResetError = await parseErrorPayload(res, "/api/session/clear");
+          return;
+        }
+        lastTurnContext = null;
+        resetLiveTelemetry();
+        if (sessionState && isPlainObject(sessionState.context)) {
+          sessionState.context.input_tokens = 0;
+          sessionState.context.message_count = 0;
+          sessionState.context.folded_count = 0;
+          zeroSessionContextTelemetry();
+        }
+        try {
+          const data = await res.json();
+          if (isPlainObject(data) && !validateSession(data, "/api/session/clear")) {
+            applySessionState(data, true);
+          } else {
+            await refreshSessionState();
+          }
+        } catch (_) {
+          await refreshSessionState();
+        }
+        renderContextRing();
+      } catch (err) {
+        contextResetError = "Failed to reset context: " + (err && err.message ? err.message : String(err));
+      } finally {
+        contextResetInFlight = false;
+        renderContextPopover();
+      }
+    }
+
+    function isOptionalNonNegativeNumber(entry, field) {
+      if (!hasOwn(entry, field) || entry[field] === null || entry[field] === undefined) return true;
+      return typeof entry[field] === "number" && Number.isFinite(entry[field]) && entry[field] >= 0;
+    }
+
+    function isValidTurnEntry(entry) {
+      if (typeof entry.n !== "number" || !Number.isFinite(entry.n)) return false;
+      if (typeof entry.text !== "string") return false;
+      if (typeof entry.input_tokens !== "number" || !Number.isFinite(entry.input_tokens)) return false;
+      if (typeof entry.output_tokens !== "number" || !Number.isFinite(entry.output_tokens)) return false;
+      if (!hasOwn(entry, "cost_usd") || (entry.cost_usd !== null && (typeof entry.cost_usd !== "number" || !Number.isFinite(entry.cost_usd)))) return false;
+      for (const f of ["cached_tokens", "thinking_tokens", "first_event_ms", "first_output_ms", "total_ms", "retries", "retry_wait_ms"]) {
+        if (!isOptionalNonNegativeNumber(entry, f)) return false;
+      }
+      return true;
+    }
+
+    function parseEntryTimestamp(ts) {
+      if (typeof ts === "number") {
+        if (!Number.isFinite(ts) || ts <= 0) return null;
+        const ms = ts >= 1e12 ? ts : ts * 1000;
+        const d = new Date(ms);
+        return Number.isNaN(d.getTime()) ? null : d;
+      }
+      if (typeof ts === "string") {
+        const trimmed = ts.trim();
+        if (!trimmed) return null;
+        if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+          const num = Number(trimmed);
+          if (!Number.isFinite(num) || num <= 0) return null;
+          const ms = num >= 1e12 ? num : num * 1000;
+          const d = new Date(ms);
+          return Number.isNaN(d.getTime()) ? null : d;
+        }
+        const d = new Date(trimmed);
+        return Number.isNaN(d.getTime()) ? null : d;
+      }
+      return null;
+    }
+
+    function formatLocalTimeHHMM(ts) {
+      const d = parseEntryTimestamp(ts);
+      if (!d) return "";
+      const hh = String(d.getHours()).padStart(2, "0");
+      const mm = String(d.getMinutes()).padStart(2, "0");
+      return hh + ":" + mm;
+    }
+
+    function formatIdleFooter(entry) {
+      const costStr = entry.cost_usd === null ? "cost not known" : "USD " + entry.cost_usd.toFixed(2);
+      const parts = [];
+      const timeStr = hasOwn(entry, "ts") ? formatLocalTimeHHMM(entry.ts) : "";
+      if (timeStr) {
+        parts.push(timeStr);
+      }
+      parts.push(entry.turns + " turns");
+      parts.push(costStr);
+      const hasSeconds = hasOwn(entry, "seconds") && entry.seconds !== null && entry.seconds !== undefined;
+      if (hasSeconds) {
+        let timing = entry.seconds.toFixed(1) + " s";
+        const hasFirstOutput = hasOwn(entry, "first_output_seconds") && entry.first_output_seconds !== null && entry.first_output_seconds !== undefined;
+        if (hasFirstOutput) {
+          timing += " (first output " + entry.first_output_seconds.toFixed(1) + " s)";
+        }
+        parts.push(timing);
+      }
+      return parts.join(" · ");
+    }
+
+    function formatTurnFooter(entry) {
+      let line = "conversation model · turn " + String(entry.n);
+      const hasTotalMs = hasOwn(entry, "total_ms") && typeof entry.total_ms === "number" && Number.isFinite(entry.total_ms);
+      if (!hasTotalMs) {
+        return line;
+      }
+      let timingPart = formatDurationSec(entry.total_ms);
+      if (hasOwn(entry, "first_output_ms") && typeof entry.first_output_ms === "number" && Number.isFinite(entry.first_output_ms)) {
+        timingPart += " (first output " + formatDurationSec(entry.first_output_ms) + ")";
+      }
+      line += " · " + timingPart;
+      if (hasOwn(entry, "retries") && typeof entry.retries === "number" && entry.retries > 0) {
+        line += " · " + entry.retries + (entry.retries === 1 ? " retry" : " retries");
+      }
+      const totalIn = entry.input_tokens;
+      const hasCached = hasOwn(entry, "cached_tokens") && typeof entry.cached_tokens === "number" && Number.isFinite(entry.cached_tokens);
+      if (totalIn > 0 || (hasCached && entry.cached_tokens > 0)) {
+        let tokPart = formatShortTokens(totalIn) + " in";
+        if (hasCached && entry.cached_tokens > 0) {
+          tokPart += ", " + formatShortTokens(entry.cached_tokens) + " cached";
+        }
+        line += " · " + tokPart;
+      }
+      return line;
+    }
+
+    function renderTurnActivityLabel(entry) {
+      return '<div class="entry activity-turn-label msg-meta" data-seq="' + escapeHtml(String(entry.seq)) + '">' +
+        escapeHtml(formatTurnFooter(entry)) +
+        '</div>';
+    }
+
+    function renderTurn(entry) {
+      if (typeof entry.n !== "number" || !Number.isFinite(entry.n)) {
+        return renderEntryError(entry.seq, "turn entry missing or invalid field n");
+      }
+      if (typeof entry.text !== "string") {
+        return renderEntryError(entry.seq, "turn entry missing or invalid field text");
+      }
+      if (typeof entry.input_tokens !== "number" || !Number.isFinite(entry.input_tokens)) {
+        return renderEntryError(entry.seq, "turn entry missing or invalid field input_tokens");
+      }
+      if (typeof entry.output_tokens !== "number" || !Number.isFinite(entry.output_tokens)) {
+        return renderEntryError(entry.seq, "turn entry missing or invalid field output_tokens");
+      }
+      if (!hasOwn(entry, "cost_usd") || (entry.cost_usd !== null && (typeof entry.cost_usd !== "number" || !Number.isFinite(entry.cost_usd)))) {
+        return renderEntryError(entry.seq, "turn entry missing or invalid field cost_usd");
+      }
+      return '<div class="entry msg-line assistant" data-seq="' + escapeHtml(String(entry.seq)) + '">' +
+        '<div class="turn-body report-body">' + renderReportMarkdown(entry.text) + '</div>' +
+        '</div>';
+    }
+
+    function formatBlyteArg(arg) {
+      if (arg.length === 0 || /[\s\x22\x27]/.test(arg)) {
+        return JSON.stringify(arg);
+      }
+      return arg;
+    }
+
+    function parseBlyteToolInput(input) {
+      let obj = null;
+      if (isPlainObject(input)) {
+        obj = input;
+      } else if (typeof input === "string") {
+        const trimmed = input.trim();
+        if (trimmed.startsWith("{")) {
+          try {
+            const parsed = JSON.parse(trimmed);
+            if (isPlainObject(parsed)) obj = parsed;
+          } catch (_) {
+            obj = null;
+          }
+        }
+      }
+      if (!obj || !Array.isArray(obj.args) || !obj.args.every(a => typeof a === "string")) {
+        return null;
+      }
+      return {
+        args: obj.args,
+        background: obj.background === true,
+      };
+    }
+
+    function formatBlyteCommand(parsed) {
+      const parts = ["blyte"].concat(parsed.args.map(formatBlyteArg));
+      const cmd = parts.join(" ");
+      return parsed.background ? cmd + " (background)" : cmd;
+    }
+
+    function isBlyteWaitCall(name, input) {
+      if (name !== "blyte") return false;
+      const parsed = parseBlyteToolInput(input);
+      if (parsed) {
+        return parsed.args.length > 0 && parsed.args[0] === "wait";
+      }
+      if (typeof input === "string") {
+        return /^blyte\s+wait(?:\s|$)/.test(input.trim());
+      }
+      return false;
+    }
+
+    function resolveToolStatus(name, input, finish) {
+      const trimmed = finish.summary.trim();
+      const isWait = isBlyteWaitCall(name, input);
+      if (isWait && ((finish.is_error && /^exit 2(?:\s|$)/.test(trimmed)) || (!finish.is_error && trimmed === "still waiting"))) {
+        return { className: "tool-waiting", label: "still waiting" };
+      }
+      return {
+        className: finish.is_error ? "tool-error" : "tool-done",
+        label: finish.summary,
+      };
+    }
+
+    function formatToolInput(input, name) {
+      if (name === "blyte") {
+        const parsed = parseBlyteToolInput(input);
+        if (parsed) return formatBlyteCommand(parsed);
+      }
+      if (typeof input === "string") return input;
+      return JSON.stringify(input, null, 2);
+    }
+
+    function buildUserMessageLookup(attachments, pastes) {
+      const pastesByN = new Map();
+      for (const p of pastes) {
+        pastesByN.set(p.n, p);
+      }
+      const imagesByN = new Map();
+      const filesByName = new Map();
+      const attachmentsById = new Map();
+      let imgIdx = 0;
+      for (const att of attachments) {
+        attachmentsById.set(att.id, att);
+        if (att.image) {
+          imgIdx += 1;
+          imagesByN.set(imgIdx, att);
+        } else {
+          if (!filesByName.has(att.name)) filesByName.set(att.name, []);
+          filesByName.get(att.name).push(att);
+        }
+      }
+      return { attachments, pastes, pastesByN, imagesByN, filesByName, attachmentsById };
+    }
+
+    function renderUserMessageBody(seq, text, lookup) {
+      const seqAttr = escapeHtml(String(seq));
+      const usedFileCounts = new Map();
+      const renderedAttachmentIds = new Set();
+      let out = "";
+      let plainBuf = "";
+      const flushPlain = () => {
+        if (plainBuf.length > 0) {
+          out += linkifyPlainText(plainBuf);
+          plainBuf = "";
+        }
+      };
+      let pos = 0;
+      while (pos < text.length) {
+        const bracket = text.indexOf("[", pos);
+        if (bracket === -1) {
+          plainBuf += text.slice(pos);
+          break;
+        }
+        if (bracket > pos) {
+          plainBuf += text.slice(pos, bracket);
+        }
+        const rest = text.slice(bracket);
+        const pasteMatch = /^\[Pasted text #(\d+) \+(\d+) lines\]/.exec(rest);
+        if (pasteMatch) {
+          const n = Number(pasteMatch[1]);
+          if (lookup.pastesByN.has(n)) {
+            flushPlain();
+            out += '<button type="button" class="msg-marker-btn msg-marker-paste" data-msg-seq="' + seqAttr +
+              '" data-marker-kind="paste" data-paste-n="' + escapeHtml(String(n)) +
+              '" aria-expanded="false">' + escapeHtml(pasteMatch[0]) + '</button>';
+            pos = bracket + pasteMatch[0].length;
+            continue;
+          }
+        }
+        const imgMatch = /^\[Image #(\d+)\]/.exec(rest);
+        if (imgMatch) {
+          const n = Number(imgMatch[1]);
+          const att = lookup.imagesByN.get(n);
+          if (att) {
+            renderedAttachmentIds.add(att.id);
+            flushPlain();
+            out += '<button type="button" class="msg-marker-btn msg-marker-image" data-msg-seq="' + seqAttr +
+              '" data-marker-kind="image" data-attachment-id="' + escapeHtml(att.id) +
+              '" data-image-n="' + escapeHtml(String(n)) +
+              '" aria-expanded="false">' + escapeHtml(imgMatch[0]) + '</button>';
+            pos = bracket + imgMatch[0].length;
+            continue;
+          }
+        }
+        const fileMatch = /^\[File ([^\]]+)\]/.exec(rest);
+        if (fileMatch) {
+          const name = fileMatch[1];
+          const list = lookup.filesByName.get(name);
+          if (list && list.length > 0) {
+            const idx = usedFileCounts.get(name) || 0;
+            const att = list[Math.min(idx, list.length - 1)];
+            usedFileCounts.set(name, idx + 1);
+            renderedAttachmentIds.add(att.id);
+            flushPlain();
+            out += '<button type="button" class="msg-marker-btn msg-marker-file" data-msg-seq="' + seqAttr +
+              '" data-marker-kind="file" data-attachment-id="' + escapeHtml(att.id) +
+              '" aria-expanded="false">' + escapeHtml(fileMatch[0]) + '</button>';
+            pos = bracket + fileMatch[0].length;
+            continue;
+          }
+        }
+        plainBuf += "[";
+        pos = bracket + 1;
+      }
+      flushPlain();
+
+      let extraMarkers = "";
+      let imgIdx = 0;
+      for (const att of lookup.attachments) {
+        if (att.image) imgIdx += 1;
+        if (renderedAttachmentIds.has(att.id)) continue;
+        if (att.image) {
+          extraMarkers += '<button type="button" class="msg-marker-btn msg-marker-image" data-msg-seq="' + seqAttr +
+            '" data-marker-kind="image" data-attachment-id="' + escapeHtml(att.id) +
+            '" data-image-n="' + escapeHtml(String(imgIdx)) +
+            '" aria-expanded="false">' + escapeHtml(imageMarker(imgIdx)) + '</button>';
+        } else {
+          extraMarkers += '<button type="button" class="msg-marker-btn msg-marker-file" data-msg-seq="' + seqAttr +
+            '" data-marker-kind="file" data-attachment-id="' + escapeHtml(att.id) +
+            '" aria-expanded="false">' + escapeHtml(fileMarker(att.name)) + '</button>';
+        }
+      }
+      const extraHtml = extraMarkers ? '<div>' + extraMarkers + '</div>' : "";
+      return '<div>' + out + '</div>' + extraHtml + '<div class="msg-attachment-preview" hidden></div>';
+    }
+
+    const LEGACY_HARNESS_PATTERNS = [
+      { re: /^Request .+ is combined on branch /, kind: "combine_ok" },
+      { re: /^Combine failed for request /, kind: "combine_failed" },
+      { re: /^Run .+ passed its check but review flagged it:/, kind: "review_flagged" },
+      { re: /^Run .+ did not pass:/, kind: "run_failed" },
+      { re: /^Research run .+ finished:/, kind: "research_done" },
+    ];
+
+    function detectLegacyHarnessKind(text) {
+      if (typeof text !== "string" || !text) return null;
+      for (const item of LEGACY_HARNESS_PATTERNS) {
+        if (item.re.test(text)) {
+          return item.kind;
+        }
+      }
+      return null;
+    }
+
+    function isHarnessUserMessageEntry(entry) {
+      if (!isPlainObject(entry) || entry.kind !== "user_message") return false;
+      if (entry.source === "harness") return true;
+      if (entry.source === undefined || entry.source === null) {
+        return detectLegacyHarnessKind(entry.text) !== null;
+      }
+      return false;
+    }
+
+    function isReviewActionUserMessageEntry(entry) {
+      if (!isPlainObject(entry) || entry.kind !== "user_message") return false;
+      return entry.source === "review_action";
+    }
+
+    function harnessAccentClass(eventKind) {
+      switch (eventKind) {
+        case "combine_ok":
+          return "harness-pass";
+        case "review_flagged":
+          return "harness-warn";
+        case "combine_failed":
+        case "run_failed":
+          return "harness-fail";
+        case "research_done":
+          return "harness-research";
+        default:
+          return "";
+      }
+    }
+
+    function harnessSummaryText(text, eventKind) {
+      const firstLine = String(text || "")
+        .split(/\r?\n/)
+        .map(l => l.trim())
+        .find(Boolean) || "";
+      if (eventKind === "combine_ok") {
+        const sentence = firstLine.match(/^(Request .+? is combined on branch [^\s.]+\.?)/);
+        if (sentence) return sentence[1];
+      }
+      if (firstLine.length > 180) {
+        return firstLine.slice(0, 177) + "...";
+      }
+      return firstLine;
+    }
+
+    function renderHarnessEntry(seqAttr, entry, queuedBadge) {
+      const eventKind = typeof entry.event_kind === "string" && entry.event_kind.length > 0
+        ? entry.event_kind
+        : (detectLegacyHarnessKind(entry.text) || "");
+      const accent = harnessAccentClass(eventKind);
+      const cls = accent ? "entry entry-harness " + accent : "entry entry-harness";
+      const kindAttr = eventKind ? ' data-event-kind="' + escapeHtml(eventKind) + '"' : "";
+      const summary = harnessSummaryText(entry.text, eventKind);
+      return (
+        '<div class="' + cls + '" data-seq="' + seqAttr + '"' + kindAttr + '>' +
+          '<div class="harness-head">' +
+            '<span class="harness-badge">blyte</span>' +
+            '<span class="harness-summary">' + escapeHtml(summary) + '</span>' +
+            queuedBadge +
+          '</div>' +
+          '<details class="harness-details">' +
+            '<summary>Details</summary>' +
+            '<pre class="harness-raw">' + escapeHtml(entry.text) + '</pre>' +
+          '</details>' +
+        '</div>'
+      );
+    }
+
+    function formatReviewActionPillText(entry) {
+      const firstLine = String(entry.text || "")
+        .split(/\r?\n/)
+        .map(l => l.trim())
+        .find(Boolean) || "";
+      const kind = typeof entry.event_kind === "string" ? entry.event_kind : "";
+      if (kind === "send_back") {
+        return firstLine ? "you · sent back — " + firstLine : "you · sent back";
+      }
+      if (kind === "redo") {
+        return firstLine ? "you · redid — " + firstLine : "you · redid";
+      }
+      return firstLine ? "you · " + firstLine : "you · " + (kind || "review action");
+    }
+
+    function renderReviewActionEntry(seqAttr, entry, queuedBadge) {
+      const pill = formatReviewActionPillText(entry);
+      return (
+        '<div class="entry entry-review-action" data-seq="' + seqAttr + '">' +
+          '<span class="review-action-text">' + escapeHtml(pill) + '</span>' +
+          queuedBadge +
+        '</div>'
+      );
+    }
+
+    function isNeutralRestartNotice(message) {
+      if (typeof message !== "string") return false;
+      return (
+        message === "blyte restarted: the model remembers the conversation above" ||
+        message === "blyte restarted on a different kind of model: the model has a summary of the conversation above"
+      );
+    }
+
+    function renderEntry(entry, opts) {
+      if (!isPlainObject(entry)) {
+        return renderEntryError("", "invalid entry: expected object");
+      }
+      if (typeof entry.seq !== "number" || !Number.isFinite(entry.seq)) {
+        return renderEntryError("", "entry missing or invalid field seq");
+      }
+      if (typeof entry.kind !== "string") {
+        return renderEntryError(entry.seq, "entry missing or invalid field kind");
+      }
+      if (entry.kind !== "idle" && (!hasOwn(entry, "ts") || !isTimestamp(entry.ts))) {
+        return renderEntryError(entry.seq, "entry missing or invalid field ts");
+      }
+      const seqAttr = escapeHtml(String(entry.seq));
+      switch (entry.kind) {
+        case "user_message": {
+          if (typeof entry.text !== "string") {
+            return renderEntryError(entry.seq, "user_message entry missing or invalid field text");
+          }
+          if (!Array.isArray(entry.reports) || !entry.reports.every(r => typeof r === "string")) {
+            return renderEntryError(entry.seq, "user_message entry missing or invalid field reports");
+          }
+          if (typeof entry.queued !== "boolean") {
+            return renderEntryError(entry.seq, "user_message entry missing or invalid field queued");
+          }
+          if (!isValidOptionalAttachments(entry)) {
+            return renderEntryError(entry.seq, "user_message entry has invalid field attachments");
+          }
+          if (!isValidOptionalPastes(entry)) {
+            return renderEntryError(entry.seq, "user_message entry has invalid field pastes");
+          }
+          const stillQueued = (opts && typeof opts.stillQueued === "boolean") ? opts.stillQueued : entry.queued;
+          const queuedBadge = stillQueued ? '<span class="msg-queued-badge">queued</span>' : "";
+          if (isHarnessUserMessageEntry(entry)) {
+            return renderHarnessEntry(seqAttr, entry, queuedBadge);
+          }
+          if (isReviewActionUserMessageEntry(entry)) {
+            return renderReviewActionEntry(seqAttr, entry, queuedBadge);
+          }
+          const reportsHtml = entry.reports.length > 0
+            ? '<div>' + entry.reports.map(id => '<span class="msg-report-tag">with report ' + escapeHtml(id) + '</span>').join("") + '</div>'
+            : "";
+          const entryAttachments = Array.isArray(entry.attachments) ? entry.attachments : [];
+          const entryPastes = Array.isArray(entry.pastes) ? entry.pastes : [];
+          let bodyHtml;
+          if (entryAttachments.length > 0 || entryPastes.length > 0) {
+            const lookup = buildUserMessageLookup(entryAttachments, entryPastes);
+            userMessageDataBySeq.set(entry.seq, lookup);
+            bodyHtml = renderUserMessageBody(entry.seq, entry.text, lookup);
+          } else {
+            bodyHtml = '<div>' + linkifyPlainText(entry.text) + '</div>';
+          }
+          return '<div class="entry msg-line user" data-seq="' + seqAttr + '">' +
+            '<div class="msg-meta">you' + queuedBadge + '</div>' +
+            bodyHtml +
+            reportsHtml +
+            '</div>';
+        }
+        case "peer_message": {
+          if (typeof entry.from_name !== "string" || entry.from_name.length === 0) {
+            return renderEntryError(entry.seq, "peer_message entry missing or invalid field from_name");
+          }
+          if (typeof entry.from_repository !== "string" || entry.from_repository.length === 0) {
+            return renderEntryError(entry.seq, "peer_message entry missing or invalid field from_repository");
+          }
+          if (typeof entry.text !== "string") {
+            return renderEntryError(entry.seq, "peer_message entry missing or invalid field text");
+          }
+          if (typeof entry.queued !== "boolean") {
+            return renderEntryError(entry.seq, "peer_message entry missing or invalid field queued");
+          }
+          if (typeof entry.held !== "boolean") {
+            return renderEntryError(entry.seq, "peer_message entry missing or invalid field held");
+          }
+          const stillQueued = (opts && typeof opts.stillQueued === "boolean") ? opts.stillQueued : entry.queued;
+          const queuedBadge = stillQueued ? '<span class="msg-queued-badge">queued</span>' : "";
+          const heldHtml = entry.held
+            ? '<div class="msg-held-note">held: this surface has run five turns from other surfaces since you last wrote. It runs after your next message.</div>'
+            : "";
+          const heading = "from surface " + entry.from_name + " (" + entry.from_repository + ")";
+          return '<div class="entry msg-line peer" data-seq="' + seqAttr + '">' +
+            '<div class="msg-meta">' + escapeHtml(heading) + queuedBadge + '</div>' +
+            '<div>' + linkifyPlainText(entry.text) + '</div>' +
+            heldHtml +
+            '</div>';
+        }
+        case "turn":
+          return renderTurn(entry);
+        case "tool_started": {
+          if (typeof entry.name !== "string") {
+            return renderEntryError(entry.seq, "tool_started entry missing or invalid field name");
+          }
+          if (!hasOwn(entry, "input")) {
+            return renderEntryError(entry.seq, "tool_started entry missing field input");
+          }
+          const fullInput = formatToolInput(entry.input, entry.name);
+          const firstLine = fullInput.split(/\r?\n/)[0];
+          const matched = opts && opts.matchedFinish;
+          let statusHtml;
+          if (matched) {
+            const status = resolveToolStatus(entry.name, entry.input, matched);
+            statusHtml = '<span class="tool-status ' + status.className + '">' + escapeHtml(status.label) + '</span>';
+          } else {
+            statusHtml = '<span class="tool-status tool-running">running</span>';
+          }
+          return '<div class="entry entry-tool" data-seq="' + seqAttr + '" data-tool-name="' + escapeHtml(entry.name) + '">' +
+            '<details class="tool-details">' +
+              '<summary class="tool-summary">' +
+                '<span class="tool-name">' + escapeHtml(entry.name) + '</span>' +
+                '<span class="tool-input-first">' + escapeHtml(firstLine) + '</span>' +
+                statusHtml +
+              '</summary>' +
+              '<pre class="tool-input-full">' + escapeHtml(fullInput) + '</pre>' +
+            '</details>' +
+            '</div>';
+        }
+        case "tool_finished": {
+          if (typeof entry.name !== "string") {
+            return renderEntryError(entry.seq, "tool_finished entry missing or invalid field name");
+          }
+          if (typeof entry.summary !== "string") {
+            return renderEntryError(entry.seq, "tool_finished entry missing or invalid field summary");
+          }
+          if (typeof entry.is_error !== "boolean") {
+            return renderEntryError(entry.seq, "tool_finished entry missing or invalid field is_error");
+          }
+          if (opts && opts.matched) {
+            return '<div class="entry entry-tool-matched" data-seq="' + seqAttr + '" hidden></div>';
+          }
+          const isUnmatchedWaiting = !entry.is_error && entry.name === "blyte" && entry.summary.trim() === "still waiting";
+          const cls = isUnmatchedWaiting ? "tool-waiting" : (entry.is_error ? "tool-error" : "tool-done");
+          return '<div class="entry entry-tool entry-tool-finished" data-seq="' + seqAttr + '">' +
+            '<div class="tool-summary">' +
+              '<span class="tool-name">' + escapeHtml(entry.name) + '</span>' +
+              '<span class="tool-status ' + cls + '">' + escapeHtml(entry.summary) + '</span>' +
+            '</div>' +
+            '</div>';
+        }
+        case "retry": {
+          if (typeof entry.attempt !== "number" || !Number.isFinite(entry.attempt)) {
+            return renderEntryError(entry.seq, "retry entry missing or invalid field attempt");
+          }
+          if (typeof entry.max !== "number" || !Number.isFinite(entry.max)) {
+            return renderEntryError(entry.seq, "retry entry missing or invalid field max");
+          }
+          if (typeof entry.wait_ms !== "number" || !Number.isFinite(entry.wait_ms)) {
+            return renderEntryError(entry.seq, "retry entry missing or invalid field wait_ms");
+          }
+          if (typeof entry.reason !== "string") {
+            return renderEntryError(entry.seq, "retry entry missing or invalid field reason");
+          }
+          const seconds = entry.wait_ms % 1000 === 0
+            ? String(entry.wait_ms / 1000)
+            : String(Math.round(entry.wait_ms / 100) / 10);
+          const msg = "model call failed (" + entry.reason + "); retry " + entry.attempt + " of " + entry.max + " in " + seconds + " s";
+          return '<div class="entry entry-retry" data-seq="' + seqAttr + '">' + escapeHtml(msg) + '</div>';
+        }
+        case "error": {
+          if (typeof entry.message !== "string") {
+            return renderEntryError(entry.seq, "error entry missing or invalid field message");
+          }
+          if (isNeutralRestartNotice(entry.message)) {
+            return '<div class="entry entry-notice" data-seq="' + seqAttr + '">' + escapeHtml(entry.message) + '</div>';
+          }
+          return '<div class="entry entry-error" data-seq="' + seqAttr + '">' + escapeHtml(entry.message) + '</div>';
+        }
+        case "idle": {
+          if (typeof entry.turns !== "number" || !Number.isFinite(entry.turns)) {
+            return renderEntryError(entry.seq, "idle entry missing or invalid field turns");
+          }
+          if (!hasOwn(entry, "cost_usd") || (entry.cost_usd !== null && (typeof entry.cost_usd !== "number" || !Number.isFinite(entry.cost_usd)))) {
+            return renderEntryError(entry.seq, "idle entry missing or invalid field cost_usd");
+          }
+          const hasSeconds = hasOwn(entry, "seconds") && entry.seconds !== null && entry.seconds !== undefined;
+          if (hasSeconds && (typeof entry.seconds !== "number" || !Number.isFinite(entry.seconds))) {
+            return renderEntryError(entry.seq, "idle entry invalid field seconds");
+          }
+          const hasFirstOutput = hasOwn(entry, "first_output_seconds") && entry.first_output_seconds !== null && entry.first_output_seconds !== undefined;
+          if (hasFirstOutput && (typeof entry.first_output_seconds !== "number" || !Number.isFinite(entry.first_output_seconds))) {
+            return renderEntryError(entry.seq, "idle entry invalid field first_output_seconds");
+          }
+          const line = formatIdleFooter(entry);
+          const tsDate = hasOwn(entry, "ts") ? parseEntryTimestamp(entry.ts) : null;
+          const titleAttr = tsDate ? ' title="' + escapeHtml(tsDate.toLocaleString()) + '"' : "";
+          return '<div class="entry entry-quiet" data-seq="' + seqAttr + '"' + titleAttr + '>' + escapeHtml(line) + '</div>';
+        }
+        case "model_changed": {
+          if (typeof entry.model !== "string") {
+            return renderEntryError(entry.seq, "model_changed entry missing or invalid field model");
+          }
+          return '<div class="entry entry-quiet" data-seq="' + seqAttr + '">' + escapeHtml("model changed to " + entry.model) + '</div>';
+        }
+        case "effort_changed": {
+          if (!hasOwn(entry, "effort") || (entry.effort !== null && typeof entry.effort !== "string")) {
+            return renderEntryError(entry.seq, "effort_changed entry missing or invalid field effort");
+          }
+          const label = entry.effort === null ? "default" : entry.effort;
+          return '<div class="entry entry-quiet" data-seq="' + seqAttr + '">' + escapeHtml("effort changed to " + label) + '</div>';
+        }
+        case "decision": {
+          if (typeof entry.run !== "string") {
+            return renderEntryError(entry.seq, "decision entry missing or invalid field run");
+          }
+          if (typeof entry.action !== "string") {
+            return renderEntryError(entry.seq, "decision entry missing or invalid field action");
+          }
+          if (!hasOwn(entry, "note") || (entry.note !== null && typeof entry.note !== "string")) {
+            return renderEntryError(entry.seq, "decision entry missing or invalid field note");
+          }
+          const suffix = entry.note ? " — " + entry.note : "";
+          const line = "decision on " + entry.run + ": " + entry.action + suffix;
+          return '<div class="entry entry-quiet" data-seq="' + seqAttr + '">' + escapeHtml(line) + '</div>';
+        }
+        case "approval_requested": {
+          if (typeof entry.id !== "string" || !entry.id) {
+            return renderEntryError(entry.seq, "approval_requested entry missing or invalid field id");
+          }
+          if (typeof entry.command !== "string") {
+            return renderEntryError(entry.seq, "approval_requested entry missing or invalid field command");
+          }
+          if (typeof entry.reason !== "string") {
+            return renderEntryError(entry.seq, "approval_requested entry missing or invalid field reason");
+          }
+          const idAttr = escapeHtml(entry.id);
+          const disabledAttr = surfaceToken ? "" : " disabled";
+          if (hasOwn(entry, "publish") && entry.publish !== undefined && entry.publish !== null) {
+            if (!isValidPublishDetails(entry.publish)) {
+              return renderEntryError(entry.seq, "approval_requested entry has invalid field publish");
+            }
+            const p = entry.publish;
+            const shortCommit = p.commit.slice(0, 7);
+            const commitsHtml = p.commits.length > 0
+              ? '<ul class="approval-publish-commits">' +
+                  p.commits.map(subject => '<li>' + escapeHtml(subject) + '</li>').join("") +
+                '</ul>'
+              : '<div class="approval-publish-commits-empty">No commits.</div>';
+            return (
+              '<div class="entry entry-approval entry-approval-publish" data-seq="' + seqAttr + '" data-approval-card="' + idAttr + '">' +
+                '<div class="approval-header">' +
+                  '<span class="approval-title">Publish request ' + escapeHtml(p.request) + '?</span>' +
+                  '<span class="approval-badge approval-badge-pending">Waiting for approval</span>' +
+                '</div>' +
+                '<div class="approval-publish-meta">' +
+                  '<div class="approval-publish-row"><span class="approval-publish-label">Remote</span><span class="approval-publish-value mono">' + escapeHtml(p.remote_url) + '</span></div>' +
+                  '<div class="approval-publish-row"><span class="approval-publish-label">Branch</span><span class="approval-publish-value mono">' + escapeHtml(p.branch) + ' &#8594; ' + escapeHtml(p.base) + '</span></div>' +
+                  '<div class="approval-publish-row"><span class="approval-publish-label">Commit</span><span class="approval-publish-value mono">' + escapeHtml(shortCommit) + '</span></div>' +
+                '</div>' +
+                commitsHtml +
+                '<div class="approval-publish-title">' + escapeHtml(p.title) + '</div>' +
+                '<pre class="approval-publish-body">' + escapeHtml(p.body) + '</pre>' +
+                '<div class="approval-actions">' +
+                  '<button type="button" class="btn approval-btn approval-btn-yes" data-approval-id="' + idAttr + '" data-approval-answer="yes"' + disabledAttr + '>Approve once</button>' +
+                  '<button type="button" class="btn approval-btn approval-btn-no" data-approval-id="' + idAttr + '" data-approval-answer="no"' + disabledAttr + '>Refuse</button>' +
+                '</div>' +
+                '<div class="approval-error" hidden></div>' +
+              '</div>'
+            );
+          }
+          if (hasOwn(entry, "land") && entry.land !== undefined && entry.land !== null) {
+            if (!isValidLandDetails(entry.land)) {
+              return renderEntryError(entry.seq, "approval_requested entry has invalid field land");
+            }
+            const l = entry.land;
+            const shortCommit = l.commit.slice(0, 12);
+            return (
+              '<div class="entry entry-approval entry-approval-land" data-seq="' + seqAttr + '" data-approval-card="' + idAttr + '">' +
+                '<div class="approval-header">' +
+                  '<span class="approval-title">Merge pull request #' + escapeHtml(String(l.number)) + '</span>' +
+                  '<span class="approval-badge approval-badge-pending">Waiting for approval</span>' +
+                '</div>' +
+                '<div class="approval-publish-title">' + escapeHtml(l.title) + '</div>' +
+                '<div class="approval-publish-meta">' +
+                  '<div class="approval-publish-row"><span class="approval-publish-label">URL</span><span class="approval-publish-value mono">' + escapeHtml(l.pull_request_url) + '</span></div>' +
+                  '<div class="approval-publish-row"><span class="approval-publish-label">Branch</span><span class="approval-publish-value mono">' + escapeHtml(l.branch) + ' → ' + escapeHtml(l.base) + '</span></div>' +
+                  '<div class="approval-publish-row"><span class="approval-publish-label">Commit</span><span class="approval-publish-value mono">' + escapeHtml(shortCommit) + '</span></div>' +
+                  '<div class="approval-publish-row"><span class="approval-publish-value mono">Landing check passed: ' + escapeHtml(l.check_command) + '</span></div>' +
+                '</div>' +
+                '<div class="approval-actions">' +
+                  '<button type="button" class="btn approval-btn approval-btn-yes" data-approval-id="' + idAttr + '" data-approval-answer="yes"' + disabledAttr + '>Approve once</button>' +
+                  '<button type="button" class="btn approval-btn approval-btn-no" data-approval-id="' + idAttr + '" data-approval-answer="no"' + disabledAttr + '>Refuse</button>' +
+                '</div>' +
+                '<div class="approval-error" hidden></div>' +
+              '</div>'
+            );
+          }
+          if (hasOwn(entry, "mcp_tool") && entry.mcp_tool !== undefined && entry.mcp_tool !== null) {
+            if (!isValidMcpToolDetails(entry.mcp_tool)) {
+              return renderEntryError(entry.seq, "approval_requested entry has invalid field mcp_tool");
+            }
+            const m = entry.mcp_tool;
+            const serverAttr = escapeHtml(m.server);
+            const toolAttr = escapeHtml(m.tool);
+            return (
+              '<div class="entry entry-approval entry-approval-mcp" data-seq="' + seqAttr + '" data-approval-card="' + idAttr + '">' +
+                '<div class="approval-header">' +
+                  '<span class="approval-title">MCP tool: ' + serverAttr + '/' + toolAttr + '</span>' +
+                  '<span class="approval-badge approval-badge-pending">Waiting for approval</span>' +
+                '</div>' +
+                '<div class="approval-reason">' + escapeHtml(entry.reason) + '</div>' +
+                '<pre class="approval-command">' + escapeHtml(m.args_summary) + '</pre>' +
+                '<div class="approval-actions">' +
+                  '<button type="button" class="btn approval-btn approval-btn-yes" data-approval-id="' + idAttr + '" data-approval-answer="yes"' + disabledAttr + '>Approve once</button>' +
+                  '<button type="button" class="btn approval-btn approval-btn-always" data-approval-id="' + idAttr + '" data-approval-answer="always" data-mcp-server="' + serverAttr + '" data-mcp-tool="' + toolAttr + '"' + disabledAttr + '>Always allow this tool</button>' +
+                  '<button type="button" class="btn approval-btn approval-btn-no" data-approval-id="' + idAttr + '" data-approval-answer="no"' + disabledAttr + '>Refuse</button>' +
+                '</div>' +
+                '<div class="approval-error" hidden></div>' +
+              '</div>'
+            );
+          }
+          return (
+            '<div class="entry entry-approval" data-seq="' + seqAttr + '" data-approval-card="' + idAttr + '">' +
+              '<div class="approval-header">' +
+                '<span class="approval-title">Command outside the sandbox</span>' +
+                '<span class="approval-badge approval-badge-pending">Waiting for approval</span>' +
+              '</div>' +
+              '<div class="approval-reason">' + escapeHtml(entry.reason) + '</div>' +
+              '<pre class="approval-command">' + escapeHtml(entry.command) + '</pre>' +
+              '<div class="approval-actions">' +
+                '<button type="button" class="btn approval-btn approval-btn-yes" data-approval-id="' + idAttr + '" data-approval-answer="yes"' + disabledAttr + '>Approve once</button>' +
+                '<button type="button" class="btn approval-btn approval-btn-no" data-approval-id="' + idAttr + '" data-approval-answer="no"' + disabledAttr + '>Refuse</button>' +
+              '</div>' +
+              '<div class="approval-error" hidden></div>' +
+            '</div>'
+          );
+        }
+        case "approval_answered": {
+          if (typeof entry.id !== "string" || !entry.id) {
+            return renderEntryError(entry.seq, "approval_answered entry missing or invalid field id");
+          }
+          if (typeof entry.command !== "string") {
+            return renderEntryError(entry.seq, "approval_answered entry missing or invalid field command");
+          }
+          if (entry.answer !== "yes" && entry.answer !== "no") {
+            return renderEntryError(entry.seq, "approval_answered entry missing or invalid field answer");
+          }
+          if (opts && opts.matched) {
+            return '<div class="entry entry-approval-matched" data-seq="' + seqAttr + '" hidden></div>';
+          }
+          const approved = entry.answer === "yes";
+          const label = approved ? "Approved" : "Refused";
+          const badgeClass = approved ? "approval-badge-yes" : "approval-badge-no";
+          return (
+            '<div class="entry entry-approval approval-answered" data-seq="' + seqAttr + '" data-approval-card="' + escapeHtml(entry.id) + '">' +
+              '<div class="approval-header">' +
+                '<span class="approval-title">Command outside the sandbox</span>' +
+                '<span class="approval-badge ' + badgeClass + '">' + label + '</span>' +
+              '</div>' +
+              '<pre class="approval-command">' + escapeHtml(entry.command) + '</pre>' +
+            '</div>'
+          );
+        }
+        case "shell_command": {
+          if (typeof entry.command !== "string") {
+            return renderEntryError(entry.seq, "shell_command entry missing or invalid field command");
+          }
+          if (typeof entry.exit_code !== "number" || !Number.isFinite(entry.exit_code)) {
+            return renderEntryError(entry.seq, "shell_command entry missing or invalid field exit_code");
+          }
+          if (typeof entry.output !== "string") {
+            return renderEntryError(entry.seq, "shell_command entry missing or invalid field output");
+          }
+          if (typeof entry.duration_ms !== "number" || !Number.isFinite(entry.duration_ms)) {
+            return renderEntryError(entry.seq, "shell_command entry missing or invalid field duration_ms");
+          }
+          const ok = entry.exit_code === 0 && !entry.timed_out;
+          const exitClass = ok ? "shell-exit-ok" : "shell-exit-err";
+          const exitLabel = entry.timed_out
+            ? "timed out (exit " + String(entry.exit_code) + ")"
+            : "exit " + String(entry.exit_code);
+          const hasOutput = entry.output.length > 0;
+          const outputLineCount = hasOutput ? entry.output.split("\n").length : 0;
+          const likelyOverflows = outputLineCount > 15 || entry.output.length > 1200;
+          const outputHtml = hasOutput
+            ? '<pre class="shell-output">' + escapeHtml(entry.output) + '</pre>' +
+              '<button type="button" class="shell-expand-btn" data-shell-toggle-output="1" aria-expanded="false"' + (likelyOverflows ? "" : " hidden") + '>Expand</button>'
+            : '<div class="shell-output-empty">(no output)</div>';
+          const copyOutputBtn = hasOutput
+            ? '<button type="button" class="shell-action-btn" data-shell-copy-output="1">Copy output</button>'
+            : "";
+          const truncatedHtml = entry.truncated
+            ? '<div class="shell-truncated">Output truncated</div>'
+            : "";
+          return (
+            '<div class="entry entry-shell" data-seq="' + seqAttr + '" data-exit-code="' + escapeHtml(String(entry.exit_code)) + '">' +
+              '<div class="shell-header">' +
+                '<span class="shell-cmd">' + escapeHtml(entry.command) + '</span>' +
+                '<span class="shell-meta">' +
+                  '<span class="shell-actions">' +
+                    '<button type="button" class="shell-action-btn" data-shell-copy-cmd="1">Copy cmd</button>' +
+                    copyOutputBtn +
+                    '<button type="button" class="shell-action-btn" data-shell-rerun="1">Re-run</button>' +
+                  '</span>' +
+                  '<span class="shell-exit-pill ' + exitClass + '">' + escapeHtml(exitLabel) + '</span>' +
+                  '<span class="shell-duration">' + escapeHtml(formatShellDuration(entry.duration_ms)) + '</span>' +
+                '</span>' +
+              '</div>' +
+              outputHtml +
+              truncatedHtml +
+            '</div>'
+          );
+        }
+        case "context_reset": {
+          const timeText = isTimestamp(entry.ts) ? formatActivityTime(entry.ts) : "";
+          const timeHtml = timeText
+            ? '<span class="context-reset-time">' + escapeHtml(timeText) + '</span>'
+            : "";
+          return (
+            '<div class="entry entry-context-reset" data-seq="' + seqAttr + '" data-kind="context_reset" role="separator" aria-label="Context reset">' +
+              '<span class="context-reset-line" aria-hidden="true"></span>' +
+              '<span class="context-reset-label">Context reset' + timeHtml + '</span>' +
+              '<span class="context-reset-line" aria-hidden="true"></span>' +
+            '</div>'
+          );
+        }
+        default:
+          return renderEntryError(entry.seq, "unknown entry kind " + entry.kind);
+      }
+    }
+
+    function isValidPublishDetails(p) {
+      if (!isPlainObject(p)) return false;
+      if (typeof p.request !== "string" || !p.request) return false;
+      if (typeof p.remote_url !== "string") return false;
+      if (typeof p.branch !== "string") return false;
+      if (typeof p.base !== "string") return false;
+      if (typeof p.commit !== "string") return false;
+      if (!Array.isArray(p.commits) || !p.commits.every(c => typeof c === "string")) return false;
+      if (typeof p.title !== "string") return false;
+      if (typeof p.body !== "string") return false;
+      return true;
+    }
+
+    function isValidLandDetails(l) {
+      if (!isPlainObject(l)) return false;
+      if (typeof l.request !== "string" || !l.request) return false;
+      if (typeof l.pull_request_url !== "string") return false;
+      if (typeof l.number !== "number" || !Number.isInteger(l.number) || l.number < 0) return false;
+      if (typeof l.title !== "string") return false;
+      if (typeof l.branch !== "string") return false;
+      if (typeof l.base !== "string") return false;
+      if (typeof l.commit !== "string") return false;
+      if (typeof l.check_command !== "string") return false;
+      return true;
+    }
+
+    function isValidMcpToolDetails(m) {
+      if (!isPlainObject(m)) return false;
+      if (typeof m.server !== "string" || !m.server) return false;
+      if (typeof m.tool !== "string" || !m.tool) return false;
+      if (typeof m.args_summary !== "string") return false;
+      if (typeof m.policy !== "string") return false;
+      return true;
+    }
+
+    function findApprovalCard(threadEl, id) {
+      if (!threadEl) return null;
+      const cards = threadEl.querySelectorAll("[data-approval-card]");
+      for (const card of cards) {
+        if (card.getAttribute("data-approval-card") === id) {
+          return card;
+        }
+      }
+      return null;
+    }
+
+    function markApprovalCardAnswered(threadEl, id, answer) {
+      const rec = approvalsById.get(id);
+      if (rec) {
+        rec.answer = answer;
+        rec.inFlight = false;
+      }
+      const card = findApprovalCard(threadEl, id);
+      if (!card) return;
+      const approved = answer === "yes";
+      card.classList.add("approval-answered");
+      const badge = card.querySelector(".approval-badge");
+      if (badge) {
+        badge.className = "approval-badge " + (approved ? "approval-badge-yes" : "approval-badge-no");
+        badge.textContent = approved ? "Approved" : "Refused";
+      }
+      const actions = card.querySelector(".approval-actions");
+      if (actions) {
+        actions.hidden = true;
+      }
+      const btns = card.querySelectorAll(".approval-btn");
+      for (const btn of btns) {
+        btn.disabled = true;
+      }
+      const errEl = card.querySelector(".approval-error");
+      if (errEl) {
+        errEl.textContent = "";
+        errEl.hidden = true;
+      }
+      updateDocumentTitle();
+    }
+
+    function appendConversationError(msg) {
+      if (typeof document === "undefined") return;
+      const threadEl = document.getElementById("conversation-thread");
+      if (!threadEl) return;
+      const atBottom = threadEl.scrollHeight - threadEl.scrollTop - threadEl.clientHeight < 40;
+      const emptyEl = threadEl.querySelector(".thread-empty");
+      if (emptyEl) emptyEl.remove();
+      const wrap = document.createElement("div");
+      wrap.className = "entry entry-error";
+      wrap.textContent = msg;
+      threadEl.appendChild(wrap);
+      if (atBottom) threadEl.scrollTop = threadEl.scrollHeight;
+    }
+
+    function truncateOneLine(str, maxLen) {
+      const single = String(str == null ? "" : str).replace(/\s+/g, " ").trim();
+      if (single.length <= maxLen) return single;
+      return single.slice(0, Math.max(0, maxLen - 1)) + "…";
+    }
+
+    function activityHeadingPreview(text) {
+      const cleaned = String(text == null ? "" : text).replace(/\s+/g, " ").trim();
+      if (cleaned.length <= 80) return cleaned;
+      return cleaned.slice(0, 80) + "…";
+    }
+
+    function formatActivityTime(ts) {
+      if (typeof ts === "number" && Number.isFinite(ts)) {
+        const ms = ts > 1e12 ? ts : ts * 1000;
+        const d = new Date(ms);
+        if (!Number.isNaN(d.getTime())) {
+          return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+        }
+        return String(ts);
+      }
+      if (typeof ts === "string") {
+        const d = new Date(ts);
+        if (!Number.isNaN(d.getTime())) {
+          return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+        }
+        return ts;
+      }
+      return "";
+    }
+
+    function formatWorkingToolLabel(entry) {
+      if (entry.kind === "tool_started") {
+        const fullInput = formatToolInput(entry.input, entry.name);
+        const firstLine = fullInput.split(/\r?\n/)[0].trim();
+        let combined;
+        if (!firstLine) {
+          combined = entry.name;
+        } else if (firstLine === entry.name || firstLine.startsWith(entry.name + " ")) {
+          combined = firstLine;
+        } else {
+          combined = entry.name + " " + firstLine;
+        }
+        return "working · " + truncateOneLine(combined, 80);
+      }
+      const summary = typeof entry.summary === "string" ? entry.summary.trim() : "";
+      const combined = summary ? entry.name + " " + summary : entry.name;
+      return "working · " + truncateOneLine(combined, 80);
+    }
+
+    function activitySummaryText(entries) {
+      if (!Array.isArray(entries) || entries.length === 0) return "";
+      let commands = 0;
+      let filesRead = 0;
+      let filesChanged = 0;
+      const otherCounts = new Map();
+      const otherOrder = [];
+      let failed = 0;
+      const openByName = new Map();
+
+      const countTool = (name) => {
+        if (name === "bash") {
+          commands += 1;
+        } else if (name === "read") {
+          filesRead += 1;
+        } else if (name === "write" || name === "edit") {
+          filesChanged += 1;
+        } else {
+          if (!otherCounts.has(name)) {
+            otherCounts.set(name, 0);
+            otherOrder.push(name);
+          }
+          otherCounts.set(name, otherCounts.get(name) + 1);
+        }
+      };
+
+      for (const entry of entries) {
+        if (!isPlainObject(entry) || typeof entry.name !== "string") continue;
+        if (entry.kind === "tool_started") {
+          countTool(entry.name);
+          if (!openByName.has(entry.name)) openByName.set(entry.name, []);
+          openByName.get(entry.name).push(entry);
+        } else if (entry.kind === "tool_finished") {
+          const queue = openByName.get(entry.name);
+          let matchedStart = null;
+          if (queue && queue.length > 0) {
+            matchedStart = queue.shift();
+          } else {
+            countTool(entry.name);
+          }
+          if (matchedStart) {
+            const status = resolveToolStatus(entry.name, matchedStart.input, entry);
+            if (status.className === "tool-error") failed += 1;
+          } else if (entry.is_error) {
+            failed += 1;
+          }
+        }
+      }
+
+      const parts = [];
+      if (commands > 0) parts.push(commands + (commands === 1 ? " command" : " commands"));
+      if (filesRead > 0) parts.push(filesRead + (filesRead === 1 ? " file read" : " files read"));
+      if (filesChanged > 0) parts.push(filesChanged + (filesChanged === 1 ? " file changed" : " files changed"));
+      for (const name of otherOrder) {
+        const count = otherCounts.get(name);
+        if (count > 0) parts.push(count + " " + name);
+      }
+      if (failed > 0) parts.push(failed + " failed");
+      return parts.join(" · ");
+    }
+
+    function createReply(text, ts, sourceSeq) {
+      nextReplyId += 1;
+      return {
+        id: "reply-" + nextReplyId,
+        headingText: activityHeadingPreview(text),
+        ts,
+        sourceSeq,
+        headingInserted: false,
+        headingEl: null,
+        summaryEl: null,
+        summarySeq: null,
+        firstTurnSeq: null,
+        toolEntries: [],
+        latestToolLabel: "",
+        running: true,
+      };
+    }
+
+    function renderActivityHeading(reply, headingSeq) {
+      const label = reply.headingText || "Activity";
+      const timeStr = formatActivityTime(reply.ts);
+      const timeHtml = timeStr ? '<span class="activity-heading-time">' + escapeHtml(timeStr) + '</span>' : "";
+      return '<div class="activity-heading" data-activity-reply="' + escapeHtml(reply.id) + '" data-seq="' + escapeHtml(String(headingSeq)) + '">' +
+        '<span class="activity-heading-text">' + escapeHtml(label) + '</span>' +
+        timeHtml +
+        '</div>';
+    }
+
+    function renderActivitySummaryButton(reply, summarySeq, text) {
+      const runningCls = reply.running ? " activity-summary-running" : "";
+      return '<button type="button" class="entry activity-summary' + runningCls + '" data-activity-reply="' + escapeHtml(reply.id) + '" data-seq="' + escapeHtml(String(summarySeq)) + '">' +
+        escapeHtml(text) +
+        '</button>';
+    }
+
+    function ensureActiveReply(ts) {
+      if (!activeReply) {
+        activeReply = createReply("", ts, null);
+      }
+      return activeReply;
+    }
+
+    function ensureActivityHeading(activityEl, reply, entrySeq) {
+      if (!activityEl || !reply || reply.headingInserted) return;
+      reply.headingInserted = true;
+      const headingSeq = typeof entrySeq === "number" && Number.isFinite(entrySeq)
+        ? entrySeq - 0.5
+        : null;
+      reply.headingEl = insertActivityEntryHtml(
+        activityEl,
+        headingSeq,
+        renderActivityHeading(reply, headingSeq == null ? "" : headingSeq),
+        null
+      );
+    }
+
+    function syncReplySummary(threadEl, reply, entrySeq) {
+      if (!threadEl || !reply || reply.toolEntries.length === 0) return;
+      const text = reply.running
+        ? (reply.latestToolLabel || activitySummaryText(reply.toolEntries))
+        : activitySummaryText(reply.toolEntries);
+      if (!text) return;
+      if (!reply.summaryEl) {
+        const summarySeq = reply.firstTurnSeq !== null
+          ? reply.firstTurnSeq - 0.5
+          : (typeof entrySeq === "number" && Number.isFinite(entrySeq) ? entrySeq : null);
+        reply.summarySeq = summarySeq;
+        reply.summaryEl = insertEntryHtml(
+          threadEl,
+          summarySeq,
+          renderActivitySummaryButton(reply, summarySeq == null ? "" : summarySeq, text)
+        );
+      } else {
+        reply.summaryEl.textContent = text;
+        if (reply.summaryEl.classList) {
+          reply.summaryEl.classList.toggle("activity-summary-running", reply.running);
+        }
+      }
+    }
+
+    function finalizeReply(threadEl, reply) {
+      if (!reply || !reply.running) return;
+      reply.running = false;
+      syncReplySummary(threadEl, reply, null);
+    }
+
+    function isStreamingDraftNode(node) {
+      return Boolean(
+        node &&
+        typeof node.getAttribute === "function" &&
+        node.getAttribute("data-streaming-draft") === "1"
+      );
+    }
+
+    function detachNodeFromParent(node, fallbackParent) {
+      if (!node) return;
+      if (typeof node.remove === "function") {
+        node.remove();
+        return;
+      }
+      const parent = node.parentNode || fallbackParent;
+      if (parent && typeof parent.removeChild === "function") {
+        parent.removeChild(node);
+        return;
+      }
+      if (parent && Array.isArray(parent.children)) {
+        const idx = parent.children.indexOf(node);
+        if (idx !== -1) {
+          parent.children.splice(idx, 1);
+        }
+      }
+    }
+
+    function isNearThreadBottom(threadEl) {
+      if (!threadEl) return false;
+      if (
+        typeof threadEl.scrollHeight !== "number" ||
+        typeof threadEl.scrollTop !== "number" ||
+        typeof threadEl.clientHeight !== "number"
+      ) {
+        return false;
+      }
+      return threadEl.scrollHeight - threadEl.scrollTop - threadEl.clientHeight < 40;
+    }
+
+    function cancelStreamingDraftFrame() {
+      if (streamingDraftFrameId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(streamingDraftFrameId);
+      }
+      streamingDraftFrameId = null;
+      streamingDraftPendingRender = false;
+    }
+
+    function removeStreamingDraftBubble() {
+      const threadEl = typeof document !== "undefined"
+        ? document.getElementById("conversation-thread")
+        : null;
+      if (streamingDraftEl) {
+        detachNodeFromParent(streamingDraftEl, threadEl);
+        streamingDraftEl = null;
+      }
+      if (threadEl && typeof threadEl.querySelectorAll === "function") {
+        for (const el of threadEl.querySelectorAll('[data-streaming-draft="1"]')) {
+          detachNodeFromParent(el, threadEl);
+        }
+      }
+      if (threadEl && Array.isArray(threadEl.children)) {
+        for (let i = threadEl.children.length - 1; i >= 0; i--) {
+          if (isStreamingDraftNode(threadEl.children[i])) {
+            detachNodeFromParent(threadEl.children[i], threadEl);
+          }
+        }
+      }
+    }
+
+    function clearStreamingDraft() {
+      state.streamingDraft = null;
+      cancelStreamingDraftFrame();
+      removeStreamingDraftBubble();
+    }
+
+    function renderStreamingDraftInnerHtml(draft) {
+      const bodyHtml = draft.text ? renderReportMarkdown(draft.text) : "";
+      const statusText = draft.activeTool
+        ? "Running " + draft.activeTool + "\u2026"
+        : "Streaming\u2026";
+      return (
+        '<div class="turn-body report-body streaming-draft-body">' + bodyHtml + '</div>' +
+        '<div class="streaming-draft-meta">' +
+          '<span class="streaming-draft-status">' + escapeHtml(statusText) + '</span>' +
+          '<span class="streaming-draft-cursor" aria-hidden="true"></span>' +
+        '</div>'
+      );
+    }
+
+    function ensureStreamingDraftElement(threadEl) {
+      if (!threadEl) return null;
+      if (streamingDraftEl) {
+        const inThread = streamingDraftEl.parentNode === threadEl ||
+          (threadEl.children && Array.prototype.indexOf.call(threadEl.children, streamingDraftEl) !== -1);
+        if (inThread) {
+          return streamingDraftEl;
+        }
+      }
+      if (typeof threadEl.querySelector === "function") {
+        const existing = threadEl.querySelector('[data-streaming-draft="1"]');
+        if (existing) {
+          streamingDraftEl = existing;
+          return existing;
+        }
+      }
+      if (typeof document === "undefined" || typeof document.createElement !== "function") {
+        return null;
+      }
+      const el = document.createElement("div");
+      el.className = "entry msg-line assistant streaming-draft";
+      if (typeof el.setAttribute === "function") {
+        el.setAttribute("data-streaming-draft", "1");
+      }
+      streamingDraftEl = el;
+      return el;
+    }
+
+    function renderStreamingDraftNow() {
+      if (typeof document === "undefined") return;
+      const draft = state.streamingDraft;
+      const hasVisibleContent = Boolean(
+        draft &&
+        ((typeof draft.text === "string" && draft.text.length > 0) ||
+          (typeof draft.activeTool === "string" && draft.activeTool.length > 0))
+      );
+      if (!hasVisibleContent) {
+        removeStreamingDraftBubble();
+        return;
+      }
+      const threadEl = document.getElementById("conversation-thread");
+      if (!threadEl) return;
+      const atBottom = isNearThreadBottom(threadEl);
+      if (typeof threadEl.querySelector === "function") {
+        const emptyEl = threadEl.querySelector(".thread-empty");
+        if (emptyEl) {
+          detachNodeFromParent(emptyEl, threadEl);
+        }
+      }
+      const el = ensureStreamingDraftElement(threadEl);
+      if (!el) return;
+      if (typeof el.setAttribute === "function") {
+        el.setAttribute("data-streaming-draft", "1");
+        if (draft.turnId !== null && draft.turnId !== undefined) {
+          el.setAttribute("data-turn-id", String(draft.turnId));
+        } else if (typeof el.removeAttribute === "function") {
+          el.removeAttribute("data-turn-id");
+        }
+      }
+      el.innerHTML = renderStreamingDraftInnerHtml(draft);
+      const children = threadEl.children;
+      const isLast = Boolean(children && children.length > 0 && children[children.length - 1] === el);
+      if (!isLast && typeof threadEl.appendChild === "function") {
+        if (children && Array.prototype.indexOf.call(children, el) !== -1) {
+          detachNodeFromParent(el, threadEl);
+        }
+        threadEl.appendChild(el);
+      }
+      if (atBottom) {
+        threadEl.scrollTop = threadEl.scrollHeight;
+      }
+    }
+
+    function scheduleStreamingDraftRender() {
+      if (streamingDraftPendingRender) return;
+      streamingDraftPendingRender = true;
+      if (typeof requestAnimationFrame === "function") {
+        streamingDraftFrameId = requestAnimationFrame(() => {
+          streamingDraftFrameId = null;
+          streamingDraftPendingRender = false;
+          renderStreamingDraftNow();
+        });
+      } else {
+        Promise.resolve().then(() => {
+          if (!streamingDraftPendingRender) return;
+          streamingDraftPendingRender = false;
+          renderStreamingDraftNow();
+        });
+      }
+    }
+
+    function syncStreamingDraftFromSession(rawDraft) {
+      if (isPlainObject(rawDraft) && typeof rawDraft.text === "string") {
+        const turnId = typeof rawDraft.turn_id === "number" && Number.isFinite(rawDraft.turn_id)
+          ? rawDraft.turn_id
+          : null;
+        const preservedTool = state.streamingDraft && state.streamingDraft.turnId === turnId
+          ? state.streamingDraft.activeTool
+          : null;
+        state.streamingDraft = {
+          turnId,
+          text: rawDraft.text,
+          activeTool: preservedTool,
+        };
+        cancelStreamingDraftFrame();
+        renderStreamingDraftNow();
+      } else if (rawDraft === null) {
+        clearStreamingDraft();
+      }
+    }
+
+    function parseSseJson(event) {
+      if (!event || typeof event.data !== "string") return null;
+      try {
+        const parsed = JSON.parse(event.data);
+        return isPlainObject(parsed) ? parsed : null;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function handleStreamTurnStart(payload) {
+      const turnId = isPlainObject(payload) && typeof payload.turn_id === "number" && Number.isFinite(payload.turn_id)
+        ? payload.turn_id
+        : null;
+      state.streamingDraft = {
+        turnId,
+        text: "",
+        activeTool: null,
+      };
+      cancelStreamingDraftFrame();
+      removeStreamingDraftBubble();
+    }
+
+    function handleStreamTextDelta(payload) {
+      if (!isPlainObject(payload)) return;
+      const turnId = typeof payload.turn_id === "number" && Number.isFinite(payload.turn_id)
+        ? payload.turn_id
+        : (state.streamingDraft ? state.streamingDraft.turnId : null);
+      if (
+        !state.streamingDraft ||
+        (turnId !== null && state.streamingDraft.turnId !== null && state.streamingDraft.turnId !== turnId)
+      ) {
+        state.streamingDraft = {
+          turnId,
+          text: "",
+          activeTool: null,
+        };
+      } else if (turnId !== null && state.streamingDraft.turnId === null) {
+        state.streamingDraft.turnId = turnId;
+      }
+      if (typeof payload.text === "string") {
+        state.streamingDraft.text = payload.text;
+      } else if (typeof payload.delta === "string") {
+        state.streamingDraft.text += payload.delta;
+      }
+      scheduleStreamingDraftRender();
+    }
+
+    function handleStreamToolStart(payload) {
+      if (!isPlainObject(payload)) return;
+      const tool = typeof payload.tool === "string" ? payload.tool.trim() : "";
+      if (!tool) return;
+      const turnId = typeof payload.turn_id === "number" && Number.isFinite(payload.turn_id)
+        ? payload.turn_id
+        : (state.streamingDraft ? state.streamingDraft.turnId : null);
+      if (
+        !state.streamingDraft ||
+        (turnId !== null && state.streamingDraft.turnId !== null && state.streamingDraft.turnId !== turnId)
+      ) {
+        state.streamingDraft = {
+          turnId,
+          text: "",
+          activeTool: tool,
+        };
+      } else {
+        if (turnId !== null && state.streamingDraft.turnId === null) {
+          state.streamingDraft.turnId = turnId;
+        }
+        state.streamingDraft.activeTool = tool;
+      }
+      scheduleStreamingDraftRender();
+    }
+
+    async function fetchSessionEventsOnce() {
+      if (pollingStopped || typeof fetch !== "function") return;
+      const url = "/api/session/events?after=" + encodeURIComponent(String(lastSeqSeen)) + "&wait_ms=0";
+      let res;
+      try {
+        res = await fetchWithRetry(url);
+      } catch (err) {
+        appendConversationError("Failed to fetch /api/session/events: " + (err && err.message ? err.message : String(err)));
+        return;
+      }
+      if (!res || res.status === 403 || pollingStopped) return;
+      if (!res.ok) {
+        appendConversationError(await parseErrorPayload(res, "/api/session/events"));
+        return;
+      }
+      let data;
+      try {
+        data = await res.json();
+      } catch (err) {
+        appendConversationError("/api/session/events returned invalid JSON: " + (err && err.message ? err.message : String(err)));
+        return;
+      }
+      const validationErr = validateEvents(data);
+      if (validationErr) {
+        appendConversationError(validationErr);
+        return;
+      }
+      applyLogEntries(data.entries, { isReplay: false });
+      if (data.last_seq > lastSeqSeen) {
+        lastSeqSeen = data.last_seq;
+      }
+      initialEventsLoaded = true;
+    }
+
+    async function refreshAfterTurnEnd() {
+      if (pollingStopped || typeof fetch !== "function") return;
+      if (streamingDraftTurnEndRefreshInFlight) {
+        streamingDraftTurnEndRefreshNeeded = true;
+        return;
+      }
+      streamingDraftTurnEndRefreshInFlight = true;
+      try {
+        do {
+          streamingDraftTurnEndRefreshNeeded = false;
+          await Promise.all([
+            fetchSessionEventsOnce(),
+            refreshSessionState(),
+          ]);
+        } while (streamingDraftTurnEndRefreshNeeded && !pollingStopped);
+      } finally {
+        streamingDraftTurnEndRefreshInFlight = false;
+      }
+    }
+
+    function handleStreamTurnEnd(payload) {
+      const turnId = isPlainObject(payload) && typeof payload.turn_id === "number" && Number.isFinite(payload.turn_id)
+        ? payload.turn_id
+        : null;
+      if (
+        state.streamingDraft &&
+        (turnId === null || state.streamingDraft.turnId === null || state.streamingDraft.turnId === turnId)
+      ) {
+        clearStreamingDraft();
+      }
+      refreshAfterTurnEnd();
+    }
+
+    function buildSessionStreamUrl() {
+      if (surfaceToken) {
+        return "/api/session/stream?token=" + encodeURIComponent(surfaceToken);
+      }
+      return "/api/session/stream";
+    }
+
+    function disconnectSessionStream() {
+      if (sessionStreamReconnectTimer !== null) {
+        clearTimeout(sessionStreamReconnectTimer);
+        sessionStreamReconnectTimer = null;
+      }
+      if (sessionStreamSource) {
+        const es = sessionStreamSource;
+        sessionStreamSource = null;
+        if (typeof es.close === "function") {
+          es.close();
+        }
+      }
+    }
+
+    function connectSessionStream() {
+      if (pollingStopped || typeof EventSource === "undefined") {
+        return null;
+      }
+      if (sessionStreamSource && sessionStreamSource.readyState !== 2) {
+        return sessionStreamSource;
+      }
+      if (sessionStreamReconnectTimer !== null) {
+        clearTimeout(sessionStreamReconnectTimer);
+        sessionStreamReconnectTimer = null;
+      }
+      const es = new EventSource(buildSessionStreamUrl());
+      sessionStreamSource = es;
+      const bindListener = (name, fn) => {
+        if (typeof es.addEventListener === "function") {
+          es.addEventListener(name, fn);
+        }
+      };
+      bindListener("open", () => {
+        if (sessionStreamSource !== es) return;
+        const wasReconnect = sessionStreamReconnectAttempt > 0;
+        sessionStreamReconnectAttempt = 0;
+        if (wasReconnect && !pollingStopped) {
+          refreshSessionState();
+          fetchSessionEventsOnce();
+        }
+      });
+      bindListener("turn_start", (event) => {
+        if (sessionStreamSource !== es) return;
+        handleStreamTurnStart(parseSseJson(event));
+      });
+      bindListener("text_delta", (event) => {
+        if (sessionStreamSource !== es) return;
+        handleStreamTextDelta(parseSseJson(event));
+      });
+      bindListener("tool_start", (event) => {
+        if (sessionStreamSource !== es) return;
+        handleStreamToolStart(parseSseJson(event));
+      });
+      bindListener("turn_end", (event) => {
+        if (sessionStreamSource !== es) return;
+        handleStreamTurnEnd(parseSseJson(event));
+      });
+      bindListener("error", () => {
+        if (sessionStreamSource !== es) return;
+        sessionStreamSource = null;
+        if (typeof es.close === "function") {
+          es.close();
+        }
+        if (pollingStopped) return;
+        const delay = STREAM_RECONNECT_DELAYS_MS[
+          Math.min(sessionStreamReconnectAttempt, STREAM_RECONNECT_DELAYS_MS.length - 1)
+        ];
+        sessionStreamReconnectAttempt += 1;
+        sessionStreamReconnectTimer = setTimeout(() => {
+          sessionStreamReconnectTimer = null;
+          if (!pollingStopped) {
+            connectSessionStream();
+          }
+        }, delay);
+      });
+      return es;
+    }
+
+    function insertEntryHtml(threadEl, seq, html) {
+      if (!threadEl) return null;
+      const emptyEl = threadEl.querySelector(".thread-empty");
+      if (emptyEl) emptyEl.remove();
+      const tpl = document.createElement("template");
+      tpl.innerHTML = html.trim();
+      const node = tpl.content.firstElementChild;
+      if (!node) return null;
+      const children = threadEl.children;
+      if (typeof seq === "number" && Number.isFinite(seq)) {
+        for (let i = children.length - 1; i >= 0; i--) {
+          if (isStreamingDraftNode(children[i])) continue;
+          const rawSeq = typeof children[i].getAttribute === "function"
+            ? children[i].getAttribute("data-seq")
+            : null;
+          const existingSeq = rawSeq !== null && rawSeq !== "" ? Number(rawSeq) : NaN;
+          if (Number.isFinite(existingSeq) && existingSeq <= seq) {
+            if (i === children.length - 1) {
+              threadEl.appendChild(node);
+            } else {
+              threadEl.insertBefore(node, children[i + 1]);
+            }
+            return node;
+          }
+        }
+        if (children.length > 0 && typeof children[0].hasAttribute === "function" && children[0].hasAttribute("data-seq")) {
+          threadEl.insertBefore(node, children[0]);
+          return node;
+        }
+      }
+      const draftNode = children.length > 0 && isStreamingDraftNode(children[children.length - 1])
+        ? children[children.length - 1]
+        : null;
+      if (draftNode && typeof threadEl.insertBefore === "function") {
+        threadEl.insertBefore(node, draftNode);
+        return node;
+      }
+      threadEl.appendChild(node);
+      return node;
+    }
+
+    function insertActivityEntryHtml(activityEl, seq, html, reply) {
+      if (!activityEl) return null;
+      const emptyEl = activityEl.querySelector(".thread-empty");
+      if (emptyEl) emptyEl.remove();
+      const tpl = document.createElement("template");
+      tpl.innerHTML = html.trim();
+      const node = tpl.content.firstElementChild;
+      if (!node) return null;
+      const children = activityEl.children;
+      let startIndex = 0;
+      if (reply && reply.headingEl) {
+        const headingIdx = Array.prototype.indexOf.call(children, reply.headingEl);
+        if (headingIdx !== -1) {
+          startIndex = headingIdx + 1;
+        }
+      }
+      if (typeof seq === "number" && Number.isFinite(seq)) {
+        for (let i = startIndex; i < children.length; i++) {
+          if (reply && reply.headingEl && children[i].hasAttribute && children[i].hasAttribute("data-activity-reply")) {
+            activityEl.insertBefore(node, children[i]);
+            return node;
+          }
+          const rawSeq = children[i].getAttribute("data-seq");
+          const existingSeq = rawSeq !== null && rawSeq !== "" ? Number(rawSeq) : NaN;
+          if (Number.isFinite(existingSeq) && existingSeq <= seq) {
+            activityEl.insertBefore(node, children[i]);
+            return node;
+          }
+        }
+        activityEl.appendChild(node);
+        return node;
+      }
+      if (startIndex < children.length) {
+        activityEl.insertBefore(node, children[startIndex]);
+        return node;
+      }
+      activityEl.appendChild(node);
+      return node;
+    }
+
+    function applyLogEntries(entries, options) {
+      const isReplay = Boolean(options && options.isReplay);
+      const wasBusyBeforeReplay = isReplay && sessionBusy;
+      const threadEl = document.getElementById("conversation-thread");
+      const activityEl = document.getElementById("activity");
+      const atBottom = threadEl
+        ? threadEl.scrollHeight - threadEl.scrollTop - threadEl.clientHeight < 40
+        : false;
+      const activityAtTop = activityEl ? activityEl.scrollTop < 40 : false;
+      const sorted = entries.slice().sort((a, b) => {
+        const sa = isPlainObject(a) && typeof a.seq === "number" ? a.seq : Number.MAX_SAFE_INTEGER;
+        const sb = isPlainObject(b) && typeof b.seq === "number" ? b.seq : Number.MAX_SAFE_INTEGER;
+        return sa - sb;
+      });
+      let sawDecision = false;
+      let sawPendingApproval = false;
+      let sawActivityEntry = false;
+      for (const entry of sorted) {
+        const hasValidSeq = isPlainObject(entry) && typeof entry.seq === "number" && Number.isFinite(entry.seq);
+        if (hasValidSeq) {
+          if (seenSeqs.has(entry.seq)) continue;
+          seenSeqs.add(entry.seq);
+          if (entry.seq > lastSeqSeen) lastSeqSeen = entry.seq;
+        }
+        logEntries.push(entry);
+
+        if (isPlainObject(entry) && entry.kind === "tool_started" && typeof entry.name === "string" && hasOwn(entry, "input") && hasValidSeq && isTimestamp(entry.ts)) {
+          const reply = ensureActiveReply(entry.ts);
+          ensureActivityHeading(activityEl, reply, entry.seq);
+          if (!openToolsByName.has(entry.name)) openToolsByName.set(entry.name, []);
+          openToolsByName.get(entry.name).push({ seq: entry.seq, input: entry.input, reply });
+          insertActivityEntryHtml(activityEl, entry.seq, renderEntry(entry), reply);
+          sawActivityEntry = true;
+          reply.toolEntries.push(entry);
+          reply.latestToolLabel = formatWorkingToolLabel(entry);
+          syncReplySummary(threadEl, reply, entry.seq);
+          continue;
+        }
+
+        if (isPlainObject(entry) && entry.kind === "tool_finished" && typeof entry.name === "string" && typeof entry.summary === "string" && typeof entry.is_error === "boolean" && hasValidSeq && isTimestamp(entry.ts)) {
+          const queue = openToolsByName.get(entry.name);
+          if (queue && queue.length > 0) {
+            const started = queue.shift();
+            if (activityEl) {
+              const startedEl = activityEl.querySelector('[data-seq="' + String(started.seq) + '"]');
+              if (startedEl) {
+                const statusEl = startedEl.querySelector(".tool-status");
+                if (statusEl) {
+                  const status = resolveToolStatus(entry.name, started.input, entry);
+                  statusEl.className = "tool-status " + status.className;
+                  statusEl.textContent = status.label;
+                }
+              }
+            }
+            insertActivityEntryHtml(activityEl, entry.seq, renderEntry(entry, { matched: true }), started.reply);
+            sawActivityEntry = true;
+            if (started.reply) {
+              started.reply.toolEntries.push(entry);
+              syncReplySummary(threadEl, started.reply, entry.seq);
+            }
+            continue;
+          }
+          const reply = ensureActiveReply(entry.ts);
+          ensureActivityHeading(activityEl, reply, entry.seq);
+          insertActivityEntryHtml(activityEl, entry.seq, renderEntry(entry), reply);
+          sawActivityEntry = true;
+          reply.toolEntries.push(entry);
+          reply.latestToolLabel = formatWorkingToolLabel(entry);
+          syncReplySummary(threadEl, reply, entry.seq);
+          continue;
+        }
+
+        if (isPlainObject(entry) && entry.kind === "turn" && isValidTurnEntry(entry) && hasValidSeq && isTimestamp(entry.ts)) {
+          lastTurnContext = {
+            inputTokens: entry.input_tokens,
+            model: sessionState && sessionState.model ? sessionState.model : null,
+          };
+          recordTurnTelemetry(entry);
+          if (sessionState && isPlainObject(sessionState.context)) {
+            sessionState.context.input_tokens = entry.input_tokens;
+          }
+          renderContextRing();
+          renderContextPopover();
+          const reply = ensureActiveReply(entry.ts);
+          ensureActivityHeading(activityEl, reply, entry.seq);
+          insertActivityEntryHtml(activityEl, entry.seq, renderTurnActivityLabel(entry), reply);
+          sawActivityEntry = true;
+          if (entry.text.trim().length > 0) {
+            if (!isReplay && state.streamingDraft) {
+              clearStreamingDraft();
+            }
+            if (reply.firstTurnSeq === null) reply.firstTurnSeq = entry.seq;
+            insertEntryHtml(threadEl, entry.seq, renderTurn(entry));
+          }
+          continue;
+        }
+
+        if (isPlainObject(entry) && entry.kind === "retry" && typeof entry.attempt === "number" && Number.isFinite(entry.attempt) && typeof entry.max === "number" && Number.isFinite(entry.max) && typeof entry.wait_ms === "number" && Number.isFinite(entry.wait_ms) && typeof entry.reason === "string" && hasValidSeq && isTimestamp(entry.ts)) {
+          const reply = ensureActiveReply(entry.ts);
+          ensureActivityHeading(activityEl, reply, entry.seq);
+          insertActivityEntryHtml(activityEl, entry.seq, renderEntry(entry), reply);
+          sawActivityEntry = true;
+          continue;
+        }
+
+        if (isPlainObject(entry) && entry.kind === "model_changed" && typeof entry.model === "string" && hasValidSeq && isTimestamp(entry.ts)) {
+          const reply = activeReply && activeReply.running && activeReply.headingInserted ? activeReply : null;
+          insertActivityEntryHtml(activityEl, entry.seq, renderEntry(entry), reply);
+          sawActivityEntry = true;
+          if (sessionState) {
+            sessionState.model = entry.model;
+            const found = modelsList.find(m => m.id === entry.model);
+            if (found) sessionState.effort_supported = found.effort_supported;
+            applySessionState(sessionState, false);
+          }
+          continue;
+        }
+
+        if (isPlainObject(entry) && entry.kind === "effort_changed" && hasOwn(entry, "effort") && (entry.effort === null || typeof entry.effort === "string") && hasValidSeq && isTimestamp(entry.ts)) {
+          const reply = activeReply && activeReply.running && activeReply.headingInserted ? activeReply : null;
+          insertActivityEntryHtml(activityEl, entry.seq, renderEntry(entry), reply);
+          sawActivityEntry = true;
+          if (sessionState) {
+            sessionState.effort = entry.effort;
+            applySessionState(sessionState, false);
+          }
+          continue;
+        }
+
+        if (isPlainObject(entry) && entry.kind === "decision" && typeof entry.run === "string" && typeof entry.action === "string" && hasOwn(entry, "note") && (entry.note === null || typeof entry.note === "string") && hasValidSeq && isTimestamp(entry.ts)) {
+          const reply = activeReply && activeReply.running && activeReply.headingInserted ? activeReply : null;
+          insertActivityEntryHtml(activityEl, entry.seq, renderEntry(entry), reply);
+          sawActivityEntry = true;
+          sawDecision = true;
+          continue;
+        }
+
+        if (isPlainObject(entry) && entry.kind === "approval_requested" && typeof entry.id === "string" && entry.id && typeof entry.command === "string" && typeof entry.reason === "string" && (!hasOwn(entry, "publish") || entry.publish === undefined || entry.publish === null || isValidPublishDetails(entry.publish)) && (!hasOwn(entry, "land") || entry.land === undefined || entry.land === null || isValidLandDetails(entry.land)) && (!hasOwn(entry, "mcp_tool") || entry.mcp_tool === undefined || entry.mcp_tool === null || isValidMcpToolDetails(entry.mcp_tool)) && hasValidSeq && isTimestamp(entry.ts)) {
+          pendingApprovalFromSession = false;
+          approvalsById.set(entry.id, {
+            seq: entry.seq,
+            command: entry.command,
+            reason: entry.reason,
+            publish: hasOwn(entry, "publish") ? entry.publish : null,
+            land: hasOwn(entry, "land") ? entry.land : null,
+            mcp_tool: hasOwn(entry, "mcp_tool") ? entry.mcp_tool : null,
+            answer: null,
+            inFlight: false
+          });
+          insertEntryHtml(threadEl, entry.seq, renderEntry(entry));
+          sawPendingApproval = true;
+          updateWorkingState();
+          continue;
+        }
+
+        if (isPlainObject(entry) && entry.kind === "approval_answered" && typeof entry.id === "string" && entry.id && typeof entry.command === "string" && (entry.answer === "yes" || entry.answer === "no") && hasValidSeq && isTimestamp(entry.ts)) {
+          pendingApprovalFromSession = false;
+          if (approvalsById.has(entry.id)) {
+            markApprovalCardAnswered(threadEl, entry.id, entry.answer);
+            insertEntryHtml(threadEl, entry.seq, renderEntry(entry, { matched: true }));
+            updateWorkingState();
+            continue;
+          }
+          updateWorkingState();
+        }
+
+        if (isPlainObject(entry) && entry.kind === "context_reset") {
+          lastTurnContext = null;
+          if (typeof entry.seq === "number" && Number.isFinite(entry.seq) && entry.seq > telemetryLastSeq) {
+            resetLiveTelemetry(entry.seq);
+            liveTelemetry.hasData = true;
+            if (sessionState && isPlainObject(sessionState.context)) {
+              sessionState.context.input_tokens = 0;
+              sessionState.context.message_count = 0;
+              sessionState.context.folded_count = 0;
+              zeroSessionContextTelemetry();
+            }
+          } else if (sessionState && isPlainObject(sessionState.context)) {
+            sessionState.context.input_tokens = 0;
+            sessionState.context.message_count = 0;
+            sessionState.context.folded_count = 0;
+          }
+          renderContextRing();
+          renderContextPopover();
+        }
+        if (isPlainObject(entry) && entry.kind === "shell_command") {
+          removePendingShellCard();
+        }
+        insertEntryHtml(threadEl, hasValidSeq ? entry.seq : null, renderEntry(entry));
+        if (isPlainObject(entry) && entry.kind === "shell_command") {
+          syncShellOutputExpandButtons(threadEl);
+        }
+
+        if (!isPlainObject(entry) || typeof entry.kind !== "string") continue;
+        if (
+          entry.kind === "user_message" &&
+          typeof entry.text === "string" &&
+          Array.isArray(entry.reports) && entry.reports.every(r => typeof r === "string") &&
+          typeof entry.queued === "boolean" &&
+          isValidOptionalAttachments(entry) &&
+          isValidOptionalPastes(entry) &&
+          isTimestamp(entry.ts)
+        ) {
+          if (isHumanUserMessageEntry(entry) && !(hasValidSeq && composerHistorySeqs.has(entry.seq))) {
+            pushComposerHistory(entry.text);
+            if (hasValidSeq) composerHistorySeqs.add(entry.seq);
+          }
+          const nextReply = createReply(entry.text, entry.ts, hasValidSeq ? entry.seq : null);
+          if (entry.queued) {
+            if (hasValidSeq) queuedUserSeqs.push(entry.seq);
+            queuedReplies.push(nextReply);
+          } else {
+            finalizeReply(threadEl, activeReply);
+            activeReply = nextReply;
+          }
+          if (!isReplay) {
+            waitingReplyUnseen = false;
+          }
+          sessionBusy = true;
+          updateWorkingState();
+        } else if (
+          entry.kind === "peer_message" &&
+          typeof entry.from_name === "string" && entry.from_name.length > 0 &&
+          typeof entry.from_repository === "string" && entry.from_repository.length > 0 &&
+          typeof entry.text === "string" &&
+          typeof entry.queued === "boolean" &&
+          typeof entry.held === "boolean" &&
+          isTimestamp(entry.ts)
+        ) {
+          if (!entry.held) {
+            const nextReply = createReply("from " + entry.from_name + ": " + entry.text, entry.ts, hasValidSeq ? entry.seq : null);
+            if (entry.queued) {
+              if (hasValidSeq) queuedUserSeqs.push(entry.seq);
+              queuedReplies.push(nextReply);
+            } else {
+              finalizeReply(threadEl, activeReply);
+              activeReply = nextReply;
+            }
+            if (!isReplay) {
+              waitingReplyUnseen = false;
+            }
+            sessionBusy = true;
+            updateWorkingState();
+          }
+        } else if (
+          entry.kind === "shell_command" &&
+          typeof entry.command === "string" &&
+          typeof entry.exit_code === "number" && Number.isFinite(entry.exit_code) &&
+          typeof entry.output === "string" &&
+          typeof entry.duration_ms === "number" && Number.isFinite(entry.duration_ms) &&
+          typeof entry.truncated === "boolean" &&
+          typeof entry.timed_out === "boolean" &&
+          isTimestamp(entry.ts)
+        ) {
+          if (!(hasValidSeq && composerHistorySeqs.has(entry.seq))) {
+            const cmd = entry.command.trim();
+            if (cmd.length > 0) {
+              pushComposerHistory("! " + cmd);
+            }
+            if (hasValidSeq) composerHistorySeqs.add(entry.seq);
+          }
+        } else if (entry.kind === "error" && typeof entry.message === "string") {
+          if (!isReplay && state.streamingDraft) {
+            clearStreamingDraft();
+          }
+          finalizeReply(threadEl, activeReply);
+          if (!isReplay && isLikelyAuthErrorText(entry.message)) {
+            checkProviderHealth(true);
+          }
+        } else if (entry.kind === "idle" && typeof entry.turns === "number") {
+          if (!isReplay && state.streamingDraft) {
+            clearStreamingDraft();
+          }
+          pendingApprovalFromSession = false;
+          finalizeReply(threadEl, activeReply);
+          activeReply = queuedReplies.length > 0 ? queuedReplies.shift() : null;
+          if (queuedUserSeqs.length > 0) {
+            const startedSeq = queuedUserSeqs.shift();
+            if (threadEl) {
+              const userEl = threadEl.querySelector('[data-seq="' + String(startedSeq) + '"]');
+              if (userEl) {
+                const badge = userEl.querySelector(".msg-queued-badge");
+                if (badge) badge.remove();
+              }
+            }
+            sessionBusy = true;
+            if (!isReplay) {
+              waitingReplyUnseen = false;
+            }
+          } else {
+            sessionBusy = false;
+            if (!isReplay) {
+              if (isPageVisible()) {
+                waitingReplyUnseen = false;
+                reportSessionSeen();
+              } else {
+                waitingReplyUnseen = true;
+              }
+            }
+          }
+          updateWorkingState();
+        }
+      }
+      if (isReplay) {
+        pendingApprovalFromSession = false;
+        if (!sessionBusy && state.streamingDraft) {
+          clearStreamingDraft();
+        }
+        if (wasBusyBeforeReplay && !sessionBusy) {
+          if (isPageVisible()) {
+            waitingReplyUnseen = false;
+            reportSessionSeen();
+          } else {
+            waitingReplyUnseen = true;
+          }
+        }
+        updateDocumentTitle();
+      }
+      if (threadEl) {
+        if (threadEl.children.length === 0) {
+          threadEl.innerHTML = '<div class="thread-empty">Conversation with the conversation model will appear here.</div>';
+        }
+        if (atBottom || sawPendingApproval) {
+          threadEl.scrollTop = threadEl.scrollHeight;
+        }
+      }
+      if (activityEl) {
+        if (activityEl.children.length === 0) {
+          activityEl.innerHTML = '<div class="thread-empty">Model activity will appear here.</div>';
+        }
+        if (activityAtTop && sawActivityEntry) {
+          activityEl.scrollTop = 0;
+        }
+      }
+      if (sawDecision && initialEventsLoaded) {
+        fetchRuns();
+      }
+    }
+
+    function renderReportMarkdown(text) {
+      const renderInline = (raw, allowLinks = true) => {
+        let out = "";
+        let plain = "";
+        const flush = () => {
+          if (plain.length > 0) {
+            out += escapeHtml(plain);
+            plain = "";
+          }
+        };
+        let i = 0;
+        while (i < raw.length) {
+          if (raw[i] === "`") {
+            let tickEnd = i;
+            while (tickEnd < raw.length && raw[tickEnd] === "`") tickEnd += 1;
+            const fence = raw.slice(i, tickEnd);
+            const closeIdx = raw.indexOf(fence, tickEnd);
+            if (closeIdx > tickEnd) {
+              flush();
+              out += "<code>" + escapeHtml(raw.slice(tickEnd, closeIdx)) + "</code>";
+              i = closeIdx + fence.length;
+              continue;
+            }
+          }
+          if (raw[i] === "*" && raw[i + 1] === "*") {
+            const end = raw.indexOf("**", i + 2);
+            if (end > i + 2) {
+              flush();
+              out += "<strong>" + renderInline(raw.slice(i + 2, end), allowLinks) + "</strong>";
+              i = end + 2;
+              continue;
+            }
+          }
+          const mdLink = matchMarkdownLink(raw, i);
+          if (mdLink) {
+            flush();
+            if (allowLinks && isSafeLinkUrl(mdLink.url)) {
+              out += renderExternalLink(mdLink.url, renderInline(mdLink.label, false));
+            } else {
+              out += renderInline(mdLink.label, false) + ' <span class="report-link-url">(' + escapeHtml(mdLink.url) + ")</span>";
+            }
+            i = mdLink.nextIdx;
+            continue;
+          }
+          if (allowLinks) {
+            const autoLink = matchAngleAutolink(raw, i);
+            if (autoLink) {
+              flush();
+              out += renderExternalLink(autoLink.url, escapeHtml(autoLink.url));
+              i = autoLink.nextIdx;
+              continue;
+            }
+            const bareLink = matchBareUrl(raw, i);
+            if (bareLink) {
+              flush();
+              out += renderExternalLink(bareLink.url, escapeHtml(bareLink.url));
+              i = bareLink.nextIdx;
+              continue;
+            }
+          }
+          plain += raw[i];
+          i += 1;
+        }
+        flush();
+        return out;
+      };
+
+      const splitTableRow = (line) => {
+        let trimmed = line.trim();
+        if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+        if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
+        return trimmed.split("|").map(cell => cell.trim());
+      };
+
+      const isTableSep = (line) => {
+        if (!line || !line.includes("|")) return false;
+        const cells = splitTableRow(line);
+        return cells.length > 0 && cells.every(c => /^:?-{1,}:?$/.test(c));
+      };
+
+      const isTableStart = (lines, idx) => {
+        if (idx + 1 >= lines.length) return false;
+        const head = lines[idx];
+        const sep = lines[idx + 1];
+        if (!head.includes("|") || !isTableSep(sep)) return false;
+        return splitTableRow(head).length > 0;
+      };
+
+      const isHeading = (line) => /^(#{1,4})\s+(.+)$/.test(line);
+      const isFence = (line) => /^\x60{3}/.test(line);
+      const isUl = (line) => /^ {0,3}[-*+]\s+(.+)$/.test(line);
+      const isOl = (line) => /^ {0,3}\d+\.\s+(.+)$/.test(line);
+
+      const parseListItem = (line) => {
+        const ulMatch = line.match(/^([ \t]*)[-*+]\s+(.+)$/);
+        if (ulMatch) {
+          return {
+            indent: ulMatch[1].replace(/\t/g, "    ").length,
+            kind: "ul",
+            start: 1,
+            content: ulMatch[2],
+          };
+        }
+        const olMatch = line.match(/^([ \t]*)(\d+)\.\s+(.+)$/);
+        if (olMatch) {
+          return {
+            indent: olMatch[1].replace(/\t/g, "    ").length,
+            kind: "ol",
+            start: parseInt(olMatch[2], 10),
+            content: olMatch[3],
+          };
+        }
+        return null;
+      };
+
+      const lines = String(text).replace(/\r\n?/g, "\n").split("\n");
+      const blocks = [];
+      let i = 0;
+
+      const peekNextNonBlank = (startIdx) => {
+        let j = startIdx;
+        while (j < lines.length && lines[j].trim() === "") {
+          j += 1;
+        }
+        return j;
+      };
+
+      const parseList = (baseIndent, listKind) => {
+        const items = [];
+        let startNum = 1;
+        let first = true;
+        while (i < lines.length) {
+          let lineIdx = i;
+          if (lines[lineIdx].trim() === "") {
+            const nextIdx = peekNextNonBlank(lineIdx);
+            if (nextIdx >= lines.length) break;
+            const nextItem = parseListItem(lines[nextIdx]);
+            if (!nextItem || nextItem.indent !== baseIndent || nextItem.kind !== listKind) {
+              break;
+            }
+            i = nextIdx;
+            lineIdx = nextIdx;
+          }
+          const item = parseListItem(lines[lineIdx]);
+          if (!item || item.indent !== baseIndent || item.kind !== listKind) {
+            break;
+          }
+          if (first) {
+            startNum = item.start;
+            first = false;
+          }
+          i += 1;
+          const nested = [];
+          while (i < lines.length) {
+            let subIdx = i;
+            if (lines[subIdx].trim() === "") {
+              const nextIdx = peekNextNonBlank(subIdx);
+              if (nextIdx >= lines.length) break;
+              const nextItem = parseListItem(lines[nextIdx]);
+              if (!nextItem || nextItem.indent <= baseIndent) {
+                break;
+              }
+              i = nextIdx;
+              subIdx = nextIdx;
+            }
+            const subItem = parseListItem(lines[subIdx]);
+            if (!subItem || subItem.indent <= baseIndent) {
+              break;
+            }
+            nested.push(parseList(subItem.indent, subItem.kind));
+          }
+          items.push("<li>" + renderInline(item.content) + nested.join("") + "</li>");
+        }
+        if (listKind === "ol") {
+          const openTag = Number.isFinite(startNum) && startNum !== 1
+            ? '<ol start="' + startNum + '">'
+            : "<ol>";
+          return openTag + items.join("") + "</ol>";
+        }
+        return "<ul>" + items.join("") + "</ul>";
+      };
+
+      while (i < lines.length) {
+        const line = lines[i];
+
+        if (line.trim() === "") {
+          i += 1;
+          continue;
+        }
+
+        if (isFence(line)) {
+          const rawLang = line.slice(3).trim().split(/\s+/)[0] || "";
+          const langLabel = rawLang || "code";
+          const langLower = rawLang.toLowerCase();
+          i += 1;
+          const codeLines = [];
+          while (i < lines.length && !/^\x60{3}\s*$/.test(lines[i])) {
+            codeLines.push(lines[i]);
+            i += 1;
+          }
+          if (i < lines.length) i += 1;
+          const rawCode = codeLines.join("\n");
+          const isShellLang =
+            langLower === "sh" ||
+            langLower === "bash" ||
+            langLower === "shell" ||
+            langLower === "zsh";
+          const nonEmptyLines = codeLines.map(l => l.trim()).filter(Boolean);
+          const isSingleBangCmd = nonEmptyLines.length === 1 && /^!\s*\S/.test(nonEmptyLines[0]);
+          const showRunBtn = (isShellLang && nonEmptyLines.length > 0) || isSingleBangCmd;
+          const runBtnHtml = showRunBtn
+            ? '<button type="button" class="code-block-btn" data-run-code="1">Run !</button>'
+            : "";
+          blocks.push(
+            '<div class="code-block" data-code-lang="' + escapeHtml(langLabel) + '">' +
+              '<div class="code-block-head">' +
+                '<span class="code-block-lang">' + escapeHtml(langLabel) + '</span>' +
+                '<span class="code-block-actions">' +
+                  runBtnHtml +
+                  '<button type="button" class="code-block-btn" data-copy-code="1">Copy</button>' +
+                '</span>' +
+              '</div>' +
+              '<pre class="report-code"><code>' + escapeHtml(rawCode) + '</code></pre>' +
+            '</div>'
+          );
+          continue;
+        }
+
+        const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
+        if (headingMatch) {
+          const level = headingMatch[1].length;
+          const content = headingMatch[2].replace(/\s+#+\s*$/, "").trim();
+          blocks.push("<h" + level + ">" + renderInline(content) + "</h" + level + ">");
+          i += 1;
+          continue;
+        }
+
+        if (isTableStart(lines, i)) {
+          const headers = splitTableRow(lines[i]);
+          i += 2;
+          const rows = [];
+          while (i < lines.length && lines[i].trim() !== "" && lines[i].includes("|") && !isFence(lines[i])) {
+            rows.push(splitTableRow(lines[i]));
+            i += 1;
+          }
+          const headHtml = "<thead><tr>" +
+            headers.map(h => "<th>" + renderInline(h) + "</th>").join("") +
+            "</tr></thead>";
+          const bodyHtml = rows.length > 0
+            ? "<tbody>" + rows.map(row => {
+                const cells = [];
+                for (let c = 0; c < headers.length; c++) {
+                  cells.push("<td>" + renderInline(c < row.length ? row[c] : "") + "</td>");
+                }
+                return "<tr>" + cells.join("") + "</tr>";
+              }).join("") + "</tbody>"
+            : "";
+          blocks.push('<div class="report-table-wrap"><table>' + headHtml + bodyHtml + "</table></div>");
+          continue;
+        }
+
+        if (isUl(line) || isOl(line)) {
+          const firstItem = parseListItem(line);
+          blocks.push(parseList(firstItem.indent, firstItem.kind));
+          continue;
+        }
+
+        const paraLines = [];
+        while (
+          i < lines.length &&
+          lines[i].trim() !== "" &&
+          !isFence(lines[i]) &&
+          !isHeading(lines[i]) &&
+          !isTableStart(lines, i) &&
+          !isUl(lines[i]) &&
+          !isOl(lines[i])
+        ) {
+          paraLines.push(lines[i].trim());
+          i += 1;
+        }
+        blocks.push("<p>" + renderInline(paraLines.join(" ")) + "</p>");
+      }
+
+      return blocks.join("");
+    }
+
+    function useReportInConversation(runKey) {
+      const run = findRunByKey(runKey);
+      if (!run || run.report === null || run.report.trim().length === 0) return;
+      if (!attachedReports.some(item => item.key === run.key)) {
+        attachedReports.push({ key: run.key, id: run.id });
+      }
+      closeReport();
+      switchMode("design", null);
+      renderAttachedReports();
+      const input = document.getElementById("conversation-input");
+      if (input) input.focus();
+    }
+
+    function renderAttachedReports() {
+      const el = document.getElementById("attached-reports");
+      if (!el) return;
+      if (attachedReports.length === 0 && pendingAttachments.length === 0) {
+        el.hidden = true;
+        el.innerHTML = "";
+        return;
+      }
+      el.hidden = false;
+      const reportChips = attachedReports.map(item =>
+        '<span class="attached-report-chip">report ' + escapeHtml(item.id) +
+          ' <button type="button" data-report-detach="' + escapeHtml(item.key) + '" aria-label="Remove report ' + escapeHtml(item.id) + '">×</button>' +
+        '</span>'
+      );
+      let imgIndex = 0;
+      const fileChips = pendingAttachments.map(att => {
+        const label = att.image ? imageMarker(++imgIndex) : fileMarker(att.name);
+        const title = att.name + " (" + formatAttachmentSize(att.size) + ")";
+        return '<span class="attached-file-chip" title="' + escapeHtml(title) + '">' + escapeHtml(label) +
+          ' <button type="button" data-attachment-detach="' + escapeHtml(att.id) + '" aria-label="Remove ' + escapeHtml(label) + '">×</button>' +
+        '</span>';
+      });
+      el.innerHTML = reportChips.concat(fileChips).join("");
+    }
+
+    function defaultAttachmentName(file) {
+      const mime = file && typeof file.type === "string" ? file.type.toLowerCase() : "";
+      if (mime === "image/png") return "pasted-image.png";
+      if (mime === "image/jpeg") return "pasted-image.jpg";
+      if (mime === "image/webp") return "pasted-image.webp";
+      if (mime === "image/gif") return "pasted-image.gif";
+      return "pasted-file";
+    }
+
+    function extractFilesFromDataTransfer(dt) {
+      if (!dt) return [];
+      const out = [];
+      if (dt.files && dt.files.length > 0) {
+        for (let i = 0; i < dt.files.length; i++) {
+          if (dt.files[i]) out.push(dt.files[i]);
+        }
+        return out;
+      }
+      if (dt.items && dt.items.length > 0) {
+        for (let i = 0; i < dt.items.length; i++) {
+          const item = dt.items[i];
+          if (item && item.kind === "file" && typeof item.getAsFile === "function") {
+            const f = item.getAsFile();
+            if (f) out.push(f);
+          }
+        }
+      }
+      return out;
+    }
+
+    function eventHasFiles(e) {
+      const dt = e && e.dataTransfer;
+      if (!dt) return false;
+      if (dt.types) {
+        for (let i = 0; i < dt.types.length; i++) {
+          if (dt.types[i] === "Files") return true;
+        }
+      }
+      return Boolean(dt.files && dt.files.length > 0);
+    }
+
+    function setConversationDropActive(active) {
+      const convEl = document.getElementById("conversation");
+      if (convEl && convEl.classList) {
+        convEl.classList.toggle("drop-active", Boolean(active));
+      }
+    }
+
+    function pruneDeletedPastes(text) {
+      const current = typeof text === "string" ? text : "";
+      for (const [n, entry] of pendingPastes.entries()) {
+        if (!current.includes(entry.marker)) {
+          pendingPastes.delete(n);
+        }
+      }
+    }
+
+    function insertAtCursor(input, snippet) {
+      const value = typeof input.value === "string" ? input.value : "";
+      const start = typeof input.selectionStart === "number" ? input.selectionStart : value.length;
+      const end = typeof input.selectionEnd === "number" ? input.selectionEnd : start;
+      input.value = value.slice(0, start) + snippet + value.slice(end);
+      const nextPos = start + snippet.length;
+      if (typeof input.setSelectionRange === "function") {
+        input.setSelectionRange(nextPos, nextPos);
+      }
+    }
+
+    async function uploadAttachmentFile(file) {
+      if (!surfaceToken) {
+        setComposerError(MISSING_TOKEN_MSG);
+        return false;
+      }
+      const rawName = file && typeof file.name === "string" && file.name.trim()
+        ? file.name.trim()
+        : defaultAttachmentName(file);
+      const url = "/api/session/attachments?name=" + encodeURIComponent(rawName);
+      const sendBtn = document.getElementById("conversation-send");
+      const attachBtn = document.getElementById("composer-attach");
+      uploadsInFlight += 1;
+      if (sendBtn) sendBtn.disabled = true;
+      if (attachBtn) attachBtn.disabled = true;
+      try {
+        let res;
+        try {
+          res = await fetchWithRetry(url, {
+            method: "POST",
+            body: file
+          });
+        } catch (err) {
+          setComposerError("/api/session/attachments failed: " + (err && err.message ? err.message : String(err)));
+          return false;
+        }
+        if (!res.ok) {
+          const errMsg = await parseErrorPayload(res, "/api/session/attachments");
+          setComposerError(errMsg);
+          return false;
+        }
+        let data;
+        try {
+          data = await res.json();
+        } catch (err) {
+          setComposerError("/api/session/attachments returned invalid JSON: " + (err && err.message ? err.message : String(err)));
+          return false;
+        }
+        if (!isValidAttachmentMeta(data)) {
+          setComposerError("/api/session/attachments: invalid attachment metadata");
+          return false;
+        }
+        pendingAttachments.push(data);
+        renderAttachedReports();
+        return true;
+      } finally {
+        uploadsInFlight = Math.max(0, uploadsInFlight - 1);
+        if (sendBtn) sendBtn.disabled = !surfaceToken || uploadsInFlight > 0;
+        if (attachBtn) attachBtn.disabled = !surfaceToken || uploadsInFlight > 0;
+      }
+    }
+
+    async function uploadAttachmentFiles(files) {
+      if (!files || files.length === 0) return;
+      setComposerError("");
+      for (const file of files) {
+        await uploadAttachmentFile(file);
+      }
+    }
+
+    function resizeComposer() {
+      const input = document.getElementById("conversation-input");
+      if (!input) {
+        throw new Error("missing #conversation-input");
+      }
+      const cap = Math.floor(window.innerHeight * 0.4);
+      input.style.height = "auto";
+      const scrollHeight = input.scrollHeight;
+      input.style.height = Math.min(scrollHeight, cap) + "px";
+      input.style.overflowY = scrollHeight > cap ? "auto" : "hidden";
+    }
+
+    function pushComposerHistory(text) {
+      if (typeof text !== "string") return;
+      if (text.trim().length === 0) return;
+      if (composerHistory.length > 0 && composerHistory[composerHistory.length - 1] === text) {
+        return;
+      }
+      composerHistory.push(text);
+    }
+
+    function resetComposerHistoryNavigation(clearDraft) {
+      composerHistoryIndex = -1;
+      if (clearDraft) {
+        composerHistoryDraft = "";
+      }
+    }
+
+    function isHumanUserMessageEntry(entry) {
+      if (!isPlainObject(entry) || entry.kind !== "user_message") return false;
+      if (entry.peer === true) return false;
+      if (entry.source === "peer" || entry.origin === "peer" || entry.role === "peer") return false;
+      if (entry.source === "harness" || entry.source === "review_action") return false;
+      if (isHarnessUserMessageEntry(entry)) return false;
+      if (typeof entry.from_name === "string" && entry.from_name.length > 0) return false;
+      if (entry.human === false) return false;
+      return true;
+    }
+
+    function setComposerSelection(input, pos) {
+      if (typeof input.setSelectionRange === "function") {
+        input.setSelectionRange(pos, pos);
+      } else {
+        input.selectionStart = pos;
+        input.selectionEnd = pos;
+      }
+    }
+
+    function applyComposerHistoryValue(input, nextValue, caretPos) {
+      input.value = nextValue;
+      setComposerSelection(input, caretPos);
+      pruneDeletedPastes(input.value);
+      resizeComposer();
+      updateComposerMode();
+    }
+
+    function handleComposerHistoryKeydown(e) {
+      const input = document.getElementById("conversation-input");
+      if (!input) {
+        throw new Error("missing #conversation-input");
+      }
+      const value = typeof input.value === "string" ? input.value : "";
+      const start = typeof input.selectionStart === "number" ? input.selectionStart : value.length;
+      const end = typeof input.selectionEnd === "number" ? input.selectionEnd : start;
+      if (start !== end) return;
+
+      if (e.key === "ArrowUp") {
+        if (composerHistory.length === 0) return;
+        if (value.slice(0, start).indexOf("\n") !== -1) return;
+        e.preventDefault();
+        if (composerHistoryIndex === -1) {
+          composerHistoryDraft = value;
+          composerHistoryIndex = composerHistory.length - 1;
+        } else if (composerHistoryIndex > 0) {
+          composerHistoryIndex -= 1;
+        }
+        applyComposerHistoryValue(input, composerHistory[composerHistoryIndex], 0);
+        return;
+      }
+
+      if (e.key === "ArrowDown") {
+        if (composerHistoryIndex < 0) return;
+        if (value.indexOf("\n", end) !== -1) return;
+        e.preventDefault();
+        if (composerHistoryIndex < composerHistory.length - 1) {
+          composerHistoryIndex += 1;
+          const nextValue = composerHistory[composerHistoryIndex];
+          applyComposerHistoryValue(input, nextValue, nextValue.length);
+        } else {
+          composerHistoryIndex = -1;
+          const nextValue = composerHistoryDraft;
+          applyComposerHistoryValue(input, nextValue, nextValue.length);
+        }
+      }
+    }
+
+    function handleComposerInput() {
+      const input = document.getElementById("conversation-input");
+      if (!input) {
+        throw new Error("missing #conversation-input");
+      }
+      resetComposerHistoryNavigation(false);
+      pruneDeletedPastes(input.value);
+      resizeComposer();
+      updateComposerMode();
+    }
+
+    function handleComposerKeydown(e) {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter") {
+        if (e.ctrlKey && !e.shiftKey && !e.metaKey && !e.altKey) {
+          e.preventDefault();
+          submitMessage({ interrupt: true });
+          return;
+        }
+        if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+        e.preventDefault();
+        const form = document.getElementById("conversation-form");
+        if (!form) {
+          throw new Error("missing #conversation-form");
+        }
+        form.requestSubmit();
+        return;
+      }
+      if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+        if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+        handleComposerHistoryKeydown(e);
+      }
+    }
+
+    function handleComposerPaste(e) {
+      const input = document.getElementById("conversation-input");
+      const dt = e && e.clipboardData;
+      if (!dt) return;
+      const files = extractFilesFromDataTransfer(dt);
+      if (files.length > 0) {
+        e.preventDefault();
+        uploadAttachmentFiles(files);
+        return;
+      }
+      const text = typeof dt.getData === "function" ? dt.getData("text/plain") : "";
+      if (!needsPasteMarker(text)) return;
+      e.preventDefault();
+      nextPasteNumber += 1;
+      const n = nextPasteNumber;
+      const marker = pasteMarker(n, text);
+      pendingPastes.set(n, { n, text, marker });
+      if (!input) {
+        throw new Error("missing #conversation-input");
+      }
+      insertAtCursor(input, marker);
+      resetComposerHistoryNavigation(false);
+      pruneDeletedPastes(input.value);
+      resizeComposer();
+      updateComposerMode();
+    }
+
+    function revokeMessageObjectUrl(seq) {
+      const prev = activeObjectUrlsBySeq.get(seq);
+      if (prev) {
+        if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+          URL.revokeObjectURL(prev);
+        }
+        activeObjectUrlsBySeq.delete(seq);
+      }
+    }
+
+    function resetAttachmentMarkerButtons(entryEl, exceptBtn) {
+      if (!entryEl || typeof entryEl.querySelectorAll !== "function") return;
+      const btns = entryEl.querySelectorAll(".msg-marker-image, .msg-marker-file");
+      for (const other of btns) {
+        if (other === exceptBtn) continue;
+        other.setAttribute("aria-expanded", "false");
+        other.classList.remove("expanded");
+      }
+    }
+
+    async function handleMessageMarkerClick(btn) {
+      const seq = Number(btn.dataset.msgSeq);
+      const kind = btn.dataset.markerKind;
+      const lookup = userMessageDataBySeq.get(seq);
+      if (!lookup) return;
+
+      if (kind === "paste") {
+        const n = Number(btn.dataset.pasteN);
+        const paste = lookup.pastesByN.get(n);
+        if (!paste) return;
+        const isExpanded = btn.getAttribute("aria-expanded") === "true";
+        const next = btn.nextElementSibling;
+        if (isExpanded) {
+          btn.setAttribute("aria-expanded", "false");
+          btn.classList.remove("expanded");
+          if (next && next.classList && next.classList.contains("msg-paste-body")) {
+            next.remove();
+          }
+          return;
+        }
+        btn.setAttribute("aria-expanded", "true");
+        btn.classList.add("expanded");
+        if (next && next.classList && next.classList.contains("msg-paste-body")) {
+          next.textContent = paste.text;
+        } else {
+          const pre = document.createElement("pre");
+          pre.className = "msg-paste-body";
+          pre.textContent = paste.text;
+          if (typeof btn.insertAdjacentElement === "function") {
+            btn.insertAdjacentElement("afterend", pre);
+          } else if (btn.parentNode && typeof btn.parentNode.insertBefore === "function") {
+            btn.parentNode.insertBefore(pre, btn.nextSibling || null);
+          }
+        }
+        return;
+      }
+
+      const entryEl = typeof btn.closest === "function" ? btn.closest(".entry.msg-line.user") : null;
+      const previewEl = entryEl && typeof entryEl.querySelector === "function"
+        ? entryEl.querySelector(".msg-attachment-preview")
+        : null;
+      if (!previewEl) return;
+
+      const attId = btn.dataset.attachmentId;
+      const att = lookup.attachmentsById.get(attId);
+      if (!att) return;
+
+      const alreadyOpen = btn.getAttribute("aria-expanded") === "true";
+      const loadToken = (imageLoadSeqByMsgSeq.get(seq) || 0) + 1;
+      imageLoadSeqByMsgSeq.set(seq, loadToken);
+
+      if (alreadyOpen) {
+        btn.setAttribute("aria-expanded", "false");
+        btn.classList.remove("expanded");
+        revokeMessageObjectUrl(seq);
+        previewEl.hidden = true;
+        previewEl.textContent = "";
+        return;
+      }
+
+      resetAttachmentMarkerButtons(entryEl, btn);
+      btn.setAttribute("aria-expanded", "true");
+      btn.classList.add("expanded");
+      revokeMessageObjectUrl(seq);
+
+      if (kind === "file") {
+        previewEl.hidden = false;
+        previewEl.textContent = "";
+        const info = document.createElement("div");
+        info.className = "msg-preview-file";
+        info.textContent = att.name + " (" + formatAttachmentSize(att.size) + ")";
+        previewEl.appendChild(info);
+        return;
+      }
+
+      if (kind === "image") {
+        previewEl.hidden = false;
+        previewEl.textContent = "";
+        if (!surfaceToken) {
+          const errEl = document.createElement("div");
+          errEl.className = "msg-preview-error";
+          errEl.textContent = MISSING_TOKEN_MSG;
+          previewEl.appendChild(errEl);
+          return;
+        }
+        const loadingEl = document.createElement("div");
+        loadingEl.className = "msg-preview-meta";
+        loadingEl.textContent = "Loading " + att.name + "...";
+        previewEl.appendChild(loadingEl);
+
+        const url = "/api/session/attachments/" + encodeURIComponent(att.id);
+        let res;
+        try {
+          res = await fetchWithRetry(url);
+        } catch (err) {
+          if (imageLoadSeqByMsgSeq.get(seq) !== loadToken) return;
+          previewEl.textContent = "";
+          const errEl = document.createElement("div");
+          errEl.className = "msg-preview-error";
+          errEl.textContent = url + " failed: " + (err && err.message ? err.message : String(err));
+          previewEl.appendChild(errEl);
+          return;
+        }
+        if (imageLoadSeqByMsgSeq.get(seq) !== loadToken) return;
+        if (!res.ok) {
+          const errMsg = await parseErrorPayload(res, url);
+          if (imageLoadSeqByMsgSeq.get(seq) !== loadToken) return;
+          previewEl.textContent = "";
+          const errEl = document.createElement("div");
+          errEl.className = "msg-preview-error";
+          errEl.textContent = errMsg;
+          previewEl.appendChild(errEl);
+          return;
+        }
+        const blob = await res.blob();
+        if (imageLoadSeqByMsgSeq.get(seq) !== loadToken) return;
+        const objectUrl = URL.createObjectURL(blob);
+        revokeMessageObjectUrl(seq);
+        activeObjectUrlsBySeq.set(seq, objectUrl);
+        previewEl.textContent = "";
+        const img = document.createElement("img");
+        img.className = "msg-preview-img";
+        img.src = objectUrl;
+        img.alt = att.name;
+        previewEl.appendChild(img);
+        const caption = document.createElement("div");
+        caption.className = "msg-preview-meta";
+        caption.textContent = att.name + " (" + formatAttachmentSize(att.size) + ")";
+        previewEl.appendChild(caption);
+      }
+    }
+
+    async function submitApprovalAnswer(id, answer) {
+      const threadEl = document.getElementById("conversation-thread");
+      const card = findApprovalCard(threadEl, id);
+      const errEl = card ? card.querySelector(".approval-error") : null;
+      const setErr = (msg) => {
+        if (!errEl) return;
+        errEl.textContent = msg;
+        errEl.hidden = !msg;
+      };
+      if (!surfaceToken) {
+        setErr(MISSING_TOKEN_MSG);
+        return;
+      }
+      const rec = approvalsById.get(id);
+      if (rec && (rec.answer !== null || rec.inFlight)) {
+        return;
+      }
+      if (rec) rec.inFlight = true;
+      const btns = card ? card.querySelectorAll(".approval-btn") : [];
+      for (const btn of btns) {
+        btn.disabled = true;
+      }
+      const route = "/api/session/approvals/" + encodeURIComponent(id);
+      const res = await fetchWithRetry(route, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ answer })
+      });
+      if (!res.ok) {
+        const errMsg = await parseErrorPayload(res, route);
+        setErr(errMsg);
+        if (rec) rec.inFlight = false;
+        if (res.status !== 409 && surfaceToken && (!rec || rec.answer === null)) {
+          for (const btn of btns) {
+            btn.disabled = false;
+          }
+        }
+        return;
+      }
+      markApprovalCardAnswered(threadEl, id, answer);
+    }
+
+    async function submitMcpAlwaysAllowApproval(id, server, tool) {
+      const threadEl = document.getElementById("conversation-thread");
+      const card = findApprovalCard(threadEl, id);
+      const errEl = card ? card.querySelector(".approval-error") : null;
+      const setErr = (msg) => {
+        if (!errEl) return;
+        errEl.textContent = msg;
+        errEl.hidden = !msg;
+      };
+      if (!surfaceToken) {
+        setErr(MISSING_TOKEN_MSG);
+        return;
+      }
+      const rec = approvalsById.get(id);
+      if (rec && (rec.answer !== null || rec.inFlight)) {
+        return;
+      }
+      const resolvedServer = server || (rec && rec.mcp_tool ? rec.mcp_tool.server : "");
+      const resolvedTool = tool || (rec && rec.mcp_tool ? rec.mcp_tool.tool : "");
+      if (!resolvedServer || !resolvedTool) {
+        setErr("Missing MCP tool metadata");
+        return;
+      }
+      setErr("");
+      if (rec) rec.inFlight = true;
+      const btns = card ? card.querySelectorAll(".approval-btn") : [];
+      for (const btn of btns) {
+        btn.disabled = true;
+      }
+      const reenableIfPending = () => {
+        if (rec) rec.inFlight = false;
+        if (surfaceToken && (!rec || rec.answer === null)) {
+          for (const btn of btns) {
+            btn.disabled = false;
+          }
+        }
+      };
+      const ruleRoute = "/api/mcp/servers/" + encodeURIComponent(resolvedServer) + "/tools/" + encodeURIComponent(resolvedTool) + "/approval";
+      let ruleRes;
+      try {
+        ruleRes = await fetchWithRetry(ruleRoute, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ approval: "auto" })
+        });
+      } catch (err) {
+        setErr(ruleRoute + " failed: " + (err && err.message ? err.message : String(err)));
+        reenableIfPending();
+        return;
+      }
+      if (!ruleRes.ok) {
+        const errMsg = await parseErrorPayload(ruleRes, ruleRoute);
+        setErr(errMsg);
+        reenableIfPending();
+        return;
+      }
+      let ruleData = null;
+      try {
+        ruleData = await ruleRes.json();
+      } catch (_) {
+        ruleData = null;
+      }
+      if (isPlainObject(ruleData) && isPlainObject(ruleData.server)) {
+        upsertMcpServer(ruleData.server);
+        renderIntegrationsPanel();
+      }
+      const answerRoute = "/api/session/approvals/" + encodeURIComponent(id);
+      let answerRes;
+      try {
+        answerRes = await fetchWithRetry(answerRoute, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ answer: "yes" })
+        });
+      } catch (err) {
+        setErr(answerRoute + " failed: " + (err && err.message ? err.message : String(err)));
+        reenableIfPending();
+        return;
+      }
+      if (answerRes.status === 409) {
+        const resolvedAnswer = (rec && rec.answer !== null) ? rec.answer : "yes";
+        markApprovalCardAnswered(threadEl, id, resolvedAnswer);
+        return;
+      }
+      if (!answerRes.ok) {
+        const errMsg = await parseErrorPayload(answerRes, answerRoute);
+        setErr(errMsg);
+        reenableIfPending();
+        return;
+      }
+      markApprovalCardAnswered(threadEl, id, "yes");
+    }
+
+    async function submitMessage(options) {
+      const interrupt = Boolean(options && options.interrupt);
+      if (!surfaceToken) {
+        setComposerError(MISSING_TOKEN_MSG);
+        return;
+      }
+      if (uploadsInFlight > 0) return;
+      const input = document.getElementById("conversation-input");
+      const rawInput = input.value;
+      const sendBtn = document.getElementById("conversation-send");
+      if (isShellModeValue(rawInput)) {
+        if (sessionBusy) {
+          updateComposerMode();
+          return;
+        }
+        if (shellInFlight) return;
+        const command = parseShellCommand(rawInput);
+        if (!command) {
+          setComposerError("Enter a shell command after !");
+          return;
+        }
+        shellInFlight = true;
+        setComposerError("");
+        input.value = "";
+        resizeComposer();
+        updateComposerMode();
+        insertPendingShellCard(command);
+        sendBtn.disabled = true;
+        try {
+          const res = await fetchWithRetry("/api/shell", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ command })
+          });
+          if (!res.ok) {
+            const errMsg = await parseErrorPayload(res, "/api/shell");
+            setComposerError(errMsg);
+            return;
+          }
+          let data;
+          try {
+            data = await res.json();
+          } catch (err) {
+            setComposerError("/api/shell returned invalid JSON: " + (err && err.message ? err.message : String(err)));
+            return;
+          }
+          if (!isPlainObject(data) || typeof data.seq !== "number" || !Number.isFinite(data.seq)) {
+            setComposerError("/api/shell: missing or invalid field seq");
+            return;
+          }
+          composerHistorySeqs.add(data.seq);
+          pushComposerHistory("! " + command);
+          resetComposerHistoryNavigation(true);
+          setComposerError("");
+        } finally {
+          shellInFlight = false;
+          removePendingShellCard();
+          updateComposerMode();
+        }
+        return;
+      }
+      const rawText = rawInput.trim();
+      pruneDeletedPastes(rawText);
+      if (!rawText && pendingAttachments.length === 0) return;
+      const text = buildOutgoingMessageText(rawText, pendingAttachments);
+      const reports = attachedReports.map(r => r.id);
+      const attachments = pendingAttachments.map(a => a.id);
+      const pastes = Array.from(pendingPastes.values()).map(p => ({ n: p.n, text: p.text }));
+      const payload = { text, reports, attachments, pastes };
+      if (interrupt) {
+        payload.interrupt = true;
+      }
+      sendBtn.disabled = true;
+      try {
+        const res = await fetchWithRetry("/api/session/messages", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        if (!res.ok) {
+          const errMsg = await parseErrorPayload(res, "/api/session/messages");
+          setComposerError(errMsg);
+          return;
+        }
+        let data;
+        try {
+          data = await res.json();
+        } catch (err) {
+          setComposerError("/api/session/messages returned invalid JSON: " + (err && err.message ? err.message : String(err)));
+          return;
+        }
+        if (!isPlainObject(data) || typeof data.seq !== "number" || !Number.isFinite(data.seq)) {
+          setComposerError("/api/session/messages: missing or invalid field seq");
+          return;
+        }
+        composerHistorySeqs.add(data.seq);
+        pushComposerHistory(rawText);
+        resetComposerHistoryNavigation(true);
+        setComposerError("");
+        input.value = "";
+        resizeComposer();
+        updateComposerMode();
+        attachedReports.length = 0;
+        pendingAttachments.length = 0;
+        pendingPastes.clear();
+        nextPasteNumber = 0;
+        renderAttachedReports();
+      } finally {
+        sendBtn.disabled = !surfaceToken || uploadsInFlight > 0;
+      }
+    }
+
+    async function changeModel(nextModel) {
+      const select = document.getElementById("model-select");
+      const prevModel = sessionState ? sessionState.model : "";
+      if (!surfaceToken) {
+        setHeaderError(MISSING_TOKEN_MSG);
+        if (prevModel) select.value = prevModel;
+        return;
+      }
+      const res = await fetchWithRetry("/api/session/model", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: nextModel })
+      });
+      if (!res.ok) {
+        const errMsg = await parseErrorPayload(res, "/api/session/model");
+        setHeaderError(errMsg);
+        if (prevModel) select.value = prevModel;
+        return;
+      }
+      let data;
+      try {
+        data = await res.json();
+      } catch (err) {
+        setHeaderError("/api/session/model returned invalid JSON: " + (err && err.message ? err.message : String(err)));
+        if (prevModel) select.value = prevModel;
+        return;
+      }
+      const err = validateSession(data, "/api/session/model");
+      if (err) {
+        setHeaderError(err);
+        if (prevModel) select.value = prevModel;
+        return;
+      }
+      setHeaderError("");
+      applySessionState(data, false);
+      checkProviderHealth(true);
+    }
+
+    async function changeEffort(nextEffort) {
+      const select = document.getElementById("effort-select");
+      const composerSelect = document.getElementById("composer-effort-select");
+      const prevEffort = sessionState
+        ? ((isPlainObject(sessionState.context) && hasOwn(sessionState.context, "effort")) ? sessionState.context.effort : sessionState.effort)
+        : null;
+      const prevValue = prevEffort === null || prevEffort === undefined ? "" : prevEffort;
+      const revertSelects = () => {
+        if (select) select.value = prevValue;
+        if (composerSelect) composerSelect.value = prevValue;
+      };
+      if (!surfaceToken) {
+        setHeaderError(MISSING_TOKEN_MSG);
+        revertSelects();
+        return;
+      }
+      const res = await fetchWithRetry("/api/session/effort", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ effort: nextEffort })
+      });
+      if (!res.ok) {
+        const errMsg = await parseErrorPayload(res, "/api/session/effort");
+        setHeaderError(errMsg);
+        revertSelects();
+        return;
+      }
+      let data;
+      try {
+        data = await res.json();
+      } catch (err) {
+        setHeaderError("/api/session/effort returned invalid JSON: " + (err && err.message ? err.message : String(err)));
+        revertSelects();
+        return;
+      }
+      const err = validateSession(data, "/api/session/effort");
+      if (err) {
+        setHeaderError(err);
+        revertSelects();
+        return;
+      }
+      setHeaderError("");
+      applySessionState(data, false);
+    }

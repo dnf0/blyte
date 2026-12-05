@@ -2721,4 +2721,149 @@ mod tests {
         assert_eq!(git(root, &["rev-parse", "blyte/req-a"]), a_tip_v2);
         assert_eq!(gate_runs_after_recombine, 3);
     }
+
+    #[test]
+    fn single_run_already_in_passed_trees_skips_gate_command() {
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker_path = marker_dir.path().join("gate.ran");
+        let gate = format!("touch '{}'", marker_path.display());
+        let (dir, _base_sha) = init_repo(&gate);
+        let root = dir.path();
+
+        let tip = create_run_branch(
+            root,
+            "T1",
+            "req-passed-skip",
+            "main",
+            100,
+            &[("a.txt", "a\n", "add a")],
+            Some("verified"),
+        );
+        let cfg = crate::config::load(root).unwrap().unwrap().dispatch;
+        let tip_tree = crate::passed_trees::tree_of(root, &tip).unwrap();
+        let key = crate::passed_trees::check_key(cfg.gate.as_deref().unwrap(), &cfg.env);
+        crate::passed_trees::record_passed(root, &tip_tree, &key).unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = combine_in(root, "req-passed-skip", &mut out, &mut err);
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(
+            !marker_path.exists(),
+            "gate should not have executed when tree is already in passed_trees"
+        );
+
+        let record: CombineRecord = serde_json::from_slice(&out).unwrap();
+        assert_eq!(record.state, CombineState::Combined);
+        assert_eq!(record.check, CombineCheck::AlreadyPassed);
+        assert!(String::from_utf8_lossy(&err).contains("already_passed"));
+    }
+
+    #[test]
+    fn two_runs_with_individual_trees_recorded_still_run_and_fail_gate() {
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker_path = marker_dir.path().join("gate.ran");
+        let gate = format!("touch '{}' && test ! -f b.txt", marker_path.display());
+        let (dir, _base_sha) = init_repo(&gate);
+        let root = dir.path();
+
+        let tip1 = create_run_branch(
+            root,
+            "T1",
+            "req-two-fail",
+            "main",
+            100,
+            &[("a.txt", "a\n", "add a")],
+            Some("verified"),
+        );
+        let tip2 = create_run_branch(
+            root,
+            "T2",
+            "req-two-fail",
+            "main",
+            200,
+            &[("b.txt", "b\n", "add b")],
+            Some("verified"),
+        );
+        let cfg = crate::config::load(root).unwrap().unwrap().dispatch;
+        let key = crate::passed_trees::check_key(cfg.gate.as_deref().unwrap(), &cfg.env);
+        crate::passed_trees::record_passed(
+            root,
+            &crate::passed_trees::tree_of(root, &tip1).unwrap(),
+            &key,
+        )
+        .unwrap();
+        crate::passed_trees::record_passed(
+            root,
+            &crate::passed_trees::tree_of(root, &tip2).unwrap(),
+            &key,
+        )
+        .unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = combine_in(root, "req-two-fail", &mut out, &mut err);
+        assert_eq!(code, 1, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(
+            marker_path.exists(),
+            "gate must execute for unrecorded combined tree"
+        );
+
+        let record: CombineRecord = serde_json::from_slice(&out).unwrap();
+        assert_eq!(record.state, CombineState::CheckFailed);
+        assert_eq!(record.check, CombineCheck::Ran);
+
+        let combined_tree = crate::passed_trees::tree_of(root, "blyte/req-two-fail").unwrap();
+        assert!(!crate::passed_trees::has_passed(
+            root,
+            &combined_tree,
+            &key,
+            crate::passed_trees::now_secs()
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn different_gate_config_still_executes_and_fails_gate() {
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker_path = marker_dir.path().join("gate.ran");
+        let gate = format!("touch '{}' && false", marker_path.display());
+        let (dir, _base_sha) = init_repo(&gate);
+        let root = dir.path();
+
+        let tip = create_run_branch(
+            root,
+            "T1",
+            "req-diff-gate-fail",
+            "main",
+            100,
+            &[("a.txt", "a\n", "add a")],
+            Some("verified"),
+        );
+        let cfg = crate::config::load(root).unwrap().unwrap().dispatch;
+        let tip_tree = crate::passed_trees::tree_of(root, &tip).unwrap();
+        let old_key = crate::passed_trees::check_key("true", &cfg.env);
+        let current_key = crate::passed_trees::check_key(cfg.gate.as_deref().unwrap(), &cfg.env);
+        crate::passed_trees::record_passed(root, &tip_tree, &old_key).unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = combine_in(root, "req-diff-gate-fail", &mut out, &mut err);
+        assert_eq!(code, 1, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(
+            marker_path.exists(),
+            "gate must execute when gate config differs"
+        );
+
+        let record: CombineRecord = serde_json::from_slice(&out).unwrap();
+        assert_eq!(record.state, CombineState::CheckFailed);
+        assert_eq!(record.check, CombineCheck::Ran);
+        assert!(!crate::passed_trees::has_passed(
+            root,
+            &tip_tree,
+            &current_key,
+            crate::passed_trees::now_secs()
+        )
+        .unwrap());
+    }
 }

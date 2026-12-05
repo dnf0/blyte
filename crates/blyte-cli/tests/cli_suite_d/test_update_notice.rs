@@ -198,12 +198,13 @@ fn short_lived_review_exits_immediately_while_detached_process_refreshes_cache_a
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
         let mut buf = [0u8; 2048];
         let _ = stream.read(&mut buf);
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
         let body = r#"{"tag_name":"v99.0.0","body":"- **cli**: detached refresh\n"}"#;
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -222,6 +223,7 @@ fn short_lived_review_exits_immediately_while_detached_process_refreshes_cache_a
         .output()
         .unwrap();
     let elapsed = started.elapsed();
+    let _ = release_tx.send(());
 
     assert!(
         elapsed < std::time::Duration::from_millis(1500),

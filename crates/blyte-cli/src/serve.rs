@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cli::SurfaceArgs;
@@ -93,8 +93,42 @@ struct ProviderReauthState {
     last_error: Option<String>,
 }
 
-const INDEX_HTML: &str = include_str!("../assets/surface/index.html");
+const SURFACE_INDEX_SHELL: &str = include_str!("../assets/surface/index.html");
+const SURFACE_STYLES_CSS: &str = include_str!("../assets/surface/styles.css");
+const SURFACE_STATE_JS: &str = include_str!("../assets/surface/state.js");
+const SURFACE_CHAT_JS: &str = include_str!("../assets/surface/chat.js");
+const SURFACE_REVIEW_JS: &str = include_str!("../assets/surface/review.js");
+const SURFACE_MAP_JS: &str = include_str!("../assets/surface/map.js");
+const SURFACE_MCP_JS: &str = include_str!("../assets/surface/mcp.js");
+const SURFACE_PALETTE_JS: &str = include_str!("../assets/surface/palette.js");
+const SURFACE_BOOT_JS: &str = include_str!("../assets/surface/boot.js");
+const SURFACE_CSS_PLACEHOLDER: &str = "/*__BLYTE_SURFACE_CSS__*/";
+const SURFACE_JS_PLACEHOLDER: &str = "/*__BLYTE_SURFACE_JS__*/";
 const USAGE_HTML: &str = include_str!("../assets/usage/index.html");
+
+/// Returns the assembled surface UI HTML document, cached on first call.
+pub fn surface_page_html() -> &'static str {
+    static HTML: OnceLock<String> = OnceLock::new();
+    HTML.get_or_init(|| {
+        let js = [
+            SURFACE_STATE_JS,
+            SURFACE_CHAT_JS,
+            SURFACE_REVIEW_JS,
+            SURFACE_MAP_JS,
+            SURFACE_MCP_JS,
+            SURFACE_PALETTE_JS,
+            SURFACE_BOOT_JS,
+        ]
+        .join("\n");
+        let with_css = SURFACE_INDEX_SHELL.replacen(
+            SURFACE_CSS_PLACEHOLDER,
+            SURFACE_STYLES_CSS.trim_end_matches('\n'),
+            1,
+        );
+        with_css.replacen(SURFACE_JS_PLACEHOLDER, js.trim_end_matches('\n'), 1)
+    })
+    .as_str()
+}
 const MAX_WAIT_MS: u64 = 25_000;
 const RECONCILE_POLL_WAIT: Duration = Duration::from_millis(50);
 const TOKEN_BYTES: usize = 32;
@@ -3578,7 +3612,7 @@ fn route_inner(
         if req.method != "GET" {
             return method_not_allowed(req);
         }
-        return Response::html(INDEX_HTML.as_bytes().to_vec());
+        return Response::html(surface_page_html().as_bytes().to_vec());
     }
 
     if req.path == "/usage" {
@@ -5933,5 +5967,26 @@ mod tests {
             err_msg.contains("provider_reauth_state") && err_msg.contains("poison"),
             "unexpected HTTP error body: {body}"
         );
+    }
+
+    #[test]
+    fn surface_page_html_assembles_all_split_assets_without_placeholders() {
+        let html = surface_page_html();
+        let html_again = surface_page_html();
+        assert!(std::ptr::eq(html, html_again));
+        assert!(!html.contains(SURFACE_CSS_PLACEHOLDER));
+        assert!(!html.contains(SURFACE_JS_PLACEHOLDER));
+        assert!(html.contains("<style>"));
+        assert!(html.contains("</style>"));
+        assert!(html.contains("<script>"));
+        assert!(html.contains("</script>"));
+        assert!(html.contains("    .activity-summary {"));
+        assert!(html.contains("const WIP_CAP = 3;"));
+        assert!(html.contains("function renderTurn("));
+        assert!(html.contains("function renderQueue("));
+        assert!(html.contains("function renderRunLogDrawer("));
+        assert!(html.contains("function buildMcpServerCard("));
+        assert!(html.contains("function buildCommandPaletteItems("));
+        assert!(html.contains("async function init("));
     }
 }

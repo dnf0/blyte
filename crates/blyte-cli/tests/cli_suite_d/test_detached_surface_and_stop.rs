@@ -566,7 +566,7 @@ fn detached_surface_live_reload_reexecs_with_foreground() {
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(20));
     };
 
     let (_, h2) = http_json("GET", port, "/api/health", None, "").unwrap();

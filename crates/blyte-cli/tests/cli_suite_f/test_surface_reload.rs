@@ -430,7 +430,7 @@ mod unix_e2e {
                 Ok((status, val)) => last = format!("HTTP {status}: {val}"),
                 Err(e) => last = e,
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(20));
         }
         panic!("surface on port {port} did not return with a new boot_id (last: {last})");
     }

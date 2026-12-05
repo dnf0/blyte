@@ -1,0 +1,1346 @@
+    function stopRunLogPolling() {
+      if (runLogPollTimer !== null) {
+        clearInterval(runLogPollTimer);
+        runLogPollTimer = null;
+      }
+    }
+
+    function findRunningRunById(runId) {
+      if (!liveRuns || !Array.isArray(liveRuns.running)) return null;
+      return liveRuns.running.find(r => r.id === runId) || null;
+    }
+
+    function startRunLogPolling() {
+      stopRunLogPolling();
+      if (pollingStopped || openRunLogId === null) return;
+      runLogPollTimer = setInterval(() => {
+        if (pollingStopped || openRunLogId === null) {
+          stopRunLogPolling();
+          return;
+        }
+        if (!isPageVisible()) return;
+        pollRunLogNow();
+      }, RUN_LOG_POLL_MS);
+    }
+
+    async function pollRunLogNow() {
+      const targetId = openRunLogId;
+      if (!targetId || pollingStopped) return;
+      const reqSeq = ++runLogRequestSeq;
+      const url = "/api/runs/" + encodeURIComponent(targetId) + "/log";
+      try {
+        const res = await fetchWithRetry(url);
+        if (reqSeq !== runLogRequestSeq || openRunLogId !== targetId) return;
+        if (!res.ok) {
+          openRunLogError = await parseErrorPayload(res, url);
+          openRunLogLoading = false;
+          renderRunLogDrawer();
+          return;
+        }
+        const data = await res.json();
+        if (reqSeq !== runLogRequestSeq || openRunLogId !== targetId) return;
+        openRunLogSnapshot = data;
+        openRunLogError = "";
+        openRunLogLoading = false;
+        if (data && data.running === false) {
+          stopRunLogPolling();
+          renderRunLogDrawer();
+          fetchRuns();
+        } else {
+          renderRunLogDrawer();
+        }
+      } catch (err) {
+        if (reqSeq !== runLogRequestSeq || openRunLogId !== targetId) return;
+        openRunLogError = "Failed to fetch run log: " + (err && err.message ? err.message : String(err));
+        openRunLogLoading = false;
+        renderRunLogDrawer();
+      }
+    }
+
+    function openRunLog(runId, runKey, runGroup) {
+      if (!runId) return;
+      if (openReportKey !== null) {
+        openReportKey = null;
+        lastReportReaderKey = null;
+        reportReaderError = "";
+        const readerEl = document.getElementById("report-reader");
+        if (readerEl) readerEl.innerHTML = "";
+      }
+      stopRunLogPolling();
+      runLogRequestSeq += 1;
+      const liveMatch = findRunningRunById(runId);
+      openRunLogId = runId;
+      openRunLogKey = runKey || (liveMatch && liveMatch.key) || runId;
+      openRunLogGroup = runGroup || (liveMatch ? runningGroupName(liveMatch) : "");
+      openRunLogMeta = liveMatch ? {
+        id: liveMatch.id,
+        title: liveMatch.title || liveMatch.id,
+        started_at: liveMatch.started_at,
+        turns: liveMatch.turns,
+        gate_running: Boolean(liveMatch.gate_running),
+        last_tool: liveMatch.last_tool || null,
+        activity: liveMatch.activity || "",
+      } : {
+        id: runId,
+        title: runId,
+        started_at: null,
+        turns: 0,
+        gate_running: false,
+        last_tool: null,
+        activity: "",
+      };
+      openRunLogSnapshot = null;
+      openRunLogError = "";
+      openRunLogLoading = true;
+      renderAll(true);
+      pollRunLogNow();
+      startRunLogPolling();
+    }
+
+    function closeRunLog(shouldRender) {
+      stopRunLogPolling();
+      runLogRequestSeq += 1;
+      if (openRunLogId === null) return;
+      openRunLogId = null;
+      openRunLogKey = null;
+      openRunLogGroup = null;
+      openRunLogMeta = null;
+      openRunLogSnapshot = null;
+      openRunLogError = "";
+      openRunLogLoading = false;
+      const drawerEl = document.getElementById("run-log-drawer");
+      if (drawerEl) drawerEl.innerHTML = "";
+      if (shouldRender !== false) {
+        renderAll(true);
+      }
+    }
+
+    function openRunInReview(runKey, groupName) {
+      const targetGroup = groupName || null;
+      if (focusedGroup !== null && targetGroup && focusedGroup !== targetGroup) {
+        focusedGroup = targetGroup;
+      } else if (focusedGroup !== null && !targetGroup) {
+        focusedGroup = null;
+      }
+      if (mode !== "review") {
+        switchMode("review", targetGroup);
+      } else {
+        renderAll(true);
+        if (targetGroup) scrollQueueToGroup(targetGroup);
+      }
+      if (typeof document !== "undefined" && runKey) {
+        const queueEl = document.getElementById("queue");
+        if (queueEl && typeof queueEl.querySelector === "function") {
+          const escapedKey = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(runKey) : runKey;
+          const cardTarget = queueEl.querySelector('[data-run-key="' + escapedKey + '"]') ||
+            queueEl.querySelector('[data-toggle-details="' + escapedKey + '"]');
+          if (cardTarget && typeof cardTarget.scrollIntoView === "function") {
+            cardTarget.scrollIntoView({ behavior: "smooth", block: "center" });
+          }
+        }
+      }
+    }
+
+    function renderRunLogDrawer() {
+      const drawerEl = document.getElementById("run-log-drawer");
+      if (!drawerEl) return;
+      if (openRunLogId === null) {
+        drawerEl.hidden = true;
+        drawerEl.innerHTML = "";
+        return;
+      }
+      drawerEl.hidden = false;
+      const prevPre = typeof drawerEl.querySelector === "function"
+        ? drawerEl.querySelector(".run-log-pre")
+        : null;
+      let shouldStickToBottom = true;
+      let prevScrollTop = 0;
+      if (prevPre && typeof prevPre.scrollHeight === "number" && typeof prevPre.clientHeight === "number") {
+        prevScrollTop = typeof prevPre.scrollTop === "number" ? prevPre.scrollTop : 0;
+        const distFromBottom = prevPre.scrollHeight - prevScrollTop - prevPre.clientHeight;
+        shouldStickToBottom = distFromBottom <= 32;
+      }
+
+      const liveMatch = findRunningRunById(openRunLogId);
+      const snap = openRunLogSnapshot;
+      const meta = openRunLogMeta || {};
+      const title = (liveMatch && liveMatch.title) || meta.title || openRunLogId;
+      const isFinished = Boolean(snap && snap.running === false);
+      const gateRunning = !isFinished && Boolean(
+        (snap && snap.gate_running) || (liveMatch && liveMatch.gate_running) || meta.gate_running
+      );
+      const turns = snap && typeof snap.turns === "number"
+        ? snap.turns
+        : (liveMatch && typeof liveMatch.turns === "number" ? liveMatch.turns : (typeof meta.turns === "number" ? meta.turns : 0));
+      const elapsedText = snap && typeof snap.elapsed_secs === "number"
+        ? formatElapsedSeconds(snap.elapsed_secs)
+        : formatElapsedSince((liveMatch && liveMatch.started_at) || meta.started_at);
+      const lastTool = (snap && snap.last_tool) || (liveMatch && liveMatch.last_tool) || meta.last_tool || "";
+      const activity = (snap && snap.activity) || (liveMatch && liveMatch.activity) || meta.activity || "";
+      const groupName = openRunLogGroup || (liveMatch ? runningGroupName(liveMatch) : "");
+
+      const pillClass = isFinished
+        ? "run-log-pill run-log-pill-finished"
+        : (gateRunning ? "run-log-pill run-log-pill-gate" : "run-log-pill run-log-pill-running");
+      const pillLabel = isFinished ? "Finished" : (gateRunning ? "Gate running" : "Running");
+      const pillState = isFinished ? "finished" : (gateRunning ? "gate" : "running");
+
+      const metaParts = [];
+      metaParts.push('<span>' + (turns === 1 ? "1 turn" : String(turns) + " turns") + '</span>');
+      if (elapsedText) metaParts.push('<span>' + escapeHtml(elapsedText) + '</span>');
+      if (lastTool) metaParts.push('<span data-run-log-last-tool="1">tool: ' + escapeHtml(lastTool) + '</span>');
+      if (activity && activity !== lastTool) metaParts.push('<span>' + escapeHtml(activity) + '</span>');
+
+      const filterBtnHtml = groupName
+        ? '<button type="button" class="btn btn-ghost" data-run-log-filter-group="' + escapeHtml(groupName) + '">Filter group in Review</button>'
+        : "";
+      const finishedBannerHtml = isFinished
+        ? '<div class="run-log-finished-banner" data-run-log-finished="1">' +
+            '<span>Finished — View in Review</span>' +
+            '<button type="button" class="btn btn-primary" data-run-log-view-review="1">View in Review</button>' +
+          '</div>'
+        : "";
+      const errHtml = openRunLogError
+        ? '<div class="card-error">' + escapeHtml(openRunLogError) + '</div>'
+        : "";
+
+      let preHtml;
+      if (openRunLogLoading && !snap) {
+        preHtml = '<pre id="run-log-pre" class="run-log-pre run-log-pre-empty">Loading run log...</pre>';
+      } else if (snap && typeof snap.tail === "string" && snap.tail.length > 0) {
+        preHtml = '<pre id="run-log-pre" class="run-log-pre">' + escapeHtml(snap.tail) + '</pre>';
+      } else {
+        const emptyMsg = isFinished ? "(no log output)" : "(waiting for log output...)";
+        preHtml = '<pre id="run-log-pre" class="run-log-pre run-log-pre-empty">' + emptyMsg + '</pre>';
+      }
+
+      drawerEl.innerHTML =
+        '<div class="run-log-head">' +
+          '<div class="run-log-title-row">' +
+            '<div class="run-log-ident">' +
+              '<span class="run-id">' + escapeHtml(openRunLogId) + '</span>' +
+              '<span class="run-log-title">' + escapeHtml(title) + '</span>' +
+            '</div>' +
+            '<span class="' + pillClass + '" data-run-log-status="' + pillState + '">' + pillLabel + '</span>' +
+          '</div>' +
+          '<div class="run-log-meta nums">' + metaParts.join('<span>·</span>') + '</div>' +
+          '<div class="run-log-actions">' +
+            filterBtnHtml +
+            '<button type="button" class="btn btn-ghost" data-run-log-close="1" aria-label="Close run log">Close</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="run-log-body">' +
+          finishedBannerHtml +
+          errHtml +
+          preHtml +
+        '</div>';
+
+      const nextPre = typeof drawerEl.querySelector === "function"
+        ? drawerEl.querySelector(".run-log-pre")
+        : null;
+      if (nextPre) {
+        if (shouldStickToBottom) {
+          nextPre.scrollTop = nextPre.scrollHeight;
+        } else {
+          nextPre.scrollTop = prevScrollTop;
+        }
+      }
+    }
+
+    function formatElapsedSeconds(secRaw) {
+      if (typeof secRaw !== "number" || !Number.isFinite(secRaw) || secRaw < 0) return "";
+      const sec = Math.floor(secRaw);
+      if (sec < 60) return sec + "s";
+      const mins = Math.floor(sec / 60);
+      const remSec = sec % 60;
+      if (mins < 60) return mins + "m" + (remSec > 0 ? " " + remSec + "s" : "");
+      const hrs = Math.floor(mins / 60);
+      const remMin = mins % 60;
+      return hrs + "h" + (remMin > 0 ? " " + remMin + "m" : "");
+    }
+
+    function formatElapsedSince(startedAt) {
+      if (typeof startedAt === "number" && Number.isFinite(startedAt) && startedAt > 0) {
+        const startMs = startedAt > 1e12 ? startedAt : startedAt * 1000;
+        return formatElapsedSeconds(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+      }
+      if (typeof startedAt !== "string" || !startedAt) return "";
+      const startMs = Date.parse(startedAt);
+      if (!Number.isFinite(startMs)) return "";
+      return formatElapsedSeconds(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+    }
+
+    function renderMap(state, force) {
+      if (mapTab !== "runs") return;
+      const inProgress = Array.isArray(state && state.inProgress) ? state.inProgress : [];
+      const undecidedArrived = Array.isArray(state && state.undecidedArrived) ? state.undecidedArrived : [];
+      const counts = new Map();
+      for (const g of allGroups) {
+        counts.set(g, { running: 0, waiting: 0 });
+      }
+      for (const r of inProgress) {
+        const g = runningGroupName(r);
+        if (!counts.has(g)) counts.set(g, { running: 0, waiting: 0 });
+        counts.get(g).running += 1;
+      }
+      for (const r of undecidedArrived) {
+        const g = runGroupName(r);
+        if (!counts.has(g)) counts.set(g, { running: 0, waiting: 0 });
+        counts.get(g).waiting += 1;
+      }
+
+      const groupKeys = allGroups.slice();
+      for (const g of counts.keys()) {
+        if (!groupKeys.includes(g)) groupKeys.push(g);
+      }
+
+      const runningSig = inProgress.map(r =>
+        (r.key || r.id || "") + ":" + (r.turns || 0) + ":" + (r.gate_running ? "1" : "0") + ":" + (r.activity || "") + ":" + (r.started_at || "") + ":" + (r.title || "")
+      ).join(";");
+      const sig = Array.from(counts.entries()).map(([g, c]) => g + ":" + c.running + ":" + c.waiting).join("|") + "||" + runningSig + "||" + (focusedGroup || "");
+      if (!force && sig === lastMapSig) return;
+      lastMapSig = sig;
+
+      const mapEl = document.getElementById("map");
+      if (inProgress.length === 0 && groupKeys.length === 0) {
+        mapEl.innerHTML = '<div class="thread-empty">No active or waiting runs.</div>';
+        return;
+      }
+
+      const sections = [];
+      if (inProgress.length > 0) {
+        const itemsHtml = inProgress.map(r => {
+          const g = runningGroupName(r);
+          const runKey = r.key || (g + "/" + r.id);
+          const elapsed = formatElapsedSince(r.started_at);
+          const turnsLabel = typeof r.turns === "number" && Number.isFinite(r.turns)
+            ? (r.turns === 1 ? "1 turn" : String(r.turns) + " turns")
+            : "";
+          const stateLabel = r.gate_running ? "gate running" : (r.state || "running");
+          const metaParts = [];
+          metaParts.push('<span class="map-stat-running">' + escapeHtml(stateLabel) + '</span>');
+          if (turnsLabel) metaParts.push('<span>' + escapeHtml(turnsLabel) + '</span>');
+          if (elapsed) metaParts.push('<span>' + escapeHtml(elapsed) + '</span>');
+          const summaryText = r.activity || r.last_tool || r.summary || "";
+          const titleText = r.title || r.id;
+          return '<button type="button" class="map-running-item" data-map-running-key="' + escapeHtml(runKey) + '" data-map-run-id="' + escapeHtml(r.id) + '" data-map-group="' + escapeHtml(g) + '">' +
+            '<div class="map-running-top">' +
+              '<span class="map-running-title-wrap">' +
+                '<span class="run-id">' + escapeHtml(r.id) + '</span>' +
+                '<span class="map-running-title" title="' + escapeHtml(titleText) + '">' + escapeHtml(titleText) + '</span>' +
+              '</span>' +
+            '</div>' +
+            '<div class="map-running-meta nums">' + metaParts.join('<span>·</span>') + '</div>' +
+            (summaryText ? '<div class="map-running-activity" title="' + escapeHtml(summaryText) + '">' + escapeHtml(summaryText) + '</div>' : '') +
+          '</button>';
+        }).join("");
+        sections.push(
+          '<section class="map-running-section" aria-label="Running">' +
+            '<div class="map-running-head"><span>Running</span><span class="nums">' + inProgress.length + '</span></div>' +
+            itemsHtml +
+          '</section>'
+        );
+      }
+
+      if (groupKeys.length > 0) {
+        const groupsHeading = inProgress.length > 0 ? '<div class="map-groups-head">Groups</div>' : '';
+        const groupsHtml = groupKeys.map(g => {
+          const c = counts.get(g) || { running: 0, waiting: 0 };
+          const isFocused = focusedGroup === g;
+          return '<button type="button" class="map-box' + (isFocused ? " focused" : "") + '" data-map-group="' + escapeHtml(g) + '" aria-pressed="' + (isFocused ? "true" : "false") + '">' +
+            '<span class="map-box-name">' + escapeHtml(g) + '</span>' +
+            '<span class="map-box-stats nums">' +
+              '<span class="' + (c.running > 0 ? "map-stat-running" : "") + '">' + c.running + ' in progress</span>' +
+              '<span class="' + (c.waiting > 0 ? "map-stat-waiting" : "") + '">' + c.waiting + ' waiting</span>' +
+            '</span>' +
+          '</button>';
+        }).join("");
+        sections.push(groupsHeading + groupsHtml);
+      }
+
+      mapEl.innerHTML = sections.join("");
+    }
+
+    function unitShortName(id) {
+      if (id.includes("::")) {
+        const parts = id.split("::");
+        return parts[parts.length - 1];
+      }
+      if (id.includes(".")) {
+        const parts = id.split(".");
+        return parts[parts.length - 1];
+      }
+      return id;
+    }
+
+    function computeDependencyColumns(ids, edges) {
+      const sortedIds = Array.from(ids).sort();
+      const idSet = new Set(sortedIds);
+      const deps = new Map();
+      for (const id of sortedIds) {
+        deps.set(id, []);
+      }
+      for (const e of edges) {
+        if (e.from !== e.to && idSet.has(e.from) && idSet.has(e.to)) {
+          deps.get(e.from).push(e.to);
+        }
+      }
+      for (const list of deps.values()) {
+        list.sort();
+      }
+      const visiting = new Set();
+      const depth = new Map();
+
+      function visit(id) {
+        if (depth.has(id)) return depth.get(id);
+        visiting.add(id);
+        let maxDep = -1;
+        for (const dep of deps.get(id)) {
+          if (visiting.has(dep)) continue;
+          const d = visit(dep);
+          if (d > maxDep) maxDep = d;
+        }
+        visiting.delete(id);
+        const col = maxDep + 1;
+        depth.set(id, col);
+        return col;
+      }
+
+      for (const id of sortedIds) {
+        visit(id);
+      }
+
+      const cols = [];
+      for (const id of sortedIds) {
+        const c = depth.get(id) || 0;
+        while (cols.length <= c) cols.push([]);
+        cols[c].push(id);
+      }
+      return cols;
+    }
+
+    function addToSetMap(map, key, val) {
+      if (!map.has(key)) map.set(key, new Set());
+      map.get(key).add(val);
+    }
+
+    function computeOverlay(mapData, state) {
+      const repoWaiting = state.undecidedArrived;
+
+      const fileToUnit = new Map();
+      for (const u of mapData.units) {
+        fileToUnit.set(u.file, u);
+      }
+      const groupPrefixes = mapData.groups.map(g => ({
+        group: g,
+        prefix: g.path === "." ? "." : g.path.replace(/\/+$/, "")
+      }));
+
+      function placeFile(filePath) {
+        if (fileToUnit.has(filePath)) {
+          return { type: "unit", unit: fileToUnit.get(filePath) };
+        }
+        let best = null;
+        let bestLen = -1;
+        for (const gp of groupPrefixes) {
+          if (gp.prefix === ".") {
+            if (bestLen < 0) {
+              best = gp.group;
+              bestLen = 0;
+            }
+          } else if (filePath === gp.prefix || filePath.startsWith(gp.prefix + "/")) {
+            if (gp.prefix.length > bestLen) {
+              best = gp.group;
+              bestLen = gp.prefix.length;
+            }
+          }
+        }
+        if (best) return { type: "group", group: best };
+        return { type: "outside" };
+      }
+
+      const unitRunning = new Map();
+      const unitWaiting = new Map();
+      const groupRunning = new Map();
+      const groupWaiting = new Map();
+      const outsideFiles = new Set();
+
+      for (const r of repoWaiting) {
+        for (const f of r.changed_files) {
+          const loc = placeFile(f);
+          if (loc.type === "unit") {
+            addToSetMap(unitWaiting, loc.unit.id, r.key);
+            addToSetMap(groupWaiting, loc.unit.group, r.key);
+          } else if (loc.type === "group") {
+            addToSetMap(groupWaiting, loc.group.id, r.key);
+          } else {
+            outsideFiles.add(f);
+          }
+        }
+      }
+
+      const sig = repoWaiting.map(r => r.key).join(",");
+      return {
+        unitRunning,
+        unitWaiting,
+        groupRunning,
+        groupWaiting,
+        outsideCount: outsideFiles.size,
+        sig
+      };
+    }
+
+    function ensureMapLoaded() {
+      if (mapState !== null) return;
+      mapState = { status: "loading" };
+      renderAll(true);
+      (async () => {
+        const response = await fetchWithRetry("/api/map");
+        if (!response.ok) {
+          const errMsg = await parseErrorPayload(response, "/api/map");
+          mapState = { status: "error", error: errMsg };
+          renderAll(true);
+          return;
+        }
+        let data;
+        try {
+          data = await response.json();
+        } catch (err) {
+          mapState = {
+            status: "error",
+            error: "/api/map returned invalid JSON: " + (err && err.message ? err.message : String(err))
+          };
+          renderAll(true);
+          return;
+        }
+        if (!isPlainObject(data) || !Array.isArray(data.groups) || !Array.isArray(data.units) ||
+            !Array.isArray(data.edges) || !Array.isArray(data.structures) ||
+            !Array.isArray(data.unparsed) || !Array.isArray(data.unresolved)) {
+          mapState = { status: "error", error: "/api/map response missing required fields" };
+        } else {
+          mapState = { status: "ok", data };
+        }
+        renderAll(true);
+      })();
+    }
+
+    function renderMapChrome() {
+      const readerOpen = openReportKey !== null;
+      const drawerOpen = openRunLogId !== null;
+      const overlayOpen = readerOpen || drawerOpen;
+      const paneHead = document.querySelector(".map-pane-head");
+      const tabsEl = document.getElementById("map-tabs");
+      const controlsEl = document.querySelector(".map-controls");
+      const metaBar = document.getElementById("map-meta-bar");
+      const detailEl = document.getElementById("map-detail");
+      const readerEl = document.getElementById("report-reader");
+      const drawerEl = document.getElementById("run-log-drawer");
+
+      tabsEl.querySelectorAll("[data-map-tab]").forEach(btn => {
+        const isActive = btn.dataset.mapTab === mapTab;
+        btn.classList.toggle("active", isActive);
+        btn.setAttribute("aria-selected", isActive ? "true" : "false");
+      });
+
+      if (paneHead) paneHead.hidden = overlayOpen;
+      tabsEl.hidden = overlayOpen;
+      if (controlsEl) controlsEl.hidden = overlayOpen;
+      readerEl.hidden = !readerOpen;
+      if (drawerEl) drawerEl.hidden = !drawerOpen;
+
+      if (overlayOpen) {
+        document.getElementById("map").hidden = true;
+        const stripEl = document.getElementById("active-requests-strip");
+        if (stripEl) stripEl.hidden = true;
+        document.getElementById("map-system").hidden = true;
+        document.getElementById("map-data").hidden = true;
+        metaBar.hidden = true;
+        detailEl.hidden = true;
+      } else {
+        document.getElementById("map").hidden = mapTab !== "runs";
+        document.getElementById("map-system").hidden = mapTab !== "system";
+        document.getElementById("map-data").hidden = mapTab !== "data";
+      }
+
+      const wideBtn = document.getElementById("map-wide");
+      wideBtn.classList.toggle("active", mapWide);
+      wideBtn.setAttribute("aria-pressed", mapWide ? "true" : "false");
+      wideBtn.textContent = mapWide ? "Narrow" : "Wide";
+      const ws = document.querySelector(".workspace");
+      if (ws) ws.classList.toggle("map-wide", overlayOpen || mapWide);
+    }
+
+    function renderMapMeta(mapData, overlay, force) {
+      const barEl = document.getElementById("map-meta-bar");
+      const outsideEl = document.getElementById("map-outside");
+      const notesEl = document.getElementById("map-notes");
+
+      if (mapTab === "runs" || !mapData) {
+        barEl.hidden = true;
+        outsideEl.hidden = true;
+        notesEl.hidden = true;
+        lastMetaSig = "";
+        return;
+      }
+
+      const unparsedCount = mapData.unparsed.length;
+      const unresolvedCount = mapData.unresolved.length;
+      const sig = [overlay.outsideCount, unparsedCount, unresolvedCount, mapNotesOpen ? "1" : "0"].join("|");
+      if (!force && sig === lastMetaSig) return;
+      lastMetaSig = sig;
+
+      if (overlay.outsideCount > 0) {
+        outsideEl.hidden = false;
+        outsideEl.textContent = overlay.outsideCount + " files outside the code";
+      } else {
+        outsideEl.hidden = true;
+        outsideEl.textContent = "";
+      }
+
+      if (unparsedCount > 0 || unresolvedCount > 0) {
+        notesEl.hidden = false;
+        const parts = [];
+        if (unparsedCount > 0) parts.push(unparsedCount + " files not parsed");
+        if (unresolvedCount > 0) parts.push(unresolvedCount + " references not resolved");
+        let listHtml = "";
+        if (mapNotesOpen) {
+          let sections = "";
+          if (unparsedCount > 0) {
+            sections += '<div><div class="map-notes-section-title">files not parsed</div><ul class="map-notes-items">' +
+              mapData.unparsed.map(u =>
+                '<li><span>' + escapeHtml(u.file) + '</span> <span class="map-notes-reason">— ' + escapeHtml(u.reason) + '</span></li>'
+              ).join("") + '</ul></div>';
+          }
+          if (unresolvedCount > 0) {
+            sections += '<div><div class="map-notes-section-title">references not resolved</div><ul class="map-notes-items">' +
+              mapData.unresolved.map(u =>
+                '<li><span>' + escapeHtml(u.file) + ':' + escapeHtml(u.line) + '</span> <span class="map-notes-reason">— ' + escapeHtml(u.reference) + '</span></li>'
+              ).join("") + '</ul></div>';
+          }
+          listHtml = '<div class="map-notes-list">' + sections + '</div>';
+        }
+        notesEl.innerHTML =
+          '<button type="button" class="map-notes-toggle nums" data-toggle-notes="1" aria-expanded="' + (mapNotesOpen ? "true" : "false") + '">' +
+            escapeHtml(parts.join(" · ")) +
+          '</button>' + listHtml;
+      } else {
+        notesEl.hidden = true;
+        notesEl.innerHTML = "";
+      }
+
+      barEl.hidden = outsideEl.hidden && notesEl.hidden;
+    }
+
+    function normalizeMapFilePath(p) {
+      if (typeof p !== "string") return "";
+      let s = p.trim();
+      while (s.startsWith("./")) s = s.slice(2);
+      if (s.startsWith("a/") || s.startsWith("b/")) s = s.slice(2);
+      return s;
+    }
+
+    function findRunsTouchingFile(filePath) {
+      const target = normalizeMapFilePath(filePath);
+      if (!target) return [];
+      const state = computeState();
+      const matches = [];
+      const seenKeys = new Set();
+      const inProgress = Array.isArray(state && state.inProgress) ? state.inProgress : [];
+      for (const r of inProgress) {
+        const files = Array.isArray(r.changed_files) ? r.changed_files : [];
+        if (files.some(f => normalizeMapFilePath(f) === target)) {
+          const key = r.key || r.id;
+          if (!seenKeys.has(key)) {
+            seenKeys.add(key);
+            matches.push({
+              run: r,
+              isRunning: true,
+              status: r.gate_running ? "gate running" : "running",
+              group: runningGroupName(r),
+            });
+          }
+        }
+      }
+      const waiting = Array.isArray(state && state.undecidedArrived) ? state.undecidedArrived : [];
+      for (const r of waiting) {
+        const files = Array.isArray(r.changed_files) ? r.changed_files : [];
+        if (files.some(f => normalizeMapFilePath(f) === target)) {
+          const key = r.key || r.id;
+          if (!seenKeys.has(key)) {
+            seenKeys.add(key);
+            matches.push({
+              run: r,
+              isRunning: false,
+              status: isHeld(r) ? "held" : "waiting",
+              group: runGroupName(r),
+            });
+          }
+        }
+      }
+      return matches;
+    }
+
+    function extractFileDiffFromUnifiedDiff(diffText, targetFile) {
+      if (typeof diffText !== "string" || !diffText.trim()) return "";
+      const normTarget = normalizeMapFilePath(targetFile);
+      if (!normTarget) return diffText;
+      const lines = diffText.split(/\r?\n/);
+      const sections = [];
+      let current = [];
+      for (const line of lines) {
+        if (line.startsWith("diff --git ")) {
+          if (current.length > 0) sections.push(current);
+          current = [line];
+        } else {
+          current.push(line);
+        }
+      }
+      if (current.length > 0) sections.push(current);
+
+      const matched = [];
+      for (const sec of sections) {
+        const head = sec[0] || "";
+        let secMatches = false;
+        if (head.startsWith("diff --git ")) {
+          const parts = head.slice("diff --git ".length).split(" ");
+          for (const part of parts) {
+            if (normalizeMapFilePath(part) === normTarget) {
+              secMatches = true;
+              break;
+            }
+          }
+        }
+        if (!secMatches) {
+          for (const l of sec.slice(0, 6)) {
+            if (l.startsWith("--- ") || l.startsWith("+++ ")) {
+              const p = l.slice(4).trim().split("\t")[0];
+              if (normalizeMapFilePath(p) === normTarget) {
+                secMatches = true;
+                break;
+              }
+            }
+          }
+        }
+        if (secMatches) {
+          matched.push(sec.join("\n"));
+        }
+      }
+      if (matched.length > 0) {
+        return matched.join("\n");
+      }
+      return diffText;
+    }
+
+    function renderUnifiedDiffLinesHtml(diffText) {
+      if (typeof diffText !== "string" || !diffText.length) {
+        return '<div class="map-detail-empty">(empty diff for this file)</div>';
+      }
+      const lines = diffText.split(/\r?\n/);
+      const html = lines.map(line => {
+        let cls = "map-diff-line";
+        if (line.startsWith("+++ ") || line.startsWith("--- ") || line.startsWith("diff --git ") || line.startsWith("index ")) {
+          cls += " map-diff-meta";
+        } else if (line.startsWith("@@")) {
+          cls += " map-diff-hunk";
+        } else if (line.startsWith("+")) {
+          cls += " map-diff-add";
+        } else if (line.startsWith("-")) {
+          cls += " map-diff-del";
+        }
+        return '<span class="' + cls + '">' + escapeHtml(line) + '</span>';
+      }).join("");
+      return '<pre class="map-diff-pre">' + html + '</pre>';
+    }
+
+    function renderMapDetailChangesHtml(filePath) {
+      const matches = findRunsTouchingFile(filePath);
+      if (matches.length === 0) return "";
+      const itemsHtml = matches.map(m => {
+        const r = m.run;
+        const runKey = r.key || r.id;
+        const diffToggleKey = runKey + "::" + normalizeMapFilePath(filePath);
+        const diffOpen = openMapDetailDiffs.has(diffToggleKey);
+        const diffstat = extractRunDiffstat(r);
+        let diffstatHtml = "";
+        if (diffstat) {
+          if (typeof diffstat.raw === "string") {
+            diffstatHtml = '<span class="run-meta-diffstat nums">' + escapeHtml(diffstat.raw) + '</span>';
+          } else {
+            diffstatHtml =
+              '<span class="run-meta-diffstat nums">' +
+                '<span class="diffstat-ins">+' + escapeHtml(String(diffstat.insertions)) + '</span> ' +
+                '<span class="diffstat-del">-' + escapeHtml(String(diffstat.deletions)) + '</span>' +
+              '</span>';
+          }
+        }
+        let inlineDiffHtml = "";
+        if (diffOpen) {
+          const diffState = runDiffs.get(runKey);
+          if (!diffState || diffState.loading) {
+            inlineDiffHtml = '<div class="map-change-diff"><div class="map-detail-empty">Loading diff...</div></div>';
+          } else if (diffState.error) {
+            inlineDiffHtml = '<div class="map-change-diff"><div class="card-error">' + escapeHtml(diffState.error) + '</div></div>';
+          } else if (typeof diffState.text === "string") {
+            const fileDiff = extractFileDiffFromUnifiedDiff(diffState.text, filePath);
+            inlineDiffHtml = '<div class="map-change-diff">' + renderUnifiedDiffLinesHtml(fileDiff) + '</div>';
+          }
+        }
+        const viewDiffBtnHtml = !m.isRunning
+          ? '<button type="button" class="btn btn-ghost" data-map-change-diff-run-key="' + escapeHtml(runKey) + '" data-map-change-diff-run-id="' + escapeHtml(r.id) + '" data-map-change-diff-file="' + escapeHtml(filePath) + '" aria-expanded="' + (diffOpen ? "true" : "false") + '">' + (diffOpen ? "Hide diff" : "View diff") + '</button>'
+          : '<button type="button" class="btn btn-ghost" data-map-change-open-log-id="' + escapeHtml(r.id) + '" data-map-change-open-log-key="' + escapeHtml(runKey) + '" data-map-change-open-log-group="' + escapeHtml(m.group) + '">View live log</button>';
+        const openReviewBtnHtml = '<button type="button" class="btn btn-ghost" data-map-change-open-review-key="' + escapeHtml(runKey) + '" data-map-change-open-review-group="' + escapeHtml(m.group) + '">Open in Review</button>';
+        return '<div class="map-change-item" data-map-change-run="' + escapeHtml(r.id) + '">' +
+          '<div class="map-change-head">' +
+            '<div class="map-change-ident">' +
+              '<span class="run-id">' + escapeHtml(r.id) + '</span>' +
+              '<span class="map-change-title">' + escapeHtml(r.title || r.id) + '</span>' +
+              '<span class="map-change-status' + (m.isRunning ? " is-running" : "") + '">' + escapeHtml(m.status) + '</span>' +
+              diffstatHtml +
+            '</div>' +
+            '<div class="map-change-actions">' +
+              viewDiffBtnHtml +
+              openReviewBtnHtml +
+            '</div>' +
+          '</div>' +
+          inlineDiffHtml +
+        '</div>';
+      }).join("");
+      return '<div class="map-detail-section map-detail-changes" data-map-changes-section="1">' +
+        '<div class="details-label">CHANGES (' + matches.length + ')</div>' +
+        itemsHtml +
+      '</div>';
+    }
+
+    function renderMapDetail(mapData) {
+      const detailEl = document.getElementById("map-detail");
+      if (mapTab === "runs" || !mapData) {
+        detailEl.hidden = true;
+        detailEl.innerHTML = "";
+        return;
+      }
+
+      if (mapTab === "system") {
+        const activeUnit = selectedMapUnit;
+        if (!activeUnit) {
+          detailEl.hidden = true;
+          detailEl.innerHTML = "";
+          return;
+        }
+        const unit = mapData.units.find(u => u.id === activeUnit);
+        if (!unit) {
+          detailEl.hidden = true;
+          detailEl.innerHTML = "";
+          return;
+        }
+        const dependsOn = mapData.edges
+          .filter(e => e.level === "unit" && e.from === activeUnit)
+          .map(e => e.to);
+        const dependedBy = mapData.edges
+          .filter(e => e.level === "unit" && e.to === activeUnit)
+          .map(e => e.from);
+        const definedStructs = mapData.structures.filter(s => s.unit === activeUnit);
+
+        const changesHtml = renderMapDetailChangesHtml(unit.file);
+        const depsHtml = dependsOn.length > 0
+          ? '<ul class="map-detail-list">' + dependsOn.map(id => '<li>' + escapeHtml(id) + '</li>').join("") + '</ul>'
+          : '<div class="map-detail-empty">None</div>';
+        const revDepsHtml = dependedBy.length > 0
+          ? '<ul class="map-detail-list">' + dependedBy.map(id => '<li>' + escapeHtml(id) + '</li>').join("") + '</ul>'
+          : '<div class="map-detail-empty">None</div>';
+        const structsHtml = definedStructs.length > 0
+          ? '<ul class="map-detail-list">' + definedStructs.map(s =>
+              '<li>' + escapeHtml(s.name) + ' <span class="map-detail-type">(' + escapeHtml(s.kind) + ')</span></li>'
+            ).join("") + '</ul>'
+          : '<div class="map-detail-empty">None</div>';
+
+        detailEl.hidden = false;
+        detailEl.innerHTML =
+          '<div class="map-detail-head">' +
+            '<div>' +
+              '<div class="map-detail-id">' + escapeHtml(unit.id) + '</div>' +
+              '<div class="map-detail-file">' + escapeHtml(unit.file) + '</div>' +
+            '</div>' +
+            '<button type="button" class="btn btn-ghost" data-close-detail="1" aria-label="Close detail">×</button>' +
+          '</div>' +
+          changesHtml +
+          '<div class="map-detail-section"><div class="details-label">depends on (' + dependsOn.length + ')</div>' + depsHtml + '</div>' +
+          '<div class="map-detail-section"><div class="details-label">depended on by (' + dependedBy.length + ')</div>' + revDepsHtml + '</div>' +
+          '<div class="map-detail-section"><div class="details-label">structures (' + definedStructs.length + ')</div>' + structsHtml + '</div>';
+        return;
+      }
+
+      if (mapTab === "data") {
+        if (!selectedMapStructure) {
+          detailEl.hidden = true;
+          detailEl.innerHTML = "";
+          return;
+        }
+        const s = mapData.structures.find(x => x.id === selectedMapStructure);
+        if (!s) {
+          detailEl.hidden = true;
+          detailEl.innerHTML = "";
+          return;
+        }
+        const changesHtml = renderMapDetailChangesHtml(s.file);
+        const fieldsHtml = s.fields.length > 0
+          ? '<ul class="map-detail-list">' + s.fields.map(f =>
+              '<li>' + escapeHtml(f.name) + (f.type ? ': <span class="map-detail-type">' + escapeHtml(f.type) + '</span>' : "") + '</li>'
+            ).join("") + '</ul>'
+          : '<div class="map-detail-empty">None</div>';
+        const refsHtml = s.referenced_by.length > 0
+          ? '<ul class="map-detail-list">' + s.referenced_by.map(u => '<li>' + escapeHtml(u) + '</li>').join("") + '</ul>'
+          : '<div class="map-detail-empty">None</div>';
+
+        detailEl.hidden = false;
+        detailEl.innerHTML =
+          '<div class="map-detail-head">' +
+            '<div>' +
+              '<div class="map-detail-id">' + escapeHtml(s.id) + '</div>' +
+              '<div class="map-detail-file">' + escapeHtml(s.file + ":" + s.line) + ' · ' + escapeHtml(s.kind) + '</div>' +
+            '</div>' +
+            '<button type="button" class="btn btn-ghost" data-close-detail="1" aria-label="Close detail">×</button>' +
+          '</div>' +
+          changesHtml +
+          '<div class="map-detail-section"><div class="details-label">fields (' + s.fields.length + ')</div>' + fieldsHtml + '</div>' +
+          '<div class="map-detail-section"><div class="details-label">referenced_by (' + s.referenced_by.length + ')</div>' + refsHtml + '</div>';
+      }
+    }
+
+    function applySystemHighlight() {
+      const entry = mapState;
+      const mapData = entry && entry.status === "ok" ? entry.data : null;
+      const sysEl = document.getElementById("map-system");
+      const activeUnit = selectedMapUnit;
+
+      const connectedNodes = new Set();
+      if (activeUnit) {
+        connectedNodes.add("unit:" + activeUnit);
+      }
+
+      const paths = sysEl.querySelectorAll(".sys-edge");
+      paths.forEach(p => {
+        const idx = Number(p.dataset.edgeIdx);
+        const edgeMeta = renderedSysEdges[idx];
+        if (!activeUnit || !edgeMeta) {
+          p.classList.remove("edge-strong", "edge-dim");
+          p.setAttribute("marker-end", "url(#sys-arrow-faint)");
+          return;
+        }
+        if (edgeMeta.units.has(activeUnit)) {
+          p.classList.add("edge-strong");
+          p.classList.remove("edge-dim");
+          p.setAttribute("marker-end", "url(#sys-arrow-strong)");
+          connectedNodes.add(edgeMeta.fromNode);
+          connectedNodes.add(edgeMeta.toNode);
+        } else {
+          p.classList.add("edge-dim");
+          p.classList.remove("edge-strong");
+          p.setAttribute("marker-end", "url(#sys-arrow-faint)");
+        }
+      });
+
+      const nodeEls = sysEl.querySelectorAll("[data-node-id]");
+      nodeEls.forEach(el => {
+        const nid = el.dataset.nodeId;
+        if (!activeUnit) {
+          el.classList.remove("node-active", "node-related", "node-dim");
+          return;
+        }
+        el.classList.toggle("node-active", nid === "unit:" + activeUnit);
+        el.classList.toggle("node-related", nid !== "unit:" + activeUnit && connectedNodes.has(nid));
+        el.classList.toggle("node-dim", !connectedNodes.has(nid));
+      });
+
+      renderMapDetail(mapData);
+    }
+
+    function buildEdgePath(a, b) {
+      const ax = a.x + a.w / 2;
+      const ay = a.y + a.h / 2;
+      const bx = b.x + b.w / 2;
+      const by = b.y + b.h / 2;
+      const dx = bx - ax;
+      const dy = by - ay;
+
+      if (Math.abs(dx) >= Math.abs(dy)) {
+        const x1 = dx < 0 ? a.x : a.x + a.w;
+        const y1 = ay;
+        const x2 = dx < 0 ? b.x + b.w : b.x;
+        const y2 = by;
+        const span = Math.max(24, Math.abs(x2 - x1) * 0.45);
+        const cx1 = dx < 0 ? x1 - span : x1 + span;
+        const cx2 = dx < 0 ? x2 + span : x2 - span;
+        return "M " + x1.toFixed(1) + " " + y1.toFixed(1) +
+          " C " + cx1.toFixed(1) + " " + y1.toFixed(1) + ", " +
+          cx2.toFixed(1) + " " + y2.toFixed(1) + ", " +
+          x2.toFixed(1) + " " + y2.toFixed(1);
+      }
+
+      if (Math.abs(dx) < 20) {
+        const x1 = a.x + a.w;
+        const y1 = ay;
+        const x2 = b.x + b.w;
+        const y2 = by;
+        const bow = Math.min(34, 14 + Math.abs(dy) * 0.08);
+        const cx = Math.max(x1, x2) + bow;
+        return "M " + x1.toFixed(1) + " " + y1.toFixed(1) +
+          " C " + cx.toFixed(1) + " " + y1.toFixed(1) + ", " +
+          cx.toFixed(1) + " " + y2.toFixed(1) + ", " +
+          x2.toFixed(1) + " " + y2.toFixed(1);
+      }
+
+      const x1 = ax;
+      const y1 = dy < 0 ? a.y : a.y + a.h;
+      const x2 = bx;
+      const y2 = dy < 0 ? b.y + b.h : b.y;
+      const span = Math.max(20, Math.abs(y2 - y1) * 0.45);
+      const cy1 = dy < 0 ? y1 - span : y1 + span;
+      const cy2 = dy < 0 ? y2 + span : y2 - span;
+      return "M " + x1.toFixed(1) + " " + y1.toFixed(1) +
+        " C " + x1.toFixed(1) + " " + cy1.toFixed(1) + ", " +
+        x2.toFixed(1) + " " + cy2.toFixed(1) + ", " +
+        x2.toFixed(1) + " " + y2.toFixed(1);
+    }
+
+    function drawSystemEdges(mapData) {
+      const sysEl = document.getElementById("map-system");
+      const canvas = sysEl.querySelector(".sys-canvas");
+      const svg = sysEl.querySelector(".sys-svg");
+      if (!canvas || !svg || !mapData) return;
+
+      const canvasRect = canvas.getBoundingClientRect();
+      const width = Math.max(1, canvas.scrollWidth);
+      const height = Math.max(1, canvas.scrollHeight);
+      svg.setAttribute("width", String(width));
+      svg.setAttribute("height", String(height));
+      svg.setAttribute("viewBox", "0 0 " + width + " " + height);
+
+      const rects = new Map();
+      canvas.querySelectorAll("[data-node-id]").forEach(el => {
+        const r = el.getBoundingClientRect();
+        rects.set(el.dataset.nodeId, {
+          x: r.left - canvasRect.left,
+          y: r.top - canvasRect.top,
+          w: r.width,
+          h: r.height
+        });
+      });
+
+      const edgeMap = new Map();
+      function addEdge(fromNode, toNode, unitIds) {
+        if (!rects.has(fromNode) || !rects.has(toNode) || fromNode === toNode) return;
+        const key = fromNode + "->" + toNode;
+        if (!edgeMap.has(key)) {
+          edgeMap.set(key, { fromNode, toNode, units: new Set() });
+        }
+        const item = edgeMap.get(key);
+        for (const u of unitIds) {
+          item.units.add(u);
+        }
+      }
+
+      if (openMapGroup === null) {
+        for (const e of mapData.edges) {
+          if (e.level === "group") {
+            addEdge("group:" + e.from, "group:" + e.to, []);
+          }
+        }
+      } else {
+        const unitToGroup = new Map();
+        for (const u of mapData.units) {
+          unitToGroup.set(u.id, u.group);
+        }
+        for (const e of mapData.edges) {
+          if (e.level === "group" && e.from !== openMapGroup && e.to !== openMapGroup) {
+            addEdge("group:" + e.from, "group:" + e.to, []);
+          } else if (e.level === "unit") {
+            const fg = unitToGroup.get(e.from);
+            const tg = unitToGroup.get(e.to);
+            if (fg === openMapGroup && tg === openMapGroup) {
+              addEdge("unit:" + e.from, "unit:" + e.to, [e.from, e.to]);
+            } else if (fg === openMapGroup && tg && tg !== openMapGroup) {
+              addEdge("unit:" + e.from, "group:" + tg, [e.from]);
+            } else if (tg === openMapGroup && fg && fg !== openMapGroup) {
+              addEdge("group:" + fg, "unit:" + e.to, [e.to]);
+            }
+          }
+        }
+      }
+
+      renderedSysEdges = Array.from(edgeMap.values());
+      const defs =
+        '<defs>' +
+          '<marker id="sys-arrow-faint" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">' +
+            '<path d="M 0 1 L 7 4 L 0 7 z" class="sys-arrow-faint"></path>' +
+          '</marker>' +
+          '<marker id="sys-arrow-strong" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">' +
+            '<path d="M 0 1 L 7 4 L 0 7 z" class="sys-arrow-strong"></path>' +
+          '</marker>' +
+        '</defs>';
+
+      const pathsHtml = renderedSysEdges.map((edge, idx) => {
+        const d = buildEdgePath(rects.get(edge.fromNode), rects.get(edge.toNode));
+        return '<path class="sys-edge" data-edge-idx="' + idx + '" d="' + d + '" marker-end="url(#sys-arrow-faint)"></path>';
+      }).join("");
+
+      svg.innerHTML = defs + pathsHtml;
+      applySystemHighlight();
+    }
+
+    function renderSystemTab(state, force) {
+      if (mapTab !== "system") return;
+      const sysEl = document.getElementById("map-system");
+
+      const entry = mapState;
+      if (!entry) {
+        ensureMapLoaded();
+        return;
+      }
+      if (entry.status === "loading") {
+        renderMapMeta(null, null, force);
+        renderMapDetail(null);
+        sysEl.innerHTML = '<div class="map-loading">reading the code</div>';
+        lastSystemSig = "loading";
+        return;
+      }
+      if (entry.status === "error") {
+        renderMapMeta(null, null, force);
+        renderMapDetail(null);
+        sysEl.innerHTML = '<div class="map-error">' + escapeHtml(entry.error) + '</div>';
+        lastSystemSig = "error:" + entry.error;
+        return;
+      }
+
+      const mapData = entry.data;
+      const overlay = computeOverlay(mapData, state);
+      renderMapMeta(mapData, overlay, force);
+      renderMapDetail(mapData);
+
+      const sig = [openMapGroup || "", focusedGroup || "", overlay.sig].join("||");
+      if (!force && sig === lastSystemSig) {
+        return;
+      }
+      lastSystemSig = sig;
+
+      if (mapData.groups.length === 0) {
+        sysEl.innerHTML = '<div class="map-loading">No groups found.</div>';
+        return;
+      }
+
+      const unitsByGroup = new Map();
+      for (const g of mapData.groups) {
+        unitsByGroup.set(g.id, []);
+      }
+      for (const u of mapData.units) {
+        if (!unitsByGroup.has(u.group)) unitsByGroup.set(u.group, []);
+        unitsByGroup.get(u.group).push(u);
+      }
+
+      const groupById = new Map();
+      for (const g of mapData.groups) {
+        groupById.set(g.id, g);
+      }
+      const groupEdges = mapData.edges.filter(e => e.level === "group");
+      const groupCols = computeDependencyColumns(mapData.groups.map(g => g.id), groupEdges);
+      const unitById = new Map();
+      for (const u of mapData.units) {
+        unitById.set(u.id, u);
+      }
+
+      function renderGroupHtml(g) {
+        const gUnits = unitsByGroup.get(g.id) || [];
+        const isOpen = openMapGroup === g.id;
+        const isFocused = focusedGroup !== null && focusedGroup === g.path && allGroups.includes(g.path);
+        const gRun = (overlay.groupRunning.get(g.id) || { size: 0 }).size;
+        const gWait = (overlay.groupWaiting.get(g.id) || { size: 0 }).size;
+
+        const classes = ["sys-group", isOpen ? "open" : "collapsed"];
+        if (isFocused) classes.push("focused");
+        if (gRun > 0) classes.push("has-running");
+        if (gWait > 0) classes.push("has-waiting");
+
+        const statsParts = [
+          '<span>' + gUnits.length + (gUnits.length === 1 ? " unit" : " units") + '</span>'
+        ];
+        if (gRun > 0) {
+          statsParts.push('<span class="map-stat-running">' + gRun + ' in progress</span>');
+        }
+        if (gWait > 0) {
+          statsParts.push('<span class="map-stat-waiting">' + gWait + ' waiting</span>');
+        }
+
+        let bodyHtml = "";
+        if (isOpen) {
+          if (gUnits.length === 0) {
+            bodyHtml = '<div class="sys-empty-units">No units in this group.</div>';
+          } else {
+            const groupUnitIds = gUnits.map(u => u.id);
+            const groupUnitSet = new Set(groupUnitIds);
+            const internalEdges = mapData.edges.filter(
+              e => e.level === "unit" && groupUnitSet.has(e.from) && groupUnitSet.has(e.to)
+            );
+            const unitCols = computeDependencyColumns(groupUnitIds, internalEdges);
+            bodyHtml = '<div class="sys-units-cols">' + unitCols.map(col =>
+              '<div class="sys-unit-col">' + col.map(uid => {
+                const u = unitById.get(uid);
+                const uRun = (overlay.unitRunning.get(uid) || { size: 0 }).size;
+                const uWait = (overlay.unitWaiting.get(uid) || { size: 0 }).size;
+                const uClasses = ["sys-unit"];
+                if (uRun > 0) uClasses.push("has-running");
+                if (uWait > 0) uClasses.push("has-waiting");
+                let uOverlayHtml = "";
+                if (uRun > 0 || uWait > 0) {
+                  uOverlayHtml = '<span class="sys-unit-overlay nums">' +
+                    (uRun > 0 ? '<span class="map-stat-running">' + uRun + ' in progress</span>' : "") +
+                    (uWait > 0 ? '<span class="map-stat-waiting">' + uWait + ' waiting</span>' : "") +
+                  '</span>';
+                }
+                return '<button type="button" class="' + uClasses.join(" ") + '" data-unit-id="' + escapeHtml(u.id) + '" data-node-id="unit:' + escapeHtml(u.id) + '" title="' + escapeHtml(u.id) + '">' +
+                  '<span class="sys-unit-label">' + escapeHtml(unitShortName(u.id)) + '</span>' +
+                  uOverlayHtml +
+                '</button>';
+              }).join("") + '</div>'
+            ).join("") + '</div>';
+          }
+        }
+
+        const nodeAttr = isOpen ? "" : ' data-node-id="group:' + escapeHtml(g.id) + '"';
+        return '<div class="' + classes.join(" ") + '"' + nodeAttr + '>' +
+          '<button type="button" class="sys-group-head" data-sys-group="' + escapeHtml(g.id) + '" aria-expanded="' + (isOpen ? "true" : "false") + '">' +
+            '<span class="sys-group-top">' +
+              '<span class="sys-group-id">' + escapeHtml(g.id).replace(/\./g, ".<wbr>") + '</span>' +
+              '<span class="sys-group-kind">' + escapeHtml(g.kind) + '</span>' +
+            '</span>' +
+            '<span class="sys-group-meta nums">' + statsParts.join("") + '</span>' +
+          '</button>' +
+          bodyHtml +
+        '</div>';
+      }
+
+      let groupsMarkup = "";
+      if (groupCols.length > 1) {
+        groupsMarkup = '<div class="sys-groups-cols">' + groupCols.map(col =>
+          '<div class="sys-group-col">' + col.map(gid => renderGroupHtml(groupById.get(gid))).join("") + '</div>'
+        ).join("") + '</div>';
+      } else {
+        groupsMarkup = '<div class="sys-groups-grid">' + mapData.groups.map(renderGroupHtml).join("") + '</div>';
+      }
+
+      sysEl.innerHTML =
+        '<div class="sys-canvas">' +
+          '<svg class="sys-svg" aria-hidden="true"></svg>' +
+          groupsMarkup +
+        '</div>';
+
+      drawSystemEdges(mapData);
+      requestAnimationFrame(() => drawSystemEdges(mapData));
+    }
+
+    function renderDataTab(state, force) {
+      if (mapTab !== "data") return;
+      const headEl = document.getElementById("map-data-head");
+      const bodyEl = document.getElementById("map-data-body");
+
+      const entry = mapState;
+      if (!entry) {
+        ensureMapLoaded();
+        return;
+      }
+      if (entry.status === "loading") {
+        headEl.hidden = true;
+        renderMapMeta(null, null, force);
+        renderMapDetail(null);
+        bodyEl.innerHTML = '<div class="map-loading">reading the code</div>';
+        lastDataSig = "loading";
+        return;
+      }
+      if (entry.status === "error") {
+        headEl.hidden = true;
+        renderMapMeta(null, null, force);
+        renderMapDetail(null);
+        bodyEl.innerHTML = '<div class="map-error">' + escapeHtml(entry.error) + '</div>';
+        lastDataSig = "error:" + entry.error;
+        return;
+      }
+
+      headEl.hidden = false;
+      const mapData = entry.data;
+      const overlay = computeOverlay(mapData, state);
+      renderMapMeta(mapData, overlay, force);
+      renderMapDetail(mapData);
+
+      const sig = [showAllStructures ? "1" : "0", selectedMapStructure || "", overlay.sig].join("||");
+      if (!force && sig === lastDataSig) return;
+      lastDataSig = sig;
+
+      const shown = showAllStructures
+        ? mapData.structures
+        : mapData.structures.filter(s => s.serialisable);
+
+      if (shown.length === 0) {
+        bodyEl.innerHTML = '<div class="map-loading">' +
+          (mapData.structures.length > 0 && !showAllStructures
+            ? "No serialisable structures in this repository."
+            : "No structures in this repository.") +
+        '</div>';
+        return;
+      }
+
+      const byUnit = new Map();
+      for (const s of shown) {
+        if (!byUnit.has(s.unit)) byUnit.set(s.unit, []);
+        byUnit.get(s.unit).push(s);
+      }
+
+      const groupsHtml = Array.from(byUnit.entries()).map(([unitId, structs]) => {
+        const uRun = (overlay.unitRunning.get(unitId) || { size: 0 }).size;
+        const uWait = (overlay.unitWaiting.get(unitId) || { size: 0 }).size;
+        const unitStats = [];
+        if (uRun > 0) unitStats.push('<span class="map-stat-running">' + uRun + ' in progress</span>');
+        if (uWait > 0) unitStats.push('<span class="map-stat-waiting">' + uWait + ' waiting</span>');
+        const unitStatsHtml = unitStats.length > 0
+          ? '<span class="sys-unit-overlay nums">' + unitStats.join("") + '</span>'
+          : "";
+
+        const rowsHtml = structs.map(s => {
+          const isSelected = selectedMapStructure === s.id;
+          const refCount = s.referenced_by.length;
+          return '<button type="button" class="data-struct-row' + (isSelected ? " selected" : "") + '" data-struct-id="' + escapeHtml(s.id) + '">' +
+            '<span class="data-struct-main">' +
+              '<span class="data-struct-name">' + escapeHtml(s.name) + '</span>' +
+              '<span class="data-struct-kind">' + escapeHtml(s.kind) + '</span>' +
+            '</span>' +
+            '<span class="data-struct-refs nums">' + refCount + (refCount === 1 ? " ref" : " refs") + '</span>' +
+          '</button>';
+        }).join("");
+
+        return '<section class="data-unit-group">' +
+          '<div class="data-unit-head"><span>' + escapeHtml(unitId) + '</span>' + unitStatsHtml + '</div>' +
+          '<div class="data-unit-list">' + rowsHtml + '</div>' +
+        '</section>';
+      }).join("");
+
+      bodyEl.innerHTML = groupsHtml;
+    }
+
+    function renderMapPane(state, force) {
+      renderMapChrome();
+      if (openReportKey !== null) {
+        renderReportReader();
+        return;
+      }
+      if (openRunLogId !== null) {
+        renderRunLogDrawer();
+        return;
+      }
+      renderRequestsPanel(force);
+      if (mapTab === "runs") {
+        renderMapMeta(null, null, force);
+        renderMapDetail(null);
+        renderMap(state, force);
+      } else if (mapTab === "system") {
+        renderSystemTab(state, force);
+      } else if (mapTab === "data") {
+        renderDataTab(state, force);
+      }
+    }

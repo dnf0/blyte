@@ -134,14 +134,14 @@ fn binaries_run_side_by_side() {
         root,
         "peer1.sh",
         &format!(
-            ": > '{m1_str}'\ni=0\nwhile [ \"$i\" -lt 200 ]; do\n  [ -f '{m2_str}' ] && exit 0\n  sleep 0.1\n  i=$((i + 1))\ndone\nexit 1"
+            ": > '{m1_str}'\ni=0\nwhile [ \"$i\" -lt 1000 ]; do\n  [ -f '{m2_str}' ] && exit 0\n  sleep 0.02\n  i=$((i + 1))\ndone\nexit 1"
         ),
     );
     let s2 = write_sh(
         root,
         "peer2.sh",
         &format!(
-            ": > '{m2_str}'\ni=0\nwhile [ \"$i\" -lt 200 ]; do\n  [ -f '{m1_str}' ] && exit 0\n  sleep 0.1\n  i=$((i + 1))\ndone\nexit 1"
+            ": > '{m2_str}'\ni=0\nwhile [ \"$i\" -lt 1000 ]; do\n  [ -f '{m1_str}' ] && exit 0\n  sleep 0.02\n  i=$((i + 1))\ndone\nexit 1"
         ),
     );
     let list = write_list(root, &[(&s1, root), (&s2, root)]);
@@ -169,7 +169,7 @@ fn jobs_one_runs_one_at_a_time() {
     let root = tmp.path();
     let lock_dir = root.join("mutex_dir");
     let lock_str = lock_dir.to_str().unwrap();
-    let body = format!("set -e\nmkdir '{lock_str}'\nsleep 0.2\nrmdir '{lock_str}'");
+    let body = format!("set -e\nmkdir '{lock_str}'\nsleep 0.05\nrmdir '{lock_str}'");
 
     let s1 = write_sh(root, "serial1.sh", &body);
     let s2 = write_sh(root, "serial2.sh", &body);
@@ -320,10 +320,9 @@ fn a_binary_past_the_timeout_is_killed_and_reported_failed() {
     let list = write_list(root, &[(&sleeper, root), (&passing, root)]);
 
     let start = Instant::now();
-    // 10 s, not 2: on a loaded machine starting the passing script can itself take seconds.
     let out = run_parallel(&[
         "--timeout",
-        "10",
+        "4",
         "--root",
         root.to_str().unwrap(),
         "--executables-from",
@@ -343,7 +342,7 @@ fn a_binary_past_the_timeout_is_killed_and_reported_failed() {
         "expected started in stdout:\n{stdout}"
     );
     assert!(
-        stdout.contains("FAILED (timed out after 10s)"),
+        stdout.contains("FAILED (timed out after 4s)"),
         "expected timeout failure line in stdout:\n{stdout}"
     );
     assert!(
