@@ -6338,6 +6338,70 @@ fn run_log_endpoint_auth_ownership_traversal_ansi_redaction_utf8_and_in_place() 
 }
 
 #[test]
+fn run_log_fails_loudly_when_process_liveness_cannot_be_determined() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("run-log-liveness-err");
+    let base_sha = init_repo_with_commit(&repo);
+    let t = now_secs();
+    let (surface, _) = make_surface(repo.clone(), Vec::new());
+    let own_surface_id = surface.surface_id.clone();
+
+    let missing_pid_start = repo.join(".wt/NOPID.start.json");
+    write_file(
+        &missing_pid_start,
+        &format!(
+            r#"{{"id":"NOPID","started_at":{},"base_sha":"{base_sha}","task_file":"tasks/nopid.md","research":false,"surface":"{own_surface_id}"}}"#,
+            t - 10
+        ),
+    );
+    write_file(&repo.join(".wt/NOPID.log"), "[Turn 1]\nworking\n");
+    let resp_missing = route(&surface, &get(&surface, "/api/runs/NOPID/log", vec![]), t);
+    assert_eq!(resp_missing.status, 500);
+    let err_missing = parse_json(&resp_missing)["error"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        err_missing.contains("NOPID.start.json")
+            && err_missing.contains("pid")
+            && err_missing.contains("dispatch_pid"),
+        "expected error naming start file and missing pid/dispatch_pid, got: {err_missing}"
+    );
+
+    let bad_pid_start = repo.join(".wt/BADPID.start.json");
+    write_file(
+        &bad_pid_start,
+        &format!(
+            r#"{{"id":"BADPID","pid":"not-an-int","started_at":{},"base_sha":"{base_sha}","task_file":"tasks/badpid.md","research":false,"surface":"{own_surface_id}"}}"#,
+            t - 10
+        ),
+    );
+    let resp_bad = route(&surface, &get(&surface, "/api/runs/BADPID/log", vec![]), t);
+    assert_eq!(resp_bad.status, 500);
+    let err_bad = parse_json(&resp_bad)["error"].as_str().unwrap().to_string();
+    assert!(
+        err_bad.contains("BADPID.start.json") && err_bad.contains("pid"),
+        "expected error naming start file and invalid pid, got: {err_bad}"
+    );
+
+    let corrupt_start = repo.join(".wt/CORRUPT.start.json");
+    write_file(&corrupt_start, "{not valid json");
+    let err_corrupt = blyte_cli::live_runs::read_run_log_snapshot(
+        &repo.join(".wt/CORRUPT.log"),
+        &corrupt_start,
+        &repo.join(".wt/CORRUPT.json"),
+        t,
+        32_768,
+        200,
+    )
+    .unwrap_err();
+    assert!(
+        err_corrupt.contains("CORRUPT.start.json"),
+        "expected error naming unreadable start file, got: {err_corrupt}"
+    );
+}
+
+#[test]
 fn api_session_context_exposes_cache_hit_and_ttft_and_resets_on_clear() {
     let d = tempfile::tempdir().unwrap();
     let repo = d.path().join("telemetry-session-repo");

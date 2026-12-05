@@ -353,13 +353,20 @@ pub fn read_run_log_snapshot_with_redactor(
         return Ok(None);
     }
 
-    let start_val = if has_start {
-        std::fs::read_to_string(start_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    let start_res = if has_start {
+        Some(
+            std::fs::read_to_string(start_path)
+                .map_err(|e| format!("start file unreadable ({}): {e}", start_path.display()))
+                .and_then(|raw| {
+                    serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| {
+                        format!("start file unreadable ({}): {e}", start_path.display())
+                    })
+                }),
+        )
     } else {
         None
     };
+    let start_val = start_res.as_ref().and_then(|r| r.as_ref().ok());
     let summary_val = if has_summary {
         std::fs::read_to_string(summary_path)
             .ok()
@@ -369,7 +376,6 @@ pub fn read_run_log_snapshot_with_redactor(
     };
 
     let started_at = start_val
-        .as_ref()
         .and_then(|v| {
             v.get("started_at")
                 .or_else(|| v.get("ts"))
@@ -380,10 +386,13 @@ pub fn read_run_log_snapshot_with_redactor(
 
     let running = if has_summary {
         false
-    } else if let Some(ref sv) = start_val {
-        crate::clean::run_process_alive(sv).unwrap_or(true)
     } else {
-        has_start
+        match start_res {
+            Some(Ok(ref sv)) => crate::clean::run_process_alive(sv)
+                .map_err(|e| format!("start file unreadable ({}): {e}", start_path.display()))?,
+            Some(Err(ref e)) => return Err(e.clone()),
+            None => false,
+        }
     };
 
     let elapsed_secs = if let Some(ref sv) = summary_val {
