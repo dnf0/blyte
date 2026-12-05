@@ -882,12 +882,32 @@ fn default_surface_control_ops() -> SurfaceControlOps {
     }
 }
 
-fn extract_json_error_message(resp: &Response, fallback: &str) -> String {
-    serde_json::from_slice::<serde_json::Value>(&resp.body)
-        .ok()
-        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| fallback.to_string())
+fn extract_json_error_message(resp: &Response) -> Result<String, String> {
+    let value: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|err| {
+        format!(
+            "failed to parse HTTP {} error response body as JSON: {err}",
+            resp.status
+        )
+    })?;
+    let Some(error_field) = value.get("error") else {
+        return Err(format!(
+            "HTTP {} error response is missing required field `error`",
+            resp.status
+        ));
+    };
+    let Some(msg) = error_field.as_str() else {
+        return Err(format!(
+            "HTTP {} error response field `error` must be a string",
+            resp.status
+        ));
+    };
+    if msg.trim().is_empty() {
+        return Err(format!(
+            "HTTP {} error response field `error` is empty",
+            resp.status
+        ));
+    }
+    Ok(msg.to_string())
 }
 
 fn handle_post_surfaces_stop(
@@ -1012,15 +1032,20 @@ fn handle_post_surfaces_reload_all(
                 "name": entry.name,
             }));
         } else if resp.status == 409 {
-            let reason =
-                extract_json_error_message(&resp, "cannot reload while a turn is in progress");
+            let reason = match extract_json_error_message(&resp) {
+                Ok(reason) => reason,
+                Err(err) => return json_error(500, err),
+            };
             skipped.push(serde_json::json!({
                 "id": entry.id,
                 "name": entry.name,
                 "reason": reason,
             }));
         } else {
-            let error = extract_json_error_message(&resp, "failed to reload current surface");
+            let error = match extract_json_error_message(&resp) {
+                Ok(error) => error,
+                Err(err) => return json_error(500, err),
+            };
             failed.push(serde_json::json!({
                 "id": entry.id,
                 "name": entry.name,
@@ -6573,5 +6598,42 @@ mod tests {
         assert!(html.contains("function buildMcpServerCard("));
         assert!(html.contains("function buildCommandPaletteItems("));
         assert!(html.contains("async function init("));
+    }
+
+    #[test]
+    fn extract_json_error_message_errors_on_invalid_json_or_missing_error_field() {
+        let ok_resp = json_error(409, "cannot reload while a turn is in progress");
+        assert_eq!(
+            extract_json_error_message(&ok_resp).unwrap(),
+            "cannot reload while a turn is in progress"
+        );
+
+        let invalid_json = Response::text(500, "not-json");
+        let err = extract_json_error_message(&invalid_json).unwrap_err();
+        assert!(
+            err.contains("500") && err.contains("JSON"),
+            "unexpected error: {err}"
+        );
+
+        let missing_field = Response::json(409, &serde_json::json!({ "message": "busy" }));
+        let err = extract_json_error_message(&missing_field).unwrap_err();
+        assert!(
+            err.contains("409") && err.contains("missing") && err.contains("error"),
+            "unexpected error: {err}"
+        );
+
+        let non_string_field = Response::json(500, &serde_json::json!({ "error": 42 }));
+        let err = extract_json_error_message(&non_string_field).unwrap_err();
+        assert!(
+            err.contains("500") && err.contains("error") && err.contains("string"),
+            "unexpected error: {err}"
+        );
+
+        let empty_field = Response::json(409, &serde_json::json!({ "error": "   " }));
+        let err = extract_json_error_message(&empty_field).unwrap_err();
+        assert!(
+            err.contains("409") && err.contains("error") && err.contains("empty"),
+            "unexpected error: {err}"
+        );
     }
 }
