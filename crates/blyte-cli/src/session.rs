@@ -850,6 +850,14 @@ pub struct SessionContextSnapshot {
     pub folded_count: usize,
     pub model: String,
     pub effort: Option<String>,
+    pub cached_tokens: Option<u64>,
+    pub cache_hit_pct: Option<u8>,
+    pub session_cache_hit_pct: Option<u8>,
+    pub session_input_tokens: u64,
+    pub session_cached_tokens: u64,
+    pub last_ttft_ms: Option<u64>,
+    pub avg_ttft_ms: Option<u64>,
+    pub ttft_samples: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1752,6 +1760,94 @@ fn max_approval_id(entries: &[Entry]) -> u64 {
         .unwrap_or(0)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TurnTelemetry {
+    last_input_tokens: u64,
+    last_cached_tokens: Option<u64>,
+    session_input_tokens: u64,
+    session_cached_tokens: u64,
+    cache_samples: u64,
+    last_ttft_ms: Option<u64>,
+    ttft_total_ms: u128,
+    ttft_samples: u64,
+}
+
+impl TurnTelemetry {
+    fn from_entries(entries: &[Entry]) -> Self {
+        let mut telemetry = Self::default();
+        for entry in entries {
+            if let EntryBody::Turn {
+                input_tokens,
+                cached_tokens,
+                first_event_ms,
+                first_output_ms,
+                ..
+            } = &entry.body
+            {
+                telemetry.record_turn(
+                    *input_tokens,
+                    *cached_tokens,
+                    *first_output_ms,
+                    *first_event_ms,
+                );
+            }
+        }
+        telemetry
+    }
+
+    fn record_turn(
+        &mut self,
+        input_tokens: u64,
+        cached_tokens: Option<u64>,
+        first_output_ms: Option<u64>,
+        first_event_ms: Option<u64>,
+    ) {
+        self.last_input_tokens = input_tokens;
+        self.last_cached_tokens = cached_tokens;
+        if let Some(cached) = cached_tokens {
+            self.session_input_tokens = self.session_input_tokens.saturating_add(input_tokens);
+            self.session_cached_tokens = self.session_cached_tokens.saturating_add(cached);
+            self.cache_samples = self.cache_samples.saturating_add(1);
+        }
+        if let Some(ttft_ms) = first_output_ms.or(first_event_ms) {
+            self.last_ttft_ms = Some(ttft_ms);
+            self.ttft_total_ms = self.ttft_total_ms.saturating_add(u128::from(ttft_ms));
+            self.ttft_samples = self.ttft_samples.saturating_add(1);
+        }
+    }
+
+    fn percent_clamped(numerator: u64, denominator: u64) -> Option<u8> {
+        if denominator == 0 {
+            return None;
+        }
+        let num = u128::from(numerator);
+        let den = u128::from(denominator);
+        let rounded = (num.saturating_mul(100).saturating_add(den / 2)) / den;
+        Some(rounded.min(100) as u8)
+    }
+
+    fn cache_hit_pct(&self) -> Option<u8> {
+        let cached = self.last_cached_tokens?;
+        Self::percent_clamped(cached, self.last_input_tokens)
+    }
+
+    fn session_cache_hit_pct(&self) -> Option<u8> {
+        if self.cache_samples == 0 {
+            return None;
+        }
+        Self::percent_clamped(self.session_cached_tokens, self.session_input_tokens)
+    }
+
+    fn avg_ttft_ms(&self) -> Option<u64> {
+        if self.ttft_samples == 0 {
+            return None;
+        }
+        let samples = u128::from(self.ttft_samples);
+        let rounded = (self.ttft_total_ms.saturating_add(samples / 2)) / samples;
+        Some(rounded.min(u128::from(u64::MAX)) as u64)
+    }
+}
+
 struct SessionState {
     entries: Vec<Entry>,
     last_seq: u64,
@@ -1766,6 +1862,7 @@ struct SessionState {
     model: String,
     effort: Option<String>,
     last_input_tokens: u64,
+    turn_telemetry: TurnTelemetry,
     context_stats: ContextStats,
     busy: bool,
     current_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -1814,6 +1911,28 @@ impl SessionState {
     }
 
     fn push_entry(&mut self, body: EntryBody) -> u64 {
+        match &body {
+            EntryBody::Turn {
+                input_tokens,
+                cached_tokens,
+                first_event_ms,
+                first_output_ms,
+                ..
+            } => {
+                self.last_input_tokens = *input_tokens;
+                self.turn_telemetry.record_turn(
+                    *input_tokens,
+                    *cached_tokens,
+                    *first_output_ms,
+                    *first_event_ms,
+                );
+            }
+            EntryBody::ContextReset => {
+                self.last_input_tokens = 0;
+                self.turn_telemetry = TurnTelemetry::default();
+            }
+            _ => {}
+        }
         self.last_seq += 1;
         let seq = self.last_seq;
         let ts = now_secs();
@@ -1946,6 +2065,7 @@ impl Shared {
                 model,
                 effort,
                 last_input_tokens: 0,
+                turn_telemetry: TurnTelemetry::default(),
                 context_stats: ContextStats::default(),
                 busy: false,
                 current_cancel: None,
@@ -2020,14 +2140,9 @@ impl Shared {
                 _ => {}
             }
         }
-        let last_input_tokens = entries_after_last_context_reset(&entries)
-            .iter()
-            .rev()
-            .find_map(|e| match e.body {
-                EntryBody::Turn { input_tokens, .. } => Some(input_tokens),
-                _ => None,
-            })
-            .unwrap_or(0);
+        let post_reset_entries = entries_after_last_context_reset(&entries);
+        let turn_telemetry = TurnTelemetry::from_entries(post_reset_entries);
+        let last_input_tokens = turn_telemetry.last_input_tokens;
         let trailing_entries = match entries
             .iter()
             .rposition(|e| matches!(e.body, EntryBody::Idle { .. } | EntryBody::ContextReset))
@@ -2059,6 +2174,7 @@ impl Shared {
             model: restored_model,
             effort: restored_effort,
             last_input_tokens,
+            turn_telemetry,
             context_stats: ContextStats::default(),
             busy: false,
             current_cancel: None,
@@ -2738,12 +2854,13 @@ impl Session {
     }
 
     pub fn context_snapshot(&self) -> SessionContextSnapshot {
-        let (model, effort, input_tokens, stats) = {
+        let (model, effort, input_tokens, telemetry, stats) = {
             let state = self.guard.shared.lock_state();
             (
                 state.model.clone(),
                 state.effort.clone(),
                 state.last_input_tokens,
+                state.turn_telemetry,
                 state.context_stats,
             )
         };
@@ -2768,6 +2885,14 @@ impl Session {
             folded_count: stats.folded_count,
             model,
             effort,
+            cached_tokens: telemetry.last_cached_tokens,
+            cache_hit_pct: telemetry.cache_hit_pct(),
+            session_cache_hit_pct: telemetry.session_cache_hit_pct(),
+            session_input_tokens: telemetry.session_input_tokens,
+            session_cached_tokens: telemetry.session_cached_tokens,
+            last_ttft_ms: telemetry.last_ttft_ms,
+            avg_ttft_ms: telemetry.avg_ttft_ms(),
+            ttft_samples: telemetry.ttft_samples,
         }
     }
 

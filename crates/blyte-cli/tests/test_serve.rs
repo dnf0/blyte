@@ -391,6 +391,14 @@ fn session_info_shape() {
         "mcp_tool_count",
         "model",
         "effort",
+        "cached_tokens",
+        "cache_hit_pct",
+        "session_cache_hit_pct",
+        "session_input_tokens",
+        "session_cached_tokens",
+        "last_ttft_ms",
+        "avg_ttft_ms",
+        "ttft_samples",
     ]
     .into_iter()
     .collect();
@@ -403,6 +411,14 @@ fn session_info_shape() {
     assert_eq!(ctx["mcp_tool_count"], 0);
     assert_eq!(ctx["model"], "gemini-4-neon");
     assert_eq!(ctx["effort"], serde_json::Value::Null);
+    assert_eq!(ctx["cached_tokens"], serde_json::Value::Null);
+    assert_eq!(ctx["cache_hit_pct"], serde_json::Value::Null);
+    assert_eq!(ctx["session_cache_hit_pct"], serde_json::Value::Null);
+    assert_eq!(ctx["session_input_tokens"], 0);
+    assert_eq!(ctx["session_cached_tokens"], 0);
+    assert_eq!(ctx["last_ttft_ms"], serde_json::Value::Null);
+    assert_eq!(ctx["avg_ttft_ms"], serde_json::Value::Null);
+    assert_eq!(ctx["ttft_samples"], 0);
     assert_eq!(obj.get("session_id").unwrap(), "sess-test-1");
     assert_eq!(obj.get("surface_name").unwrap(), "demo-repo");
     assert_eq!(obj.get("repo").unwrap(), "demo-repo");
@@ -6109,4 +6125,316 @@ fn provider_reauth_endpoint_enforces_auth_validation_concurrency_cache_invalidat
         recovered_json["reauth_error"].is_null(),
         "reauth_error must clear once healthy"
     );
+}
+
+#[test]
+fn run_log_endpoint_auth_ownership_traversal_ansi_redaction_utf8_and_in_place() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("run-log-repo");
+    let base_sha = init_repo_with_commit(&repo);
+    let t = now_secs();
+    let (surface, _) = make_surface(repo.clone(), Vec::new());
+
+    let unauth = route(
+        &surface,
+        &Request {
+            method: "GET".into(),
+            path: "/api/runs/RL1/log".into(),
+            query: Vec::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        },
+        t,
+    );
+    assert_eq!(unauth.status, 403);
+
+    let bad_tok = flip_last_hex_char(&surface.token);
+    let wrong_auth = route(
+        &surface,
+        &Request {
+            method: "GET".into(),
+            path: "/api/runs/RL1/log".into(),
+            query: Vec::new(),
+            headers: vec![(TOKEN_HEADER.into(), bad_tok)],
+            body: Vec::new(),
+        },
+        t,
+    );
+    assert_eq!(wrong_auth.status, 403);
+
+    for bad_path in [
+        "/api/runs/../log",
+        "/api/runs/..secret/log",
+        "/api/runs/a..b/log",
+        "/api/runs/bad$id/log",
+    ] {
+        let resp = route(&surface, &get(&surface, bad_path, vec![]), t);
+        assert_eq!(
+            resp.status, 404,
+            "path traversal / invalid id {bad_path} must return 404, got {}",
+            resp.status
+        );
+    }
+
+    let missing = route(
+        &surface,
+        &get(&surface, "/api/runs/NO_SUCH_RUN/log", vec![]),
+        t,
+    );
+    assert_eq!(missing.status, 404);
+
+    write_file(
+        &repo.join(".wt/OTHER1.start.json"),
+        &format!(
+            r#"{{"id":"OTHER1","pid":999999,"started_at":{},"base_sha":"{base_sha}","task_file":"tasks/other.md","research":false,"surface":"s9999999999999999"}}"#,
+            t - 20
+        ),
+    );
+    write_file(&repo.join(".wt/OTHER1.log"), "[Turn 1]\nhello\n");
+    let foreign = route(&surface, &get(&surface, "/api/runs/OTHER1/log", vec![]), t);
+    assert_eq!(foreign.status, 403);
+    assert_eq!(
+        parse_json(&foreign)["error"],
+        "run OTHER1 belongs to another surface"
+    );
+
+    let own_surface_id = surface.surface_id.clone();
+    write_file(
+        &repo.join(".wt/RL1.start.json"),
+        &format!(
+            r#"{{"id":"RL1","pid":{},"started_at":{},"base_sha":"{base_sha}","task_file":"tasks/rl1.md","research":false,"surface":"{own_surface_id}"}}"#,
+            std::process::id(),
+            t - 15
+        ),
+    );
+    let pre_log = route(&surface, &get(&surface, "/api/runs/RL1/log", vec![]), t);
+    assert_eq!(pre_log.status, 200);
+    let pre_json = parse_json(&pre_log);
+    assert_eq!(pre_json["id"], "RL1");
+    assert_eq!(pre_json["running"], true);
+    assert_eq!(pre_json["turns"], 0);
+    assert_eq!(pre_json["tail"], "");
+    assert_eq!(pre_json["elapsed_secs"], 15);
+
+    let secret_val = ["ghp_", "1234567890abcdef1234567890abcdef1234"].concat();
+    let mut big_log = String::new();
+    for i in 0..40 {
+        big_log.push_str(&format!(
+            "line-{i:02} 🦀 日本語テキスト padding-data-0123456789\n"
+        ));
+    }
+    big_log.push_str("\x1b[32m[Turn 1]\x1b[0m\n");
+    big_log.push_str(&format!(
+        "\x1b[36m●\x1b[0m bash(ANTHROPIC_API_KEY={secret_val})\n"
+    ));
+    big_log.push_str("\x1b[33m[Turn 2]\x1b[0m\n");
+    big_log.push_str(&format!("● read(token={secret_val})\n"));
+    big_log.push_str("\x1b[1m⏳ Gate running\x1b[0m\n");
+    write_file(&repo.join(".wt/RL1.log"), &big_log);
+
+    let tailed = route(
+        &surface,
+        &get(
+            &surface,
+            "/api/runs/RL1/log",
+            vec![("tail_bytes", "1024"), ("tail_lines", "6")],
+        ),
+        t,
+    );
+    assert_eq!(tailed.status, 200);
+    let tj = parse_json(&tailed);
+    assert_eq!(tj["running"], true);
+    assert_eq!(tj["turns"], 2);
+    assert_eq!(tj["gate_running"], true);
+    let tail_str = tj["tail"].as_str().unwrap();
+    assert!(
+        !tail_str.contains('\x1b'),
+        "ANSI codes must be stripped: {tail_str:?}"
+    );
+    assert!(
+        !tail_str.contains(&secret_val),
+        "secret leaked in tail: {tail_str:?}"
+    );
+    assert!(
+        tail_str.contains("[REDACTED]") || tail_str.contains("[redacted"),
+        "expected redaction marker in tail: {tail_str:?}"
+    );
+    assert!(
+        tail_str.contains("[Turn 2]"),
+        "expected [Turn 2] in tail: {tail_str:?}"
+    );
+    assert!(
+        tail_str.contains("Gate running"),
+        "expected Gate running in tail: {tail_str:?}"
+    );
+    assert!(
+        tail_str.lines().count() <= 6,
+        "tail_lines cap must apply: {tail_str:?}"
+    );
+    assert!(tail_str.len() <= 1024, "tail_bytes cap must apply");
+    let last_tool = tj["last_tool"].as_str().unwrap();
+    assert!(
+        !last_tool.contains(&secret_val),
+        "secret leaked in last_tool: {last_tool:?}"
+    );
+    assert!(
+        last_tool.contains("[REDACTED]") || last_tool.contains("[redacted"),
+        "expected redaction marker in last_tool: {last_tool:?}"
+    );
+    let activity = tj["activity"].as_str().unwrap();
+    assert!(
+        !activity.contains(&secret_val),
+        "secret leaked in activity: {activity:?}"
+    );
+
+    write_finished_run_summary(
+        &repo,
+        &d.path().join("tasks/rl1.md"),
+        "RL1",
+        &base_sha,
+        t - 15,
+    );
+    let finished = route(&surface, &get(&surface, "/api/runs/RL1/log", vec![]), t);
+    assert_eq!(finished.status, 200);
+    let fj = parse_json(&finished);
+    assert_eq!(fj["running"], false);
+    assert_eq!(fj["turns"], 3);
+    assert!(!fj["tail"].as_str().unwrap().contains(&secret_val));
+
+    let folder = d.path().join("plain-in-place-folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    let (ip_surface, _) = make_surface(folder.clone(), Vec::new());
+    let ip_runs_dir = blyte_cli::dispatch_in_place::records_dir_for(&folder).unwrap();
+    std::fs::create_dir_all(&ip_runs_dir).unwrap();
+    write_file(
+        &ip_runs_dir.join("IP1.start.json"),
+        &format!(
+            r#"{{"id":"IP1","pid":{},"started_at":{},"task_file":"tasks/ip1.md","research":false,"surface":"{}"}}"#,
+            std::process::id(),
+            t - 9,
+            ip_surface.surface_id
+        ),
+    );
+    write_file(
+        &ip_runs_dir.join("IP1.log"),
+        "\x1b[32m[Turn 1]\x1b[0m\n● edit(src/app.rs)\nin-place log ok\n",
+    );
+    let ip_resp = route(
+        &ip_surface,
+        &get(&ip_surface, "/api/runs/IP1/log", vec![]),
+        t,
+    );
+    assert_eq!(ip_resp.status, 200);
+    let ip_json = parse_json(&ip_resp);
+    assert_eq!(ip_json["id"], "IP1");
+    assert_eq!(ip_json["running"], true);
+    assert_eq!(ip_json["turns"], 1);
+    assert_eq!(ip_json["last_tool"], "edit(src/app.rs)");
+    assert!(ip_json["tail"]
+        .as_str()
+        .unwrap()
+        .contains("in-place log ok"));
+    assert!(!ip_json["tail"].as_str().unwrap().contains('\x1b'));
+}
+
+#[test]
+fn api_session_context_exposes_cache_hit_and_ttft_and_resets_on_clear() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("telemetry-session-repo");
+    init_git_repo(&repo);
+    let t = now_secs();
+
+    let (surface, _) = make_surface(
+        repo,
+        vec![
+            Ok(vec![EntryBody::Turn {
+                n: 1,
+                text: "turn one".into(),
+                input_tokens: 40_000,
+                output_tokens: 500,
+                cost_usd: Some(0.01),
+                cached_tokens: Some(30_000),
+                thinking_tokens: None,
+                first_event_ms: Some(700),
+                first_output_ms: Some(900),
+                total_ms: Some(2_000),
+                retries: None,
+                retry_wait_ms: None,
+            }]),
+            Ok(vec![EntryBody::Turn {
+                n: 2,
+                text: "turn two".into(),
+                input_tokens: 60_000,
+                output_tokens: 400,
+                cost_usd: Some(0.01),
+                cached_tokens: Some(54_000),
+                thinking_tokens: None,
+                first_event_ms: Some(1_100),
+                first_output_ms: None,
+                total_ms: Some(2_200),
+                retries: None,
+                retry_wait_ms: None,
+            }]),
+        ],
+    );
+
+    surface.session.submit("first prompt", Vec::new()).unwrap();
+    let deadline = Instant::now() + WAIT;
+    while surface.session.info().last_seq < 3 {
+        assert!(Instant::now() < deadline, "timed out waiting for turn 1");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let r1 = route(&surface, &get(&surface, "/api/session", vec![]), t);
+    assert_eq!(r1.status, 200);
+    let c1 = &parse_json(&r1)["context"];
+    assert_eq!(c1["input_tokens"], 40_000);
+    assert_eq!(c1["cached_tokens"], 30_000);
+    assert_eq!(c1["cache_hit_pct"], 75);
+    assert_eq!(c1["session_input_tokens"], 40_000);
+    assert_eq!(c1["session_cached_tokens"], 30_000);
+    assert_eq!(c1["session_cache_hit_pct"], 75);
+    assert_eq!(c1["last_ttft_ms"], 900);
+    assert_eq!(c1["avg_ttft_ms"], 900);
+    assert_eq!(c1["ttft_samples"], 1);
+
+    surface.session.submit("second prompt", Vec::new()).unwrap();
+    let deadline2 = Instant::now() + WAIT;
+    while surface.session.info().last_seq < 6 {
+        assert!(Instant::now() < deadline2, "timed out waiting for turn 2");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let r2 = route(&surface, &get(&surface, "/api/session", vec![]), t);
+    assert_eq!(r2.status, 200);
+    let c2 = &parse_json(&r2)["context"];
+    assert_eq!(c2["input_tokens"], 60_000);
+    assert_eq!(c2["cached_tokens"], 54_000);
+    assert_eq!(c2["cache_hit_pct"], 90);
+    assert_eq!(c2["session_input_tokens"], 100_000);
+    assert_eq!(c2["session_cached_tokens"], 84_000);
+    assert_eq!(c2["session_cache_hit_pct"], 84);
+    assert_eq!(c2["last_ttft_ms"], 1_100);
+    assert_eq!(c2["avg_ttft_ms"], 1_000);
+    assert_eq!(c2["ttft_samples"], 2);
+
+    let clear = route(
+        &surface,
+        &post_json(&surface, "/api/session/clear", &serde_json::json!({})),
+        t,
+    );
+    assert_eq!(clear.status, 200);
+
+    let r3 = route(&surface, &get(&surface, "/api/session", vec![]), t);
+    assert_eq!(r3.status, 200);
+    let c3 = &parse_json(&r3)["context"];
+    assert_eq!(c3["input_tokens"], 0);
+    assert!(c3["cached_tokens"].is_null());
+    assert!(c3["cache_hit_pct"].is_null());
+    assert!(c3["session_cache_hit_pct"].is_null());
+    assert_eq!(c3["session_input_tokens"], 0);
+    assert_eq!(c3["session_cached_tokens"], 0);
+    assert!(c3["last_ttft_ms"].is_null());
+    assert!(c3["avg_ttft_ms"].is_null());
+    assert_eq!(c3["ttft_samples"], 0);
 }
