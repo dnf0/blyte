@@ -14,8 +14,6 @@ use blyte_cli::surface_dir::{surface_dir, write_record_in, SurfaceRecord};
 use blyte_cli::surface_registry::{entry_path, write_entry, RegistryEntry, SurfaceState};
 use blyte_cli::surfaces_cmd::{run_open, run_stopped_surfaces, run_surfaces};
 
-static ENV_MUTEX: Mutex<()> = Mutex::new(());
-
 struct EnvGuard {
     _lock: MutexGuard<'static, ()>,
     prev_xdg: Option<OsString>,
@@ -24,7 +22,7 @@ struct EnvGuard {
 
 impl EnvGuard {
     fn set_state_root(state_root: &Path) -> Self {
-        let lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = crate::lock_env();
         let prev_xdg = std::env::var_os("XDG_STATE_HOME");
         let prev_blyte_state = std::env::var_os("BLYTE_STATE_DIR");
         std::env::set_var("XDG_STATE_HOME", state_root);
@@ -531,6 +529,7 @@ fn run_open_missing_or_unusable_token_returns_1_without_calling_opener() {
 
 #[test]
 fn blyte_surfaces_binary_with_empty_state_dir_prints_no_surfaces() {
+    let _env = crate::lock_env();
     let state = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_blyte"))
         .arg("surfaces")
@@ -550,6 +549,7 @@ fn blyte_surfaces_binary_with_empty_state_dir_prints_no_surfaces() {
 
 #[test]
 fn blyte_help_lists_surfaces_and_open() {
+    let _env = crate::lock_env();
     let output = Command::new(env!("CARGO_BIN_EXE_blyte"))
         .arg("--help")
         .output()
@@ -731,6 +731,7 @@ fn run_open_works_for_valid_and_names_unreadable_when_unknown() {
 
 #[test]
 fn starting_a_surface_skips_unreadable_record_and_prints_stderr_line() {
+    let _env = crate::lock_env();
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("demo-repo");
     let state = tmp.path().join("state");

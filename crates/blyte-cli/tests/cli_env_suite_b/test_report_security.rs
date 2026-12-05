@@ -18,6 +18,7 @@ fn config(args: &[&str]) -> TaskConfig {
 
 #[test]
 fn grants_and_modes_are_recorded() {
+    let _env = crate::lock_env();
     let c = config(&[
         "--allow-read",
         "/a",
@@ -56,7 +57,7 @@ fn the_sandbox_kind_names_the_mechanism() {
 
 #[test]
 fn a_container_run_withholds_nothing_because_it_inherits_nothing() {
-    std::env::set_var("ZZ_REPORT_TEST_TOKEN", "v");
+    let _env = crate::EnvGuard::new(&[("ZZ_REPORT_TEST_TOKEN", Some(std::ffi::OsStr::new("v")))]);
     let c = config(&["--container", "abc"]);
     let r = serde_json::to_value(RunRecord::from_error(&c, "x", Duration::from_secs(1))).unwrap();
     assert_eq!(r["withheld_env"], serde_json::json!([]));

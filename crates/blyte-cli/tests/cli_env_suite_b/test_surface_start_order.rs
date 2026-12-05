@@ -15,8 +15,6 @@ use blyte_cli::surface_registry::{live_entries, registry_dir};
 
 const WAIT_DEADLINE: Duration = Duration::from_secs(30);
 
-static STATE_DIR_LOCK: Mutex<()> = Mutex::new(());
-
 struct IsolatedStateDir {
     _dir: tempfile::TempDir,
     reg_dir: PathBuf,
@@ -28,7 +26,7 @@ struct IsolatedStateDir {
 
 impl IsolatedStateDir {
     fn new() -> Self {
-        let lock = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = crate::lock_env();
         let dir = tempfile::tempdir().unwrap();
         let prev_xdg_state = std::env::var_os("XDG_STATE_HOME");
         let prev_xdg_config = std::env::var_os("XDG_CONFIG_HOME");

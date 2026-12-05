@@ -2,7 +2,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use blyte_agent::shell::HARNESS_ENV;
@@ -67,20 +67,32 @@ impl Write for SharedBuf {
     }
 }
 
-fn ensure_isolated_home() {
-    static ISOLATED_HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
-    ISOLATED_HOME.get_or_init(|| {
+struct IsolatedHome {
+    _dir: tempfile::TempDir,
+    _env: crate::EnvGuard,
+}
+
+impl IsolatedHome {
+    fn new() -> Self {
         let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
         std::fs::create_dir_all(base).unwrap();
         let dir = tempfile::tempdir_in(base).unwrap();
-        std::env::set_var("HOME", dir.path());
-        std::env::set_var("XDG_STATE_HOME", dir.path().join("state"));
-        std::env::set_var("BLYTE_STATE_DIR", dir.path().join("state").join("blyte"));
+        let state = dir.path().join("state");
+        let blyte_state = state.join("blyte");
+        let mut vars: Vec<(&'static str, Option<&std::ffi::OsStr>)> = vec![
+            ("HOME", Some(dir.path().as_os_str())),
+            ("XDG_STATE_HOME", Some(state.as_os_str())),
+            ("BLYTE_STATE_DIR", Some(blyte_state.as_os_str())),
+        ];
         for &name in HARNESS_ENV {
-            std::env::remove_var(name);
+            vars.push((name, None));
         }
-        dir
-    });
+        let env = crate::EnvGuard::new(&vars);
+        Self {
+            _dir: dir,
+            _env: env,
+        }
+    }
 }
 
 fn init_git_repo(root: &Path) {
@@ -136,7 +148,7 @@ fn wait_for_idle(ctx: &FrontEndContext, mut after: u64, timeout: Duration) -> bo
 
 #[test]
 fn front_end_submits_prompt_and_returns_exit_code() {
-    ensure_isolated_home();
+    let _home = IsolatedHome::new();
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo-submit");
     init_git_repo(&repo);
@@ -170,7 +182,7 @@ fn front_end_submits_prompt_and_returns_exit_code() {
 
 #[test]
 fn registry_record_exists_during_front_end_and_is_removed_after() {
-    ensure_isolated_home();
+    let _home = IsolatedHome::new();
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo-registry");
     init_git_repo(&repo);
@@ -212,7 +224,7 @@ fn registry_record_exists_during_front_end_and_is_removed_after() {
 
 #[test]
 fn no_open_false_does_not_open_and_prints_surface_address() {
-    ensure_isolated_home();
+    let _home = IsolatedHome::new();
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo-no-open");
     init_git_repo(&repo);
@@ -252,7 +264,7 @@ fn no_open_false_does_not_open_and_prints_surface_address() {
 
 #[test]
 fn external_stop_returns_promptly_with_stopped_page_exit_code() {
-    ensure_isolated_home();
+    let _home = IsolatedHome::new();
     let page_dir = tempfile::tempdir().unwrap();
     let page_repo = page_dir.path().join("repo-page-stop");
     init_git_repo(&page_repo);
@@ -333,7 +345,7 @@ fn external_stop_returns_promptly_with_stopped_page_exit_code() {
 
 #[test]
 fn panicking_front_end_reports_error_and_returns_one() {
-    ensure_isolated_home();
+    let _home = IsolatedHome::new();
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo-panic");
     init_git_repo(&repo);
@@ -369,7 +381,7 @@ fn panicking_front_end_reports_error_and_returns_one() {
 
 #[test]
 fn front_end_receives_supplied_take_interrupt() {
-    ensure_isolated_home();
+    let _home = IsolatedHome::new();
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo-interrupt");
     init_git_repo(&repo);

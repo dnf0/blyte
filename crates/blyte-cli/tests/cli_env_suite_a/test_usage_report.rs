@@ -15,8 +15,6 @@ use blyte_cli::usage_report::{
     build, kind_of, utc_day, DayRow, Group, KindRow, ModelRow, RepoRow, Report, SurfaceRow,
 };
 
-static ENV_MUTEX: Mutex<()> = Mutex::new(());
-
 struct UsageLogEnvGuard {
     _lock: MutexGuard<'static, ()>,
     prev: Option<OsString>,
@@ -24,7 +22,7 @@ struct UsageLogEnvGuard {
 
 impl UsageLogEnvGuard {
     fn set(value: &str) -> Self {
-        let lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = crate::lock_env();
         let prev = std::env::var_os("BLYTE_USAGE_LOG");
         std::env::set_var("BLYTE_USAGE_LOG", value);
         Self { _lock: lock, prev }

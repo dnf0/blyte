@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,8 +12,6 @@ use blyte_cli::mcp::{
     ServerStatus, StoredServerAuth, DEFERRED_SCHEMA_BYTES_THRESHOLD, MCP_LOAD_TOOLS_NAME,
 };
 use serde_json::{json, Value};
-
-static XDG_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 struct EnvVarGuard {
     key: &'static str,
@@ -316,7 +314,7 @@ fn make_tool(name: &str, desc: &str, read_only: bool, schema: Value) -> Value {
 
 #[test]
 fn cached_redactor_invalidates_on_env_file_repo_env_auth_store_and_config_changes() {
-    let _lock = XDG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = crate::lock_env();
     let td = tempfile::tempdir().unwrap();
     let xdg_dir = td.path().join("xdg");
     let blyte_cfg_dir = xdg_dir.join("blyte");
@@ -411,7 +409,7 @@ fn cached_redactor_invalidates_on_env_file_repo_env_auth_store_and_config_change
 
 #[test]
 fn concurrent_http_tools_call_runs_in_parallel_while_stdio_stays_serialized() {
-    let _lock = XDG_ENV_LOCK.lock().unwrap();
+    let _lock = crate::lock_env();
     let td = tempfile::tempdir().unwrap();
     let http_server = DelayedMockServer::start(
         vec![make_tool(
@@ -619,7 +617,7 @@ for line in sys.stdin:
 
 #[test]
 fn parallel_connect_all_and_reload_config_scale_as_max_not_sum() {
-    let _lock = XDG_ENV_LOCK.lock().unwrap();
+    let _lock = crate::lock_env();
     let td = tempfile::tempdir().unwrap();
     let shared_inflight = Arc::new(AtomicUsize::new(0));
     let shared_max = Arc::new(AtomicUsize::new(0));
@@ -717,7 +715,7 @@ fn parallel_connect_all_and_reload_config_scale_as_max_not_sum() {
 
 #[test]
 fn slow_stdio_drop_on_reconnect_does_not_block_manager_state_lock() {
-    let _lock = XDG_ENV_LOCK.lock().unwrap();
+    let _lock = crate::lock_env();
     let td = tempfile::tempdir().unwrap();
     let script_path = td.path().join("slow_exit_stdio.py");
     let py = r#"
@@ -838,7 +836,7 @@ time.sleep(1.0)
 
 #[test]
 fn precomputed_tool_stats_and_specs_accuracy_across_connect_load_disconnect() {
-    let _lock = XDG_ENV_LOCK.lock().unwrap();
+    let _lock = crate::lock_env();
     let td = tempfile::tempdir().unwrap();
 
     let small_srv = DelayedMockServer::start(

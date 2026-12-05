@@ -10,8 +10,6 @@ use blyte_cli::serve::TOKEN_HEADER;
 use blyte_cli::surface_dir::{surface_dir, write_record_in, SurfaceRecord};
 use blyte_cli::surface_notify::{notify_runs_changed, report, NotifyOutcome};
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
 struct StateHomeGuard {
     prev: Option<OsString>,
     _dir: tempfile::TempDir,
@@ -118,7 +116,7 @@ fn spawn_single_response_listener(
 
 #[test]
 fn start_record_with_null_surface_is_no_surface() {
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = crate::lock_env();
     let _state = StateHomeGuard::new();
     let dir = repo_dir();
     write_start_record(dir.path(), "T1", None);
@@ -133,7 +131,7 @@ fn start_record_with_null_surface_is_no_surface() {
 
 #[test]
 fn missing_start_record_is_failed() {
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = crate::lock_env();
     let _state = StateHomeGuard::new();
     let dir = repo_dir();
 
@@ -151,7 +149,7 @@ fn missing_start_record_is_failed() {
 
 #[test]
 fn a_running_surface_is_told() {
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = crate::lock_env();
     let _state = StateHomeGuard::new();
     let dir = repo_dir();
     let sid = "s0123456789abcdef";
@@ -189,7 +187,7 @@ fn a_running_surface_is_told() {
 
 #[test]
 fn two_surfaces_only_the_owner_is_told() {
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = crate::lock_env();
     let _state = StateHomeGuard::new();
     let dir = repo_dir();
 
@@ -231,7 +229,7 @@ fn two_surfaces_only_the_owner_is_told() {
 
 #[test]
 fn start_record_naming_missing_surface_directory_is_failed() {
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = crate::lock_env();
     let _state = StateHomeGuard::new();
     let dir = repo_dir();
     let sid = "sdeadbeefcafebabe";
@@ -251,7 +249,7 @@ fn start_record_naming_missing_surface_directory_is_failed() {
 
 #[test]
 fn record_present_without_token_file_is_no_surface() {
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = crate::lock_env();
     let _state = StateHomeGuard::new();
     let dir = repo_dir();
     let sid = "sabcdef0123456789";
@@ -264,7 +262,7 @@ fn record_present_without_token_file_is_no_surface() {
 
 #[test]
 fn a_dead_surface_is_reported_not_fatal() {
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = crate::lock_env();
     let _state = StateHomeGuard::new();
     let dir = repo_dir();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -307,7 +305,7 @@ fn a_dead_surface_is_reported_not_fatal() {
 
 #[test]
 fn an_unreadable_surface_file_is_reported() {
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = crate::lock_env();
     let _state = StateHomeGuard::new();
     let dir = repo_dir();
     let sid = "saaaa1111bbbb2222";
@@ -337,7 +335,7 @@ fn an_unreadable_surface_file_is_reported() {
 
 #[test]
 fn a_wrong_token_is_reported() {
-    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = crate::lock_env();
     let _state = StateHomeGuard::new();
     let dir = repo_dir();
     let sid = "scccc3333dddd4444";

@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use blyte_cli::serve::TOKEN_HEADER;
 
@@ -63,19 +63,24 @@ fn surface_listener(verdict_path: PathBuf) -> (u16, Arc<Mutex<Vec<RecordedNotify
     (port, recorded)
 }
 
-fn state_home() -> &'static Path {
-    static STATE_HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
-    STATE_HOME
-        .get_or_init(|| {
-            let dir = tempfile::tempdir().unwrap();
-            std::env::set_var("XDG_STATE_HOME", dir.path());
-            dir
-        })
-        .path()
+struct StateHome {
+    dir: tempfile::TempDir,
+    _env: crate::EnvGuard,
+}
+
+impl StateHome {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let env = crate::EnvGuard::new(&[("XDG_STATE_HOME", Some(dir.path().as_os_str()))]);
+        Self { dir, _env: env }
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
 }
 
 fn write_surface_files(repo_dir: &Path, surface_id: &str, port: u16, token: &str) {
-    let _ = state_home();
     blyte_cli::surface_dir::write_record_in(
         &blyte_cli::surface_dir::surface_dir(repo_dir, surface_id),
         &blyte_cli::surface_dir::SurfaceRecord {
@@ -137,11 +142,16 @@ fn seed_run(repo_dir: &Path, id: &str, surface: Option<&str>) {
     .unwrap();
 }
 
-fn run_review_verdict(repo_dir: &Path, id: &str, verdict: &str) -> std::process::Output {
+fn run_review_verdict(
+    repo_dir: &Path,
+    state_home: &Path,
+    id: &str,
+    verdict: &str,
+) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_blyte"))
         .args(["review", id, "--verdict", verdict])
         .current_dir(repo_dir)
-        .env("XDG_STATE_HOME", state_home())
+        .env("XDG_STATE_HOME", state_home)
         .env("BLYTE_NO_UPDATE_CHECK", "1")
         .env_remove("BLYTE_MODEL_SHELL")
         .output()
@@ -150,6 +160,7 @@ fn run_review_verdict(repo_dir: &Path, id: &str, verdict: &str) -> std::process:
 
 #[test]
 fn recording_a_verdict_tells_a_running_surface() {
+    let state = StateHome::new();
     let repo = init_repo();
     let id = "R_NOTIFY_OK";
     let sid = "saabbccdd11223344";
@@ -159,7 +170,7 @@ fn recording_a_verdict_tells_a_running_surface() {
     let (port, recorded) = surface_listener(verdict_path);
     write_surface_files(repo.path(), sid, port, "review-secret-token");
 
-    let out = run_review_verdict(repo.path(), id, "accepted");
+    let out = run_review_verdict(repo.path(), state.path(), id, "accepted");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
@@ -182,11 +193,12 @@ fn recording_a_verdict_tells_a_running_surface() {
 
 #[test]
 fn recording_a_verdict_without_a_surface_says_nothing_extra() {
+    let state = StateHome::new();
     let repo = init_repo();
     let id = "R_NO_SURFACE";
     seed_run(repo.path(), id, None);
 
-    let out = run_review_verdict(repo.path(), id, "accepted");
+    let out = run_review_verdict(repo.path(), state.path(), id, "accepted");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
@@ -200,6 +212,7 @@ fn recording_a_verdict_without_a_surface_says_nothing_extra() {
 
 #[test]
 fn a_surface_that_cannot_be_told_does_not_undo_the_verdict() {
+    let state = StateHome::new();
     let repo = init_repo();
     let id = "R_DEAD_SURFACE";
     let sid = "sdeadbeef00112233";
@@ -210,7 +223,7 @@ fn a_surface_that_cannot_be_told_does_not_undo_the_verdict() {
     drop(closed_listener);
     write_surface_files(repo.path(), sid, closed_port, "dead-review-token");
 
-    let out = run_review_verdict(repo.path(), id, "accepted");
+    let out = run_review_verdict(repo.path(), state.path(), id, "accepted");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(

@@ -20,8 +20,7 @@ fn command_matches_platform() {
 
 #[test]
 fn hold_no_keep_awake_env_does_nothing() {
-    std::env::set_var("BLYTE_NO_KEEP_AWAKE", "1");
+    let _env = crate::EnvGuard::new(&[("BLYTE_NO_KEEP_AWAKE", Some(std::ffi::OsStr::new("1")))]);
     let res = keep_awake::hold(999_999);
-    std::env::remove_var("BLYTE_NO_KEEP_AWAKE");
     assert_eq!(res, Ok(()));
 }

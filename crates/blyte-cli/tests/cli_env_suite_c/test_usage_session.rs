@@ -7,8 +7,6 @@ use blyte_agent::run::{Event, Outcome, RunReport};
 use blyte_cli::task_runner::{run_task_with_state_and_events, TaskConfig};
 use blyte_cli::usage_log::{read, session_from, Entry};
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
 struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
 impl EnvRestore {
@@ -127,7 +125,7 @@ struct SharedThreeTurnRun {
 fn shared_three_turn_run() -> &'static SharedThreeTurnRun {
     static RUN: OnceLock<SharedThreeTurnRun> = OnceLock::new();
     RUN.get_or_init(|| {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::lock_env();
         let dir = tempfile::tempdir().unwrap();
         let log_path = dir.path().join("usage.jsonl");
         let port = scripted_openai_server(three_turn_responses());

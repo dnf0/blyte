@@ -18,8 +18,6 @@ use blyte_cli::conversation_text::{
 use blyte_cli::repl::{ReplConfig, ReplSession};
 use blyte_provider::{Provider, ProviderError, Request, Response};
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
 struct XdgGuard {
     _lock: MutexGuard<'static, ()>,
     prev: Option<OsString>,
@@ -27,7 +25,7 @@ struct XdgGuard {
 
 impl XdgGuard {
     fn set(dir: &Path) -> Self {
-        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = crate::lock_env();
         let prev = std::env::var_os("XDG_CONFIG_HOME");
         std::env::set_var("XDG_CONFIG_HOME", dir);
         Self { _lock: lock, prev }

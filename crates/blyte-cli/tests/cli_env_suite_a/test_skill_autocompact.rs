@@ -390,7 +390,7 @@ fn marker_write_failure_names_marker_and_explains_key_was_set() {
 fn refresh_skills_forwards_autocompact_line_and_reports_stderr_cause_on_failure() {
     let home = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
-    std::env::set_var("BLYTE_STATE_DIR", state.path());
+    let _env = crate::EnvGuard::new(&[("BLYTE_STATE_DIR", Some(state.path().as_os_str()))]);
 
     // Set up an unedited installed skill as if an older version installed it (without marker).
     let skill_dir = home.path().join(".claude/skills/blyte-implementer");
