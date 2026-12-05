@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use blyte_agent::context::Conversational;
@@ -111,6 +111,7 @@ fn record(event: Event<'_>) -> RecordedEvent {
             reason,
         },
         Event::FirstOutput { .. }
+        | Event::TextDelta { .. }
         | Event::GateStart { .. }
         | Event::GateSlotWait { .. }
         | Event::Gate { .. }
@@ -418,5 +419,204 @@ fn emits_first_output_before_turn_using_stream_timing() {
     assert!(
         first_at < turn_at,
         "expected FirstOutput ({first_at:?}) to precede Turn emission ({turn_at:?})"
+    );
+}
+
+struct StreamingChunkProvider {
+    chunks: Vec<String>,
+    first_chunk_seen: Arc<std::sync::Condvar>,
+    first_chunk_gate: Arc<Mutex<bool>>,
+    release_second: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    call_count: Mutex<usize>,
+}
+
+impl Provider for StreamingChunkProvider {
+    fn complete(&self, _req: &Request) -> Result<Response, ProviderError> {
+        unreachable!("Runner must invoke complete_streaming")
+    }
+
+    fn complete_streaming(
+        &self,
+        _req: &Request,
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<Response, ProviderError> {
+        let mut count = self.call_count.lock().unwrap();
+        *count += 1;
+        let call = *count;
+        drop(count);
+
+        if call == 1 {
+            let mut full = String::new();
+            for (idx, chunk) in self.chunks.iter().enumerate() {
+                on_text(chunk);
+                full.push_str(chunk);
+                if idx == 0 {
+                    let mut seen = self.first_chunk_gate.lock().unwrap();
+                    *seen = true;
+                    self.first_chunk_seen.notify_all();
+                    drop(seen);
+
+                    let (lock, cv) = &*self.release_second;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cv.wait(released).unwrap();
+                    }
+                }
+            }
+            Ok(Response {
+                text: full,
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({"path": "a.txt"}),
+                    signature: None,
+                }],
+                usage: Usage::default(),
+                finish_reason: Some("tool_calls".into()),
+            })
+        } else {
+            on_text("done");
+            Ok(Response {
+                text: "done".into(),
+                tool_calls: Vec::new(),
+                usage: Usage::default(),
+                finish_reason: Some("stop".into()),
+            })
+        }
+    }
+
+    fn model_id(&self) -> String {
+        "streaming-chunk-provider".into()
+    }
+}
+
+#[test]
+fn emits_redacted_text_deltas_before_turn_and_tool_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+
+    let secret_part_1 = concat!("gh", "p_1234567890abcd");
+    let secret_part_2 = "ef1234567890abcdef1234";
+    let full_secret = format!("{secret_part_1}{secret_part_2}");
+
+    let first_chunk_seen = Arc::new(std::sync::Condvar::new());
+    let first_chunk_gate = Arc::new(Mutex::new(false));
+    let release_second = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+
+    let provider = Arc::new(StreamingChunkProvider {
+        chunks: vec![
+            "Working on it... ".into(),
+            format!("token {secret_part_1}"),
+            format!("{secret_part_2} ok"),
+        ],
+        first_chunk_seen: Arc::clone(&first_chunk_seen),
+        first_chunk_gate: Arc::clone(&first_chunk_gate),
+        release_second: Arc::clone(&release_second),
+        call_count: Mutex::new(0),
+    });
+
+    let timeline: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let timeline_for_thread = Arc::clone(&timeline);
+    let provider_for_thread = Arc::clone(&provider);
+    let root = dir.path().to_path_buf();
+
+    let handle = std::thread::spawn(move || {
+        let on_event = |e: Event<'_>| {
+            let mut log = timeline_for_thread.lock().unwrap();
+            match e {
+                Event::TextDelta { delta, text, .. } => {
+                    log.push(("text_delta".into(), format!("{delta}||{text}")));
+                }
+                Event::ToolStart { name, .. } => {
+                    log.push(("tool_start".into(), name.into()));
+                }
+                Event::Turn { text, .. } => {
+                    log.push(("turn".into(), text.into()));
+                }
+                _ => {}
+            }
+        };
+        let runner = Runner {
+            provider: provider_for_thread.as_ref(),
+            shell: &StubShell,
+            fs: &LocalFs,
+            context: &Conversational,
+            root,
+            budget: Budget {
+                max_turns: 5,
+                max_gate_attempts: 1,
+                max_duration: None,
+            },
+            rollback: false,
+            on_event: Some(&on_event),
+            research: false,
+            claim_check: false,
+            base_check: blyte_agent::run::BaseCheck::None,
+        };
+        let mut state = State::new("stream deltas", "");
+        let (outcome, _) = runner.run(&mut state);
+        assert_eq!(outcome, Outcome::Verified);
+    });
+
+    {
+        let mut seen = first_chunk_gate.lock().unwrap();
+        while !*seen {
+            seen = first_chunk_seen.wait(seen).unwrap();
+        }
+    }
+
+    let mid_events = timeline.lock().unwrap().clone();
+    assert!(
+        mid_events
+            .iter()
+            .any(|(kind, payload)| kind == "text_delta" && payload.contains("Working on it...")),
+        "expected first text_delta before provider returned, got: {mid_events:?}"
+    );
+    assert!(
+        !mid_events
+            .iter()
+            .any(|(kind, _)| kind == "tool_start" || kind == "turn"),
+        "expected no tool_start or turn before provider finished, got: {mid_events:?}"
+    );
+
+    {
+        let (lock, cv) = &*release_second;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    handle.join().unwrap();
+
+    let events = timeline.lock().unwrap().clone();
+    for (kind, payload) in &events {
+        if kind == "text_delta" {
+            assert!(
+                !payload.contains(&full_secret),
+                "{kind} leaked full secret: {payload}"
+            );
+            assert!(
+                !payload.contains(secret_part_1),
+                "{kind} leaked secret prefix across chunks: {payload}"
+            );
+        }
+    }
+    let first_delta_idx = events
+        .iter()
+        .position(|(k, _)| k == "text_delta")
+        .expect("expected text_delta");
+    let tool_idx = events
+        .iter()
+        .position(|(k, _)| k == "tool_start")
+        .expect("expected tool_start");
+    let first_turn_idx = events
+        .iter()
+        .position(|(k, _)| k == "turn")
+        .expect("expected turn");
+    assert!(first_delta_idx < tool_idx);
+    assert!(first_delta_idx < first_turn_idx);
+    assert!(
+        events
+            .iter()
+            .any(|(k, p)| k == "text_delta" && p.contains("[redacted github token]")),
+        "expected redacted placeholder in text_delta stream, got: {events:?}"
     );
 }

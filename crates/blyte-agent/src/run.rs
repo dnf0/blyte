@@ -209,6 +209,13 @@ pub enum Event<'e> {
     FirstOutput {
         at: std::time::Instant,
     },
+    /// Emitted incrementally as assistant text streams from the provider during a model call.
+    /// Both `delta` and `text` have already been secret-redacted.
+    TextDelta {
+        turn: u32,
+        delta: &'e str,
+        text: &'e str,
+    },
     Turn {
         n: u32,
         text: &'e str,
@@ -1565,8 +1572,32 @@ impl<'a> Runner<'a> {
                     req.timeout = Some(time_left);
                 }
                 let call_start = std::time::Instant::now();
-                match self.provider.complete(&req) {
-                    Ok(r) => break (r, call_start),
+                let mut stream_redactor = crate::redact::StreamingRedactor::new(redactor);
+                let result = self.provider.complete_streaming(&req, &mut |chunk| {
+                    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                        return;
+                    }
+                    if let Some((delta, text)) = stream_redactor.push(chunk) {
+                        self.emit(Event::TextDelta {
+                            turn,
+                            delta: &delta,
+                            text: &text,
+                        });
+                    }
+                });
+                match result {
+                    Ok(r) => {
+                        if !cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                            if let Some((delta, text)) = stream_redactor.finish() {
+                                self.emit(Event::TextDelta {
+                                    turn,
+                                    delta: &delta,
+                                    text: &text,
+                                });
+                            }
+                        }
+                        break (r, call_start);
+                    }
                     Err(e) => {
                         let (u_in, u_cached, u_out, u_think) = match &e {
                             ProviderError::NoAnswer { usage, .. } => {

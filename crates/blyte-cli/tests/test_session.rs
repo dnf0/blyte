@@ -2857,3 +2857,214 @@ fn incremental_redaction_redacts_newly_added_secrets_across_turns() {
         "secret4 leaked after conversation replacement: {rendered_replaced}"
     );
 }
+
+#[test]
+fn session_live_stream_broadcasts_redacted_deltas_clears_on_cancel_and_keeps_jsonl_clean() {
+    use blyte_cli::session::StreamEvent;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Condvar;
+
+    struct StreamingTestRunner {
+        turn_index: usize,
+        mid_turn_reached: Arc<(Mutex<bool>, Condvar)>,
+        release_turn: Arc<(Mutex<bool>, Condvar)>,
+        cancel_reached: Arc<(Mutex<bool>, Condvar)>,
+        cancelled_flag: Arc<AtomicBool>,
+    }
+
+    impl PromptRunner for StreamingTestRunner {
+        fn run(
+            &mut self,
+            _prompt: &str,
+            _model: &str,
+            _emit: &(dyn Fn(EntryBody) + Sync),
+        ) -> Result<(), String> {
+            unreachable!("Session must call run_with_stream")
+        }
+
+        fn run_with_stream(
+            &mut self,
+            _prompt: &str,
+            _model: &str,
+            emit: &(dyn Fn(EntryBody) + Sync),
+            _on_first_output: &(dyn Fn(Instant) + Sync),
+            on_text_delta: &(dyn Fn(&str, &str) + Sync),
+        ) -> Result<(), String> {
+            self.turn_index += 1;
+            if self.turn_index == 1 {
+                let p1 = concat!("gh", "p_1234567890abcd");
+                let p2 = "ef1234567890abcdef1234";
+                on_text_delta("hello ", "hello ");
+                on_text_delta(&format!("key={p1}"), &format!("hello key={p1}"));
+                on_text_delta(&format!("{p2} end"), &format!("hello key={p1}{p2} end"));
+
+                let (lock, cv) = &*self.mid_turn_reached;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+
+                let (rlock, rcv) = &*self.release_turn;
+                let mut rel = rlock.lock().unwrap();
+                while !*rel {
+                    rel = rcv.wait(rel).unwrap();
+                }
+
+                emit(EntryBody::ToolStarted {
+                    name: "read".into(),
+                    input: "Cargo.toml".into(),
+                });
+                emit(EntryBody::Turn {
+                    n: 1,
+                    text: "hello key=[redacted github token] end".into(),
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cost_usd: None,
+                    cached_tokens: None,
+                    thinking_tokens: None,
+                    first_event_ms: None,
+                    first_output_ms: None,
+                    total_ms: None,
+                    retries: None,
+                    retry_wait_ms: None,
+                });
+                Ok(())
+            } else {
+                on_text_delta("partial before cancel", "partial before cancel");
+                let (lock, cv) = &*self.cancel_reached;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+
+                while !self.cancelled_flag.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err("cancelled".into())
+            }
+        }
+
+        fn set_cancel_flag(&mut self, flag: Arc<AtomicBool>) {
+            let target = Arc::clone(&self.cancelled_flag);
+            std::thread::spawn(move || {
+                while !flag.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                target.store(true, Ordering::Release);
+            });
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("entries.jsonl");
+
+    let mid_turn_reached = Arc::new((Mutex::new(false), Condvar::new()));
+    let release_turn = Arc::new((Mutex::new(false), Condvar::new()));
+    let cancel_reached = Arc::new((Mutex::new(false), Condvar::new()));
+    let cancelled_flag = Arc::new(AtomicBool::new(false));
+
+    let runner = StreamingTestRunner {
+        turn_index: 0,
+        mid_turn_reached: Arc::clone(&mid_turn_reached),
+        release_turn: Arc::clone(&release_turn),
+        cancel_reached: Arc::clone(&cancel_reached),
+        cancelled_flag: Arc::clone(&cancelled_flag),
+    };
+
+    let session = Session::start_with_log("gemini-4-neon".into(), Some(log_path.clone()), |_| {
+        Box::new(runner)
+    })
+    .unwrap();
+
+    let (initial_snapshot, sub) = session.subscribe_stream();
+    assert!(initial_snapshot.is_none());
+
+    session.submit("first turn", Vec::new()).unwrap();
+
+    {
+        let (lock, cv) = &*mid_turn_reached;
+        let mut reached = lock.lock().unwrap();
+        while !*reached {
+            reached = cv.wait(reached).unwrap();
+        }
+    }
+
+    let draft = session
+        .streaming_draft()
+        .expect("expected active streaming_draft mid-turn");
+    assert!(draft.text.contains("hello "));
+    assert!(draft.text.contains("[redacted github token]"));
+    assert!(!draft.text.contains("ghp_1234567890abcd"));
+
+    let mut received = Vec::new();
+    while let Ok(ev) = sub.recv_timeout(Duration::from_millis(50)) {
+        received.push(ev);
+    }
+    assert!(matches!(
+        received.first(),
+        Some(StreamEvent::TurnStart { .. })
+    ));
+    assert!(
+        received
+            .iter()
+            .any(|ev| matches!(ev, StreamEvent::TextDelta { text, .. } if text.contains("[redacted github token]"))),
+        "expected redacted text_delta before turn end, got: {received:?}"
+    );
+    assert!(
+        !received
+            .iter()
+            .any(|ev| matches!(ev, StreamEvent::TurnEnd { .. })),
+        "turn_end must not fire while turn is still active"
+    );
+    for ev in &received {
+        if let StreamEvent::TextDelta { delta, text, .. } = ev {
+            assert!(!delta.contains("ghp_1234567890abcd"));
+            assert!(!text.contains("ghp_1234567890abcd"));
+        }
+    }
+
+    {
+        let (lock, cv) = &*release_turn;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    let mut saw_tool_start = false;
+    let mut saw_turn_end = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !saw_turn_end {
+        if let Ok(ev) = sub.recv_timeout(Duration::from_millis(50)) {
+            match ev {
+                StreamEvent::ToolStart { tool, .. } if tool == "read" => saw_tool_start = true,
+                StreamEvent::TurnEnd { .. } => saw_turn_end = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_tool_start, "expected ToolStart stream event");
+    assert!(saw_turn_end, "expected TurnEnd stream event");
+    assert!(session.streaming_draft().is_none());
+
+    let disk = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        !disk.contains("text_delta"),
+        "entries.jsonl must not contain streaming chunks: {disk}"
+    );
+
+    session.submit("second turn to cancel", Vec::new()).unwrap();
+    {
+        let (lock, cv) = &*cancel_reached;
+        let mut reached = lock.lock().unwrap();
+        while !*reached {
+            reached = cv.wait(reached).unwrap();
+        }
+    }
+    assert!(session.streaming_draft().is_some());
+    session.cancel_active_turn();
+
+    let mut saw_cancel_end = false;
+    let cancel_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < cancel_deadline && !saw_cancel_end {
+        if let Ok(StreamEvent::TurnEnd { .. }) = sub.recv_timeout(Duration::from_millis(50)) {
+            saw_cancel_end = true;
+        }
+    }
+    assert!(saw_cancel_end, "expected TurnEnd after cancellation");
+    assert!(session.streaming_draft().is_none());
+}

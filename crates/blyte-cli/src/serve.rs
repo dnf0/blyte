@@ -1,24 +1,25 @@
 use serde::Serialize;
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cli::SurfaceArgs;
-use crate::http::{Request, Response};
+use crate::http::{HandledResponse, Request, Response};
 use crate::open_window::OpenIn;
 use crate::queue_actions::{Action, Hold};
 use crate::repl::ReplConfig;
 use crate::requests::{Publisher, RealPublisher, RequestActionError, RequestsState};
 use crate::session::{
     AgentRunner, AnswerError, ApprovalAnswer, Attachment, EntryBody, PeerDelivery, PromptRunner,
-    Session,
+    Session, StreamEvent, StreamSubscription, StreamingDraft,
 };
 use crate::surface_dir::SurfaceRecord;
 
@@ -35,6 +36,9 @@ const RECONCILE_POLL_WAIT: Duration = Duration::from_millis(50);
 const TOKEN_BYTES: usize = 32;
 const MAX_PEER_TEXT_BYTES: usize = 16_384;
 const MAX_PEER_REPO_CHARS: usize = 200;
+const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const SSE_POLL_SLICE: Duration = Duration::from_millis(100);
+const STREAM_TOKEN_COOKIE: &str = "blyte_token";
 
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -399,6 +403,65 @@ fn has_valid_token(surface: &Surface, req: &Request) -> bool {
     constant_time_eq(provided.as_bytes(), surface.token.as_bytes())
 }
 
+fn has_valid_bearer_token(surface: &Surface, req: &Request) -> bool {
+    let mut values = req.header_values("Authorization");
+    let Some(raw) = values.next() else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let trimmed = raw.trim();
+    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        return false;
+    }
+    let provided = trimmed[7..].trim();
+    constant_time_eq(provided.as_bytes(), surface.token.as_bytes())
+}
+
+fn has_valid_cookie_token(surface: &Surface, req: &Request) -> bool {
+    let mut matched: Option<&str> = None;
+    for header in req.header_values("Cookie") {
+        for pair in header.split(';') {
+            let Some((name, value)) = pair.split_once('=') else {
+                continue;
+            };
+            if name.trim() == STREAM_TOKEN_COOKIE {
+                if matched.is_some() {
+                    return false;
+                }
+                matched = Some(value.trim());
+            }
+        }
+    }
+    matched.is_some_and(|provided| constant_time_eq(provided.as_bytes(), surface.token.as_bytes()))
+}
+
+fn has_valid_query_token(surface: &Surface, req: &Request) -> bool {
+    let mut values = req
+        .query
+        .iter()
+        .filter(|(k, _)| k == "token")
+        .map(|(_, v)| v.as_str());
+    let Some(provided) = values.next() else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    constant_time_eq(provided.as_bytes(), surface.token.as_bytes())
+}
+
+fn has_valid_stream_token(surface: &Surface, req: &Request) -> bool {
+    if surface.token.is_empty() {
+        return false;
+    }
+    has_valid_token(surface, req)
+        || has_valid_bearer_token(surface, req)
+        || has_valid_cookie_token(surface, req)
+        || has_valid_query_token(surface, req)
+}
+
 fn has_valid_message_credential(surface: &Surface, req: &Request) -> bool {
     if surface.message_credential.is_empty() {
         return false;
@@ -534,6 +597,7 @@ struct ReloadTrigger {
 
 fn handle_post_stop(surface: &Surface, stop_trigger: Option<&StopTrigger>) -> Response {
     surface.session.cancel_active_turn();
+    surface.session.close_streams();
     if let Some(trigger) = stop_trigger {
         let trigger = Arc::clone(trigger);
         std::thread::spawn(move || {
@@ -589,6 +653,7 @@ fn handle_post_reload(surface: &Surface, reload_trigger: Option<&ReloadTrigger>)
     if let Err(reason) = surface.session.try_begin_reload() {
         return json_error(409, reason);
     }
+    surface.session.close_streams();
     if let Some(trigger) = reload_trigger {
         if trigger.requested.swap(true, Ordering::SeqCst) {
             return json_error(409, "reload is already in progress");
@@ -708,6 +773,12 @@ fn session_response(surface: &Surface) -> Response {
         Ok(v) => v,
         Err(e) => return json_error(500, e),
     };
+    let streaming_draft = surface.session.streaming_draft().map(|draft| {
+        serde_json::json!({
+            "turn_id": draft.turn_id,
+            "text": draft.text,
+        })
+    });
     Response::json(
         200,
         &serde_json::json!({
@@ -727,8 +798,121 @@ fn session_response(surface: &Surface) -> Response {
             "last_seq": info.last_seq,
             "state": info.state,
             "context": context_json(surface),
+            "streaming_draft": streaming_draft,
         }),
     )
+}
+
+fn format_sse_frame(event_name: &str, data: &serde_json::Value) -> String {
+    let payload = serde_json::to_string(data).unwrap_or_else(|_| "{}".to_string());
+    format!("event: {event_name}\ndata: {payload}\n\n")
+}
+
+fn format_stream_event(event: &StreamEvent) -> String {
+    match event {
+        StreamEvent::TurnStart { turn_id } => {
+            format_sse_frame("turn_start", &serde_json::json!({ "turn_id": turn_id }))
+        }
+        StreamEvent::TextDelta {
+            turn_id,
+            delta,
+            text,
+        } => format_sse_frame(
+            "text_delta",
+            &serde_json::json!({
+                "turn_id": turn_id,
+                "delta": delta,
+                "text": text,
+            }),
+        ),
+        StreamEvent::ToolStart { turn_id, tool } => format_sse_frame(
+            "tool_start",
+            &serde_json::json!({
+                "turn_id": turn_id,
+                "tool": tool,
+            }),
+        ),
+        StreamEvent::TurnEnd { turn_id } => {
+            format_sse_frame("turn_end", &serde_json::json!({ "turn_id": turn_id }))
+        }
+    }
+}
+
+fn format_snapshot_frames(snapshot: Option<&StreamingDraft>) -> String {
+    let mut out = String::new();
+    if let Some(draft) = snapshot {
+        out.push_str(&format_sse_frame(
+            "turn_start",
+            &serde_json::json!({ "turn_id": draft.turn_id }),
+        ));
+        if !draft.text.is_empty() {
+            out.push_str(&format_sse_frame(
+                "text_delta",
+                &serde_json::json!({
+                    "turn_id": draft.turn_id,
+                    "delta": draft.text,
+                    "text": draft.text,
+                }),
+            ));
+        }
+    }
+    out
+}
+
+fn write_sse_chunk(stream: &mut TcpStream, bytes: &[u8]) -> bool {
+    stream.write_all(bytes).is_ok() && stream.flush().is_ok()
+}
+
+fn drive_session_sse(
+    stream: &mut TcpStream,
+    stopping: &AtomicBool,
+    snapshot: Option<StreamingDraft>,
+    sub: StreamSubscription,
+) {
+    let initial = format_snapshot_frames(snapshot.as_ref());
+    if !initial.is_empty() && !write_sse_chunk(stream, initial.as_bytes()) {
+        return;
+    }
+    let mut last_write = Instant::now();
+    loop {
+        if stopping.load(Ordering::Acquire) || crate::http::is_peer_closed(stream) {
+            return;
+        }
+        match sub.recv_timeout(SSE_POLL_SLICE) {
+            Ok(event) => {
+                let frame = format_stream_event(&event);
+                if !write_sse_chunk(stream, frame.as_bytes()) {
+                    return;
+                }
+                last_write = Instant::now();
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if last_write.elapsed() >= SSE_KEEPALIVE_INTERVAL {
+                    if !write_sse_chunk(stream, b": ping\n\n") {
+                        return;
+                    }
+                    last_write = Instant::now();
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+fn handle_session_stream_buffered(surface: &Surface) -> Response {
+    let body = format_snapshot_frames(surface.session.streaming_draft().as_ref());
+    Response {
+        status: 200,
+        content_type: "text/event-stream",
+        body: body.into_bytes(),
+    }
+}
+
+fn handle_session_stream_sse(surface: &Surface) -> HandledResponse {
+    let (snapshot, sub) = surface.session.subscribe_stream();
+    HandledResponse::Sse(Box::new(move |stream, stopping| {
+        drive_session_sse(stream, stopping, snapshot, sub);
+    }))
 }
 
 fn handle_events(surface: &Surface, req: &Request) -> Response {
@@ -2358,6 +2542,7 @@ fn handle_mcp_logout_server(surface: &Surface, name: &str) -> Response {
 enum ApiGetHandler {
     Session,
     Events,
+    Stream,
     Models,
     Runs,
     Requests,
@@ -2369,6 +2554,7 @@ enum ApiGetHandler {
 const API_GET_ROUTES: &[(&str, ApiGetHandler)] = &[
     ("/api/session", ApiGetHandler::Session),
     ("/api/session/events", ApiGetHandler::Events),
+    ("/api/session/stream", ApiGetHandler::Stream),
     ("/api/models", ApiGetHandler::Models),
     ("/api/runs", ApiGetHandler::Runs),
     ("/api/requests", ApiGetHandler::Requests),
@@ -2433,6 +2619,41 @@ pub fn route_arc(surface: &Arc<Surface>, req: &Request, now: u64) -> Response {
     route_inner(surface, Some(surface), req, now, None, None)
 }
 
+/// Routes a request to either a buffered HTTP response or a live SSE stream.
+pub fn route_handled(surface: &Arc<Surface>, req: &Request, now: u64) -> HandledResponse {
+    route_handled_inner(surface, Some(surface), req, now, None, None)
+}
+
+fn route_handled_inner(
+    surface: &Surface,
+    surface_arc: Option<&Arc<Surface>>,
+    req: &Request,
+    now: u64,
+    stop_trigger: Option<&StopTrigger>,
+    reload_trigger: Option<&ReloadTrigger>,
+) -> HandledResponse {
+    if req.path == "/api/session/stream" {
+        if !has_valid_stream_token(surface, req) {
+            return HandledResponse::Buffered(json_error(
+                403,
+                "missing or invalid surface token; open the page from the URL blyte printed",
+            ));
+        }
+        if req.method != "GET" {
+            return HandledResponse::Buffered(method_not_allowed(req));
+        }
+        return handle_session_stream_sse(surface);
+    }
+    HandledResponse::Buffered(route_inner(
+        surface,
+        surface_arc,
+        req,
+        now,
+        stop_trigger,
+        reload_trigger,
+    ))
+}
+
 fn route_inner(
     surface: &Surface,
     surface_arc: Option<&Arc<Surface>>,
@@ -2450,9 +2671,11 @@ fn route_inner(
 
     let is_health_get = req.path == "/api/health" && req.method == "GET";
     let is_open_post = req.path == "/api/open" && req.method == "POST";
+    let is_stream_get = req.path == "/api/session/stream" && req.method == "GET";
     if (req.path.starts_with("/api/") || req.method == "POST" || req.method == "DELETE")
         && !is_health_get
         && !is_open_post
+        && !(is_stream_get && has_valid_stream_token(surface, req))
         && !has_valid_token(surface, req)
     {
         return json_error(
@@ -2501,6 +2724,7 @@ fn route_inner(
             return match handler {
                 ApiGetHandler::Session => session_response(surface),
                 ApiGetHandler::Events => handle_events(surface, req),
+                ApiGetHandler::Stream => handle_session_stream_buffered(surface),
                 ApiGetHandler::Models => handle_models(surface),
                 ApiGetHandler::Runs => handle_runs(surface, now),
                 ApiGetHandler::Requests => handle_requests(surface),
@@ -3402,6 +3626,25 @@ fn spawn_reconcile_timer(surface: Arc<Surface>) -> ReconcileTimerGuard {
     }
 }
 
+/// Checks `entries_path` during `--resume` for an unconsumed `ContextReset` and clears any
+/// persisted conversation if present, propagating read/parse errors instead of swallowing them.
+pub fn apply_resume_context_reset(
+    entries_path: &Path,
+    loaded_conversation: &mut Option<crate::conversation_store::LoadedConversation>,
+    conversation_store: &mut crate::conversation_store::ConversationStore,
+    model: &str,
+) -> Result<bool, String> {
+    if !entries_path.exists() {
+        return Ok(false);
+    }
+    if crate::session::has_unconsumed_context_reset_in_file(entries_path)? {
+        *loaded_conversation = None;
+        conversation_store.rewrite(Some(model), None, &[])?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_inner<S>(
     args: &SurfaceArgs,
@@ -3658,15 +3901,15 @@ where
     };
     if is_resume {
         let entries_path = surface_record_dir.join("entries.jsonl");
-        if entries_path.exists()
-            && crate::session::has_unconsumed_context_reset_in_file(&entries_path).unwrap_or(false)
-        {
-            loaded_conversation = None;
-            if let Err(e) = conversation_store.rewrite(Some(&model), None, &[]) {
-                let _ = writeln!(err, "blyte: {e}");
-                let _ = err.flush();
-                return 1;
-            }
+        if let Err(e) = apply_resume_context_reset(
+            &entries_path,
+            &mut loaded_conversation,
+            &mut conversation_store,
+            &model,
+        ) {
+            let _ = writeln!(err, "blyte: {e}");
+            let _ = err.flush();
+            return 1;
         }
     }
     let (resume_memory, needs_digest_rewrite) = match loaded_conversation.as_mut() {
@@ -4062,8 +4305,8 @@ where
     let surface_for_reload = Arc::clone(&surface);
 
     let serve_result =
-        crate::http::serve_until(listener, should_stop, move |req| match now_duration() {
-            Ok(d) => route_inner(
+        crate::http::serve_until_handled(listener, should_stop, move |req| match now_duration() {
+            Ok(d) => route_handled_inner(
                 &surface,
                 Some(&surface),
                 req,
@@ -4071,9 +4314,10 @@ where
                 Some(&stop_trigger),
                 Some(&reload_trigger),
             ),
-            Err(e) => json_error(500, e),
+            Err(e) => HandledResponse::Buffered(json_error(500, e)),
         });
 
+    surface_for_reload.session.close_streams();
     drop(_land_tool_guard);
     drop(_publish_tool_guard);
     drop(timer_guard);

@@ -1508,8 +1508,19 @@ impl Gemini {
         started: Instant,
         timing: &mut StreamTiming,
     ) -> Result<Response, ProviderError> {
+        Self::parse_stream_timed_with_text(reader, cap, started, timing, None)
+    }
+
+    /// As [`Self::parse_stream_timed`], invoking `on_text` as non-thought assistant text arrives.
+    pub fn parse_stream_timed_with_text<R: std::io::BufRead>(
+        reader: R,
+        cap: Duration,
+        started: Instant,
+        timing: &mut StreamTiming,
+        on_text: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<Response, ProviderError> {
         let mut last_data = started;
-        let result = Self::read_stream(reader, cap, started, timing, &mut last_data);
+        let result = Self::read_stream(reader, cap, started, timing, &mut last_data, on_text);
         let trailing = duration_ms(last_data.elapsed());
         timing.max_gap_ms = timing.max_gap_ms.max(trailing);
         result
@@ -1521,6 +1532,7 @@ impl Gemini {
         started: Instant,
         timing: &mut StreamTiming,
         last_data: &mut Instant,
+        mut on_text: Option<&mut dyn FnMut(&str)>,
     ) -> Result<Response, ProviderError> {
         let mut merged_parts: Vec<Value> = Vec::new();
         let mut finish_reason: Option<Value> = None;
@@ -1659,6 +1671,18 @@ impl Gemini {
                             timing.first_output_ms = timing
                                 .first_output_ms
                                 .or(Some(duration_ms(now.duration_since(started))));
+                        }
+
+                        if !thought_flag {
+                            if let Some(text) = part
+                                .get("text")
+                                .and_then(|t| t.as_str())
+                                .filter(|s| !s.is_empty())
+                            {
+                                if let Some(cb) = on_text.as_deref_mut() {
+                                    cb(text);
+                                }
+                            }
                         }
 
                         if is_text_only && thought_flag {
@@ -2336,6 +2360,7 @@ impl Gemini {
         &self,
         req: &Request,
         timing: &mut Option<StreamTiming>,
+        on_text: Option<&mut dyn FnMut(&str)>,
     ) -> Result<Response, ProviderError> {
         let url = self.endpoint_url();
         let agent = crate::streaming_http_client().clone();
@@ -2446,7 +2471,13 @@ impl Gemini {
                 };
                 let reader = std::io::BufReader::new(channel_reader);
                 let mut call_timing = StreamTiming::default();
-                let parsed = Self::parse_stream_timed(reader, cap, started, &mut call_timing);
+                let parsed = Self::parse_stream_timed_with_text(
+                    reader,
+                    cap,
+                    started,
+                    &mut call_timing,
+                    on_text,
+                );
                 *timing = Some(call_timing);
                 parsed
             }
@@ -2467,7 +2498,19 @@ impl Provider for Gemini {
     fn complete(&self, req: &Request) -> Result<Response, ProviderError> {
         *self.last_timing.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let mut timing = None;
-        let result = self.complete_timed(req, &mut timing);
+        let result = self.complete_timed(req, &mut timing, None);
+        *self.last_timing.lock().unwrap_or_else(|e| e.into_inner()) = timing;
+        result
+    }
+
+    fn complete_streaming(
+        &self,
+        req: &Request,
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<Response, ProviderError> {
+        *self.last_timing.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut timing = None;
+        let result = self.complete_timed(req, &mut timing, Some(on_text));
         *self.last_timing.lock().unwrap_or_else(|e| e.into_inner()) = timing;
         result
     }

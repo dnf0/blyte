@@ -374,6 +374,240 @@ impl Redactor {
     }
 }
 
+const KEY_SECRET_PREFIXES: &[&str] = &[
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "AKIA",
+    "ASIA",
+    "sk-",
+    "sk_live_",
+    "rk_live_",
+    "AIza",
+    "xoxb-",
+    "xoxa-",
+    "xoxp-",
+    "xoxr-",
+    "xoxs-",
+];
+
+const WORD_SECRET_PREFIXES: &[&str] = &[
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "AKIA",
+    "ASIA",
+];
+
+fn is_word_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_url_delim(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'"' | b'\'' | b'<' | b'>' | b'`' | b'?' | b'#' | b'[' | b']' | b'(' | b')'
+        )
+}
+
+fn matches_or_prefix_of_any(tok: &str, prefixes: &[&str]) -> bool {
+    !tok.is_empty()
+        && prefixes
+            .iter()
+            .any(|p| p.starts_with(tok) || tok.starts_with(p))
+}
+
+/// Incremental secret redactor for streamed assistant text chunks.
+///
+/// Holds back any trailing fragment that could complete a secret pattern or literal secret value
+/// on a subsequent chunk so secrets never leak across chunk boundaries, while releasing normal
+/// prose immediately.
+pub struct StreamingRedactor<'a> {
+    redactor: &'a Redactor,
+    raw: String,
+    emitted: String,
+}
+
+impl<'a> StreamingRedactor<'a> {
+    pub fn new(redactor: &'a Redactor) -> Self {
+        Self {
+            redactor,
+            raw: String::new(),
+            emitted: String::new(),
+        }
+    }
+
+    /// Resets accumulated state (for example, before retrying a failed model call).
+    pub fn reset(&mut self) {
+        self.raw.clear();
+        self.emitted.clear();
+    }
+
+    /// Returns the length in bytes of the raw text buffered so far.
+    pub fn raw_len(&self) -> usize {
+        self.raw.len()
+    }
+
+    /// Replaces the buffered text with a freshly redacted full snapshot, preserving incremental
+    /// tracking for any subsequent deltas.
+    pub fn replace_snapshot(&mut self, text: &str) -> Option<(String, String)> {
+        self.raw.clear();
+        self.raw.push_str(text);
+        let redacted = self.redactor.apply(&self.raw);
+        let safe_end = self.safe_prefix_len(&redacted);
+        self.advance(&redacted[..safe_end])
+    }
+
+    /// Appends a raw text chunk and returns `(delta, full_redacted_text)` when new safe text is
+    /// ready to emit.
+    pub fn push(&mut self, chunk: &str) -> Option<(String, String)> {
+        if chunk.is_empty() {
+            return None;
+        }
+        self.raw.push_str(chunk);
+        let redacted = self.redactor.apply(&self.raw);
+        let safe_end = self.safe_prefix_len(&redacted);
+        self.advance(&redacted[..safe_end])
+    }
+
+    /// Flushes any remaining held-back tail at the end of a completed stream.
+    pub fn finish(&mut self) -> Option<(String, String)> {
+        if self.raw.is_empty() {
+            return None;
+        }
+        let redacted = self.redactor.apply(&self.raw);
+        self.advance(&redacted)
+    }
+
+    fn advance(&mut self, safe: &str) -> Option<(String, String)> {
+        if safe == self.emitted {
+            return None;
+        }
+        if let Some(delta) = safe.strip_prefix(&self.emitted) {
+            if delta.is_empty() {
+                return None;
+            }
+            let delta = delta.to_string();
+            self.emitted.push_str(&delta);
+            Some((delta, self.emitted.clone()))
+        } else {
+            self.emitted.clear();
+            self.emitted.push_str(safe);
+            Some((String::new(), self.emitted.clone()))
+        }
+    }
+
+    fn safe_prefix_len(&self, redacted: &str) -> usize {
+        let mut safe_end = redacted.len();
+        let bytes = redacted.as_bytes();
+
+        for (_, val) in &self.redactor.pairs {
+            let vbytes = val.as_bytes();
+            let max_k = vbytes.len().saturating_sub(1).min(bytes.len());
+            for k in (1..=max_k).rev() {
+                if !val.is_char_boundary(k) {
+                    continue;
+                }
+                if bytes.ends_with(&vbytes[..k]) {
+                    safe_end = safe_end.min(bytes.len() - k);
+                    break;
+                }
+            }
+        }
+
+        const PEM_PREFIX: &str = "-----BEGIN ";
+        if let Some(abs) = redacted.rfind("-----BEGIN") {
+            safe_end = safe_end.min(abs);
+        } else {
+            for k in (1..PEM_PREFIX.len().min(bytes.len() + 1)).rev() {
+                if bytes.ends_with(&PEM_PREFIX.as_bytes()[..k]) {
+                    safe_end = safe_end.min(bytes.len() - k);
+                    break;
+                }
+            }
+        }
+
+        let key_tok_start = bytes
+            .iter()
+            .rposition(|&b| !is_key_token_char(b))
+            .map_or(0, |i| i + 1);
+        if matches_or_prefix_of_any(&redacted[key_tok_start..], KEY_SECRET_PREFIXES) {
+            safe_end = safe_end.min(key_tok_start);
+        }
+
+        let word_tok_start = bytes
+            .iter()
+            .rposition(|&b| !is_word_char(b))
+            .map_or(0, |i| i + 1);
+        if matches_or_prefix_of_any(&redacted[word_tok_start..], WORD_SECRET_PREFIXES) {
+            safe_end = safe_end.min(word_tok_start);
+        }
+
+        let url_start = bytes
+            .iter()
+            .rposition(|&b| is_url_delim(b))
+            .map_or(0, |i| i + 1);
+        let url_tail = &redacted[url_start..];
+        if let Some(scheme_sep) = url_tail.find("://") {
+            let after_scheme = &url_tail[scheme_sep + 3..];
+            if let Some(colon_rel) = after_scheme.find(':') {
+                let pass_start = url_start + scheme_sep + 3 + colon_rel + 1;
+                if !redacted[pass_start..].starts_with("[redacted password]") {
+                    safe_end = safe_end.min(pass_start);
+                }
+            }
+        }
+
+        let line_start = bytes
+            .iter()
+            .rposition(|&b| b == b'\n' || b == b'\r')
+            .map_or(0, |i| i + 1);
+        let line_tail = &redacted[line_start..];
+        let lower = line_tail.to_ascii_lowercase();
+        if let Some(auth_rel) = lower.rfind("authorization") {
+            let left_ok = auth_rel == 0 || !is_word_char(lower.as_bytes()[auth_rel - 1]);
+            if left_ok {
+                let rest = &lower[auth_rel + "authorization".len()..];
+                let rest_trim = rest.trim_start_matches([' ', '\t']);
+                if let Some(after_colon) = rest_trim.strip_prefix(':') {
+                    let after_colon_trim = after_colon.trim_start_matches([' ', '\t']);
+                    if let Some(after_bearer) = after_colon_trim.strip_prefix("bearer") {
+                        let ws_len = after_bearer
+                            .bytes()
+                            .take_while(|&b| b == b' ' || b == b'\t')
+                            .count();
+                        if ws_len > 0 {
+                            let token_part = &after_bearer[ws_len..];
+                            let token_abs = redacted.len() - token_part.len();
+                            let has_delim = token_part.bytes().any(|b| {
+                                b.is_ascii_whitespace()
+                                    || matches!(b, b'"' | b'\'' | b'<' | b'>' | b'`')
+                            });
+                            if !has_delim
+                                && !redacted[token_abs..].starts_with("[redacted bearer token]")
+                            {
+                                safe_end = safe_end.min(token_abs);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        while safe_end > 0 && !redacted.is_char_boundary(safe_end) {
+            safe_end -= 1;
+        }
+        safe_end
+    }
+}
+
 fn in_git_tree(root: &Path) -> Result<bool, String> {
     if std::env::var_os("GIT_DIR").is_some() {
         return Ok(true);

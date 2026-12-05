@@ -604,6 +604,21 @@ pub struct ModelInfo {
 pub trait Provider {
     /// One blocking model call.
     fn complete(&self, req: &Request) -> Result<Response, ProviderError>;
+    /// One blocking model call, invoking `on_text` as assistant text deltas arrive.
+    ///
+    /// Providers that do not stream incrementally fall back to [`Self::complete`] and emit
+    /// the completed text once if non-empty.
+    fn complete_streaming(
+        &self,
+        req: &Request,
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<Response, ProviderError> {
+        let resp = self.complete(req)?;
+        if !resp.text.is_empty() {
+            on_text(&resp.text);
+        }
+        Ok(resp)
+    }
     /// Identifier recorded in telemetry, e.g. `gemini/gemini-3.8-flash`.
     fn model_id(&self) -> String;
     /// Effort level if configured for this provider, e.g. "high".
