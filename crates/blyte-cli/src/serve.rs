@@ -55,6 +55,54 @@ pub type CustomAuthLoginRunner = Arc<
         + Sync,
 >;
 
+/// Outcome of requesting another running surface to stop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeerStopOutcome {
+    /// Target surface accepted the stop request (and exited or is exiting).
+    Stopped,
+    /// Target surface rejected the stop request with 409 because a turn is active.
+    Busy(String),
+    /// Target surface could not be stopped.
+    Failed(String),
+}
+
+/// Outcome of requesting another running surface to reload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeerReloadOutcome {
+    /// Target surface accepted the reload request.
+    Reloaded,
+    /// Target surface skipped reloading (for example, busy with a turn).
+    Skipped(String),
+    /// Target surface failed to reload.
+    Failed(String),
+}
+
+/// Closure listing all currently live surface registry entries.
+pub type ListLiveSurfacesFn =
+    Arc<dyn Fn() -> Result<Vec<crate::surface_registry::RegistryEntry>, String> + Send + Sync>;
+/// Closure reporting whether a live registry entry is running a stale binary.
+pub type SurfaceStaleCheckFn =
+    Arc<dyn Fn(&crate::surface_registry::RegistryEntry) -> Result<bool, String> + Send + Sync>;
+/// Closure requesting a peer surface to stop with the given `force` flag.
+pub type StopPeerSurfaceFn =
+    Arc<dyn Fn(&crate::surface_registry::RegistryEntry, bool) -> PeerStopOutcome + Send + Sync>;
+/// Closure requesting a peer surface to reload.
+pub type ReloadPeerSurfaceFn =
+    Arc<dyn Fn(&crate::surface_registry::RegistryEntry) -> PeerReloadOutcome + Send + Sync>;
+
+/// Injectable operations backing `POST /api/surfaces/stop` and `POST /api/surfaces/reload-all`.
+#[derive(Clone)]
+pub struct SurfaceControlOps {
+    /// Lists all currently live surface registry entries.
+    pub list_live: ListLiveSurfacesFn,
+    /// Reports whether the given live registry entry is running a stale binary.
+    pub is_stale: SurfaceStaleCheckFn,
+    /// Requests a peer surface to stop with the given `force` flag.
+    pub stop_peer: StopPeerSurfaceFn,
+    /// Requests a peer surface to reload.
+    pub reload_peer: ReloadPeerSurfaceFn,
+}
+
 /// Per-provider health entry included in `GET /api/health/provider`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ProviderHealthEntry {
@@ -204,6 +252,7 @@ pub struct OpenCodes {
     custom_auth_checker: Mutex<Option<CustomAuthChecker>>,
     custom_auth_login_runner: Mutex<Option<CustomAuthLoginRunner>>,
     custom_auth_user_path: Mutex<Option<Option<PathBuf>>>,
+    surface_control_ops: Mutex<Option<SurfaceControlOps>>,
 }
 
 impl OpenCodes {
@@ -220,6 +269,7 @@ impl OpenCodes {
             custom_auth_checker: Mutex::new(None),
             custom_auth_login_runner: Mutex::new(None),
             custom_auth_user_path: Mutex::new(None),
+            surface_control_ops: Mutex::new(None),
         }
     }
 
@@ -368,6 +418,22 @@ impl Surface {
         if let Ok(mut guard) = self.open_codes.provider_reauth_runner.lock() {
             *guard = Some(runner);
         }
+    }
+
+    /// Installs custom multi-surface stop and reload-all operations for this surface.
+    pub fn set_surface_control_ops(&self, ops: SurfaceControlOps) {
+        if let Ok(mut guard) = self.open_codes.surface_control_ops.lock() {
+            *guard = Some(ops);
+        }
+    }
+
+    fn surface_control_ops(&self) -> SurfaceControlOps {
+        if let Ok(guard) = self.open_codes.surface_control_ops.lock() {
+            if let Some(ops) = guard.as_ref() {
+                return ops.clone();
+            }
+        }
+        default_surface_control_ops()
     }
 
     /// Installs a custom CLI authentication checker for this surface and clears any cached status.
@@ -734,6 +800,269 @@ fn handle_surfaces(surface: &Surface) -> Response {
         }
         Err(e) => json_error(500, e),
     }
+}
+
+fn read_peer_surface_token(
+    entry: &crate::surface_registry::RegistryEntry,
+) -> Result<String, String> {
+    let token_path = blyte_agent::sandbox::surface_token_path_for_id(&entry.id)?;
+    let raw_token = std::fs::read_to_string(&token_path).map_err(|_| {
+        format!(
+            "surface {} has no usable token at {}",
+            entry.name,
+            token_path.display()
+        )
+    })?;
+    let token = raw_token.trim();
+    if token.is_empty() || token.contains(['\n', '\r']) {
+        return Err(format!(
+            "surface {} has no usable token at {}",
+            entry.name,
+            token_path.display()
+        ));
+    }
+    Ok(token.to_string())
+}
+
+fn wait_for_peer_stopped_briefly(entry: &crate::surface_registry::RegistryEntry) {
+    let Ok(registry_dir) = crate::surface_registry::registry_dir() else {
+        return;
+    };
+    let reg_path = crate::surface_registry::entry_path(&registry_dir, &entry.id);
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], entry.port));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let port_closed = TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_err();
+        if port_closed {
+            if !reg_path.exists() {
+                return;
+            }
+            if !crate::surface_dir::pid_exists(entry.pid) {
+                let _ = crate::surface_registry::remove_entry(&registry_dir, &entry.id);
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn default_surface_control_ops() -> SurfaceControlOps {
+    SurfaceControlOps {
+        list_live: Arc::new(|| {
+            let dir = crate::surface_registry::registry_dir()?;
+            let listing = crate::surface_registry::live_entries(&dir)?;
+            Ok(listing.entries)
+        }),
+        is_stale: Arc::new(|entry| entry.runtime.is_stale()),
+        stop_peer: Arc::new(|entry, force| {
+            let token = match read_peer_surface_token(entry) {
+                Ok(t) => t,
+                Err(e) => return PeerStopOutcome::Failed(e),
+            };
+            match crate::surfaces_cmd::request_stop(entry, &token, force) {
+                Ok(()) => {
+                    wait_for_peer_stopped_briefly(entry);
+                    PeerStopOutcome::Stopped
+                }
+                Err(e) if e.contains("(HTTP 409)") => PeerStopOutcome::Busy(e),
+                Err(e) => PeerStopOutcome::Failed(e),
+            }
+        }),
+        reload_peer: Arc::new(|entry| {
+            let token = match read_peer_surface_token(entry) {
+                Ok(t) => t,
+                Err(e) => return PeerReloadOutcome::Failed(e),
+            };
+            match crate::surfaces_cmd::request_reload(entry, &token) {
+                Ok(()) => PeerReloadOutcome::Reloaded,
+                Err(e) if e.contains("(HTTP 409)") => PeerReloadOutcome::Skipped(e),
+                Err(e) => PeerReloadOutcome::Failed(e),
+            }
+        }),
+    }
+}
+
+fn extract_json_error_message(resp: &Response) -> Result<String, String> {
+    let value: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|err| {
+        format!(
+            "failed to parse HTTP {} error response body as JSON: {err}",
+            resp.status
+        )
+    })?;
+    let Some(error_field) = value.get("error") else {
+        return Err(format!(
+            "HTTP {} error response is missing required field `error`",
+            resp.status
+        ));
+    };
+    let Some(msg) = error_field.as_str() else {
+        return Err(format!(
+            "HTTP {} error response field `error` must be a string",
+            resp.status
+        ));
+    };
+    if msg.trim().is_empty() {
+        return Err(format!(
+            "HTTP {} error response field `error` is empty",
+            resp.status
+        ));
+    }
+    Ok(msg.to_string())
+}
+
+fn handle_post_surfaces_stop(
+    surface: &Surface,
+    req: &Request,
+    stop_trigger: Option<&StopTrigger>,
+) -> Response {
+    let obj = match parse_json_object(&req.body) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let Some(raw_id) = obj.get("id").and_then(|v| v.as_str()) else {
+        return json_error(400, "missing or invalid field `id`");
+    };
+    let id = raw_id.trim();
+    if id.is_empty() {
+        return json_error(400, "field `id` must not be empty");
+    }
+    let force = match obj.get("force") {
+        None => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(_) => return json_error(400, "field `force` must be a boolean"),
+    };
+    if id == surface.surface_id {
+        return handle_post_api_stop(surface, req, stop_trigger);
+    }
+    let ops = surface.surface_control_ops();
+    let entries = match (ops.list_live)() {
+        Ok(entries) => entries,
+        Err(e) => return json_error(500, e),
+    };
+    let Some(target) = entries.into_iter().find(|entry| entry.id == id) else {
+        return json_error(404, format!("no running surface with id {id}"));
+    };
+    match (ops.stop_peer)(&target, force) {
+        PeerStopOutcome::Stopped => Response::json(
+            200,
+            &serde_json::json!({
+                "stopped": true,
+                "id": target.id,
+            }),
+        ),
+        PeerStopOutcome::Busy(msg) => json_error(409, msg),
+        PeerStopOutcome::Failed(msg) => json_error(502, msg),
+    }
+}
+
+fn handle_post_surfaces_reload_all(
+    surface: &Surface,
+    reload_trigger: Option<&ReloadTrigger>,
+) -> Response {
+    let ops = surface.surface_control_ops();
+    let mut entries = match (ops.list_live)() {
+        Ok(entries) => entries,
+        Err(e) => return json_error(500, e),
+    };
+    entries.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.started_at.cmp(&b.started_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut reloaded: Vec<serde_json::Value> = Vec::new();
+    let mut skipped: Vec<serde_json::Value> = Vec::new();
+    let mut failed: Vec<serde_json::Value> = Vec::new();
+    let mut other_stale: Vec<crate::surface_registry::RegistryEntry> = Vec::new();
+    let mut self_stale: Option<crate::surface_registry::RegistryEntry> = None;
+
+    for entry in entries {
+        match (ops.is_stale)(&entry) {
+            Ok(false) => {}
+            Ok(true) => {
+                if entry.id == surface.surface_id {
+                    self_stale = Some(entry);
+                } else {
+                    other_stale.push(entry);
+                }
+            }
+            Err(err) => {
+                failed.push(serde_json::json!({
+                    "id": entry.id,
+                    "name": entry.name,
+                    "error": err,
+                }));
+            }
+        }
+    }
+
+    for entry in other_stale {
+        match (ops.reload_peer)(&entry) {
+            PeerReloadOutcome::Reloaded => {
+                reloaded.push(serde_json::json!({
+                    "id": entry.id,
+                    "name": entry.name,
+                }));
+            }
+            PeerReloadOutcome::Skipped(reason) => {
+                skipped.push(serde_json::json!({
+                    "id": entry.id,
+                    "name": entry.name,
+                    "reason": reason,
+                }));
+            }
+            PeerReloadOutcome::Failed(error) => {
+                failed.push(serde_json::json!({
+                    "id": entry.id,
+                    "name": entry.name,
+                    "error": error,
+                }));
+            }
+        }
+    }
+
+    let mut self_reloading = false;
+    if let Some(entry) = self_stale {
+        let resp = handle_post_reload(surface, reload_trigger);
+        if resp.status == 200 {
+            self_reloading = true;
+            reloaded.push(serde_json::json!({
+                "id": entry.id,
+                "name": entry.name,
+            }));
+        } else if resp.status == 409 {
+            let reason = match extract_json_error_message(&resp) {
+                Ok(reason) => reason,
+                Err(err) => return json_error(500, err),
+            };
+            skipped.push(serde_json::json!({
+                "id": entry.id,
+                "name": entry.name,
+                "reason": reason,
+            }));
+        } else {
+            let error = match extract_json_error_message(&resp) {
+                Ok(error) => error,
+                Err(err) => return json_error(500, err),
+            };
+            failed.push(serde_json::json!({
+                "id": entry.id,
+                "name": entry.name,
+                "error": error,
+            }));
+        }
+    }
+
+    Response::json(
+        200,
+        &serde_json::json!({
+            "reloaded": reloaded,
+            "self_reloading": self_reloading,
+            "skipped": skipped,
+            "failed": failed,
+        }),
+    )
 }
 
 fn handle_post_start_surface(req: &Request) -> Response {
@@ -3902,6 +4231,18 @@ fn route_inner(
             }
             handle_post_start_surface(req)
         }
+        "/api/surfaces/stop" => {
+            if req.method != "POST" {
+                return method_not_allowed(req);
+            }
+            handle_post_surfaces_stop(surface, req, stop_trigger)
+        }
+        "/api/surfaces/reload-all" => {
+            if req.method != "POST" {
+                return method_not_allowed(req);
+            }
+            handle_post_surfaces_reload_all(surface, reload_trigger)
+        }
         "/api/session/stop" => {
             if req.method != "POST" {
                 return method_not_allowed(req);
@@ -6257,5 +6598,42 @@ mod tests {
         assert!(html.contains("function buildMcpServerCard("));
         assert!(html.contains("function buildCommandPaletteItems("));
         assert!(html.contains("async function init("));
+    }
+
+    #[test]
+    fn extract_json_error_message_errors_on_invalid_json_or_missing_error_field() {
+        let ok_resp = json_error(409, "cannot reload while a turn is in progress");
+        assert_eq!(
+            extract_json_error_message(&ok_resp).unwrap(),
+            "cannot reload while a turn is in progress"
+        );
+
+        let invalid_json = Response::text(500, "not-json");
+        let err = extract_json_error_message(&invalid_json).unwrap_err();
+        assert!(
+            err.contains("500") && err.contains("JSON"),
+            "unexpected error: {err}"
+        );
+
+        let missing_field = Response::json(409, &serde_json::json!({ "message": "busy" }));
+        let err = extract_json_error_message(&missing_field).unwrap_err();
+        assert!(
+            err.contains("409") && err.contains("missing") && err.contains("error"),
+            "unexpected error: {err}"
+        );
+
+        let non_string_field = Response::json(500, &serde_json::json!({ "error": 42 }));
+        let err = extract_json_error_message(&non_string_field).unwrap_err();
+        assert!(
+            err.contains("500") && err.contains("error") && err.contains("string"),
+            "unexpected error: {err}"
+        );
+
+        let empty_field = Response::json(409, &serde_json::json!({ "error": "   " }));
+        let err = extract_json_error_message(&empty_field).unwrap_err();
+        assert!(
+            err.contains("409") && err.contains("error") && err.contains("empty"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -43,6 +43,9 @@
     let surfaceStartError = "";
     let surfaceStartControls = null;
     let surfaceStopConfirming = false;
+    const surfaceStopStates = new Map();
+    let reloadAllStaleInFlight = false;
+    let reloadAllStaleSummary = "";
     let latestWaitingSurfaces = [];
     let cachedRunningSurfaces = [];
     let cachedSurfacesUpdatedAt = 0;
@@ -1294,7 +1297,48 @@
       }
     }
 
-    async function stopCurrentSurface(name, stopBtn, errorEl, force) {
+    function setSurfaceStopState(surfaceId, stateValue) {
+      if (stateValue && stateValue !== "idle") {
+        surfaceStopStates.set(surfaceId, stateValue);
+      } else {
+        surfaceStopStates.delete(surfaceId);
+      }
+      surfaceStopConfirming = surfaceStopStates.size > 0;
+    }
+
+    function clearAllSurfaceStopStates() {
+      surfaceStopStates.clear();
+      surfaceStopConfirming = false;
+    }
+
+    function applyStopButtonState(stopBtn, stateValue) {
+      if (!stopBtn) return;
+      if (stateValue === "confirm") {
+        stopBtn.disabled = false;
+        stopBtn.textContent = "Stop this surface?";
+        stopBtn.className = "surface-switcher-stop-btn surface-switcher-stop-confirm";
+        stopBtn.setAttribute("data-stop-state", "confirm");
+      } else if (stateValue === "force") {
+        stopBtn.disabled = false;
+        stopBtn.textContent = "Force stop?";
+        stopBtn.className = "surface-switcher-stop-btn surface-switcher-stop-confirm";
+        stopBtn.setAttribute("data-stop-state", "force");
+      } else {
+        stopBtn.disabled = false;
+        stopBtn.textContent = "Stop";
+        stopBtn.className = "surface-switcher-stop-btn";
+        stopBtn.setAttribute("data-stop-state", "idle");
+      }
+    }
+
+    async function stopCurrentSurface(id, name, stopBtn, errorEl, force, renderedSurfaces) {
+      const sourceList = Array.isArray(renderedSurfaces) && renderedSurfaces.length > 0
+        ? renderedSurfaces
+        : cachedRunningSurfaces;
+      const nextRunning = sourceList.find(
+        s => s && !s.current && typeof s.url === "string" && s.url.length > 0
+      ) || null;
+
       const headers = { "Content-Type": "application/json" };
       if (surfaceToken) {
         headers[TOKEN_HEADER] = surfaceToken;
@@ -1308,13 +1352,8 @@
           body: payload,
         });
       } catch (err) {
-        surfaceStopConfirming = false;
-        if (stopBtn) {
-          stopBtn.disabled = false;
-          stopBtn.textContent = "Stop";
-          stopBtn.className = "surface-switcher-stop-btn";
-          stopBtn.setAttribute("data-stop-state", "idle");
-        }
+        setSurfaceStopState(id, "idle");
+        applyStopButtonState(stopBtn, "idle");
         if (errorEl) {
           errorEl.textContent = err && err.message ? err.message : String(err);
           errorEl.hidden = false;
@@ -1328,36 +1367,82 @@
       if (!res.ok) {
         const errMsg = await parseErrorPayload(res, "/api/stop");
         if (res.status === 409 && !force) {
-          surfaceStopConfirming = true;
-          if (stopBtn) {
-            stopBtn.disabled = false;
-            stopBtn.textContent = "Force stop?";
-            stopBtn.className = "surface-switcher-stop-btn surface-switcher-stop-confirm";
-            stopBtn.setAttribute("data-stop-state", "force");
-          }
+          setSurfaceStopState(id, "force");
+          applyStopButtonState(stopBtn, "force");
           if (errorEl) {
             errorEl.textContent = errMsg;
             errorEl.hidden = false;
           }
           return;
         }
-        surfaceStopConfirming = false;
-        if (stopBtn) {
-          stopBtn.disabled = false;
-          stopBtn.textContent = "Stop";
-          stopBtn.className = "surface-switcher-stop-btn";
-          stopBtn.setAttribute("data-stop-state", "idle");
-        }
+        setSurfaceStopState(id, "idle");
+        applyStopButtonState(stopBtn, "idle");
         if (errorEl) {
           errorEl.textContent = errMsg;
           errorEl.hidden = false;
         }
         return;
       }
-      surfaceStopConfirming = false;
+      clearAllSurfaceStopStates();
       stopAllPolling();
-      closeSurfaceSwitcher();
-      showSurfaceStopped(name);
+      if (nextRunning) {
+        navigateToSurface(nextRunning.url);
+      } else {
+        closeSurfaceSwitcher();
+        showSurfaceStopped(name);
+      }
+    }
+
+    async function stopOtherSurface(id, stopBtn, errorEl, force) {
+      const headers = { "Content-Type": "application/json" };
+      if (surfaceToken) {
+        headers[TOKEN_HEADER] = surfaceToken;
+      }
+      let res;
+      try {
+        res = await fetch("/api/surfaces/stop", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ id, force: Boolean(force) }),
+        });
+      } catch (err) {
+        setSurfaceStopState(id, "idle");
+        applyStopButtonState(stopBtn, "idle");
+        if (errorEl) {
+          errorEl.textContent = err && err.message ? err.message : String(err);
+          errorEl.hidden = false;
+        }
+        return;
+      }
+      if (res.status === 403) {
+        stopAllPolling();
+        clearSurfaceToken();
+      }
+      if (!res.ok) {
+        const errMsg = await parseErrorPayload(res, "/api/surfaces/stop");
+        if (res.status === 409 && !force) {
+          setSurfaceStopState(id, "force");
+          applyStopButtonState(stopBtn, "force");
+          if (errorEl) {
+            errorEl.textContent = errMsg;
+            errorEl.hidden = false;
+          }
+          return;
+        }
+        setSurfaceStopState(id, "idle");
+        applyStopButtonState(stopBtn, "idle");
+        if (errorEl) {
+          errorEl.textContent = errMsg;
+          errorEl.hidden = false;
+        }
+        return;
+      }
+      setSurfaceStopState(id, "idle");
+      cachedRunningSurfaces = cachedRunningSurfaces.filter(s => !s || String(s.id) !== id);
+      if (commandPaletteOpen) {
+        renderCommandPalette();
+      }
+      await refreshSurfacesInBackground({ force: true });
     }
 
     function syncSurfaceStartControls() {
@@ -1465,6 +1550,38 @@
       const folderList = Array.isArray(folders) ? folders : [];
       container.textContent = "";
 
+      const staleCount = list.filter(s => s && s.stale === true).length;
+      if (staleCount > 0 || reloadAllStaleInFlight || reloadAllStaleSummary) {
+        const staleBar = document.createElement("div");
+        staleBar.className = "surface-switcher-stale-bar";
+
+        const summaryEl = document.createElement("div");
+        summaryEl.className = "surface-switcher-stale-summary";
+        summaryEl.textContent = reloadAllStaleSummary;
+        summaryEl.hidden = !reloadAllStaleSummary;
+
+        if (staleCount > 0 || reloadAllStaleInFlight) {
+          const reloadAllBtn = document.createElement("button");
+          reloadAllBtn.type = "button";
+          reloadAllBtn.className = "surface-switcher-reload-all-btn";
+          reloadAllBtn.setAttribute("data-reload-all-stale", "true");
+          reloadAllBtn.disabled = reloadAllStaleInFlight || !surfaceToken;
+          reloadAllBtn.textContent = reloadAllStaleInFlight
+            ? "Reloading\u2026"
+            : "Reload all stale (" + staleCount + ")";
+          reloadAllBtn.addEventListener("click", (e) => {
+            if (e && typeof e.stopPropagation === "function") {
+              e.stopPropagation();
+            }
+            handleReloadAllStale(reloadAllBtn, summaryEl);
+          });
+          staleBar.appendChild(reloadAllBtn);
+        }
+
+        staleBar.appendChild(summaryEl);
+        container.appendChild(staleBar);
+      }
+
       for (const s of list) {
         const isCurrent = Boolean(s && s.current);
         const hasUrl = Boolean(s && typeof s.url === "string" && s.url.length > 0);
@@ -1483,8 +1600,7 @@
           row.setAttribute("aria-current", "true");
           row.setAttribute("data-surface-id", idStr);
         } else if (!hasUrl) {
-          row = document.createElement("button");
-          row.type = "button";
+          row = document.createElement("div");
           row.className = "surface-switcher-row surface-switcher-disabled";
           row.setAttribute("role", "option");
           row.setAttribute("aria-selected", "false");
@@ -1492,16 +1608,23 @@
           row.disabled = true;
           row.setAttribute("data-surface-id", idStr);
         } else {
-          row = document.createElement("button");
-          row.type = "button";
+          row = document.createElement("div");
           row.className = "surface-switcher-row surface-switcher-item";
           row.setAttribute("role", "option");
+          row.setAttribute("tabindex", "0");
           row.setAttribute("aria-selected", "false");
           row.setAttribute("data-surface-id", idStr);
           row.setAttribute("data-surface-url", s.url);
           if (row.dataset) {
             row.dataset.surfaceUrl = s.url;
           }
+          row.addEventListener("keydown", (e) => {
+            if (!e || e.target !== row) return;
+            if (e.key === "Enter" || e.key === " ") {
+              if (typeof e.preventDefault === "function") e.preventDefault();
+              navigateToSurface(s.url);
+            }
+          });
         }
 
         const head = document.createElement("div");
@@ -1558,43 +1681,42 @@
           head.appendChild(stateBadge);
         }
 
-        let stopErrorEl = null;
-        if (isCurrent) {
-          stopErrorEl = document.createElement("div");
-          stopErrorEl.className = "surface-switcher-row-error";
-          stopErrorEl.setAttribute("role", "alert");
-          stopErrorEl.hidden = true;
+        const stopErrorEl = document.createElement("div");
+        stopErrorEl.className = "surface-switcher-row-error";
+        stopErrorEl.setAttribute("role", "alert");
+        stopErrorEl.hidden = true;
 
-          const stopBtn = document.createElement("button");
-          stopBtn.type = "button";
-          stopBtn.className = surfaceStopConfirming
-            ? "surface-switcher-stop-btn surface-switcher-stop-confirm"
-            : "surface-switcher-stop-btn";
-          stopBtn.setAttribute("data-stop-state", surfaceStopConfirming ? "confirm" : "idle");
-          stopBtn.textContent = surfaceStopConfirming ? "Stop this surface?" : "Stop";
-          stopBtn.addEventListener("click", (e) => {
-            if (e && typeof e.stopPropagation === "function") {
-              e.stopPropagation();
-            }
-            if (stopBtn.disabled) return;
-            if (!surfaceStopConfirming) {
-              surfaceStopConfirming = true;
-              stopBtn.textContent = "Stop this surface?";
-              stopBtn.className = "surface-switcher-stop-btn surface-switcher-stop-confirm";
-              stopBtn.setAttribute("data-stop-state", "confirm");
-              if (stopErrorEl) {
-                stopErrorEl.textContent = "";
-                stopErrorEl.hidden = true;
-              }
-              return;
-            }
-            const isForce = stopBtn.getAttribute("data-stop-state") === "force";
-            stopBtn.disabled = true;
-            stopBtn.textContent = "Stopping\u2026";
-            stopCurrentSurface(nameStr, stopBtn, stopErrorEl, isForce);
-          });
-          head.appendChild(stopBtn);
-        }
+        const stopState = surfaceStopStates.get(idStr) || "idle";
+        const stopBtn = document.createElement("button");
+        stopBtn.type = "button";
+        stopBtn.setAttribute("data-stop-surface-id", idStr);
+        applyStopButtonState(stopBtn, stopState);
+        stopBtn.addEventListener("click", (e) => {
+          if (e && typeof e.stopPropagation === "function") {
+            e.stopPropagation();
+          }
+          if (e && typeof e.preventDefault === "function") {
+            e.preventDefault();
+          }
+          if (stopBtn.disabled) return;
+          const currentStopState = stopBtn.getAttribute("data-stop-state") || "idle";
+          if (currentStopState === "idle") {
+            setSurfaceStopState(idStr, "confirm");
+            applyStopButtonState(stopBtn, "confirm");
+            stopErrorEl.textContent = "";
+            stopErrorEl.hidden = true;
+            return;
+          }
+          const isForce = currentStopState === "force";
+          stopBtn.disabled = true;
+          stopBtn.textContent = "Stopping\u2026";
+          if (isCurrent) {
+            stopCurrentSurface(idStr, nameStr, stopBtn, stopErrorEl, isForce, list);
+          } else {
+            stopOtherSurface(idStr, stopBtn, stopErrorEl, isForce);
+          }
+        });
+        head.appendChild(stopBtn);
 
         row.appendChild(head);
 
@@ -1768,7 +1890,8 @@
     function closeSurfaceSwitcher() {
       surfaceSwitcherOpen = false;
       surfaceSwitcherReqId += 1;
-      surfaceStopConfirming = false;
+      clearAllSurfaceStopStates();
+      reloadAllStaleSummary = "";
       if (!surfaceStarting) {
         surfaceStartError = "";
       }
@@ -1862,8 +1985,9 @@
       renderSurfaceList(list, data.surfaces, data.stopped, data.folders);
     }
 
-    async function refreshSurfacesInBackground() {
-      if (pollingStopped || !isPageVisible() || typeof fetch !== "function") {
+    async function refreshSurfacesInBackground(options) {
+      const force = Boolean(options && options.force);
+      if ((!force && (pollingStopped || !isPageVisible())) || typeof fetch !== "function") {
         return;
       }
       const headers = {};
@@ -1876,7 +2000,7 @@
       } catch (_) {
         return;
       }
-      if (pollingStopped) return;
+      if (!force && pollingStopped) return;
       if (res.status === 403) {
         stopAllPolling();
         clearSurfaceToken();
@@ -2026,6 +2150,20 @@
       return false;
     }
 
+    async function waitForReloadAndRefresh(previousBootId, previousVersion) {
+      stopAllPolling();
+      const cameBack = await waitForSurfaceBack(previousBootId, previousVersion);
+      if (cameBack) {
+        triggerPageReload();
+      } else {
+        surfaceReloading = false;
+        reloadAllStaleInFlight = false;
+        updateSurfaceRuntimeUI();
+        setHeaderError("Surface did not come back up after reload.");
+        startPolling();
+      }
+    }
+
     async function handleSurfaceReload() {
       if (surfaceReloading || !surfaceToken || typeof fetch !== "function") {
         return;
@@ -2066,15 +2204,114 @@
         return;
       }
 
-      stopAllPolling();
-      const cameBack = await waitForSurfaceBack(previousBootId, previousVersion);
-      if (cameBack) {
-        triggerPageReload();
-      } else {
-        surfaceReloading = false;
+      await waitForReloadAndRefresh(previousBootId, previousVersion);
+    }
+
+    async function handleReloadAllStale(btn, summaryEl) {
+      if (reloadAllStaleInFlight || surfaceReloading || !surfaceToken || typeof fetch !== "function") {
+        return;
+      }
+      const previousBootId = knownBootId;
+      const previousVersion = knownVersion;
+      reloadAllStaleInFlight = true;
+      reloadAllStaleSummary = "";
+      setHeaderError("");
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Reloading\u2026";
+      }
+      if (summaryEl) {
+        summaryEl.textContent = "";
+        summaryEl.hidden = true;
+      }
+      if (commandPaletteOpen) {
+        renderCommandPalette();
+      }
+
+      const headers = { "Content-Type": "application/json" };
+      headers[TOKEN_HEADER] = surfaceToken;
+      let res;
+      try {
+        res = await fetch("/api/surfaces/reload-all", {
+          method: "POST",
+          headers,
+          body: "{}",
+        });
+      } catch (err) {
+        const msg = "Failed to reload stale surfaces: " + (err && err.message ? err.message : String(err));
+        reloadAllStaleInFlight = false;
+        reloadAllStaleSummary = msg;
+        if (btn) {
+          btn.disabled = false;
+        }
+        if (summaryEl) {
+          summaryEl.textContent = msg;
+          summaryEl.hidden = false;
+        }
+        setHeaderError(msg);
+        if (commandPaletteOpen) {
+          renderCommandPalette();
+        }
+        return;
+      }
+      if (res.status === 403) {
+        reloadAllStaleInFlight = false;
+        stopAllPolling();
+        clearSurfaceToken();
         updateSurfaceRuntimeUI();
-        setHeaderError("Surface did not come back up after reload.");
-        startPolling();
+        return;
+      }
+      if (!res.ok) {
+        const msg = await parseErrorPayload(res, "/api/surfaces/reload-all");
+        reloadAllStaleInFlight = false;
+        reloadAllStaleSummary = msg;
+        if (btn) {
+          btn.disabled = false;
+        }
+        if (summaryEl) {
+          summaryEl.textContent = msg;
+          summaryEl.hidden = false;
+        }
+        setHeaderError(msg);
+        if (commandPaletteOpen) {
+          renderCommandPalette();
+        }
+        return;
+      }
+
+      let data = {};
+      try {
+        data = await res.json();
+      } catch (_) {
+        data = {};
+      }
+
+      const skippedList = Array.isArray(data && data.skipped) ? data.skipped : [];
+      const failedList = Array.isArray(data && data.failed) ? data.failed : [];
+      const summaryParts = [];
+      if (skippedList.length > 0) {
+        summaryParts.push("Skipped " + skippedList.length + " busy");
+      }
+      if (failedList.length > 0) {
+        summaryParts.push("Failed " + failedList.length);
+      }
+      reloadAllStaleSummary = summaryParts.join("; ");
+      if (summaryEl) {
+        summaryEl.textContent = reloadAllStaleSummary;
+        summaryEl.hidden = !reloadAllStaleSummary;
+      }
+
+      if (data && data.self_reloading === true) {
+        surfaceReloading = true;
+        updateSurfaceRuntimeUI();
+        await waitForReloadAndRefresh(previousBootId, previousVersion);
+        return;
+      }
+
+      reloadAllStaleInFlight = false;
+      await refreshSurfacesInBackground({ force: true });
+      if (commandPaletteOpen) {
+        renderCommandPalette();
       }
     }
 
