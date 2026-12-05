@@ -548,6 +548,35 @@
       display: none;
     }
 
+    .provider-health-btn-primary {
+      background: #991B1B;
+      border-color: #7F1D1D;
+      color: #FFFFFF;
+      font-weight: 600;
+    }
+
+    .provider-health-btn-primary:hover:not(:disabled) {
+      background: #7F1D1D;
+    }
+
+    .provider-health-banner:not([data-status="auth_expired"]) .provider-health-btn-primary {
+      background: #92400E;
+      border-color: #78350F;
+    }
+
+    .provider-health-banner:not([data-status="auth_expired"]) .provider-health-btn-primary:hover:not(:disabled) {
+      background: #78350F;
+    }
+
+    .provider-health-reauth-error {
+      color: #991B1B;
+      font-weight: 600;
+    }
+
+    .provider-health-reauth-error[hidden] {
+      display: none;
+    }
+
     .surface-stopped[hidden] {
       display: none;
     }
@@ -4745,8 +4774,10 @@
         <span id="provider-health-badge" class="provider-health-badge"></span>
         <span id="provider-health-message" class="provider-health-message"></span>
         <code id="provider-health-remediation" class="provider-health-cmd" hidden></code>
+        <span id="provider-health-reauth-error" class="provider-health-reauth-error" hidden></span>
       </div>
       <div class="provider-health-actions">
+        <button id="provider-health-reauth" class="btn provider-health-btn provider-health-btn-primary" type="button" hidden>Re-authenticate</button>
         <button id="provider-health-copy" class="btn provider-health-btn" type="button" hidden>Copy</button>
         <button id="provider-health-recheck" class="btn provider-health-btn" type="button">Re-check</button>
       </div>
@@ -5166,10 +5197,13 @@
     const optimisticDecisionKeys = new Map();
     let runsDecisionEpoch = 0;
     let decisionHeaderError = "";
+    const PROVIDER_REAUTH_POLL_MS = 2000;
     let providerHealthState = null;
     let providerHealthInFlight = false;
     let providerHealthLastCheckedAt = 0;
     let providerHealthCopyTimer = null;
+    let providerReauthStarting = false;
+    let providerReauthPollTimer = null;
     const attachedReports = [];
     const pendingAttachments = [];
     const pendingPastes = new Map();
@@ -5632,6 +5666,7 @@
         clearTimeout(providerHealthCopyTimer);
         providerHealthCopyTimer = null;
       }
+      stopProviderReauthPolling();
       disconnectSessionStream();
       cancelStreamingDraftFrame();
     }
@@ -13336,6 +13371,13 @@
         }
       });
 
+      const reauthHealthBtn = document.getElementById("provider-health-reauth");
+      if (reauthHealthBtn) {
+        reauthHealthBtn.addEventListener("click", () => {
+          startProviderReauth();
+        });
+      }
+
       const recheckHealthBtn = document.getElementById("provider-health-recheck");
       if (recheckHealthBtn) {
         recheckHealthBtn.addEventListener("click", () => {
@@ -15477,17 +15519,41 @@
       const provider = state && typeof state.provider === "string" && state.provider.trim().length > 0
         ? state.provider.trim()
         : "";
+      const scope = state && typeof state.scope === "string" ? state.scope.trim() : "";
+      const label = provider
+        ? (scope === "dispatch" ? "dispatch \u00b7 " + provider : provider)
+        : (scope === "dispatch" ? "dispatch" : "");
       const status = state && typeof state.status === "string" ? state.status : "";
       if (status === "auth_expired") {
-        return provider ? provider + " auth expired" : "Auth expired";
+        return label ? label + " auth expired" : "Auth expired";
       }
       if (status === "connectivity_error") {
-        return provider ? provider + " connectivity" : "Connectivity error";
+        return label ? label + " connectivity" : "Connectivity error";
       }
       if (status === "misconfigured") {
-        return provider ? provider + " misconfigured" : "Misconfigured";
+        return label ? label + " misconfigured" : "Misconfigured";
       }
-      return provider ? provider + " health" : "Provider health";
+      return label ? label + " health" : "Provider health";
+    }
+
+    function stopProviderReauthPolling() {
+      if (providerReauthPollTimer !== null) {
+        clearTimeout(providerReauthPollTimer);
+        providerReauthPollTimer = null;
+      }
+    }
+
+    function scheduleProviderReauthPoll() {
+      if (pollingStopped || providerReauthPollTimer !== null) return;
+      providerReauthPollTimer = setTimeout(async () => {
+        providerReauthPollTimer = null;
+        if (pollingStopped) return;
+        const state = await checkProviderHealth(true);
+        if (pollingStopped) return;
+        if (state && state.reauth_in_progress) {
+          scheduleProviderReauthPoll();
+        }
+      }, PROVIDER_REAUTH_POLL_MS);
     }
 
     function renderProviderHealthBanner() {
@@ -15497,6 +15563,8 @@
       const badgeEl = document.getElementById("provider-health-badge");
       const msgEl = document.getElementById("provider-health-message");
       const cmdEl = document.getElementById("provider-health-remediation");
+      const reauthErrEl = document.getElementById("provider-health-reauth-error");
+      const reauthBtn = document.getElementById("provider-health-reauth");
       const copyBtn = document.getElementById("provider-health-copy");
       const recheckBtn = document.getElementById("provider-health-recheck");
       const unhealthy = providerHealthState &&
@@ -15510,6 +15578,15 @@
         if (cmdEl) {
           cmdEl.textContent = "";
           cmdEl.hidden = true;
+        }
+        if (reauthErrEl) {
+          reauthErrEl.textContent = "";
+          reauthErrEl.hidden = true;
+        }
+        if (reauthBtn) {
+          reauthBtn.hidden = true;
+          reauthBtn.disabled = false;
+          reauthBtn.textContent = "Re-authenticate";
         }
         if (copyBtn) copyBtn.hidden = true;
         if (recheckBtn) {
@@ -15533,12 +15610,92 @@
         cmdEl.textContent = remediation;
         cmdEl.hidden = remediation.length === 0;
       }
+      const reauthError = typeof providerHealthState.reauth_error === "string"
+        ? providerHealthState.reauth_error.trim()
+        : "";
+      if (reauthErrEl) {
+        reauthErrEl.textContent = reauthError;
+        reauthErrEl.hidden = reauthError.length === 0;
+      }
+      const canReauth = Boolean(providerHealthState.can_reauth);
+      const waitingForReauth = providerReauthStarting || Boolean(providerHealthState.reauth_in_progress);
+      if (reauthBtn) {
+        reauthBtn.hidden = !canReauth;
+        reauthBtn.disabled = waitingForReauth;
+        reauthBtn.textContent = waitingForReauth ? "Waiting for sign-in\u2026" : "Re-authenticate";
+      }
       if (copyBtn) {
         copyBtn.hidden = remediation.length === 0;
       }
       if (recheckBtn) {
         recheckBtn.disabled = providerHealthInFlight;
         recheckBtn.textContent = providerHealthInFlight ? "Checking..." : "Re-check";
+      }
+    }
+
+    async function startProviderReauth() {
+      if (pollingStopped || !surfaceToken || typeof fetch !== "function") {
+        return false;
+      }
+      if (providerReauthStarting || (providerHealthState && providerHealthState.reauth_in_progress)) {
+        return false;
+      }
+      const provider = providerHealthState && typeof providerHealthState.provider === "string"
+        ? providerHealthState.provider.trim()
+        : "";
+      providerReauthStarting = true;
+      if (providerHealthState) {
+        providerHealthState = Object.assign({}, providerHealthState, {
+          reauth_in_progress: true,
+          reauth_error: null
+        });
+      }
+      renderProviderHealthBanner();
+      const headers = { "Content-Type": "application/json" };
+      headers[TOKEN_HEADER] = surfaceToken;
+      const body = provider ? { provider } : {};
+      try {
+        const res = await fetch("/api/health/provider/reauth", {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body)
+        });
+        if (res.status === 409) {
+          scheduleProviderReauthPoll();
+          return true;
+        }
+        if (!res.ok) {
+          let errMsg = "Re-authentication failed (" + res.status + ").";
+          try {
+            const payload = await res.json();
+            if (payload && typeof payload.error === "string" && payload.error.trim().length > 0) {
+              errMsg = payload.error.trim();
+            }
+          } catch (_err) {
+          }
+          if (providerHealthState) {
+            providerHealthState = Object.assign({}, providerHealthState, {
+              reauth_in_progress: false,
+              reauth_error: errMsg
+            });
+          }
+          stopProviderReauthPolling();
+          return false;
+        }
+        scheduleProviderReauthPoll();
+        return true;
+      } catch (_err) {
+        if (providerHealthState) {
+          providerHealthState = Object.assign({}, providerHealthState, {
+            reauth_in_progress: false,
+            reauth_error: "Failed to start re-authentication."
+          });
+        }
+        stopProviderReauthPolling();
+        return false;
+      } finally {
+        providerReauthStarting = false;
+        renderProviderHealthBanner();
       }
     }
 
@@ -15602,9 +15759,20 @@
         providerHealthState = {
           status: data.status,
           provider: typeof data.provider === "string" ? data.provider : "",
+          scope: typeof data.scope === "string" ? data.scope : "",
           message: typeof data.message === "string" ? data.message : "",
-          remediation: typeof data.remediation === "string" ? data.remediation : ""
+          remediation: typeof data.remediation === "string" ? data.remediation : "",
+          can_reauth: Boolean(data.can_reauth),
+          reauth_in_progress: Boolean(data.reauth_in_progress),
+          reauth_error: typeof data.reauth_error === "string" && data.reauth_error.trim().length > 0
+            ? data.reauth_error.trim()
+            : null
         };
+        if (providerHealthState.reauth_in_progress) {
+          scheduleProviderReauthPoll();
+        } else if (!providerReauthStarting) {
+          stopProviderReauthPolling();
+        }
         return providerHealthState;
       } catch (_err) {
         return providerHealthState;

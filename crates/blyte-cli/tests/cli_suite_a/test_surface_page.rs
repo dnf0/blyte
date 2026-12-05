@@ -12459,6 +12459,286 @@ Object.defineProperty(global, "navigator", {
 }
 
 #[test]
+fn provider_health_banner_reauth_button_visibility_and_polling_flow() {
+    let html = load_surface_html();
+    assert!(
+        html.contains("id=\"provider-health-reauth\""),
+        "missing #provider-health-reauth"
+    );
+    assert!(
+        html.contains("id=\"provider-health-reauth-error\""),
+        "missing #provider-health-reauth-error"
+    );
+
+    let harness = r##"
+const assert = require("node:assert");
+
+function makeEl(id, tag = "DIV") {
+  const listeners = {};
+  const classes = new Set();
+  const el = {
+    id,
+    tagName: tag,
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    hidden:
+      id === "provider-health-banner" ||
+      id === "provider-health-remediation" ||
+      id === "provider-health-reauth" ||
+      id === "provider-health-reauth-error" ||
+      id === "provider-health-copy",
+    disabled: false,
+    dataset: {},
+    style: {},
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      toggle(c, on) { if (on === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); } else if (on) classes.add(c); else classes.delete(c); },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute() {},
+    getAttribute() { return ""; },
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    dispatch(type, evt) { for (const fn of listeners[type] || []) fn(evt || { target: el, preventDefault() {} }); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    focus() {},
+    closest() { return null; },
+  };
+  return el;
+}
+
+const elements = {};
+function getEl(id) {
+  if (!elements[id]) {
+    elements[id] = makeEl(id);
+  }
+  return elements[id];
+}
+
+global.document = {
+  title: "",
+  body: makeEl("body", "BODY"),
+  documentElement: { style: { setProperty() {} } },
+  getElementById(id) { return getEl(id); },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+global.window = {
+  location: { search: "", hash: "", pathname: "/", origin: "http://127.0.0.1:8080", reload() {} },
+  history: { replaceState() {} },
+  addEventListener() {},
+  requestAnimationFrame(fn) { fn(); return 1; },
+  cancelAnimationFrame() {},
+};
+global.CSS = { escape(s) { return String(s); } };
+global.ResizeObserver = class { observe() {} disconnect() {} };
+
+const realSetTimeout = global.setTimeout;
+const realClearTimeout = global.clearTimeout;
+const pendingTimers = [];
+let nextTimerId = 1;
+global.setTimeout = (fn, ms) => {
+  const id = nextTimerId++;
+  pendingTimers.push({ id, fn, ms, cleared: false });
+  return id;
+};
+global.clearTimeout = (id) => {
+  const entry = pendingTimers.find((t) => t.id === id);
+  if (entry) entry.cleared = true;
+};
+
+async function flushMicrotasks() {
+  await new Promise((r) => realSetTimeout(r, 0));
+}
+
+(async () => {
+  surfaceToken = "tok-reauth-1";
+  pollingStopped = false;
+  bindEvents();
+
+  let healthQueue = [];
+  const fetchLog = [];
+
+  global.fetch = async (url, opts) => {
+    fetchLog.push({
+      url,
+      method: (opts && opts.method) || "GET",
+      headers: (opts && opts.headers) || {},
+      body: opts && opts.body ? JSON.parse(opts.body) : null,
+    });
+    if (url === "/api/health/provider/reauth") {
+      return {
+        ok: true,
+        status: 202,
+        async json() {
+          return { started: true, provider: "vertex" };
+        },
+      };
+    }
+    if (url === "/api/health/provider" || url === "/api/health/provider?force=1") {
+      const next = healthQueue.shift();
+      assert.ok(next, "unexpected health fetch: " + url);
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return next;
+        },
+      };
+    }
+    throw new Error("unexpected fetch: " + url);
+  };
+
+  const banner = getEl("provider-health-banner");
+  const badge = getEl("provider-health-badge");
+  const cmd = getEl("provider-health-remediation");
+  const copyBtn = getEl("provider-health-copy");
+  const recheckBtn = getEl("provider-health-recheck");
+  const reauthBtn = getEl("provider-health-reauth");
+  const reauthErr = getEl("provider-health-reauth-error");
+
+  healthQueue.push({
+    status: "misconfigured",
+    provider: "anthropic",
+    scope: "surface",
+    message: "ANTHROPIC_API_KEY is not set",
+    remediation: "export ANTHROPIC_API_KEY=...",
+    can_reauth: false,
+    reauth_in_progress: false,
+    reauth_error: null,
+  });
+  await checkProviderHealth(false);
+  assert.strictEqual(banner.hidden, false);
+  assert.strictEqual(reauthBtn.hidden, true, "Re-authenticate must be hidden when can_reauth is false");
+  assert.strictEqual(cmd.hidden, false);
+  assert.strictEqual(copyBtn.hidden, false);
+  assert.strictEqual(recheckBtn.hidden, false);
+
+  healthQueue.push({
+    status: "auth_expired",
+    provider: "vertex",
+    scope: "dispatch",
+    message: "Vertex ADC credentials expired",
+    remediation: "gcloud auth application-default login",
+    can_reauth: true,
+    reauth_in_progress: false,
+    reauth_error: null,
+  });
+  await checkProviderHealth(true);
+  assert.strictEqual(banner.hidden, false);
+  assert.ok(badge.textContent.toLowerCase().includes("dispatch"), badge.textContent);
+  assert.ok(badge.textContent.toLowerCase().includes("vertex"), badge.textContent);
+  assert.strictEqual(reauthBtn.hidden, false, "Re-authenticate must be visible when can_reauth is true");
+  assert.strictEqual(reauthBtn.disabled, false);
+  assert.strictEqual(reauthBtn.textContent, "Re-authenticate");
+  assert.strictEqual(reauthErr.hidden, true);
+
+  reauthBtn.dispatch("click");
+  assert.strictEqual(reauthBtn.disabled, true, "Re-authenticate must immediately disable on click");
+  assert.strictEqual(reauthBtn.textContent, "Waiting for sign-in\u2026");
+
+  await flushMicrotasks();
+  const postCall = fetchLog.find((c) => c.url === "/api/health/provider/reauth");
+  assert.ok(postCall, "clicking Re-authenticate must POST /api/health/provider/reauth");
+  assert.strictEqual(postCall.method, "POST");
+  assert.strictEqual(postCall.headers["X-Blyte-Token"], "tok-reauth-1");
+  assert.deepStrictEqual(postCall.body, { provider: "vertex" });
+
+  let activeTimers = pendingTimers.filter((t) => !t.cleared);
+  assert.strictEqual(activeTimers.length, 1, "expected one scheduled reauth poll timer");
+  assert.strictEqual(activeTimers[0].ms, 2000);
+
+  healthQueue.push({
+    status: "auth_expired",
+    provider: "vertex",
+    scope: "dispatch",
+    message: "Vertex ADC credentials expired",
+    remediation: "gcloud auth application-default login",
+    can_reauth: true,
+    reauth_in_progress: true,
+    reauth_error: null,
+  });
+  const firstTimer = activeTimers[0];
+  firstTimer.cleared = true;
+  await firstTimer.fn();
+  assert.strictEqual(fetchLog[fetchLog.length - 1].url, "/api/health/provider?force=1");
+  assert.strictEqual(banner.hidden, false);
+  assert.strictEqual(reauthBtn.disabled, true);
+  assert.strictEqual(reauthBtn.textContent, "Waiting for sign-in\u2026");
+
+  activeTimers = pendingTimers.filter((t) => !t.cleared);
+  assert.strictEqual(activeTimers.length, 1, "expected next poll timer while reauth_in_progress is true");
+
+  healthQueue.push({
+    status: "healthy",
+    provider: "gemini",
+    scope: "surface",
+    message: "",
+    remediation: "",
+    can_reauth: false,
+    reauth_in_progress: false,
+    reauth_error: null,
+  });
+  const secondTimer = activeTimers[0];
+  secondTimer.cleared = true;
+  await secondTimer.fn();
+  assert.strictEqual(fetchLog[fetchLog.length - 1].url, "/api/health/provider?force=1");
+  assert.strictEqual(banner.hidden, true, "banner must clear automatically once healthy");
+  assert.strictEqual(pendingTimers.filter((t) => !t.cleared).length, 0);
+
+  healthQueue.push({
+    status: "auth_expired",
+    provider: "vertex",
+    scope: "dispatch",
+    message: "Vertex ADC credentials expired",
+    remediation: "gcloud auth application-default login",
+    can_reauth: true,
+    reauth_in_progress: false,
+    reauth_error: null,
+  });
+  await checkProviderHealth(true);
+  reauthBtn.dispatch("click");
+  await flushMicrotasks();
+
+  activeTimers = pendingTimers.filter((t) => !t.cleared);
+  assert.strictEqual(activeTimers.length, 1);
+  healthQueue.push({
+    status: "auth_expired",
+    provider: "vertex",
+    scope: "dispatch",
+    message: "Vertex ADC credentials expired",
+    remediation: "gcloud auth application-default login",
+    can_reauth: true,
+    reauth_in_progress: false,
+    reauth_error: "gcloud auth application-default login failed: [REDACTED]",
+  });
+  const errTimer = activeTimers[0];
+  errTimer.cleared = true;
+  await errTimer.fn();
+
+  assert.strictEqual(banner.hidden, false);
+  assert.strictEqual(reauthErr.hidden, false);
+  assert.strictEqual(reauthErr.textContent, "gcloud auth application-default login failed: [REDACTED]");
+  assert.strictEqual(reauthBtn.disabled, false, "Re-authenticate must re-enable after failure");
+  assert.strictEqual(reauthBtn.textContent, "Re-authenticate");
+  assert.strictEqual(pendingTimers.filter((t) => !t.cleared).length, 0);
+
+  stopAllPolling();
+  global.setTimeout = realSetTimeout;
+  global.clearTimeout = realClearTimeout;
+})().catch(err => {
+  global.setTimeout = realSetTimeout;
+  global.clearTimeout = realClearTimeout;
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
 fn session_stream_escapes_html_and_script_tags_in_deltas_and_tools() {
     let harness = r##"
 const assert = require("assert");
