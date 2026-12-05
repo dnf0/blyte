@@ -106,18 +106,26 @@ sockets by path, so only environment scrubbing applies).
 ## Output redaction
 
 Before a tool result or a gate step's output is shown to the model or written to the log, blyte
-replaces every exact occurrence of a known secret value with `[redacted NAME]` (longest value
-first). Values shorter than 8 bytes are skipped so ordinary text is not rewritten. The known
-values are read fresh for each result from three sources:
+replaces every occurrence of a known secret value with `[redacted NAME]` (longest value first).
+Values shorter than 8 bytes are skipped so ordinary text is not rewritten. For each known secret
+value (length ≥ 8 bytes), blyte also redacts:
+
+- **encoded forms**: standard base64 and URL-safe base64 (both padded and unpadded), and lowercase
+  and uppercase hexadecimal encodings, as well as whole base64/base64url/hex blobs whose decoded
+  UTF-8 text contains the secret;
+- **line-split / wrapped occurrences**: known secrets (and their precomputed encodings) split
+  across line breaks (`\n`, `\r\n`, backslash continuations `\\\n`, and leading indentation
+  whitespace).
+
+The known values are read fresh for each result from three sources:
 
 - blyte's own harness environment variables (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, …);
 - the credential-looking process environment variables withheld by the environment filter;
 - entries in the workspace's `.env` that match the same credential-looking test (if `.env` exists
   and cannot be read, the tool result or gate step fails with an error naming the path).
 
-After exact known-secret replacement (so known values keep their `[redacted NAME]` label) and
-without altering already-redacted `[redacted ...]` markers, blyte also redacts unknown secrets that
-match high-confidence format patterns:
+After known-secret replacement (so known values keep their `[redacted NAME]` label) and without
+altering already-redacted `[redacted ...]` markers, blyte also redacts unknown secrets:
 
 - PEM private key blocks (`-----BEGIN ... PRIVATE KEY-----` through `-----END ... PRIVATE KEY-----`,
   including truncated blocks starting with the BEGIN header);
@@ -126,17 +134,36 @@ match high-confidence format patterns:
 - provider and API keys (`sk-ant-...`, `sk-proj-...`, `sk_live_...`, `rk_live_...`, `sk-` with at
   least 20 token characters, Google `AIza` keys, and Slack `xox[baprs]-` tokens);
 - inline URL passwords (`scheme://user:password@host`, preserving scheme, user, and host);
-- `Authorization: Bearer <token>` headers (case-insensitive, token at least 8 non-whitespace
-  characters).
+- `Authorization: Bearer <token>` and `Proxy-Authorization: Bearer <token>` headers
+  (case-insensitive, token at least 8 non-whitespace characters, ignoring obvious placeholders);
+- **line-split / wrapped high-confidence secrets**: provider/API keys, GitHub tokens, and AWS
+  access key IDs split across `\n`, `\r\n`, backslash continuations (`\\\n`), or indentation
+  whitespace between lines;
+- **encoded unknown secrets**: base64, base64url, and hex blobs (including line-wrapped blobs)
+  whose decoded UTF-8 text matches a high-confidence secret format, replaced with
+  `[redacted encoded secret]` without altering ordinary base64 payloads, hashes, or code;
+- **opaque high-entropy tokens in explicit secret-assignment contexts**: unknown tokens of at least
+  20 characters with sufficient character diversity and Shannon entropy when assigned directly to
+  an explicit secret key (`API_KEY`, `API_SECRET`, `SECRET_KEY`, `ACCESS_TOKEN`, `AUTH_TOKEN`,
+  `PRIVATE_KEY`, `CLIENT_SECRET`, `REFRESH_TOKEN`, `PASSWORD`, `BEARER_TOKEN`, case-insensitive,
+  including camelCase and kebab-case forms) in `KEY=val`, `KEY: val`, `"key": "val"`, or
+  `key = "val"` syntax, replaced with `[redacted secret]`.
 
 Redaction applies to every tool result and every gate step, and again to every request just
 before it is sent to a model (the run's own model, the research claim check and the second-model
 review), which covers text that reaches a prompt by another route: setup step output, git errors,
 diffs, task and plan text, rules files and attached reports. A linked worktree uses the main
-checkout's `.env` as well as its own. Pattern redaction uses high-confidence formats only — no
-generic entropy heuristics, so ordinary code, commit hashes, UUIDs, edits and quote checks are not
-broken. Unknown secrets that do not match one of these formats (such as an opaque token fetched at
-runtime) and encoded forms of a secret (base64, hex, or split across lines) are still not caught.
+checkout's `.env` as well as its own. Opaque-token detection is restricted to explicit
+secret-assignment contexts and filters out short values, booleans, URLs, file paths, UUIDs,
+ordinary code identifiers, standalone commit hashes, and placeholder values (such as
+`your_api_key_here`, `example_token_...`, `test-token`, `dummy_secret`, `changeme`, `REDACTED`,
+and `EXAMPLE`) so normal code editing, diffs, and quote checks are not broken.
+
+Remaining boundaries: unlabeled opaque unknown tokens that appear outside an explicit secret
+assignment or bearer header (for example, printed bare to stdout without a known prefix),
+encodings or obfuscation beyond base64/base64url/hex (such as compressed, encrypted, or custom
+transformations), and values shorter than the minimum thresholds (under 8 bytes for known secrets
+or under 20 characters / low entropy for opaque assigned tokens) are not caught.
 
 ## Network (`--network=off`)
 
