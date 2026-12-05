@@ -1,3 +1,9 @@
+## v0.109.2 (2026-12-05)
+
+### Fix
+
+- **tests**: gate macOS-only Profile import in test_build_politeness_sandbox (#600)
+
 ## v0.109.1 (2026-12-05)
 
 ### Fix
