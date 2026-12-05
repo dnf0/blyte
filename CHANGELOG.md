@@ -1,3 +1,9 @@
+## v0.106.0 (2026-12-05)
+
+### Feat
+
+- **surface,cli,auth**: modularize surface UI with turn timestamps, add custom auth checks, fast combine, PR auto-close, and blyte rebuild (#587)
+
 ## v0.105.1 (2026-12-05)
 
 ### Fix
