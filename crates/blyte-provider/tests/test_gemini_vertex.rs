@@ -1143,3 +1143,397 @@ fn vertex_explicit_cache_skips_payloads_below_default_threshold() {
     assert!(reqs[0].body.get("cachedContent").is_none());
     assert!(reqs[0].body.get("systemInstruction").is_some());
 }
+
+fn alternating_text_messages(count: usize, prefix: &str) -> Vec<Message> {
+    (0..count)
+        .map(|i| {
+            if i % 2 == 0 {
+                Message::User(format!("{prefix}-user-{i}"))
+            } else {
+                Message::Assistant(format!("{prefix}-assistant-{i}"))
+            }
+        })
+        .collect()
+}
+
+fn concat_json_arrays(a: &serde_json::Value, b: &serde_json::Value) -> Vec<serde_json::Value> {
+    let mut combined = a.as_array().cloned().unwrap_or_default();
+    combined.extend(b.as_array().cloned().unwrap_or_default());
+    combined
+}
+
+#[test]
+fn vertex_explicit_cache_caches_stable_conversation_prefix_and_reuses_within_stride() {
+    let _env_lock = ENV_LOCK.lock().expect("env lock");
+    let _unset_flag = EnvVarGuard::remove("BLYTE_VERTEX_EXPLICIT_CACHE");
+
+    let cache_resource = "projects/prefix-proj/locations/global/cachedContents/conv-prefix-1";
+    let cache_resource_clone = cache_resource.to_string();
+    let create_count = Arc::new(AtomicUsize::new(0));
+    let create_count_clone = Arc::clone(&create_count);
+
+    let server = MockVertexServer::start(move |_idx, req| {
+        if req.path.ends_with("/cachedContents") {
+            create_count_clone.fetch_add(1, Ordering::SeqCst);
+            return MockHttpResponse::json(
+                "200 OK",
+                &serde_json::json!({
+                    "name": cache_resource_clone,
+                    "expireTime": "2099-01-01T00:00:00Z"
+                }),
+            );
+        }
+        MockHttpResponse::sse("prefix-turn-ok", 4000, 3500)
+    });
+
+    let g = Gemini::new_vertex("prefix-proj", "global")
+        .with_model("gemini-4-argon")
+        .with_token_source(|| Ok("tok-prefix".to_string()))
+        .with_api_root(server.publisher_api_root("prefix-proj", "global"))
+        .with_vertex_cache_min_bytes(1);
+
+    let req1 = Request {
+        system: "Long system prompt for conversation prefix caching.".into(),
+        messages: alternating_text_messages(7, "stride1"),
+        tools: vec![sample_tool("read")],
+        ..Default::default()
+    };
+    let expected_full_1 = g.body(&req1)["contents"].as_array().cloned().unwrap();
+    let resp1 = g.complete(&req1).expect("turn 1 succeeds");
+    assert_eq!(resp1.text, "prefix-turn-ok");
+    assert_eq!(create_count.load(Ordering::SeqCst), 1);
+
+    let mut req2 = req1.clone();
+    req2.messages
+        .push(Message::Assistant("stride1-assistant-7".into()));
+    req2.messages.push(Message::User("stride1-user-8".into()));
+    let expected_full_2 = g.body(&req2)["contents"].as_array().cloned().unwrap();
+    let resp2 = g.complete(&req2).expect("turn 2 succeeds");
+    assert_eq!(resp2.text, "prefix-turn-ok");
+    assert_eq!(create_count.load(Ordering::SeqCst), 1);
+
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 3);
+
+    assert_eq!(
+        reqs[0].path,
+        "/v1/projects/prefix-proj/locations/global/cachedContents"
+    );
+    assert!(reqs[0].body.get("systemInstruction").is_some());
+    assert!(reqs[0].body.get("tools").is_some());
+    let cached_prefix = reqs[0].body["contents"]
+        .as_array()
+        .expect("cached prefix array");
+    assert_eq!(cached_prefix.len(), 6);
+
+    assert_eq!(reqs[1].body["cachedContent"], cache_resource);
+    assert!(reqs[1].body.get("systemInstruction").is_none());
+    assert!(reqs[1].body.get("tools").is_none());
+    let tail1 = reqs[1].body["contents"].as_array().expect("tail1 array");
+    assert_eq!(tail1.len(), 1);
+    assert_eq!(
+        concat_json_arrays(&reqs[0].body["contents"], &reqs[1].body["contents"]),
+        expected_full_1
+    );
+
+    assert_eq!(reqs[2].body["cachedContent"], cache_resource);
+    assert!(reqs[2].body.get("systemInstruction").is_none());
+    assert!(reqs[2].body.get("tools").is_none());
+    let tail2 = reqs[2].body["contents"].as_array().expect("tail2 array");
+    assert_eq!(tail2.len(), 3);
+    assert_eq!(
+        concat_json_arrays(&reqs[0].body["contents"], &reqs[2].body["contents"]),
+        expected_full_2
+    );
+}
+
+#[test]
+fn vertex_explicit_cache_advances_on_next_stride_and_on_prefix_mutation() {
+    let _env_lock = ENV_LOCK.lock().expect("env lock");
+    let _unset_flag = EnvVarGuard::remove("BLYTE_VERTEX_EXPLICIT_CACHE");
+
+    let create_count = Arc::new(AtomicUsize::new(0));
+    let create_count_clone = Arc::clone(&create_count);
+
+    let server = MockVertexServer::start(move |_idx, req| {
+        if req.path.ends_with("/cachedContents") {
+            let n = create_count_clone.fetch_add(1, Ordering::SeqCst) + 1;
+            return MockHttpResponse::json(
+                "200 OK",
+                &serde_json::json!({
+                    "name": format!("projects/stride-proj/locations/global/cachedContents/conv-{n}"),
+                    "expireTime": "2099-01-01T00:00:00Z"
+                }),
+            );
+        }
+        MockHttpResponse::sse("stride-ok", 5000, 4000)
+    });
+
+    let g = Gemini::new_vertex("stride-proj", "global")
+        .with_model("gemini-4-argon")
+        .with_token_source(|| Ok("tok-stride".to_string()))
+        .with_api_root(server.publisher_api_root("stride-proj", "global"))
+        .with_vertex_cache_min_bytes(1);
+
+    let req_7 = Request {
+        system: "System prompt for stride progression test.".into(),
+        messages: alternating_text_messages(7, "prog"),
+        tools: vec![sample_tool("read")],
+        ..Default::default()
+    };
+    g.complete(&req_7).expect("7-msg call succeeds");
+    assert_eq!(create_count.load(Ordering::SeqCst), 1);
+
+    let req_13 = Request {
+        system: req_7.system.clone(),
+        messages: alternating_text_messages(13, "prog"),
+        tools: req_7.tools.clone(),
+        ..Default::default()
+    };
+    let expected_13 = g.body(&req_13)["contents"].as_array().cloned().unwrap();
+    g.complete(&req_13).expect("13-msg call succeeds");
+    assert_eq!(create_count.load(Ordering::SeqCst), 2);
+
+    let mut mutated_messages = alternating_text_messages(13, "prog");
+    mutated_messages[2] = Message::User("folded-summary-replacing-earlier-turn".into());
+    let req_mutated = Request {
+        system: req_7.system.clone(),
+        messages: mutated_messages,
+        tools: req_7.tools.clone(),
+        ..Default::default()
+    };
+    let expected_mutated = g.body(&req_mutated)["contents"]
+        .as_array()
+        .cloned()
+        .unwrap();
+    g.complete(&req_mutated)
+        .expect("mutated-prefix call succeeds");
+    assert_eq!(create_count.load(Ordering::SeqCst), 3);
+
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 6);
+
+    assert_eq!(reqs[0].body["contents"].as_array().unwrap().len(), 6);
+    assert_eq!(
+        reqs[1].body["cachedContent"],
+        "projects/stride-proj/locations/global/cachedContents/conv-1"
+    );
+    assert_eq!(reqs[1].body["contents"].as_array().unwrap().len(), 1);
+
+    assert_eq!(reqs[2].body["contents"].as_array().unwrap().len(), 12);
+    assert_eq!(
+        reqs[3].body["cachedContent"],
+        "projects/stride-proj/locations/global/cachedContents/conv-2"
+    );
+    assert_eq!(reqs[3].body["contents"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        concat_json_arrays(&reqs[2].body["contents"], &reqs[3].body["contents"]),
+        expected_13
+    );
+
+    assert_eq!(reqs[4].body["contents"].as_array().unwrap().len(), 12);
+    assert_eq!(
+        reqs[4].body["contents"][2]["parts"][0]["text"],
+        "folded-summary-replacing-earlier-turn"
+    );
+    assert_eq!(
+        reqs[5].body["cachedContent"],
+        "projects/stride-proj/locations/global/cachedContents/conv-3"
+    );
+    assert_eq!(reqs[5].body["contents"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        concat_json_arrays(&reqs[4].body["contents"], &reqs[5].body["contents"]),
+        expected_mutated
+    );
+}
+
+#[test]
+fn vertex_explicit_cache_never_splits_tool_call_and_response_pair() {
+    let _env_lock = ENV_LOCK.lock().expect("env lock");
+    let _unset_flag = EnvVarGuard::remove("BLYTE_VERTEX_EXPLICIT_CACHE");
+
+    let create_count = Arc::new(AtomicUsize::new(0));
+    let create_count_clone = Arc::clone(&create_count);
+
+    let server = MockVertexServer::start(move |_idx, req| {
+        if req.path.ends_with("/cachedContents") {
+            let n = create_count_clone.fetch_add(1, Ordering::SeqCst) + 1;
+            return MockHttpResponse::json(
+                "200 OK",
+                &serde_json::json!({
+                    "name": format!("projects/toolpair-proj/locations/global/cachedContents/tp-{n}"),
+                    "expireTime": "2099-01-01T00:00:00Z"
+                }),
+            );
+        }
+        MockHttpResponse::sse("toolpair-ok", 3000, 2000)
+    });
+
+    let g = Gemini::new_vertex("toolpair-proj", "global")
+        .with_model("gemini-4-argon")
+        .with_token_source(|| Ok("tok-toolpair".to_string()))
+        .with_api_root(server.publisher_api_root("toolpair-proj", "global"))
+        .with_vertex_cache_min_bytes(1);
+
+    let messages_7 = vec![
+        Message::User("inspect workspace".into()),
+        Message::ToolCall {
+            id: "c1".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({"path": "a.rs"}),
+            signature: None,
+        },
+        Message::ToolResult {
+            id: "c1".into(),
+            name: "read".into(),
+            content: "fn a() {}".into(),
+            is_error: false,
+        },
+        Message::ToolCall {
+            id: "c2".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({"path": "b.rs"}),
+            signature: None,
+        },
+        Message::ToolResult {
+            id: "c2".into(),
+            name: "read".into(),
+            content: "fn b() {}".into(),
+            is_error: false,
+        },
+        Message::ToolCall {
+            id: "c3".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({"path": "c.rs"}),
+            signature: None,
+        },
+        Message::ToolResult {
+            id: "c3".into(),
+            name: "read".into(),
+            content: "fn c() {}".into(),
+            is_error: false,
+        },
+    ];
+
+    let req = Request {
+        system: "System prompt for tool boundary test.".into(),
+        messages: messages_7,
+        tools: vec![sample_tool("read")],
+        ..Default::default()
+    };
+    let expected_full = g.body(&req)["contents"].as_array().cloned().unwrap();
+    g.complete(&req).expect("tool boundary call succeeds");
+
+    let req_exact_stride = Request {
+        system: "System prompt for exact stride length test.".into(),
+        messages: alternating_text_messages(6, "exact6"),
+        tools: vec![sample_tool("read")],
+        ..Default::default()
+    };
+    let expected_exact_6 = g.body(&req_exact_stride)["contents"]
+        .as_array()
+        .cloned()
+        .unwrap();
+    g.complete(&req_exact_stride)
+        .expect("exact stride length call succeeds");
+
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 4);
+
+    let cached_prefix = reqs[0].body["contents"].as_array().expect("cached prefix");
+    let tail = reqs[1].body["contents"].as_array().expect("tail contents");
+    assert_eq!(cached_prefix.len(), 5);
+    assert_eq!(tail.len(), 2);
+    assert!(cached_prefix.last().unwrap()["parts"][0]
+        .get("functionCall")
+        .is_none());
+    assert!(cached_prefix.last().unwrap()["parts"][0]
+        .get("functionResponse")
+        .is_some());
+    assert!(tail[0]["parts"][0].get("functionCall").is_some());
+    assert!(tail[1]["parts"][0].get("functionResponse").is_some());
+    assert_eq!(
+        concat_json_arrays(&reqs[0].body["contents"], &reqs[1].body["contents"]),
+        expected_full
+    );
+
+    assert!(reqs[2].body.get("contents").is_none());
+    let tail_exact_6 = reqs[3].body["contents"].as_array().expect("tail exact 6");
+    assert_eq!(tail_exact_6.len(), 6);
+    assert_eq!(tail_exact_6, &expected_exact_6);
+}
+
+#[test]
+fn vertex_explicit_cache_prefix_404_retries_with_full_contents_and_metadata() {
+    let _env_lock = ENV_LOCK.lock().expect("env lock");
+    let _unset_flag = EnvVarGuard::remove("BLYTE_VERTEX_EXPLICIT_CACHE");
+
+    let expired_name = "projects/prefix404-proj/locations/global/cachedContents/expired-conv";
+    let expired_name_clone = expired_name.to_string();
+    let stream_attempt = Arc::new(AtomicUsize::new(0));
+    let stream_attempt_clone = Arc::clone(&stream_attempt);
+
+    let server = MockVertexServer::start(move |_idx, req| {
+        if req.path.ends_with("/cachedContents") {
+            return MockHttpResponse::json(
+                "200 OK",
+                &serde_json::json!({
+                    "name": expired_name_clone,
+                    "expireTime": "2099-01-01T00:00:00Z"
+                }),
+            );
+        }
+        let n = stream_attempt_clone.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            MockHttpResponse::json(
+                "404 Not Found",
+                &serde_json::json!({
+                    "error": {
+                        "code": 404,
+                        "message": "CachedContent not found or expired",
+                        "status": "NOT_FOUND"
+                    }
+                }),
+            )
+        } else {
+            MockHttpResponse::sse("recovered-full-history", 4000, 0)
+        }
+    });
+
+    let g = Gemini::new_vertex("prefix404-proj", "global")
+        .with_model("gemini-4-argon")
+        .with_token_source(|| Ok("tok-prefix404".to_string()))
+        .with_api_root(server.publisher_api_root("prefix404-proj", "global"))
+        .with_vertex_cache_min_bytes(1);
+
+    let req = Request {
+        system: "System prompt for prefix 404 recovery.".into(),
+        messages: alternating_text_messages(9, "rec"),
+        tools: vec![sample_tool("read")],
+        ..Default::default()
+    };
+    let expected_full = g.body(&req)["contents"].as_array().cloned().unwrap();
+
+    let resp = g.complete(&req).expect("404 recovery succeeds");
+    assert_eq!(resp.text, "recovered-full-history");
+
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 3);
+
+    assert_eq!(reqs[0].body["contents"].as_array().unwrap().len(), 6);
+
+    assert_eq!(reqs[1].body["cachedContent"], expired_name);
+    assert!(reqs[1].body.get("systemInstruction").is_none());
+    assert!(reqs[1].body.get("tools").is_none());
+    assert_eq!(reqs[1].body["contents"].as_array().unwrap().len(), 3);
+
+    assert!(reqs[2].body.get("cachedContent").is_none());
+    assert!(reqs[2].body.get("systemInstruction").is_some());
+    assert!(reqs[2].body.get("tools").is_some());
+    assert_eq!(
+        reqs[2].body["contents"]
+            .as_array()
+            .expect("full retry contents"),
+        &expected_full
+    );
+}

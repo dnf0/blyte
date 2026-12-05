@@ -387,9 +387,12 @@ impl VertexAuth {
     }
 }
 
-/// Minimum combined byte length of canonical `systemInstruction` + `tools` JSON required before
-/// attempting Vertex AI explicit context cache creation.
+/// Minimum combined byte length of canonical `systemInstruction`, `tools`, and cacheable
+/// conversation prefix JSON required before attempting Vertex AI explicit context cache creation.
 pub const DEFAULT_VERTEX_CACHE_MIN_BYTES: usize = 8_192;
+
+/// Number of Gemini `contents` entries per explicit context cache conversation prefix stride.
+pub const DEFAULT_VERTEX_CACHE_PREFIX_STRIDE: usize = 6;
 
 const VERTEX_EXPLICIT_CACHE_CAPACITY: usize = 32;
 const VERTEX_CACHE_EXPIRY_MARGIN: Duration = Duration::from_secs(60);
@@ -567,6 +570,53 @@ fn canonical_json_string(value: &Value) -> String {
     out
 }
 
+fn canonical_json_array(items: &[Value]) -> String {
+    let mut out = String::new();
+    out.push('[');
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        write_canonical_json(item, &mut out);
+    }
+    out.push(']');
+    out
+}
+
+fn content_has_part_key(content: &Value, key: &str) -> bool {
+    content
+        .get("parts")
+        .and_then(|p| p.as_array())
+        .is_some_and(|parts| parts.iter().any(|part| part.get(key).is_some()))
+}
+
+fn is_clean_prefix_boundary(contents: &[Value], split: usize) -> bool {
+    if split == 0 {
+        return true;
+    }
+    if split >= contents.len() {
+        return false;
+    }
+    !content_has_part_key(&contents[split - 1], "functionCall")
+        && !content_has_part_key(&contents[split], "functionResponse")
+}
+
+/// Compute the cacheable prefix length of `contents` at a clean stride boundary.
+///
+/// Leaves at least one entry in the uncached tail whenever `contents` is non-empty,
+/// and never splits a `functionCall` from its following `functionResponse`.
+fn compute_cacheable_prefix_len(contents: &[Value], stride: usize) -> usize {
+    if stride == 0 || contents.len() <= stride {
+        return 0;
+    }
+    let max_prefix = contents.len() - 1;
+    let mut split = (max_prefix / stride) * stride;
+    while split > 0 && !is_clean_prefix_boundary(contents, split) {
+        split -= 1;
+    }
+    split
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ExplicitCacheKey([u8; 32]);
 
@@ -576,6 +626,7 @@ impl ExplicitCacheKey {
         model_id: &str,
         canonical_system: Option<&str>,
         canonical_tools: Option<&str>,
+        canonical_prefix_contents: Option<&str>,
     ) -> Self {
         fn update_bytes(hasher: &mut Sha256, data: &[u8]) {
             hasher.update(&(data.len() as u64).to_be_bytes());
@@ -597,8 +648,15 @@ impl ExplicitCacheKey {
         update_bytes(&mut hasher, model_id.as_bytes());
         update_opt(&mut hasher, canonical_system);
         update_opt(&mut hasher, canonical_tools);
+        update_opt(&mut hasher, canonical_prefix_contents);
         Self(hasher.finalize())
     }
+}
+
+struct ResolvedCachedContent {
+    key: ExplicitCacheKey,
+    resource_name: String,
+    prefix_len: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -1003,6 +1061,75 @@ pub enum Auth {
     Vertex(VertexAuth),
 }
 
+/// Build the Gemini `contents` wire array from request messages, preserving parallel
+/// `functionCall` batching, `thoughtSignature` forwarding, and `functionResponse` grouping.
+fn build_contents(req: &Request) -> Vec<Value> {
+    let mut contents: Vec<Value> = Vec::new();
+    let mut prev: Option<&Message> = None;
+    for m in &req.messages {
+        match m {
+            Message::User(t) => contents.push(json!({
+                "role": "user", "parts": [{"text": t}]
+            })),
+            Message::UserParts(parts) => {
+                let encoded: Vec<Value> = parts
+                    .iter()
+                    .map(|part| match part {
+                        UserPart::Text(t) => json!({"text": t}),
+                        UserPart::Image { mime_type, data } => json!({
+                            "inlineData": {
+                                "mimeType": mime_type,
+                                "data": data.as_ref(),
+                            }
+                        }),
+                    })
+                    .collect();
+                contents.push(json!({
+                    "role": "user",
+                    "parts": encoded,
+                }));
+            }
+            Message::Assistant(t) => contents.push(json!({
+                "role": "model", "parts": [{"text": t}]
+            })),
+            Message::ToolCall {
+                name,
+                arguments,
+                signature,
+                ..
+            } => {
+                let mut part = json!({"functionCall": {"name": name, "args": arguments}});
+                if let Some(sig) = signature {
+                    part["thoughtSignature"] = json!(sig);
+                }
+                if matches!(prev, Some(Message::ToolCall { .. } | Message::Assistant(_))) {
+                    push_part(&mut contents, part);
+                } else {
+                    contents.push(json!({"role": "model", "parts": [part]}));
+                }
+            }
+            Message::ToolResult {
+                name,
+                content,
+                is_error,
+                ..
+            } => {
+                let part = json!({"functionResponse": {
+                    "name": name,
+                    "response": {"output": content, "error": is_error}
+                }});
+                if matches!(prev, Some(Message::ToolResult { .. })) {
+                    push_part(&mut contents, part);
+                } else {
+                    contents.push(json!({"role": "user", "parts": [part]}));
+                }
+            }
+        }
+        prev = Some(m);
+    }
+    contents
+}
+
 /// Append a part to the last content. Used to keep a parallel batch in one content.
 fn push_part(contents: &mut [Value], part: Value) {
     if let Some(parts) = contents.last_mut().and_then(|c| c["parts"].as_array_mut()) {
@@ -1055,6 +1182,7 @@ pub struct Gemini {
     helper_timeout_grace: Duration,
     vertex_explicit_cache: Option<bool>,
     vertex_cache_min_bytes: usize,
+    vertex_cache_prefix_stride: usize,
     vertex_cache_ttl: Option<Duration>,
     last_timing: Mutex<Option<StreamTiming>>,
 }
@@ -1078,6 +1206,7 @@ impl Gemini {
             helper_timeout_grace: DEFAULT_HELPER_TIMEOUT_GRACE,
             vertex_explicit_cache: None,
             vertex_cache_min_bytes: DEFAULT_VERTEX_CACHE_MIN_BYTES,
+            vertex_cache_prefix_stride: DEFAULT_VERTEX_CACHE_PREFIX_STRIDE,
             vertex_cache_ttl: None,
             last_timing: Mutex::new(None),
         })
@@ -1122,6 +1251,7 @@ impl Gemini {
             helper_timeout_grace: DEFAULT_HELPER_TIMEOUT_GRACE,
             vertex_explicit_cache: None,
             vertex_cache_min_bytes: DEFAULT_VERTEX_CACHE_MIN_BYTES,
+            vertex_cache_prefix_stride: DEFAULT_VERTEX_CACHE_PREFIX_STRIDE,
             vertex_cache_ttl: None,
             last_timing: Mutex::new(None),
         })
@@ -1141,6 +1271,7 @@ impl Gemini {
             helper_timeout_grace: DEFAULT_HELPER_TIMEOUT_GRACE,
             vertex_explicit_cache: None,
             vertex_cache_min_bytes: DEFAULT_VERTEX_CACHE_MIN_BYTES,
+            vertex_cache_prefix_stride: DEFAULT_VERTEX_CACHE_PREFIX_STRIDE,
             vertex_cache_ttl: None,
             last_timing: Mutex::new(None),
         }
@@ -1160,6 +1291,7 @@ impl Gemini {
             helper_timeout_grace: DEFAULT_HELPER_TIMEOUT_GRACE,
             vertex_explicit_cache: None,
             vertex_cache_min_bytes: DEFAULT_VERTEX_CACHE_MIN_BYTES,
+            vertex_cache_prefix_stride: DEFAULT_VERTEX_CACHE_PREFIX_STRIDE,
             vertex_cache_ttl: None,
             last_timing: Mutex::new(None),
         }
@@ -1187,6 +1319,13 @@ impl Gemini {
     #[doc(hidden)]
     pub fn with_vertex_cache_min_bytes(mut self, min_bytes: usize) -> Self {
         self.vertex_cache_min_bytes = min_bytes;
+        self
+    }
+
+    /// Override the conversation prefix stride for Vertex AI explicit context caching.
+    #[doc(hidden)]
+    pub fn with_vertex_cache_prefix_stride(mut self, stride: usize) -> Self {
+        self.vertex_cache_prefix_stride = stride;
         self
     }
 
@@ -1286,79 +1425,15 @@ impl Gemini {
     /// resource. When `cached_content` is `Some`, `systemInstruction`, `tools`, and `toolConfig`
     /// are omitted because Vertex AI rejects requests combining them with `cachedContent`.
     pub fn body_with_cached_content(&self, req: &Request, cached_content: Option<&str>) -> Value {
-        let mut contents: Vec<Value> = Vec::new();
-        let mut prev: Option<&Message> = None;
-        for m in &req.messages {
-            match m {
-                Message::User(t) => contents.push(json!({
-                    "role": "user", "parts": [{"text": t}]
-                })),
-                Message::UserParts(parts) => {
-                    let encoded: Vec<Value> = parts
-                        .iter()
-                        .map(|part| match part {
-                            UserPart::Text(t) => json!({"text": t}),
-                            UserPart::Image { mime_type, data } => json!({
-                                "inlineData": {
-                                    "mimeType": mime_type,
-                                    "data": data.as_ref(),
-                                }
-                            }),
-                        })
-                        .collect();
-                    contents.push(json!({
-                        "role": "user",
-                        "parts": encoded,
-                    }));
-                }
-                Message::Assistant(t) => contents.push(json!({
-                    "role": "model", "parts": [{"text": t}]
-                })),
-                Message::ToolCall {
-                    name,
-                    arguments,
-                    signature,
-                    ..
-                } => {
-                    let mut part = json!({"functionCall": {"name": name, "args": arguments}});
-                    // Echoed verbatim. Gemini 3.x binds the model's reasoning to the call and
-                    // rejects the turn outright if it is absent.
-                    if let Some(sig) = signature {
-                        part["thoughtSignature"] = json!(sig);
-                    }
-                    // Calls from one turn are one model content: either following text in an
-                    // assistant response or a preceding tool call in a parallel batch. Gemini
-                    // signs only the first call of a parallel batch, so a batch split into
-                    // separate turns would be rejected, as would consecutive model turns.
-                    if matches!(prev, Some(Message::ToolCall { .. } | Message::Assistant(_))) {
-                        push_part(&mut contents, part);
-                    } else {
-                        contents.push(json!({"role": "model", "parts": [part]}));
-                    }
-                }
-                // Gemini carries no tool-call id: a functionResponse is matched to its call by
-                // NAME and position. Ids are kept in our own Message type anyway, because the
-                // loop needs them and other providers require them.
-                Message::ToolResult {
-                    name,
-                    content,
-                    is_error,
-                    ..
-                } => {
-                    let part = json!({"functionResponse": {
-                        "name": name,
-                        "response": {"output": content, "error": is_error}
-                    }});
-                    if matches!(prev, Some(Message::ToolResult { .. })) {
-                        push_part(&mut contents, part);
-                    } else {
-                        contents.push(json!({"role": "user", "parts": [part]}));
-                    }
-                }
-            }
-            prev = Some(m);
-        }
+        self.build_request_body(req, build_contents(req), cached_content)
+    }
 
+    fn build_request_body(
+        &self,
+        req: &Request,
+        contents: Vec<Value>,
+        cached_content: Option<&str>,
+    ) -> Value {
         let mut body = json!({ "contents": contents });
         if let Some(name) = cached_content {
             body["cachedContent"] = json!(name);
@@ -2174,22 +2249,27 @@ impl Gemini {
         vertex: &VertexAuth,
         token: &mut String,
         req: &Request,
+        contents: &[Value],
         timeouts: StreamTimeouts,
         started: Instant,
         timing: &mut Option<StreamTiming>,
-    ) -> Result<Option<(ExplicitCacheKey, String)>, ProviderError> {
+    ) -> Result<Option<ResolvedCachedContent>, ProviderError> {
         if !self.vertex_explicit_cache_enabled() {
             return Ok(None);
         }
         let system_val = build_system_instruction(req);
         let tools_val = build_tools_value(req);
-        if system_val.is_none() && tools_val.is_none() {
+        let prefix_len = compute_cacheable_prefix_len(contents, self.vertex_cache_prefix_stride);
+        if system_val.is_none() && tools_val.is_none() && prefix_len == 0 {
             return Ok(None);
         }
         let canonical_system = system_val.as_ref().map(canonical_json_string);
         let canonical_tools = tools_val.as_ref().map(canonical_json_string);
+        let canonical_prefix =
+            (prefix_len > 0).then(|| canonical_json_array(&contents[..prefix_len]));
         let combined_bytes = canonical_system.as_ref().map_or(0, String::len)
-            + canonical_tools.as_ref().map_or(0, String::len);
+            + canonical_tools.as_ref().map_or(0, String::len)
+            + canonical_prefix.as_ref().map_or(0, String::len);
         if combined_bytes < self.vertex_cache_min_bytes {
             return Ok(None);
         }
@@ -2205,11 +2285,18 @@ impl Gemini {
             &self.model,
             canonical_system.as_deref(),
             canonical_tools.as_deref(),
+            canonical_prefix.as_deref(),
         );
         let cache = vertex_explicit_cache();
         let now = vertex.now();
         match cache.lookup(&key, now) {
-            CacheLookup::Hit(resource_name) => return Ok(Some((key, resource_name))),
+            CacheLookup::Hit(resource_name) => {
+                return Ok(Some(ResolvedCachedContent {
+                    key,
+                    resource_name,
+                    prefix_len,
+                }));
+            }
             CacheLookup::Negative => return Ok(None),
             CacheLookup::Miss => {}
         }
@@ -2224,6 +2311,9 @@ impl Gemini {
         }
         if let Some(tools) = tools_val {
             create_body["tools"] = tools;
+        }
+        if prefix_len > 0 {
+            create_body["contents"] = Value::Array(contents[..prefix_len].to_vec());
         }
         let payload = serde_json::to_vec(&create_body).map_err(|e| {
             ProviderError::Parse(format!("failed to serialize cachedContents body: {e}"))
@@ -2311,7 +2401,11 @@ impl Gemini {
                 let expires_at = compute_expires_at(finished_now, ttl, expire_time);
                 let usable_until = compute_usable_until(finished_now, expires_at);
                 cache.insert_active(key, name.clone(), expires_at, usable_until, finished_now);
-                Ok(Some((key, name)))
+                Ok(Some(ResolvedCachedContent {
+                    key,
+                    resource_name: name,
+                    prefix_len,
+                }))
             }
             Err(ureq::Error::Status(403, r)) => {
                 let body = r.into_string().unwrap_or_default();
@@ -2407,16 +2501,38 @@ impl Gemini {
                     started,
                     timing,
                 )?;
+                let mut full_contents = Some(build_contents(req));
                 let cached = self.resolve_vertex_cached_content(
-                    &agent, &url, vertex, &mut token, req, timeouts, started, timing,
+                    &agent,
+                    &url,
+                    vertex,
+                    &mut token,
+                    req,
+                    full_contents.as_deref().expect("full_contents present"),
+                    timeouts,
+                    started,
+                    timing,
                 )?;
-                let body_bytes: Arc<[u8]> = serde_json::to_vec(
-                    &self.body_with_cached_content(req, cached.as_ref().map(|(_, n)| n.as_str())),
-                )
-                .map_err(|e| {
-                    ProviderError::Parse(format!("failed to serialize request body: {e}"))
-                })?
-                .into();
+                let body_val = match &cached {
+                    Some(resolved) => {
+                        let contents = full_contents.as_deref().expect("full_contents present");
+                        self.build_request_body(
+                            req,
+                            contents[resolved.prefix_len..].to_vec(),
+                            Some(&resolved.resource_name),
+                        )
+                    }
+                    None => self.build_request_body(
+                        req,
+                        full_contents.take().expect("full_contents present"),
+                        None,
+                    ),
+                };
+                let body_bytes: Arc<[u8]> = serde_json::to_vec(&body_val)
+                    .map_err(|e| {
+                        ProviderError::Parse(format!("failed to serialize request body: {e}"))
+                    })?
+                    .into();
                 let mut outcome = send_vertex_stream_request(
                     &agent,
                     &url,
@@ -2428,18 +2544,22 @@ impl Gemini {
                     started,
                     timing,
                 )?;
-                if let Some((cache_key, _)) = cached {
+                if let Some(resolved) = cached {
                     if let HeadOutcome::Api { status, ref body } = outcome {
                         if is_cached_content_error(status, body) {
-                            vertex_explicit_cache().evict(&cache_key);
-                            let fallback_bytes: Arc<[u8]> =
-                                serde_json::to_vec(&self.body_with_cached_content(req, None))
-                                    .map_err(|e| {
-                                        ProviderError::Parse(format!(
-                                            "failed to serialize request body: {e}"
-                                        ))
-                                    })?
-                                    .into();
+                            vertex_explicit_cache().evict(&resolved.key);
+                            let fallback_contents = full_contents
+                                .take()
+                                .expect("full_contents retained for retry");
+                            let fallback_bytes: Arc<[u8]> = serde_json::to_vec(
+                                &self.build_request_body(req, fallback_contents, None),
+                            )
+                            .map_err(|e| {
+                                ProviderError::Parse(format!(
+                                    "failed to serialize request body: {e}"
+                                ))
+                            })?
+                            .into();
                             outcome = send_vertex_stream_request(
                                 &agent,
                                 &url,
@@ -2756,28 +2876,165 @@ mod tests {
 
     #[test]
     fn test_explicit_cache_key_determinism_and_sensitivity() {
-        let k1 = ExplicitCacheKey::compute("https://base", "m1", Some("sys"), Some("tools"));
-        let k2 = ExplicitCacheKey::compute("https://base", "m1", Some("sys"), Some("tools"));
+        let k1 = ExplicitCacheKey::compute(
+            "https://base",
+            "m1",
+            Some("sys"),
+            Some("tools"),
+            Some("[1,2]"),
+        );
+        let k2 = ExplicitCacheKey::compute(
+            "https://base",
+            "m1",
+            Some("sys"),
+            Some("tools"),
+            Some("[1,2]"),
+        );
         assert_eq!(k1, k2);
         assert_ne!(
             k1,
-            ExplicitCacheKey::compute("https://other", "m1", Some("sys"), Some("tools"))
+            ExplicitCacheKey::compute(
+                "https://other",
+                "m1",
+                Some("sys"),
+                Some("tools"),
+                Some("[1,2]")
+            )
         );
         assert_ne!(
             k1,
-            ExplicitCacheKey::compute("https://base", "m2", Some("sys"), Some("tools"))
+            ExplicitCacheKey::compute(
+                "https://base",
+                "m2",
+                Some("sys"),
+                Some("tools"),
+                Some("[1,2]")
+            )
         );
         assert_ne!(
             k1,
-            ExplicitCacheKey::compute("https://base", "m1", Some("sys2"), Some("tools"))
+            ExplicitCacheKey::compute(
+                "https://base",
+                "m1",
+                Some("sys2"),
+                Some("tools"),
+                Some("[1,2]")
+            )
         );
         assert_ne!(
             k1,
-            ExplicitCacheKey::compute("https://base", "m1", Some("sys"), Some("tools2"))
+            ExplicitCacheKey::compute(
+                "https://base",
+                "m1",
+                Some("sys"),
+                Some("tools2"),
+                Some("[1,2]")
+            )
         );
         assert_ne!(
-            ExplicitCacheKey::compute("https://base", "m1", None, Some("tools")),
-            ExplicitCacheKey::compute("https://base", "m1", Some(""), Some("tools"))
+            k1,
+            ExplicitCacheKey::compute(
+                "https://base",
+                "m1",
+                Some("sys"),
+                Some("tools"),
+                Some("[1,3]")
+            )
+        );
+        assert_ne!(
+            k1,
+            ExplicitCacheKey::compute("https://base", "m1", Some("sys"), Some("tools"), None)
+        );
+        assert_ne!(
+            ExplicitCacheKey::compute("https://base", "m1", None, Some("tools"), None),
+            ExplicitCacheKey::compute("https://base", "m1", Some(""), Some("tools"), None)
+        );
+        assert_ne!(
+            ExplicitCacheKey::compute("https://base", "m1", Some("sys"), None, None),
+            ExplicitCacheKey::compute("https://base", "m1", Some("sys"), None, Some(""))
+        );
+    }
+
+    #[test]
+    fn test_compute_cacheable_prefix_len_strides_and_tool_boundaries() {
+        let user = |t: &str| json!({"role": "user", "parts": [{"text": t}]});
+        let model = |t: &str| json!({"role": "model", "parts": [{"text": t}]});
+        let call = |n: &str| {
+            json!({
+                "role": "model",
+                "parts": [{"functionCall": {"name": n, "args": {}}}]
+            })
+        };
+        let resp = |n: &str| {
+            json!({
+                "role": "user",
+                "parts": [{"functionResponse": {"name": n, "response": {"output": "ok", "error": false}}}]
+            })
+        };
+
+        assert_eq!(compute_cacheable_prefix_len(&[], 6), 0);
+        assert_eq!(compute_cacheable_prefix_len(&[user("0")], 6), 0);
+        assert_eq!(compute_cacheable_prefix_len(&vec![user("0"); 6], 6), 0);
+        assert_eq!(compute_cacheable_prefix_len(&vec![user("0"); 7], 0), 0);
+
+        let text_7 = vec![
+            user("u0"),
+            model("m1"),
+            user("u2"),
+            model("m3"),
+            user("u4"),
+            model("m5"),
+            user("u6"),
+        ];
+        assert_eq!(compute_cacheable_prefix_len(&text_7, 6), 6);
+
+        let mut text_12 = text_7.clone();
+        text_12.extend([
+            model("m7"),
+            user("u8"),
+            model("m9"),
+            user("u10"),
+            model("m11"),
+        ]);
+        assert_eq!(compute_cacheable_prefix_len(&text_12, 6), 6);
+
+        let mut text_13 = text_12;
+        text_13.push(user("u12"));
+        assert_eq!(compute_cacheable_prefix_len(&text_13, 6), 12);
+
+        let tool_7 = vec![
+            user("task"),
+            call("read"),
+            resp("read"),
+            call("edit"),
+            resp("edit"),
+            call("bash"),
+            resp("bash"),
+        ];
+        assert_eq!(compute_cacheable_prefix_len(&tool_7, 6), 5);
+
+        let mut tool_9 = tool_7;
+        tool_9.extend([call("grep"), resp("grep")]);
+        assert_eq!(compute_cacheable_prefix_len(&tool_9, 6), 5);
+
+        let mut tool_13 = tool_9;
+        tool_13.extend([call("t5"), resp("t5"), call("t6"), resp("t6")]);
+        assert_eq!(compute_cacheable_prefix_len(&tool_13, 6), 11);
+
+        let all_calls = vec![
+            call("a"),
+            call("b"),
+            call("c"),
+            call("d"),
+            call("e"),
+            call("f"),
+            resp("f"),
+        ];
+        assert_eq!(compute_cacheable_prefix_len(&all_calls, 6), 0);
+
+        assert_eq!(
+            canonical_json_array(&[json!({"b": 1, "a": 2})]),
+            r#"[{"a":2,"b":1}]"#
         );
     }
 
@@ -2894,9 +3151,9 @@ mod tests {
     fn test_explicit_content_cache_capacity_expiry_and_negative_cooldown() {
         let cache = ExplicitContentCache::new(2);
         let t0 = Instant::now();
-        let k1 = ExplicitCacheKey::compute("u", "m", Some("1"), None);
-        let k2 = ExplicitCacheKey::compute("u", "m", Some("2"), None);
-        let k3 = ExplicitCacheKey::compute("u", "m", Some("3"), None);
+        let k1 = ExplicitCacheKey::compute("u", "m", Some("1"), None, None);
+        let k2 = ExplicitCacheKey::compute("u", "m", Some("2"), None, None);
+        let k3 = ExplicitCacheKey::compute("u", "m", Some("3"), None, None);
 
         let exp = t0 + Duration::from_secs(1800);
         let usable = compute_usable_until(t0, exp);
