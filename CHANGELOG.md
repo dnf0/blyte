@@ -1,3 +1,9 @@
+## v0.100.0 (2026-12-05)
+
+### Feat
+
+- **surface**: render live streamed assistant text deltas from SSE in web chat (#569)
+
 ## v0.99.0 (2026-12-05)
 
 ### Feat
