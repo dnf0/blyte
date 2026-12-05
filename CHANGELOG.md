@@ -1,3 +1,9 @@
+## v0.109.1 (2026-12-05)
+
+### Fix
+
+- **sandbox**: gate ssh_auth_sock_relative with #[cfg(target_os = "macos")] for Linux builds (#598)
+
 ## v0.109.0 (2026-12-05)
 
 ### Feat
