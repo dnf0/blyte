@@ -1379,3 +1379,169 @@ fn mcp_api_oauth_config_add_update_and_never_leaks_client_secret() {
     );
     assert_eq!(stdio_oauth.status, 400);
 }
+
+#[test]
+fn mcp_api_per_tool_approval_endpoint_auth_methods_persistence_and_clear() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, mcp) = make_isolated_mcp(&tmp);
+    let mock = MockMcpHttpServer::start(false);
+    let surface = make_surface_with_mcp(root, mcp);
+
+    let add = dispatch(
+        &surface,
+        &req(
+            "POST",
+            "/api/mcp/servers",
+            Some(&surface.token),
+            Some(json!({
+                "name": "team@work:1",
+                "url": mock.mcp_url,
+                "approval": "read_only"
+            })),
+        ),
+    );
+    assert_eq!(add.status, 200);
+
+    let route = "/api/mcp/servers/team%40work%3A1/tools/create_page/approval";
+
+    let missing_tok = dispatch(
+        &surface,
+        &req("POST", route, None, Some(json!({ "approval": "auto" }))),
+    );
+    assert_eq!(missing_tok.status, 403);
+
+    let bad_tok = dispatch(
+        &surface,
+        &req(
+            "POST",
+            route,
+            Some("wrong-token"),
+            Some(json!({ "approval": "auto" })),
+        ),
+    );
+    assert_eq!(bad_tok.status, 403);
+
+    let wrong_method = dispatch(&surface, &req("GET", route, Some(&surface.token), None));
+    assert_eq!(wrong_method.status, 405);
+
+    let unknown_server = dispatch(
+        &surface,
+        &req(
+            "POST",
+            "/api/mcp/servers/does_not_exist/tools/create_page/approval",
+            Some(&surface.token),
+            Some(json!({ "approval": "auto" })),
+        ),
+    );
+    assert_eq!(unknown_server.status, 404);
+
+    let bad_value = dispatch(
+        &surface,
+        &req(
+            "POST",
+            route,
+            Some(&surface.token),
+            Some(json!({ "approval": "sometimes" })),
+        ),
+    );
+    assert_eq!(bad_value.status, 400);
+
+    let set_auto = dispatch(
+        &surface,
+        &req(
+            "POST",
+            route,
+            Some(&surface.token),
+            Some(json!({ "approval": "auto" })),
+        ),
+    );
+    assert_eq!(set_auto.status, 200);
+    let auto_body = parse_json(&set_auto);
+    assert_eq!(auto_body["server"]["name"], "team@work:1");
+    assert_eq!(auto_body["server"]["tool_approvals"]["create_page"], "auto");
+
+    let cfg_path = tmp.path().join("config").join("mcp.json");
+    let cfg_after_auto: Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        cfg_after_auto["mcpServers"]["team@work:1"]["tool_approvals"]["create_page"],
+        "auto"
+    );
+
+    let set_deny = dispatch(
+        &surface,
+        &req(
+            "POST",
+            route,
+            Some(&surface.token),
+            Some(json!({ "approval": "deny" })),
+        ),
+    );
+    assert_eq!(set_deny.status, 200);
+    let deny_body = parse_json(&set_deny);
+    assert_eq!(deny_body["server"]["tool_approvals"]["create_page"], "deny");
+
+    let set_ask = dispatch(
+        &surface,
+        &req(
+            "POST",
+            route,
+            Some(&surface.token),
+            Some(json!({ "approval": "ask" })),
+        ),
+    );
+    assert_eq!(set_ask.status, 200);
+    assert_eq!(
+        parse_json(&set_ask)["server"]["tool_approvals"]["create_page"],
+        "ask"
+    );
+
+    let clear_inherit = dispatch(
+        &surface,
+        &req(
+            "POST",
+            route,
+            Some(&surface.token),
+            Some(json!({ "approval": "inherit" })),
+        ),
+    );
+    assert_eq!(clear_inherit.status, 200);
+    let inherit_body = parse_json(&clear_inherit);
+    assert!(inherit_body["server"]["tool_approvals"]
+        .as_object()
+        .unwrap()
+        .is_empty());
+    let cfg_after_inherit: Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert!(cfg_after_inherit["mcpServers"]["team@work:1"]["tool_approvals"].is_null());
+
+    let re_set = dispatch(
+        &surface,
+        &req(
+            "POST",
+            route,
+            Some(&surface.token),
+            Some(json!({ "approval": "auto" })),
+        ),
+    );
+    assert_eq!(re_set.status, 200);
+
+    let clear_null = dispatch(
+        &surface,
+        &req(
+            "POST",
+            route,
+            Some(&surface.token),
+            Some(json!({ "approval": null })),
+        ),
+    );
+    assert_eq!(clear_null.status, 200);
+    let null_body = parse_json(&clear_null);
+    assert!(null_body["server"]["tool_approvals"]
+        .as_object()
+        .unwrap()
+        .is_empty());
+    let cfg_after_null: Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert!(cfg_after_null["mcpServers"]["team@work:1"]["tool_approvals"].is_null());
+}

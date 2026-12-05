@@ -106,6 +106,12 @@ pub fn render_entry(entry: &Entry) -> Option<String> {
                 land.check_command
             ))
         }
+        EntryBody::McpToolApprovalRequested {
+            mcp_tool, reason, ..
+        } => Some(format!(
+            "MCP TOOL {}/{}\n{}\n{}",
+            mcp_tool.server, mcp_tool.tool, mcp_tool.args_summary, reason
+        )),
         EntryBody::ApprovalAnswered {
             answer, command, ..
         } => Some(format!("approval {answer}: {command}")),
@@ -183,7 +189,8 @@ fn approval_request_id(body: &EntryBody) -> Option<&str> {
     match body {
         EntryBody::ApprovalRequested { id, .. }
         | EntryBody::PublishApprovalRequested { id, .. }
-        | EntryBody::LandApprovalRequested { id, .. } => Some(id.as_str()),
+        | EntryBody::LandApprovalRequested { id, .. }
+        | EntryBody::McpToolApprovalRequested { id, .. } => Some(id.as_str()),
         _ => None,
     }
 }

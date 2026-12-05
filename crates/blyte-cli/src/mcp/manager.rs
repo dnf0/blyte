@@ -2002,17 +2002,18 @@ impl McpManager {
                     Ok(summary) => summary,
                     Err(e) => return Some(ToolOutcome::err(e)),
                 };
-                let command = format!("mcp {}/{} {}", tool.server, tool.name, args_summary);
                 let policy_desc = if configured.config.tool_approvals.contains_key(&tool.name) {
                     "tool override 'ask'".to_string()
                 } else {
                     configured.approval.to_string()
                 };
-                let reason = format!(
-                    "MCP tool '{}' on server '{}' requires approval (policy: {policy_desc})",
-                    tool.name, tool.server
-                );
-                if approver.ask(&command, &reason) != Approval::Approved {
+                let details = blyte_agent::approval::McpToolDetails {
+                    server: tool.server.clone(),
+                    tool: tool.name.clone(),
+                    args_summary,
+                    policy: policy_desc,
+                };
+                if approver.ask_mcp_tool(&details) != Approval::Approved {
                     return Some(ToolOutcome::err(format!(
                         "MCP tool '{}/{}' was denied by user",
                         tool.server, tool.name

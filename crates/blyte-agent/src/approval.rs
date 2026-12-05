@@ -26,6 +26,28 @@ pub struct LandDetails {
     pub check_command: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpToolDetails {
+    pub server: String,
+    pub tool: String,
+    pub args_summary: String,
+    pub policy: String,
+}
+
+impl McpToolDetails {
+    pub fn command(&self) -> String {
+        format!("mcp {}/{} {}", self.server, self.tool, self.args_summary)
+    }
+
+    pub fn reason(&self) -> String {
+        format!(
+            "MCP tool '{}' on server '{}' requires approval (policy: {})",
+            self.tool, self.server, self.policy
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Approval {
     Approved,
@@ -42,6 +64,10 @@ pub trait Approver: Send + Sync {
 
     fn ask_land(&self, _details: &LandDetails) -> Approval {
         Approval::Unavailable
+    }
+
+    fn ask_mcp_tool(&self, details: &McpToolDetails) -> Approval {
+        self.ask(&details.command(), &details.reason())
     }
 }
 

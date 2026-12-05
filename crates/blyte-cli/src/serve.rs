@@ -2191,6 +2191,7 @@ struct McpServerApi {
     trusted: bool,
     enabled: bool,
     approval: &'static str,
+    tool_approvals: std::collections::BTreeMap<String, &'static str>,
     status: &'static str,
     last_error: Option<String>,
     has_oauth_tokens: bool,
@@ -2240,6 +2241,11 @@ fn mcp_server_to_api(
             read_only: tool.read_only_hint == Some(true),
         })
         .collect();
+    let tool_approvals = snapshot
+        .tool_approvals
+        .into_iter()
+        .map(|(tool, mode)| (tool, mode.as_str()))
+        .collect();
     McpServerApi {
         name: snapshot.name,
         transport: snapshot.transport,
@@ -2248,6 +2254,7 @@ fn mcp_server_to_api(
         trusted: snapshot.trusted,
         enabled: snapshot.enabled,
         approval: snapshot.approval.as_str(),
+        tool_approvals,
         status,
         last_error,
         has_oauth_tokens,
@@ -2693,6 +2700,61 @@ fn handle_mcp_approval_server(surface: &Surface, name: &str, req: &Request) -> R
         Err(resp) => return resp,
     };
     match surface.mcp.set_approval_policy(name, policy) {
+        Ok(snapshot) => mcp_server_response(surface, snapshot),
+        Err(err) => mcp_error_response(surface, err),
+    }
+}
+
+fn percent_decode_path_segment(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn handle_mcp_tool_approval(surface: &Surface, name: &str, tool: &str, req: &Request) -> Response {
+    let obj = match parse_json_object(&req.body) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let mode = match obj.get("approval") {
+        Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(crate::mcp::ToolApprovalMode::Auto),
+            "ask" => Some(crate::mcp::ToolApprovalMode::Ask),
+            "deny" => Some(crate::mcp::ToolApprovalMode::Deny),
+            "inherit" => None,
+            other => {
+                return json_error(
+                    400,
+                    format!(
+                        "invalid tool approval '{other}': expected auto, ask, deny, inherit, or null"
+                    ),
+                );
+            }
+        },
+        _ => {
+            return json_error(
+                400,
+                "missing or invalid field approval: expected auto, ask, deny, inherit, or null",
+            );
+        }
+    };
+    match surface.mcp.set_tool_approval(name, tool, mode) {
         Ok(snapshot) => mcp_server_response(surface, snapshot),
         Err(err) => mcp_error_response(surface, err),
     }
@@ -3665,21 +3727,54 @@ fn route_inner(
                     return handle_mcp_remove_server(surface, rest);
                 }
                 if let Some((name, action)) = rest.split_once('/') {
-                    if !name.is_empty() && !action.contains('/') {
-                        if req.method != "POST" {
-                            return method_not_allowed(req);
+                    if !name.is_empty() {
+                        if let Some(tool_rest) = action.strip_prefix("tools/") {
+                            if let Some(raw_tool) = tool_rest.strip_suffix("/approval") {
+                                if !raw_tool.is_empty() && !raw_tool.contains('/') {
+                                    let Some(decoded_name) = percent_decode_path_segment(name)
+                                    else {
+                                        return json_error(
+                                            400,
+                                            "invalid percent-encoded server name",
+                                        );
+                                    };
+                                    let Some(decoded_tool) = percent_decode_path_segment(raw_tool)
+                                    else {
+                                        return json_error(
+                                            400,
+                                            "invalid percent-encoded tool name",
+                                        );
+                                    };
+                                    if !decoded_name.is_empty() && !decoded_tool.is_empty() {
+                                        if req.method != "POST" {
+                                            return method_not_allowed(req);
+                                        }
+                                        return handle_mcp_tool_approval(
+                                            surface,
+                                            &decoded_name,
+                                            &decoded_tool,
+                                            req,
+                                        );
+                                    }
+                                }
+                            }
                         }
-                        return match action {
-                            "remove" => handle_mcp_remove_server(surface, name),
-                            "toggle" => handle_mcp_toggle_server(surface, name, req),
-                            "approval" => handle_mcp_approval_server(surface, name, req),
-                            "oauth" => handle_mcp_oauth_server(surface, name, req),
-                            "trust" => handle_mcp_trust_server(surface, name),
-                            "reconnect" => handle_mcp_reconnect_server(surface, name),
-                            "auth" => handle_mcp_auth_server(surface, name),
-                            "logout" => handle_mcp_logout_server(surface, name),
-                            _ => json_error(404, "not found"),
-                        };
+                        if !action.contains('/') {
+                            if req.method != "POST" {
+                                return method_not_allowed(req);
+                            }
+                            return match action {
+                                "remove" => handle_mcp_remove_server(surface, name),
+                                "toggle" => handle_mcp_toggle_server(surface, name, req),
+                                "approval" => handle_mcp_approval_server(surface, name, req),
+                                "oauth" => handle_mcp_oauth_server(surface, name, req),
+                                "trust" => handle_mcp_trust_server(surface, name),
+                                "reconnect" => handle_mcp_reconnect_server(surface, name),
+                                "auth" => handle_mcp_auth_server(surface, name),
+                                "logout" => handle_mcp_logout_server(surface, name),
+                                _ => json_error(404, "not found"),
+                            };
+                        }
                     }
                 }
             }

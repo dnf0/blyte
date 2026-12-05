@@ -1893,6 +1893,12 @@
       color: var(--color-strong);
     }
 
+    .approval-btn-always {
+      background: var(--research-soft);
+      border-color: var(--research);
+      color: var(--color-strong);
+    }
+
     .approval-btn-no {
       background: var(--fail-soft);
       border-color: var(--fail);
@@ -1910,7 +1916,8 @@
     }
 
     .entry-approval-publish,
-    .entry-approval-land {
+    .entry-approval-land,
+    .entry-approval-mcp {
       border-color: var(--accent, var(--amber));
     }
 
@@ -4995,6 +5002,212 @@
       display: flex;
       justify-content: flex-end;
     }
+
+    .status-toast {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      z-index: 320;
+      padding: 8px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--pass);
+      background: var(--color-card);
+      color: var(--color-strong);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+    }
+
+    .status-toast[hidden] {
+      display: none;
+    }
+
+    .palette-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 300;
+      background: rgba(15, 19, 21, 0.45);
+      display: flex;
+      align-items: flex-start;
+      justify-content: center;
+      padding: 12vh 16px 24px;
+    }
+
+    .palette-backdrop[hidden] {
+      display: none;
+    }
+
+    .palette-modal {
+      width: min(560px, 100%);
+      max-height: 70vh;
+      display: flex;
+      flex-direction: column;
+      background: var(--color-card);
+      border: 1px solid var(--color-line-dark);
+      border-radius: 8px;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
+      overflow: hidden;
+    }
+
+    .palette-modal[hidden] {
+      display: none;
+    }
+
+    .palette-input-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--color-line);
+      background: var(--color-card);
+    }
+
+    .palette-input {
+      flex: 1;
+      min-width: 0;
+      border: 0;
+      outline: none;
+      background: transparent;
+      color: var(--color-strong);
+      font-family: var(--font-sans);
+      font-size: 14px;
+    }
+
+    .palette-input::placeholder {
+      color: var(--color-muted);
+    }
+
+    .palette-esc-hint {
+      font-size: 10.5px;
+      color: var(--color-muted);
+      border: 1px solid var(--color-line);
+      border-radius: 4px;
+      padding: 1px 5px;
+      flex-shrink: 0;
+    }
+
+    .palette-list {
+      overflow-y: auto;
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .palette-group-label {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--color-muted);
+      padding: 6px 8px 3px;
+    }
+
+    .palette-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      width: 100%;
+      padding: 7px 9px;
+      border: 0;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--color-strong);
+      text-align: left;
+      cursor: pointer;
+      font-size: 13px;
+    }
+
+    .palette-item:hover:not([aria-disabled="true"]),
+    .palette-item.active {
+      background: var(--lane);
+    }
+
+    .palette-item.active {
+      outline: 1px solid var(--color-line-dark);
+    }
+
+    .palette-item[aria-disabled="true"] {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .palette-item-main {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .palette-item-title {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .palette-item-sub {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--color-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .palette-item-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .palette-item-hint {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--color-muted);
+    }
+
+    .palette-item-shortcut {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--color-muted);
+      border: 1px solid var(--color-line);
+      border-radius: 4px;
+      padding: 1px 5px;
+    }
+
+    .palette-item-badge {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      border: 1px solid var(--color-line);
+      color: var(--color-muted);
+    }
+
+    .palette-item-badge-working {
+      border-color: var(--status-running);
+      color: var(--status-running);
+    }
+
+    .palette-item-badge-approval {
+      border-color: var(--status-amber);
+      color: var(--status-amber);
+    }
+
+    .palette-item-badge-replied {
+      border-color: var(--pass);
+      color: var(--pass);
+    }
+
+    .palette-empty {
+      padding: 16px 12px;
+      text-align: center;
+      font-size: 12.5px;
+      color: var(--color-muted);
+    }
   </style>
 </head>
 <body>
@@ -5283,6 +5496,18 @@
         <div id="run-log-drawer" hidden></div>
       </aside>
     </div>
+
+    <div id="status-toast" class="status-toast" role="status" aria-live="polite" hidden></div>
+
+    <div id="palette-backdrop" class="palette-backdrop" hidden>
+      <div id="command-palette" class="palette-modal" role="dialog" aria-modal="true" aria-label="Command palette" hidden>
+        <div class="palette-input-wrap">
+          <input id="palette-input" class="palette-input" type="text" role="combobox" aria-expanded="true" aria-controls="palette-list" aria-autocomplete="list" aria-activedescendant="" placeholder="Type a command or jump to a surface..." autocomplete="off" spellcheck="false">
+          <span class="palette-esc-hint mono">Esc</span>
+        </div>
+        <div id="palette-list" class="palette-list" role="listbox" aria-label="Commands"></div>
+      </div>
+    </div>
   </div>
 
   <script>
@@ -5331,6 +5556,14 @@
     let surfaceStartControls = null;
     let surfaceStopConfirming = false;
     let latestWaitingSurfaces = [];
+    let cachedRunningSurfaces = [];
+    let cachedSurfacesUpdatedAt = 0;
+    let commandPaletteOpen = false;
+    let commandPaletteQuery = "";
+    let commandPaletteActiveIndex = 0;
+    let commandPaletteItems = [];
+    let commandPaletteReturnFocus = null;
+    let statusToastTimer = null;
     let mcpServers = [];
     let mcpPanelOpen = false;
     let mcpError = "";
@@ -7596,6 +7829,11 @@
         list.innerHTML = renderSurfaceListError(err);
         return;
       }
+      cachedRunningSurfaces = Array.isArray(data.surfaces) ? data.surfaces.slice() : [];
+      cachedSurfacesUpdatedAt = Date.now();
+      if (commandPaletteOpen) {
+        renderCommandPalette();
+      }
       updateSwitcherWaitingDot(data.surfaces);
       updateSwitcherWaitingAlert(data.surfaces);
       const currentSurface = data.surfaces.find(s => s && s.current);
@@ -7636,6 +7874,11 @@
       }
       if (validateSurfaces(data)) {
         return;
+      }
+      cachedRunningSurfaces = Array.isArray(data.surfaces) ? data.surfaces.slice() : [];
+      cachedSurfacesUpdatedAt = Date.now();
+      if (commandPaletteOpen) {
+        renderCommandPalette();
       }
       updateSwitcherWaitingDot(data.surfaces);
       updateSwitcherWaitingAlert(data.surfaces);
@@ -9099,6 +9342,30 @@
               '</div>'
             );
           }
+          if (hasOwn(entry, "mcp_tool") && entry.mcp_tool !== undefined && entry.mcp_tool !== null) {
+            if (!isValidMcpToolDetails(entry.mcp_tool)) {
+              return renderEntryError(entry.seq, "approval_requested entry has invalid field mcp_tool");
+            }
+            const m = entry.mcp_tool;
+            const serverAttr = escapeHtml(m.server);
+            const toolAttr = escapeHtml(m.tool);
+            return (
+              '<div class="entry entry-approval entry-approval-mcp" data-seq="' + seqAttr + '" data-approval-card="' + idAttr + '">' +
+                '<div class="approval-header">' +
+                  '<span class="approval-title">MCP tool: ' + serverAttr + '/' + toolAttr + '</span>' +
+                  '<span class="approval-badge approval-badge-pending">Waiting for approval</span>' +
+                '</div>' +
+                '<div class="approval-reason">' + escapeHtml(entry.reason) + '</div>' +
+                '<pre class="approval-command">' + escapeHtml(m.args_summary) + '</pre>' +
+                '<div class="approval-actions">' +
+                  '<button type="button" class="btn approval-btn approval-btn-yes" data-approval-id="' + idAttr + '" data-approval-answer="yes"' + disabledAttr + '>Approve once</button>' +
+                  '<button type="button" class="btn approval-btn approval-btn-always" data-approval-id="' + idAttr + '" data-approval-answer="always" data-mcp-server="' + serverAttr + '" data-mcp-tool="' + toolAttr + '"' + disabledAttr + '>Always allow this tool</button>' +
+                  '<button type="button" class="btn approval-btn approval-btn-no" data-approval-id="' + idAttr + '" data-approval-answer="no"' + disabledAttr + '>Refuse</button>' +
+                '</div>' +
+                '<div class="approval-error" hidden></div>' +
+              '</div>'
+            );
+          }
           return (
             '<div class="entry entry-approval" data-seq="' + seqAttr + '" data-approval-card="' + idAttr + '">' +
               '<div class="approval-header">' +
@@ -9232,6 +9499,15 @@
       if (typeof l.base !== "string") return false;
       if (typeof l.commit !== "string") return false;
       if (typeof l.check_command !== "string") return false;
+      return true;
+    }
+
+    function isValidMcpToolDetails(m) {
+      if (!isPlainObject(m)) return false;
+      if (typeof m.server !== "string" || !m.server) return false;
+      if (typeof m.tool !== "string" || !m.tool) return false;
+      if (typeof m.args_summary !== "string") return false;
+      if (typeof m.policy !== "string") return false;
       return true;
     }
 
@@ -10118,7 +10394,7 @@
           continue;
         }
 
-        if (isPlainObject(entry) && entry.kind === "approval_requested" && typeof entry.id === "string" && entry.id && typeof entry.command === "string" && typeof entry.reason === "string" && (!hasOwn(entry, "publish") || entry.publish === undefined || entry.publish === null || isValidPublishDetails(entry.publish)) && (!hasOwn(entry, "land") || entry.land === undefined || entry.land === null || isValidLandDetails(entry.land)) && hasValidSeq && isTimestamp(entry.ts)) {
+        if (isPlainObject(entry) && entry.kind === "approval_requested" && typeof entry.id === "string" && entry.id && typeof entry.command === "string" && typeof entry.reason === "string" && (!hasOwn(entry, "publish") || entry.publish === undefined || entry.publish === null || isValidPublishDetails(entry.publish)) && (!hasOwn(entry, "land") || entry.land === undefined || entry.land === null || isValidLandDetails(entry.land)) && (!hasOwn(entry, "mcp_tool") || entry.mcp_tool === undefined || entry.mcp_tool === null || isValidMcpToolDetails(entry.mcp_tool)) && hasValidSeq && isTimestamp(entry.ts)) {
           pendingApprovalFromSession = false;
           approvalsById.set(entry.id, {
             seq: entry.seq,
@@ -10126,6 +10402,7 @@
             reason: entry.reason,
             publish: hasOwn(entry, "publish") ? entry.publish : null,
             land: hasOwn(entry, "land") ? entry.land : null,
+            mcp_tool: hasOwn(entry, "mcp_tool") ? entry.mcp_tool : null,
             answer: null,
             inFlight: false
           });
@@ -14369,11 +14646,6 @@
           }
           closeContextPopover();
         });
-        document.addEventListener("keydown", (e) => {
-          if (e && e.key === "Escape" && contextPopoverOpen) {
-            closeContextPopover();
-          }
-        });
       }
 
       const reloadBtn = document.getElementById("surface-reload");
@@ -14449,6 +14721,10 @@
         }
         const btn = e.target.closest("[data-approval-id][data-approval-answer]");
         if (!btn || btn.disabled) return;
+        if (btn.dataset.approvalAnswer === "always") {
+          submitMcpAlwaysAllowApproval(btn.dataset.approvalId, btn.dataset.mcpServer, btn.dataset.mcpTool);
+          return;
+        }
         submitApprovalAnswer(btn.dataset.approvalId, btn.dataset.approvalAnswer);
       });
 
@@ -14739,38 +15015,7 @@
         }
       });
 
-      document.addEventListener("keydown", (e) => {
-        if (surfaceSwitcherOpen && e.key === "Escape") {
-          e.preventDefault();
-          closeSurfaceSwitcher();
-          const btn = document.getElementById("surface-switcher");
-          if (btn && typeof btn.focus === "function") {
-            btn.focus();
-          }
-          return;
-        }
-        if (openRunLogId !== null && e.key === "Escape") {
-          e.preventDefault();
-          closeRunLog();
-          return;
-        }
-        if (openReportKey !== null && e.key === "Escape") {
-          e.preventDefault();
-          closeReport();
-          return;
-        }
-        if (e.key === "Escape" && mapTab === "system" && selectedMapUnit !== null) {
-          e.preventDefault();
-          selectedMapUnit = null;
-          applySystemHighlight();
-          return;
-        }
-        if (e.key === "Escape" && mapTab === "data" && selectedMapStructure !== null) {
-          e.preventDefault();
-          selectedMapStructure = null;
-          renderAll(true);
-        }
-      });
+      document.addEventListener("keydown", handleGlobalKeydown);
 
       const queueEl = document.getElementById("queue");
       queueEl.addEventListener("click", (e) => {
@@ -14984,6 +15229,7 @@
       }
 
       bindIntegrationsEvents();
+      bindCommandPaletteEvents();
     }
 
     function mcpStatusLabel(status) {
@@ -16108,10 +16354,564 @@
           submitAddMcpForm();
         });
       }
-      if (typeof document.addEventListener === "function") {
-        document.addEventListener("keydown", (e) => {
-          if (e.key === "Escape" && mcpPanelOpen) {
-            closeMcpPanel();
+    }
+
+    function showStatusToast(message, durationMs) {
+      if (typeof document === "undefined") return;
+      const el = document.getElementById("status-toast");
+      if (!el) return;
+      const text = String(message || "");
+      el.textContent = text;
+      el.hidden = !text;
+      if (statusToastTimer !== null) {
+        clearTimeout(statusToastTimer);
+        statusToastTimer = null;
+      }
+      if (text) {
+        statusToastTimer = setTimeout(() => {
+          statusToastTimer = null;
+          el.hidden = true;
+        }, typeof durationMs === "number" ? durationMs : 2800);
+      }
+    }
+
+    function isMacPlatform() {
+      if (typeof navigator === "undefined" || !navigator) return false;
+      const plat = String(navigator.platform || navigator.userAgent || "");
+      return /mac|iphone|ipad|ipod/i.test(plat);
+    }
+
+    function isTextInputTarget(target) {
+      if (!target) return false;
+      const tag = typeof target.tagName === "string" ? target.tagName.toUpperCase() : "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+      if (target.isContentEditable) return true;
+      return false;
+    }
+
+    function navigateToRunsPane() {
+      if (openRunLogId !== null) {
+        closeRunLog(false);
+      }
+      if (openReportKey !== null) {
+        closeReport();
+      }
+      setMapTab("runs");
+    }
+
+    function buildCommandPaletteItems() {
+      const items = [
+        {
+          id: "nav-design",
+          group: "Panes / Navigation",
+          title: "Design",
+          shortcut: "Alt+1",
+          keywords: "design conversation chat mode pane",
+          disabled: false,
+          hint: "",
+          run: () => switchMode("design")
+        },
+        {
+          id: "nav-review",
+          group: "Panes / Navigation",
+          title: "Review",
+          shortcut: "Alt+2",
+          keywords: "review queue diff accept pane",
+          disabled: false,
+          hint: "",
+          run: () => switchMode("review")
+        },
+        {
+          id: "nav-activity",
+          group: "Panes / Navigation",
+          title: "Activity",
+          shortcut: "Alt+3",
+          keywords: "activity tools log pane",
+          disabled: false,
+          hint: "",
+          run: () => switchMode("activity")
+        },
+        {
+          id: "nav-runs",
+          group: "Panes / Navigation",
+          title: "Runs",
+          shortcut: "Alt+4",
+          keywords: "runs map tab drawer pane",
+          disabled: false,
+          hint: "",
+          run: () => navigateToRunsPane()
+        },
+        {
+          id: "nav-system",
+          group: "Panes / Navigation",
+          title: "System map",
+          shortcut: "",
+          keywords: "system map architecture modules",
+          disabled: false,
+          hint: "",
+          run: () => setMapTab("system")
+        },
+        {
+          id: "nav-data",
+          group: "Panes / Navigation",
+          title: "Data map",
+          shortcut: "",
+          keywords: "data map structures types schema",
+          disabled: false,
+          hint: "",
+          run: () => setMapTab("data")
+        },
+        {
+          id: "nav-integrations",
+          group: "Panes / Navigation",
+          title: "Integrations",
+          shortcut: "Alt+I",
+          keywords: "integrations mcp servers tools oauth",
+          disabled: false,
+          hint: "",
+          run: () => openMcpPanel()
+        }
+      ];
+
+      const resetDisabled = !surfaceToken || sessionBusy || contextResetInFlight;
+      let resetHint = "";
+      if (!surfaceToken) {
+        resetHint = "Token required";
+      } else if (contextResetInFlight) {
+        resetHint = "Resetting...";
+      } else if (sessionBusy) {
+        resetHint = "Busy — wait or stop turn";
+      }
+      items.push({
+        id: "action-reset-context",
+        group: "Session Actions",
+        title: "Reset context",
+        shortcut: "",
+        keywords: "reset context clear conversation history session",
+        disabled: resetDisabled,
+        hint: resetHint,
+        run: () => resetSessionContext()
+      });
+
+      const reloadDisabled = !surfaceToken || surfaceReloading;
+      let reloadHint = "";
+      if (!surfaceToken) {
+        reloadHint = "Token required";
+      } else if (surfaceReloading) {
+        reloadHint = "Reloading...";
+      }
+      items.push({
+        id: "action-reload-surface",
+        group: "Session Actions",
+        title: "Reload surface",
+        shortcut: "",
+        keywords: "reload restart surface binary session",
+        disabled: reloadDisabled,
+        hint: reloadHint,
+        run: () => handleSurfaceReload()
+      });
+
+      const healthDisabled = !surfaceToken || providerHealthInFlight;
+      let healthHint = "";
+      if (!surfaceToken) {
+        healthHint = "Token required";
+      } else if (providerHealthInFlight) {
+        healthHint = "Checking...";
+      }
+      items.push({
+        id: "action-recheck-provider-auth",
+        group: "Session Actions",
+        title: "Re-check provider auth",
+        shortcut: "",
+        keywords: "re-check recheck provider auth health token check",
+        disabled: healthDisabled,
+        hint: healthHint,
+        run: () => checkProviderHealth(true, { notifyHealthy: true })
+      });
+
+      for (const s of cachedRunningSurfaces) {
+        if (!isPlainObject(s) || s.current) continue;
+        if (typeof s.url !== "string" || !s.url) continue;
+        const name = typeof s.name === "string" && s.name ? s.name : s.url;
+        const branch = typeof s.branch === "string" ? s.branch : "";
+        const state = typeof s.state === "string" ? s.state : "";
+        const targetUrl = s.url;
+        items.push({
+          id: "surface-" + name,
+          group: "Running Surfaces",
+          title: name,
+          sub: branch,
+          badge: state,
+          shortcut: "",
+          keywords: "surface switch " + name + " " + branch + " " + state,
+          disabled: false,
+          hint: "",
+          run: () => navigateToSurface(targetUrl)
+        });
+      }
+
+      return items;
+    }
+
+    function filterCommandPaletteItems(items, query) {
+      const q = String(query || "").trim().toLowerCase();
+      if (!q) return items;
+      const tokens = q.split(/\s+/).filter(Boolean);
+      const scored = [];
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const title = String(item.title || "").toLowerCase();
+        const haystack = [
+          item.group || "",
+          item.title || "",
+          item.sub || "",
+          item.badge || "",
+          item.keywords || ""
+        ].join(" ").toLowerCase();
+        if (!tokens.every(tok => haystack.includes(tok))) continue;
+        let rank = 3;
+        if (title === q) rank = 0;
+        else if (title.startsWith(q)) rank = 1;
+        else if (title.includes(q)) rank = 2;
+        scored.push({ item, rank, index: i });
+      }
+      scored.sort((a, b) => (a.rank - b.rank) || (a.index - b.index));
+      return scored.map(entry => entry.item);
+    }
+
+    function updateCommandPaletteActiveElement() {
+      if (typeof document === "undefined") return;
+      const input = document.getElementById("palette-input");
+      const list = document.getElementById("palette-list");
+      const activeId = commandPaletteActiveIndex >= 0 && commandPaletteActiveIndex < commandPaletteItems.length
+        ? "palette-option-" + commandPaletteActiveIndex
+        : "";
+      if (input && typeof input.setAttribute === "function") {
+        input.setAttribute("aria-activedescendant", activeId);
+      }
+      if (!list || typeof list.querySelectorAll !== "function") return;
+      const optionEls = list.querySelectorAll("[data-palette-index]");
+      for (const el of optionEls) {
+        const idx = Number(el.dataset ? el.dataset.paletteIndex : el.getAttribute("data-palette-index"));
+        const isActive = idx === commandPaletteActiveIndex;
+        if (el.classList && typeof el.classList.toggle === "function") {
+          el.classList.toggle("active", isActive);
+        }
+        if (typeof el.setAttribute === "function") {
+          el.setAttribute("aria-selected", isActive ? "true" : "false");
+        }
+        if (isActive && typeof el.scrollIntoView === "function") {
+          el.scrollIntoView({ block: "nearest" });
+        }
+      }
+    }
+
+    function renderCommandPalette() {
+      const allItems = buildCommandPaletteItems();
+      commandPaletteItems = filterCommandPaletteItems(allItems, commandPaletteQuery);
+      if (commandPaletteItems.length === 0) {
+        commandPaletteActiveIndex = -1;
+      } else {
+        if (commandPaletteActiveIndex < 0 || commandPaletteActiveIndex >= commandPaletteItems.length) {
+          commandPaletteActiveIndex = 0;
+        }
+      }
+      if (typeof document === "undefined") return;
+      const list = document.getElementById("palette-list");
+      const input = document.getElementById("palette-input");
+      const activeId = commandPaletteActiveIndex >= 0 ? "palette-option-" + commandPaletteActiveIndex : "";
+      if (input && typeof input.setAttribute === "function") {
+        input.setAttribute("aria-activedescendant", activeId);
+      }
+      if (!list) return;
+      if (commandPaletteItems.length === 0) {
+        list.innerHTML = '<div class="palette-empty">No matching commands</div>';
+        return;
+      }
+      let html = "";
+      let lastGroup = null;
+      for (let i = 0; i < commandPaletteItems.length; i++) {
+        const item = commandPaletteItems[i];
+        if (item.group !== lastGroup) {
+          lastGroup = item.group;
+          html += '<div class="palette-group-label">' + escapeHtml(item.group) + '</div>';
+        }
+        const isActive = i === commandPaletteActiveIndex;
+        const optionId = "palette-option-" + i;
+        const activeClass = isActive ? " active" : "";
+        const disabledAttr = item.disabled ? ' aria-disabled="true"' : "";
+        const subHtml = item.sub
+          ? '<span class="palette-item-sub">' + escapeHtml(item.sub) + '</span>'
+          : "";
+        const hintHtml = item.hint
+          ? '<span class="palette-item-hint">' + escapeHtml(item.hint) + '</span>'
+          : "";
+        const badgeClass = item.badge ? " palette-item-badge-" + escapeHtml(item.badge) : "";
+        const badgeHtml = item.badge
+          ? '<span class="palette-item-badge' + badgeClass + '">' + escapeHtml(item.badge) + '</span>'
+          : "";
+        const shortcutHtml = item.shortcut
+          ? '<span class="palette-item-shortcut">' + escapeHtml(item.shortcut) + '</span>'
+          : "";
+        html += (
+          '<button type="button" id="' + optionId + '" class="palette-item' + activeClass + '" role="option" aria-selected="' + (isActive ? "true" : "false") + '" data-palette-index="' + i + '" data-palette-cmd="' + escapeHtml(item.id) + '"' + disabledAttr + '>' +
+            '<span class="palette-item-main">' +
+              '<span class="palette-item-title">' + escapeHtml(item.title) + '</span>' +
+              subHtml +
+            '</span>' +
+            '<span class="palette-item-right">' +
+              hintHtml +
+              badgeHtml +
+              shortcutHtml +
+            '</span>' +
+          '</button>'
+        );
+      }
+      list.innerHTML = html;
+    }
+
+    function openCommandPalette() {
+      if (typeof document !== "undefined" && document.activeElement) {
+        commandPaletteReturnFocus = document.activeElement;
+      } else {
+        commandPaletteReturnFocus = null;
+      }
+      commandPaletteOpen = true;
+      commandPaletteQuery = "";
+      commandPaletteActiveIndex = 0;
+      if (typeof document !== "undefined") {
+        const backdrop = document.getElementById("palette-backdrop");
+        const modal = document.getElementById("command-palette");
+        const input = document.getElementById("palette-input");
+        if (backdrop) backdrop.hidden = false;
+        if (modal) modal.hidden = false;
+        if (input) {
+          input.value = "";
+        }
+        renderCommandPalette();
+        if (input && typeof input.focus === "function") {
+          input.focus();
+        }
+      } else {
+        renderCommandPalette();
+      }
+      if (cachedRunningSurfaces.length === 0 || Date.now() - cachedSurfacesUpdatedAt >= SURFACES_POLL_MS) {
+        refreshSurfacesInBackground();
+      }
+    }
+
+    function closeCommandPalette(restoreFocus) {
+      if (!commandPaletteOpen) return;
+      commandPaletteOpen = false;
+      commandPaletteQuery = "";
+      commandPaletteActiveIndex = 0;
+      if (typeof document !== "undefined") {
+        const backdrop = document.getElementById("palette-backdrop");
+        const modal = document.getElementById("command-palette");
+        const input = document.getElementById("palette-input");
+        if (backdrop) backdrop.hidden = true;
+        if (modal) modal.hidden = true;
+        if (input && typeof input.setAttribute === "function") {
+          input.setAttribute("aria-activedescendant", "");
+        }
+      }
+      const prevFocus = commandPaletteReturnFocus;
+      commandPaletteReturnFocus = null;
+      if (restoreFocus && prevFocus && typeof prevFocus.focus === "function") {
+        prevFocus.focus();
+      }
+    }
+
+    function toggleCommandPalette() {
+      if (commandPaletteOpen) {
+        closeCommandPalette(true);
+      } else {
+        openCommandPalette();
+      }
+    }
+
+    function moveCommandPaletteSelection(delta) {
+      if (!commandPaletteOpen || commandPaletteItems.length === 0) return;
+      const len = commandPaletteItems.length;
+      const base = commandPaletteActiveIndex < 0 ? 0 : commandPaletteActiveIndex;
+      commandPaletteActiveIndex = ((base + delta) % len + len) % len;
+      updateCommandPaletteActiveElement();
+    }
+
+    function executeCommandPaletteItem(index) {
+      const item = commandPaletteItems[index];
+      if (!item || item.disabled) return false;
+      closeCommandPalette(false);
+      if (typeof item.run === "function") {
+        item.run();
+      }
+      return true;
+    }
+
+    function preventEventDefault(e) {
+      if (e && typeof e.preventDefault === "function") {
+        e.preventDefault();
+      }
+    }
+
+    function handleGlobalEscape(e) {
+      if (commandPaletteOpen) {
+        preventEventDefault(e);
+        closeCommandPalette(true);
+        return true;
+      }
+      if (contextPopoverOpen) {
+        preventEventDefault(e);
+        closeContextPopover();
+        return true;
+      }
+      if (surfaceSwitcherOpen) {
+        preventEventDefault(e);
+        closeSurfaceSwitcher();
+        const btn = typeof document !== "undefined" ? document.getElementById("surface-switcher") : null;
+        if (btn && typeof btn.focus === "function") {
+          btn.focus();
+        }
+        return true;
+      }
+      if (mcpPanelOpen) {
+        preventEventDefault(e);
+        closeMcpPanel();
+        return true;
+      }
+      if (openRunLogId !== null) {
+        preventEventDefault(e);
+        closeRunLog();
+        return true;
+      }
+      if (openReportKey !== null) {
+        preventEventDefault(e);
+        closeReport();
+        return true;
+      }
+      if (mapTab === "system" && selectedMapUnit !== null) {
+        preventEventDefault(e);
+        selectedMapUnit = null;
+        applySystemHighlight();
+        return true;
+      }
+      if (mapTab === "data" && selectedMapStructure !== null) {
+        preventEventDefault(e);
+        selectedMapStructure = null;
+        renderAll(true);
+        return true;
+      }
+      return false;
+    }
+
+    function handleGlobalKeydown(e) {
+      if (!e || e.isComposing || e.keyCode === 229) return;
+      const key = typeof e.key === "string" ? e.key : "";
+      const keyLower = key.toLowerCase();
+      const code = typeof e.code === "string" ? e.code : "";
+
+      if (key === "Escape") {
+        handleGlobalEscape(e);
+        return;
+      }
+
+      if (keyLower === "k" && !e.altKey && !e.shiftKey) {
+        const isCmdK = Boolean(e.metaKey && !e.ctrlKey);
+        const isCtrlK = Boolean(e.ctrlKey && !e.metaKey);
+        if (isCmdK) {
+          preventEventDefault(e);
+          toggleCommandPalette();
+          return;
+        }
+        if (isCtrlK) {
+          const targetTag = e.target && typeof e.target.tagName === "string"
+            ? e.target.tagName.toUpperCase()
+            : "";
+          if (isMacPlatform() && targetTag === "TEXTAREA") {
+            return;
+          }
+          preventEventDefault(e);
+          toggleCommandPalette();
+          return;
+        }
+      }
+
+      if (commandPaletteOpen) {
+        if (key === "ArrowDown") {
+          preventEventDefault(e);
+          moveCommandPaletteSelection(1);
+          return;
+        }
+        if (key === "ArrowUp") {
+          preventEventDefault(e);
+          moveCommandPaletteSelection(-1);
+          return;
+        }
+        if (key === "Enter") {
+          preventEventDefault(e);
+          executeCommandPaletteItem(commandPaletteActiveIndex);
+          return;
+        }
+        return;
+      }
+
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !isTextInputTarget(e.target)) {
+        if (key === "1" || code === "Digit1") {
+          preventEventDefault(e);
+          switchMode("design");
+          return;
+        }
+        if (key === "2" || code === "Digit2") {
+          preventEventDefault(e);
+          switchMode("review");
+          return;
+        }
+        if (key === "3" || code === "Digit3") {
+          preventEventDefault(e);
+          switchMode("activity");
+          return;
+        }
+        if (key === "4" || code === "Digit4") {
+          preventEventDefault(e);
+          navigateToRunsPane();
+          return;
+        }
+        if (keyLower === "i" || code === "KeyI") {
+          preventEventDefault(e);
+          openMcpPanel();
+          return;
+        }
+      }
+    }
+
+    function bindCommandPaletteEvents() {
+      if (typeof document === "undefined") return;
+      const backdrop = document.getElementById("palette-backdrop");
+      if (backdrop && typeof backdrop.addEventListener === "function") {
+        backdrop.addEventListener("click", (e) => {
+          if (e.target === backdrop) {
+            closeCommandPalette(true);
+          }
+        });
+      }
+      const input = document.getElementById("palette-input");
+      if (input && typeof input.addEventListener === "function") {
+        input.addEventListener("input", () => {
+          commandPaletteQuery = input.value;
+          commandPaletteActiveIndex = 0;
+          renderCommandPalette();
+        });
+      }
+      const list = document.getElementById("palette-list");
+      if (list && typeof list.addEventListener === "function") {
+        list.addEventListener("click", (e) => {
+          const itemEl = e.target && typeof e.target.closest === "function"
+            ? e.target.closest("[data-palette-index]")
+            : null;
+          if (!itemEl) return;
+          const idx = Number(itemEl.dataset ? itemEl.dataset.paletteIndex : itemEl.getAttribute("data-palette-index"));
+          if (Number.isInteger(idx)) {
+            executeCommandPaletteItem(idx);
           }
         });
       }
@@ -16157,6 +16957,99 @@
         return;
       }
       markApprovalCardAnswered(threadEl, id, answer);
+    }
+
+    async function submitMcpAlwaysAllowApproval(id, server, tool) {
+      const threadEl = document.getElementById("conversation-thread");
+      const card = findApprovalCard(threadEl, id);
+      const errEl = card ? card.querySelector(".approval-error") : null;
+      const setErr = (msg) => {
+        if (!errEl) return;
+        errEl.textContent = msg;
+        errEl.hidden = !msg;
+      };
+      if (!surfaceToken) {
+        setErr(MISSING_TOKEN_MSG);
+        return;
+      }
+      const rec = approvalsById.get(id);
+      if (rec && (rec.answer !== null || rec.inFlight)) {
+        return;
+      }
+      const resolvedServer = server || (rec && rec.mcp_tool ? rec.mcp_tool.server : "");
+      const resolvedTool = tool || (rec && rec.mcp_tool ? rec.mcp_tool.tool : "");
+      if (!resolvedServer || !resolvedTool) {
+        setErr("Missing MCP tool metadata");
+        return;
+      }
+      setErr("");
+      if (rec) rec.inFlight = true;
+      const btns = card ? card.querySelectorAll(".approval-btn") : [];
+      for (const btn of btns) {
+        btn.disabled = true;
+      }
+      const reenableIfPending = () => {
+        if (rec) rec.inFlight = false;
+        if (surfaceToken && (!rec || rec.answer === null)) {
+          for (const btn of btns) {
+            btn.disabled = false;
+          }
+        }
+      };
+      const ruleRoute = "/api/mcp/servers/" + encodeURIComponent(resolvedServer) + "/tools/" + encodeURIComponent(resolvedTool) + "/approval";
+      let ruleRes;
+      try {
+        ruleRes = await fetchWithRetry(ruleRoute, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ approval: "auto" })
+        });
+      } catch (err) {
+        setErr(ruleRoute + " failed: " + (err && err.message ? err.message : String(err)));
+        reenableIfPending();
+        return;
+      }
+      if (!ruleRes.ok) {
+        const errMsg = await parseErrorPayload(ruleRes, ruleRoute);
+        setErr(errMsg);
+        reenableIfPending();
+        return;
+      }
+      let ruleData = null;
+      try {
+        ruleData = await ruleRes.json();
+      } catch (_) {
+        ruleData = null;
+      }
+      if (isPlainObject(ruleData) && isPlainObject(ruleData.server)) {
+        upsertMcpServer(ruleData.server);
+        renderIntegrationsPanel();
+      }
+      const answerRoute = "/api/session/approvals/" + encodeURIComponent(id);
+      let answerRes;
+      try {
+        answerRes = await fetchWithRetry(answerRoute, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ answer: "yes" })
+        });
+      } catch (err) {
+        setErr(answerRoute + " failed: " + (err && err.message ? err.message : String(err)));
+        reenableIfPending();
+        return;
+      }
+      if (answerRes.status === 409) {
+        const resolvedAnswer = (rec && rec.answer !== null) ? rec.answer : "yes";
+        markApprovalCardAnswered(threadEl, id, resolvedAnswer);
+        return;
+      }
+      if (!answerRes.ok) {
+        const errMsg = await parseErrorPayload(answerRes, answerRoute);
+        setErr(errMsg);
+        reenableIfPending();
+        return;
+      }
+      markApprovalCardAnswered(threadEl, id, "yes");
     }
 
     async function submitMessage(options) {
@@ -16708,7 +17601,7 @@
       return copied;
     }
 
-    async function checkProviderHealth(force) {
+    async function checkProviderHealth(force, options) {
       if (pollingStopped || !surfaceToken || typeof fetch !== "function") {
         return null;
       }
@@ -16751,6 +17644,10 @@
           scheduleProviderReauthPoll();
         } else if (!providerReauthStarting) {
           stopProviderReauthPolling();
+        }
+        if (options && options.notifyHealthy && providerHealthState.status === "healthy") {
+          const providerLabel = providerHealthState.provider || "provider";
+          showStatusToast("Provider auth healthy (" + providerLabel + ")");
         }
         return providerHealthState;
       } catch (_err) {

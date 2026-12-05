@@ -1467,25 +1467,30 @@ fn surface_session_approval_card_gates_mcp_write_tool() {
     });
 
     session.submit("Approved Page", Vec::new()).unwrap();
-    let approval_id = {
+    let (approval_id, approval_entry) = {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let entries = session.entries_after(0, Duration::ZERO);
-            if let Some(id) = entries.iter().find_map(|e| match &e.body {
-                EntryBody::ApprovalRequested {
+            if let Some(found) = entries.iter().find_map(|e| match &e.body {
+                EntryBody::McpToolApprovalRequested {
                     id,
                     command,
                     reason,
+                    mcp_tool,
                 } => {
                     assert!(command.contains("notion"));
                     assert!(command.contains("create_page"));
                     assert!(command.contains("Approved Page"));
                     assert!(reason.contains("notion"));
-                    Some(id.clone())
+                    assert_eq!(mcp_tool.server, "notion");
+                    assert_eq!(mcp_tool.tool, "create_page");
+                    assert!(mcp_tool.args_summary.contains("Approved Page"));
+                    assert_eq!(mcp_tool.policy, "read_only");
+                    Some((id.clone(), e.clone()))
                 }
                 _ => None,
             }) {
-                break id;
+                break found;
             }
             assert!(
                 Instant::now() < deadline,
@@ -1494,6 +1499,27 @@ fn surface_session_approval_card_gates_mcp_write_tool() {
             thread::sleep(Duration::from_millis(20));
         }
     };
+
+    let wire = serde_json::to_value(&approval_entry).unwrap();
+    assert_eq!(wire["kind"], "approval_requested");
+    assert_eq!(wire["id"], approval_id);
+    assert_eq!(wire["mcp_tool"]["server"], "notion");
+    assert_eq!(wire["mcp_tool"]["tool"], "create_page");
+    assert!(wire["mcp_tool"]["args_summary"]
+        .as_str()
+        .unwrap()
+        .contains("Approved Page"));
+    assert_eq!(wire["mcp_tool"]["policy"], "read_only");
+    let replayed: blyte_cli::session::Entry = serde_json::from_value(wire).unwrap();
+    match &replayed.body {
+        EntryBody::McpToolApprovalRequested { id, mcp_tool, .. } => {
+            assert_eq!(id, &approval_id);
+            assert_eq!(mcp_tool.server, "notion");
+            assert_eq!(mcp_tool.tool, "create_page");
+        }
+        other => panic!("expected McpToolApprovalRequested on replay, got {other:?}"),
+    }
+
     session
         .answer_approval(&approval_id, ApprovalAnswer::Yes)
         .unwrap();
@@ -1518,6 +1544,61 @@ fn surface_session_approval_card_gates_mcp_write_tool() {
         assert!(
             Instant::now() < done_deadline,
             "timed out waiting for tool finish"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let answered_entry = session
+        .entries_after(0, Duration::ZERO)
+        .into_iter()
+        .find(|e| matches!(&e.body, EntryBody::ApprovalAnswered { id, .. } if id == &approval_id))
+        .expect("approval_answered entry must be recorded");
+    let answered_wire = serde_json::to_value(&answered_entry).unwrap();
+    assert_eq!(answered_wire["kind"], "approval_answered");
+    assert_eq!(answered_wire["answer"], "yes");
+    let answered_replayed: blyte_cli::session::Entry =
+        serde_json::from_value(answered_wire).unwrap();
+    assert!(matches!(
+        &answered_replayed.body,
+        EntryBody::ApprovalAnswered { answer, .. } if answer == "yes"
+    ));
+
+    manager
+        .set_tool_approval("notion", "create_page", Some(ToolApprovalMode::Auto))
+        .unwrap();
+    let seq_before_auto = session
+        .entries_after(0, Duration::ZERO)
+        .last()
+        .map(|e| e.seq)
+        .unwrap_or(0);
+    session.submit("Auto Allowed Page", Vec::new()).unwrap();
+    let auto_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let entries = session.entries_after(seq_before_auto, Duration::ZERO);
+        assert!(
+            !entries.iter().any(|e| matches!(
+                e.body,
+                EntryBody::ApprovalRequested { .. } | EntryBody::McpToolApprovalRequested { .. }
+            )),
+            "auto-approved tool must not emit an approval card"
+        );
+        if let Some(summary) = entries.iter().find_map(|e| match &e.body {
+            EntryBody::ToolFinished {
+                name,
+                summary,
+                is_error,
+            } if name == "mcp__notion__create_page" => {
+                assert!(!is_error);
+                Some(summary.clone())
+            }
+            _ => None,
+        }) {
+            assert!(summary.contains("created page 'Auto Allowed Page'"));
+            break;
+        }
+        assert!(
+            Instant::now() < auto_deadline,
+            "timed out waiting for auto-approved tool finish"
         );
         thread::sleep(Duration::from_millis(20));
     }
