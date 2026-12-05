@@ -1,3 +1,9 @@
+## v0.107.1 (2026-12-05)
+
+### Fix
+
+- **sandbox**: remove unused mut on Linux in HostContext::capture (#592)
+
 ## v0.107.0 (2026-12-05)
 
 ### Feat
