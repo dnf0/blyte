@@ -6591,7 +6591,7 @@ mod tests {
         assert!(html.contains("<script>"));
         assert!(html.contains("</script>"));
         assert!(html.contains("    .activity-summary {"));
-        assert!(html.contains("const WIP_CAP = 3;"));
+        assert!(html.contains("const NO_FILES_GROUP = \"no files changed\";"));
         assert!(html.contains("function renderTurn("));
         assert!(html.contains("function renderQueue("));
         assert!(html.contains("function renderRunLogDrawer("));

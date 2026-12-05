@@ -19,6 +19,7 @@ fn page_has_its_parts() {
         "conversation-form",
         "model-select",
         "effort-select",
+        "running-pill",
         "queue",
         "map",
         "report-reader",
@@ -34,6 +35,14 @@ fn page_has_its_parts() {
             "surface page must contain element with {needle}"
         );
     }
+    assert!(
+        !html.contains("id=\"wip\""),
+        "obsolete #wip pill must be removed from top bar"
+    );
+    assert!(
+        !html.contains("id=\"waiting\""),
+        "obsolete #waiting pill must be removed from top bar"
+    );
     assert!(
         !html.contains("id=\"map-tab-requests\""),
         "standalone Requests tab button must be removed from #map-tabs"
@@ -14946,6 +14955,157 @@ const assert = require("assert");
 });
 "##;
     run_surface_script(harness);
+}
+
+#[test]
+fn top_bar_running_pill_replaces_wip_and_waiting_and_opens_runs_tab() {
+    let html = load_surface_html();
+    assert!(
+        html.contains(
+            r#"<button id="running-pill" class="metric metric-running nums" type="button" hidden><span class="running-dot" aria-hidden="true"></span><span class="metric-val"></span></button>"#
+        ),
+        "top bar must render conditional #running-pill button"
+    );
+    for removed in [
+        r#"id="wip""#,
+        r#"id="waiting""#,
+        "WIP_CAP",
+        "QUEUE_BOUND",
+        "over-limit",
+        "waitingGroupsCount",
+    ] {
+        assert!(
+            !html.contains(removed),
+            "obsolete gauge code {removed} must be removed from surface page"
+        );
+    }
+
+    let script = format!(
+        r##"
+{0}
+(async () => {{
+  const listeners = new Map();
+  const origGetEl = global.document.getElementById;
+  global.document.getElementById = (id) => {{
+    const el = origGetEl(id);
+    if (!el._wiredListeners) {{
+      el._wiredListeners = true;
+      el.addEventListener = (type, fn) => {{
+        const key = id + ":" + type;
+        if (!listeners.has(key)) listeners.set(key, []);
+        listeners.get(key).push(fn);
+      }};
+    }}
+    return el;
+  }};
+  global.document.addEventListener = () => {{}};
+  global.window = {{
+    location: {{ pathname: "/", search: "", hash: "" }},
+    addEventListener() {{}},
+  }};
+  global.fetch = async () => ({{
+    ok: true,
+    status: 200,
+    async json() {{
+      return {{ groups: [], units: [], edges: [], structures: [], notes: [], outside: [] }};
+    }},
+  }});
+
+  const runsTabBtn = makeStubElement("tab-runs");
+  runsTabBtn.dataset.mapTab = "runs";
+  const systemTabBtn = makeStubElement("tab-system");
+  systemTabBtn.dataset.mapTab = "system";
+  const dataTabBtn = makeStubElement("tab-data");
+  dataTabBtn.dataset.mapTab = "data";
+  const mapTabsEl = global.document.getElementById("map-tabs");
+  mapTabsEl.querySelectorAll = (sel) => (sel === "[data-map-tab]" ? [runsTabBtn, systemTabBtn, dataTabBtn] : []);
+
+  bindEvents();
+
+  const runningPill = global.document.getElementById("running-pill");
+  const runningVal = runningPill.querySelector(".metric-val");
+
+  liveRuns = {{ generated_at: 0, repo: "demo", running: [], runs: [], skipped: [] }};
+  renderAll(true);
+  assert.strictEqual(runningPill.hidden, true, "#running-pill must be hidden when 0 runs are active");
+  assert.strictEqual(runningVal.textContent, "", "#running-pill value must be empty when 0 runs are active");
+
+  const run1 = {{
+    key: "core/R1",
+    id: "R1",
+    repo: "demo",
+    title: "Run 1",
+    task: "First task",
+    research: false,
+    gate_running: false,
+    turns: 1,
+    activity: "Working",
+    last_tool: "read",
+    started_at: 1000,
+  }};
+  const run2 = {{
+    key: "core/R2",
+    id: "R2",
+    repo: "demo",
+    title: "Run 2",
+    task: "Second task",
+    research: false,
+    gate_running: true,
+    turns: 2,
+    activity: "Checking",
+    last_tool: "cargo test",
+    started_at: 1005,
+  }};
+
+  liveRuns = {{ generated_at: 1, repo: "demo", running: [run1], runs: [], skipped: [] }};
+  renderAll(true);
+  assert.strictEqual(runningPill.hidden, false, "#running-pill must be visible when 1 run is active");
+  assert.strictEqual(runningVal.textContent, "1 running");
+
+  liveRuns = {{ generated_at: 2, repo: "demo", running: [run1, run2], runs: [], skipped: [] }};
+  renderAll(true);
+  assert.strictEqual(runningPill.hidden, false, "#running-pill must be visible when 2 runs are active");
+  assert.strictEqual(runningVal.textContent, "2 running");
+
+  setMapTab("system");
+  assert.strictEqual(mapTab, "system");
+  assert.strictEqual(global.document.getElementById("map").hidden, true);
+  assert.strictEqual(global.document.getElementById("map-system").hidden, false);
+  assert.strictEqual(systemTabBtn.getAttribute("aria-selected"), "true");
+  assert.strictEqual(runsTabBtn.getAttribute("aria-selected"), "false");
+
+  const pillClicks = listeners.get("running-pill:click") || [];
+  assert.ok(pillClicks.length > 0, "#running-pill must have a click handler bound");
+  for (const fn of pillClicks) fn({{}});
+
+  assert.strictEqual(mapTab, "runs", "clicking #running-pill must switch map tab to runs");
+  assert.strictEqual(global.document.getElementById("map").hidden, false, "Runs map view must be visible after click");
+  assert.strictEqual(global.document.getElementById("map-system").hidden, true);
+  assert.strictEqual(global.document.getElementById("map-data").hidden, true);
+  assert.strictEqual(runsTabBtn.getAttribute("aria-selected"), "true");
+  assert.strictEqual(systemTabBtn.getAttribute("aria-selected"), "false");
+
+  openRunLogId = "R1";
+  renderAll(true);
+  assert.strictEqual(global.document.getElementById("map").hidden, true);
+  for (const fn of pillClicks) fn({{}});
+  assert.strictEqual(openRunLogId, null, "clicking #running-pill must close open run log drawer");
+  assert.strictEqual(global.document.getElementById("map").hidden, false, "Runs map view must become visible after closing overlay");
+
+  liveRuns = {{ generated_at: 3, repo: "demo", running: [], runs: [], skipped: [] }};
+  renderAll(true);
+  assert.strictEqual(runningPill.hidden, true, "#running-pill must hide again once runs finish");
+  assert.strictEqual(runningVal.textContent, "");
+
+  stopAllPolling();
+}})().catch(err => {{
+  console.error(err);
+  process.exit(1);
+}});
+"##,
+        review_queue_test_prelude()
+    );
+    run_surface_script(&script);
 }
 
 #[test]

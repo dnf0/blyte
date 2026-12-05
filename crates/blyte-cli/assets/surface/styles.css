@@ -1116,9 +1116,8 @@
       color: var(--color-text);
     }
 
-    .metric-label {
-      color: var(--color-muted);
-      font-size: 11px;
+    .metric[hidden] {
+      display: none;
     }
 
     .metric-val {
@@ -1126,16 +1125,43 @@
       color: var(--color-strong);
     }
 
-    .metric.over-limit {
-      background: var(--amber-soft);
-      border-color: var(--amber);
-      color: var(--amber);
+    .metric-running {
+      border-color: var(--brand-rust);
+      background: var(--brand-rust-soft);
+      color: var(--brand-rust);
+      cursor: pointer;
     }
 
-    .metric.over-limit .metric-label,
-    .metric.over-limit .metric-val {
-      color: var(--amber);
+    .metric-running .metric-val {
+      color: var(--brand-rust);
       font-weight: 600;
+    }
+
+    .metric-running:hover {
+      background: var(--brand-rust);
+      color: var(--color-card);
+    }
+
+    .metric-running:hover .metric-val {
+      color: var(--color-card);
+    }
+
+    .metric-running:hover .running-dot {
+      background: var(--color-card);
+    }
+
+    .metric-running:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 2px;
+    }
+
+    .running-dot {
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--status-running);
+      flex-shrink: 0;
     }
 
     .usage-link {
