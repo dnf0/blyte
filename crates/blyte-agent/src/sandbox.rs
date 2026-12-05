@@ -1525,6 +1525,13 @@ impl ConversationProfileSnapshot {
             .as_deref()
             .is_some_and(|h| Path::new(h).join(".cargo").is_dir());
 
+        #[cfg(target_os = "macos")]
+        let ssh_auth_sock_relative = ssh_auth_sock
+            .as_deref()
+            .is_some_and(|p| !Path::new(p).is_absolute());
+        #[cfg(not(target_os = "macos"))]
+        let ssh_auth_sock_relative = false;
+
         let needs_cwd = !root.is_absolute()
             || allow_read.iter().any(|p| !p.is_absolute())
             || [
@@ -1536,10 +1543,7 @@ impl ConversationProfileSnapshot {
             .into_iter()
             .flatten()
             .any(|p| !Path::new(p).is_absolute())
-            || (cfg!(target_os = "macos")
-                && ssh_auth_sock
-                    .as_deref()
-                    .is_some_and(|p| !Path::new(p).is_absolute()));
+            || ssh_auth_sock_relative;
         let cwd = if needs_cwd {
             Some(
                 std::env::current_dir()
