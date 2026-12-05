@@ -1,5 +1,3 @@
-    const WIP_CAP = 3;
-    const QUEUE_BOUND = 7;
     const NO_FILES_GROUP = "no files changed";
     const RESEARCH_GROUP = "research reports";
     const IN_PROGRESS_GROUP = "in progress";
@@ -980,7 +978,6 @@
       const inProgress = liveRuns.running.slice();
       const undecidedArrived = [];
       const alreadyMergedArrived = [];
-      const waitingGroupSet = new Set();
 
       for (const r of liveRuns.runs) {
         if (isUndecided(r)) {
@@ -988,7 +985,6 @@
             alreadyMergedArrived.push(r);
           } else {
             undecidedArrived.push(r);
-            waitingGroupSet.add(runGroupName(r));
           }
         }
       }
@@ -996,8 +992,7 @@
       return {
         inProgress,
         undecidedArrived,
-        alreadyMergedArrived,
-        waitingGroupsCount: waitingGroupSet.size
+        alreadyMergedArrived
       };
     }
 
@@ -1018,13 +1013,15 @@
     }
 
     function updateHeaderCounters(state) {
-      const wipEl = document.getElementById("wip");
-      wipEl.querySelector(".metric-val").textContent = state.inProgress.length + " / " + WIP_CAP;
-      wipEl.classList.toggle("over-limit", state.inProgress.length > WIP_CAP);
-
-      const waitEl = document.getElementById("waiting");
-      waitEl.querySelector(".metric-val").textContent = state.waitingGroupsCount + " / " + QUEUE_BOUND;
-      waitEl.classList.toggle("over-limit", state.waitingGroupsCount > QUEUE_BOUND);
+      const runningEl = document.getElementById("running-pill");
+      if (runningEl) {
+        const runningCount = state.inProgress.length;
+        runningEl.hidden = runningCount === 0;
+        const valEl = runningEl.querySelector(".metric-val");
+        if (valEl) {
+          valEl.textContent = runningCount > 0 ? runningCount + " running" : "";
+        }
+      }
 
       updateReviewTabCounter(state.undecidedArrived.length);
     }

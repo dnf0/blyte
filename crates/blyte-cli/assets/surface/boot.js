@@ -300,6 +300,19 @@
         setMapTab(btn.dataset.mapTab);
       });
 
+      const runningPillEl = document.getElementById("running-pill");
+      if (runningPillEl) {
+        runningPillEl.addEventListener("click", () => {
+          if (openRunLogId !== null) {
+            closeRunLog(true);
+          }
+          if (openReportKey !== null) {
+            closeReport();
+          }
+          setMapTab("runs");
+        });
+      }
+
       document.getElementById("map-wide").addEventListener("click", () => {
         mapWide = !mapWide;
         renderMapChrome();
