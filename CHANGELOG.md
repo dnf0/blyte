@@ -1,3 +1,9 @@
+## v0.108.0 (2026-12-05)
+
+### Feat
+
+- **surface,web**: add built-in web_fetch and web_search tools with SSRF protection and Integrations toggle (#594)
+
 ## v0.107.1 (2026-12-05)
 
 ### Fix
