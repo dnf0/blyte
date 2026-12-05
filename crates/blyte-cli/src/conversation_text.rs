@@ -35,10 +35,36 @@ pub fn build_with_sandbox(
     sandbox_on: bool,
     allowed_in_advance: usize,
 ) -> Result<Built, String> {
+    let include_default_process = match crate::config::load_with_fallback(root)? {
+        Some((cfg, _)) => cfg.surface.include_default_process,
+        None => true,
+    };
+    build_with_options(
+        dispatch_tool,
+        answers,
+        root,
+        sandbox_on,
+        allowed_in_advance,
+        include_default_process,
+    )
+}
+
+/// Builds conversation instructions and start lines with explicit control over whether
+/// blyte's built-in default process prompt (`DEFAULT_PROCESS`) is included.
+pub fn build_with_options(
+    dispatch_tool: bool,
+    answers: Answers,
+    root: &Path,
+    sandbox_on: bool,
+    allowed_in_advance: usize,
+    include_default_process: bool,
+) -> Result<Built, String> {
     let in_repo = blyte_agent::sandbox::is_git_repository(root);
     let sandbox_off_process: String;
     let (base_reference, default_process) = if dispatch_tool {
         (REFERENCE_DISPATCH_TOOL, None)
+    } else if !include_default_process {
+        (REFERENCE, None)
     } else if sandbox_on {
         (REFERENCE, Some(DEFAULT_PROCESS))
     } else {

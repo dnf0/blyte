@@ -135,6 +135,10 @@ pub struct SurfaceConfig {
     pub auth_checks: Vec<CustomAuthCheckConfig>,
     #[serde(default = "default_true")]
     pub web: bool,
+    /// Whether to include blyte's built-in `process.md` workflow prompt in the conversation
+    /// model's system prompt. Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub include_default_process: bool,
 }
 
 impl Default for SurfaceConfig {
@@ -144,6 +148,7 @@ impl Default for SurfaceConfig {
             land_check: None,
             auth_checks: Vec::new(),
             web: true,
+            include_default_process: true,
         }
     }
 }

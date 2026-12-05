@@ -1214,6 +1214,11 @@ impl AgentRunner {
     pub fn task_config_for_prompt(&self, prompt: &str) -> crate::task_runner::TaskConfig {
         self.repl.task_config_for_prompt(prompt)
     }
+
+    /// Returns the assembled conversation system instructions for this surface runner, if set.
+    pub fn instructions(&self) -> Option<&str> {
+        self.repl.state.brief.instructions.as_deref()
+    }
 }
 
 impl PromptRunner for AgentRunner {
