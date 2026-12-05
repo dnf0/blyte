@@ -1,3 +1,9 @@
+## v0.109.3 (2026-12-05)
+
+### Refactor
+
+- **review,edit**: trust clean model review on unjudged fallback regex hits and allow 3-file direct edits (#602)
+
 ## v0.109.2 (2026-12-05)
 
 ### Fix
