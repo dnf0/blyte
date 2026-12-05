@@ -5685,6 +5685,10 @@ fn provider_health_endpoint_requires_auth_caches_supports_force_and_redacts_secr
     let d = tempfile::tempdir().unwrap();
     let repo = d.path().join("health-repo");
     init_git_repo(&repo);
+    write_file(
+        &repo.join("blyte.toml"),
+        "[dispatch]\nmodel = \"gemini-4-neon\"\n",
+    );
     let (surface, _calls) = make_surface(repo, vec![]);
 
     let unauth = route(
@@ -5781,4 +5785,328 @@ fn provider_health_endpoint_requires_auth_caches_supports_force_and_redacts_secr
     assert_eq!(expired_ttl.status, 200);
     assert_eq!(parse_json(&expired_ttl)["status"], "healthy");
     assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn provider_health_surfaces_expired_dispatch_provider_and_sets_can_reauth() {
+    use blyte_provider::health::ProviderHealthStatus;
+
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("dispatch-health-repo");
+    init_git_repo(&repo);
+    write_file(
+        &repo.join("blyte.toml"),
+        "[dispatch]\nmodel = \"vertex/gemini-2.5-pro\"\n",
+    );
+    let (surface, _calls) = make_surface(repo.clone(), vec![]);
+
+    surface.set_provider_health_checker(Arc::new(|model: &str| {
+        if model.starts_with("vertex/") {
+            ProviderHealthStatus::AuthExpired {
+                provider: "vertex".to_string(),
+                message: "Vertex ADC credentials expired".to_string(),
+                recovery_command: Some("gcloud auth application-default login".to_string()),
+            }
+        } else if model.starts_with("anthropic/") {
+            ProviderHealthStatus::Misconfigured {
+                provider: "anthropic".to_string(),
+                message: "ANTHROPIC_API_KEY is not set".to_string(),
+            }
+        } else if model.starts_with("chatgpt/") {
+            ProviderHealthStatus::AuthExpired {
+                provider: "chatgpt".to_string(),
+                message: "ChatGPT OAuth token expired".to_string(),
+                recovery_command: Some("codex login".to_string()),
+            }
+        } else {
+            ProviderHealthStatus::Healthy
+        }
+    }));
+
+    let t0 = 1_700_000_100;
+    let res = route(&surface, &get(&surface, "/api/health/provider", vec![]), t0);
+    assert_eq!(res.status, 200);
+    let json = parse_json(&res);
+    assert_eq!(json["status"], "auth_expired");
+    assert_eq!(json["provider"], "vertex");
+    assert_eq!(json["scope"], "dispatch");
+    assert_eq!(json["can_reauth"], true);
+    assert_eq!(json["reauth_in_progress"], false);
+    assert!(json["reauth_error"].is_null());
+    assert_eq!(json["remediation"], "gcloud auth application-default login");
+
+    let providers = json["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 2);
+    assert_eq!(providers[0]["scope"], "surface");
+    assert_eq!(providers[0]["provider"], "gemini");
+    assert_eq!(providers[0]["status"], "healthy");
+    assert_eq!(providers[0]["can_reauth"], false);
+    assert_eq!(providers[1]["scope"], "dispatch");
+    assert_eq!(providers[1]["provider"], "vertex");
+    assert_eq!(providers[1]["status"], "auth_expired");
+    assert_eq!(providers[1]["can_reauth"], true);
+
+    write_file(
+        &repo.join("blyte.toml"),
+        "[dispatch]\nmodel = \"anthropic/claude-sonnet-4-6\"\n",
+    );
+    let res_api_key = route(
+        &surface,
+        &get(&surface, "/api/health/provider", vec![]),
+        t0 + 5,
+    );
+    assert_eq!(res_api_key.status, 200);
+    let api_key_json = parse_json(&res_api_key);
+    assert_eq!(api_key_json["status"], "misconfigured");
+    assert_eq!(api_key_json["provider"], "anthropic");
+    assert_eq!(api_key_json["scope"], "dispatch");
+    assert_eq!(api_key_json["can_reauth"], false);
+
+    write_file(
+        &repo.join("blyte.toml"),
+        "[dispatch]\nmodel = \"chatgpt/gpt-5.5\"\n",
+    );
+    let res_chatgpt = route(
+        &surface,
+        &get(&surface, "/api/health/provider", vec![]),
+        t0 + 10,
+    );
+    assert_eq!(res_chatgpt.status, 200);
+    let chatgpt_json = parse_json(&res_chatgpt);
+    assert_eq!(chatgpt_json["status"], "auth_expired");
+    assert_eq!(chatgpt_json["provider"], "chatgpt");
+    assert_eq!(chatgpt_json["scope"], "dispatch");
+    assert_eq!(chatgpt_json["can_reauth"], true);
+}
+
+#[test]
+fn provider_reauth_endpoint_enforces_auth_validation_concurrency_cache_invalidation_and_redaction()
+{
+    use blyte_provider::health::ProviderHealthStatus;
+    use std::sync::mpsc;
+
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("reauth-repo");
+    init_git_repo(&repo);
+    write_file(
+        &repo.join("blyte.toml"),
+        "[dispatch]\nmodel = \"vertex/gemini-2.5-pro\"\n",
+    );
+    let (surface, _calls) = make_surface(repo.clone(), vec![]);
+    let t0 = 1_700_000_200;
+
+    let unauth = route(
+        &surface,
+        &post_json_headers(
+            "/api/health/provider/reauth",
+            &serde_json::json!({}),
+            vec![],
+        ),
+        t0,
+    );
+    assert_eq!(unauth.status, 403);
+
+    let wrong_tok = flip_last_hex_char(&surface.token);
+    let bad_auth = route(
+        &surface,
+        &post_json_headers(
+            "/api/health/provider/reauth",
+            &serde_json::json!({}),
+            vec![(TOKEN_HEADER, &wrong_tok)],
+        ),
+        t0,
+    );
+    assert_eq!(bad_auth.status, 403);
+
+    for non_browser in ["anthropic", "openai", "gemini", "openrouter", "ollama"] {
+        let bad_provider = route(
+            &surface,
+            &post_json(
+                &surface,
+                "/api/health/provider/reauth",
+                &serde_json::json!({ "provider": non_browser }),
+            ),
+            t0,
+        );
+        assert_eq!(
+            bad_provider.status, 400,
+            "expected 400 for non-browser provider {non_browser}"
+        );
+    }
+
+    let vertex_healthy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let vh_cb = Arc::clone(&vertex_healthy);
+    let health_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hc_cb = Arc::clone(&health_calls);
+    surface.set_provider_health_checker(Arc::new(move |model: &str| {
+        hc_cb.fetch_add(1, Ordering::SeqCst);
+        if model.starts_with("vertex/") && !vh_cb.load(Ordering::SeqCst) {
+            ProviderHealthStatus::AuthExpired {
+                provider: "vertex".to_string(),
+                message: "Vertex ADC expired".to_string(),
+                recovery_command: Some("gcloud auth application-default login".to_string()),
+            }
+        } else {
+            ProviderHealthStatus::Healthy
+        }
+    }));
+
+    let initial = route(&surface, &get(&surface, "/api/health/provider", vec![]), t0);
+    assert_eq!(initial.status, 200);
+    assert_eq!(parse_json(&initial)["status"], "auth_expired");
+    assert_eq!(parse_json(&initial)["provider"], "vertex");
+    let calls_after_initial = health_calls.load(Ordering::SeqCst);
+
+    let (started_tx, started_rx) = mpsc::channel::<String>();
+    let (release_tx, release_rx) = mpsc::channel::<Result<(), String>>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let started_tx = Arc::new(Mutex::new(started_tx));
+
+    let started_cb = Arc::clone(&started_tx);
+    let release_cb = Arc::clone(&release_rx);
+    surface.set_provider_reauth_runner(Arc::new(move |provider: &str| {
+        started_cb
+            .lock()
+            .unwrap()
+            .send(provider.to_string())
+            .unwrap();
+        release_cb.lock().unwrap().recv().unwrap()
+    }));
+
+    let started = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/health/provider/reauth",
+            &serde_json::json!({}),
+        ),
+        t0 + 1,
+    );
+    assert_eq!(started.status, 202);
+    let started_json = parse_json(&started);
+    assert_eq!(started_json["started"], true);
+    assert_eq!(started_json["provider"], "vertex");
+
+    let invoked_provider = started_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("reauth runner was not invoked");
+    assert_eq!(invoked_provider, "vertex");
+
+    let in_progress_health = route(
+        &surface,
+        &get(&surface, "/api/health/provider", vec![]),
+        t0 + 2,
+    );
+    assert_eq!(in_progress_health.status, 200);
+    let in_progress_json = parse_json(&in_progress_health);
+    assert_eq!(in_progress_json["reauth_in_progress"], true);
+    assert!(in_progress_json["reauth_error"].is_null());
+
+    let conflict = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/health/provider/reauth",
+            &serde_json::json!({ "provider": "vertex" }),
+        ),
+        t0 + 3,
+    );
+    assert_eq!(conflict.status, 409);
+
+    vertex_healthy.store(true, Ordering::SeqCst);
+    release_tx.send(Ok(())).unwrap();
+
+    let mut finished_json = serde_json::Value::Null;
+    for _ in 0..100 {
+        let poll = route(
+            &surface,
+            &get(&surface, "/api/health/provider", vec![]),
+            t0 + 4,
+        );
+        assert_eq!(poll.status, 200);
+        let body = parse_json(&poll);
+        if body["reauth_in_progress"] == false {
+            finished_json = body;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(finished_json["reauth_in_progress"], false);
+    assert_eq!(finished_json["status"], "healthy");
+    assert!(finished_json["reauth_error"].is_null());
+    assert!(
+        health_calls.load(Ordering::SeqCst) > calls_after_initial,
+        "reauth completion must invalidate cached health result"
+    );
+
+    vertex_healthy.store(false, Ordering::SeqCst);
+    let expired_again = route(
+        &surface,
+        &get(&surface, "/api/health/provider", vec![("force", "1")]),
+        t0 + 5,
+    );
+    assert_eq!(parse_json(&expired_again)["status"], "auth_expired");
+
+    let secret = concat!("ya29.", "reauth_secret_token_9876543210");
+    let fail_started = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/health/provider/reauth",
+            &serde_json::json!({ "provider": "vertex" }),
+        ),
+        t0 + 6,
+    );
+    assert_eq!(fail_started.status, 202);
+    let _ = started_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("second reauth runner invocation missing");
+    release_tx
+        .send(Err(format!(
+            "gcloud auth application-default login failed: token {secret} rejected"
+        )))
+        .unwrap();
+
+    let mut failed_json = serde_json::Value::Null;
+    for _ in 0..100 {
+        let poll = route(
+            &surface,
+            &get(&surface, "/api/health/provider", vec![]),
+            t0 + 7,
+        );
+        assert_eq!(poll.status, 200);
+        let body = parse_json(&poll);
+        if body["reauth_in_progress"] == false {
+            failed_json = body;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(failed_json["reauth_in_progress"], false);
+    assert_eq!(failed_json["status"], "auth_expired");
+    let reauth_err = failed_json["reauth_error"]
+        .as_str()
+        .expect("expected redacted reauth_error");
+    assert!(
+        !reauth_err.contains(secret),
+        "reauth_error must redact secrets, got: {reauth_err}"
+    );
+    assert!(
+        reauth_err.contains("[REDACTED]"),
+        "expected redaction marker in reauth_error, got: {reauth_err}"
+    );
+
+    vertex_healthy.store(true, Ordering::SeqCst);
+    let recovered = route(
+        &surface,
+        &get(&surface, "/api/health/provider", vec![("force", "1")]),
+        t0 + 8,
+    );
+    assert_eq!(recovered.status, 200);
+    let recovered_json = parse_json(&recovered);
+    assert_eq!(recovered_json["status"], "healthy");
+    assert!(
+        recovered_json["reauth_error"].is_null(),
+        "reauth_error must clear once healthy"
+    );
 }

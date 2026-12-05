@@ -29,18 +29,38 @@ pub const RECONCILE_SAFETY_NET_INTERVAL: Duration = Duration::from_secs(30);
 pub const OPEN_CODE_TTL_SECS: u64 = 60;
 pub const MAX_OPEN_CODES: usize = 16;
 pub const PROVIDER_HEALTH_CACHE_TTL_SECS: u64 = 60;
+pub const PROVIDER_REAUTH_TIMEOUT_SECS: u64 = 300;
 
 /// Hook allowing callers and tests to override provider health probing for a surface.
 pub type ProviderHealthChecker =
     Arc<dyn Fn(&str) -> blyte_provider::health::ProviderHealthStatus + Send + Sync>;
+
+/// Hook allowing callers and tests to override host provider re-authentication for a surface.
+pub type ProviderReauthRunner = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
+/// Per-provider health entry included in `GET /api/health/provider`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProviderHealthEntry {
+    pub scope: String,
+    pub provider: String,
+    pub status: String,
+    pub message: String,
+    pub remediation: String,
+    pub can_reauth: bool,
+}
 
 /// JSON response payload returned by `GET /api/health/provider`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ProviderHealthPayload {
     pub status: String,
     pub provider: String,
+    pub scope: String,
     pub message: String,
     pub remediation: String,
+    pub can_reauth: bool,
+    pub reauth_in_progress: bool,
+    pub reauth_error: Option<String>,
+    pub providers: Vec<ProviderHealthEntry>,
 }
 
 impl ProviderHealthPayload {
@@ -48,17 +68,29 @@ impl ProviderHealthPayload {
         serde_json::json!({
             "status": self.status,
             "provider": self.provider,
+            "scope": self.scope,
             "message": self.message,
             "remediation": self.remediation,
+            "can_reauth": self.can_reauth,
+            "reauth_in_progress": self.reauth_in_progress,
+            "reauth_error": self.reauth_error,
+            "providers": self.providers,
         })
     }
 }
 
 #[derive(Clone, Debug)]
 struct CachedProviderHealth {
-    model: String,
+    surface_model: String,
+    dispatch_model: Option<String>,
     checked_at: u64,
     payload: ProviderHealthPayload,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ProviderReauthState {
+    in_progress: bool,
+    last_error: Option<String>,
 }
 
 const INDEX_HTML: &str = include_str!("../assets/surface/index.html");
@@ -113,8 +145,10 @@ pub struct OpenCodes {
     cached_is_repo: Mutex<CachedRepoState>,
     repo_probes: AtomicUsize,
     combine_triggers: Mutex<Vec<std::thread::JoinHandle<()>>>,
-    provider_health_cache: Mutex<Option<CachedProviderHealth>>,
+    provider_health_cache: Arc<Mutex<Option<CachedProviderHealth>>>,
     provider_health_checker: Mutex<Option<ProviderHealthChecker>>,
+    provider_reauth_state: Arc<Mutex<ProviderReauthState>>,
+    provider_reauth_runner: Mutex<Option<ProviderReauthRunner>>,
 }
 
 impl OpenCodes {
@@ -124,8 +158,10 @@ impl OpenCodes {
             cached_is_repo: Mutex::new(None),
             repo_probes: AtomicUsize::new(0),
             combine_triggers: Mutex::new(Vec::new()),
-            provider_health_cache: Mutex::new(None),
+            provider_health_cache: Arc::new(Mutex::new(None)),
             provider_health_checker: Mutex::new(None),
+            provider_reauth_state: Arc::new(Mutex::new(ProviderReauthState::default())),
+            provider_reauth_runner: Mutex::new(None),
         }
     }
 
@@ -267,6 +303,13 @@ impl Surface {
             *guard = Some(checker);
         }
         self.invalidate_provider_health_cache();
+    }
+
+    /// Installs a custom host provider re-authentication runner for this surface.
+    pub fn set_provider_reauth_runner(&self, runner: ProviderReauthRunner) {
+        if let Ok(mut guard) = self.open_codes.provider_reauth_runner.lock() {
+            *guard = Some(runner);
+        }
     }
 
     /// Clears any cached `/api/health/provider` result for this surface.
@@ -2682,13 +2725,65 @@ fn redact_key_value_secret(word: &str) -> Option<String> {
     None
 }
 
-fn redact_provider_health_text(surface: &Surface, raw: &str) -> String {
-    let mut text = surface.mcp.redact_text(raw, &surface.root);
-    if !surface.token.is_empty() {
-        text = text.replace(&surface.token, "[REDACTED]");
+fn canonical_reauth_provider(provider: &str) -> Option<&'static str> {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "vertex" | "gemini-vertex" => Some("vertex"),
+        "chatgpt" => Some("chatgpt"),
+        _ => None,
     }
-    if !surface.message_credential.is_empty() {
-        text = text.replace(&surface.message_credential, "[REDACTED]");
+}
+
+fn is_browser_authable_provider(provider: &str) -> bool {
+    canonical_reauth_provider(provider).is_some()
+}
+
+fn resolve_dispatch_model(root: &Path) -> Option<String> {
+    if let Ok(Some((cfg, _))) = crate::config::load_with_fallback(root) {
+        if let Some(model) = cfg
+            .dispatch
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(model.to_string());
+        }
+    }
+    if let Ok(model) = std::env::var("BLYTE_MODEL") {
+        let trimmed = model.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn distinct_dispatch_model(surface: &Surface, surface_model: &str) -> Option<String> {
+    let dispatch_model = resolve_dispatch_model(&surface.root)?;
+    let surface_target =
+        blyte_provider::health::ProviderHealthConfig::from_model(Some(surface_model)).target;
+    let dispatch_target =
+        blyte_provider::health::ProviderHealthConfig::from_model(Some(&dispatch_model)).target;
+    if dispatch_target == surface_target {
+        None
+    } else {
+        Some(dispatch_model)
+    }
+}
+
+fn redact_provider_health_text_parts(
+    mcp: &crate::mcp::McpManager,
+    root: &Path,
+    surface_token: &str,
+    message_credential: &str,
+    raw: &str,
+) -> String {
+    let mut text = mcp.redact_text(raw, root);
+    if !surface_token.is_empty() {
+        text = text.replace(surface_token, "[REDACTED]");
+    }
+    if !message_credential.is_empty() {
+        text = text.replace(message_credential, "[REDACTED]");
     }
     let mut out = String::with_capacity(text.len());
     let mut redact_next_bearer = false;
@@ -2729,64 +2824,123 @@ fn redact_provider_health_text(surface: &Surface, raw: &str) -> String {
     out
 }
 
-fn provider_health_payload_from_status(
+fn redact_provider_health_text(surface: &Surface, raw: &str) -> String {
+    redact_provider_health_text_parts(
+        &surface.mcp,
+        &surface.root,
+        &surface.token,
+        &surface.message_credential,
+        raw,
+    )
+}
+
+fn provider_health_entry_from_status(
     surface: &Surface,
+    scope: &str,
     model: &str,
     status: blyte_provider::health::ProviderHealthStatus,
-) -> ProviderHealthPayload {
+) -> ProviderHealthEntry {
     match status {
-        blyte_provider::health::ProviderHealthStatus::Healthy => ProviderHealthPayload {
-            status: "healthy".to_string(),
-            provider: provider_label_for_model(model).to_string(),
-            message: String::new(),
-            remediation: String::new(),
-        },
+        blyte_provider::health::ProviderHealthStatus::Healthy => {
+            let provider = provider_label_for_model(model).to_string();
+            let can_reauth = is_browser_authable_provider(&provider);
+            ProviderHealthEntry {
+                scope: scope.to_string(),
+                provider,
+                status: "healthy".to_string(),
+                message: String::new(),
+                remediation: String::new(),
+                can_reauth,
+            }
+        }
         blyte_provider::health::ProviderHealthStatus::AuthExpired {
             provider,
             message,
             recovery_command,
-        } => ProviderHealthPayload {
-            status: "auth_expired".to_string(),
-            provider: redact_provider_health_text(surface, &provider),
-            message: redact_provider_health_text(surface, &message),
-            remediation: redact_provider_health_text(
-                surface,
-                recovery_command.as_deref().unwrap_or(""),
-            ),
-        },
+        } => {
+            let provider = redact_provider_health_text(surface, &provider);
+            let can_reauth = is_browser_authable_provider(&provider);
+            ProviderHealthEntry {
+                scope: scope.to_string(),
+                provider,
+                status: "auth_expired".to_string(),
+                message: redact_provider_health_text(surface, &message),
+                remediation: redact_provider_health_text(
+                    surface,
+                    recovery_command.as_deref().unwrap_or(""),
+                ),
+                can_reauth,
+            }
+        }
         blyte_provider::health::ProviderHealthStatus::ConnectivityError { provider, message } => {
-            ProviderHealthPayload {
+            let provider = redact_provider_health_text(surface, &provider);
+            let can_reauth = is_browser_authable_provider(&provider);
+            ProviderHealthEntry {
+                scope: scope.to_string(),
+                provider,
                 status: "connectivity_error".to_string(),
-                provider: redact_provider_health_text(surface, &provider),
                 message: redact_provider_health_text(surface, &message),
                 remediation: String::new(),
+                can_reauth,
             }
         }
         blyte_provider::health::ProviderHealthStatus::Misconfigured { provider, message } => {
-            ProviderHealthPayload {
+            let provider = redact_provider_health_text(surface, &provider);
+            let can_reauth = is_browser_authable_provider(&provider);
+            ProviderHealthEntry {
+                scope: scope.to_string(),
+                provider,
                 status: "misconfigured".to_string(),
-                provider: redact_provider_health_text(surface, &provider),
                 message: redact_provider_health_text(surface, &message),
                 remediation: String::new(),
+                can_reauth,
             }
         }
     }
 }
 
-fn handle_provider_health(surface: &Surface, req: &Request, now: u64) -> Response {
-    let force = matches!(
-        req.query_value("force"),
-        Some("1") | Some("true") | Some("yes")
-    );
-    let model = surface.session.info().model;
+fn check_single_provider(
+    custom_checker: Option<&ProviderHealthChecker>,
+    model: &str,
+) -> blyte_provider::health::ProviderHealthStatus {
+    match custom_checker {
+        Some(checker) => checker(model),
+        None => blyte_provider::health::check_provider_health(
+            blyte_provider::health::ProviderHealthConfig::from_model(Some(model)),
+            blyte_provider::health::DEFAULT_HEALTH_TIMEOUT,
+        ),
+    }
+}
+
+fn current_reauth_snapshot(surface: &Surface) -> Result<(bool, Option<String>), String> {
+    surface
+        .open_codes
+        .provider_reauth_state
+        .lock()
+        .map(|s| (s.in_progress, s.last_error.clone()))
+        .map_err(|e| format!("provider_reauth_state lock poisoned: {e}"))
+}
+
+fn evaluate_provider_health(
+    surface: &Surface,
+    now: u64,
+    force: bool,
+) -> Result<ProviderHealthPayload, String> {
+    let surface_model = surface.session.info().model;
+    let dispatch_model = distinct_dispatch_model(surface, &surface_model);
     if !force {
         if let Ok(guard) = surface.open_codes.provider_health_cache.lock() {
             if let Some(cached) = guard.as_ref() {
-                if cached.model == model
+                if cached.surface_model == surface_model
+                    && cached.dispatch_model == dispatch_model
                     && now >= cached.checked_at
                     && now - cached.checked_at < PROVIDER_HEALTH_CACHE_TTL_SECS
                 {
-                    return Response::json(200, &cached.payload.to_json());
+                    let (reauth_in_progress, reauth_error) = current_reauth_snapshot(surface)?;
+                    let mut payload = cached.payload.clone();
+                    payload.reauth_in_progress = reauth_in_progress;
+                    payload.reauth_error = reauth_error;
+                    return Ok(payload);
                 }
             }
         }
@@ -2797,22 +2951,297 @@ fn handle_provider_health(surface: &Surface, req: &Request, now: u64) -> Respons
         .lock()
         .ok()
         .and_then(|g| g.clone());
-    let status = match custom_checker {
-        Some(checker) => checker(&model),
-        None => blyte_provider::health::check_provider_health(
-            blyte_provider::health::ProviderHealthConfig::from_model(Some(&model)),
-            blyte_provider::health::DEFAULT_HEALTH_TIMEOUT,
-        ),
+    let surface_status = check_single_provider(custom_checker.as_ref(), &surface_model);
+    let mut entries = vec![provider_health_entry_from_status(
+        surface,
+        "surface",
+        &surface_model,
+        surface_status,
+    )];
+    if let Some(ref model) = dispatch_model {
+        let dispatch_status = check_single_provider(custom_checker.as_ref(), model);
+        entries.push(provider_health_entry_from_status(
+            surface,
+            "dispatch",
+            model,
+            dispatch_status,
+        ));
+    }
+    let primary = if entries[0].status != "healthy" {
+        entries[0].clone()
+    } else if let Some(unhealthy_dispatch) = entries
+        .iter()
+        .skip(1)
+        .find(|entry| entry.status != "healthy")
+    {
+        unhealthy_dispatch.clone()
+    } else {
+        entries[0].clone()
     };
-    let payload = provider_health_payload_from_status(surface, &model, status);
+    if primary.status == "healthy" {
+        if let Ok(mut state) = surface.open_codes.provider_reauth_state.lock() {
+            if !state.in_progress {
+                state.last_error = None;
+            }
+        }
+    }
+    let (reauth_in_progress, reauth_error) = current_reauth_snapshot(surface)?;
+    let payload = ProviderHealthPayload {
+        status: primary.status,
+        provider: primary.provider,
+        scope: primary.scope,
+        message: primary.message,
+        remediation: primary.remediation,
+        can_reauth: primary.can_reauth,
+        reauth_in_progress,
+        reauth_error,
+        providers: entries,
+    };
     if let Ok(mut guard) = surface.open_codes.provider_health_cache.lock() {
         *guard = Some(CachedProviderHealth {
-            model,
+            surface_model,
+            dispatch_model,
             checked_at: now,
             payload: payload.clone(),
         });
     }
-    Response::json(200, &payload.to_json())
+    Ok(payload)
+}
+
+fn handle_provider_health(surface: &Surface, req: &Request, now: u64) -> Response {
+    let force = matches!(
+        req.query_value("force"),
+        Some("1") | Some("true") | Some("yes")
+    );
+    match evaluate_provider_health(surface, now, force) {
+        Ok(payload) => Response::json(200, &payload.to_json()),
+        Err(err) => json_error(500, err),
+    }
+}
+
+fn truncate_reauth_output(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (idx, ch) in collapsed.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn run_host_reauth_command(program: &str, args: &[&str], display_cmd: &str) -> Result<(), String> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    let timeout = Duration::from_secs(PROVIDER_REAUTH_TIMEOUT_SECS);
+    match blyte_provider::gemini::output_with_timeout(&mut cmd, timeout) {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let detail = if !stderr.trim().is_empty() {
+                truncate_reauth_output(&stderr, 400)
+            } else if !stdout.trim().is_empty() {
+                truncate_reauth_output(&stdout, 400)
+            } else {
+                String::new()
+            };
+            let code = output
+                .status
+                .code()
+                .map(|c| format!("exit code {c}"))
+                .unwrap_or_else(|| "terminated by signal".to_string());
+            if detail.is_empty() {
+                Err(format!("`{display_cmd}` failed ({code})"))
+            } else {
+                Err(format!("`{display_cmd}` failed ({code}): {detail}"))
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => Err(format!(
+            "`{display_cmd}` timed out after {} seconds",
+            PROVIDER_REAUTH_TIMEOUT_SECS
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(format!(
+            "`{program}` not found in PATH; run `{display_cmd}` manually"
+        )),
+        Err(err) => Err(format!("failed to start `{display_cmd}`: {err}")),
+    }
+}
+
+fn run_host_provider_reauth(provider: &str) -> Result<(), String> {
+    match canonical_reauth_provider(provider) {
+        Some("vertex") => run_host_reauth_command(
+            "gcloud",
+            &["auth", "application-default", "login"],
+            blyte_provider::health::GCLOUD_ADC_RECOVERY_COMMAND,
+        ),
+        Some("chatgpt") => run_host_reauth_command(
+            "codex",
+            &["login"],
+            blyte_provider::health::CHATGPT_RECOVERY_COMMAND,
+        ),
+        _ => Err(format!(
+            "provider `{provider}` does not support browser re-authentication"
+        )),
+    }
+}
+
+fn parse_reauth_provider_from_body(body: &[u8]) -> Result<Option<String>, String> {
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+    let val: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| "invalid JSON body".to_string())?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "request body must be a JSON object".to_string())?;
+    match obj.get("provider") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Err("provider must not be empty".to_string())
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(_) => Err("provider must be a string".to_string()),
+    }
+}
+
+fn handle_post_provider_reauth(surface: &Surface, req: &Request, now: u64) -> Response {
+    let requested = match parse_reauth_provider_from_body(&req.body) {
+        Ok(provider) => provider,
+        Err(err) => return json_error(400, &err),
+    };
+    let explicit_target = if let Some(ref raw) = requested {
+        match canonical_reauth_provider(raw) {
+            Some(canonical) => Some(canonical),
+            None => {
+                let safe = redact_provider_health_text(surface, raw);
+                return json_error(
+                    400,
+                    format!("provider `{safe}` does not support browser re-authentication"),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Ok(state) = surface.open_codes.provider_reauth_state.lock() {
+        if state.in_progress {
+            return json_error(409, "provider re-authentication is already in progress");
+        }
+    }
+
+    let target_provider = match explicit_target {
+        Some(p) => p,
+        None => {
+            let health = match evaluate_provider_health(surface, now, false) {
+                Ok(payload) => payload,
+                Err(err) => return json_error(500, err),
+            };
+            let inferred = if health.status != "healthy" {
+                canonical_reauth_provider(&health.provider).or_else(|| {
+                    health
+                        .providers
+                        .iter()
+                        .filter(|e| e.status != "healthy")
+                        .find_map(|e| canonical_reauth_provider(&e.provider))
+                })
+            } else {
+                canonical_reauth_provider(&health.provider)
+            };
+            match inferred {
+                Some(p) => p,
+                None => {
+                    return json_error(
+                        400,
+                        format!(
+                            "provider `{}` does not support browser re-authentication",
+                            health.provider
+                        ),
+                    );
+                }
+            }
+        }
+    };
+
+    {
+        let mut state = match surface.open_codes.provider_reauth_state.lock() {
+            Ok(guard) => guard,
+            Err(_) => return json_error(500, "provider re-authentication state unavailable"),
+        };
+        if state.in_progress {
+            return json_error(409, "provider re-authentication is already in progress");
+        }
+        state.in_progress = true;
+        state.last_error = None;
+    }
+
+    let reauth_state = Arc::clone(&surface.open_codes.provider_reauth_state);
+    let health_cache = Arc::clone(&surface.open_codes.provider_health_cache);
+    let custom_runner = surface
+        .open_codes
+        .provider_reauth_runner
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let mcp = Arc::clone(&surface.mcp);
+    let root = surface.root.clone();
+    let token = surface.token.clone();
+    let message_credential = surface.message_credential.clone();
+    let provider_name = target_provider.to_string();
+
+    let spawn_result = std::thread::Builder::new()
+        .name("blyte-provider-reauth".to_string())
+        .spawn(move || {
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match custom_runner {
+                    Some(runner) => runner(&provider_name),
+                    None => run_host_provider_reauth(&provider_name),
+                }));
+            let outcome = match result {
+                Ok(res) => res,
+                Err(_) => Err("provider re-authentication panicked unexpectedly".to_string()),
+            };
+            let redacted_err = match outcome {
+                Ok(()) => None,
+                Err(raw_err) => Some(redact_provider_health_text_parts(
+                    &mcp,
+                    &root,
+                    &token,
+                    &message_credential,
+                    &raw_err,
+                )),
+            };
+            if let Ok(mut cache) = health_cache.lock() {
+                *cache = None;
+            }
+            if let Ok(mut state) = reauth_state.lock() {
+                state.in_progress = false;
+                state.last_error = redacted_err;
+            }
+        });
+
+    if let Err(err) = spawn_result {
+        if let Ok(mut state) = surface.open_codes.provider_reauth_state.lock() {
+            state.in_progress = false;
+            state.last_error = Some(format!("failed to start re-authentication thread: {err}"));
+        }
+        return json_error(500, "failed to start provider re-authentication");
+    }
+
+    Response::json(
+        202,
+        &serde_json::json!({
+            "started": true,
+            "provider": target_provider,
+        }),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -3016,6 +3445,12 @@ fn route_inner(
     }
 
     match req.path.as_str() {
+        "/api/health/provider/reauth" => {
+            if req.method != "POST" {
+                return method_not_allowed(req);
+            }
+            handle_post_provider_reauth(surface, req, now)
+        }
         "/api/open" => {
             if req.method != "POST" {
                 return method_not_allowed(req);
@@ -5208,6 +5643,90 @@ mod tests {
         assert!(
             err.contains("text_delta") && err.contains("simulated SSE serialization failure"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn provider_reauth_snapshot_and_health_error_when_lock_poisoned() {
+        struct NoopRunner;
+        impl crate::session::PromptRunner for NoopRunner {
+            fn run(
+                &mut self,
+                _prompt: &str,
+                _model: &str,
+                _emit: &(dyn Fn(crate::session::EntryBody) + Sync),
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let surface = Surface {
+            surface_id: "s0000000000000002".to_string(),
+            surface_name: "reauth-poison-test".to_string(),
+            root: dir.path().to_path_buf(),
+            repo: "reauth-poison-test".to_string(),
+            session: Session::start(Box::new(NoopRunner), "gemini-vertex/test".to_string()),
+            session_id: "sess-reauth-poison".to_string(),
+            started_at: 1_700_000_000,
+            runtime: crate::surface_version::SurfaceRuntimeInfo::current().unwrap(),
+            days: 14,
+            token: "tok".to_string(),
+            message_credential: "cred".to_string(),
+            open_codes: OpenCodes::new(),
+            requests: Arc::new(RequestsState::new()),
+            publisher: Arc::new(RealPublisher),
+            mcp: Arc::new(crate::mcp::McpManager::empty_in(dir.path())),
+            reconcile_lock: Mutex::new(()),
+            reconcile_requested: AtomicBool::new(false),
+        };
+        surface.set_provider_health_checker(Arc::new(|_| {
+            blyte_provider::health::ProviderHealthStatus::Healthy
+        }));
+
+        assert!(evaluate_provider_health(&surface, 1_700_000_001, false).is_ok());
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = surface.open_codes.provider_reauth_state.lock().unwrap();
+            panic!("poison");
+        }));
+
+        let snapshot_err = current_reauth_snapshot(&surface).unwrap_err();
+        assert!(
+            snapshot_err.contains("provider_reauth_state"),
+            "unexpected error: {snapshot_err}"
+        );
+        assert!(
+            snapshot_err.contains("poison"),
+            "unexpected error: {snapshot_err}"
+        );
+
+        let cached_err = evaluate_provider_health(&surface, 1_700_000_002, false).unwrap_err();
+        assert!(
+            cached_err.contains("provider_reauth_state") && cached_err.contains("poison"),
+            "unexpected cached error: {cached_err}"
+        );
+
+        let uncached_err = evaluate_provider_health(&surface, 1_700_000_002, true).unwrap_err();
+        assert!(
+            uncached_err.contains("provider_reauth_state") && uncached_err.contains("poison"),
+            "unexpected uncached error: {uncached_err}"
+        );
+
+        let req = Request {
+            method: "GET".to_string(),
+            path: "/api/health/provider".to_string(),
+            query: vec![],
+            headers: vec![],
+            body: vec![],
+        };
+        let resp = handle_provider_health(&surface, &req, 1_700_000_002);
+        assert_eq!(resp.status, 500);
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let err_msg = body["error"].as_str().unwrap_or("");
+        assert!(
+            err_msg.contains("provider_reauth_state") && err_msg.contains("poison"),
+            "unexpected HTTP error body: {body}"
         );
     }
 }
