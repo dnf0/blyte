@@ -10945,6 +10945,29 @@ fn runs_pane_displays_live_in_progress_runs_when_groups_empty() {
     }}
     return el;
   }};
+  global.fetch = async (url) => ({{
+    ok: true,
+    status: 200,
+    async json() {{
+      if (String(url).includes("/log")) {{
+        return {{
+          id: "RUN_LIVE_1",
+          running: true,
+          turns: 4,
+          gate_running: false,
+          last_tool: "cargo test",
+          activity: "Running cargo test",
+          elapsed_secs: 125,
+          tail: "[Turn 4]\nRunning cargo test\n",
+          truncated: false,
+        }};
+      }}
+      return {{ groups: [], runs: [], running: [activeRun, gateRun], requests: [] }};
+    }},
+  }});
+  liveRuns = {{ groups: [], runs: [], running: [activeRun, gateRun] }};
+  surfaceToken = "tok-live-map";
+  pollingStopped = false;
   bindEvents();
   const mapClickListeners = mapListeners.get("map:click") || [];
   assert.ok(mapClickListeners.length > 0, "map click listener must be bound");
@@ -10953,15 +10976,34 @@ fn runs_pane_displays_live_in_progress_runs_when_groups_empty() {
       target: {{
         closest(sel) {{
           if (sel === "[data-map-running-key]") {{
-            return {{ dataset: {{ mapRunningKey: "grp-a/RUN_LIVE_1", mapGroup: "grp-a" }} }};
+            return {{ dataset: {{ mapRunningKey: "grp-a/RUN_LIVE_1", mapRunId: "RUN_LIVE_1", mapGroup: "grp-a" }} }};
           }}
           return null;
         }},
       }},
     }});
   }}
-  assert.strictEqual(mode, "review", "clicking running run must switch to review mode");
-  assert.strictEqual(focusedGroup, "grp-a", "clicking running run must focus its group");
+  assert.strictEqual(openRunLogId, "RUN_LIVE_1", "clicking running run must open live run-log drawer");
+  const drawerEl = global.document.getElementById("run-log-drawer");
+  assert.strictEqual(drawerEl.hidden, false, "run-log drawer must become visible");
+  assert.ok(drawerEl.innerHTML.includes("Filter group in Review"), "drawer must include Filter group in Review button");
+
+  const drawerClickListeners = mapListeners.get("run-log-drawer:click") || [];
+  for (const fn of drawerClickListeners) {{
+    fn({{
+      target: {{
+        closest(sel) {{
+          if (sel === "[data-run-log-filter-group]") {{
+            return {{ dataset: {{ runLogFilterGroup: "grp-a" }} }};
+          }}
+          return null;
+        }},
+      }},
+    }});
+  }}
+  assert.strictEqual(mode, "review", "clicking Filter group in Review must switch to review mode");
+  assert.strictEqual(focusedGroup, "grp-a", "clicking Filter group in Review must focus its group");
+  stopAllPolling();
 }})().catch(err => {{
   console.error(err);
   process.exit(1);
@@ -12850,4 +12892,602 @@ const assert = require("assert");
 });
 "##;
     run_surface_script(harness);
+}
+
+#[test]
+fn live_run_log_drawer_opens_polls_guards_stale_responses_and_stops_on_finish() {
+    let script = format!(
+        r##"{prelude}
+(async () => {{
+  const listeners = new Map();
+  const docListeners = new Map();
+  const origGetEl = global.document.getElementById;
+  global.document.addEventListener = (type, fn) => {{
+    if (!docListeners.has(type)) docListeners.set(type, []);
+    docListeners.get(type).push(fn);
+  }};
+  global.window = {{ innerHeight: 900, addEventListener() {{}} }};
+  global.CSS = {{ escape(s) {{ return String(s); }} }};
+  global.document.getElementById = (id) => {{
+    const el = origGetEl(id);
+    if (!el.addEventListener) {{
+      el.addEventListener = (type, fn) => {{
+        const key = id + ":" + type;
+        if (!listeners.has(key)) listeners.set(key, []);
+        listeners.get(key).push(fn);
+      }};
+    }}
+    return el;
+  }};
+
+  const runA = {{
+    key: "grp-a/RUN_A",
+    id: "RUN_A",
+    group: "grp-a",
+    title: "Build live log drawer",
+    turns: 2,
+    gate_running: false,
+    last_tool: "read(serve.rs)",
+    activity: "read(serve.rs)",
+    started_at: 1700000000,
+  }};
+  const runB = {{
+    key: "grp-b/RUN_B",
+    id: "RUN_B",
+    group: "grp-b",
+    title: "Refactor telemetry",
+    turns: 5,
+    gate_running: true,
+    last_tool: "bash(cargo test)",
+    activity: "bash(cargo test)",
+    started_at: 1700000000,
+  }};
+
+  liveRuns = {{ groups: [], runs: [], running: [runA, runB] }};
+  surfaceToken = "tok-log-drawer";
+  pollingStopped = false;
+
+  const pendingResponses = [];
+  let runsFetchCount = 0;
+  global.fetch = (url) => new Promise((resolve) => {{
+    if (String(url) === "/api/runs" || String(url).startsWith("/api/runs?")) {{
+      runsFetchCount += 1;
+      resolve({{
+        ok: true,
+        status: 200,
+        async json() {{ return {{ groups: [], runs: [], running: [runB] }}; }},
+      }});
+      return;
+    }}
+    pendingResponses.push({{ url: String(url), resolve }});
+  }});
+
+  bindEvents();
+  const mapClickListeners = listeners.get("map:click") || [];
+  assert.ok(mapClickListeners.length > 0);
+
+  for (const fn of mapClickListeners) {{
+    fn({{
+      target: {{
+        closest(sel) {{
+          if (sel === "[data-map-running-key]") {{
+            return {{ dataset: {{ mapRunningKey: "grp-a/RUN_A", mapRunId: "RUN_A", mapGroup: "grp-a" }} }};
+          }}
+          return null;
+        }},
+      }},
+    }});
+  }}
+
+  assert.strictEqual(openRunLogId, "RUN_A");
+  assert.strictEqual(global.document.getElementById("run-log-drawer").hidden, false);
+  assert.strictEqual(global.document.getElementById("report-reader").hidden, true);
+  assert.notStrictEqual(runLogPollTimer, null, "polling timer must start when drawer opens");
+  assert.strictEqual(pendingResponses.length, 1);
+  assert.strictEqual(pendingResponses[0].url, "/api/runs/RUN_A/log");
+
+  const staleRunAReq = pendingResponses.shift();
+
+  openRunLog("RUN_B", "grp-b/RUN_B", "grp-b");
+  assert.strictEqual(openRunLogId, "RUN_B");
+  assert.strictEqual(pendingResponses.length, 1);
+  assert.strictEqual(pendingResponses[0].url, "/api/runs/RUN_B/log");
+
+  const runBReq = pendingResponses.shift();
+  runBReq.resolve({{
+    ok: true,
+    status: 200,
+    async json() {{
+      return {{
+        id: "RUN_B",
+        running: true,
+        turns: 5,
+        gate_running: true,
+        last_tool: "bash(cargo test)",
+        activity: "Gate running",
+        elapsed_secs: 42,
+        tail: "[Turn 5]\nGate running <script>alert(1)</script>\n",
+        truncated: false,
+      }};
+    }},
+  }});
+  await new Promise(r => setTimeout(r, 10));
+
+  const drawerHtmlB = global.document.getElementById("run-log-drawer").innerHTML;
+  assert.ok(drawerHtmlB.includes("RUN_B"), drawerHtmlB);
+  assert.ok(drawerHtmlB.includes("Gate running"), drawerHtmlB);
+  assert.ok(drawerHtmlB.includes("bash(cargo test)"), drawerHtmlB);
+  assert.ok(drawerHtmlB.includes("&lt;script&gt;alert(1)&lt;/script&gt;"), "log tail must be HTML-escaped");
+  assert.ok(!drawerHtmlB.includes("<script>alert(1)</script>"), "raw script must never render");
+
+  staleRunAReq.resolve({{
+    ok: true,
+    status: 200,
+    async json() {{
+      return {{
+        id: "RUN_A",
+        running: true,
+        turns: 99,
+        gate_running: false,
+        last_tool: "STALE_TOOL",
+        activity: "STALE",
+        elapsed_secs: 999,
+        tail: "STALE_TAIL_FROM_RUN_A",
+        truncated: false,
+      }};
+    }},
+  }});
+  await new Promise(r => setTimeout(r, 10));
+  const afterStaleHtml = global.document.getElementById("run-log-drawer").innerHTML;
+  assert.ok(!afterStaleHtml.includes("STALE_TAIL_FROM_RUN_A"), "stale response from RUN_A must be ignored");
+  assert.ok(!afterStaleHtml.includes("STALE_TOOL"), "stale tool from RUN_A must be ignored");
+
+  pollRunLogNow();
+  assert.strictEqual(pendingResponses.length, 1);
+  const finishReq = pendingResponses.shift();
+  finishReq.resolve({{
+    ok: true,
+    status: 200,
+    async json() {{
+      return {{
+        id: "RUN_B",
+        running: false,
+        turns: 6,
+        gate_running: false,
+        last_tool: "bash(cargo test)",
+        activity: "",
+        elapsed_secs: 50,
+        tail: "[Turn 6]\nAll tests passed\n",
+        truncated: false,
+      }};
+    }},
+  }});
+  await new Promise(r => setTimeout(r, 10));
+
+  assert.strictEqual(runLogPollTimer, null, "polling must stop once running is false");
+  assert.ok(runsFetchCount >= 1, "finishing run must refresh runs list");
+  const finishedHtml = global.document.getElementById("run-log-drawer").innerHTML;
+  assert.ok(finishedHtml.includes("Finished — View in Review"), finishedHtml);
+  assert.ok(finishedHtml.includes("All tests passed"), finishedHtml);
+
+  openRunLog("RUN_A", "grp-a/RUN_A", "grp-a");
+  assert.notStrictEqual(runLogPollTimer, null);
+  stopAllPolling();
+  assert.strictEqual(runLogPollTimer, null, "stopAllPolling must clear runLogPollTimer");
+
+  const keyListeners = docListeners.get("keydown") || [];
+  for (const fn of keyListeners) {{
+    fn({{ key: "Escape", preventDefault() {{}} }});
+  }}
+  assert.strictEqual(openRunLogId, null, "Escape must close run log drawer");
+  assert.strictEqual(global.document.getElementById("run-log-drawer").hidden, true);
+}})().catch(err => {{
+  console.error(err);
+  process.exit(1);
+}});
+"##,
+        prelude = review_queue_test_prelude()
+    );
+    run_surface_script(&script);
+}
+
+#[test]
+fn context_popover_renders_cache_hit_and_ttft_and_deduplicates_replayed_turns() {
+    let script = format!(
+        r##"{prelude}
+(async () => {{
+  const origGetEl = global.document.getElementById;
+  function enrichEl(el) {{
+    if (!el.replaceChildren) el.replaceChildren = (...kids) => {{ el.children = kids; }};
+    if (!el.appendChild) el.appendChild = (c) => {{ el.children.push(c); return c; }};
+    if (!el.insertAdjacentHTML) el.insertAdjacentHTML = (_pos, html) => {{ el.innerHTML += html; }};
+    if (!el.scrollTo) el.scrollTo = () => {{}};
+    if (el.firstElementChild === undefined) {{
+      Object.defineProperty(el, "firstElementChild", {{
+        get() {{ return el.children[0] || makeStubElement("child"); }},
+      }});
+    }}
+    return el;
+  }}
+  global.document.getElementById = (id) => enrichEl(origGetEl(id));
+  global.document.createElement = (tag) => {{
+    const el = enrichEl(makeStubElement(tag));
+    el.content = {{ firstElementChild: null }};
+    return el;
+  }};
+  const rowsEl = global.document.getElementById("context-popover-rows");
+  const baseSession = {{
+    session_id: "s-tel",
+    surface_name: "demo",
+    repo: "demo",
+    repository: true,
+    started_at: 1700000000,
+    model: "claude-opus-4-6",
+    effort: "high",
+    effort_supported: true,
+    busy: false,
+    queued: 0,
+    last_seq: 0,
+    context: {{
+      input_tokens: 0,
+      context_window: 200000,
+      fold_budget: 100000,
+      message_count: 0,
+      folded_count: 0,
+      mcp_tool_count: 0,
+      model: "claude-opus-4-6",
+      effort: "high",
+    }},
+  }};
+
+  applySessionState(baseSession, true);
+  contextPopoverOpen = true;
+  renderContextPopover();
+  assert.ok(rowsEl.innerHTML.includes("Prompt cache"), rowsEl.innerHTML);
+  assert.ok(rowsEl.innerHTML.includes("TTFT latency"), rowsEl.innerHTML);
+  assert.ok(rowsEl.innerHTML.includes('data-context-field="prompt_cache"'), rowsEl.innerHTML);
+  assert.ok(rowsEl.innerHTML.includes('data-context-field="ttft"'), rowsEl.innerHTML);
+  assert.ok(rowsEl.innerHTML.includes(">\u2014<"), rowsEl.innerHTML);
+
+  applySessionState(Object.assign({{}}, baseSession, {{
+    last_seq: 2,
+    context: Object.assign({{}}, baseSession.context, {{
+      input_tokens: 42000,
+      cached_tokens: 36000,
+      cache_hit_pct: 85.7,
+      session_cache_hit_pct: 78.0,
+      session_input_tokens: 80000,
+      session_cached_tokens: 62400,
+      last_ttft_ms: 800,
+      avg_ttft_ms: 1100,
+      ttft_samples: 2,
+    }}),
+  }}), true);
+  renderContextPopover();
+  assert.ok(rowsEl.innerHTML.includes("86% cached (36k / 42k) \u00b7 78% session"), rowsEl.innerHTML);
+  assert.ok(rowsEl.innerHTML.includes("0.8s last \u00b7 1.1s avg"), rowsEl.innerHTML);
+
+  applyLogEntries([
+    {{
+      seq: 2,
+      ts: 1700000010,
+      kind: "turn",
+      n: 1,
+      text: "replayed turn",
+      input_tokens: 42000,
+      output_tokens: 200,
+      cost_usd: null,
+      cached_tokens: 36000,
+      first_output_ms: 800,
+    }},
+  ], {{ isReplay: true }});
+  const afterReplay = resolveContextBreakdown();
+  assert.strictEqual(afterReplay.sessionInputTokens, 80000, "replayed turn must not double-count session_input_tokens");
+  assert.strictEqual(afterReplay.sessionCachedTokens, 62400, "replayed turn must not double-count session_cached_tokens");
+  assert.strictEqual(afterReplay.ttftSamples, 2, "replayed turn must not double-count ttft_samples");
+
+  applyLogEntries([
+    {{
+      seq: 3,
+      ts: 1700000020,
+      kind: "turn",
+      n: 2,
+      text: "live turn",
+      input_tokens: 20000,
+      output_tokens: 100,
+      cost_usd: null,
+      cached_tokens: 18000,
+      first_event_ms: 1400,
+    }},
+  ], {{ isReplay: false }});
+  const afterLive = resolveContextBreakdown();
+  assert.strictEqual(afterLive.inputTokens, 20000);
+  assert.strictEqual(afterLive.cachedTokens, 18000);
+  assert.strictEqual(afterLive.cacheHitPct, 90);
+  assert.strictEqual(afterLive.sessionInputTokens, 100000);
+  assert.strictEqual(afterLive.sessionCachedTokens, 80400);
+  assert.strictEqual(afterLive.lastTtftMs, 1400);
+  assert.strictEqual(afterLive.avgTtftMs, 1200);
+  assert.strictEqual(afterLive.ttftSamples, 3);
+
+  applyLogEntries([
+    {{
+      seq: 3,
+      ts: 1700000020,
+      kind: "turn",
+      n: 2,
+      text: "duplicate seq 3 turn",
+      input_tokens: 20000,
+      output_tokens: 100,
+      cost_usd: null,
+      cached_tokens: 18000,
+      first_event_ms: 1400,
+    }},
+  ], {{ isReplay: false }});
+  assert.strictEqual(resolveContextBreakdown().sessionInputTokens, 100000, "duplicate seq turn must not double-count");
+  assert.strictEqual(resolveContextBreakdown().ttftSamples, 3, "duplicate seq turn must not double-count ttft");
+
+  applyLogEntries([
+    {{
+      seq: 4,
+      ts: 1700000030,
+      kind: "context_reset",
+    }},
+  ], {{ isReplay: false }});
+  const afterReset = resolveContextBreakdown();
+  assert.strictEqual(afterReset.inputTokens, 0);
+  assert.strictEqual(afterReset.cachedTokens, null);
+  assert.strictEqual(afterReset.sessionInputTokens, 0);
+  assert.strictEqual(afterReset.sessionCachedTokens, 0);
+  assert.strictEqual(afterReset.lastTtftMs, null);
+  assert.strictEqual(afterReset.avgTtftMs, null);
+  assert.strictEqual(afterReset.ttftSamples, 0);
+  renderContextPopover();
+  assert.ok(!rowsEl.innerHTML.includes("% cached"), rowsEl.innerHTML);
+  assert.ok(!rowsEl.innerHTML.includes("s avg"), rowsEl.innerHTML);
+  assert.ok(rowsEl.innerHTML.includes(">\u2014<"), rowsEl.innerHTML);
+}})().catch(err => {{
+  console.error(err);
+  process.exit(1);
+}});
+"##,
+        prelude = review_queue_test_prelude()
+    );
+    run_surface_script(&script);
+}
+
+#[test]
+fn system_map_is_click_only_and_shows_module_changes_with_inline_diff() {
+    let script = format!(
+        r##"{prelude}
+(async () => {{
+  const listeners = new Map();
+  const docListeners = new Map();
+  const origGetEl = global.document.getElementById;
+  global.document.addEventListener = (type, fn) => {{
+    if (!docListeners.has(type)) docListeners.set(type, []);
+    docListeners.get(type).push(fn);
+  }};
+  global.window = {{ innerHeight: 900, addEventListener() {{}} }};
+  global.CSS = {{ escape(s) {{ return String(s); }} }};
+  global.requestAnimationFrame = () => 0;
+  global.document.getElementById = (id) => {{
+    const el = origGetEl(id);
+    if (!el.addEventListener) {{
+      el.addEventListener = (type, fn) => {{
+        const key = id + ":" + type;
+        if (!listeners.has(key)) listeners.set(key, []);
+        listeners.get(key).push(fn);
+      }};
+    }}
+    if (!el.getBoundingClientRect) {{
+      el.getBoundingClientRect = () => ({{ left: 0, top: 0, width: 100, height: 40, right: 100, bottom: 40 }});
+    }}
+    return el;
+  }};
+
+  const sampleMap = {{
+    version: 1,
+    generated_at: "2026-04-01T10:00:00Z",
+    groups: [
+      {{ id: "cli", name: "cli", path: "crates/blyte-cli", kind: "crate", unit_count: 2 }},
+    ],
+    units: [
+      {{ id: "cli::model_review", name: "model_review", group: "cli", file: "crates/blyte-cli/src/model_review.rs", lines: 200 }},
+      {{ id: "cli::serve", name: "serve", group: "cli", file: "crates/blyte-cli/src/serve.rs", lines: 500 }},
+    ],
+    edges: [
+      {{ level: "unit", from: "cli::serve", to: "cli::model_review" }},
+    ],
+    structures: [],
+    unparsed: [],
+    unresolved: [],
+  }};
+
+  const waitingRun = makeRun("MR1", {{
+    key: "grp-review/MR1",
+    group: "grp-review",
+    title: "Improve model review prompt",
+    task_file: "tasks/mr1.md",
+    branch: "wip/MR1",
+    base_sha: "abc1234",
+    status: "pass",
+    card: "clean",
+    created_at: 1700000100,
+    changed_files: ["crates/blyte-cli/src/model_review.rs"],
+    commits: [{{ sha: "def5678", subject: "refine prompt" }}],
+    verdict: null,
+    hold: null,
+    combined: false,
+    diffstat: {{ insertions: 14, deletions: 3 }},
+    final_message: "Done.",
+    flags: [],
+  }});
+
+  liveRuns = {{ groups: ["grp-review"], runs: [waitingRun], running: [] }};
+  allGroups = ["grp-review"];
+  mapTab = "system";
+  mapState = {{ status: "ok", data: sampleMap }};
+  surfaceToken = "tok-map-click";
+
+  const fetchedUrls = [];
+  global.fetch = async (url) => {{
+    fetchedUrls.push(String(url));
+    if (String(url) === "/api/runs/MR1/diff") {{
+      return {{
+        ok: true,
+        status: 200,
+        async text() {{
+          return [
+            "diff --git a/crates/blyte-cli/src/other.rs b/crates/blyte-cli/src/other.rs",
+            "--- a/crates/blyte-cli/src/other.rs",
+            "+++ b/crates/blyte-cli/src/other.rs",
+            "@@ -1,1 +1,1 @@",
+            "-unrelated",
+            "+unrelated_new",
+            "diff --git a/crates/blyte-cli/src/model_review.rs b/crates/blyte-cli/src/model_review.rs",
+            "--- a/crates/blyte-cli/src/model_review.rs",
+            "+++ b/crates/blyte-cli/src/model_review.rs",
+            "@@ -10,2 +10,2 @@",
+            "-old_review_line()",
+            "+new_review_line(\"<script>alert(9)</script>\")",
+          ].join("\n");
+        }},
+      }};
+    }}
+    return {{ ok: true, status: 200, async json() {{ return {{}}; }} }};
+  }};
+
+  bindEvents();
+
+  assert.strictEqual(
+    (listeners.get("map-system:mouseover") || []).length,
+    0,
+    "map-system must NOT bind a mouseover listener"
+  );
+  assert.strictEqual(
+    (listeners.get("map-system:mouseenter") || []).length,
+    0,
+    "map-system must NOT bind a mouseenter listener"
+  );
+
+  renderMapDetail(sampleMap);
+  const detailEl = global.document.getElementById("map-detail");
+  assert.strictEqual(detailEl.hidden, true, "map-detail must remain hidden before clicking a node");
+
+  const sysClicks = listeners.get("map-system:click") || [];
+  assert.ok(sysClicks.length > 0, "map-system must bind click listener");
+  for (const fn of sysClicks) {{
+    fn({{
+      target: {{
+        closest(sel) {{
+          if (sel === "[data-unit-id]") return {{ dataset: {{ unitId: "cli::model_review" }} }};
+          return null;
+        }},
+      }},
+    }});
+  }}
+
+  assert.strictEqual(selectedMapUnit, "cli::model_review");
+  assert.strictEqual(detailEl.hidden, false, "clicking a unit must open #map-detail");
+  const detailHtml = detailEl.innerHTML;
+  const changesIdx = detailHtml.indexOf("CHANGES (1)");
+  const dependsIdx = detailHtml.indexOf("depends on");
+  assert.ok(changesIdx !== -1, "must render CHANGES (1) section: " + detailHtml);
+  assert.ok(dependsIdx !== -1, "must render depends on section");
+  assert.ok(changesIdx < dependsIdx, "CHANGES section must appear ABOVE depends on");
+  assert.ok(detailHtml.includes("MR1"), detailHtml);
+  assert.ok(detailHtml.includes("Improve model review prompt"), detailHtml);
+  assert.ok(detailHtml.includes("waiting"), detailHtml);
+  assert.ok(detailHtml.includes("+14"), detailHtml);
+  assert.ok(detailHtml.includes("-3"), detailHtml);
+  assert.ok(detailHtml.includes("View diff"), detailHtml);
+  assert.ok(detailHtml.includes("Open in Review"), detailHtml);
+
+  const detailClicks = listeners.get("map-detail:click") || [];
+  for (const fn of detailClicks) {{
+    fn({{
+      target: {{
+        closest(sel) {{
+          if (sel === "[data-map-change-diff-run-key]") {{
+            return {{
+              dataset: {{
+                mapChangeDiffRunKey: "grp-review/MR1",
+                mapChangeDiffRunId: "MR1",
+                mapChangeDiffFile: "crates/blyte-cli/src/model_review.rs",
+              }},
+            }};
+          }}
+          return null;
+        }},
+      }},
+    }});
+  }}
+  await new Promise(r => setTimeout(r, 15));
+
+  assert.ok(
+    fetchedUrls.includes("/api/runs/MR1/diff"),
+    "View diff must fetch /api/runs/MR1/diff; got=" + JSON.stringify(fetchedUrls) + " diffState=" + JSON.stringify(runDiffs.get("grp-review/MR1"))
+  );
+  const afterDiffHtml = detailEl.innerHTML;
+  assert.ok(afterDiffHtml.includes("Hide diff"), afterDiffHtml);
+  assert.ok(afterDiffHtml.includes("-old_review_line()"), afterDiffHtml);
+  assert.ok(afterDiffHtml.includes("&lt;script&gt;alert(9)&lt;/script&gt;"), "diff must escape HTML safely");
+  assert.ok(!afterDiffHtml.includes("<script>alert(9)</script>"), "raw script must never appear in inline diff");
+  assert.ok(!afterDiffHtml.includes("unrelated_new"), "inline diff should scope to the clicked module file");
+
+  for (const fn of detailClicks) {{
+    fn({{
+      target: {{
+        closest(sel) {{
+          if (sel === "[data-map-change-open-review-key]") {{
+            return {{
+              dataset: {{
+                mapChangeOpenReviewKey: "grp-review/MR1",
+                mapChangeOpenReviewGroup: "grp-review",
+              }},
+            }};
+          }}
+          return null;
+        }},
+      }},
+    }});
+  }}
+  assert.strictEqual(mode, "review", "Open in Review must switch to review mode");
+
+  for (const fn of sysClicks) {{
+    fn({{
+      target: {{
+        closest() {{ return null; }},
+      }},
+    }});
+  }}
+  assert.strictEqual(selectedMapUnit, null, "clicking empty canvas must clear selectedMapUnit");
+  assert.strictEqual(detailEl.hidden, true, "clearing selection must hide #map-detail");
+
+  for (const fn of sysClicks) {{
+    fn({{
+      target: {{
+        closest(sel) {{
+          if (sel === "[data-unit-id]") return {{ dataset: {{ unitId: "cli::model_review" }} }};
+          return null;
+        }},
+      }},
+    }});
+  }}
+  assert.strictEqual(selectedMapUnit, "cli::model_review");
+  const keyListeners = docListeners.get("keydown") || [];
+  for (const fn of keyListeners) {{
+    fn({{ key: "Escape", preventDefault() {{}} }});
+  }}
+  assert.strictEqual(selectedMapUnit, null, "Escape must dismiss selected system map node");
+  assert.strictEqual(detailEl.hidden, true);
+}})().catch(err => {{
+  console.error(err);
+  process.exit(1);
+}});
+"##,
+        prelude = review_queue_test_prelude()
+    );
+    run_surface_script(&script);
 }

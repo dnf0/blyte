@@ -3526,6 +3526,239 @@
       color: var(--color-muted);
     }
 
+    .map-detail-changes {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--color-line);
+    }
+
+    .map-change-item {
+      border: 1px solid var(--color-line);
+      border-radius: 6px;
+      background: var(--color-page);
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .map-change-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .map-change-ident {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex: 1;
+      flex-wrap: wrap;
+    }
+
+    .map-change-title {
+      font-weight: 600;
+      color: var(--color-strong);
+      word-break: break-word;
+    }
+
+    .map-change-status {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: rgba(245, 158, 11, 0.16);
+      color: #b45309;
+    }
+
+    .map-change-status.is-running {
+      background: rgba(59, 130, 246, 0.14);
+      color: #2563eb;
+    }
+
+    .map-change-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .map-change-diff {
+      margin-top: 2px;
+    }
+
+    .map-diff-pre {
+      margin: 0;
+      padding: 8px 10px;
+      border: 1px solid var(--color-line);
+      border-radius: 5px;
+      background: var(--color-card);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.4;
+      overflow-x: auto;
+      max-height: 220px;
+      overflow-y: auto;
+      white-space: pre;
+    }
+
+    .map-diff-line {
+      display: block;
+    }
+
+    .map-diff-add {
+      color: #15803d;
+      background: rgba(22, 163, 74, 0.1);
+    }
+
+    .map-diff-del {
+      color: #b91c1c;
+      background: rgba(220, 38, 38, 0.1);
+    }
+
+    .map-diff-hunk {
+      color: #2563eb;
+      font-weight: 600;
+    }
+
+    .map-diff-meta {
+      color: var(--color-muted);
+    }
+
+    #run-log-drawer {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--color-page);
+    }
+
+    .run-log-head {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--color-line);
+      background: var(--color-card);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .run-log-title-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .run-log-ident {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex: 1;
+      flex-wrap: wrap;
+    }
+
+    .run-log-title {
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--color-strong);
+      line-height: 1.3;
+      word-break: break-word;
+    }
+
+    .run-log-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+    }
+
+    .run-log-pill-running {
+      background: rgba(59, 130, 246, 0.14);
+      color: #2563eb;
+    }
+
+    .run-log-pill-gate {
+      background: rgba(245, 158, 11, 0.16);
+      color: #b45309;
+    }
+
+    .run-log-pill-finished {
+      background: rgba(22, 163, 74, 0.14);
+      color: #15803d;
+    }
+
+    .run-log-meta {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--color-muted);
+    }
+
+    .run-log-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .run-log-body {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      padding: 12px 16px 16px;
+      gap: 8px;
+    }
+
+    .run-log-finished-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 12px;
+      border: 1px solid var(--color-line);
+      border-radius: 6px;
+      background: var(--color-card);
+      font-size: 12px;
+      color: var(--color-strong);
+      flex-shrink: 0;
+    }
+
+    .run-log-pre {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      margin: 0;
+      padding: 12px;
+      border: 1px solid var(--color-line);
+      border-radius: 6px;
+      background: var(--color-card);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: var(--color-text);
+    }
+
+    .run-log-pre-empty {
+      color: var(--color-muted);
+    }
+
     #report-reader {
       flex: 1;
       min-height: 0;
@@ -5047,6 +5280,7 @@
         </div>
         <div id="map-detail" class="map-detail" hidden></div>
         <div id="report-reader" hidden></div>
+        <div id="run-log-drawer" hidden></div>
       </aside>
     </div>
   </div>
@@ -5182,7 +5416,6 @@
     let mapState = null;
     let openMapGroup = null;
     let selectedMapUnit = null;
-    let hoveredMapUnit = null;
     let selectedMapStructure = null;
     let showAllStructures = false;
     let mapNotesOpen = false;
@@ -5190,10 +5423,37 @@
     let lastDataSig = "";
     let lastMetaSig = "";
     let renderedSysEdges = [];
+    const openMapDetailDiffs = new Set();
 
     let openReportKey = null;
     let lastReportReaderKey = null;
     let reportReaderError = "";
+
+    const RUN_LOG_POLL_MS = 1800;
+    let openRunLogId = null;
+    let openRunLogKey = null;
+    let openRunLogGroup = null;
+    let openRunLogMeta = null;
+    let openRunLogSnapshot = null;
+    let openRunLogError = "";
+    let openRunLogLoading = false;
+    let runLogPollTimer = null;
+    let runLogRequestSeq = 0;
+
+    let telemetryLastSeq = 0;
+    let liveTelemetry = {
+      cachedTokens: null,
+      inputTokens: null,
+      cacheHitPct: null,
+      sessionInputTokens: 0,
+      sessionCachedTokens: 0,
+      sessionCacheHitPct: null,
+      lastTtftMs: null,
+      avgTtftMs: null,
+      ttftSamples: 0,
+      ttftSumMs: 0,
+      hasData: false,
+    };
     const optimisticDecisionKeys = new Map();
     let runsDecisionEpoch = 0;
     let decisionHeaderError = "";
@@ -5666,6 +5926,8 @@
         clearTimeout(providerHealthCopyTimer);
         providerHealthCopyTimer = null;
       }
+      stopRunLogPolling();
+      runLogRequestSeq += 1;
       stopProviderReauthPolling();
       disconnectSessionStream();
       cancelStreamingDraftFrame();
@@ -6113,6 +6375,9 @@
         }
         if (providerHealthLastCheckedAt > 0 && Date.now() - providerHealthLastCheckedAt >= PROVIDER_HEALTH_POLL_MS) {
           checkProviderHealth(false);
+        }
+        if (openRunLogId !== null && (!openRunLogSnapshot || openRunLogSnapshot.running !== false)) {
+          pollRunLogNow();
         }
       }
     }
@@ -7574,8 +7839,124 @@
       return "";
     }
 
+    function resetLiveTelemetry(seq) {
+      liveTelemetry = {
+        cachedTokens: null,
+        inputTokens: null,
+        cacheHitPct: null,
+        sessionInputTokens: 0,
+        sessionCachedTokens: 0,
+        sessionCacheHitPct: null,
+        lastTtftMs: null,
+        avgTtftMs: null,
+        ttftSamples: 0,
+        ttftSumMs: 0,
+        hasData: false,
+      };
+      if (typeof seq === "number" && Number.isFinite(seq) && seq > telemetryLastSeq) {
+        telemetryLastSeq = seq;
+      }
+    }
+
+    function zeroSessionContextTelemetry() {
+      if (sessionState && isPlainObject(sessionState.context)) {
+        sessionState.context.cached_tokens = null;
+        sessionState.context.cache_hit_pct = null;
+        sessionState.context.session_cache_hit_pct = null;
+        sessionState.context.session_input_tokens = 0;
+        sessionState.context.session_cached_tokens = 0;
+        sessionState.context.last_ttft_ms = null;
+        sessionState.context.avg_ttft_ms = null;
+        sessionState.context.ttft_samples = 0;
+      }
+    }
+
+    function syncTelemetryFromSession(data) {
+      if (!isPlainObject(data)) return;
+      const ctx = isPlainObject(data.context) ? data.context : null;
+      const dataSeq = typeof data.last_seq === "number" && Number.isFinite(data.last_seq) ? data.last_seq : 0;
+      if (!ctx) {
+        if (dataSeq > telemetryLastSeq) {
+          telemetryLastSeq = dataSeq;
+        }
+        return;
+      }
+      if (liveTelemetry.hasData && dataSeq < telemetryLastSeq) {
+        return;
+      }
+      const inTok = typeof ctx.input_tokens === "number" && Number.isFinite(ctx.input_tokens) ? ctx.input_tokens : null;
+      const cachedTok = typeof ctx.cached_tokens === "number" && Number.isFinite(ctx.cached_tokens) ? ctx.cached_tokens : null;
+      const cacheHitPct = typeof ctx.cache_hit_pct === "number" && Number.isFinite(ctx.cache_hit_pct) ? ctx.cache_hit_pct : null;
+      const sessIn = typeof ctx.session_input_tokens === "number" && Number.isFinite(ctx.session_input_tokens) ? ctx.session_input_tokens : 0;
+      const sessCached = typeof ctx.session_cached_tokens === "number" && Number.isFinite(ctx.session_cached_tokens) ? ctx.session_cached_tokens : 0;
+      const sessPct = typeof ctx.session_cache_hit_pct === "number" && Number.isFinite(ctx.session_cache_hit_pct) ? ctx.session_cache_hit_pct : null;
+      const lastTtft = typeof ctx.last_ttft_ms === "number" && Number.isFinite(ctx.last_ttft_ms) ? ctx.last_ttft_ms : null;
+      const avgTtft = typeof ctx.avg_ttft_ms === "number" && Number.isFinite(ctx.avg_ttft_ms) ? ctx.avg_ttft_ms : null;
+      const ttftSamples = typeof ctx.ttft_samples === "number" && Number.isFinite(ctx.ttft_samples) ? ctx.ttft_samples : 0;
+      liveTelemetry = {
+        cachedTokens: cachedTok,
+        inputTokens: inTok,
+        cacheHitPct,
+        sessionInputTokens: sessIn,
+        sessionCachedTokens: sessCached,
+        sessionCacheHitPct: sessPct,
+        lastTtftMs: lastTtft,
+        avgTtftMs: avgTtft,
+        ttftSamples,
+        ttftSumMs: avgTtft !== null && ttftSamples > 0 ? avgTtft * ttftSamples : 0,
+        hasData: true,
+      };
+      if (dataSeq > telemetryLastSeq) {
+        telemetryLastSeq = dataSeq;
+      }
+    }
+
+    function recordTurnTelemetry(entry) {
+      if (!isPlainObject(entry)) return;
+      const seq = typeof entry.seq === "number" && Number.isFinite(entry.seq) ? entry.seq : null;
+      if (seq !== null && seq <= telemetryLastSeq) {
+        return;
+      }
+      if (seq !== null) {
+        telemetryLastSeq = seq;
+      }
+      const inTok = typeof entry.input_tokens === "number" && Number.isFinite(entry.input_tokens) ? entry.input_tokens : 0;
+      const cachedTok = typeof entry.cached_tokens === "number" && Number.isFinite(entry.cached_tokens) ? entry.cached_tokens : null;
+      liveTelemetry.inputTokens = inTok;
+      liveTelemetry.cachedTokens = cachedTok;
+      liveTelemetry.sessionInputTokens += inTok;
+      if (cachedTok !== null) {
+        liveTelemetry.sessionCachedTokens += cachedTok;
+        liveTelemetry.cacheHitPct = inTok > 0
+          ? Math.min(100, Math.max(0, Math.round((cachedTok / inTok) * 100)))
+          : null;
+      } else {
+        liveTelemetry.cacheHitPct = null;
+      }
+      liveTelemetry.sessionCacheHitPct = liveTelemetry.sessionInputTokens > 0
+        ? Math.min(100, Math.max(0, Math.round((liveTelemetry.sessionCachedTokens / liveTelemetry.sessionInputTokens) * 100)))
+        : null;
+      const ttft = typeof entry.first_output_ms === "number" && Number.isFinite(entry.first_output_ms)
+        ? entry.first_output_ms
+        : (typeof entry.first_event_ms === "number" && Number.isFinite(entry.first_event_ms) ? entry.first_event_ms : null);
+      if (ttft !== null) {
+        liveTelemetry.lastTtftMs = ttft;
+        liveTelemetry.ttftSamples += 1;
+        liveTelemetry.ttftSumMs += ttft;
+        liveTelemetry.avgTtftMs = Math.round(liveTelemetry.ttftSumMs / liveTelemetry.ttftSamples);
+      }
+      liveTelemetry.hasData = true;
+    }
+
+    function formatTtftSec(ms) {
+      if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return null;
+      if (ms >= 10000) return Math.round(ms / 1000) + "s";
+      return (ms / 1000).toFixed(1) + "s";
+    }
+
     function applySessionState(data, syncBusy) {
       sessionState = data;
+      syncTelemetryFromSession(data);
       if (syncBusy) {
         sessionBusy = data.busy;
         pendingApprovalFromSession = data.state === "approval";
@@ -7746,10 +8127,16 @@
       const effort = (ctx && hasOwn(ctx, "effort"))
         ? ctx.effort
         : (sessionState && hasOwn(sessionState, "effort") ? sessionState.effort : null);
+      const sessionSeq = sessionState && typeof sessionState.last_seq === "number" && Number.isFinite(sessionState.last_seq)
+        ? sessionState.last_seq
+        : -1;
+      const preferLiveTelemetry = liveTelemetry.hasData && telemetryLastSeq > sessionSeq;
       const hasCtxTokens = Boolean(ctx && typeof ctx.input_tokens === "number" && Number.isFinite(ctx.input_tokens));
-      const inputTokens = hasCtxTokens
-        ? ctx.input_tokens
-        : (lastTurnContext ? lastTurnContext.inputTokens : null);
+      const inputTokens = (preferLiveTelemetry && lastTurnContext && typeof lastTurnContext.inputTokens === "number")
+        ? lastTurnContext.inputTokens
+        : (hasCtxTokens
+          ? ctx.input_tokens
+          : (lastTurnContext ? lastTurnContext.inputTokens : null));
       const ctxWindow = ctx && typeof ctx.context_window === "number" && Number.isFinite(ctx.context_window) && ctx.context_window > 0
         ? ctx.context_window
         : null;
@@ -7768,6 +8155,29 @@
       const mcpToolCount = ctx && typeof ctx.mcp_tool_count === "number" && Number.isFinite(ctx.mcp_tool_count)
         ? ctx.mcp_tool_count
         : null;
+      const pickNum = (ctxKey, liveVal) => {
+        if (preferLiveTelemetry) {
+          return typeof liveVal === "number" && Number.isFinite(liveVal) ? liveVal : null;
+        }
+        if (ctx && typeof ctx[ctxKey] === "number" && Number.isFinite(ctx[ctxKey])) {
+          return ctx[ctxKey];
+        }
+        return liveTelemetry.hasData && typeof liveVal === "number" && Number.isFinite(liveVal) ? liveVal : null;
+      };
+      const cachedTokens = pickNum("cached_tokens", liveTelemetry.cachedTokens);
+      let cacheHitPct = pickNum("cache_hit_pct", liveTelemetry.cacheHitPct);
+      if (cacheHitPct === null && cachedTokens !== null && inputTokens !== null && inputTokens > 0) {
+        cacheHitPct = Math.min(100, Math.max(0, Math.round((cachedTokens / inputTokens) * 100)));
+      }
+      const sessionInputTokens = pickNum("session_input_tokens", liveTelemetry.sessionInputTokens);
+      const sessionCachedTokens = pickNum("session_cached_tokens", liveTelemetry.sessionCachedTokens);
+      let sessionCacheHitPct = pickNum("session_cache_hit_pct", liveTelemetry.sessionCacheHitPct);
+      if (sessionCacheHitPct === null && sessionCachedTokens !== null && sessionInputTokens !== null && sessionInputTokens > 0) {
+        sessionCacheHitPct = Math.min(100, Math.max(0, Math.round((sessionCachedTokens / sessionInputTokens) * 100)));
+      }
+      const lastTtftMs = pickNum("last_ttft_ms", liveTelemetry.lastTtftMs);
+      const avgTtftMs = pickNum("avg_ttft_ms", liveTelemetry.avgTtftMs);
+      const ttftSamples = pickNum("ttft_samples", liveTelemetry.ttftSamples);
       return {
         hasContextObj: Boolean(ctx),
         inputTokens,
@@ -7779,6 +8189,14 @@
         mcpToolCount,
         modelId,
         effort,
+        cachedTokens,
+        cacheHitPct,
+        sessionCacheHitPct,
+        sessionInputTokens,
+        sessionCachedTokens,
+        lastTtftMs,
+        avgTtftMs,
+        ttftSamples,
       };
     }
 
@@ -7890,6 +8308,28 @@
         if (info.mcpToolCount !== null) {
           rows.push({ key: "mcp_tools", label: "MCP tools", value: String(info.mcpToolCount) });
         }
+        let promptCacheText = "—";
+        if (info.cacheHitPct !== null && info.cachedTokens !== null && info.inputTokens !== null && info.inputTokens > 0) {
+          promptCacheText = Math.round(info.cacheHitPct) + "% cached (" +
+            formatContextTokens(info.cachedTokens) + " / " + formatContextTokens(info.inputTokens) + ")";
+          if (info.sessionCacheHitPct !== null) {
+            promptCacheText += " · " + Math.round(info.sessionCacheHitPct) + "% session";
+          }
+        } else if (info.sessionCacheHitPct !== null) {
+          promptCacheText = Math.round(info.sessionCacheHitPct) + "% session";
+        }
+        rows.push({ key: "prompt_cache", label: "Prompt cache", value: promptCacheText });
+
+        let ttftText = "—";
+        const lastTtftStr = formatTtftSec(info.lastTtftMs);
+        const avgTtftStr = formatTtftSec(info.avgTtftMs);
+        if (lastTtftStr !== null) {
+          ttftText = lastTtftStr + " last" + (avgTtftStr !== null ? " · " + avgTtftStr + " avg" : "");
+        } else if (avgTtftStr !== null) {
+          ttftText = avgTtftStr + " avg";
+        }
+        rows.push({ key: "ttft", label: "TTFT latency", value: ttftText });
+
         rows.push({ key: "model", label: "Model", value: info.modelId || "—" });
         rows.push({ key: "effort", label: "Thinking effort", value: info.effort ? String(info.effort) : "default" });
 
@@ -7959,10 +8399,12 @@
           return;
         }
         lastTurnContext = null;
+        resetLiveTelemetry();
         if (sessionState && isPlainObject(sessionState.context)) {
           sessionState.context.input_tokens = 0;
           sessionState.context.message_count = 0;
           sessionState.context.folded_count = 0;
+          zeroSessionContextTelemetry();
         }
         try {
           const data = await res.json();
@@ -9616,10 +10058,12 @@
             inputTokens: entry.input_tokens,
             model: sessionState && sessionState.model ? sessionState.model : null,
           };
+          recordTurnTelemetry(entry);
           if (sessionState && isPlainObject(sessionState.context)) {
             sessionState.context.input_tokens = entry.input_tokens;
           }
           renderContextRing();
+          renderContextPopover();
           const reply = ensureActiveReply(entry.ts);
           ensureActivityHeading(activityEl, reply, entry.seq);
           insertActivityEntryHtml(activityEl, entry.seq, renderTurnActivityLabel(entry), reply);
@@ -9704,12 +10148,22 @@
 
         if (isPlainObject(entry) && entry.kind === "context_reset") {
           lastTurnContext = null;
-          if (sessionState && isPlainObject(sessionState.context)) {
+          if (typeof entry.seq === "number" && Number.isFinite(entry.seq) && entry.seq > telemetryLastSeq) {
+            resetLiveTelemetry(entry.seq);
+            liveTelemetry.hasData = true;
+            if (sessionState && isPlainObject(sessionState.context)) {
+              sessionState.context.input_tokens = 0;
+              sessionState.context.message_count = 0;
+              sessionState.context.folded_count = 0;
+              zeroSessionContextTelemetry();
+            }
+          } else if (sessionState && isPlainObject(sessionState.context)) {
             sessionState.context.input_tokens = 0;
             sessionState.context.message_count = 0;
             sessionState.context.folded_count = 0;
           }
           renderContextRing();
+          renderContextPopover();
         }
         if (isPlainObject(entry) && entry.kind === "shell_command") {
           removePendingShellCard();
@@ -10254,6 +10708,9 @@
     function openReport(runKey) {
       const run = findRunByKey(runKey);
       if (!run || openReportKey === run.key) return;
+      if (openRunLogId !== null) {
+        closeRunLog(false);
+      }
       openReportKey = run.key;
       lastReportReaderKey = null;
       reportReaderError = "";
@@ -10268,6 +10725,255 @@
       const readerEl = document.getElementById("report-reader");
       if (readerEl) readerEl.innerHTML = "";
       renderAll(true);
+    }
+
+    function stopRunLogPolling() {
+      if (runLogPollTimer !== null) {
+        clearInterval(runLogPollTimer);
+        runLogPollTimer = null;
+      }
+    }
+
+    function findRunningRunById(runId) {
+      if (!liveRuns || !Array.isArray(liveRuns.running)) return null;
+      return liveRuns.running.find(r => r.id === runId) || null;
+    }
+
+    function startRunLogPolling() {
+      stopRunLogPolling();
+      if (pollingStopped || openRunLogId === null) return;
+      runLogPollTimer = setInterval(() => {
+        if (pollingStopped || openRunLogId === null) {
+          stopRunLogPolling();
+          return;
+        }
+        if (!isPageVisible()) return;
+        pollRunLogNow();
+      }, RUN_LOG_POLL_MS);
+    }
+
+    async function pollRunLogNow() {
+      const targetId = openRunLogId;
+      if (!targetId || pollingStopped) return;
+      const reqSeq = ++runLogRequestSeq;
+      const url = "/api/runs/" + encodeURIComponent(targetId) + "/log";
+      try {
+        const res = await fetchWithRetry(url);
+        if (reqSeq !== runLogRequestSeq || openRunLogId !== targetId) return;
+        if (!res.ok) {
+          openRunLogError = await parseErrorPayload(res, url);
+          openRunLogLoading = false;
+          renderRunLogDrawer();
+          return;
+        }
+        const data = await res.json();
+        if (reqSeq !== runLogRequestSeq || openRunLogId !== targetId) return;
+        openRunLogSnapshot = data;
+        openRunLogError = "";
+        openRunLogLoading = false;
+        if (data && data.running === false) {
+          stopRunLogPolling();
+          renderRunLogDrawer();
+          fetchRuns();
+        } else {
+          renderRunLogDrawer();
+        }
+      } catch (err) {
+        if (reqSeq !== runLogRequestSeq || openRunLogId !== targetId) return;
+        openRunLogError = "Failed to fetch run log: " + (err && err.message ? err.message : String(err));
+        openRunLogLoading = false;
+        renderRunLogDrawer();
+      }
+    }
+
+    function openRunLog(runId, runKey, runGroup) {
+      if (!runId) return;
+      if (openReportKey !== null) {
+        openReportKey = null;
+        lastReportReaderKey = null;
+        reportReaderError = "";
+        const readerEl = document.getElementById("report-reader");
+        if (readerEl) readerEl.innerHTML = "";
+      }
+      stopRunLogPolling();
+      runLogRequestSeq += 1;
+      const liveMatch = findRunningRunById(runId);
+      openRunLogId = runId;
+      openRunLogKey = runKey || (liveMatch && liveMatch.key) || runId;
+      openRunLogGroup = runGroup || (liveMatch ? runningGroupName(liveMatch) : "");
+      openRunLogMeta = liveMatch ? {
+        id: liveMatch.id,
+        title: liveMatch.title || liveMatch.id,
+        started_at: liveMatch.started_at,
+        turns: liveMatch.turns,
+        gate_running: Boolean(liveMatch.gate_running),
+        last_tool: liveMatch.last_tool || null,
+        activity: liveMatch.activity || "",
+      } : {
+        id: runId,
+        title: runId,
+        started_at: null,
+        turns: 0,
+        gate_running: false,
+        last_tool: null,
+        activity: "",
+      };
+      openRunLogSnapshot = null;
+      openRunLogError = "";
+      openRunLogLoading = true;
+      renderAll(true);
+      pollRunLogNow();
+      startRunLogPolling();
+    }
+
+    function closeRunLog(shouldRender) {
+      stopRunLogPolling();
+      runLogRequestSeq += 1;
+      if (openRunLogId === null) return;
+      openRunLogId = null;
+      openRunLogKey = null;
+      openRunLogGroup = null;
+      openRunLogMeta = null;
+      openRunLogSnapshot = null;
+      openRunLogError = "";
+      openRunLogLoading = false;
+      const drawerEl = document.getElementById("run-log-drawer");
+      if (drawerEl) drawerEl.innerHTML = "";
+      if (shouldRender !== false) {
+        renderAll(true);
+      }
+    }
+
+    function openRunInReview(runKey, groupName) {
+      const targetGroup = groupName || null;
+      if (focusedGroup !== null && targetGroup && focusedGroup !== targetGroup) {
+        focusedGroup = targetGroup;
+      } else if (focusedGroup !== null && !targetGroup) {
+        focusedGroup = null;
+      }
+      if (mode !== "review") {
+        switchMode("review", targetGroup);
+      } else {
+        renderAll(true);
+        if (targetGroup) scrollQueueToGroup(targetGroup);
+      }
+      if (typeof document !== "undefined" && runKey) {
+        const queueEl = document.getElementById("queue");
+        if (queueEl && typeof queueEl.querySelector === "function") {
+          const escapedKey = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(runKey) : runKey;
+          const cardTarget = queueEl.querySelector('[data-run-key="' + escapedKey + '"]') ||
+            queueEl.querySelector('[data-toggle-details="' + escapedKey + '"]');
+          if (cardTarget && typeof cardTarget.scrollIntoView === "function") {
+            cardTarget.scrollIntoView({ behavior: "smooth", block: "center" });
+          }
+        }
+      }
+    }
+
+    function renderRunLogDrawer() {
+      const drawerEl = document.getElementById("run-log-drawer");
+      if (!drawerEl) return;
+      if (openRunLogId === null) {
+        drawerEl.hidden = true;
+        drawerEl.innerHTML = "";
+        return;
+      }
+      drawerEl.hidden = false;
+      const prevPre = typeof drawerEl.querySelector === "function"
+        ? drawerEl.querySelector(".run-log-pre")
+        : null;
+      let shouldStickToBottom = true;
+      let prevScrollTop = 0;
+      if (prevPre && typeof prevPre.scrollHeight === "number" && typeof prevPre.clientHeight === "number") {
+        prevScrollTop = typeof prevPre.scrollTop === "number" ? prevPre.scrollTop : 0;
+        const distFromBottom = prevPre.scrollHeight - prevScrollTop - prevPre.clientHeight;
+        shouldStickToBottom = distFromBottom <= 32;
+      }
+
+      const liveMatch = findRunningRunById(openRunLogId);
+      const snap = openRunLogSnapshot;
+      const meta = openRunLogMeta || {};
+      const title = (liveMatch && liveMatch.title) || meta.title || openRunLogId;
+      const isFinished = Boolean(snap && snap.running === false);
+      const gateRunning = !isFinished && Boolean(
+        (snap && snap.gate_running) || (liveMatch && liveMatch.gate_running) || meta.gate_running
+      );
+      const turns = snap && typeof snap.turns === "number"
+        ? snap.turns
+        : (liveMatch && typeof liveMatch.turns === "number" ? liveMatch.turns : (typeof meta.turns === "number" ? meta.turns : 0));
+      const elapsedText = snap && typeof snap.elapsed_secs === "number"
+        ? formatElapsedSeconds(snap.elapsed_secs)
+        : formatElapsedSince((liveMatch && liveMatch.started_at) || meta.started_at);
+      const lastTool = (snap && snap.last_tool) || (liveMatch && liveMatch.last_tool) || meta.last_tool || "";
+      const activity = (snap && snap.activity) || (liveMatch && liveMatch.activity) || meta.activity || "";
+      const groupName = openRunLogGroup || (liveMatch ? runningGroupName(liveMatch) : "");
+
+      const pillClass = isFinished
+        ? "run-log-pill run-log-pill-finished"
+        : (gateRunning ? "run-log-pill run-log-pill-gate" : "run-log-pill run-log-pill-running");
+      const pillLabel = isFinished ? "Finished" : (gateRunning ? "Gate running" : "Running");
+      const pillState = isFinished ? "finished" : (gateRunning ? "gate" : "running");
+
+      const metaParts = [];
+      metaParts.push('<span>' + (turns === 1 ? "1 turn" : String(turns) + " turns") + '</span>');
+      if (elapsedText) metaParts.push('<span>' + escapeHtml(elapsedText) + '</span>');
+      if (lastTool) metaParts.push('<span data-run-log-last-tool="1">tool: ' + escapeHtml(lastTool) + '</span>');
+      if (activity && activity !== lastTool) metaParts.push('<span>' + escapeHtml(activity) + '</span>');
+
+      const filterBtnHtml = groupName
+        ? '<button type="button" class="btn btn-ghost" data-run-log-filter-group="' + escapeHtml(groupName) + '">Filter group in Review</button>'
+        : "";
+      const finishedBannerHtml = isFinished
+        ? '<div class="run-log-finished-banner" data-run-log-finished="1">' +
+            '<span>Finished — View in Review</span>' +
+            '<button type="button" class="btn btn-primary" data-run-log-view-review="1">View in Review</button>' +
+          '</div>'
+        : "";
+      const errHtml = openRunLogError
+        ? '<div class="card-error">' + escapeHtml(openRunLogError) + '</div>'
+        : "";
+
+      let preHtml;
+      if (openRunLogLoading && !snap) {
+        preHtml = '<pre id="run-log-pre" class="run-log-pre run-log-pre-empty">Loading run log...</pre>';
+      } else if (snap && typeof snap.tail === "string" && snap.tail.length > 0) {
+        preHtml = '<pre id="run-log-pre" class="run-log-pre">' + escapeHtml(snap.tail) + '</pre>';
+      } else {
+        const emptyMsg = isFinished ? "(no log output)" : "(waiting for log output...)";
+        preHtml = '<pre id="run-log-pre" class="run-log-pre run-log-pre-empty">' + emptyMsg + '</pre>';
+      }
+
+      drawerEl.innerHTML =
+        '<div class="run-log-head">' +
+          '<div class="run-log-title-row">' +
+            '<div class="run-log-ident">' +
+              '<span class="run-id">' + escapeHtml(openRunLogId) + '</span>' +
+              '<span class="run-log-title">' + escapeHtml(title) + '</span>' +
+            '</div>' +
+            '<span class="' + pillClass + '" data-run-log-status="' + pillState + '">' + pillLabel + '</span>' +
+          '</div>' +
+          '<div class="run-log-meta nums">' + metaParts.join('<span>·</span>') + '</div>' +
+          '<div class="run-log-actions">' +
+            filterBtnHtml +
+            '<button type="button" class="btn btn-ghost" data-run-log-close="1" aria-label="Close run log">Close</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="run-log-body">' +
+          finishedBannerHtml +
+          errHtml +
+          preHtml +
+        '</div>';
+
+      const nextPre = typeof drawerEl.querySelector === "function"
+        ? drawerEl.querySelector(".run-log-pre")
+        : null;
+      if (nextPre) {
+        if (shouldStickToBottom) {
+          nextPre.scrollTop = nextPre.scrollHeight;
+        } else {
+          nextPre.scrollTop = prevScrollTop;
+        }
+      }
     }
 
     function useReportInConversation(runKey) {
@@ -11281,11 +11987,9 @@
       }
     }
 
-    function formatElapsedSince(startedAt) {
-      if (typeof startedAt !== "string" || !startedAt) return "";
-      const startMs = Date.parse(startedAt);
-      if (!Number.isFinite(startMs)) return "";
-      const sec = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+    function formatElapsedSeconds(secRaw) {
+      if (typeof secRaw !== "number" || !Number.isFinite(secRaw) || secRaw < 0) return "";
+      const sec = Math.floor(secRaw);
       if (sec < 60) return sec + "s";
       const mins = Math.floor(sec / 60);
       const remSec = sec % 60;
@@ -11293,6 +11997,17 @@
       const hrs = Math.floor(mins / 60);
       const remMin = mins % 60;
       return hrs + "h" + (remMin > 0 ? " " + remMin + "m" : "");
+    }
+
+    function formatElapsedSince(startedAt) {
+      if (typeof startedAt === "number" && Number.isFinite(startedAt) && startedAt > 0) {
+        const startMs = startedAt > 1e12 ? startedAt : startedAt * 1000;
+        return formatElapsedSeconds(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+      }
+      if (typeof startedAt !== "string" || !startedAt) return "";
+      const startMs = Date.parse(startedAt);
+      if (!Number.isFinite(startMs)) return "";
+      return formatElapsedSeconds(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
     }
 
     function renderMap(state, force) {
@@ -11551,12 +12266,15 @@
 
     function renderMapChrome() {
       const readerOpen = openReportKey !== null;
+      const drawerOpen = openRunLogId !== null;
+      const overlayOpen = readerOpen || drawerOpen;
       const paneHead = document.querySelector(".map-pane-head");
       const tabsEl = document.getElementById("map-tabs");
       const controlsEl = document.querySelector(".map-controls");
       const metaBar = document.getElementById("map-meta-bar");
       const detailEl = document.getElementById("map-detail");
       const readerEl = document.getElementById("report-reader");
+      const drawerEl = document.getElementById("run-log-drawer");
 
       tabsEl.querySelectorAll("[data-map-tab]").forEach(btn => {
         const isActive = btn.dataset.mapTab === mapTab;
@@ -11564,12 +12282,13 @@
         btn.setAttribute("aria-selected", isActive ? "true" : "false");
       });
 
-      if (paneHead) paneHead.hidden = readerOpen;
-      tabsEl.hidden = readerOpen;
-      if (controlsEl) controlsEl.hidden = readerOpen;
+      if (paneHead) paneHead.hidden = overlayOpen;
+      tabsEl.hidden = overlayOpen;
+      if (controlsEl) controlsEl.hidden = overlayOpen;
       readerEl.hidden = !readerOpen;
+      if (drawerEl) drawerEl.hidden = !drawerOpen;
 
-      if (readerOpen) {
+      if (overlayOpen) {
         document.getElementById("map").hidden = true;
         const stripEl = document.getElementById("active-requests-strip");
         if (stripEl) stripEl.hidden = true;
@@ -11588,7 +12307,7 @@
       wideBtn.setAttribute("aria-pressed", mapWide ? "true" : "false");
       wideBtn.textContent = mapWide ? "Narrow" : "Wide";
       const ws = document.querySelector(".workspace");
-      if (ws) ws.classList.toggle("map-wide", readerOpen || mapWide);
+      if (ws) ws.classList.toggle("map-wide", overlayOpen || mapWide);
     }
 
     function renderMapMeta(mapData, overlay, force) {
@@ -11652,6 +12371,186 @@
       barEl.hidden = outsideEl.hidden && notesEl.hidden;
     }
 
+    function normalizeMapFilePath(p) {
+      if (typeof p !== "string") return "";
+      let s = p.trim();
+      while (s.startsWith("./")) s = s.slice(2);
+      if (s.startsWith("a/") || s.startsWith("b/")) s = s.slice(2);
+      return s;
+    }
+
+    function findRunsTouchingFile(filePath) {
+      const target = normalizeMapFilePath(filePath);
+      if (!target) return [];
+      const state = computeState();
+      const matches = [];
+      const seenKeys = new Set();
+      const inProgress = Array.isArray(state && state.inProgress) ? state.inProgress : [];
+      for (const r of inProgress) {
+        const files = Array.isArray(r.changed_files) ? r.changed_files : [];
+        if (files.some(f => normalizeMapFilePath(f) === target)) {
+          const key = r.key || r.id;
+          if (!seenKeys.has(key)) {
+            seenKeys.add(key);
+            matches.push({
+              run: r,
+              isRunning: true,
+              status: r.gate_running ? "gate running" : "running",
+              group: runningGroupName(r),
+            });
+          }
+        }
+      }
+      const waiting = Array.isArray(state && state.undecidedArrived) ? state.undecidedArrived : [];
+      for (const r of waiting) {
+        const files = Array.isArray(r.changed_files) ? r.changed_files : [];
+        if (files.some(f => normalizeMapFilePath(f) === target)) {
+          const key = r.key || r.id;
+          if (!seenKeys.has(key)) {
+            seenKeys.add(key);
+            matches.push({
+              run: r,
+              isRunning: false,
+              status: isHeld(r) ? "held" : "waiting",
+              group: runGroupName(r),
+            });
+          }
+        }
+      }
+      return matches;
+    }
+
+    function extractFileDiffFromUnifiedDiff(diffText, targetFile) {
+      if (typeof diffText !== "string" || !diffText.trim()) return "";
+      const normTarget = normalizeMapFilePath(targetFile);
+      if (!normTarget) return diffText;
+      const lines = diffText.split(/\r?\n/);
+      const sections = [];
+      let current = [];
+      for (const line of lines) {
+        if (line.startsWith("diff --git ")) {
+          if (current.length > 0) sections.push(current);
+          current = [line];
+        } else {
+          current.push(line);
+        }
+      }
+      if (current.length > 0) sections.push(current);
+
+      const matched = [];
+      for (const sec of sections) {
+        const head = sec[0] || "";
+        let secMatches = false;
+        if (head.startsWith("diff --git ")) {
+          const parts = head.slice("diff --git ".length).split(" ");
+          for (const part of parts) {
+            if (normalizeMapFilePath(part) === normTarget) {
+              secMatches = true;
+              break;
+            }
+          }
+        }
+        if (!secMatches) {
+          for (const l of sec.slice(0, 6)) {
+            if (l.startsWith("--- ") || l.startsWith("+++ ")) {
+              const p = l.slice(4).trim().split("\t")[0];
+              if (normalizeMapFilePath(p) === normTarget) {
+                secMatches = true;
+                break;
+              }
+            }
+          }
+        }
+        if (secMatches) {
+          matched.push(sec.join("\n"));
+        }
+      }
+      if (matched.length > 0) {
+        return matched.join("\n");
+      }
+      return diffText;
+    }
+
+    function renderUnifiedDiffLinesHtml(diffText) {
+      if (typeof diffText !== "string" || !diffText.length) {
+        return '<div class="map-detail-empty">(empty diff for this file)</div>';
+      }
+      const lines = diffText.split(/\r?\n/);
+      const html = lines.map(line => {
+        let cls = "map-diff-line";
+        if (line.startsWith("+++ ") || line.startsWith("--- ") || line.startsWith("diff --git ") || line.startsWith("index ")) {
+          cls += " map-diff-meta";
+        } else if (line.startsWith("@@")) {
+          cls += " map-diff-hunk";
+        } else if (line.startsWith("+")) {
+          cls += " map-diff-add";
+        } else if (line.startsWith("-")) {
+          cls += " map-diff-del";
+        }
+        return '<span class="' + cls + '">' + escapeHtml(line) + '</span>';
+      }).join("");
+      return '<pre class="map-diff-pre">' + html + '</pre>';
+    }
+
+    function renderMapDetailChangesHtml(filePath) {
+      const matches = findRunsTouchingFile(filePath);
+      if (matches.length === 0) return "";
+      const itemsHtml = matches.map(m => {
+        const r = m.run;
+        const runKey = r.key || r.id;
+        const diffToggleKey = runKey + "::" + normalizeMapFilePath(filePath);
+        const diffOpen = openMapDetailDiffs.has(diffToggleKey);
+        const diffstat = extractRunDiffstat(r);
+        let diffstatHtml = "";
+        if (diffstat) {
+          if (typeof diffstat.raw === "string") {
+            diffstatHtml = '<span class="run-meta-diffstat nums">' + escapeHtml(diffstat.raw) + '</span>';
+          } else {
+            diffstatHtml =
+              '<span class="run-meta-diffstat nums">' +
+                '<span class="diffstat-ins">+' + escapeHtml(String(diffstat.insertions)) + '</span> ' +
+                '<span class="diffstat-del">-' + escapeHtml(String(diffstat.deletions)) + '</span>' +
+              '</span>';
+          }
+        }
+        let inlineDiffHtml = "";
+        if (diffOpen) {
+          const diffState = runDiffs.get(runKey);
+          if (!diffState || diffState.loading) {
+            inlineDiffHtml = '<div class="map-change-diff"><div class="map-detail-empty">Loading diff...</div></div>';
+          } else if (diffState.error) {
+            inlineDiffHtml = '<div class="map-change-diff"><div class="card-error">' + escapeHtml(diffState.error) + '</div></div>';
+          } else if (typeof diffState.text === "string") {
+            const fileDiff = extractFileDiffFromUnifiedDiff(diffState.text, filePath);
+            inlineDiffHtml = '<div class="map-change-diff">' + renderUnifiedDiffLinesHtml(fileDiff) + '</div>';
+          }
+        }
+        const viewDiffBtnHtml = !m.isRunning
+          ? '<button type="button" class="btn btn-ghost" data-map-change-diff-run-key="' + escapeHtml(runKey) + '" data-map-change-diff-run-id="' + escapeHtml(r.id) + '" data-map-change-diff-file="' + escapeHtml(filePath) + '" aria-expanded="' + (diffOpen ? "true" : "false") + '">' + (diffOpen ? "Hide diff" : "View diff") + '</button>'
+          : '<button type="button" class="btn btn-ghost" data-map-change-open-log-id="' + escapeHtml(r.id) + '" data-map-change-open-log-key="' + escapeHtml(runKey) + '" data-map-change-open-log-group="' + escapeHtml(m.group) + '">View live log</button>';
+        const openReviewBtnHtml = '<button type="button" class="btn btn-ghost" data-map-change-open-review-key="' + escapeHtml(runKey) + '" data-map-change-open-review-group="' + escapeHtml(m.group) + '">Open in Review</button>';
+        return '<div class="map-change-item" data-map-change-run="' + escapeHtml(r.id) + '">' +
+          '<div class="map-change-head">' +
+            '<div class="map-change-ident">' +
+              '<span class="run-id">' + escapeHtml(r.id) + '</span>' +
+              '<span class="map-change-title">' + escapeHtml(r.title || r.id) + '</span>' +
+              '<span class="map-change-status' + (m.isRunning ? " is-running" : "") + '">' + escapeHtml(m.status) + '</span>' +
+              diffstatHtml +
+            '</div>' +
+            '<div class="map-change-actions">' +
+              viewDiffBtnHtml +
+              openReviewBtnHtml +
+            '</div>' +
+          '</div>' +
+          inlineDiffHtml +
+        '</div>';
+      }).join("");
+      return '<div class="map-detail-section map-detail-changes" data-map-changes-section="1">' +
+        '<div class="details-label">CHANGES (' + matches.length + ')</div>' +
+        itemsHtml +
+      '</div>';
+    }
+
     function renderMapDetail(mapData) {
       const detailEl = document.getElementById("map-detail");
       if (mapTab === "runs" || !mapData) {
@@ -11661,7 +12560,7 @@
       }
 
       if (mapTab === "system") {
-        const activeUnit = hoveredMapUnit || selectedMapUnit;
+        const activeUnit = selectedMapUnit;
         if (!activeUnit) {
           detailEl.hidden = true;
           detailEl.innerHTML = "";
@@ -11681,6 +12580,7 @@
           .map(e => e.from);
         const definedStructs = mapData.structures.filter(s => s.unit === activeUnit);
 
+        const changesHtml = renderMapDetailChangesHtml(unit.file);
         const depsHtml = dependsOn.length > 0
           ? '<ul class="map-detail-list">' + dependsOn.map(id => '<li>' + escapeHtml(id) + '</li>').join("") + '</ul>'
           : '<div class="map-detail-empty">None</div>';
@@ -11702,6 +12602,7 @@
             '</div>' +
             '<button type="button" class="btn btn-ghost" data-close-detail="1" aria-label="Close detail">×</button>' +
           '</div>' +
+          changesHtml +
           '<div class="map-detail-section"><div class="details-label">depends on (' + dependsOn.length + ')</div>' + depsHtml + '</div>' +
           '<div class="map-detail-section"><div class="details-label">depended on by (' + dependedBy.length + ')</div>' + revDepsHtml + '</div>' +
           '<div class="map-detail-section"><div class="details-label">structures (' + definedStructs.length + ')</div>' + structsHtml + '</div>';
@@ -11720,6 +12621,7 @@
           detailEl.innerHTML = "";
           return;
         }
+        const changesHtml = renderMapDetailChangesHtml(s.file);
         const fieldsHtml = s.fields.length > 0
           ? '<ul class="map-detail-list">' + s.fields.map(f =>
               '<li>' + escapeHtml(f.name) + (f.type ? ': <span class="map-detail-type">' + escapeHtml(f.type) + '</span>' : "") + '</li>'
@@ -11738,6 +12640,7 @@
             '</div>' +
             '<button type="button" class="btn btn-ghost" data-close-detail="1" aria-label="Close detail">×</button>' +
           '</div>' +
+          changesHtml +
           '<div class="map-detail-section"><div class="details-label">fields (' + s.fields.length + ')</div>' + fieldsHtml + '</div>' +
           '<div class="map-detail-section"><div class="details-label">referenced_by (' + s.referenced_by.length + ')</div>' + refsHtml + '</div>';
       }
@@ -11747,7 +12650,7 @@
       const entry = mapState;
       const mapData = entry && entry.status === "ok" ? entry.data : null;
       const sysEl = document.getElementById("map-system");
-      const activeUnit = hoveredMapUnit || selectedMapUnit;
+      const activeUnit = selectedMapUnit;
 
       const connectedNodes = new Set();
       if (activeUnit) {
@@ -11951,17 +12854,16 @@
       const mapData = entry.data;
       const overlay = computeOverlay(mapData, state);
       renderMapMeta(mapData, overlay, force);
+      renderMapDetail(mapData);
 
       const sig = [openMapGroup || "", focusedGroup || "", overlay.sig].join("||");
       if (!force && sig === lastSystemSig) {
-        renderMapDetail(mapData);
         return;
       }
       lastSystemSig = sig;
 
       if (mapData.groups.length === 0) {
         sysEl.innerHTML = '<div class="map-loading">No groups found.</div>';
-        renderMapDetail(mapData);
         return;
       }
 
@@ -12595,7 +13497,7 @@
       const el = document.getElementById("requests");
       const activeReqs = Array.isArray(liveRequests) ? liveRequests.filter(isActiveRequest) : [];
       const hasStripContent = activeReqs.length > 0 || Boolean(requestsError);
-      const readerOpen = openReportKey !== null;
+      const readerOpen = openReportKey !== null || openRunLogId !== null;
 
       if (stripEl) {
         stripEl.hidden = readerOpen || !hasStripContent;
@@ -12659,6 +13561,10 @@
       renderMapChrome();
       if (openReportKey !== null) {
         renderReportReader();
+        return;
+      }
+      if (openRunLogId !== null) {
+        renderRunLogDrawer();
         return;
       }
       renderRequestsPanel(force);
@@ -12751,7 +13657,6 @@
     function setMapTab(nextTab) {
       if (nextTab === mapTab) return;
       mapTab = nextTab;
-      hoveredMapUnit = null;
       if (mapTab === "system" || mapTab === "data") {
         ensureMapLoaded();
       }
@@ -13607,12 +14512,11 @@
       document.getElementById("map").addEventListener("click", (e) => {
         const runningItem = e.target.closest("[data-map-running-key]");
         if (runningItem) {
+          const runId = runningItem.dataset.mapRunId || runningItem.dataset.mapRunningKey || "";
+          const runKey = runningItem.dataset.mapRunningKey || runId;
           const group = runningItem.dataset.mapGroup || "";
-          focusedGroup = group || null;
-          if (mode !== "review") {
-            switchMode("review", null);
-          } else {
-            renderAll(true);
+          if (runId) {
+            openRunLog(runId, runKey, group);
           }
           return;
         }
@@ -13620,6 +14524,34 @@
         if (!box) return;
         setFocusGroup(box.dataset.mapGroup);
       });
+
+      const runLogDrawerEl = document.getElementById("run-log-drawer");
+      if (runLogDrawerEl) {
+        runLogDrawerEl.addEventListener("click", (e) => {
+          if (e.target.closest("[data-run-log-close]")) {
+            closeRunLog();
+            return;
+          }
+          const filterBtn = e.target.closest("[data-run-log-filter-group]");
+          if (filterBtn) {
+            const group = filterBtn.dataset.runLogFilterGroup || "";
+            focusedGroup = group || null;
+            if (mode !== "review") {
+              switchMode("review", group || null);
+            } else {
+              renderAll(true);
+              if (group) scrollQueueToGroup(group);
+            }
+            return;
+          }
+          if (e.target.closest("[data-run-log-view-review]")) {
+            const runKey = openRunLogKey;
+            const group = openRunLogGroup || "";
+            closeRunLog(false);
+            openRunInReview(runKey, group);
+          }
+        });
+      }
 
       document.getElementById("map-tabs").addEventListener("click", (e) => {
         const btn = e.target.closest("[data-map-tab]");
@@ -13653,14 +14585,55 @@
       });
 
       document.getElementById("map-detail").addEventListener("click", (e) => {
-        if (!e.target.closest("[data-close-detail]")) return;
-        if (mapTab === "system") {
-          selectedMapUnit = null;
-          hoveredMapUnit = null;
-          applySystemHighlight();
-        } else if (mapTab === "data") {
-          selectedMapStructure = null;
-          renderAll(true);
+        if (e.target.closest("[data-close-detail]")) {
+          if (mapTab === "system") {
+            selectedMapUnit = null;
+            applySystemHighlight();
+          } else if (mapTab === "data") {
+            selectedMapStructure = null;
+            renderAll(true);
+          }
+          return;
+        }
+        const diffBtn = e.target.closest("[data-map-change-diff-run-key]");
+        if (diffBtn) {
+          const runKey = diffBtn.dataset.mapChangeDiffRunKey || "";
+          const runId = diffBtn.dataset.mapChangeDiffRunId || runKey;
+          const filePath = diffBtn.dataset.mapChangeDiffFile || "";
+          const toggleKey = runKey + "::" + normalizeMapFilePath(filePath);
+          if (openMapDetailDiffs.has(toggleKey)) {
+            openMapDetailDiffs.delete(toggleKey);
+            if (mapState && mapState.status === "ok") {
+              renderMapDetail(mapState.data);
+            }
+          } else {
+            openMapDetailDiffs.add(toggleKey);
+            if (mapState && mapState.status === "ok") {
+              renderMapDetail(mapState.data);
+            }
+            const runObj = findRunByKey(runKey) || { key: runKey, id: runId };
+            loadRunDiff(runObj).catch(err => {
+              runDiffs.set(runKey, { error: "Failed to load diff: " + (err && err.message ? err.message : String(err)) });
+              if (mapState && mapState.status === "ok") {
+                renderMapDetail(mapState.data);
+              }
+            });
+          }
+          return;
+        }
+        const openReviewBtn = e.target.closest("[data-map-change-open-review-key]");
+        if (openReviewBtn) {
+          const runKey = openReviewBtn.dataset.mapChangeOpenReviewKey || "";
+          const group = openReviewBtn.dataset.mapChangeOpenReviewGroup || "";
+          openRunInReview(runKey, group);
+          return;
+        }
+        const openLogBtn = e.target.closest("[data-map-change-open-log-id]");
+        if (openLogBtn) {
+          const runId = openLogBtn.dataset.mapChangeOpenLogId || "";
+          const runKey = openLogBtn.dataset.mapChangeOpenLogKey || runId;
+          const group = openLogBtn.dataset.mapChangeOpenLogGroup || "";
+          openRunLog(runId, runKey, group);
         }
       });
 
@@ -13678,7 +14651,6 @@
           const gid = groupBtn.dataset.sysGroup;
           openMapGroup = openMapGroup === gid ? null : gid;
           selectedMapUnit = null;
-          hoveredMapUnit = null;
           const groupObj = mapState && mapState.status === "ok"
             ? mapState.data.groups.find(g => g.id === gid)
             : null;
@@ -13687,36 +14659,26 @@
           } else {
             renderAll(true);
           }
+          return;
         }
-      });
-
-      sysEl.addEventListener("mouseover", (e) => {
-        const unitBtn = e.target.closest("[data-unit-id]");
-        if (!unitBtn) return;
-        const uid = unitBtn.dataset.unitId;
-        if (hoveredMapUnit !== uid) {
-          hoveredMapUnit = uid;
-          applySystemHighlight();
-        }
-      });
-
-      sysEl.addEventListener("mouseout", (e) => {
-        const unitBtn = e.target.closest("[data-unit-id]");
-        if (!unitBtn) return;
-        const related = e.relatedTarget && e.relatedTarget.closest ? e.relatedTarget.closest("[data-unit-id]") : null;
-        if (related === unitBtn) return;
-        if (hoveredMapUnit !== null) {
-          hoveredMapUnit = null;
+        if (selectedMapUnit !== null) {
+          selectedMapUnit = null;
           applySystemHighlight();
         }
       });
 
       document.getElementById("map-data").addEventListener("click", (e) => {
         const row = e.target.closest("[data-struct-id]");
-        if (!row) return;
-        const sid = row.dataset.structId;
-        selectedMapStructure = selectedMapStructure === sid ? null : sid;
-        renderAll(true);
+        if (row) {
+          const sid = row.dataset.structId;
+          selectedMapStructure = selectedMapStructure === sid ? null : sid;
+          renderAll(true);
+          return;
+        }
+        if (!e.target.closest(".map-data-head") && selectedMapStructure !== null) {
+          selectedMapStructure = null;
+          renderAll(true);
+        }
       });
 
       let resizeRafPending = false;
@@ -13725,7 +14687,7 @@
         const runResize = () => {
           resizeRafPending = false;
           resizeComposer();
-          if (openReportKey !== null) return;
+          if (openReportKey !== null || openRunLogId !== null) return;
           if (mapTab === "system" && mapState && mapState.status === "ok") {
             drawSystemEdges(mapState.data);
           }
@@ -13787,9 +14749,26 @@
           }
           return;
         }
+        if (openRunLogId !== null && e.key === "Escape") {
+          e.preventDefault();
+          closeRunLog();
+          return;
+        }
         if (openReportKey !== null && e.key === "Escape") {
           e.preventDefault();
           closeReport();
+          return;
+        }
+        if (e.key === "Escape" && mapTab === "system" && selectedMapUnit !== null) {
+          e.preventDefault();
+          selectedMapUnit = null;
+          applySystemHighlight();
+          return;
+        }
+        if (e.key === "Escape" && mapTab === "data" && selectedMapStructure !== null) {
+          e.preventDefault();
+          selectedMapStructure = null;
+          renderAll(true);
         }
       });
 

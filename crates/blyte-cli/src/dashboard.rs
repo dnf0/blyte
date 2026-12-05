@@ -182,7 +182,7 @@ pub struct DashboardResponse {
     pub jobs: Vec<Job>,
 }
 
-fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
     let bytes = s.as_bytes();
     let Some(first_esc) = bytes.iter().position(|&b| b == 0x1b) else {
         return std::borrow::Cow::Borrowed(s);

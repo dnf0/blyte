@@ -829,6 +829,14 @@ fn context_json(surface: &Surface) -> serde_json::Value {
         "mcp_tool_count": mcp_tool_count,
         "model": ctx.model,
         "effort": ctx.effort,
+        "cached_tokens": ctx.cached_tokens,
+        "cache_hit_pct": ctx.cache_hit_pct,
+        "session_cache_hit_pct": ctx.session_cache_hit_pct,
+        "session_input_tokens": ctx.session_input_tokens,
+        "session_cached_tokens": ctx.session_cached_tokens,
+        "last_ttft_ms": ctx.last_ttft_ms,
+        "avg_ttft_ms": ctx.avg_ttft_ms,
+        "ttft_samples": ctx.ttft_samples,
     })
 }
 
@@ -1579,10 +1587,16 @@ fn handle_runs(surface: &Surface, now: u64) -> Response {
         Ok(v) => v,
         Err(e) => return json_error(500, e),
     };
-    let (live, errors) = match reconcile_runs(surface, now) {
+    let (mut live, errors) = match reconcile_runs(surface, now) {
         Ok(res) => res,
         Err(e) => return json_error(500, e),
     };
+    for run in &mut live.running {
+        run.activity = redact_surface_text(surface, &run.activity);
+        if let Some(tool) = run.last_tool.as_deref() {
+            run.last_tool = Some(redact_surface_text(surface, tool));
+        }
+    }
     for msg in errors {
         surface.session.record_error(&msg);
     }
@@ -1783,6 +1797,85 @@ fn handle_run_diff(surface: &Surface, id: &str) -> Response {
                 json_error(500, e)
             }
         }
+    }
+}
+
+fn handle_run_log(surface: &Surface, id: &str, req: &Request, now: u64) -> Response {
+    if !is_valid_run_id(id) {
+        return json_error(404, format!("unknown run: {id}"));
+    }
+    let is_repo = match surface.is_repository_cached() {
+        Ok(v) => v,
+        Err(e) => return json_error(500, e),
+    };
+    let tail_bytes = req
+        .query_value("tail_bytes")
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .unwrap_or(32_768)
+        .clamp(1_024, 131_072);
+    let tail_lines = req
+        .query_value("tail_lines")
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .unwrap_or(200)
+        .clamp(1, 1_000);
+
+    let (log_path, start_path, summary_path) = if !is_repo {
+        let records_dir = match crate::dispatch_in_place::records_dir_for(&surface.root) {
+            Ok(dir) => dir,
+            Err(e) => return json_error(500, e),
+        };
+        let log_path = records_dir.join(format!("{id}.log"));
+        let start_path = records_dir.join(format!("{id}.start.json"));
+        let summary_path = records_dir.join(format!("{id}.json"));
+        if !start_path.exists() && !summary_path.exists() && !log_path.exists() {
+            return json_error(404, format!("unknown run: {id}"));
+        }
+        if let Err(err) = crate::requests::run_owner_check_in(&records_dir, &surface.surface_id, id)
+        {
+            return request_action_error_response(err);
+        }
+        (log_path, start_path, summary_path)
+    } else {
+        let wt_dir = surface.root.join(".wt");
+        let log_path = wt_dir.join(format!("{id}.log"));
+        let start_path = wt_dir.join(format!("{id}.start.json"));
+        let summary_path = wt_dir.join(format!("{id}.json"));
+        if !start_path.exists() && !summary_path.exists() && !log_path.exists() {
+            return json_error(404, format!("unknown run: {id}"));
+        }
+        if let Err(err) = crate::requests::run_owner_check(surface, id) {
+            return request_action_error_response(err);
+        }
+        (log_path, start_path, summary_path)
+    };
+
+    match crate::live_runs::read_run_log_snapshot_with_redactor(
+        &log_path,
+        &start_path,
+        &summary_path,
+        now,
+        tail_bytes,
+        tail_lines,
+        |s| redact_surface_text(surface, s),
+    ) {
+        Ok(Some(snapshot)) => Response::json(
+            200,
+            &serde_json::json!({
+                "id": id,
+                "running": snapshot.running,
+                "started_at": snapshot.started_at,
+                "elapsed_secs": snapshot.elapsed_secs,
+                "turns": snapshot.turns,
+                "gate_running": snapshot.gate_running,
+                "last_tool": snapshot.last_tool,
+                "activity": snapshot.activity,
+                "log_bytes": snapshot.log_bytes,
+                "truncated": snapshot.truncated,
+                "tail": snapshot.tail,
+            }),
+        ),
+        Ok(None) => json_error(404, format!("unknown run: {id}")),
+        Err(e) => json_error(500, e),
     }
 }
 
@@ -2771,7 +2864,7 @@ fn distinct_dispatch_model(surface: &Surface, surface_model: &str) -> Option<Str
     }
 }
 
-fn redact_provider_health_text_parts(
+fn redact_surface_text_parts(
     mcp: &crate::mcp::McpManager,
     root: &Path,
     surface_token: &str,
@@ -2824,14 +2917,28 @@ fn redact_provider_health_text_parts(
     out
 }
 
-fn redact_provider_health_text(surface: &Surface, raw: &str) -> String {
-    redact_provider_health_text_parts(
+fn redact_surface_text(surface: &Surface, raw: &str) -> String {
+    redact_surface_text_parts(
         &surface.mcp,
         &surface.root,
         &surface.token,
         &surface.message_credential,
         raw,
     )
+}
+
+fn redact_provider_health_text_parts(
+    mcp: &crate::mcp::McpManager,
+    root: &Path,
+    surface_token: &str,
+    message_credential: &str,
+    raw: &str,
+) -> String {
+    redact_surface_text_parts(mcp, root, surface_token, message_credential, raw)
+}
+
+fn redact_provider_health_text(surface: &Surface, raw: &str) -> String {
+    redact_surface_text(surface, raw)
 }
 
 fn provider_health_entry_from_status(
@@ -3254,6 +3361,7 @@ enum ApiGetHandler {
     Requests,
     Map,
     RunDiff,
+    RunLog,
     Usage,
     ProviderHealth,
 }
@@ -3267,6 +3375,7 @@ const API_GET_ROUTES: &[(&str, ApiGetHandler)] = &[
     ("/api/requests", ApiGetHandler::Requests),
     ("/api/map", ApiGetHandler::Map),
     ("/api/runs/{id}/diff", ApiGetHandler::RunDiff),
+    ("/api/runs/{id}/log", ApiGetHandler::RunLog),
     ("/api/usage", ApiGetHandler::Usage),
     ("/api/health/provider", ApiGetHandler::ProviderHealth),
 ];
@@ -3438,6 +3547,7 @@ fn route_inner(
                 ApiGetHandler::Requests => handle_requests(surface),
                 ApiGetHandler::Map => handle_map(surface),
                 ApiGetHandler::RunDiff => handle_run_diff(surface, id.unwrap_or("")),
+                ApiGetHandler::RunLog => handle_run_log(surface, id.unwrap_or(""), req, now),
                 ApiGetHandler::Usage => handle_usage(req, now),
                 ApiGetHandler::ProviderHealth => handle_provider_health(surface, req, now),
             };

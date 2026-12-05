@@ -3069,3 +3069,127 @@ fn session_live_stream_broadcasts_redacted_deltas_clears_on_cancel_and_keeps_jso
     assert!(saw_cancel_end, "expected TurnEnd after cancellation");
     assert!(session.streaming_draft().unwrap().is_none());
 }
+
+#[test]
+fn turn_telemetry_accumulates_replays_after_restart_and_resets_on_context_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("entries.jsonl");
+
+    let (runner1, _) = ScriptedRunner::new(vec![
+        ScriptAction::Ok(vec![EntryBody::Turn {
+            n: 1,
+            text: "first".into(),
+            input_tokens: 42_000,
+            output_tokens: 100,
+            cost_usd: None,
+            cached_tokens: Some(36_000),
+            thinking_tokens: None,
+            first_event_ms: Some(500),
+            first_output_ms: Some(800),
+            total_ms: Some(1_500),
+            retries: None,
+            retry_wait_ms: None,
+        }]),
+        ScriptAction::Ok(vec![EntryBody::Turn {
+            n: 2,
+            text: "second".into(),
+            input_tokens: 10_000,
+            output_tokens: 100,
+            cost_usd: None,
+            cached_tokens: Some(12_000),
+            thinking_tokens: None,
+            first_event_ms: Some(1_200),
+            first_output_ms: None,
+            total_ms: Some(1_900),
+            retries: None,
+            retry_wait_ms: None,
+        }]),
+        ScriptAction::Ok(vec![EntryBody::Turn {
+            n: 1,
+            text: "post-reset".into(),
+            input_tokens: 20_000,
+            output_tokens: 50,
+            cost_usd: None,
+            cached_tokens: Some(10_000),
+            thinking_tokens: None,
+            first_event_ms: Some(600),
+            first_output_ms: Some(700),
+            total_ms: Some(1_100),
+            retries: None,
+            retry_wait_ms: None,
+        }]),
+    ]);
+
+    let session1 = Session::start_with_log("gemini-4-neon".into(), Some(log_path.clone()), |_| {
+        Box::new(runner1)
+    })
+    .unwrap();
+
+    let empty_ctx = session1.context_snapshot();
+    assert_eq!(empty_ctx.cached_tokens, None);
+    assert_eq!(empty_ctx.cache_hit_pct, None);
+    assert_eq!(empty_ctx.session_cache_hit_pct, None);
+    assert_eq!(empty_ctx.session_input_tokens, 0);
+    assert_eq!(empty_ctx.session_cached_tokens, 0);
+    assert_eq!(empty_ctx.last_ttft_ms, None);
+    assert_eq!(empty_ctx.avg_ttft_ms, None);
+    assert_eq!(empty_ctx.ttft_samples, 0);
+
+    session1.submit("one", Vec::new()).unwrap();
+    wait_for_entries(&session1, 3);
+    let snap1 = session1.context_snapshot();
+    assert_eq!(snap1.input_tokens, 42_000);
+    assert_eq!(snap1.cached_tokens, Some(36_000));
+    assert_eq!(snap1.cache_hit_pct, Some(86));
+    assert_eq!(snap1.session_cache_hit_pct, Some(86));
+    assert_eq!(snap1.session_input_tokens, 42_000);
+    assert_eq!(snap1.session_cached_tokens, 36_000);
+    assert_eq!(snap1.last_ttft_ms, Some(800));
+    assert_eq!(snap1.avg_ttft_ms, Some(800));
+    assert_eq!(snap1.ttft_samples, 1);
+
+    session1.submit("two", Vec::new()).unwrap();
+    wait_for_entries(&session1, 6);
+    let snap2 = session1.context_snapshot();
+    assert_eq!(snap2.input_tokens, 10_000);
+    assert_eq!(snap2.cached_tokens, Some(12_000));
+    assert_eq!(snap2.cache_hit_pct, Some(100));
+    assert_eq!(snap2.session_input_tokens, 52_000);
+    assert_eq!(snap2.session_cached_tokens, 48_000);
+    assert_eq!(snap2.session_cache_hit_pct, Some(92));
+    assert_eq!(snap2.last_ttft_ms, Some(1_200));
+    assert_eq!(snap2.avg_ttft_ms, Some(1_000));
+    assert_eq!(snap2.ttft_samples, 2);
+
+    session1.clear_context().unwrap();
+    let after_reset = session1.context_snapshot();
+    assert_eq!(after_reset.input_tokens, 0);
+    assert_eq!(after_reset.cached_tokens, None);
+    assert_eq!(after_reset.cache_hit_pct, None);
+    assert_eq!(after_reset.session_cache_hit_pct, None);
+    assert_eq!(after_reset.session_input_tokens, 0);
+    assert_eq!(after_reset.session_cached_tokens, 0);
+    assert_eq!(after_reset.last_ttft_ms, None);
+    assert_eq!(after_reset.avg_ttft_ms, None);
+    assert_eq!(after_reset.ttft_samples, 0);
+
+    session1.submit("three", Vec::new()).unwrap();
+    wait_for_entries(&session1, 10);
+    drop(session1);
+
+    let (runner2, _) = ScriptedRunner::new(Vec::new());
+    let session2 = Session::start_with_log("gemini-4-neon".into(), Some(log_path), |_| {
+        Box::new(runner2)
+    })
+    .unwrap();
+    let replayed = session2.context_snapshot();
+    assert_eq!(replayed.input_tokens, 20_000);
+    assert_eq!(replayed.cached_tokens, Some(10_000));
+    assert_eq!(replayed.cache_hit_pct, Some(50));
+    assert_eq!(replayed.session_input_tokens, 20_000);
+    assert_eq!(replayed.session_cached_tokens, 10_000);
+    assert_eq!(replayed.session_cache_hit_pct, Some(50));
+    assert_eq!(replayed.last_ttft_ms, Some(700));
+    assert_eq!(replayed.avg_ttft_ms, Some(700));
+    assert_eq!(replayed.ttft_samples, 1);
+}

@@ -1,9 +1,11 @@
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use crate::dashboard::{collect_jobs, repo_name, resolve_run_title, Sources};
+use crate::dashboard::{collect_jobs, repo_name, resolve_run_title, strip_ansi, Sources};
 use crate::replay::{classify_jobs, group_of, Run, Skipped};
+
+const LOG_WINDOW_PAD_BYTES: usize = 4096;
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct LiveRuns {
@@ -31,7 +33,24 @@ pub struct RunningRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_attempts: Option<u32>,
     pub gate_running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tool: Option<String>,
     pub activity: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct RunLogSnapshot {
+    pub running: bool,
+    pub started_at: Option<u64>,
+    pub elapsed_secs: Option<u64>,
+    pub turns: u64,
+    pub gate_running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tool: Option<String>,
+    pub activity: String,
+    pub log_bytes: u64,
+    pub truncated: bool,
+    pub tail: String,
 }
 
 pub fn collect(root: &Path, now: u64, days: u64) -> Result<LiveRuns, String> {
@@ -82,6 +101,7 @@ pub fn collect(root: &Path, now: u64, days: u64) -> Result<LiveRuns, String> {
                 .then(|| u32::try_from(job.gate_attempts).ok())
                 .flatten(),
             gate_running: job.gate_running,
+            last_tool: job.last_tool,
             activity: job.now,
         })
         .collect();
@@ -140,31 +160,313 @@ fn in_place_title(
     }
 }
 
-fn parse_running_log(path: &Path) -> Result<(u64, bool, String), String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((0, false, String::new())),
-        Err(e) => return Err(format!("log unreadable ({}): {e}", path.display())),
-    };
-    let mut turns: u64 = 0;
-    let mut gate_running = false;
-    let mut activity = String::new();
-    for line in text.lines() {
+struct LogProgress {
+    turns: u64,
+    gate_running: bool,
+    last_tool: Option<String>,
+    activity: String,
+}
+
+fn parse_log_progress(stripped: &str) -> LogProgress {
+    let mut max_turn: u64 = 0;
+    let mut legacy_turns: u64 = 0;
+    let mut last_tool: Option<String> = None;
+    let mut last_event_line: Option<String> = None;
+    let mut legacy_gate: Option<bool> = None;
+    let mut last_non_empty = String::new();
+
+    for line in stripped.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.starts_with("== turn ") || trimmed.starts_with("turn ") {
-            turns = turns.saturating_add(1);
+        last_non_empty = trimmed.chars().take(120).collect();
+
+        if let Some(pos) = trimmed.find("[Turn ") {
+            let rest = &trimmed[pos + "[Turn ".len()..];
+            if let Some(end) = rest.find(']') {
+                if let Ok(n) = rest[..end].trim().parse::<u64>() {
+                    if n > max_turn {
+                        max_turn = n;
+                    }
+                }
+            }
+        } else if trimmed.starts_with("== turn ") || trimmed.starts_with("turn ") {
+            legacy_turns = legacy_turns.saturating_add(1);
         }
-        if trimmed.starts_with("== gate") {
-            gate_running = true;
+
+        if let Some(pos) = trimmed.find("● ") {
+            let tool = trimmed[pos + "● ".len()..].trim();
+            if !tool.is_empty() {
+                last_tool = Some(tool.chars().take(200).collect());
+            }
+        }
+
+        if trimmed.contains("[Turn ")
+            || trimmed.contains("● ")
+            || trimmed.starts_with("⏳ Gate running")
+            || trimmed.starts_with("✓ Gate passed")
+            || trimmed.starts_with("✗ Gate failed")
+        {
+            last_event_line = Some(trimmed.to_string());
+            legacy_gate = None;
+        } else if trimmed.starts_with("== gate") {
+            legacy_gate = Some(true);
         } else if trimmed.starts_with("== ") {
-            gate_running = false;
+            legacy_gate = Some(false);
         }
-        activity = trimmed.chars().take(120).collect();
     }
-    Ok((turns, gate_running, activity))
+
+    let turns = if max_turn > 0 { max_turn } else { legacy_turns };
+    let gate_running = match legacy_gate {
+        Some(v) => v,
+        None => last_event_line
+            .as_deref()
+            .map(|l| l.starts_with("⏳ Gate running"))
+            .unwrap_or(false),
+    };
+    let activity = if gate_running {
+        last_event_line
+            .filter(|l| l.starts_with("⏳ Gate running"))
+            .unwrap_or_else(|| "Gate running".to_string())
+    } else if let Some(ref tool) = last_tool {
+        tool.clone()
+    } else {
+        last_non_empty
+    };
+
+    LogProgress {
+        turns,
+        gate_running,
+        last_tool,
+        activity,
+    }
+}
+
+fn slice_tail_lines(text: &str, max_lines: usize) -> (&str, bool) {
+    if max_lines == 0 {
+        return ("", !text.is_empty());
+    }
+    let trimmed_end = text.strip_suffix('\n').unwrap_or(text);
+    let mut seen = 0usize;
+    for (idx, b) in trimmed_end.bytes().enumerate().rev() {
+        if b == b'\n' {
+            seen += 1;
+            if seen == max_lines {
+                return (&text[idx + 1..], true);
+            }
+        }
+    }
+    (text, false)
+}
+
+fn slice_tail_bytes(text: &str, max_bytes: usize) -> (&str, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    if let Some(rel_nl) = text[start..].find('\n') {
+        if start + rel_nl + 1 < text.len() {
+            start = start + rel_nl + 1;
+        }
+    }
+    (&text[start..], true)
+}
+
+fn read_log_tail_window(
+    path: &Path,
+    tail_bytes: usize,
+) -> Result<Option<(u64, bool, String)>, String> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("log unreadable ({}): {e}", path.display())),
+    };
+    let log_bytes = file
+        .metadata()
+        .map_err(|e| format!("log metadata unreadable ({}): {e}", path.display()))?
+        .len();
+    let window = tail_bytes.saturating_add(LOG_WINDOW_PAD_BYTES) as u64;
+    let seek_pos = log_bytes.saturating_sub(window);
+    let truncated_by_seek = seek_pos > 0;
+    if seek_pos > 0 {
+        file.seek(SeekFrom::Start(seek_pos))
+            .map_err(|e| format!("log seek failed ({}): {e}", path.display()))?;
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)
+        .map_err(|e| format!("log unreadable ({}): {e}", path.display()))?;
+
+    let slice = if seek_pos > 0 {
+        if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            &buf[nl + 1..]
+        } else {
+            let mut idx = 0;
+            while idx < buf.len() && (buf[idx] & 0xC0) == 0x80 {
+                idx += 1;
+            }
+            &buf[idx..]
+        }
+    } else {
+        &buf[..]
+    };
+
+    let decoded = String::from_utf8_lossy(slice).into_owned();
+    Ok(Some((log_bytes, truncated_by_seek, decoded)))
+}
+
+pub fn read_run_log_snapshot(
+    log_path: &Path,
+    start_path: &Path,
+    summary_path: &Path,
+    now: u64,
+    tail_bytes: usize,
+    tail_lines: usize,
+) -> Result<Option<RunLogSnapshot>, String> {
+    read_run_log_snapshot_with_redactor(
+        log_path,
+        start_path,
+        summary_path,
+        now,
+        tail_bytes,
+        tail_lines,
+        |s| s.to_string(),
+    )
+}
+
+pub fn read_run_log_snapshot_with_redactor(
+    log_path: &Path,
+    start_path: &Path,
+    summary_path: &Path,
+    now: u64,
+    tail_bytes: usize,
+    tail_lines: usize,
+    redact: impl Fn(&str) -> String,
+) -> Result<Option<RunLogSnapshot>, String> {
+    let has_start = start_path.exists();
+    let has_summary = summary_path.exists();
+    let has_log = log_path.exists();
+    if !has_start && !has_summary && !has_log {
+        return Ok(None);
+    }
+
+    let start_res = if has_start {
+        Some(
+            std::fs::read_to_string(start_path)
+                .map_err(|e| format!("start file unreadable ({}): {e}", start_path.display()))
+                .and_then(|raw| {
+                    serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| {
+                        format!("start file unreadable ({}): {e}", start_path.display())
+                    })
+                }),
+        )
+    } else {
+        None
+    };
+    let start_val = start_res.as_ref().and_then(|r| r.as_ref().ok());
+    let summary_val = if has_summary {
+        std::fs::read_to_string(summary_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    } else {
+        None
+    };
+
+    let started_at = start_val
+        .and_then(|v| {
+            v.get("started_at")
+                .or_else(|| v.get("ts"))
+                .and_then(|t| t.as_u64())
+        })
+        .or_else(|| has_start.then(|| file_mtime(start_path)).flatten())
+        .or_else(|| has_log.then(|| file_mtime(log_path)).flatten());
+
+    let running = if has_summary {
+        false
+    } else {
+        match start_res {
+            Some(Ok(ref sv)) => crate::clean::run_process_alive(sv)
+                .map_err(|e| format!("start file unreadable ({}): {e}", start_path.display()))?,
+            Some(Err(ref e)) => return Err(e.clone()),
+            None => false,
+        }
+    };
+
+    let elapsed_secs = if let Some(ref sv) = summary_val {
+        parse_summary_seconds(sv)
+            .ok()
+            .or_else(|| started_at.map(|s| now.saturating_sub(s)))
+    } else {
+        started_at.map(|s| now.saturating_sub(s))
+    };
+
+    let Some((log_bytes, truncated_by_seek, raw_window)) =
+        read_log_tail_window(log_path, tail_bytes)?
+    else {
+        let turns = summary_val
+            .as_ref()
+            .and_then(|v| v.get("turns").and_then(|t| t.as_u64()))
+            .unwrap_or(0);
+        return Ok(Some(RunLogSnapshot {
+            running,
+            started_at,
+            elapsed_secs,
+            turns,
+            gate_running: false,
+            last_tool: None,
+            activity: String::new(),
+            log_bytes: 0,
+            truncated: false,
+            tail: String::new(),
+        }));
+    };
+
+    let stripped = strip_ansi(&raw_window);
+    let redacted = redact(stripped.as_ref());
+    let progress = parse_log_progress(&redacted);
+    let (line_sliced, cut_lines) = slice_tail_lines(&redacted, tail_lines);
+    let (byte_sliced, cut_bytes) = slice_tail_bytes(line_sliced, tail_bytes);
+    let turns = if progress.turns > 0 {
+        progress.turns
+    } else {
+        summary_val
+            .as_ref()
+            .and_then(|v| v.get("turns").and_then(|t| t.as_u64()))
+            .unwrap_or(0)
+    };
+
+    Ok(Some(RunLogSnapshot {
+        running,
+        started_at,
+        elapsed_secs,
+        turns,
+        gate_running: running && progress.gate_running,
+        last_tool: progress.last_tool,
+        activity: progress.activity,
+        log_bytes,
+        truncated: truncated_by_seek || cut_lines || cut_bytes,
+        tail: byte_sliced.to_string(),
+    }))
+}
+
+fn parse_running_log(path: &Path) -> Result<LogProgress, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(LogProgress {
+                turns: 0,
+                gate_running: false,
+                last_tool: None,
+                activity: String::new(),
+            });
+        }
+        Err(e) => return Err(format!("log unreadable ({}): {e}", path.display())),
+    };
+    let stripped = strip_ansi(&raw);
+    Ok(parse_log_progress(stripped.as_ref()))
 }
 
 fn parse_summary_seconds(val: &serde_json::Value) -> Result<u64, String> {
@@ -306,14 +608,13 @@ pub fn collect_in_place(
                 }
             };
             if is_alive {
-                let (turns, gate_running, activity) =
-                    match parse_running_log(&records_dir.join(format!("{id}.log"))) {
-                        Ok(parsed) => parsed,
-                        Err(reason) => {
-                            skipped.push(Skipped { key, reason });
-                            continue;
-                        }
-                    };
+                let progress = match parse_running_log(&records_dir.join(format!("{id}.log"))) {
+                    Ok(parsed) => parsed,
+                    Err(reason) => {
+                        skipped.push(Skipped { key, reason });
+                        continue;
+                    }
+                };
                 running.push(RunningRun {
                     key,
                     id,
@@ -324,11 +625,12 @@ pub fn collect_in_place(
                     plan_task,
                     request,
                     started_at,
-                    turns,
+                    turns: progress.turns,
                     model: None,
                     gate_attempts: None,
-                    gate_running,
-                    activity,
+                    gate_running: progress.gate_running,
+                    last_tool: progress.last_tool,
+                    activity: progress.activity,
                 });
             } else {
                 skipped.push(Skipped {
