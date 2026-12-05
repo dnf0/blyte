@@ -69,7 +69,7 @@ fn reference_documents_read_only_write_scope_and_sandbox_once() {
 #[test]
 fn default_process_preserves_key_operational_rules() {
     assert!(DEFAULT_PROCESS.contains("five file reads"));
-    assert!(DEFAULT_PROCESS.contains("one file"));
+    assert!(DEFAULT_PROCESS.contains("up to three files"));
     assert!(DEFAULT_PROCESS.contains("without pre-reading"));
     assert!(DEFAULT_PROCESS.contains("one run"));
     assert!(DEFAULT_PROCESS.contains("--base blyte/<request>"));

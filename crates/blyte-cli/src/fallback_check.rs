@@ -152,34 +152,23 @@ pub fn flags_for_review(
     }
 
     let mut confirmed = Vec::new();
-    let mut not_judged = Vec::new();
     for c in candidates {
-        match mr
+        if let Some(v) = mr
             .fallbacks
             .iter()
             .find(|v| v.file == c.file && v.line == c.line)
         {
-            Some(v) if v.verdict == "fallback" => {
+            if v.verdict == "fallback" {
                 confirmed.push(format!("{}:{}", c.file, c.line));
-            }
-            Some(v) if v.verdict == "not_fallback" => {}
-            _ => {
-                not_judged.push(format!("{}:{}", c.file, c.line));
             }
         }
     }
 
-    let mut out = Vec::new();
-    if !confirmed.is_empty() {
-        out.push(format_fallback_list("fallbacks added", &confirmed));
+    if confirmed.is_empty() {
+        Vec::new()
+    } else {
+        vec![format_fallback_list("fallbacks added", &confirmed)]
     }
-    if !not_judged.is_empty() {
-        out.push(format_fallback_list(
-            "fallback candidates not judged",
-            &not_judged,
-        ));
-    }
-    out
 }
 
 /// Annotate each fallback candidate with its verdict and reason when judged by a succeeded review.
@@ -582,7 +571,58 @@ fn matches_shell_param_default(content: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model_review::ModelReviewResult;
+    use crate::model_review::{FallbackVerdict, ModelReviewResult};
+
+    #[test]
+    fn flags_for_review_ignores_unjudged_candidates_when_ok_review_confirms_none() {
+        let candidates = vec![
+            Finding {
+                file: "src/lib.rs".to_string(),
+                line: 10,
+                pattern: "unwrap_or",
+                text: "url.split('#').next().unwrap_or(url)".to_string(),
+            },
+            Finding {
+                file: "assets/app.js".to_string(),
+                line: 22,
+                pattern: "or-literal",
+                text: "const state = status || \"idle\";".to_string(),
+            },
+        ];
+
+        let clean = ModelReviewResult::ok("test-model".to_string(), Some(0.01), Vec::new());
+        assert!(flags_for_review(&candidates, Some(&clean)).is_empty());
+
+        let partial = ModelReviewResult::ok("test-model".to_string(), Some(0.01), Vec::new())
+            .with_fallbacks(vec![FallbackVerdict {
+                file: "src/lib.rs".to_string(),
+                line: 10,
+                verdict: "fallback".to_string(),
+                reason: "masks missing fragment".to_string(),
+            }]);
+        assert_eq!(
+            flags_for_review(&candidates, Some(&partial)),
+            vec!["fallbacks added: 1 (src/lib.rs:10)".to_string()]
+        );
+
+        assert_eq!(
+            flags_for_review(&candidates, None),
+            vec!["possible fallbacks added: 2 (not judged: no review)".to_string()]
+        );
+
+        let errored = ModelReviewResult {
+            status: "error".to_string(),
+            model: Some("test-model".to_string()),
+            cost_usd: None,
+            concerns: Vec::new(),
+            fallbacks: Vec::new(),
+            error: Some("backend timeout".to_string()),
+        };
+        assert_eq!(
+            flags_for_review(&candidates, Some(&errored)),
+            vec!["possible fallbacks added: 2 (not judged: backend timeout)".to_string()]
+        );
+    }
 
     #[test]
     fn flags_for_review_rejects_malformed_result_without_unknown_error_placeholder() {

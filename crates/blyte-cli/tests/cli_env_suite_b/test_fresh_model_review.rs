@@ -1065,10 +1065,7 @@ fn fallback_flags_reflect_review_verdicts_and_errors() {
         &std::fs::read_to_string(repo.join(".wt/FB_CONFIRMED.checks.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        checks3["flags"],
-        serde_json::json!(["fallback candidates not judged: 1 (src/app.rs:1)"])
-    );
+    assert!(checks3["flags"].as_array().unwrap().is_empty(), "{checks3}");
 
     let _ = std::fs::remove_file(repo.join(".wt/FB_CONFIRMED.checks.json"));
     let _ = std::fs::remove_file(repo.join(".wt/FB_CONFIRMED.model-review.json"));
