@@ -1,3 +1,9 @@
+## v0.118.0 (2026-12-06)
+
+### Feat
+
+- **publish**: combine ready requests on demand before publishing (#631)
+
 ## v0.117.0 (2026-12-06)
 
 ### Feat
