@@ -243,6 +243,16 @@
         hint: healthHint,
         run: () => checkProviderHealth(true, { notifyHealthy: true })
       });
+      items.push({
+        id: "action-welcome-tour",
+        group: "Session Actions",
+        title: "Welcome to blyte tour",
+        shortcut: "",
+        keywords: "welcome tour guide walkthrough onboarding help ui",
+        disabled: false,
+        hint: "",
+        run: () => startWelcomeTour(0)
+      });
 
       for (const s of cachedRunningSurfaces) {
         if (!isPlainObject(s) || s.current) continue;
@@ -475,6 +485,11 @@
         closeCommandPalette(true);
         return true;
       }
+      if (welcomeTourOpen) {
+        preventEventDefault(e);
+        closeWelcomeTour(true);
+        return true;
+      }
       if (chatSearchOpen) {
         preventEventDefault(e);
         closeChatSearch(true);
@@ -596,6 +611,27 @@
           return;
         }
         return;
+      }
+
+      if (welcomeTourOpen && !e.altKey && !e.ctrlKey && !e.metaKey) {
+        if (key === "ArrowRight") {
+          preventEventDefault(e);
+          stepWelcomeTour(1, false);
+          return;
+        }
+        if (key === "ArrowLeft") {
+          preventEventDefault(e);
+          stepWelcomeTour(-1, false);
+          return;
+        }
+        if (key === "Enter" && !isTextInputTarget(e.target)) {
+          const targetId = e.target && typeof e.target.id === "string" ? e.target.id : "";
+          if (targetId !== "tour-prev" && targetId !== "tour-close") {
+            preventEventDefault(e);
+            stepWelcomeTour(1, true);
+            return;
+          }
+        }
       }
 
       if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !isTextInputTarget(e.target)) {

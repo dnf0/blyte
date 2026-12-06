@@ -65,6 +65,20 @@ Common flags: `--open-in browser`, `--no-open`, `--port N`, `--name NAME`, `--re
 
 Enabled by default before your first prompt: **`AGENTS.md` rules** (`~/.config/blyte/AGENTS.md` + `<repo>/AGENTS.md`, live-reloaded between turns), **SSRF-safe `web_fetch`/`web_search`**, and **native MCP** (stdio/HTTP, OAuth 2.1 PKCE, one-click Notion/Slack presets in **Integrations**).
 
+### Surface UI tour
+
+New users see a non-blocking welcome prompt on first visit; replay the interactive 7-step spotlight tour anytime via `?` in the top bar or `Cmd+K` (`Ctrl+K`) → **Welcome to blyte tour**.
+
+| Step | Component | What it does | Why it exists |
+|---|---|---|---|
+| 1 | **Composer & shell mode** | Chat with the model, attach files/screenshots, run `! <cmd>` (or `!! <cmd>` quietly), `Ctrl+Enter` to interrupt & send, `Escape` to stop active work | Keeps conversation, shell verification, and fast interrupts in one input |
+| 2 | **Context window, Model & Effort** | Click the context ring for tokens, cache hit %, TTFT, or `Reset context` while keeping scrollback; switch model & effort mid-session | Makes prompt health visible while trading speed vs. reasoning depth per turn |
+| 3 | **Design, Review & Activity** | Track delegated runs across `Runs`/`System`/`Data`, inspect Review diffstats with one-click Accept/Redo, and tail live logs | Runs execute in isolated sandboxed worktrees behind sealed gates with actionable reviews on top |
+| 4 | **Surface Switcher** | Run multiple repos side by side, jump to any surface waiting on you, and reload stale surfaces in one click | Coordinates multiple repositories without missing approvals or running outdated binaries |
+| 5 | **Integrations** | Connect MCP tools (Notion, Slack, custom) and configure Web Access | Keeps external tools isolated to the surface conversation, never exposed to offline worktree runs |
+| 6 | **YOLO & safety boundaries** | Opt-in auto-approval for direct user turns (commands, writes, MCP, publish, land) | Removes approval friction in trusted sessions while keeping sealed gates, landing checks, OS sandboxes, and `tell` isolation enforced |
+| 7 | **Keyboard shortcuts** | `Cmd+K` / `Ctrl+K` Command Palette, `Cmd+Shift+F` chat search, `Alt+1..4` view switching | Keeps navigation, history search, and session actions under your fingertips |
+
 ## 5. Prompt, review, and land
 
 1. **Ask in `Design`** — small edits (≤3 files) run as scoped direct edits; larger work dispatches to isolated `.wt/<id>` worktrees behind the sealed gate. Prefix `! <cmd>` to run a host shell command and wake the model, or `!! <cmd>` to run quietly without waking it.

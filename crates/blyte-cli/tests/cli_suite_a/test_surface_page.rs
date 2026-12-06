@@ -17038,3 +17038,309 @@ const assert = require("node:assert");
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn welcome_tour_first_visit_banner_navigation_cmd_k_and_escape_without_cancel() {
+    let html = load_surface_html();
+    for needle in [
+        "id=\"tour-btn\"",
+        "aria-label=\"Welcome tour\"",
+        "title=\"Welcome to blyte tour\"",
+        "id=\"welcome-tour-banner\"",
+        "id=\"welcome-tour-start\"",
+        "id=\"welcome-tour-dismiss\"",
+        "id=\"tour-popover\"",
+        "role=\"dialog\"",
+        "aria-modal=\"false\"",
+        "id=\"tour-step-counter\"",
+        "id=\"tour-title\"",
+        "id=\"tour-what\"",
+        "id=\"tour-why\"",
+        "id=\"tour-prev\"",
+        "id=\"tour-next\"",
+        "id=\"tour-close\"",
+    ] {
+        assert!(
+            html.contains(needle),
+            "surface HTML must contain {needle} for welcome tour"
+        );
+    }
+
+    let harness = r##"
+const assert = require("node:assert");
+
+function makeEl(id, tag = "DIV") {
+  const listeners = {};
+  const classes = new Set();
+  const attrs = {};
+  const rectById = {
+    "conversation-form": { left: 20, top: 680, width: 600, height: 80, right: 620, bottom: 760 },
+    "context-ring-wrap": { left: 700, top: 12, width: 32, height: 28, right: 732, bottom: 40 },
+    "map-tabs": { left: 760, top: 70, width: 240, height: 32, right: 1000, bottom: 102 },
+    "surface-switcher-wrap": { left: 120, top: 12, width: 180, height: 28, right: 300, bottom: 40 },
+    "integrations-btn": { left: 960, top: 12, width: 110, height: 28, right: 1070, bottom: 40 },
+    "yolo-toggle": { left: 1080, top: 12, width: 64, height: 28, right: 1144, bottom: 40 },
+    "bar": { left: 0, top: 0, width: 1280, height: 52, right: 1280, bottom: 52 },
+    "tour-popover": { left: 0, top: 0, width: 340, height: 210, right: 340, bottom: 210 },
+  };
+  const el = {
+    id,
+    tagName: tag,
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    hidden:
+      id === "palette-backdrop" ||
+      id === "command-palette" ||
+      id === "welcome-tour-banner" ||
+      id === "tour-popover" ||
+      id === "context-popover" ||
+      id === "surface-switcher-menu" ||
+      id === "integrations-backdrop" ||
+      id === "run-log-drawer" ||
+      id === "report-reader" ||
+      id === "map-detail" ||
+      id === "status-toast" ||
+      id === "provider-health-banner",
+    disabled: false,
+    dataset: {},
+    style: {},
+    focusCount: 0,
+    scrollIntoViewCount: 0,
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      toggle(c, on) {
+        if (on === undefined) {
+          if (classes.has(c)) classes.delete(c);
+          else classes.add(c);
+        } else if (on) classes.add(c);
+        else classes.delete(c);
+      },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : ""; },
+    removeAttribute(k) { delete attrs[k]; },
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    dispatch(type, evt) {
+      const e = Object.assign({ target: el, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } }, evt || {});
+      for (const fn of listeners[type] || []) fn(e);
+      return e;
+    },
+    querySelector(sel) {
+      if (!el._children) el._children = {};
+      if (!el._children[sel]) el._children[sel] = makeEl(id + "::" + sel);
+      return el._children[sel];
+    },
+    querySelectorAll() { return []; },
+    focus() { el.focusCount += 1; global.document.activeElement = el; },
+    select() {},
+    closest() { return null; },
+    contains() { return false; },
+    appendChild() {},
+    replaceChildren() {},
+    scrollIntoView() { el.scrollIntoViewCount += 1; },
+    getBoundingClientRect() {
+      return rectById[id] || { left: 10, top: 10, width: 100, height: 32, right: 110, bottom: 42 };
+    },
+  };
+  return el;
+}
+
+const elements = {};
+function getEl(id, tag) {
+  if (!elements[id]) {
+    elements[id] = makeEl(id, tag || (id === "composer-input" ? "TEXTAREA" : id === "palette-input" ? "INPUT" : "DIV"));
+  }
+  return elements[id];
+}
+
+const docListeners = {};
+global.document = {
+  title: "",
+  visibilityState: "visible",
+  body: makeEl("body", "BODY"),
+  activeElement: null,
+  documentElement: { style: { setProperty() {} } },
+  getElementById(id) { return getEl(id); },
+  createElement(tag) { return makeEl("", tag); },
+  querySelector(sel) {
+    if (typeof sel === "string" && sel.startsWith("#")) return getEl(sel.slice(1));
+    return null;
+  },
+  querySelectorAll() { return []; },
+  addEventListener(type, fn) { (docListeners[type] = docListeners[type] || []).push(fn); },
+  dispatch(type, evt) {
+    const e = Object.assign({ defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } }, evt || {});
+    for (const fn of docListeners[type] || []) fn(e);
+    return e;
+  },
+};
+
+global.window = {
+  innerWidth: 1280,
+  innerHeight: 800,
+  location: { search: "", hash: "", pathname: "/", origin: "http://127.0.0.1:8080", href: "http://127.0.0.1:8080/", assign() {}, reload() {} },
+  history: { replaceState() {} },
+  addEventListener() {},
+  removeEventListener() {},
+  requestAnimationFrame(fn) { fn(); return 1; },
+  cancelAnimationFrame() {},
+  setTimeout,
+  clearTimeout,
+  matchMedia() { return { matches: false, addEventListener() {} }; },
+};
+global.navigator = { platform: "MacIntel", userAgent: "Mac" };
+global.CSS = { escape(s) { return String(s); } };
+global.ResizeObserver = class { observe() {} disconnect() {} };
+
+const storage = new Map();
+let throwStorage = false;
+global.localStorage = {
+  getItem(k) {
+    if (throwStorage) throw new Error("SecurityError");
+    return storage.has(k) ? storage.get(k) : null;
+  },
+  setItem(k, v) {
+    if (throwStorage) throw new Error("SecurityError");
+    storage.set(k, String(v));
+  },
+  removeItem(k) {
+    if (throwStorage) throw new Error("SecurityError");
+    storage.delete(k);
+  },
+};
+
+const cancelCalls = [];
+global.fetch = async (url) => {
+  if (String(url) === "/api/session/cancel") {
+    cancelCalls.push(String(url));
+  }
+  return { ok: true, status: 200, async json() { return {}; }, async text() { return "{}"; } };
+};
+
+(async () => {
+  surfaceToken = "tok-tour-1";
+  pollingStopped = false;
+  sessionState = { name: "alpha", branch: "main", model: "claude", busy: false, repository: true };
+
+  bindEvents();
+
+  assert.strictEqual(getEl("welcome-tour-banner").hidden, false, "first visit must show non-blocking welcome banner");
+  assert.strictEqual(getEl("tour-popover").hidden, true, "first visit must never auto-open blocking tour dialog");
+
+  getEl("welcome-tour-dismiss").dispatch("click");
+  assert.strictEqual(storage.get("blyte.welcomeTourSeen"), "1", "Dismiss must persist blyte.welcomeTourSeen = 1");
+  assert.strictEqual(getEl("welcome-tour-banner").hidden, true, "Dismiss must hide welcome banner");
+  renderWelcomeTourBanner();
+  assert.strictEqual(getEl("welcome-tour-banner").hidden, true, "banner must remain permanently hidden once seen");
+
+  storage.delete("blyte.welcomeTourSeen");
+  renderWelcomeTourBanner();
+  assert.strictEqual(getEl("welcome-tour-banner").hidden, false);
+  getEl("welcome-tour-start").dispatch("click");
+  assert.strictEqual(storage.get("blyte.welcomeTourSeen"), "1", "Start tour must persist blyte.welcomeTourSeen = 1");
+  assert.strictEqual(getEl("welcome-tour-banner").hidden, true);
+  assert.strictEqual(welcomeTourOpen, true);
+  assert.strictEqual(getEl("tour-popover").hidden, false);
+  assert.strictEqual(getEl("tour-step-counter").textContent, "1 / 7");
+  assert.strictEqual(getEl("tour-prev").disabled, true);
+  assert.strictEqual(getEl("tour-next").textContent, "Next");
+  assert.strictEqual(getEl("conversation-form").classList.contains("tour-highlight"), true);
+
+  const expectedTargets = [
+    "conversation-form",
+    "context-ring-wrap",
+    "map-tabs",
+    "surface-switcher-wrap",
+    "integrations-btn",
+    "yolo-toggle",
+    "bar",
+  ];
+  for (let i = 1; i < expectedTargets.length; i++) {
+    getEl("tour-next").dispatch("click");
+    assert.strictEqual(getEl("tour-step-counter").textContent, (i + 1) + " / 7");
+    assert.ok(getEl("tour-title").textContent.length > 0);
+    assert.ok(getEl("tour-what").textContent.length > 0);
+    assert.ok(getEl("tour-why").textContent.length > 0);
+    assert.strictEqual(getEl(expectedTargets[i - 1]).classList.contains("tour-highlight"), false, "previous target highlight must clear");
+    assert.strictEqual(getEl(expectedTargets[i]).classList.contains("tour-highlight"), true, "step " + (i + 1) + " target must highlight");
+    const popLeft = parseInt(getEl("tour-popover").style.left, 10);
+    const popTop = parseInt(getEl("tour-popover").style.top, 10);
+    assert.ok(popLeft >= 12 && popLeft + 340 <= 1280 - 12, "popover left must stay within viewport: " + popLeft);
+    assert.ok(popTop >= 12 && popTop + 210 <= 800 - 12, "popover top must stay within viewport: " + popTop);
+  }
+  assert.strictEqual(getEl("tour-next").textContent, "Done");
+  assert.strictEqual(getEl("tour-prev").disabled, false);
+
+  getEl("tour-prev").dispatch("click");
+  assert.strictEqual(getEl("tour-step-counter").textContent, "6 / 7");
+  assert.strictEqual(getEl("yolo-toggle").classList.contains("tour-highlight"), true);
+  assert.strictEqual(getEl("bar").classList.contains("tour-highlight"), false);
+
+  global.document.dispatch("keydown", { key: "ArrowLeft" });
+  assert.strictEqual(getEl("tour-step-counter").textContent, "5 / 7");
+  assert.strictEqual(getEl("integrations-btn").classList.contains("tour-highlight"), true);
+
+  getEl("yolo-toggle").hidden = true;
+  global.document.dispatch("keydown", { key: "ArrowRight" });
+  assert.strictEqual(getEl("tour-step-counter").textContent, "6 / 7");
+  assert.strictEqual(getEl("yolo-toggle").classList.contains("tour-highlight"), false, "hidden target must not be highlighted");
+  assert.strictEqual(getEl("tour-popover").classList.contains("tour-popover-centered"), true, "hidden target must fall back to centered popover");
+  getEl("yolo-toggle").hidden = false;
+
+  global.document.dispatch("keydown", { key: "ArrowRight" });
+  assert.strictEqual(getEl("tour-step-counter").textContent, "7 / 7");
+  assert.strictEqual(getEl("tour-next").textContent, "Done");
+
+  getEl("tour-next").dispatch("click");
+  assert.strictEqual(welcomeTourOpen, false, "Done button must close tour");
+  assert.strictEqual(getEl("tour-popover").hidden, true);
+  assert.strictEqual(getEl("bar").classList.contains("tour-highlight"), false);
+
+  getEl("tour-btn").dispatch("click");
+  assert.strictEqual(welcomeTourOpen, true, "clicking #tour-btn must open tour at step 1");
+  assert.strictEqual(getEl("tour-step-counter").textContent, "1 / 7");
+  assert.strictEqual(getEl("tour-btn").getAttribute("aria-expanded"), "true");
+  getEl("tour-close").dispatch("click");
+  assert.strictEqual(welcomeTourOpen, false);
+  assert.strictEqual(getEl("tour-btn").getAttribute("aria-expanded"), "false");
+
+  const tourPaletteItem = buildCommandPaletteItems().find(i => i.title === "Welcome to blyte tour");
+  assert.ok(tourPaletteItem, "Cmd+K palette must contain Welcome to blyte tour");
+  openCommandPalette();
+  const inputEl = getEl("palette-input");
+  inputEl.value = "welcome to blyte tour";
+  inputEl.dispatch("input");
+  assert.strictEqual(commandPaletteItems.length, 1);
+  assert.strictEqual(commandPaletteItems[0].id, "action-welcome-tour");
+  global.document.dispatch("keydown", { key: "Enter" });
+  assert.strictEqual(commandPaletteOpen, false);
+  assert.strictEqual(welcomeTourOpen, true, "Cmd+K Welcome to blyte tour must launch tour");
+  assert.strictEqual(getEl("tour-step-counter").textContent, "1 / 7");
+
+  sessionBusy = true;
+  sessionState = { busy: true };
+  const escEvt = global.document.dispatch("keydown", { key: "Escape" });
+  assert.strictEqual(escEvt.defaultPrevented, true, "Escape while tour is open must be handled");
+  assert.strictEqual(welcomeTourOpen, false, "Escape must close tour cleanly");
+  assert.strictEqual(getEl("tour-popover").hidden, true);
+  assert.strictEqual(getEl("conversation-form").classList.contains("tour-highlight"), false);
+  assert.strictEqual(cancelCalls.length, 0, "Escape closing tour must not call /api/session/cancel");
+
+  throwStorage = true;
+  welcomeTourSeenMemory = false;
+  renderWelcomeTourBanner();
+  assert.strictEqual(getEl("welcome-tour-banner").hidden, false, "restricted localStorage must not throw");
+  getEl("welcome-tour-dismiss").dispatch("click");
+  assert.strictEqual(getEl("welcome-tour-banner").hidden, true);
+
+  stopAllPolling();
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
