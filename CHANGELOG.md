@@ -1,3 +1,9 @@
+## v0.117.0 (2026-12-06)
+
+### Feat
+
+- **cli**: explain publish waiting state, hint comments modes, and auto-detect land_check in init (#626)
+
 ## v0.116.0 (2026-12-06)
 
 ### Feat
