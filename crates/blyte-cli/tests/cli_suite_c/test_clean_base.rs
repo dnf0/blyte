@@ -445,6 +445,8 @@ fn test_dispatch_records_base_in_start_file() {
             "off",
         ])
         .current_dir(root)
+        .env("XDG_CONFIG_HOME", root.join(".xdg-config"))
+        .env_remove("BLYTE_CONFIG")
         .env("BLYTE_STATE_DIR", root.join(".state"))
         .env("BLYTE_NO_UPDATE_CHECK", "1")
         .env_remove("GEMINI_API_KEY")

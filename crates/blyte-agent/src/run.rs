@@ -56,11 +56,17 @@ pub enum Outcome {
 
 #[derive(Debug, Clone)]
 pub struct Budget {
+    /// Maximum turns before stopping with `BudgetExhausted`. [`Budget::UNLIMITED_TURNS`] disables the turn cap.
     pub max_turns: u32,
     pub max_gate_attempts: u32,
     /// Wall-clock limit, checked before each turn. The harness stops itself and reports, rather
     /// than being killed from outside with its telemetry lost (FINDINGS 13.5).
     pub max_duration: Option<Duration>,
+}
+
+impl Budget {
+    /// Sentinel value for [`Budget::max_turns`] indicating no turn cap.
+    pub const UNLIMITED_TURNS: u32 = u32::MAX;
 }
 
 impl Default for Budget {
@@ -1301,6 +1307,8 @@ impl<'a> Runner<'a> {
             }
         }
 
+        let max_turns =
+            (self.budget.max_turns != Budget::UNLIMITED_TURNS).then_some(self.budget.max_turns);
         for turn in 1..=self.budget.max_turns {
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
                 return (Outcome::Finished, report);
@@ -1341,23 +1349,27 @@ impl<'a> Runner<'a> {
             let turn_start = history.len();
 
             if !wrap_up_sent {
-                if self.budget.max_turns >= 20 && turn == self.budget.max_turns - 9 {
-                    wrap_up_sent = true;
-                    history.push(Message::User(format!(
-                        "You have 10 turns left of {}. Wrap up now: make sure your work is saved before you run out: committed, or written to the file the task asks for. Then stop calling tools.",
-                        self.budget.max_turns
-                    )));
-                } else if let (Some(max_duration), Some(deadline)) =
-                    (self.budget.max_duration, deadline)
-                {
-                    let time_left = deadline.saturating_duration_since(now());
-                    if time_left.as_secs_f64() < max_duration.as_secs_f64() * 0.1 {
+                if let Some(limit) = max_turns {
+                    if limit >= 20 && turn == limit - 9 {
                         wrap_up_sent = true;
-                        let m = ((time_left.as_secs_f64() / 60.0).ceil() as u64).max(1);
-                        let total = ((max_duration.as_secs_f64() / 60.0).ceil() as u64).max(1);
                         history.push(Message::User(format!(
-                            "You have about {m} minutes left of {total}. Wrap up now: make sure your work is saved before you run out: committed, or written to the file the task asks for. Then stop calling tools."
+                            "You have 10 turns left of {limit}. Wrap up now: make sure your work is saved before you run out: committed, or written to the file the task asks for. Then stop calling tools."
                         )));
+                    }
+                }
+                if !wrap_up_sent {
+                    if let (Some(max_duration), Some(deadline)) =
+                        (self.budget.max_duration, deadline)
+                    {
+                        let time_left = deadline.saturating_duration_since(now());
+                        if time_left.as_secs_f64() < max_duration.as_secs_f64() * 0.1 {
+                            wrap_up_sent = true;
+                            let m = ((time_left.as_secs_f64() / 60.0).ceil() as u64).max(1);
+                            let total = ((max_duration.as_secs_f64() / 60.0).ceil() as u64).max(1);
+                            history.push(Message::User(format!(
+                                "You have about {m} minutes left of {total}. Wrap up now: make sure your work is saved before you run out: committed, or written to the file the task asks for. Then stop calling tools."
+                            )));
+                        }
                     }
                 }
                 if wrap_up_sent && self.research {

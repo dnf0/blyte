@@ -31,6 +31,8 @@ fn start_with_env(
         "off",
     ])
     .current_dir(r)
+    .env("XDG_CONFIG_HOME", r.join(".xdg-config"))
+    .env_remove("BLYTE_CONFIG")
     .env("BLYTE_STATE_DIR", r.join(".state"))
     .env("BLYTE_NO_UPDATE_CHECK", "1")
     .env_remove("GEMINI_API_KEY")

@@ -175,9 +175,9 @@ Options:
       --research                   Run read-only research: scratch repository, report gate, findings in report.md
       --report-to <PATH>           Copy the finished research report to this path (only with --research)
   -m, --model <MODEL>              Model identifier or provider selection
-      --max-seconds <MAX_SECONDS>  Wall-clock budget in seconds (default 3600)
-      --max-turns <MAX_TURNS>      Maximum turn budget (default 300)
-      --max-cost <MAX_COST_USD>    Maximum spend in USD
+      --max-seconds <MAX_SECONDS>  Wall-clock budget in seconds (opt-in; unlimited by default)
+      --max-turns <MAX_TURNS>      Maximum turn budget (opt-in; unlimited by default)
+      --max-cost <MAX_COST_USD>    Maximum spend in USD (default 25)
       --fold-budget <FOLD_BUDGET>  Approximate token budget for the verbatim tail before folding
       --sandbox <SANDBOX>          Sandbox local command execution: 'on' or 'off' (default 'on') [default: on] [possible values: on, off]
       --network <NETWORK>          Outbound network mode: 'on' or 'off' (default 'on') [possible values: on, off]

@@ -240,7 +240,7 @@ blyte dispatch R1 /abs/path/to/question-R1.md --research
 blyte dispatch R1 /abs/path/to/question-R1.md --research --report-to docs/research/notes.md
 ```
 
-A research run executes in a scratch directory under `.wt/<id>`, reads the repository by absolute path, cannot modify the repository, and writes `report.md` (copied to `.wt/<id>.report.md` and `--report-to` if specified). Its default budget is 1800 seconds and 300 turns. Its gate checks that every cited `path:line` exists, every quoted code block matches the file, and (unless `--no-claim-check` is passed) every prose claim is supported by the cited lines.
+A research run executes in a scratch directory under `.wt/<id>`, reads the repository by absolute path, cannot modify the repository, and writes `report.md` (copied to `.wt/<id>.report.md` and `--report-to` if specified). Its wall-clock time and turns are unlimited by default (opt in with `--max-seconds` or `--max-turns`). Its gate checks that every cited `path:line` exists, every quoted code block matches the file, and (unless `--no-claim-check` is passed) every prose claim is supported by the cited lines.
 
 Keep research questions focused on one subsystem (roughly ten files or fewer), run independent questions in parallel, and build up in rounds from verified reports. Include four headed sections:
 

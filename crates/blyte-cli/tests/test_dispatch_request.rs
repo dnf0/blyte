@@ -289,6 +289,8 @@ fn surface_dispatch_carries_current_request_and_two_messages_get_two_ids() {
     init_repo(&repo);
     std::fs::write(repo.join("blyte.toml"), "[dispatch]\ngate = \"true\"\n").unwrap();
 
+    std::env::set_var("XDG_CONFIG_HOME", repo.join(".xdg-config"));
+    std::env::remove_var("BLYTE_CONFIG");
     std::env::set_var("BLYTE_STATE_DIR", repo.join(".state"));
     std::env::set_var("BLYTE_NO_UPDATE_CHECK", "1");
     std::env::set_var("BLYTE_USAGE_LOG", "off");
