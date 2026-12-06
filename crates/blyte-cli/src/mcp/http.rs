@@ -20,7 +20,7 @@ const MAX_ERROR_BODY_BYTES: usize = 4096;
 pub struct StreamableHttpTransport {
     url: String,
     headers: BTreeMap<String, String>,
-    bearer_token: RwLock<Option<String>>,
+    bearer_token: Option<String>,
     session_id: RwLock<Option<String>>,
     agent: ureq::Agent,
 }
@@ -35,33 +35,13 @@ impl StreamableHttpTransport {
         Self {
             url: url.into(),
             headers,
-            bearer_token: RwLock::new(bearer_token),
+            bearer_token,
             session_id: RwLock::new(None),
             agent: ureq::AgentBuilder::new().build(),
         }
     }
 
-    /// Returns the current `Mcp-Session-Id` returned by the server, if any.
-    pub fn session_id(&self) -> Option<String> {
-        self.session_id.read().ok().and_then(|g| g.clone())
-    }
-
-    /// Replaces the bearer access token used on subsequent HTTP requests.
-    pub fn set_bearer_token(&self, token: Option<String>) {
-        if let Ok(mut guard) = self.bearer_token.write() {
-            *guard = token;
-        }
-    }
-
     fn build_post(&self, timeout: Duration) -> Result<ureq::Request, McpError> {
-        let bearer = self
-            .bearer_token
-            .read()
-            .map_err(|_| McpError::Transport {
-                message: format!("HTTP bearer token lock for '{}' is poisoned", self.url),
-                stderr: None,
-            })?
-            .clone();
         let session_id = self
             .session_id
             .read()
@@ -77,7 +57,7 @@ impl StreamableHttpTransport {
         req = req
             .set("Content-Type", "application/json")
             .set("Accept", ACCEPT_HEADER);
-        if let Some(token) = bearer {
+        if let Some(token) = &self.bearer_token {
             req = req.set("Authorization", &format!("Bearer {token}"));
         }
         if let Some(sid) = session_id {

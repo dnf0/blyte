@@ -522,10 +522,6 @@ impl PendingOAuthFlow {
         &self.redirect_uri
     }
 
-    pub fn state(&self) -> &str {
-        &self.state
-    }
-
     pub fn client_id(&self) -> &str {
         &self.client_id
     }
@@ -897,15 +893,6 @@ fn refresh_access_token_from_entry(
     Ok(updated)
 }
 
-pub fn resolve_bearer_token(
-    auth_store_path: &Path,
-    server_name: &str,
-    server_url: &str,
-    http_timeout: Duration,
-) -> Result<Option<String>, McpOAuthError> {
-    resolve_bearer_token_with_config(auth_store_path, server_name, server_url, None, http_timeout)
-}
-
 pub fn resolve_bearer_token_with_config(
     auth_store_path: &Path,
     server_name: &str,
@@ -920,23 +907,6 @@ pub fn resolve_bearer_token_with_config(
         oauth_config,
         http_timeout,
         now_unix_secs()?,
-    )
-}
-
-pub fn resolve_bearer_token_at(
-    auth_store_path: &Path,
-    server_name: &str,
-    server_url: &str,
-    http_timeout: Duration,
-    now_secs: u64,
-) -> Result<Option<String>, McpOAuthError> {
-    resolve_bearer_token_at_with_config(
-        auth_store_path,
-        server_name,
-        server_url,
-        None,
-        http_timeout,
-        now_secs,
     )
 }
 

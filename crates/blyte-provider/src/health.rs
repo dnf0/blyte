@@ -187,16 +187,6 @@ impl ProviderHealthConfig {
         }
     }
 
-    /// Creates a Vertex AI ADC health check config.
-    pub fn vertex() -> Self {
-        Self {
-            target: HealthTarget::Vertex,
-            vertex_project: None,
-            codex_home: None,
-            now_unix: None,
-        }
-    }
-
     /// Creates a Vertex AI ADC health check config with an explicit project identifier.
     pub fn vertex_with_project(project: impl Into<String>) -> Self {
         Self {
@@ -207,40 +197,9 @@ impl ProviderHealthConfig {
         }
     }
 
-    /// Creates a Gemini API key health check config.
-    pub fn gemini_api_key() -> Self {
-        Self::from_kind(ProviderKind::Gemini)
-    }
-
-    /// Creates an Anthropic health check config.
-    pub fn anthropic() -> Self {
-        Self::from_kind(ProviderKind::Anthropic)
-    }
-
-    /// Creates an OpenAI health check config.
-    pub fn openai() -> Self {
-        Self::from_kind(ProviderKind::OpenAi)
-    }
-
-    /// Creates an OpenRouter health check config.
-    pub fn openrouter() -> Self {
-        Self::from_kind(ProviderKind::OpenRouter)
-    }
-
     /// Creates a ChatGPT OAuth health check config.
     pub fn chatgpt() -> Self {
         Self::from_kind(ProviderKind::ChatGpt)
-    }
-
-    /// Creates an Ollama health check config.
-    pub fn ollama() -> Self {
-        Self::from_kind(ProviderKind::Ollama)
-    }
-
-    /// Overrides the Google Cloud project used when validating Vertex configuration.
-    pub fn with_vertex_project(mut self, project: impl Into<String>) -> Self {
-        self.vertex_project = Some(project.into());
-        self
     }
 
     /// Overrides the Codex home directory used when validating ChatGPT credentials.

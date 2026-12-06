@@ -4127,11 +4127,6 @@ pub fn route_arc(surface: &Arc<Surface>, req: &Request, now: u64) -> Response {
     route_inner(surface, Some(surface), req, now, None, None)
 }
 
-/// Routes a request to either a buffered HTTP response or a live SSE stream.
-pub fn route_handled(surface: &Arc<Surface>, req: &Request, now: u64) -> HandledResponse {
-    route_handled_inner(surface, Some(surface), req, now, None, None)
-}
-
 fn route_handled_inner(
     surface: &Surface,
     surface_arc: Option<&Arc<Surface>>,
@@ -4729,10 +4724,6 @@ pub fn open_browser_in(open_in: OpenIn, url: &str) {
     crate::open_window::open_url(open_in, url);
 }
 
-pub fn open_browser(url: &str) {
-    open_browser_in(OpenIn::App, url);
-}
-
 fn resolve_initial_model(config: &ReplConfig) -> String {
     if let Some(m) = config.model.as_deref().filter(|s| !s.trim().is_empty()) {
         return m.to_string();
@@ -5012,27 +5003,6 @@ pub fn run_with_front_end(args: &SurfaceArgs, config: ReplConfig, front: FrontEn
             front,
             take_interrupt,
         }),
-    )
-}
-
-pub fn run_with_io(
-    args: &SurfaceArgs,
-    config: ReplConfig,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-) -> i32 {
-    let open_in = args.open_in;
-    let mut opener = |url: &str| open_browser_in(open_in, url);
-    let stop = Arc::new(AtomicBool::new(false));
-    run_inner(
-        args,
-        config,
-        out,
-        err,
-        &mut opener,
-        atomic_stop_control(stop),
-        None,
-        None,
     )
 }
 

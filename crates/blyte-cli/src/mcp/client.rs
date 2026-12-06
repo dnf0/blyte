@@ -42,7 +42,6 @@ pub struct McpClient {
     transport: Box<dyn McpTransport>,
     next_id: AtomicU64,
     timeout: Duration,
-    initialized: Option<InitializeResult>,
 }
 
 impl McpClient {
@@ -52,7 +51,6 @@ impl McpClient {
             transport: Box::new(transport),
             next_id: AtomicU64::new(1),
             timeout: DEFAULT_TIMEOUT,
-            initialized: None,
         }
     }
 
@@ -125,11 +123,6 @@ impl McpClient {
         Ok((client, init))
     }
 
-    /// Returns the cached `InitializeResult` if `initialize` has completed.
-    pub fn server_info(&self) -> Option<&InitializeResult> {
-        self.initialized.as_ref()
-    }
-
     /// Runs the MCP `initialize` request followed by `notifications/initialized`.
     pub fn initialize(&mut self) -> Result<InitializeResult, McpError> {
         let params = json!({
@@ -141,7 +134,6 @@ impl McpClient {
         let result: InitializeResult = serde_json::from_value(raw)
             .map_err(|e| McpError::Protocol(format!("invalid 'initialize' result payload: {e}")))?;
         self.notify("notifications/initialized", None)?;
-        self.initialized = Some(result.clone());
         Ok(result)
     }
 

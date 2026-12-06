@@ -1180,10 +1180,7 @@ pub struct Gemini {
     idle_timeout: Option<Duration>,
     stream_cap: Option<Duration>,
     helper_timeout_grace: Duration,
-    vertex_explicit_cache: Option<bool>,
     vertex_cache_min_bytes: usize,
-    vertex_cache_prefix_stride: usize,
-    vertex_cache_ttl: Option<Duration>,
     last_timing: Mutex<Option<StreamTiming>>,
 }
 
@@ -1204,10 +1201,7 @@ impl Gemini {
             idle_timeout: None,
             stream_cap: None,
             helper_timeout_grace: DEFAULT_HELPER_TIMEOUT_GRACE,
-            vertex_explicit_cache: None,
             vertex_cache_min_bytes: DEFAULT_VERTEX_CACHE_MIN_BYTES,
-            vertex_cache_prefix_stride: DEFAULT_VERTEX_CACHE_PREFIX_STRIDE,
-            vertex_cache_ttl: None,
             last_timing: Mutex::new(None),
         })
     }
@@ -1249,10 +1243,7 @@ impl Gemini {
             idle_timeout: None,
             stream_cap: None,
             helper_timeout_grace: DEFAULT_HELPER_TIMEOUT_GRACE,
-            vertex_explicit_cache: None,
             vertex_cache_min_bytes: DEFAULT_VERTEX_CACHE_MIN_BYTES,
-            vertex_cache_prefix_stride: DEFAULT_VERTEX_CACHE_PREFIX_STRIDE,
-            vertex_cache_ttl: None,
             last_timing: Mutex::new(None),
         })
     }
@@ -1269,10 +1260,7 @@ impl Gemini {
             idle_timeout: None,
             stream_cap: None,
             helper_timeout_grace: DEFAULT_HELPER_TIMEOUT_GRACE,
-            vertex_explicit_cache: None,
             vertex_cache_min_bytes: DEFAULT_VERTEX_CACHE_MIN_BYTES,
-            vertex_cache_prefix_stride: DEFAULT_VERTEX_CACHE_PREFIX_STRIDE,
-            vertex_cache_ttl: None,
             last_timing: Mutex::new(None),
         }
     }
@@ -1289,10 +1277,7 @@ impl Gemini {
             idle_timeout: None,
             stream_cap: None,
             helper_timeout_grace: DEFAULT_HELPER_TIMEOUT_GRACE,
-            vertex_explicit_cache: None,
             vertex_cache_min_bytes: DEFAULT_VERTEX_CACHE_MIN_BYTES,
-            vertex_cache_prefix_stride: DEFAULT_VERTEX_CACHE_PREFIX_STRIDE,
-            vertex_cache_ttl: None,
             last_timing: Mutex::new(None),
         }
     }
@@ -1319,27 +1304,6 @@ impl Gemini {
     #[doc(hidden)]
     pub fn with_vertex_cache_min_bytes(mut self, min_bytes: usize) -> Self {
         self.vertex_cache_min_bytes = min_bytes;
-        self
-    }
-
-    /// Override the conversation prefix stride for Vertex AI explicit context caching.
-    #[doc(hidden)]
-    pub fn with_vertex_cache_prefix_stride(mut self, stride: usize) -> Self {
-        self.vertex_cache_prefix_stride = stride;
-        self
-    }
-
-    /// Override the TTL sent when creating Vertex AI explicit context caches.
-    #[doc(hidden)]
-    pub fn with_vertex_cache_ttl(mut self, ttl: Duration) -> Self {
-        self.vertex_cache_ttl = Some(ttl);
-        self
-    }
-
-    /// Explicitly enable or disable Vertex AI explicit context caching on this client.
-    #[doc(hidden)]
-    pub fn with_vertex_explicit_cache(mut self, enabled: bool) -> Self {
-        self.vertex_explicit_cache = Some(enabled);
         self
     }
 
@@ -2231,16 +2195,6 @@ fn send_vertex_stream_request(
 }
 
 impl Gemini {
-    fn vertex_explicit_cache_enabled(&self) -> bool {
-        self.vertex_explicit_cache
-            .unwrap_or_else(vertex_explicit_cache_enabled_from_env)
-    }
-
-    fn vertex_cache_ttl(&self) -> Duration {
-        self.vertex_cache_ttl
-            .unwrap_or_else(|| Duration::from_secs(vertex_cache_ttl_secs_from_env()))
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn resolve_vertex_cached_content(
         &self,
@@ -2254,12 +2208,12 @@ impl Gemini {
         started: Instant,
         timing: &mut Option<StreamTiming>,
     ) -> Result<Option<ResolvedCachedContent>, ProviderError> {
-        if !self.vertex_explicit_cache_enabled() {
+        if !vertex_explicit_cache_enabled_from_env() {
             return Ok(None);
         }
         let system_val = build_system_instruction(req);
         let tools_val = build_tools_value(req);
-        let prefix_len = compute_cacheable_prefix_len(contents, self.vertex_cache_prefix_stride);
+        let prefix_len = compute_cacheable_prefix_len(contents, DEFAULT_VERTEX_CACHE_PREFIX_STRIDE);
         if system_val.is_none() && tools_val.is_none() && prefix_len == 0 {
             return Ok(None);
         }
@@ -2301,7 +2255,7 @@ impl Gemini {
             CacheLookup::Miss => {}
         }
 
-        let ttl = self.vertex_cache_ttl();
+        let ttl = Duration::from_secs(vertex_cache_ttl_secs_from_env());
         let mut create_body = json!({
             "model": target.model_resource,
             "ttl": format!("{}s", ttl.as_secs().max(1)),

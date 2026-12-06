@@ -614,14 +614,6 @@ impl McpManager {
         &self.auth_store_path
     }
 
-    pub fn user_config_path(&self) -> &Path {
-        &self.user_config_path
-    }
-
-    pub fn trust_store_path(&self) -> &Path {
-        &self.trust_store_path
-    }
-
     fn bump_config_generation(&self) {
         self.config_generation.fetch_add(1, Ordering::Release);
     }

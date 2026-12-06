@@ -184,43 +184,6 @@ impl OAuthClientConfig {
                 .is_none_or(|scopes| scopes.iter().all(|s| s.trim().is_empty()))
     }
 
-    /// Trims string fields and drops empty entries; returns `None` when nothing remains.
-    pub fn normalized(self) -> Option<Self> {
-        let client_id = self
-            .client_id
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let client_secret = self
-            .client_secret
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let scopes = self
-            .scopes
-            .map(|items| {
-                let mut seen = std::collections::BTreeSet::new();
-                let mut cleaned = Vec::new();
-                for item in items {
-                    let trimmed = item.trim();
-                    if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
-                        cleaned.push(trimmed.to_string());
-                    }
-                }
-                cleaned
-            })
-            .filter(|items| !items.is_empty());
-        let out = Self {
-            client_id,
-            client_secret,
-            callback_port: self.callback_port,
-            scopes,
-        };
-        if out.is_empty() {
-            None
-        } else {
-            Some(out)
-        }
-    }
-
     /// Validates OAuth client settings for `server_name`.
     pub fn validate(&self, server_name: &str) -> Result<(), McpConfigError> {
         if self.callback_port == Some(0) {
@@ -230,13 +193,6 @@ impl OAuthClientConfig {
             });
         }
         Ok(())
-    }
-
-    /// Returns whether a non-empty `client_secret` value is configured.
-    pub fn has_client_secret(&self) -> bool {
-        self.client_secret
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
     }
 
     /// Expands `${ENV_VAR}` references in `client_id` and `client_secret`.
@@ -289,15 +245,6 @@ impl OAuthClientConfig {
             callback_port: self.callback_port,
             scopes,
         })
-    }
-
-    /// Expands `${ENV_VAR}` references using process environment and blyte's env file.
-    pub fn resolve_from_system(
-        &self,
-        server_name: &str,
-    ) -> Result<ResolvedOAuthClientConfig, McpConfigError> {
-        let lookup = EnvLookup::from_system()?;
-        self.resolve(server_name, &lookup)
     }
 }
 
@@ -366,12 +313,6 @@ impl ServerConfig {
             approval,
             tool_approvals: BTreeMap::new(),
         }
-    }
-
-    /// Attaches optional OAuth client settings to this server configuration.
-    pub fn with_oauth(mut self, oauth: Option<OAuthClientConfig>) -> Self {
-        self.oauth = oauth.and_then(OAuthClientConfig::normalized);
-        self
     }
 
     /// Infers and validates the transport kind for this server entry.
@@ -630,12 +571,6 @@ impl ConfiguredServer {
         }
     }
 
-    /// Expands `${ENV_VAR}` references using process environment and blyte's env file.
-    pub fn resolve_transport_from_system(&self) -> Result<ServerTransport, McpConfigError> {
-        let lookup = EnvLookup::from_system()?;
-        self.resolve_transport(&lookup)
-    }
-
     /// Expands `${ENV_VAR}` references in configured OAuth client settings, if any.
     pub fn resolve_oauth(
         &self,
@@ -645,14 +580,6 @@ impl ConfiguredServer {
             Some(oauth) if !oauth.is_empty() => Ok(Some(oauth.resolve(&self.name, env_lookup)?)),
             _ => Ok(None),
         }
-    }
-
-    /// Expands `${ENV_VAR}` references in configured OAuth client settings using system env.
-    pub fn resolve_oauth_from_system(
-        &self,
-    ) -> Result<Option<ResolvedOAuthClientConfig>, McpConfigError> {
-        let lookup = EnvLookup::from_system()?;
-        self.resolve_oauth(&lookup)
     }
 }
 

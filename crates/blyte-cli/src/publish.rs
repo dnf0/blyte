@@ -403,16 +403,6 @@ pub fn open_pull_request_with_gh(
     open_pull_request_with_gh_detailed(root, branch, title, body, gh_bin).map(|res| res.url)
 }
 
-/// Open a pull request and best-effort close any `Supersedes #<old_pr>` PRs referenced in `body`.
-pub fn open_pull_request_detailed(
-    root: &Path,
-    branch: &str,
-    title: &str,
-    body: &str,
-) -> Result<OpenPullRequestResult, String> {
-    open_pull_request_with_gh_detailed(root, branch, title, body, OsStr::new("gh"))
-}
-
 /// Open a pull request with an explicit `gh` binary path and best-effort close any superseded PRs.
 pub fn open_pull_request_with_gh_detailed(
     root: &Path,

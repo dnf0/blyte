@@ -19,6 +19,7 @@ fn page_has_its_parts() {
         "conversation-form",
         "model-select",
         "effort-select",
+        "review-pill",
         "running-pill",
         "queue",
         "map",
@@ -1535,6 +1536,7 @@ function makeStubElement(id) {
     innerHTML: "",
     hidden: false,
     disabled: false,
+    scrollTop: 0,
     dataset: {},
     style: {},
     children: [],
@@ -1556,6 +1558,7 @@ function makeStubElement(id) {
       },
       add(name) { classes.add(name); },
       remove(name) { classes.delete(name); },
+      contains(name) { return classes.has(name); },
     },
     setAttribute(name, val) { attrs.set(name, String(val)); },
     getAttribute(name) { return attrs.has(name) ? attrs.get(name) : null; },
@@ -16094,4 +16097,167 @@ const assert = require("node:assert");
 });
 "##;
     run_surface_script(harness);
+}
+
+#[test]
+fn review_cards_render_before_in_progress_and_already_in_main() {
+    let script = format!(
+        r##"
+{0}
+(async () => {{
+  liveRuns = {{
+    generated_at: 1020,
+    repo: "demo",
+    running: [{{
+      key: "core/WIP1",
+      id: "WIP1",
+      repo: "demo",
+      title: "Active background run",
+      task: "Still running",
+      research: false,
+      gate_running: false,
+      turns: 3,
+      activity: "Editing",
+      last_tool: "edit",
+      started_at: 1000,
+    }}],
+    runs: [
+      makeRun("REV1", {{ title: "Actionable review card", card: "clean", combined: false, verdict: null, hold: null }}),
+      makeRun("MRG1", {{ title: "Already merged card", card: "clean", combined: false, verdict: null, hold: null, already_merged: "abc1234" }}),
+    ],
+    skipped: [],
+  }};
+  switchMode("review", null);
+  const queueHtml = document.getElementById("queue").innerHTML;
+  const reviewIdx = queueHtml.indexOf('data-run-key="REV1"');
+  const runningIdx = queueHtml.indexOf("running-section");
+  const mergedIdx = queueHtml.indexOf("already-merged-section");
+  assert.ok(reviewIdx >= 0, "queue must render actionable review card");
+  assert.ok(runningIdx >= 0, "queue must render in-progress section");
+  assert.ok(mergedIdx >= 0, "queue must render already-in-main section");
+  assert.ok(
+    reviewIdx < runningIdx,
+    "actionable Review/Accept cards must render above In progress"
+  );
+  assert.ok(
+    runningIdx < mergedIdx,
+    "In progress must render above Already in main"
+  );
+}})().catch(err => {{
+  console.error(err);
+  process.exit(1);
+}});
+"##,
+        review_queue_test_prelude()
+    );
+    run_surface_script(&script);
+}
+
+#[test]
+fn top_bar_review_pill_and_review_tab_attention_highlight() {
+    let html = load_surface_html();
+    assert!(
+        html.contains(
+            r#"<button id="review-pill" class="metric metric-review nums" type="button" hidden><span class="review-dot" aria-hidden="true"></span><span class="metric-val"></span></button>"#
+        ),
+        "top bar must render conditional #review-pill button"
+    );
+    for removed in [
+        "logEntries",
+        "countOpenRequests",
+        r#"id="mcp-add-oauth-fields""#,
+        r#"id="mcp-add-submit""#,
+        "integrations-btn-label",
+        "activity-thread",
+    ] {
+        assert!(
+            !html.contains(removed),
+            "dead web UI symbol {removed} must be removed from surface page"
+        );
+    }
+
+    let script = format!(
+        r##"
+{0}
+(async () => {{
+  const listeners = new Map();
+  const origGetEl = global.document.getElementById;
+  global.document.getElementById = (id) => {{
+    const el = origGetEl(id);
+    if (!el._wiredListeners) {{
+      el._wiredListeners = true;
+      el.addEventListener = (type, fn) => {{
+        const key = id + ":" + type;
+        if (!listeners.has(key)) listeners.set(key, []);
+        listeners.get(key).push(fn);
+      }};
+    }}
+    return el;
+  }};
+  global.document.addEventListener = () => {{}};
+  global.window = {{
+    location: {{ pathname: "/", search: "", hash: "" }},
+    addEventListener() {{}},
+  }};
+
+  bindEvents();
+
+  const reviewPill = global.document.getElementById("review-pill");
+  const reviewVal = reviewPill.querySelector(".metric-val");
+  const reviewTab = global.document.getElementById("mode-review");
+  const queueEl = global.document.getElementById("queue");
+  const reviewWrapEl = global.document.getElementById("review-wrap");
+
+  liveRuns = {{ generated_at: 0, repo: "demo", running: [], runs: [], skipped: [] }};
+  renderAll(true);
+  assert.strictEqual(reviewPill.hidden, true, "#review-pill must be hidden when 0 undecided runs exist");
+  assert.strictEqual(reviewVal.textContent, "", "#review-pill value must be empty when 0 undecided runs exist");
+  assert.strictEqual(reviewTab.classList.contains("has-pending-review"), false, "Review tab must not have attention class when count is 0");
+
+  const run1 = makeRun("R1");
+  const run2 = makeRun("R2");
+
+  liveRuns = {{ generated_at: 1, repo: "demo", running: [], runs: [run1], skipped: [] }};
+  renderAll(true);
+  assert.strictEqual(reviewPill.hidden, false, "#review-pill must be visible when 1 undecided run exists");
+  assert.strictEqual(reviewVal.textContent, "1 to review");
+  assert.strictEqual(reviewTab.classList.contains("has-pending-review"), true, "Review tab must have attention class when count > 0");
+
+  liveRuns = {{ generated_at: 2, repo: "demo", running: [], runs: [run1, run2], skipped: [] }};
+  renderAll(true);
+  assert.strictEqual(reviewPill.hidden, false, "#review-pill must be visible when 2 undecided runs exist");
+  assert.strictEqual(reviewVal.textContent, "2 to review");
+  assert.strictEqual(reviewTab.classList.contains("has-pending-review"), true, "Review tab must keep attention class when count is 2");
+
+  switchMode("design", null);
+  assert.strictEqual(mode, "design");
+  queueEl.scrollTop = 240;
+  reviewWrapEl.scrollTop = 120;
+
+  const pillClicks = listeners.get("review-pill:click") || [];
+  assert.ok(pillClicks.length > 0, "#review-pill must have a click handler bound");
+  for (const fn of pillClicks) fn({{}});
+
+  assert.strictEqual(mode, "review", "clicking #review-pill must switch to the Review tab");
+  assert.strictEqual(reviewTab.getAttribute("aria-selected"), "true");
+  assert.strictEqual(reviewWrapEl.hidden, false);
+  assert.strictEqual(global.document.getElementById("conversation").hidden, true);
+  assert.strictEqual(queueEl.scrollTop, 0, "clicking #review-pill must scroll #queue to top");
+  assert.strictEqual(reviewWrapEl.scrollTop, 0, "clicking #review-pill must scroll #review-wrap to top");
+
+  liveRuns = {{ generated_at: 3, repo: "demo", running: [], runs: [], skipped: [] }};
+  renderAll(true);
+  assert.strictEqual(reviewPill.hidden, true, "#review-pill must hide again when undecided runs drop to 0");
+  assert.strictEqual(reviewVal.textContent, "");
+  assert.strictEqual(reviewTab.classList.contains("has-pending-review"), false, "Review tab must clear attention class when count drops to 0");
+
+  stopAllPolling();
+}})().catch(err => {{
+  console.error(err);
+  process.exit(1);
+}});
+"##,
+        review_queue_test_prelude()
+    );
+    run_surface_script(&script);
 }

@@ -717,20 +717,6 @@ pub struct SurfaceApprover {
 }
 
 impl SurfaceApprover {
-    pub fn has_pending_publish(&self, request: &str) -> bool {
-        let state = self.shared.lock_state();
-        state.approvals.values().any(|record| {
-            record.answer.is_none() && record.publish_request.as_deref() == Some(request)
-        })
-    }
-
-    pub fn has_pending_land(&self, request: &str) -> bool {
-        let state = self.shared.lock_state();
-        state.approvals.values().any(|record| {
-            record.answer.is_none() && record.land_request.as_deref() == Some(request)
-        })
-    }
-
     fn is_yolo_active(&self) -> bool {
         self.shared.yolo.load(std::sync::atomic::Ordering::Relaxed)
             && blyte_agent::tools::blyte_started_by().is_none()
@@ -780,7 +766,6 @@ impl blyte_agent::approval::Approver for SurfaceApprover {
                     order,
                     command: command.to_string(),
                     publish_request: None,
-                    land_request: None,
                     answer: None,
                 },
             );
@@ -826,7 +811,6 @@ impl blyte_agent::approval::Approver for SurfaceApprover {
                     order,
                     command: command.clone(),
                     publish_request: Some(details.request.clone()),
-                    land_request: None,
                     answer: None,
                 },
             );
@@ -873,7 +857,6 @@ impl blyte_agent::approval::Approver for SurfaceApprover {
                     order,
                     command: command.clone(),
                     publish_request: None,
-                    land_request: Some(details.request.clone()),
                     answer: None,
                 },
             );
@@ -921,7 +904,6 @@ impl blyte_agent::approval::Approver for SurfaceApprover {
                     order,
                     command: command.clone(),
                     publish_request: None,
-                    land_request: None,
                     answer: None,
                 },
             );
@@ -1732,7 +1714,6 @@ struct ApprovalRecord {
     order: u64,
     command: String,
     publish_request: Option<String>,
-    land_request: Option<String>,
     answer: Option<ApprovalAnswer>,
 }
 
@@ -2768,13 +2749,6 @@ impl Session {
         })
     }
 
-    pub fn has_pending_land(&self, request: &str) -> bool {
-        let state = self.guard.shared.lock_state();
-        state.approvals.values().any(|record| {
-            record.answer.is_none() && record.land_request.as_deref() == Some(request)
-        })
-    }
-
     pub fn answer_approval(&self, id: &str, answer: ApprovalAnswer) -> Result<u64, AnswerError> {
         let (seq, sync_needed) = {
             let mut state = self.guard.shared.lock_state();
@@ -2838,11 +2812,6 @@ impl Session {
         if changed {
             sync_activity_hook(&self.guard.shared);
         }
-    }
-
-    pub fn set_attachments_root(&self, dir: PathBuf) {
-        let mut state = self.guard.shared.lock_state();
-        state.attachments_root = Some(dir);
     }
 
     pub fn attachments_root(&self) -> Option<PathBuf> {
@@ -3096,15 +3065,6 @@ impl Session {
         }
     }
 
-    pub fn run_shell(
-        &self,
-        root: PathBuf,
-        command: &str,
-        mcp: Option<Arc<crate::mcp::McpManager>>,
-    ) -> Result<ShellCommandResult, ShellRunError> {
-        self.run_shell_with_options(root, command, SHELL_TIMEOUT, mcp, true)
-    }
-
     pub fn run_shell_with_wake(
         &self,
         root: PathBuf,
@@ -3113,16 +3073,6 @@ impl Session {
         wake_model: bool,
     ) -> Result<ShellCommandResult, ShellRunError> {
         self.run_shell_with_options(root, command, SHELL_TIMEOUT, mcp, wake_model)
-    }
-
-    pub fn run_shell_with_timeout(
-        &self,
-        root: PathBuf,
-        command: &str,
-        timeout: Duration,
-        mcp: Option<Arc<crate::mcp::McpManager>>,
-    ) -> Result<ShellCommandResult, ShellRunError> {
-        self.run_shell_with_options(root, command, timeout, mcp, true)
     }
 
     pub fn run_shell_with_options(
@@ -3426,10 +3376,6 @@ impl Session {
         }
         self.guard.shared.log_cv.notify_all();
         Ok(seq)
-    }
-
-    pub fn queue_for_request(&self, request_id: &str, text: &str) -> Result<u64, String> {
-        self.queue_harness_event(request_id, text, None)
     }
 
     pub fn queue_harness_event(

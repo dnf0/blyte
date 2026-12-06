@@ -1559,20 +1559,6 @@ impl<'a> CleanContext<'a> {
         None
     }
 
-    pub fn find_merged_followup(&mut self, id: &str) -> Result<Option<String>, String> {
-        let branch_name = format!("wip/{id}");
-        let tip_sha = self.get_branch_tip(&branch_name);
-        let mut visited = HashSet::new();
-        visited.insert(id.to_string());
-        let children = self.get_children_of(id, tip_sha.as_deref().unwrap_or(""));
-        for child in children {
-            if self.is_child_run_merged(&child, &mut visited)? {
-                return Ok(Some(child));
-            }
-        }
-        Ok(None)
-    }
-
     pub fn check_removable(
         &mut self,
         id: &str,
