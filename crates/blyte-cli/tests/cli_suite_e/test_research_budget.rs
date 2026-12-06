@@ -104,7 +104,9 @@ fn research_defaults_to_a_tight_budget_and_flags_still_win() {
 #[test]
 fn dispatch_defaults_to_unlimited_budgets_and_respects_opt_in_caps() {
     let d = tempfile::tempdir().unwrap();
-    let r = d.path();
+    let repo = d.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let r = repo.as_path();
     git(r, &["init", "-q"]);
     std::fs::write(r.join("f.txt"), "a\n").unwrap();
     git(r, &["add", "."]);
@@ -164,7 +166,11 @@ fn dispatch_defaults_to_unlimited_budgets_and_respects_opt_in_caps() {
     );
 
     let d_in_place = tempfile::tempdir().unwrap();
-    let p = d_in_place.path();
+    let p = d_in_place.path().join("work");
+    let home = d_in_place.path().join("home");
+    let state = d_in_place.path().join("state");
+    std::fs::create_dir_all(&p).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
     std::fs::write(p.join("t.md"), "x\n").unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_blyte"))
         .args([
@@ -176,10 +182,10 @@ fn dispatch_defaults_to_unlimited_budgets_and_respects_opt_in_caps() {
             "--sandbox",
             "off",
         ])
-        .current_dir(p)
-        .env("HOME", p)
-        .env("XDG_CONFIG_HOME", p)
-        .env("BLYTE_STATE_DIR", p.join(".state"))
+        .current_dir(&p)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &home)
+        .env("BLYTE_STATE_DIR", &state)
         .env("BLYTE_ENV_FILE", "")
         .env("BLYTE_NO_UPDATE_CHECK", "1")
         .env_remove("GEMINI_API_KEY")
@@ -192,7 +198,7 @@ fn dispatch_defaults_to_unlimited_budgets_and_respects_opt_in_caps() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let store = blyte_cli::surface_dir::run_store(&p.join(".state"), p).unwrap();
+    let store = blyte_cli::surface_dir::run_store(&state, &p).unwrap();
     let s: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(store.join("IP1.start.json")).unwrap())
             .unwrap();
