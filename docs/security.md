@@ -208,6 +208,27 @@ one blyte combined from this surface's own verified runs, turns started by anoth
 refused, and nothing reaches the default branch without a person merging it. Set
 `[surface] publish = "ask"` in `blyte.toml` to require explicit user approval before every publish.
 
+### YOLO mode (`--yolo`, `[surface] yolo = true`, or top-bar toggle)
+
+Interactive surfaces support an opt-in **YOLO mode** for trusted sessions where you want zero-nag
+auto-approval. Enable it at startup with `blyte --yolo` (preserved across live reloads), persist it
+for a repository via `[surface] yolo = true` in `blyte.toml`, or toggle it live from the top-bar
+**YOLO** pill (two-click confirm to enable, single click to disable) or the `Cmd+K` Command Palette.
+
+When YOLO mode is enabled on a surface, direct user turns auto-approve unsandboxed shell commands,
+writes, MCP tool calls, `publish` (even when `[surface] publish = "ask"`), and `land` merges
+without prompting while continuing to log executions and redact secrets. Three hard safety
+invariants always remain enforced:
+
+- **Inter-surface `tell` isolation:** Turns initiated by another surface via `tell` never use YOLO
+  mode and continue to refuse approval-requiring operations (`unsandboxed` commands, MCP approvals,
+  `publish`, and `land`).
+- **Sandboxed worktree dispatches:** Dispatched implementer and research runs remain completely
+  sandboxed and offline; YOLO mode applies only to the interactive surface conversation session.
+- **Sealed landing checks:** `land` always runs the repository's landing check
+  (`[surface] land_check` / `scripts/land.sh --check`) first and aborts if it fails; YOLO mode
+  only skips the merge confirmation prompt after the landing check passes.
+
 ## Built-in web tools (`web_fetch` and `web_search`)
 
 Surface conversations include built-in `web_fetch` and `web_search` tools for reading public

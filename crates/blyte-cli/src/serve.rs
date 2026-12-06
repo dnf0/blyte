@@ -1323,6 +1323,7 @@ fn session_response(surface: &Surface) -> Response {
             "last_seq": info.last_seq,
             "state": info.state,
             "web_enabled": web_enabled,
+            "yolo": surface.session.is_yolo(),
             "context": context_json(surface),
             "streaming_draft": streaming_draft,
         }),
@@ -2796,6 +2797,18 @@ fn handle_post_surface_web(surface: &Surface, req: &Request) -> Response {
         return json_error(500, e);
     }
     Response::json(200, &serde_json::json!({ "web_enabled": enabled }))
+}
+
+fn handle_post_surface_yolo(surface: &Surface, req: &Request) -> Response {
+    let body: serde_json::Value = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(e) => return json_error(400, format!("invalid JSON body: {e}")),
+    };
+    let Some(enabled) = body.get("enabled").and_then(|v| v.as_bool()) else {
+        return json_error(400, "field enabled must be a boolean");
+    };
+    surface.session.set_yolo(enabled);
+    Response::json(200, &serde_json::json!({ "yolo": enabled }))
 }
 
 fn parse_oauth_patch_object(
@@ -4321,6 +4334,12 @@ fn route_inner(
             }
             handle_post_surface_web(surface, req)
         }
+        "/api/surface/yolo" => {
+            if req.method != "POST" {
+                return method_not_allowed(req);
+            }
+            handle_post_surface_yolo(surface, req)
+        }
         "/api/mcp/servers" => match req.method.as_str() {
             "GET" => handle_mcp_list_servers(surface),
             "POST" => handle_mcp_add_server(surface, req),
@@ -5600,15 +5619,17 @@ where
             blyte_agent::tools::set_global_web_tools(self.prev.take());
         }
     }
-    let initial_web_enabled = match crate::config::load_with_fallback(&main_checkout) {
-        Ok(Some((cfg, _))) => cfg.surface.web,
-        Ok(None) => true,
+    let (initial_web_enabled, config_yolo) = match crate::config::load_with_fallback(&main_checkout)
+    {
+        Ok(Some((cfg, _))) => (cfg.surface.web, cfg.surface.yolo),
+        Ok(None) => (true, false),
         Err(e) => {
             let _ = writeln!(err, "blyte: failed to load repository configuration: {e}");
             let _ = err.flush();
             return 1;
         }
     };
+    let initial_yolo = args.yolo || config_yolo;
     let web_enabled_flag = Arc::new(std::sync::atomic::AtomicBool::new(initial_web_enabled));
     let web_enabled_for_session = Arc::clone(&web_enabled_flag);
     let mut _global_mcp_guard: Option<GlobalMcpToolsGuard> = None;
@@ -5683,6 +5704,7 @@ where
                 let _ = err.flush();
                 return 1;
             }
+            s.set_yolo(initial_yolo);
             s
         }
         Err(e) => {
@@ -6048,6 +6070,9 @@ pub fn build_reload_args(
     }
     out.push(OsString::from("--days"));
     out.push(OsString::from(args.days.to_string()));
+    if args.yolo {
+        out.push(OsString::from("--yolo"));
+    }
     if !current_model.trim().is_empty() {
         out.push(OsString::from("--model"));
         out.push(OsString::from(current_model));
@@ -6109,6 +6134,9 @@ pub fn build_detached_args(args: &SurfaceArgs, config: &ReplConfig) -> Vec<std::
     out.push(OsString::from(open_in));
     out.push(OsString::from("--days"));
     out.push(OsString::from(args.days.to_string()));
+    if args.yolo {
+        out.push(OsString::from("--yolo"));
+    }
     if let Some(ref resume) = args.resume {
         out.push(OsString::from("--resume"));
         out.push(OsString::from(resume));

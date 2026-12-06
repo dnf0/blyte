@@ -139,6 +139,9 @@ pub struct SurfaceConfig {
     /// model's system prompt. Defaults to `true`.
     #[serde(default = "default_true")]
     pub include_default_process: bool,
+    /// Auto-approve unsandboxed commands, writes, MCP tools, publish, and land in this surface.
+    #[serde(default)]
+    pub yolo: bool,
 }
 
 impl Default for SurfaceConfig {
@@ -149,6 +152,7 @@ impl Default for SurfaceConfig {
             auth_checks: Vec::new(),
             web: true,
             include_default_process: true,
+            yolo: false,
         }
     }
 }

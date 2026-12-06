@@ -2860,13 +2860,15 @@ pub fn publish_request_with_approval(
     let publish_approval = crate::config::load_with_fallback(&surface.root)?
         .map(|(cfg, _)| cfg.surface.publish)
         .unwrap_or_default();
+    let yolo_publish =
+        surface.session.is_yolo() && blyte_agent::tools::blyte_started_by().is_none();
 
     let branch = status
         .branch
         .ok_or_else(|| format!("request {request} has no combined branch"))?;
 
-    let (_publish_guard, commit) = match publish_approval {
-        crate::config::PublishApproval::Ask => {
+    let (_publish_guard, commit) = match (publish_approval, yolo_publish) {
+        (crate::config::PublishApproval::Ask, false) => {
             if surface.session.has_pending_publish(request) {
                 return Err(format!(
                     "a publish approval for request {request} is already waiting"
@@ -2910,7 +2912,7 @@ pub fn publish_request_with_approval(
             crate::publish::verify_branch_commit(&surface.root, &branch, &commit)?;
             (Some(publish_guard), commit)
         }
-        crate::config::PublishApproval::Auto => {
+        (crate::config::PublishApproval::Auto, _) | (crate::config::PublishApproval::Ask, true) => {
             let publish_guard = surface
                 .requests
                 .try_begin_publish(request)
@@ -2931,6 +2933,8 @@ pub fn publish_request_with_approval(
             let mut notice = format!("Published {request}: branch {branch}, {url}");
             if publish_approval == crate::config::PublishApproval::Auto {
                 notice.push_str(" (not asked: [surface] publish = \"auto\")");
+            } else if yolo_publish {
+                notice.push_str(" (not asked: YOLO mode)");
             }
             if let Err(e) = surface
                 .session

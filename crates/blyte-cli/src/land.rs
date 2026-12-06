@@ -914,23 +914,26 @@ pub fn land_request(
         ));
     }
 
-    let details = LandDetails {
-        request: request.to_string(),
-        pull_request_url: url.clone(),
-        number: info.number,
-        title: info.title.clone(),
-        branch: info.head_ref_name.clone(),
-        base: info.base_ref_name.clone(),
-        commit: pushed_commit.clone(),
-        check_command: expanded,
-    };
-    match approver.ask_land(&details) {
-        Approval::Approved => {}
-        Approval::Denied => {
-            return Err("the user declined".to_string());
-        }
-        Approval::Unavailable => {
-            return Err("merge approval is not available here".to_string());
+    let yolo_land = surface.session.is_yolo() && blyte_agent::tools::blyte_started_by().is_none();
+    if !yolo_land {
+        let details = LandDetails {
+            request: request.to_string(),
+            pull_request_url: url.clone(),
+            number: info.number,
+            title: info.title.clone(),
+            branch: info.head_ref_name.clone(),
+            base: info.base_ref_name.clone(),
+            commit: pushed_commit.clone(),
+            check_command: expanded,
+        };
+        match approver.ask_land(&details) {
+            Approval::Approved => {}
+            Approval::Denied => {
+                return Err("the user declined".to_string());
+            }
+            Approval::Unavailable => {
+                return Err("merge approval is not available here".to_string());
+            }
         }
     }
 

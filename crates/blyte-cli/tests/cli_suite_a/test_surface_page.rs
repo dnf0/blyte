@@ -15620,3 +15620,206 @@ fn surface_switcher_stop_non_current_redirect_on_current_and_reload_all_stale() 
 "#;
     run_surface_script(harness);
 }
+
+#[test]
+fn yolo_toggle_two_click_confirm_one_click_disable_and_command_palette() {
+    let html = load_surface_html();
+    assert!(
+        html.contains("id=\"yolo-toggle\""),
+        "surface page must include #yolo-toggle button"
+    );
+    assert!(
+        html.contains("/api/surface/yolo"),
+        "surface page must call /api/surface/yolo"
+    );
+
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  const docListeners = new Map();
+  const elements = new Map();
+
+  function makeEl(id, tag) {
+    const attrs = new Map();
+    const listeners = new Map();
+    const el = {
+      id,
+      tagName: String(tag || "BUTTON").toUpperCase(),
+      textContent: "",
+      innerHTML: "",
+      value: "",
+      disabled: false,
+      hidden: false,
+      className: "",
+      dataset: {},
+      style: {},
+      classList: {
+        add() {},
+        remove() {},
+        contains() { return false; },
+        toggle() {},
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      contains(target) { return target === el; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, evt) {
+        const event = Object.assign({
+          target: el,
+          stopPropagation() {},
+          preventDefault() {},
+        }, evt || {});
+        for (const fn of listeners.get(type) || []) fn(event);
+      },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    };
+    return el;
+  }
+
+  function getEl(id) {
+    if (!elements.has(id)) elements.set(id, makeEl(id, "DIV"));
+    return elements.get(id);
+  }
+
+  const yoloBtn = makeEl("yolo-toggle", "BUTTON");
+  yoloBtn.textContent = "YOLO";
+  yoloBtn.setAttribute("data-yolo", "off");
+  yoloBtn.setAttribute("aria-pressed", "false");
+  elements.set("yolo-toggle", yoloBtn);
+
+  global.document = {
+    title: "blyte",
+    visibilityState: "visible",
+    getElementById: getEl,
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+  };
+  global.window = {
+    location: { hash: "#token=tok-yolo", href: "http://127.0.0.1:4100/#token=tok-yolo", origin: "http://127.0.0.1:4100" },
+    addEventListener() {},
+  };
+
+  function dispatchDoc(type, evt) {
+    for (const fn of docListeners.get(type) || []) fn(evt || {});
+  }
+
+  const fetchCalls = [];
+  global.fetch = async (url, init) => {
+    const method = (init && init.method) || "GET";
+    const headers = (init && init.headers) || {};
+    const body = init && init.body ? JSON.parse(init.body) : null;
+    fetchCalls.push({ url, method, headers, body });
+    if (url === "/api/surface/yolo" && method === "POST") {
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { yolo: Boolean(body && body.enabled) }; },
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      async json() { return {}; },
+    };
+  };
+
+  surfaceToken = "tok-yolo";
+  bindYoloToggleEvents();
+
+  applySessionState({
+    session_id: "sess-yolo",
+    repo: "blyte",
+    model: "gemini-4-neon",
+    started_at: 1700000000,
+    effort: null,
+    effort_supported: false,
+    busy: false,
+    queued: 0,
+    last_seq: 0,
+    yolo: false,
+  }, true);
+
+  assert.strictEqual(yoloBtn.textContent, "YOLO");
+  assert.strictEqual(yoloBtn.getAttribute("data-yolo"), "off");
+  assert.strictEqual(yoloBtn.getAttribute("aria-pressed"), "false");
+  assert.strictEqual(yoloBtn.getAttribute("data-yolo-confirm"), null);
+
+  yoloBtn.dispatch("click");
+  assert.strictEqual(fetchCalls.length, 0, "first click must only arm confirmation without POSTing");
+  assert.strictEqual(yoloBtn.textContent, "Enable YOLO?");
+  assert.strictEqual(yoloBtn.getAttribute("data-yolo"), "off");
+  assert.strictEqual(yoloBtn.getAttribute("data-yolo-confirm"), "1");
+
+  dispatchDoc("keydown", { key: "Escape" });
+  assert.strictEqual(yoloBtn.textContent, "YOLO");
+  assert.strictEqual(yoloBtn.getAttribute("data-yolo-confirm"), null);
+
+  yoloBtn.dispatch("click");
+  assert.strictEqual(yoloBtn.textContent, "Enable YOLO?");
+  dispatchDoc("click", { target: getEl("other-element") });
+  assert.strictEqual(yoloBtn.textContent, "YOLO");
+  assert.strictEqual(yoloBtn.getAttribute("data-yolo-confirm"), null);
+
+  yoloBtn.dispatch("click");
+  assert.strictEqual(yoloBtn.textContent, "Enable YOLO?");
+  yoloBtn.dispatch("click");
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  assert.strictEqual(fetchCalls.length, 1);
+  assert.strictEqual(fetchCalls[0].url, "/api/surface/yolo");
+  assert.strictEqual(fetchCalls[0].method, "POST");
+  assert.strictEqual(fetchCalls[0].headers["X-Blyte-Token"], "tok-yolo");
+  assert.deepStrictEqual(fetchCalls[0].body, { enabled: true });
+  assert.strictEqual(yoloBtn.textContent, "YOLO ON");
+  assert.strictEqual(yoloBtn.getAttribute("data-yolo"), "on");
+  assert.strictEqual(yoloBtn.getAttribute("aria-pressed"), "true");
+  assert.strictEqual(yoloBtn.getAttribute("data-yolo-confirm"), null);
+
+  const onPalette = buildCommandPaletteItems();
+  const disableCmd = onPalette.find(item => item.id === "action-toggle-yolo");
+  assert.ok(disableCmd, "Cmd+K palette must include action-toggle-yolo");
+  assert.strictEqual(disableCmd.title, "Disable YOLO mode");
+
+  yoloBtn.dispatch("click");
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  assert.strictEqual(fetchCalls.length, 2, "disabling YOLO must take only one click");
+  assert.deepStrictEqual(fetchCalls[1].body, { enabled: false });
+  assert.strictEqual(yoloBtn.textContent, "YOLO");
+  assert.strictEqual(yoloBtn.getAttribute("data-yolo"), "off");
+  assert.strictEqual(yoloBtn.getAttribute("aria-pressed"), "false");
+
+  const offPalette = buildCommandPaletteItems();
+  const enableCmd = offPalette.find(item => item.id === "action-toggle-yolo");
+  assert.ok(enableCmd, "Cmd+K palette must include action-toggle-yolo when off");
+  assert.strictEqual(enableCmd.title, "Enable YOLO mode");
+  enableCmd.run();
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  assert.strictEqual(fetchCalls.length, 3);
+  assert.deepStrictEqual(fetchCalls[2].body, { enabled: true });
+  assert.strictEqual(yoloBtn.textContent, "YOLO ON");
+  assert.strictEqual(yoloBtn.getAttribute("data-yolo"), "on");
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}

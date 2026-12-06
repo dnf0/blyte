@@ -720,6 +720,7 @@
         });
       }
 
+      bindYoloToggleEvents();
       bindIntegrationsEvents();
       bindCommandPaletteEvents();
     }
