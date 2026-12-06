@@ -110,7 +110,11 @@ impl From<&crate::cli::Cli> for TaskConfig {
             context_strategy: cli.context.clone(),
             model: cli.model.clone(),
             container: cli.container.clone(),
-            max_turns: cli.max_turns,
+            max_turns: if cli.unlimited_turns {
+                blyte_agent::run::Budget::UNLIMITED_TURNS as usize
+            } else {
+                cli.max_turns
+            },
             max_gates: cli.max_gates,
             rollback: cli.rollback && in_place.is_none(),
             root,
@@ -1121,7 +1125,7 @@ fn run_task_with_event_callback(
         context: context_strategy,
         root,
         budget: blyte_agent::run::Budget {
-            max_turns: config.max_turns as u32,
+            max_turns: config.max_turns.min(u32::MAX as usize) as u32,
             max_gate_attempts: config.max_gates as u32,
             max_duration,
         },

@@ -38,6 +38,8 @@ fn blyte(dir: &Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_blyte"))
         .args(args)
         .current_dir(dir)
+        .env("XDG_CONFIG_HOME", dir.join(".xdg-config"))
+        .env_remove("BLYTE_CONFIG")
         .env("BLYTE_STATE_DIR", dir.join(".state"))
         .env("BLYTE_NO_UPDATE_CHECK", "1")
         .env_remove("GEMINI_API_KEY")

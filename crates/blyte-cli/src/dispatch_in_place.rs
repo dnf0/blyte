@@ -479,10 +479,8 @@ pub fn run(args: &DispatchArgs) -> i32 {
         research_budgets(args)
     } else {
         (
-            args.max_seconds
-                .or(dispatch_cfg.max_seconds)
-                .unwrap_or(3600),
-            args.max_turns.or(dispatch_cfg.max_turns).unwrap_or(300),
+            args.max_seconds.or(dispatch_cfg.max_seconds),
+            args.max_turns.or(dispatch_cfg.max_turns),
         )
     };
     let max_cost = resolve_max_cost(args.max_cost_usd, dispatch_cfg.max_cost);

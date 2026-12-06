@@ -379,11 +379,11 @@ pub struct DispatchArgs {
     #[arg(short, long)]
     pub model: Option<String>,
 
-    /// Wall-clock budget in seconds (default 3600)
+    /// Wall-clock budget in seconds (opt-in; unlimited by default)
     #[arg(long)]
     pub max_seconds: Option<u64>,
 
-    /// Maximum turn budget (default 300)
+    /// Maximum turn budget (opt-in; unlimited by default)
     #[arg(long)]
     pub max_turns: Option<u32>,
 
@@ -683,6 +683,10 @@ pub struct Cli {
     /// Maximum turn budget
     #[arg(long, default_value = "25")]
     pub max_turns: usize,
+
+    /// Disable the turn limit (internal flag passed by `blyte dispatch` when `max_turns` is unset)
+    #[arg(long, hide = true)]
+    pub unlimited_turns: bool,
 
     /// Maximum verification gate attempts before failing
     #[arg(long, default_value = "5")]

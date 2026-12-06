@@ -844,8 +844,8 @@ pub(crate) struct ImplementerConfig<'a> {
     pub(crate) gate: &'a str,
     pub(crate) env: &'a std::collections::BTreeMap<String, String>,
     pub(crate) model: Option<&'a str>,
-    pub(crate) max_seconds: u64,
-    pub(crate) max_turns: u32,
+    pub(crate) max_seconds: Option<u64>,
+    pub(crate) max_turns: Option<u32>,
     pub(crate) max_cost: f64,
     pub(crate) fold_budget: Option<usize>,
     pub(crate) sandbox: &'a str,
@@ -1002,8 +1002,7 @@ where
     }
     cmd.arg("--gate").arg(&gate_arg);
     cmd.arg("--rollback=false");
-    cmd.arg("--max-seconds").arg(cfg.max_seconds.to_string());
-    cmd.arg("--max-turns").arg(cfg.max_turns.to_string());
+    cmd.args(implementer_budget_args(cfg.max_seconds, cfg.max_turns));
     cmd.arg("--report").arg(report_path);
 
     if let Some(m) = cfg.model {
@@ -1742,11 +1741,29 @@ pub(crate) fn research_gate() -> (String, &'static str) {
     ("test -s report.md".to_string(), "research")
 }
 
-pub(crate) fn research_budgets(args: &DispatchArgs) -> (u64, u32) {
-    (
-        args.max_seconds.unwrap_or(1800),
-        args.max_turns.unwrap_or(300),
-    )
+pub(crate) fn implementer_budget_args(
+    max_seconds: Option<u64>,
+    max_turns: Option<u32>,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(secs) = max_seconds {
+        args.push("--max-seconds".to_string());
+        args.push(secs.to_string());
+    }
+    match max_turns {
+        Some(turns) => {
+            args.push("--max-turns".to_string());
+            args.push(turns.to_string());
+        }
+        None => {
+            args.push("--unlimited-turns".to_string());
+        }
+    }
+    args
+}
+
+pub(crate) fn research_budgets(args: &DispatchArgs) -> (Option<u64>, Option<u32>) {
+    (args.max_seconds, args.max_turns)
 }
 
 pub(crate) fn research_outcome(report_outcome: &str) -> &'static str {
@@ -2375,10 +2392,8 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
         research_budgets(args)
     } else {
         (
-            args.max_seconds
-                .or(dispatch_cfg.max_seconds)
-                .unwrap_or(3600),
-            args.max_turns.or(dispatch_cfg.max_turns).unwrap_or(300),
+            args.max_seconds.or(dispatch_cfg.max_seconds),
+            args.max_turns.or(dispatch_cfg.max_turns),
         )
     };
     let max_cost = resolve_max_cost(args.max_cost_usd, dispatch_cfg.max_cost);
@@ -4792,5 +4807,29 @@ mod tests {
                 }
             });
         assert!(conn_ok.is_ok(), "{conn_ok:?}");
+    }
+
+    #[test]
+    fn implementer_budget_args_uses_unlimited_mode_and_preserves_explicit_caps() {
+        assert_eq!(
+            implementer_budget_args(None, None),
+            vec!["--unlimited-turns"]
+        );
+        assert_eq!(
+            implementer_budget_args(Some(60), None),
+            vec!["--max-seconds", "60", "--unlimited-turns"]
+        );
+        assert_eq!(
+            implementer_budget_args(None, Some(0)),
+            vec!["--max-turns", "0"]
+        );
+        assert_eq!(
+            implementer_budget_args(None, Some(40)),
+            vec!["--max-turns", "40"]
+        );
+        assert_eq!(
+            implementer_budget_args(Some(60), Some(40)),
+            vec!["--max-seconds", "60", "--max-turns", "40"]
+        );
     }
 }

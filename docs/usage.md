@@ -194,8 +194,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test --workspace --all-targets
 """
 # model = "vertex/gemini-2.5-pro"
-max_seconds = 3600
-max_turns = 300
+# max_seconds = 3600   # optional wall-clock cap (unlimited by default)
+# max_turns = 300      # optional turn cap (unlimited by default)
 # max_cost = 8.0
 # network = "on"
 # fold_budget = 60000
@@ -226,9 +226,9 @@ max_turns = 300
 | `[dispatch] fix_round` | boolean | default `true`: runs the implementer once more in the same worktree if fresh model review confirms fallbacks or raises concerns |
 | `[dispatch] allow_read` | array of strings | extra paths the sandbox may read (`~/` and `$BLYTE_MAIN_CHECKOUT/` expand; otherwise absolute) |
 | `[dispatch] model` | string | model identifier or provider selection |
-| `[dispatch] max_seconds` | integer | wall-clock budget in seconds (default `3600`) |
-| `[dispatch] max_turns` | integer | turn budget (default `300`) |
-| `[dispatch] max_cost` | float | maximum spend in USD |
+| `[dispatch] max_seconds` | integer | optional wall-clock budget in seconds (unlimited by default) |
+| `[dispatch] max_turns` | integer | optional turn budget (unlimited by default) |
+| `[dispatch] max_cost` | float | optional maximum spend in USD (default `25` in dispatch) |
 | `[dispatch] fold_budget` | integer | approximate token budget for verbatim tail before folding |
 | `[dispatch] network` | string | outbound network mode (`"on"` or `"off"`, default `"on"`) |
 | `[dispatch.env]` | table | environment variables for every command and the gate; never credentials |
@@ -294,10 +294,10 @@ runs_dirs = ["~/.cache/blyte-runs"]
 
 | flag | default | stops the run when |
 |---|---|---|
-| `--max-turns N` | `25` (`300` in dispatch) | the model has taken `N` turns |
+| `--max-turns N` | `25` (unlimited in dispatch; `0` = unlimited) | the model has taken `N` turns |
 | `--max-gates N` | `5` | the gate has failed `N` times |
-| `--max-seconds N` | none (`3600` in dispatch) | `N` seconds of wall-clock time pass (stops and reports within 30 s even if a call hangs) |
-| `--max-cost USD` | none | list-price spend reaches `USD` (supported for models with built-in list pricing; refused for models without known pricing — see [Providers](providers.md)) |
+| `--max-seconds N` | none (unlimited by default; opt-in) | `N` seconds of wall-clock time pass (stops and reports within 30 s even if a call hangs) |
+| `--max-cost USD` | none (`25` in dispatch) | list-price spend reaches `USD` (supported for models with built-in list pricing; refused for models without known pricing — see [Providers](providers.md)) |
 
 A run hitting any budget ends with outcome `budget_exhausted`.
 

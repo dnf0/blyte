@@ -208,6 +208,10 @@ fn render_verified_handles_setup_states() {
     write(&d3.path().join("blyte.toml"), &none_text);
     let cfg3 = load(d3.path()).unwrap().unwrap();
     assert_eq!(cfg3.dispatch.setup, None);
+    assert!(!none_text.contains("max_seconds"), "{none_text}");
+    assert!(!none_text.contains("max_turns"), "{none_text}");
+    assert_eq!(cfg3.dispatch.max_seconds, None);
+    assert_eq!(cfg3.dispatch.max_turns, None);
 }
 
 #[test]

@@ -179,6 +179,8 @@ fn test_6_end_to_end_setup_failure_blocks_dispatch() {
     let out = Command::new(env!("CARGO_BIN_EXE_blyte"))
         .args(["dispatch", "S1x", "task.md"])
         .current_dir(r)
+        .env("XDG_CONFIG_HOME", r.join(".xdg-config"))
+        .env_remove("BLYTE_CONFIG")
         .env("BLYTE_USAGE_LOG", "off")
         .env("BLYTE_NO_UPDATE_CHECK", "1")
         .output()
