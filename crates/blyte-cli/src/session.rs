@@ -1190,6 +1190,7 @@ pub struct AgentRunner {
     web_enabled: Arc<std::sync::atomic::AtomicBool>,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     run_cache: Arc<blyte_agent::run::RunSessionCache>,
+    instructions_cache: crate::conversation_text::ConversationInstructionsCache,
 }
 
 impl AgentRunner {
@@ -1210,6 +1211,16 @@ impl AgentRunner {
         cfg.converse = true;
         let mut repl =
             crate::repl::ReplSession::try_new_with_approver(&cfg, Some(approver.clone()))?;
+        let sandbox_on = cfg.sandbox == "on";
+        let instructions_cache =
+            crate::conversation_text::ConversationInstructionsCache::new_with_sandbox(
+                cfg.dispatch_cmd.is_some(),
+                blyte_agent::conversation::Answers::Person,
+                &cfg.repo_root,
+                sandbox_on,
+                0,
+            )?;
+        repl.state.brief.instructions = Some(instructions_cache.instructions().to_string());
         if let Some(loaded) = initial_conversation {
             repl.state.runtime.conversation = Some(loaded.messages);
             repl.state.runtime.conversation_goal = loaded.goal;
@@ -1222,6 +1233,7 @@ impl AgentRunner {
             web_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             cancel: None,
             run_cache: Arc::new(blyte_agent::run::RunSessionCache::new()),
+            instructions_cache,
         })
     }
 
@@ -1258,6 +1270,17 @@ impl AgentRunner {
     /// Returns the assembled conversation system instructions for this surface runner, if set.
     pub fn instructions(&self) -> Option<&str> {
         self.repl.state.brief.instructions.as_deref()
+    }
+
+    /// Stats user and repository `AGENTS.md` files and reloads the cached conversation
+    /// instructions only when their metadata changed.
+    pub fn refresh_instructions(&mut self) -> Result<bool, String> {
+        let changed = self.instructions_cache.refresh()?;
+        if changed {
+            self.repl.state.brief.instructions =
+                Some(self.instructions_cache.instructions().to_string());
+        }
+        Ok(changed)
     }
 }
 
@@ -1297,6 +1320,7 @@ impl PromptRunner for AgentRunner {
         on_first_output: &(dyn Fn(Instant) + Sync),
         on_text_delta: &(dyn Fn(&str, &str) + Sync),
     ) -> Result<(), String> {
+        self.refresh_instructions()?;
         self.repl.model = model.to_string();
         self.repl.state.brief.goal = prompt.to_string();
         if let Some(ref gate) = self.repl.gate {

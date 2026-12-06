@@ -3465,3 +3465,380 @@ fn submit_shell_queues_while_busy_and_interrupts_when_requested() {
         }
     }
 }
+
+#[test]
+fn live_reload_agents_md_across_session_turns() {
+    struct EnvAndPolicyGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev_xdg: Option<std::ffi::OsString>,
+        prev_approval: Option<blyte_agent::approval::ApprovalConfig>,
+        prev_scope: Option<blyte_agent::tools::WriteScope>,
+    }
+
+    impl Drop for EnvAndPolicyGuard {
+        fn drop(&mut self) {
+            blyte_agent::tools::set_write_scope(self.prev_scope.take());
+            blyte_agent::tools::set_approval(self.prev_approval.take());
+            match &self.prev_xdg {
+                Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                None => std::env::remove_var("XDG_CONFIG_HOME"),
+            }
+        }
+    }
+
+    struct RecordingAgentRunner {
+        inner: blyte_cli::session::AgentRunner,
+        turns: Arc<Mutex<Vec<(bool, usize, String)>>>,
+    }
+
+    impl PromptRunner for RecordingAgentRunner {
+        fn run(
+            &mut self,
+            _prompt: &str,
+            _model: &str,
+            emit: &(dyn Fn(EntryBody) + Sync),
+        ) -> Result<(), String> {
+            let changed = self.inner.refresh_instructions()?;
+            let instructions = self
+                .inner
+                .instructions()
+                .expect("conversation instructions set");
+            self.turns.lock().unwrap().push((
+                changed,
+                instructions.as_ptr() as usize,
+                instructions.to_string(),
+            ));
+            emit(EntryBody::Turn {
+                n: 1,
+                text: "ok".to_string(),
+                input_tokens: 1,
+                output_tokens: 1,
+                cost_usd: None,
+                cached_tokens: None,
+                thinking_tokens: None,
+                first_event_ms: None,
+                first_output_ms: None,
+                total_ms: None,
+                retries: None,
+                retry_wait_ms: None,
+            });
+            Ok(())
+        }
+    }
+
+    fn bump_mtime(path: &std::path::Path, seconds_ahead: u64) {
+        let meta = std::fs::metadata(path).unwrap();
+        let next = meta
+            .modified()
+            .unwrap()
+            .checked_add(Duration::from_secs(seconds_ahead))
+            .unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(next).unwrap();
+    }
+
+    let lock = GLOBAL_POLICY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let repo = tempfile::tempdir().unwrap();
+    let xdg = tempfile::tempdir().unwrap();
+    let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+    let prev_approval = blyte_agent::tools::approval();
+    let prev_scope = blyte_agent::tools::write_scope();
+    std::env::set_var("XDG_CONFIG_HOME", xdg.path());
+    let _guard = EnvAndPolicyGuard {
+        _lock: lock,
+        prev_xdg,
+        prev_approval,
+        prev_scope,
+    };
+
+    let cfg = blyte_cli::repl::ReplConfig {
+        repo_root: repo.path().to_path_buf(),
+        sandbox: "on".to_string(),
+        ..Default::default()
+    };
+    let turns = Arc::new(Mutex::new(Vec::new()));
+    let turns_ref = Arc::clone(&turns);
+    let session = Session::start_with_log("gemini-4-neon".into(), None, move |approver| {
+        let inner = blyte_cli::session::AgentRunner::try_new(&cfg, approver).unwrap();
+        Box::new(RecordingAgentRunner {
+            inner,
+            turns: turns_ref,
+        })
+    })
+    .unwrap();
+
+    let submit_and_wait = |prompt: &str, expected_turns: usize| {
+        session.submit(prompt, Vec::new()).unwrap();
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline {
+            if turns.lock().unwrap().len() >= expected_turns && !session.info().busy {
+                return turns.lock().unwrap()[expected_turns - 1].clone();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for turn {expected_turns}");
+    };
+
+    let repo_agents = repo.path().join("AGENTS.md");
+    let user_agents = xdg.path().join("blyte").join("AGENTS.md");
+    std::fs::create_dir_all(user_agents.parent().unwrap()).unwrap();
+
+    let (changed1, ptr1, text1) = submit_and_wait("turn 1", 1);
+    assert!(!changed1);
+    assert!(!text1.contains("## Repository rules"));
+    assert!(!text1.contains("## User rules"));
+
+    let (changed2, ptr2, text2) = submit_and_wait("turn 2", 2);
+    assert!(!changed2);
+    assert_eq!(ptr2, ptr1);
+    assert_eq!(text2, text1);
+
+    std::fs::write(&repo_agents, "SESSION_REPO_RULE_V1\n").unwrap();
+    let (changed3, ptr3, text3) = submit_and_wait("turn 3", 3);
+    assert!(changed3);
+    assert!(text3.contains("## Repository rules"));
+    assert!(text3.contains("SESSION_REPO_RULE_V1"));
+
+    let (changed4, ptr4, text4) = submit_and_wait("turn 4", 4);
+    assert!(!changed4);
+    assert_eq!(ptr4, ptr3);
+    assert_eq!(text4, text3);
+
+    std::fs::write(&repo_agents, "SESSION_REPO_RULE_V2\n").unwrap();
+    bump_mtime(&repo_agents, 2);
+    let (changed5, _, text5) = submit_and_wait("turn 5", 5);
+    assert!(changed5);
+    assert!(text5.contains("SESSION_REPO_RULE_V2"));
+    assert!(!text5.contains("SESSION_REPO_RULE_V1"));
+
+    std::fs::write(&user_agents, "SESSION_USER_RULE_V1\n").unwrap();
+    let (changed6, _, text6) = submit_and_wait("turn 6", 6);
+    assert!(changed6);
+    assert!(text6.contains("## User rules"));
+    assert!(text6.contains("SESSION_USER_RULE_V1"));
+    assert!(text6.contains("SESSION_REPO_RULE_V2"));
+
+    std::fs::write(&user_agents, "SESSION_USER_RULE_V2\n").unwrap();
+    bump_mtime(&user_agents, 2);
+    let (changed7, _, text7) = submit_and_wait("turn 7", 7);
+    assert!(changed7);
+    assert!(text7.contains("SESSION_USER_RULE_V2"));
+    assert!(!text7.contains("SESSION_USER_RULE_V1"));
+
+    std::fs::remove_file(&repo_agents).unwrap();
+    let (changed8, _, text8) = submit_and_wait("turn 8", 8);
+    assert!(changed8);
+    assert!(!text8.contains("## Repository rules"));
+    assert!(!text8.contains("SESSION_REPO_RULE_V2"));
+    assert!(text8.contains("SESSION_USER_RULE_V2"));
+
+    std::fs::remove_file(&user_agents).unwrap();
+    let (changed9, ptr9, text9) = submit_and_wait("turn 9", 9);
+    assert!(changed9);
+    assert!(!text9.contains("## User rules"));
+    assert!(!text9.contains("SESSION_USER_RULE_V2"));
+
+    let (changed10, ptr10, text10) = submit_and_wait("turn 10", 10);
+    assert!(!changed10);
+    assert_eq!(ptr10, ptr9);
+    assert_eq!(text10, text9);
+}
+
+#[test]
+fn agent_runner_run_surfaces_genuine_agents_md_read_error_on_next_turn() {
+    struct EnvAndPolicyGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev_xdg: Option<std::ffi::OsString>,
+        prev_approval: Option<blyte_agent::approval::ApprovalConfig>,
+        prev_scope: Option<blyte_agent::tools::WriteScope>,
+    }
+
+    impl Drop for EnvAndPolicyGuard {
+        fn drop(&mut self) {
+            blyte_agent::tools::set_write_scope(self.prev_scope.take());
+            blyte_agent::tools::set_approval(self.prev_approval.take());
+            match &self.prev_xdg {
+                Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                None => std::env::remove_var("XDG_CONFIG_HOME"),
+            }
+        }
+    }
+
+    let lock = GLOBAL_POLICY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let repo = tempfile::tempdir().unwrap();
+    let xdg = tempfile::tempdir().unwrap();
+    let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+    let prev_approval = blyte_agent::tools::approval();
+    let prev_scope = blyte_agent::tools::write_scope();
+    std::env::set_var("XDG_CONFIG_HOME", xdg.path());
+    let _guard = EnvAndPolicyGuard {
+        _lock: lock,
+        prev_xdg,
+        prev_approval,
+        prev_scope,
+    };
+
+    let repo_agents = repo.path().join("AGENTS.md");
+    std::fs::write(&repo_agents, "INITIAL_VALID_RULE\n").unwrap();
+
+    let cfg = blyte_cli::repl::ReplConfig {
+        repo_root: repo.path().to_path_buf(),
+        sandbox: "on".to_string(),
+        ..Default::default()
+    };
+    let session = Session::start_with_log("gemini-4-neon".into(), None, move |approver| {
+        Box::new(blyte_cli::session::AgentRunner::try_new(&cfg, approver).unwrap())
+    })
+    .unwrap();
+
+    std::fs::write(&repo_agents, [0xff, 0xfe, 0xfd]).unwrap();
+    let meta = std::fs::metadata(&repo_agents).unwrap();
+    let next = meta
+        .modified()
+        .unwrap()
+        .checked_add(Duration::from_secs(2))
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&repo_agents)
+        .unwrap()
+        .set_modified(next)
+        .unwrap();
+
+    session
+        .submit("trigger live reload error", Vec::new())
+        .unwrap();
+    let entries = wait_for_entries(&session, 3);
+    let err_msg = entries
+        .iter()
+        .find_map(|e| match &e.body {
+            EntryBody::Error { message } => Some(message.as_str()),
+            _ => None,
+        })
+        .expect("expected genuine AGENTS.md read error to surface on session");
+    assert!(err_msg.contains("failed to read"), "{err_msg}");
+    assert!(err_msg.contains("AGENTS.md"), "{err_msg}");
+}
+
+#[test]
+fn live_reload_agents_md_worktree_fallback_create_and_delete() {
+    struct EnvAndPolicyGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev_xdg: Option<std::ffi::OsString>,
+        prev_approval: Option<blyte_agent::approval::ApprovalConfig>,
+        prev_scope: Option<blyte_agent::tools::WriteScope>,
+    }
+
+    impl Drop for EnvAndPolicyGuard {
+        fn drop(&mut self) {
+            blyte_agent::tools::set_write_scope(self.prev_scope.take());
+            blyte_agent::tools::set_approval(self.prev_approval.take());
+            match &self.prev_xdg {
+                Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                None => std::env::remove_var("XDG_CONFIG_HOME"),
+            }
+        }
+    }
+
+    let lock = GLOBAL_POLICY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let main_repo = tempfile::tempdir().unwrap();
+    let xdg = tempfile::tempdir().unwrap();
+    let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+    let prev_approval = blyte_agent::tools::approval();
+    let prev_scope = blyte_agent::tools::write_scope();
+    std::env::set_var("XDG_CONFIG_HOME", xdg.path());
+    let _guard = EnvAndPolicyGuard {
+        _lock: lock,
+        prev_xdg,
+        prev_approval,
+        prev_scope,
+    };
+
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(main_repo.path())
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "chore: init",
+        ])
+        .current_dir(main_repo.path())
+        .status()
+        .unwrap()
+        .success());
+
+    let wt_parent = tempfile::tempdir().unwrap();
+    let wt_path = wt_parent.path().join("wt");
+    assert!(std::process::Command::new("git")
+        .args([
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "wip/live-reload",
+            wt_path.to_str().unwrap(),
+        ])
+        .current_dir(main_repo.path())
+        .status()
+        .unwrap()
+        .success());
+
+    let main_agents = main_repo.path().join("AGENTS.md");
+    let wt_agents = wt_path.join("AGENTS.md");
+    std::fs::write(&main_agents, "MAIN_WORKTREE_RULE\n").unwrap();
+
+    let approver: Arc<dyn Approver> = Arc::new(blyte_agent::approval::NoApprover);
+    let mut runner = blyte_cli::session::AgentRunner::try_new(
+        &blyte_cli::repl::ReplConfig {
+            repo_root: wt_path.clone(),
+            sandbox: "on".to_string(),
+            ..Default::default()
+        },
+        approver,
+    )
+    .unwrap();
+
+    assert!(runner
+        .instructions()
+        .unwrap()
+        .contains("MAIN_WORKTREE_RULE"));
+    assert!(!runner.refresh_instructions().unwrap());
+
+    std::fs::write(&wt_agents, "WORKTREE_OVERRIDE_RULE\n").unwrap();
+    assert!(runner.refresh_instructions().unwrap());
+    assert!(runner
+        .instructions()
+        .unwrap()
+        .contains("WORKTREE_OVERRIDE_RULE"));
+    assert!(!runner
+        .instructions()
+        .unwrap()
+        .contains("MAIN_WORKTREE_RULE"));
+
+    std::fs::remove_file(&wt_agents).unwrap();
+    assert!(runner.refresh_instructions().unwrap());
+    assert!(runner
+        .instructions()
+        .unwrap()
+        .contains("MAIN_WORKTREE_RULE"));
+    assert!(!runner
+        .instructions()
+        .unwrap()
+        .contains("WORKTREE_OVERRIDE_RULE"));
+
+    std::fs::remove_file(&main_agents).unwrap();
+    assert!(runner.refresh_instructions().unwrap());
+    assert!(!runner
+        .instructions()
+        .unwrap()
+        .contains("## Repository rules"));
+}
