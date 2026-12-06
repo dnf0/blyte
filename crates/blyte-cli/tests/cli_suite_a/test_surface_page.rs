@@ -4004,6 +4004,30 @@ fn composer_uses_textarea_and_multiline_styles() {
         html.contains(".composer textarea {"),
         "surface page must define .composer textarea CSS rule"
     );
+    let focus_start = html
+        .find(".composer textarea:focus,")
+        .expect("surface page must define .composer textarea:focus CSS rule");
+    let focus_rest = &html[focus_start..];
+    let focus_end = focus_rest
+        .find('}')
+        .expect(".composer textarea:focus CSS rule must close");
+    let focus_rule = &focus_rest[..focus_end];
+    assert!(
+        focus_rule.contains(".composer textarea:focus-visible"),
+        ".composer textarea focus rule must also cover :focus-visible: {focus_rule}"
+    );
+    assert!(
+        focus_rule.contains("outline: none;"),
+        ".composer textarea focus rule must suppress browser/global outline: {focus_rule}"
+    );
+    assert!(
+        focus_rule.contains("border-color: var(--focus-ring);"),
+        ".composer textarea focus rule must style accent border-color: {focus_rule}"
+    );
+    assert!(
+        focus_rule.contains("box-shadow:"),
+        ".composer textarea focus rule must include a subtle focus box-shadow: {focus_rule}"
+    );
     assert!(
         !html.contains(".composer input[type=\"text\"]"),
         "surface page must replace .composer input[type=\"text\"] CSS rule"
@@ -11134,7 +11158,7 @@ function getEl(id) {
   if (!elements[id]) {
     const tag = id === "conversation-input" ? "TEXTAREA"
       : id === "conversation-form" ? "FORM"
-      : (id === "model-select" || id === "effort-select" || id === "composer-effort-select") ? "SELECT"
+      : (id === "model-select" || id === "effort-select") ? "SELECT"
       : (id === "context-ring" || id === "context-reset-btn" || id === "composer-attach") ? "BUTTON"
       : "DIV";
     elements[id] = makeNode(id, tag);
@@ -11419,12 +11443,20 @@ fn composer_attach_button_effort_selector_and_shell_mode_ux() {
         "missing #composer-file-input"
     );
     assert!(
-        html.contains("id=\"composer-effort-select\""),
-        "missing #composer-effort-select"
+        html.contains("id=\"effort-select\""),
+        "missing top-bar #effort-select"
+    );
+    assert!(
+        !html.contains("id=\"composer-effort-select\""),
+        "duplicate #composer-effort-select must be removed"
+    );
+    assert!(
+        !html.contains("composer-effort-label") && !html.contains("composer-effort-select"),
+        "dead composer effort styles/markup must be removed"
     );
     assert!(
         html.contains("value=\"max\""),
-        "effort selectors must include max option"
+        "effort selector must include max option"
     );
     assert!(
         html.contains("triggers a model response when finished"),
@@ -11478,7 +11510,7 @@ function getEl(id) {
   if (!elements[id]) {
     const tag = id === "conversation-input" ? "TEXTAREA"
       : id === "conversation-form" ? "FORM"
-      : (id === "effort-select" || id === "composer-effort-select" || id === "model-select") ? "SELECT"
+      : (id === "effort-select" || id === "model-select") ? "SELECT"
       : id === "composer-file-input" ? "INPUT"
       : "DIV";
     elements[id] = makeEl(id, tag);
@@ -11512,7 +11544,6 @@ global.ResizeObserver = class { observe() {} disconnect() {} };
   const attachBtn = getEl("composer-attach");
   const fileInput = getEl("composer-file-input");
   const headerEffort = getEl("effort-select");
-  const composerEffort = getEl("composer-effort-select");
 
   attachBtn.dispatch("click");
   assert.strictEqual(fileInput._clicked, 1, "Attach button must trigger hidden file input click");
@@ -11603,16 +11634,14 @@ global.ResizeObserver = class { observe() {} disconnect() {} };
     },
   }, true);
   assert.strictEqual(headerEffort.value, "high", "header effort syncs with context.effort");
-  assert.strictEqual(composerEffort.value, "high", "composer effort syncs with context.effort");
 
-  composerEffort.value = "max";
-  composerEffort.dispatch("change", { target: composerEffort });
+  headerEffort.value = "max";
+  headerEffort.dispatch("change", { target: headerEffort });
   await new Promise(r => setTimeout(r, 10));
   assert.strictEqual(calls[1].url, "/api/session/effort");
   assert.strictEqual(calls[1].opts.method, "POST");
   assert.deepStrictEqual(JSON.parse(calls[1].opts.body), { effort: "max" });
-  assert.strictEqual(headerEffort.value, "max", "header effort updates after composer change");
-  assert.strictEqual(composerEffort.value, "max", "composer effort stays max after change");
+  assert.strictEqual(headerEffort.value, "max", "header effort stays max after change");
 
   const input = getEl("conversation-input");
   input.value = "! git status";

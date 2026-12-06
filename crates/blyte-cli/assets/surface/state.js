@@ -601,10 +601,6 @@
       if (effortEl) {
         effortEl.disabled = effortDisabled;
       }
-      const composerEffortEl = document.getElementById("composer-effort-select");
-      if (composerEffortEl) {
-        composerEffortEl.disabled = effortDisabled;
-      }
       renderContextPopover();
       const approvalBtns = document.querySelectorAll(".entry-approval:not(.approval-answered) .approval-btn");
       for (const btn of approvalBtns) {
@@ -2561,11 +2557,6 @@
       if (effortEl) {
         effortEl.value = effortValue;
         effortEl.disabled = effortDisabled;
-      }
-      const composerEffortEl = document.getElementById("composer-effort-select");
-      if (composerEffortEl) {
-        composerEffortEl.value = effortValue;
-        composerEffortEl.disabled = effortDisabled;
       }
       syncSurfaceRuntime(data);
       if (typeof data.web_enabled === "boolean" && typeof syncSurfaceWebState === "function") {

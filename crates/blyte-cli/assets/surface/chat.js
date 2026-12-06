@@ -4160,18 +4160,16 @@
 
     async function changeEffort(nextEffort) {
       const select = document.getElementById("effort-select");
-      const composerSelect = document.getElementById("composer-effort-select");
       const prevEffort = sessionState
         ? ((isPlainObject(sessionState.context) && hasOwn(sessionState.context, "effort")) ? sessionState.context.effort : sessionState.effort)
         : null;
       const prevValue = prevEffort === null || prevEffort === undefined ? "" : prevEffort;
-      const revertSelects = () => {
+      const revertSelect = () => {
         if (select) select.value = prevValue;
-        if (composerSelect) composerSelect.value = prevValue;
       };
       if (!surfaceToken) {
         setHeaderError(MISSING_TOKEN_MSG);
-        revertSelects();
+        revertSelect();
         return;
       }
       const res = await fetchWithRetry("/api/session/effort", {
@@ -4182,7 +4180,7 @@
       if (!res.ok) {
         const errMsg = await parseErrorPayload(res, "/api/session/effort");
         setHeaderError(errMsg);
-        revertSelects();
+        revertSelect();
         return;
       }
       let data;
@@ -4190,13 +4188,13 @@
         data = await res.json();
       } catch (err) {
         setHeaderError("/api/session/effort returned invalid JSON: " + (err && err.message ? err.message : String(err)));
-        revertSelects();
+        revertSelect();
         return;
       }
       const err = validateSession(data, "/api/session/effort");
       if (err) {
         setHeaderError(err);
-        revertSelects();
+        revertSelect();
         return;
       }
       setHeaderError("");

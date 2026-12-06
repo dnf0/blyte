@@ -46,13 +46,6 @@
         changeEffort(e.target.value === "" ? null : e.target.value);
       });
 
-      const composerEffortEl = document.getElementById("composer-effort-select");
-      if (composerEffortEl) {
-        composerEffortEl.addEventListener("change", (e) => {
-          changeEffort(e.target.value === "" ? null : e.target.value);
-        });
-      }
-
       const attachBtn = document.getElementById("composer-attach");
       const fileInput = document.getElementById("composer-file-input");
       if (attachBtn && fileInput) {
