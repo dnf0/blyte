@@ -1,3 +1,9 @@
+## v0.114.0 (2026-12-06)
+
+### Feat
+
+- **surface,publish**: live-reload AGENTS.md, update open PRs on publish, add Reload all button and in-chat search (#619)
+
 ## v0.113.0 (2026-12-06)
 
 ### Feat
