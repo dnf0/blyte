@@ -166,6 +166,7 @@ const SURFACE_CHAT_JS: &str = include_str!("../assets/surface/chat.js");
 const SURFACE_REVIEW_JS: &str = include_str!("../assets/surface/review.js");
 const SURFACE_MAP_JS: &str = include_str!("../assets/surface/map.js");
 const SURFACE_MCP_JS: &str = include_str!("../assets/surface/mcp.js");
+const SURFACE_TOUR_JS: &str = include_str!("../assets/surface/tour.js");
 const SURFACE_PALETTE_JS: &str = include_str!("../assets/surface/palette.js");
 const SURFACE_BOOT_JS: &str = include_str!("../assets/surface/boot.js");
 const SURFACE_CSS_PLACEHOLDER: &str = "/*__BLYTE_SURFACE_CSS__*/";
@@ -182,6 +183,7 @@ pub fn surface_page_html() -> &'static str {
             SURFACE_REVIEW_JS,
             SURFACE_MAP_JS,
             SURFACE_MCP_JS,
+            SURFACE_TOUR_JS,
             SURFACE_PALETTE_JS,
             SURFACE_BOOT_JS,
         ]

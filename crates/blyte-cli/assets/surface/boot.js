@@ -470,6 +470,7 @@
         const runResize = () => {
           resizeRafPending = false;
           resizeComposer();
+          repositionWelcomeTourIfOpen();
           if (openReportKey !== null || openRunLogId !== null) return;
           if (mapTab === "system" && mapState && mapState.status === "ok") {
             drawSystemEdges(mapState.data);
@@ -738,6 +739,7 @@
       bindYoloToggleEvents();
       bindIntegrationsEvents();
       bindCommandPaletteEvents();
+      bindWelcomeTourEvents();
     }
 
     async function pollEvents() {

@@ -102,6 +102,7 @@
             title="Auto-approve unsandboxed commands, writes, MCP tools, publish, and land in this surface"
           >YOLO</button>
           <a id="usage-link" class="usage-link" href="/usage">Usage</a>
+          <button id="tour-btn" class="tour-btn" type="button" aria-label="Welcome tour" title="Welcome to blyte tour" aria-expanded="false" aria-controls="tour-popover">?</button>
         </div>
       </div>
     </header>
@@ -310,6 +311,39 @@
     </div>
 
     <div id="status-toast" class="status-toast" role="status" aria-live="polite" hidden></div>
+
+    <div id="welcome-tour-banner" class="welcome-tour-banner" role="region" aria-label="Welcome tour prompt" hidden>
+      <span class="welcome-tour-banner-text">New to blyte? Take a 1-minute tour</span>
+      <div class="welcome-tour-banner-actions">
+        <button id="welcome-tour-start" class="btn btn-primary welcome-tour-btn" type="button">Start tour</button>
+        <button id="welcome-tour-dismiss" class="btn btn-ghost welcome-tour-btn" type="button">Dismiss</button>
+      </div>
+    </div>
+
+    <div id="tour-popover" class="tour-popover" role="dialog" aria-modal="false" aria-labelledby="tour-title" hidden>
+      <div class="tour-popover-head">
+        <span id="tour-step-counter" class="tour-step-counter mono nums">1 / 7</span>
+        <button id="tour-close" class="btn btn-ghost tour-close-btn" type="button" aria-label="Close welcome tour">Close</button>
+      </div>
+      <h3 id="tour-title" class="tour-title"></h3>
+      <div class="tour-copy">
+        <div class="tour-copy-block">
+          <span class="tour-copy-label">What it does</span>
+          <p id="tour-what" class="tour-copy-text"></p>
+        </div>
+        <div class="tour-copy-block">
+          <span class="tour-copy-label">Why it exists</span>
+          <p id="tour-why" class="tour-copy-text"></p>
+        </div>
+      </div>
+      <div class="tour-popover-foot">
+        <span class="tour-kbd-hint mono">&larr;/&rarr; step &middot; Esc close</span>
+        <div class="tour-popover-actions">
+          <button id="tour-prev" class="btn btn-ghost tour-nav-btn" type="button">Back</button>
+          <button id="tour-next" class="btn btn-primary tour-nav-btn" type="button">Next</button>
+        </div>
+      </div>
+    </div>
 
     <div id="palette-backdrop" class="palette-backdrop" hidden>
       <div id="command-palette" class="palette-modal" role="dialog" aria-modal="true" aria-label="Command palette" hidden>

@@ -5457,3 +5457,185 @@
       font-size: 12.5px;
       color: var(--color-muted);
     }
+
+    .tour-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--color-muted);
+      background: transparent;
+      border: 1px solid var(--color-line);
+      border-radius: 6px;
+      cursor: pointer;
+      transition: color 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+    }
+
+    .tour-btn:hover {
+      color: var(--color-ink);
+      border-color: var(--color-line-strong);
+      background: var(--color-card);
+    }
+
+    .tour-btn:focus-visible {
+      outline: 2px solid var(--color-accent);
+      outline-offset: 2px;
+    }
+
+    .welcome-tour-banner {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      z-index: 240;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      max-width: calc(100vw - 32px);
+      padding: 10px 12px 10px 14px;
+      background: var(--color-card);
+      border: 1px solid var(--color-line-strong);
+      border-radius: 10px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24);
+      font-size: 12.5px;
+      color: var(--color-ink);
+    }
+
+    .welcome-tour-banner[hidden] {
+      display: none;
+    }
+
+    .welcome-tour-banner-text {
+      font-weight: 500;
+    }
+
+    .welcome-tour-banner-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .welcome-tour-btn {
+      padding: 4px 9px;
+      font-size: 12px;
+    }
+
+    .tour-highlight {
+      outline: 2px solid var(--color-accent);
+      outline-offset: 3px;
+      box-shadow: 0 0 0 6px color-mix(in srgb, var(--color-accent) 18%, transparent);
+      border-radius: var(--radius);
+    }
+
+    #bar.tour-highlight {
+      outline-offset: -2px;
+      border-radius: 0;
+    }
+
+    .tour-popover {
+      position: fixed;
+      z-index: 250;
+      width: min(360px, calc(100vw - 24px));
+      padding: 14px 16px;
+      background: var(--color-card);
+      border: 1px solid var(--color-line-strong);
+      border-radius: 10px;
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.34);
+      color: var(--color-ink);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .tour-popover[hidden] {
+      display: none;
+    }
+
+    .tour-popover.tour-popover-centered {
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%);
+    }
+
+    .tour-popover-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .tour-step-counter {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--color-accent);
+    }
+
+    .tour-close-btn {
+      padding: 2px 8px;
+      font-size: 11.5px;
+    }
+
+    .tour-title {
+      margin: 0;
+      font-size: 14.5px;
+      font-weight: 600;
+      line-height: 1.3;
+      color: var(--color-ink);
+    }
+
+    .tour-copy {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .tour-copy-block {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .tour-copy-label {
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+    }
+
+    .tour-copy-text {
+      margin: 0;
+      font-size: 12.5px;
+      line-height: 1.45;
+      color: var(--color-ink);
+    }
+
+    .tour-popover-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 6px;
+      border-top: 1px solid var(--color-line);
+    }
+
+    .tour-kbd-hint {
+      font-size: 10.5px;
+      color: var(--color-muted);
+    }
+
+    .tour-popover-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .tour-nav-btn {
+      padding: 4px 10px;
+      font-size: 12px;
+    }
