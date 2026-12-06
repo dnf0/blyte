@@ -1,8 +1,8 @@
 //! `blyte dispatch` and `blyte review` commands.
 
 use blyte_provider::health::{
-    check_provider_health, check_provider_health_with_probe, GcloudProbe, HealthTarget,
-    ProviderHealthConfig, ProviderHealthStatus, DEFAULT_HEALTH_TIMEOUT,
+    check_provider_health, HealthTarget, ProviderHealthConfig, ProviderHealthStatus,
+    DEFAULT_HEALTH_TIMEOUT,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -160,16 +160,6 @@ where
     evaluate_pre_dispatch_health(&status, effective_model.is_some())
 }
 
-/// Runs the pre-dispatch provider auth health check with a custom [`GcloudProbe`] for offline tests.
-pub fn check_pre_dispatch_auth_with_probe(
-    model: Option<&str>,
-    probe: &dyn GcloudProbe,
-) -> Result<(), String> {
-    check_pre_dispatch_auth_with(model, |config, timeout| {
-        check_provider_health_with_probe(config, timeout, probe)
-    })
-}
-
 /// Runs the deterministic pre-dispatch provider auth health check for `blyte dispatch`.
 pub fn check_pre_dispatch_auth(model: Option<&str>) -> Result<(), String> {
     check_pre_dispatch_auth_with(model, check_provider_health)
@@ -200,11 +190,6 @@ fn host_cpu_count() -> usize {
         Ok(n) => n.get(),
         Err(_) => 1,
     }
-}
-
-/// Returns the default `CARGO_BUILD_JOBS` cap for the current host.
-pub fn default_cargo_build_jobs() -> usize {
-    default_cargo_build_jobs_for_cpus(host_cpu_count())
 }
 
 /// Resolves the `CARGO_BUILD_JOBS` value to apply when neither `[dispatch.env]` nor the caller
@@ -1539,15 +1524,6 @@ fn execute_fix_round(
 }
 
 pub const BASE_CHECK_WORKTREE_NAME: &str = "base-check";
-
-pub fn base_check_worktree_path(root: &Path) -> PathBuf {
-    root.join(".wt").join(BASE_CHECK_WORKTREE_NAME)
-}
-
-pub fn base_check_lock_path(root: &Path) -> PathBuf {
-    root.join(".wt")
-        .join(format!("{BASE_CHECK_WORKTREE_NAME}.lock"))
-}
 
 pub struct BaseWorktreeGuard {
     root: PathBuf,

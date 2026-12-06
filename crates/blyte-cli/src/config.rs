@@ -342,15 +342,6 @@ pub fn load_user_auth_checks_from(path: &Path) -> Result<Vec<CustomAuthCheckConf
     ))
 }
 
-/// Loads user-level custom auth checks from `$XDG_CONFIG_HOME/blyte/auth-checks.toml` or
-/// `~/.config/blyte/auth-checks.toml`.
-pub fn load_user_auth_checks() -> Result<Vec<CustomAuthCheckConfig>, String> {
-    let Some(path) = user_auth_checks_path() else {
-        return Ok(Vec::new());
-    };
-    load_user_auth_checks_from(&path)
-}
-
 /// Merges user-level and repo-level custom auth checks, deduplicated by `name` with repo entries
 /// overriding user entries of the same name.
 pub fn merge_auth_checks(

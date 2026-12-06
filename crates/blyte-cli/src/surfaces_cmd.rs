@@ -1536,13 +1536,6 @@ fn running_surfaces_listing_for_folder(
     Ok((matches, listing.unreadable))
 }
 
-pub fn running_surfaces_for_folder(
-    dir: &Path,
-    folder: &Path,
-) -> Result<Vec<RegistryEntry>, String> {
-    running_surfaces_listing_for_folder(dir, folder).map(|(entries, _)| entries)
-}
-
 pub type PickerCandidates = (
     Vec<RegistryEntry>,
     Vec<StoppedSurface>,

@@ -720,16 +720,6 @@ pub fn run_task_with_state_and_max_duration(
     })
 }
 
-/// Executes an autonomous solver run with an explicit approver override (used by the surface).
-pub fn run_task_with_approver(
-    config: &TaskConfig,
-    state: &mut blyte_agent::state::State,
-    approver: Option<Arc<dyn blyte_agent::approval::Approver>>,
-    on_event: &(dyn Fn(&blyte_agent::run::Event<'_>) + Sync),
-) -> Result<(blyte_agent::run::Outcome, blyte_agent::run::RunReport), String> {
-    run_task_with_approver_and_cancel(config, state, approver, None, on_event)
-}
-
 pub fn run_task_with_approver_and_cancel(
     config: &TaskConfig,
     state: &mut blyte_agent::state::State,
