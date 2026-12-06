@@ -1713,6 +1713,310 @@ fn ready_waiting_reason(conversation_busy: bool) -> String {
     }
 }
 
+enum ExecutedCombine {
+    Combined {
+        runs: Vec<CombinedRun>,
+        record: Option<CombineRecord>,
+        load_error: Option<String>,
+    },
+    Conflict {
+        runs: Vec<CombinedRun>,
+        message: String,
+    },
+    CheckFailed {
+        runs: Vec<CombinedRun>,
+        message: String,
+    },
+    Error {
+        runs: Vec<CombinedRun>,
+        error: String,
+        message: String,
+    },
+}
+
+fn execute_combine(root: &Path, request: &str, current_runs: Vec<CombinedRun>) -> ExecutedCombine {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = crate::combine::combine_in(root, request, &mut out, &mut err);
+
+    match code {
+        0 => {
+            let rec_path = combine_record_path(root, request);
+            match load_combine_record(root, request) {
+                Ok(Some(rec)) => ExecutedCombine::Combined {
+                    runs: sorted_runs(rec.runs.clone()),
+                    record: Some(rec),
+                    load_error: None,
+                },
+                Ok(None) => ExecutedCombine::Combined {
+                    runs: current_runs,
+                    record: None,
+                    load_error: Some(format!(
+                        "combine record {} is missing after combine for {request}",
+                        rec_path.display()
+                    )),
+                },
+                Err(e) => ExecutedCombine::Combined {
+                    runs: current_runs,
+                    record: None,
+                    load_error: Some(format!(
+                        "failed to read combine record after combine for {request}: {e}"
+                    )),
+                },
+            }
+        }
+        1 => match load_combine_record(root, request) {
+            Ok(Some(rec))
+                if matches!(
+                    rec.state,
+                    CombineState::Conflict | CombineState::CheckFailed
+                ) =>
+            {
+                let runs = sorted_runs(rec.runs.clone());
+                let rec_path = combine_record_path(root, request);
+                match format_record_failure(&rec, &rec_path) {
+                    Ok(message) => match rec.state {
+                        CombineState::Conflict => ExecutedCombine::Conflict { runs, message },
+                        CombineState::CheckFailed => ExecutedCombine::CheckFailed { runs, message },
+                        CombineState::Combined => unreachable!(),
+                    },
+                    Err(error) => {
+                        let message = format_error_failure(request, &error);
+                        ExecutedCombine::Error {
+                            runs,
+                            error,
+                            message,
+                        }
+                    }
+                }
+            }
+            Ok(_) => {
+                let err_text = String::from_utf8_lossy(&err).trim().to_string();
+                let error = if err_text.is_empty() {
+                    format!(
+                        "combine exited with code 1 without a conflict/check_failed record for {request}"
+                    )
+                } else {
+                    err_text
+                };
+                let message = format_error_failure(request, &error);
+                ExecutedCombine::Error {
+                    runs: current_runs,
+                    error,
+                    message,
+                }
+            }
+            Err(error) => {
+                let message = format_error_failure(request, &error);
+                ExecutedCombine::Error {
+                    runs: current_runs,
+                    error,
+                    message,
+                }
+            }
+        },
+        other => {
+            let err_text = String::from_utf8_lossy(&err).trim().to_string();
+            let error = if err_text.is_empty() {
+                format!("combine exited with status {other}")
+            } else {
+                err_text
+            };
+            let message = format_error_failure(request, &error);
+            ExecutedCombine::Error {
+                runs: current_runs,
+                error,
+                message,
+            }
+        }
+    }
+}
+
+enum OnDemandCombineOutcome {
+    NotReady,
+    AlreadyCombining,
+    Combined,
+    Failed(String),
+}
+
+fn combine_ready_request_on_demand(
+    surface: &Surface,
+    request: &str,
+) -> Result<OnDemandCombineOutcome, String> {
+    let (running_guard, current_runs) = {
+        let _reconcile_guard = surface
+            .reconcile_lock
+            .lock()
+            .map_err(|_| format!("reconcile lock is poisoned while combining request {request}"))?;
+        let wt_dir = surface.root.join(".wt");
+        let mut metrics = PollMetrics::default();
+        let index = StartIndex::load(&wt_dir, &mut metrics)?;
+        let mut disk = RunDiskCache::default();
+        match request_readiness_with_index(&surface.root, request, &index, &mut disk)? {
+            Readiness::Waiting { .. } | Readiness::Redone => {
+                return Ok(OnDemandCombineOutcome::NotReady);
+            }
+            Readiness::Ready => {}
+        }
+
+        let active_ids =
+            active_request_run_ids_with_index(&surface.root, request, &index, &mut disk)?;
+        if active_ids.is_empty() {
+            return Ok(OnDemandCombineOutcome::NotReady);
+        }
+        for id in &active_ids {
+            if crate::clean::is_run_currently_running(&surface.root, id).map_err(|e| {
+                format!(
+                    "cannot check whether run {id} for request {request} is currently running: {e}"
+                )
+            })? {
+                return Ok(OnDemandCombineOutcome::NotReady);
+            }
+        }
+
+        let published = load_published_record(&surface.root, request)?;
+        if published.landed_head.is_some() || published.archived_at.is_some() {
+            return Ok(OnDemandCombineOutcome::NotReady);
+        }
+
+        let mut branches = LazyGitBranches::default();
+        let existing_record = load_combine_record(&surface.root, request)?;
+        if let Some(ref rec) = existing_record {
+            if request_is_done_with_index(
+                &surface.root,
+                request,
+                rec,
+                &index,
+                &mut disk,
+                &mut branches,
+                &mut metrics,
+            )? {
+                return Ok(OnDemandCombineOutcome::NotReady);
+            }
+        }
+
+        let current_runs = resolve_current_run_tips_with_index(
+            &surface.root,
+            request,
+            &index,
+            &mut disk,
+            &mut branches,
+            &mut metrics,
+        )?;
+
+        if let Some(ref rec) = existing_record {
+            if rec.runs == current_runs && is_combined_record_merged(&surface.root, rec)? {
+                return Ok(OnDemandCombineOutcome::NotReady);
+            }
+        }
+        if are_active_runs_merged(&surface.root, &current_runs)? {
+            return Ok(OnDemandCombineOutcome::NotReady);
+        }
+
+        if let Some(ref rec) = existing_record {
+            if rec.state == CombineState::Combined && record_runs_match_tips(rec, &current_runs) {
+                if branches.branch_matches_record(&surface.root, rec, &mut metrics) {
+                    return Ok(OnDemandCombineOutcome::Combined);
+                }
+                return Ok(OnDemandCombineOutcome::NotReady);
+            }
+        }
+
+        let mut inner = surface.requests.lock_inner();
+        if inner.running.contains(request) {
+            return Ok(OnDemandCombineOutcome::AlreadyCombining);
+        }
+        if let Some(attempt) = load_attempt_record(&surface.root, request)? {
+            if attempt.runs == current_runs {
+                return Ok(OnDemandCombineOutcome::NotReady);
+            }
+        }
+        inner.running.insert(request.to_string());
+        (
+            RunningGuard {
+                state: Arc::clone(&surface.requests),
+                request: request.to_string(),
+            },
+            current_runs,
+        )
+    };
+
+    let _running_guard = running_guard;
+    match execute_combine(&surface.root, request, current_runs) {
+        ExecutedCombine::Combined {
+            runs,
+            record: Some(rec),
+            ..
+        } if rec.state == CombineState::Combined => {
+            let attempt = AttemptRecord {
+                runs,
+                result: AttemptResult::Combined,
+                error: None,
+                reported: true,
+            };
+            write_attempt_record(&surface.root, request, &attempt)?;
+            Ok(OnDemandCombineOutcome::Combined)
+        }
+        ExecutedCombine::Combined {
+            runs,
+            record,
+            load_error,
+        } => {
+            let error = load_error.unwrap_or_else(|| match record {
+                Some(rec) => format!(
+                    "combine exited 0 for {request} with unexpected state {:?}",
+                    rec.state
+                ),
+                None => format!("combine record is missing after combine for {request}"),
+            });
+            let attempt = AttemptRecord {
+                runs,
+                result: AttemptResult::Error,
+                error: Some(error.clone()),
+                reported: true,
+            };
+            write_attempt_record(&surface.root, request, &attempt)?;
+            Ok(OnDemandCombineOutcome::Failed(format_error_failure(
+                request, &error,
+            )))
+        }
+        ExecutedCombine::Conflict { runs, message } => {
+            let attempt = AttemptRecord {
+                runs,
+                result: AttemptResult::Conflict,
+                error: None,
+                reported: true,
+            };
+            write_attempt_record(&surface.root, request, &attempt)?;
+            Ok(OnDemandCombineOutcome::Failed(message))
+        }
+        ExecutedCombine::CheckFailed { runs, message } => {
+            let attempt = AttemptRecord {
+                runs,
+                result: AttemptResult::CheckFailed,
+                error: None,
+                reported: true,
+            };
+            write_attempt_record(&surface.root, request, &attempt)?;
+            Ok(OnDemandCombineOutcome::Failed(message))
+        }
+        ExecutedCombine::Error {
+            runs,
+            error,
+            message,
+        } => {
+            let attempt = AttemptRecord {
+                runs,
+                result: AttemptResult::Error,
+                error: Some(error),
+                reported: true,
+            };
+            write_attempt_record(&surface.root, request, &attempt)?;
+            Ok(OnDemandCombineOutcome::Failed(message))
+        }
+    }
+}
+
 pub fn maybe_combine(surface: &Surface, request: &str) -> Result<bool, String> {
     crate::dispatch::validate_request_id(request)?;
     let wt_dir = surface.root.join(".wt");
@@ -1835,29 +2139,15 @@ pub fn maybe_combine(surface: &Surface, request: &str) -> Result<bool, String> {
             state: Arc::clone(&requests_state),
             request: request_owned.clone(),
         };
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let code = crate::combine::combine_in(&root, &request_owned, &mut out, &mut err);
-
-        match code {
-            0 => {
-                let rec_path = combine_record_path(&root, &request_owned);
-                let (runs, rec) = match load_combine_record(&root, &request_owned) {
-                    Ok(Some(rec)) => (sorted_runs(rec.runs.clone()), Some(rec)),
-                    Ok(None) => {
-                        session.record_error(&format!(
-                            "combine record {} is missing after combine for {request_owned}",
-                            rec_path.display()
-                        ));
-                        (current_runs, None)
-                    }
-                    Err(e) => {
-                        session.record_error(&format!(
-                            "failed to read combine record after combine for {request_owned}: {e}"
-                        ));
-                        (current_runs, None)
-                    }
-                };
+        match execute_combine(&root, &request_owned, current_runs) {
+            ExecutedCombine::Combined {
+                runs,
+                record,
+                load_error,
+            } => {
+                if let Some(err_msg) = load_error {
+                    session.record_error(&err_msg);
+                }
                 let mut attempt = AttemptRecord {
                     runs,
                     result: AttemptResult::Combined,
@@ -1869,7 +2159,7 @@ pub fn maybe_combine(surface: &Surface, request: &str) -> Result<bool, String> {
                         "failed to write attempt record for {request_owned}: {e}"
                     ));
                 }
-                if let Some(rec) = rec {
+                if let Some(rec) = record {
                     let msg = format_combined_message(&rec);
                     match session.queue_harness_event(&request_owned, &msg, Some("combine_ok")) {
                         Ok(_) => {
@@ -1888,93 +2178,41 @@ pub fn maybe_combine(surface: &Surface, request: &str) -> Result<bool, String> {
                     }
                 }
             }
-            1 => match load_combine_record(&root, &request_owned) {
-                Ok(Some(rec))
-                    if matches!(
-                        rec.state,
-                        CombineState::Conflict | CombineState::CheckFailed
-                    ) =>
-                {
-                    let result = match rec.state {
-                        CombineState::Conflict => AttemptResult::Conflict,
-                        CombineState::CheckFailed => AttemptResult::CheckFailed,
-                        CombineState::Combined => unreachable!(),
-                    };
-                    let runs = sorted_runs(rec.runs.clone());
-                    let rec_path = combine_record_path(&root, &request_owned);
-                    match format_record_failure(&rec, &rec_path) {
-                        Ok(msg) => {
-                            record_and_report_failure(
-                                &root,
-                                &session,
-                                &request_owned,
-                                runs,
-                                result,
-                                None,
-                                &msg,
-                            );
-                        }
-                        Err(e) => {
-                            let msg = format_error_failure(&request_owned, &e);
-                            record_and_report_failure(
-                                &root,
-                                &session,
-                                &request_owned,
-                                runs,
-                                AttemptResult::Error,
-                                Some(e),
-                                &msg,
-                            );
-                        }
-                    }
-                }
-                Ok(_) => {
-                    let err_text = String::from_utf8_lossy(&err).trim().to_string();
-                    let err_text = if err_text.is_empty() {
-                        format!("combine exited with code 1 without a conflict/check_failed record for {request_owned}")
-                    } else {
-                        err_text
-                    };
-                    let msg = format_error_failure(&request_owned, &err_text);
-                    record_and_report_failure(
-                        &root,
-                        &session,
-                        &request_owned,
-                        current_runs,
-                        AttemptResult::Error,
-                        Some(err_text),
-                        &msg,
-                    );
-                }
-                Err(e) => {
-                    let msg = format_error_failure(&request_owned, &e);
-                    record_and_report_failure(
-                        &root,
-                        &session,
-                        &request_owned,
-                        current_runs,
-                        AttemptResult::Error,
-                        Some(e),
-                        &msg,
-                    );
-                }
-            },
-            other => {
-                let err_text = String::from_utf8_lossy(&err).trim().to_string();
-                let err_text = if err_text.is_empty() {
-                    format!("combine exited with status {other}")
-                } else {
-                    err_text
-                };
-                let msg = format_error_failure(&request_owned, &err_text);
+            ExecutedCombine::Conflict { runs, message } => {
                 record_and_report_failure(
                     &root,
                     &session,
                     &request_owned,
-                    current_runs,
+                    runs,
+                    AttemptResult::Conflict,
+                    None,
+                    &message,
+                );
+            }
+            ExecutedCombine::CheckFailed { runs, message } => {
+                record_and_report_failure(
+                    &root,
+                    &session,
+                    &request_owned,
+                    runs,
+                    AttemptResult::CheckFailed,
+                    None,
+                    &message,
+                );
+            }
+            ExecutedCombine::Error {
+                runs,
+                error,
+                message,
+            } => {
+                record_and_report_failure(
+                    &root,
+                    &session,
+                    &request_owned,
+                    runs,
                     AttemptResult::Error,
-                    Some(err_text),
-                    &msg,
+                    Some(error),
+                    &message,
                 );
             }
         }
@@ -3046,11 +3284,31 @@ pub fn publish_request_with_approval(
             "request {request} is still combining — wait for the combined notification before calling publish"
         ));
     }
-    let statuses = list_requests(surface)?;
-    let status = statuses
-        .into_iter()
-        .find(|s| s.request == request)
-        .ok_or_else(|| format!("unknown request {request}"))?;
+    let find_status = || -> Result<RequestStatus, String> {
+        list_requests(surface)?
+            .into_iter()
+            .find(|s| s.request == request)
+            .ok_or_else(|| format!("unknown request {request}"))
+    };
+    let mut status = find_status()?;
+    if status.state == "waiting" {
+        match combine_ready_request_on_demand(surface, request)? {
+            OnDemandCombineOutcome::Combined => {
+                status = find_status()?;
+            }
+            OnDemandCombineOutcome::AlreadyCombining => {
+                return Err(format!(
+                    "request {request} is still combining — wait for the combined notification before calling publish"
+                ));
+            }
+            OnDemandCombineOutcome::Failed(msg) => {
+                return Err(msg);
+            }
+            OnDemandCombineOutcome::NotReady => {
+                status = find_status()?;
+            }
+        }
+    }
     if status.state != "combined" {
         return Err(format_publish_not_ready(&surface.root, &status)?);
     }
@@ -3741,5 +3999,26 @@ mod tests {
             .resolve(repo.path(), &[bogus_short], &mut metrics)
             .expect_err("whitespace commit input must fail");
         assert!(err.contains("foo commit"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn poisoned_reconcile_lock_returns_error_on_demand_combine() {
+        let repo = init_repo();
+        let surface = make_surface(repo.path().to_path_buf(), "s0000000000000004");
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = surface.reconcile_lock.lock().expect("lock before panic");
+            panic!("poison reconcile lock");
+        }));
+
+        let err = match combine_ready_request_on_demand(&surface, "req-poison") {
+            Err(e) => e,
+            Ok(_) => panic!("poisoned reconcile lock must fail"),
+        };
+        assert!(
+            err.contains("reconcile lock")
+                && err.contains("poisoned")
+                && err.contains("req-poison"),
+            "unexpected error: {err}"
+        );
     }
 }

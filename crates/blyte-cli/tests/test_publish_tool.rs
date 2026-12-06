@@ -463,16 +463,20 @@ fn publish_tool_refuses_unknown_other_surface_unready_combining_and_duplicate_pe
         .unwrap_err();
     assert!(err_other.contains("another surface"), "{err_other}");
 
-    write_completed_run(
-        root,
-        "R-wait",
-        "req-wait",
-        Some("surf-a"),
-        &base_sha,
-        "wait.txt",
-        "wait\n",
-        "Waiting change",
-    );
+    let wait_start = json!({
+        "id": "R-wait",
+        "request": "req-wait",
+        "surface": "surf-a",
+        "started_at": 1700000000u64,
+        "base": "main",
+        "base_sha": base_sha,
+        "research": false,
+    });
+    std::fs::write(
+        root.join(".wt/R-wait.start.json"),
+        serde_json::to_string_pretty(&wait_start).unwrap(),
+    )
+    .unwrap();
     let err_waiting = tool.publish("req-wait", "feat: title", "Body").unwrap_err();
     assert!(err_waiting.contains("waiting"), "{err_waiting}");
 
@@ -486,11 +490,15 @@ fn publish_tool_refuses_unknown_other_surface_unready_combining_and_duplicate_pe
         "bad\n",
         "Failed check change",
     );
+    let bad_tip = git(root, &["rev-parse", "refs/heads/wip/R-bad"]);
     let failed_record = CombineRecord {
         request: "req-failed".to_string(),
         branch: "blyte/req-failed".to_string(),
         base: base_sha.clone(),
-        runs: vec![],
+        runs: vec![blyte_cli::combine::CombinedRun {
+            id: "R-bad".to_string(),
+            tip: bad_tip,
+        }],
         commits: vec![],
         state: CombineState::CheckFailed,
         check: CombineCheck::Ran,
@@ -1008,16 +1016,20 @@ fn publish_auto_still_refuses_other_surface_uncombined_peer_turn_and_moved_branc
         .unwrap_err();
     assert!(err_other.contains("another surface"), "{err_other}");
 
-    write_completed_run(
-        root,
-        "R-wait",
-        "req-wait",
-        Some("surf-a"),
-        &base_sha,
-        "wait.txt",
-        "wait\n",
-        "Waiting commit",
-    );
+    let wait_start = json!({
+        "id": "R-wait",
+        "request": "req-wait",
+        "surface": "surf-a",
+        "started_at": 1700000000u64,
+        "base": "main",
+        "base_sha": base_sha,
+        "research": false,
+    });
+    std::fs::write(
+        root.join(".wt/R-wait.start.json"),
+        serde_json::to_string_pretty(&wait_start).unwrap(),
+    )
+    .unwrap();
     let err_uncombined = tool.publish("req-wait", "feat: title", "Body").unwrap_err();
     assert!(
         err_uncombined.contains("not ready to publish"),
@@ -1374,26 +1386,25 @@ fn publish_not_ready_explains_combine_pending_running_review_and_check_failed() 
 
     write_completed_run(
         root,
-        "R-pass",
-        "req-combine-pending",
+        "R-held",
+        "req-held",
         Some("surf-a"),
         &base_sha,
-        "pass.txt",
-        "pass\n",
-        "Passed change",
+        "held.txt",
+        "held\n",
+        "Held change",
     );
-    let err_pending = tool
-        .publish("req-combine-pending", "feat: ready soon", "Body")
+    blyte_cli::queue_actions::set_hold(root, "R-held", "waiting for review", 1700000100).unwrap();
+    let err_held = tool
+        .publish("req-held", "feat: held run", "Body")
         .unwrap_err();
     assert!(
-        err_pending.contains("state: waiting"),
-        "expected waiting state: {err_pending}"
+        err_held.contains("state: waiting"),
+        "expected waiting state: {err_held}"
     );
     assert!(
-        err_pending.contains(
-            "all runs passed; combine runs automatically once this turn finishes — wait for the combined notification before calling publish"
-        ),
-        "expected combine-pending hint: {err_pending}"
+        err_held.contains("on hold: R-held"),
+        "expected on-hold hint: {err_held}"
     );
 
     for run_id in ["R-run-1", "R-run-2"] {

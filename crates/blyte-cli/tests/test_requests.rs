@@ -3468,6 +3468,470 @@ fn failed_zero_commit_run_without_start_base_does_not_report_already_merged() {
     );
 }
 
+fn start_clean_mock_review_server() -> u16 {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::OnceLock;
+
+    static PORT: OnceLock<u16> = OnceLock::new();
+    *PORT.get_or_init(|| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let body = serde_json::json!({
+                "id": "rev-od-1",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": r#"{"concerns": [], "fallbacks": []}"#,
+                    },
+                    "finish_reason": "stop",
+                }],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 5,
+                    "total_tokens": 15,
+                }
+            })
+            .to_string();
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let _ = stream.read(&mut buf);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        port
+    })
+}
+
+fn run_blyte_offline(dir: &Path, args: &[&str]) -> std::process::Output {
+    use std::sync::OnceLock;
+
+    static HOME_DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
+    let home = HOME_DIR
+        .get_or_init(|| tempfile::TempDir::new().unwrap())
+        .path();
+    let review_port = start_clean_mock_review_server();
+    Command::new(env!("CARGO_BIN_EXE_blyte"))
+        .args(args)
+        .current_dir(dir)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home)
+        .env("BLYTE_STATE_DIR", home.join("state"))
+        .env("BLYTE_NO_UPDATE_CHECK", "1")
+        .env("BLYTE_NO_KEEP_AWAKE", "1")
+        .env("BLYTE_USAGE_LOG", "off")
+        .env("BLYTE_ENV_FILE", "")
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("GOOGLE_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("OLLAMA_HOST")
+        .env_remove("OLLAMA_API_KEY")
+        .env(
+            "OPENAI_BASE_URL",
+            format!("http://127.0.0.1:{review_port}/v1"),
+        )
+        .env("OPENAI_API_KEY", "test")
+        .env("BLYTE_MODEL", "openai/gemini-3.8-flash")
+        .output()
+        .expect("blyte failed to launch")
+}
+
+#[test]
+fn publish_after_clean_edit_finish_combines_on_demand_without_duplicate_notification() {
+    let (repo, _base) = init_repo_with_gate("true");
+    let root = repo.path();
+    git(
+        root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/blyte-test.git",
+        ],
+    );
+
+    let start_out = run_blyte_offline(
+        root,
+        &[
+            "edit-start",
+            "E-od",
+            "--task",
+            "Direct edit ready for publish",
+        ],
+    );
+    assert!(
+        start_out.status.success(),
+        "edit-start failed: {}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    let wt = root.join(".wt/E-od");
+    std::fs::write(wt.join("direct.txt"), "edited directly\n").unwrap();
+    git(&wt, &["add", "direct.txt"]);
+    git(&wt, &["commit", "-m", "feat: direct edit"]);
+
+    let finish_out = run_blyte_offline(
+        root,
+        &[
+            "edit-finish",
+            "E-od",
+            "--request",
+            "req-edit-od",
+            "--surface",
+            "s00000000000000aa",
+        ],
+    );
+    assert!(
+        finish_out.status.success(),
+        "edit-finish failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&finish_out.stdout),
+        String::from_utf8_lossy(&finish_out.stderr)
+    );
+    assert!(
+        !root.join(".wt/combined/req-edit-od.json").exists(),
+        "combine record must not exist yet before publish"
+    );
+
+    let publisher = FakePublisher::ok("https://github.com/example/blyte-test/pull/501");
+    let (surface, prompts) = make_surface(root.to_path_buf(), publisher.clone());
+    let surface = Arc::new(surface);
+
+    let before = list_requests(&surface).unwrap();
+    let req_before = before
+        .iter()
+        .find(|r| r.request == "req-edit-od")
+        .expect("request should be listed");
+    assert_eq!(req_before.state, "waiting");
+
+    let tool = blyte_cli::requests::SurfacePublishTool::new(Arc::clone(&surface));
+    let outcome = blyte_agent::tools::PublishTool::publish(
+        &tool,
+        "req-edit-od",
+        "feat: publish direct edit immediately",
+        "Combined on demand right after edit-finish.",
+    )
+    .expect("publish should combine on demand and succeed in one call");
+    assert_eq!(outcome, "https://github.com/example/blyte-test/pull/501");
+
+    let rec = blyte_cli::requests::load_combine_record(root, "req-edit-od")
+        .unwrap()
+        .expect("combine record should exist after on-demand combine");
+    assert_eq!(rec.state, CombineState::Combined);
+    let attempt = load_attempt_record(root, "req-edit-od")
+        .unwrap()
+        .expect("attempt record should exist after on-demand combine");
+    assert_eq!(attempt.result, AttemptResult::Combined);
+    assert!(attempt.reported);
+
+    assert_eq!(publisher.push_calls.lock().unwrap().len(), 1);
+    assert_eq!(publisher.pr_calls.lock().unwrap().len(), 1);
+
+    assert!(
+        !maybe_combine(&surface, "req-edit-od").unwrap(),
+        "background maybe_combine must not re-combine an already on-demand combined request"
+    );
+    let _ = route(&surface, &get(&surface, "/api/runs"), now_secs() + 1);
+    surface.requests.wait_all_idle();
+    assert!(
+        prompts.lock().unwrap().is_empty(),
+        "reconciler must not emit duplicate combine notifications: {:?}",
+        prompts.lock().unwrap()
+    );
+}
+
+#[test]
+fn publish_combines_on_demand_and_reconciler_does_not_duplicate_when_approval_denied() {
+    let (repo, base) = init_repo_with_gate("true");
+    let root = repo.path();
+    std::fs::write(
+        root.join("blyte.toml"),
+        "[dispatch]\ngate = \"true\"\n\n[surface]\npublish = \"ask\"\n",
+    )
+    .unwrap();
+    git(
+        root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/blyte-test.git",
+        ],
+    );
+    git(root, &["update-ref", "refs/remotes/origin/main", &base]);
+    git(
+        root,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    let now = now_secs();
+
+    create_run_branch(root, "R-ask-od", &base, "ask.txt", "ask\n", "feat: ask od");
+    write_start_file(root, "R-ask-od", Some("req-ask-od"), &base, now, false);
+    write_summary(root, "R-ask-od", "verified", Some("wip/R-ask-od"));
+    write_checks(root, "R-ask-od", &[]);
+
+    let publisher = FakePublisher::ok("https://github.com/example/blyte-test/pull/502");
+    let (surface, prompts) = make_surface(root.to_path_buf(), publisher.clone());
+    let surface = Arc::new(surface);
+
+    let surface_bg = Arc::clone(&surface);
+    let responder = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            for entry in surface_bg
+                .session
+                .entries_after(0, Duration::from_millis(20))
+            {
+                if let blyte_cli::session::EntryBody::PublishApprovalRequested { id, .. } =
+                    entry.body
+                {
+                    let resp = route(
+                        &surface_bg,
+                        &Request {
+                            method: "POST".to_string(),
+                            path: format!("/api/session/approvals/{id}"),
+                            query: Vec::new(),
+                            headers: vec![(
+                                TOKEN_HEADER.to_ascii_lowercase(),
+                                surface_bg.token.clone(),
+                            )],
+                            body: serde_json::to_vec(&json!({ "answer": "no" })).unwrap(),
+                        },
+                        now + 1,
+                    );
+                    assert_eq!(resp.status, 200, "body: {:?}", resp.body);
+                    return;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for publish approval prompt"
+            );
+        }
+    });
+
+    let tool = blyte_cli::requests::SurfacePublishTool::new(Arc::clone(&surface));
+    let err = blyte_agent::tools::PublishTool::publish(
+        &tool,
+        "req-ask-od",
+        "feat: declined after combine",
+        "Body",
+    )
+    .unwrap_err();
+    responder.join().unwrap();
+    assert!(err.contains("declined"), "expected declined error: {err}");
+
+    let rec = blyte_cli::requests::load_combine_record(root, "req-ask-od")
+        .unwrap()
+        .expect("combine record should be written");
+    assert_eq!(rec.state, CombineState::Combined);
+    let attempt = load_attempt_record(root, "req-ask-od")
+        .unwrap()
+        .expect("attempt record should be written");
+    assert_eq!(attempt.result, AttemptResult::Combined);
+    assert!(attempt.reported);
+
+    assert!(
+        !maybe_combine(&surface, "req-ask-od").unwrap(),
+        "reconciler must not re-combine after on-demand combine even when publish was declined"
+    );
+    let _ = route(&surface, &get(&surface, "/api/runs"), now + 2);
+    surface.requests.wait_all_idle();
+    assert!(
+        prompts.lock().unwrap().is_empty(),
+        "reconciler must not emit a spurious combine_ok notification: {:?}",
+        prompts.lock().unwrap()
+    );
+    assert!(publisher.push_calls.lock().unwrap().is_empty());
+    assert!(publisher.pr_calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn publish_does_not_combine_while_running_or_awaiting_review() {
+    let (repo, base) = init_repo_with_gate("true");
+    let root = repo.path();
+    git(
+        root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/blyte-test.git",
+        ],
+    );
+    let now = now_secs();
+
+    write_start_file(root, "R-still", Some("req-still"), &base, now, false);
+
+    create_run_branch(root, "R-flag", &base, "flag.txt", "flag\n", "feat: flagged");
+    write_start_file(root, "R-flag", Some("req-flagged"), &base, now, false);
+    write_summary(root, "R-flag", "verified", Some("wip/R-flag"));
+    write_checks(root, "R-flag", &["model review flagged an issue"]);
+
+    let publisher = FakePublisher::ok("https://github.com/example/blyte-test/pull/503");
+    let (surface, prompts) = make_surface(root.to_path_buf(), publisher.clone());
+    let surface = Arc::new(surface);
+    let tool = blyte_cli::requests::SurfacePublishTool::new(Arc::clone(&surface));
+
+    let err_running =
+        blyte_agent::tools::PublishTool::publish(&tool, "req-still", "feat: still running", "Body")
+            .unwrap_err();
+    assert!(err_running.contains("state: waiting"), "{err_running}");
+    assert!(
+        err_running.contains("still running: R-still"),
+        "{err_running}"
+    );
+    assert!(!root.join(".wt/combined/req-still.json").exists());
+
+    let err_review = blyte_agent::tools::PublishTool::publish(
+        &tool,
+        "req-flagged",
+        "feat: needs review",
+        "Body",
+    )
+    .unwrap_err();
+    assert!(err_review.contains("state: waiting"), "{err_review}");
+    assert!(err_review.contains("awaiting review"), "{err_review}");
+    assert!(!root.join(".wt/combined/req-flagged.json").exists());
+
+    assert!(publisher.push_calls.lock().unwrap().is_empty());
+    assert!(publisher.pr_calls.lock().unwrap().is_empty());
+    assert!(prompts.lock().unwrap().is_empty());
+}
+
+#[test]
+fn publish_on_demand_combine_surfaces_conflict_check_failed_and_error_cleanly() {
+    let (repo, base) = init_repo_with_gate("true");
+    let root = repo.path();
+    git(
+        root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/blyte-test.git",
+        ],
+    );
+    let now = now_secs();
+
+    create_run_branch(
+        root,
+        "C-1",
+        &base,
+        "shared.txt",
+        "line from c1\n",
+        "feat: c1",
+    );
+    create_run_branch(
+        root,
+        "C-2",
+        &base,
+        "shared.txt",
+        "line from c2\n",
+        "feat: c2",
+    );
+    for id in ["C-1", "C-2"] {
+        write_start_file(root, id, Some("req-od-conflict"), &base, now, false);
+        write_summary(root, id, "verified", Some(&format!("wip/{id}")));
+        write_checks(root, id, &[]);
+    }
+
+    let publisher = FakePublisher::ok("https://github.com/example/blyte-test/pull/504");
+    let (surface, prompts) = make_surface(root.to_path_buf(), publisher.clone());
+    let surface = Arc::new(surface);
+    let tool = blyte_cli::requests::SurfacePublishTool::new(Arc::clone(&surface));
+
+    let err_conflict = blyte_agent::tools::PublishTool::publish(
+        &tool,
+        "req-od-conflict",
+        "feat: conflicting",
+        "Body",
+    )
+    .unwrap_err();
+    assert!(
+        err_conflict.contains("state: conflict") && err_conflict.contains("shared.txt"),
+        "expected exact conflict failure: {err_conflict}"
+    );
+    assert!(!err_conflict.contains("state: waiting"), "{err_conflict}");
+    assert!(!maybe_combine(&surface, "req-od-conflict").unwrap());
+
+    std::fs::write(
+        root.join("blyte.toml"),
+        "[dispatch]\ngate = \"echo gate_boom >&2; exit 1\"\n",
+    )
+    .unwrap();
+    create_run_branch(root, "CF-1", &base, "cf.txt", "cf\n", "feat: cf");
+    write_start_file(root, "CF-1", Some("req-od-checkfail"), &base, now, false);
+    write_summary(root, "CF-1", "verified", Some("wip/CF-1"));
+    write_checks(root, "CF-1", &[]);
+
+    let err_cf = blyte_agent::tools::PublishTool::publish(
+        &tool,
+        "req-od-checkfail",
+        "feat: failing gate",
+        "Body",
+    )
+    .unwrap_err();
+    assert!(
+        err_cf.contains("state: check_failed") && err_cf.contains("gate_boom"),
+        "expected exact check_failed failure: {err_cf}"
+    );
+    assert!(!err_cf.contains("state: waiting"), "{err_cf}");
+    assert!(!maybe_combine(&surface, "req-od-checkfail").unwrap());
+
+    std::fs::write(root.join("blyte.toml"), "[dispatch]\ngate = \"true\"\n").unwrap();
+    let other_base = fast_import_commit(
+        root,
+        "other-base",
+        Some(&base),
+        &[("other-base.txt", "other\n")],
+        "chore: other base",
+    );
+    create_run_branch(root, "ER-1", &base, "er1.txt", "one\n", "feat: er1");
+    create_run_branch(root, "ER-2", &other_base, "er2.txt", "two\n", "feat: er2");
+    write_start_file(root, "ER-1", Some("req-od-error"), &base, now, false);
+    write_start_file(root, "ER-2", Some("req-od-error"), &other_base, now, false);
+    write_summary(root, "ER-1", "verified", Some("wip/ER-1"));
+    write_summary(root, "ER-2", "verified", Some("wip/ER-2"));
+    write_checks(root, "ER-1", &[]);
+    write_checks(root, "ER-2", &[]);
+
+    let err_error = blyte_agent::tools::PublishTool::publish(
+        &tool,
+        "req-od-error",
+        "feat: combine error",
+        "Body",
+    )
+    .unwrap_err();
+    assert!(
+        err_error.contains("state: error"),
+        "expected exact combine error: {err_error}"
+    );
+    assert!(!err_error.contains("state: waiting"), "{err_error}");
+    assert!(!maybe_combine(&surface, "req-od-error").unwrap());
+
+    let _ = route(&surface, &get(&surface, "/api/runs"), now + 3);
+    surface.requests.wait_all_idle();
+    assert!(
+        prompts.lock().unwrap().is_empty(),
+        "reconciler must not emit duplicate combine_failed notifications: {:?}",
+        prompts.lock().unwrap()
+    );
+    assert!(publisher.push_calls.lock().unwrap().is_empty());
+    assert!(publisher.pr_calls.lock().unwrap().is_empty());
+}
+
 #[test]
 fn waiting_request_with_failed_followup_at_recorded_tip_does_not_report_landed() {
     let (repo, base) = init_repo_with_gate("true");
