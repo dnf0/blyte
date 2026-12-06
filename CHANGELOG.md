@@ -1,3 +1,9 @@
+## v0.113.0 (2026-12-06)
+
+### Feat
+
+- **surface,cli**: surface pending reviews with top-bar badge and remove dead Rust and UI code (#617)
+
 ## v0.112.0 (2026-12-06)
 
 ### Feat
