@@ -104,7 +104,9 @@ fn research_defaults_to_a_tight_budget_and_flags_still_win() {
 #[test]
 fn dispatch_defaults_to_unlimited_budgets_and_respects_opt_in_caps() {
     let d = tempfile::tempdir().unwrap();
-    let r = d.path();
+    let repo = d.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let r = repo.as_path();
     git(r, &["init", "-q"]);
     std::fs::write(r.join("f.txt"), "a\n").unwrap();
     git(r, &["add", "."]);
