@@ -494,3 +494,66 @@ pub fn open_pull_request_with_gh_detailed(
         warnings,
     })
 }
+
+/// Update an already-open pull request's title and body via `gh pr edit`.
+pub fn edit_pull_request(
+    root: &Path,
+    pr_url: &str,
+    title: &str,
+    body: &str,
+) -> Result<String, String> {
+    edit_pull_request_with_gh(root, pr_url, title, body, OsStr::new("gh"))
+}
+
+/// Update an already-open pull request's title and body with an explicit `gh` binary path.
+pub fn edit_pull_request_with_gh(
+    root: &Path,
+    pr_url: &str,
+    title: &str,
+    body: &str,
+    gh_bin: &OsStr,
+) -> Result<String, String> {
+    let title = title.trim();
+    validate_pr_title(title)?;
+    let pr_url = pr_url.trim();
+    let pr_number = extract_pr_number_from_url(pr_url).ok_or_else(|| {
+        format!(
+            "cannot update existing pull request '{pr_url}': could not parse pull request number from URL"
+        )
+    })?;
+    ensure_origin_remote(root)?;
+
+    let pr_number_str = pr_number.to_string();
+    let label = format!("gh pr edit {pr_number}");
+    match run_gh(
+        root,
+        gh_bin,
+        &[
+            "pr",
+            "edit",
+            &pr_number_str,
+            "--title",
+            title,
+            "--body",
+            body,
+        ],
+        &label,
+    ) {
+        Ok(_) => Ok(pr_url.to_string()),
+        Err(e) => {
+            if e.starts_with("gh CLI is not installed") || e.starts_with("gh is not signed in") {
+                return Err(e);
+            }
+            let lower = e.to_ascii_lowercase();
+            if lower.contains("closed") || lower.contains("merged") {
+                Err(format!(
+                    "cannot update pull request #{pr_number} ({pr_url}): the pull request appears to be closed or merged on GitHub ({e}); check its status on GitHub or archive/land the request"
+                ))
+            } else {
+                Err(format!(
+                    "cannot update pull request #{pr_number} ({pr_url}): {e}; verify the pull request is still open on GitHub"
+                ))
+            }
+        }
+    }
+}

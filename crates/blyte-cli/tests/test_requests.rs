@@ -64,9 +64,17 @@ struct PrCall {
     body: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EditCall {
+    pr_url: String,
+    title: String,
+    body: String,
+}
+
 struct FakePublisher {
     push_calls: Mutex<Vec<PushCall>>,
     pr_calls: Mutex<Vec<PrCall>>,
+    edit_calls: Mutex<Vec<EditCall>>,
     push_result: Mutex<Result<(), String>>,
     pr_result: Mutex<Result<String, String>>,
 }
@@ -76,6 +84,7 @@ impl FakePublisher {
         Arc::new(Self {
             push_calls: Mutex::new(Vec::new()),
             pr_calls: Mutex::new(Vec::new()),
+            edit_calls: Mutex::new(Vec::new()),
             push_result: Mutex::new(Ok(())),
             pr_result: Mutex::new(Ok(pr_url.to_string())),
         })
@@ -111,6 +120,24 @@ impl Publisher for FakePublisher {
             body: body.to_string(),
         });
         self.pr_result.lock().unwrap().clone()
+    }
+
+    fn edit_pull_request(
+        &self,
+        _root: &Path,
+        pr_url: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<String, String> {
+        self.edit_calls.lock().unwrap().push(EditCall {
+            pr_url: pr_url.to_string(),
+            title: title.to_string(),
+            body: body.to_string(),
+        });
+        match self.pr_result.lock().unwrap().clone() {
+            Ok(_) => Ok(pr_url.to_string()),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -3483,4 +3510,81 @@ fn waiting_request_with_failed_followup_at_recorded_tip_does_not_report_landed()
         );
         assert_eq!(reqs[0]["landed"], false);
     }
+}
+
+#[test]
+fn pull_request_route_edits_existing_open_pr_and_validates_title_first() {
+    let (repo, base) = init_repo_with_gate("true");
+    let root = repo.path();
+    let now = now_secs();
+
+    create_run_branch(root, "EP1", &base, "ep1.txt", "v1\n", "feat: ep1");
+    write_start_file(root, "EP1", Some("req-edit-pr"), &base, now, false);
+    write_summary(root, "EP1", "verified", Some("wip/EP1"));
+    write_checks(root, "EP1", &[]);
+
+    let pr_url = "https://github.com/example/repo/pull/77";
+    let fake = FakePublisher::ok(pr_url);
+    let (surface, _prompts) = make_surface(root.to_path_buf(), fake.clone());
+
+    assert!(maybe_combine(&surface, "req-edit-pr").unwrap());
+    surface.requests.wait_for_idle("req-edit-pr");
+
+    let push_resp = route(
+        &surface,
+        &post_json_with_token(
+            "/api/requests/req-edit-pr/push",
+            Some(&surface.token),
+            &json!({}),
+        ),
+        now,
+    );
+    assert_eq!(push_resp.status, 200);
+
+    let first_pr = route(
+        &surface,
+        &post_json_with_token(
+            "/api/requests/req-edit-pr/pull-request",
+            Some(&surface.token),
+            &json!({ "title": "feat: initial pr", "body": "initial body" }),
+        ),
+        now,
+    );
+    assert_eq!(first_pr.status, 200);
+    assert_eq!(parse_json(&first_pr)["url"], pr_url);
+    assert_eq!(fake.pr_calls.lock().unwrap().len(), 1);
+    assert!(fake.edit_calls.lock().unwrap().is_empty());
+
+    let bad_title = route(
+        &surface,
+        &post_json_with_token(
+            "/api/requests/req-edit-pr/pull-request",
+            Some(&surface.token),
+            &json!({ "title": "Not conventional", "body": "bad title" }),
+        ),
+        now,
+    );
+    assert_eq!(bad_title.status, 400);
+    assert!(fake.edit_calls.lock().unwrap().is_empty());
+
+    let edit_pr = route(
+        &surface,
+        &post_json_with_token(
+            "/api/requests/req-edit-pr/pull-request",
+            Some(&surface.token),
+            &json!({ "title": "fix(publish): refine pr", "body": "updated body" }),
+        ),
+        now,
+    );
+    assert_eq!(edit_pr.status, 200, "body: {:?}", edit_pr.body);
+    assert_eq!(parse_json(&edit_pr)["url"], pr_url);
+    assert_eq!(fake.pr_calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        *fake.edit_calls.lock().unwrap(),
+        vec![EditCall {
+            pr_url: pr_url.to_string(),
+            title: "fix(publish): refine pr".to_string(),
+            body: "updated body".to_string(),
+        }]
+    );
 }
