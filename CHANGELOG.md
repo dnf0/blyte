@@ -1,3 +1,9 @@
+## v0.119.0 (2026-12-06)
+
+### Feat
+
+- **surface**: cancel active model turn or ! shell command with Escape (#633)
+
 ## v0.118.0 (2026-12-06)
 
 ### Feat
