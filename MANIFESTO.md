@@ -45,10 +45,14 @@ journal and resume, a loop-breaker, a working set, an action ledger, a note tool
 notes and four context strategies. They were plausible. They did not win on turns, cost or
 completion in repeated runs, so they were removed.
 
-What is left is about 7,200 lines of Rust: one loop, a sealed gate, folded context, bounded
-output, provider retry, persistent shell sessions, in-process search, six providers and a command
-sandbox. A new feature has to beat
-that in measurement, or it does not stay.
+What stays is a lean, separated architecture:
+
+- `blyte-agent` is a small, mechanical implementer loop: a sealed gate, folded context, bounded
+  output, persistent shell sessions, in-process search, and OS sandboxing.
+- `blyte-provider` handles multi-provider streaming, retry, and prompt/context caching.
+- `blyte-cli` adds the live surface, review, and landing workflow.
+
+Every feature — in the core or on the surface — still has to earn its place, or it goes.
 
 ## 5. Mechanical beats clever
 
@@ -64,25 +68,29 @@ Commands run in a persistent shell session, at about 0.7 ms of harness time each
 turns the harness now spends about 2 s of its own time locally. The model's time is the bill; the
 harness's time should round to zero.
 
-## 7. Do one job
+## 7. Separate the work from the steering
 
-Blyte implements. It takes a task, does it and proves it with the gate. Deciding what to build,
-splitting the work and judging whether the result is complete belong to whoever is orchestrating,
-whether that is a person or another agent. That is why blyte has no review mode, no planner and no
-memory across runs. A harness that tries to do everything does each thing worse and costs more
-while it does it.
+The implementer does one job: take a task inside an isolated worktree and offline sandbox, do it,
+and prove it with the sealed gate — with zero orchestration bloat. Everything that steers the work
+lives outside that loop.
+
+In blyte, the live surface handles conversation, MCP and web tools, review, combine, publish, and
+land (and you can just as easily drive the same implementer from another harness). Keeping that
+wall hard is why implementer runs stay fast and cheap. A loop that drags planning, web tools, or
+session state into every implementer turn does every job worse and pays for the weight on every
+turn.
 
 ## 8. Measure what you claim
 
 "Faster" means faster on the same task, from the same commit, run together with the thing you
-compare against. Blyte is developed with paired shadow runs: each change is implemented by blyte
-and by agy on the same task, both results are checked, and every run goes into a ledger. Only
-paired runs count as comparisons. Everything else is an anecdote, and we have been caught treating
-an anecdote as evidence before.
+compare against. Blyte is evaluated with reproducible, same-model, paired harness benchmarks in
+`blyte-eval` — running `blyte` head-to-head against other harnesses on identical tasks, commits,
+and timeouts, checking both results with the same gate. Only paired runs count as comparisons.
+Everything else is an anecdote, and we have been caught treating an anecdote as evidence before.
 
 A number without a paired run behind it is a guess.
 
 ---
 
-The measurements behind these claims are in `docs/research/2026-09-24-harness-research.md`,
-`docs/research/2026-09-27-frontierharness-gemini.md` and the evaluation repository's findings.
+The measurements behind these claims include the harness studies in `docs/research/`, ongoing
+paired harness evaluations in `blyte-eval`, and the linked papers above.

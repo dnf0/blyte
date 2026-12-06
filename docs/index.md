@@ -25,10 +25,10 @@ Prefer the terminal? Run `blyte --terminal`. Pass `--open-in browser` to open in
 ## Explore the docs
 
 <div class="b-cards">
-<a class="b-card b-card-wide" href="workflow/"><strong>The workflow: plan, dispatch, review, land</strong><span>Live SSE streaming, <code>!</code> composer shell mode, <code>Cmd+K</code> palette, live run log tailing, MCP &amp; web integrations, <code>AGENTS.md</code> rules, diffstat review, multi-surface switching, and human-approved merges.</span></a>
+<a class="b-card b-card-wide" href="workflow/"><strong>The workflow: plan, dispatch, review, land</strong><span>Live SSE streaming, <code>!</code>/<code>!!</code> composer shell, <code>Cmd+K</code> palette, <code>Cmd+Shift+F</code> search, <code>Escape</code> cancel, opt-in YOLO mode, MCP &amp; web integrations, live-reloaded <code>AGENTS.md</code>, diffstat review, and human-approved merges.</span></a>
 <a class="b-card" href="getting-started/"><strong>Get set up</strong><span>Install <code>blyte</code>, store credentials, run <code>blyte init</code>, check provider health, and land your first change.</span></a>
 <a class="b-card" href="writing-tasks/"><strong>Write a task</strong><span>How to size direct edits versus implementer runs, structure task files, split parallel work, and write research briefs.</span></a>
-<a class="b-card" href="usage/"><strong>Run and configure blyte</strong><span>Subcommands, <code>blyte.toml</code>, <code>[[surface.auth_checks]]</code>, prompt ablation, MCP CLI, <code>blyte rebuild --reload</code>, containers, and single-shot runs.</span></a>
+<a class="b-card" href="usage/"><strong>Run and configure blyte</strong><span>Subcommands, 3-layer config (<code>config.toml</code>, <code>blyte.toml</code>, <code>--config</code>), <code>[[surface.auth_checks]]</code>, MCP CLI, <code>blyte rebuild --reload</code>, containers, and single-shot runs.</span></a>
 <a class="b-card" href="providers/"><strong>Choose a model and provider</strong><span>Gemini, Vertex AI, Anthropic, OpenAI, OpenRouter, Ollama, and ChatGPT OAuth — routing, context caching, and USD spend.</span></a>
 <a class="b-card" href="security/"><strong>Security and the sandbox</strong><span>macOS Seatbelt and Linux Landlock write isolation, secret redaction, SSRF-safe web tools, and <code>--network=off</code>.</span></a>
 <a class="b-card" href="reports/"><strong>Read a run report</strong><span>Every field of <code>--report</code>: outcome, turns, cost in USD, timing, and sandbox settings.</span></a>
@@ -50,7 +50,7 @@ See [Getting started](getting-started.md#using-blyte-under-another-harness) and 
 ## Background
 
 - [Architecture](architecture.md): crate layout, runtime loop, and internals.
-- [Manifesto](manifesto.md): the design rules behind one loop and a sealed gate.
-- [Roadmap](roadmap.md): planned work and open priorities.
+- [Manifesto](manifesto.md): the design rules behind a lean implementer, a sealed gate, and a separate steering surface.
+- [Roadmap](roadmap.md): planned work and shipped milestones.
 - [ADR 0003](adr/0003-one-loop-implementer.md): the single-loop implementer decision.
 - [Contributing](contributing.md): building from source, running checks, and sending changes.

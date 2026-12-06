@@ -1,6 +1,6 @@
 # Architecture
 
-Component map, runtime loops, and isolation boundaries of `blyte` (`v0.116.0`). See [How it works](how-it-works.md) for the high-level overview.
+Component map, runtime loops, and isolation boundaries of `blyte` (`v0.119.0`). See [How it works](how-it-works.md) for the high-level overview.
 
 ## Workspace & trait seams
 
@@ -47,7 +47,7 @@ Bare `blyte` runs a local `127.0.0.1` HTTP/SSE server (detached by default; `--t
 
 | Subsystem | Module(s) | Behavior |
 |---|---|---|
-| **Web UI** | `assets/surface/{index.html,styles.css,state,chat,review,map,mcp,palette,boot}.js` | Dependency-free modular UI; auto-reloads when `boot_id` or binary changes after `blyte reload` |
+| **Web UI** | `assets/surface/{index.html,styles.css}` + `{state,chat,review,map,mcp,palette,tour,boot}.js` | Dependency-free modular UI with guided tour, `Cmd+Shift+F` search, and `Escape` cancel; auto-reloads when `boot_id` or binary changes after `blyte reload` |
 | **SSE streaming** | `serve.rs` (`GET /api/session/stream`) | Fans out `Provider::complete_streaming` token deltas, tool progress, and turn completion |
 | **Layered config** | `config.rs` | Merges `~/.config/blyte/config.toml` → `<repo>/blyte.toml` → `--config`/`BLYTE_CONFIG` → CLI flags |
 | **Prompt & live rules** | `conversation_text.rs`, `blyte-agent/src/rules.rs` | Assembles tool ref + optional `process.md` + user/repo `AGENTS.md` (12K cap, skill blocks stripped); checks `metadata()` mtime/size between turns for hot reload |
