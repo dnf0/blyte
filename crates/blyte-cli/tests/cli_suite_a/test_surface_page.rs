@@ -8961,7 +8961,7 @@ const assert = require("assert");
   assert.strictEqual(shellCalls.length, 1, "expected exactly one POST /api/shell");
   assert.strictEqual(shellCalls[0].opts.method, "POST");
   assert.strictEqual(shellCalls[0].opts.headers["X-Blyte-Token"], "tok-shell-ui");
-  assert.deepStrictEqual(JSON.parse(shellCalls[0].opts.body), { command: "git status" });
+  assert.deepStrictEqual(JSON.parse(shellCalls[0].opts.body), { command: "git status", quiet: false });
   assert.strictEqual(
     calls.some(c => c.url === "/api/message" || c.url === "/api/session/messages"),
     false,
@@ -10390,9 +10390,10 @@ const assert = require("node:assert");
   assert.strictEqual(indicator.classList.contains("shell-busy"), true);
   assert.strictEqual(
     indicator._noteEl.textContent,
-    "Wait for the current turn to finish before running a shell command"
+    "Will queue to run after the current turn finishes (Ctrl+Enter to interrupt)"
   );
-  assert.strictEqual(sendBtn.disabled, true);
+  assert.strictEqual(sendBtn.disabled, false);
+  assert.strictEqual(sendBtn.textContent, "Queue");
 
   let fetchCalls = 0;
   let resolveFetch = null;
@@ -10402,14 +10403,35 @@ const assert = require("node:assert");
       resolveFetch = resolve;
     });
   };
-  await submitMessage();
-  assert.strictEqual(fetchCalls, 0, "busy shell submission must not call /api/shell");
+  const queuedPromise = submitMessage();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(fetchCalls, 1, "busy shell submission must POST /api/shell to queue");
+  assert.strictEqual(thread.children.length, 0, "busy shell submit must not insert shell-running card");
+  resolveFetch({
+    ok: true,
+    status: 202,
+    async json() {
+      return {
+        queued: true,
+        command: "git status",
+        quiet: false,
+      };
+    },
+  });
+  await queuedPromise;
+  assert.strictEqual(thread.children.length, 1, "queued shell card must be inserted on 202");
+  assert.ok(thread.children[0].innerHTML.includes("shell-queued"), thread.children[0].innerHTML);
+  assert.ok(thread.children[0].innerHTML.includes("queued"), thread.children[0].innerHTML);
+  removeQueuedShellCard("git status");
+  assert.strictEqual(thread.children.length, 0);
 
   sessionBusy = false;
+  input.value = "! git status";
   updateComposerMode();
   assert.strictEqual(sendBtn.disabled, false);
   assert.strictEqual(indicator.classList.contains("shell-busy"), false);
 
+  fetchCalls = 0;
   const submitPromise = submitMessage();
   await new Promise(r => setTimeout(r, 10));
   assert.strictEqual(input.value, "", "textarea must clear immediately on ! submit");
@@ -15816,6 +15838,256 @@ const assert = require("assert");
   assert.deepStrictEqual(fetchCalls[2].body, { enabled: true });
   assert.strictEqual(yoloBtn.textContent, "YOLO ON");
   assert.strictEqual(yoloBtn.getAttribute("data-yolo"), "on");
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn shell_quiet_mode_and_busy_queue_interrupt_flow() {
+    let harness = r##"
+const assert = require("node:assert");
+
+(async () => {
+  const els = new Map();
+  function makeEl(id, extra) {
+    const classes = new Set();
+    const el = Object.assign({
+      id,
+      value: "",
+      placeholder: "",
+      hidden: false,
+      disabled: false,
+      textContent: "",
+      innerHTML: "",
+      style: {},
+      children: [],
+      scrollTop: 0,
+      scrollHeight: 0,
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, force) {
+          if (force === undefined) {
+            if (classes.has(c)) classes.delete(c); else classes.add(c);
+          } else if (force) {
+            classes.add(c);
+          } else {
+            classes.delete(c);
+          }
+          return classes.has(c);
+        },
+        contains(c) { return classes.has(c); },
+      },
+      appendChild(child) {
+        child.parentNode = this;
+        this.children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const idx = this.children.indexOf(child);
+        if (idx !== -1) this.children.splice(idx, 1);
+      },
+      insertAdjacentHTML(_pos, html) {
+        const node = {
+          innerHTML: html,
+          textContent: html,
+          parentNode: this,
+          remove() {
+            const idx = el.children.indexOf(node);
+            if (idx !== -1) el.children.splice(idx, 1);
+          },
+        };
+        this.children.push(node);
+      },
+      querySelector(sel) {
+        if (sel === ".composer-shell-badge") return this._badgeEl || null;
+        if (sel === ".composer-shell-note") return this._noteEl || null;
+        return null;
+      },
+      querySelectorAll() { return []; },
+      focus() {},
+      setSelectionRange() {},
+    }, extra || {});
+    els.set(id, el);
+    return el;
+  }
+
+  const badgeEl = makeEl("shell-badge-node", { textContent: "$ shell" });
+  const noteEl = makeEl("shell-note-node", { textContent: "" });
+  const indicator = makeEl("composer-shell-indicator", {
+    hidden: true,
+    _badgeEl: badgeEl,
+    _noteEl: noteEl,
+  });
+  const form = makeEl("conversation-form");
+  const input = makeEl("conversation-input");
+  const sendBtn = makeEl("conversation-send");
+  const errEl = makeEl("composer-error", { hidden: true });
+  const thread = makeEl("conversation-thread");
+
+  global.window = {
+    innerHeight: 800,
+    addEventListener() {},
+  };
+  global.document = {
+    getElementById(id) { return els.get(id) || null; },
+    createElement() {
+      const wrap = {
+        _html: "",
+        firstElementChild: null,
+        children: [],
+      };
+      Object.defineProperty(wrap, "innerHTML", {
+        get() { return wrap._html; },
+        set(val) {
+          wrap._html = String(val);
+          const child = {
+            innerHTML: wrap._html,
+            parentNode: null,
+            remove() {
+              if (this.parentNode && typeof this.parentNode.removeChild === "function") {
+                this.parentNode.removeChild(this);
+              }
+            },
+            querySelector() { return null; },
+          };
+          wrap.firstElementChild = child;
+          wrap.children = [child];
+        },
+      });
+      return wrap;
+    },
+    addEventListener() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+
+  surfaceToken = "tok-quiet-queue";
+  sessionBusy = false;
+
+  assert.strictEqual(isShellModeValue("!! git status"), true);
+  assert.strictEqual(isQuietShellModeValue("!! git status"), true);
+  assert.strictEqual(isQuietShellModeValue("! git status"), false);
+  assert.strictEqual(parseShellCommand("!!   git status  "), "git status");
+  assert.strictEqual(parseShellCommand("! git status"), "git status");
+
+  input.value = "!! git status";
+  updateComposerMode();
+  assert.strictEqual(indicator.hidden, false);
+  assert.strictEqual(indicator.classList.contains("shell-quiet"), true);
+  assert.strictEqual(form.classList.contains("shell-quiet"), true);
+  assert.strictEqual(badgeEl.textContent, "Shell (quiet)");
+  assert.strictEqual(sendBtn.textContent, "Run");
+
+  const calls = [];
+  let nextStatus = 200;
+  let nextBody = null;
+  global.fetch = async (url, opts) => {
+    calls.push({ url, body: JSON.parse(opts.body) });
+    const status = nextStatus;
+    const body = nextBody;
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      async json() { return body; },
+    };
+  };
+
+  nextStatus = 200;
+  nextBody = {
+    seq: 11,
+    command: "git status",
+    exit_code: 0,
+    output: "clean\n",
+    truncated: false,
+    timed_out: false,
+    duration_ms: 8,
+  };
+  await submitMessage();
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].url, "/api/shell");
+  assert.deepStrictEqual(calls[0].body, { command: "git status", quiet: true });
+  assert.strictEqual(errEl.textContent, "");
+
+  input.value = "! git status";
+  updateComposerMode();
+  assert.strictEqual(indicator.classList.contains("shell-quiet"), false);
+  assert.strictEqual(badgeEl.textContent, "$ shell");
+  nextStatus = 200;
+  nextBody = {
+    seq: 12,
+    command: "git status",
+    exit_code: 0,
+    output: "clean\n",
+    truncated: false,
+    timed_out: false,
+    duration_ms: 9,
+  };
+  await submitMessage();
+  assert.strictEqual(calls.length, 2);
+  assert.deepStrictEqual(calls[1].body, { command: "git status", quiet: false });
+
+  input.value = "!!   ";
+  await submitMessage();
+  assert.strictEqual(calls.length, 2, "blank !! must not call /api/shell");
+  assert.strictEqual(errEl.textContent, "Enter a shell command after !!");
+
+  sessionBusy = true;
+  populateComposerShellCommand("cargo test");
+  assert.strictEqual(input.value, "! cargo test");
+  assert.strictEqual(sendBtn.disabled, false);
+  assert.strictEqual(sendBtn.textContent, "Queue");
+
+  nextStatus = 202;
+  nextBody = { queued: true, command: "cargo test", quiet: false };
+  await submitMessage();
+  assert.strictEqual(calls.length, 3);
+  assert.deepStrictEqual(calls[2].body, { command: "cargo test", quiet: false });
+  assert.strictEqual(errEl.textContent, "");
+  assert.strictEqual(thread.children.length, 1);
+  assert.ok(thread.children[0].innerHTML.includes("shell-queued"));
+  assert.ok(thread.children[0].innerHTML.includes("cargo test"));
+
+  input.value = "!! ls -la";
+  updateComposerMode();
+  assert.strictEqual(badgeEl.textContent, "Shell (quiet)");
+  assert.strictEqual(sendBtn.textContent, "Queue");
+  nextStatus = 202;
+  nextBody = { queued: true, command: "ls -la", quiet: true };
+  await submitMessage();
+  assert.strictEqual(calls.length, 4);
+  assert.deepStrictEqual(calls[3].body, { command: "ls -la", quiet: true });
+  assert.strictEqual(thread.children.length, 2);
+  assert.ok(thread.children[1].innerHTML.includes("shell-exit-quiet"));
+
+  removeQueuedShellCard("cargo test");
+  assert.strictEqual(thread.children.length, 1);
+  removeQueuedShellCard("ls -la");
+  assert.strictEqual(thread.children.length, 0);
+
+  input.value = "!! echo urgent";
+  nextStatus = 200;
+  nextBody = {
+    seq: 13,
+    command: "echo urgent",
+    exit_code: 0,
+    output: "urgent\n",
+    truncated: false,
+    timed_out: false,
+    duration_ms: 4,
+  };
+  await submitMessage({ interrupt: true });
+  assert.strictEqual(calls.length, 5);
+  assert.deepStrictEqual(calls[4].body, {
+    command: "echo urgent",
+    quiet: true,
+    interrupt: true,
+  });
+  assert.strictEqual(errEl.textContent, "");
 })().catch(err => {
   console.error(err);
   process.exit(1);

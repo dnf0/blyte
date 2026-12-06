@@ -172,7 +172,7 @@ fn supersedes_reference_triggers_gh_pr_close_with_comment_after_create() {
     let result = open_pull_request_with_gh_detailed(
         &work,
         "feat/supersede-one",
-        "Improve workflow",
+        "feat: improve workflow",
         body,
         fake_gh.as_os_str(),
     )
@@ -207,7 +207,7 @@ fn multiple_superseded_refs_are_case_insensitive_deduplicated_and_ignore_self() 
     let url = open_pull_request_with_gh(
         &work,
         "feat/supersede-multi",
-        "Multi supersede",
+        "feat: multi supersede",
         body,
         fake_gh.as_os_str(),
     )
@@ -244,7 +244,7 @@ fn nonzero_gh_pr_close_does_not_fail_publish_and_records_warning() {
     let result = open_pull_request_with_gh_detailed(
         &work,
         "feat/supersede-already-closed",
-        "Keep going after close failure",
+        "fix: keep going after close failure",
         body,
         fake_gh.as_os_str(),
     )
@@ -285,7 +285,7 @@ fn body_without_supersedes_does_not_invoke_gh_pr_close() {
     let result = open_pull_request_with_gh_detailed(
         &work,
         "feat/no-supersede",
-        "Regular PR",
+        "chore: regular PR",
         body,
         fake_gh.as_os_str(),
     )

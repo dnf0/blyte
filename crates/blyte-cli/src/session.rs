@@ -1016,6 +1016,19 @@ pub struct ShellCommandResult {
     pub timed_out: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct QueuedShellCommand {
+    pub queued: bool,
+    pub command: String,
+    pub quiet: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShellSubmission {
+    Completed(ShellCommandResult),
+    Queued(QueuedShellCommand),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShellRunError {
     EmptyCommand,
@@ -1708,7 +1721,7 @@ struct PendingShellRequest {
     timeout: Duration,
     mcp: Option<Arc<crate::mcp::McpManager>>,
     wake_model: bool,
-    reply: std::sync::mpsc::Sender<Result<ShellCommandResult, ShellRunError>>,
+    reply: Option<std::sync::mpsc::Sender<Result<ShellCommandResult, ShellRunError>>>,
 }
 
 struct PendingClearRequest {
@@ -2008,7 +2021,7 @@ struct SessionState {
     attachments_root: Option<PathBuf>,
     write_failure_noticed: bool,
     queue: VecDeque<QueuedMessage>,
-    pending_shell: Option<PendingShellRequest>,
+    pending_shells: VecDeque<PendingShellRequest>,
     pending_clear: Option<PendingClearRequest>,
     session_prefix: String,
     request_seq: u64,
@@ -2047,6 +2060,12 @@ impl SessionState {
             }
         }
         count + waiting_peers
+    }
+
+    fn has_runnable_message(&self) -> bool {
+        self.queue
+            .iter()
+            .any(|msg| msg.peer.is_none() || self.peer_turns_since_user < MAX_PEER_TURNS)
     }
 
     fn take_next_runnable(&mut self) -> Option<QueuedMessage> {
@@ -2213,7 +2232,7 @@ impl Shared {
                 attachments_root: None,
                 write_failure_noticed: false,
                 queue: VecDeque::new(),
-                pending_shell: None,
+                pending_shells: VecDeque::new(),
                 pending_clear: None,
                 session_prefix: new_session_prefix(),
                 request_seq: 0,
@@ -2324,7 +2343,7 @@ impl Shared {
             attachments_root,
             write_failure_noticed: false,
             queue: VecDeque::new(),
-            pending_shell: None,
+            pending_shells: VecDeque::new(),
             pending_clear: None,
             session_prefix: new_session_prefix(),
             request_seq: 0,
@@ -2943,7 +2962,7 @@ impl Session {
         let mut state = self.guard.shared.lock_state();
         if state.busy
             || !state.queue.is_empty()
-            || state.pending_shell.is_some()
+            || !state.pending_shells.is_empty()
             || state.pending_clear.is_some()
         {
             return Err("cannot reload while a turn is in progress");
@@ -3019,7 +3038,7 @@ impl Session {
             }
             if state.busy
                 || !state.queue.is_empty()
-                || state.pending_shell.is_some()
+                || !state.pending_shells.is_empty()
                 || state.pending_clear.is_some()
             {
                 return Err(ClearContextError::Conflict(
@@ -3131,7 +3150,7 @@ impl Session {
             }
             if state.busy
                 || !state.queue.is_empty()
-                || state.pending_shell.is_some()
+                || !state.pending_shells.is_empty()
                 || state.pending_clear.is_some()
             {
                 return Err(ShellRunError::Conflict(
@@ -3142,18 +3161,115 @@ impl Session {
             state.busy = true;
             state.surface_state = SurfaceState::Working;
             state.current_doing = Some(format!("! {trimmed}"));
-            state.pending_shell = Some(PendingShellRequest {
+            state.pending_shells.push_back(PendingShellRequest {
                 root,
                 command: trimmed.to_string(),
                 timeout,
                 mcp,
                 wake_model,
-                reply: tx,
+                reply: Some(tx),
             });
             self.guard.shared.work_cv.notify_one();
         }
         rx.recv()
             .map_err(|_| ShellRunError::Failed("session worker stopped".to_string()))?
+    }
+
+    pub fn submit_shell(
+        &self,
+        root: PathBuf,
+        command: &str,
+        mcp: Option<Arc<crate::mcp::McpManager>>,
+        wake_model: bool,
+        interrupt: bool,
+    ) -> Result<ShellSubmission, ShellRunError> {
+        self.submit_shell_with_timeout(root, command, SHELL_TIMEOUT, mcp, wake_model, interrupt)
+    }
+
+    pub fn submit_shell_with_timeout(
+        &self,
+        root: PathBuf,
+        command: &str,
+        timeout: Duration,
+        mcp: Option<Arc<crate::mcp::McpManager>>,
+        wake_model: bool,
+        interrupt: bool,
+    ) -> Result<ShellSubmission, ShellRunError> {
+        let trimmed = command.trim();
+        if trimmed.is_empty() {
+            return Err(ShellRunError::EmptyCommand);
+        }
+        let (rx_opt, denied, sync_needed) = {
+            let mut state = self.guard.shared.lock_state();
+            if state.closed {
+                return Err(ShellRunError::Failed("session is closed".to_string()));
+            }
+            if state.reloading {
+                return Err(ShellRunError::Conflict(
+                    "cannot run a shell command while reload is in progress".to_string(),
+                ));
+            }
+            let is_busy = state.busy
+                || !state.queue.is_empty()
+                || !state.pending_shells.is_empty()
+                || state.pending_clear.is_some();
+            if !is_busy {
+                let (tx, rx) = std::sync::mpsc::channel();
+                state.busy = true;
+                state.surface_state = SurfaceState::Working;
+                state.current_doing = Some(format!("! {trimmed}"));
+                state.pending_shells.push_back(PendingShellRequest {
+                    root,
+                    command: trimmed.to_string(),
+                    timeout,
+                    mcp,
+                    wake_model,
+                    reply: Some(tx),
+                });
+                (Some(rx), false, false)
+            } else if interrupt {
+                let (tx, rx) = std::sync::mpsc::channel();
+                state.pending_shells.push_front(PendingShellRequest {
+                    root,
+                    command: trimmed.to_string(),
+                    timeout,
+                    mcp,
+                    wake_model,
+                    reply: Some(tx),
+                });
+                let (denied, sync_needed) = state.cancel_active_turn();
+                (Some(rx), denied, sync_needed)
+            } else {
+                state.pending_shells.push_back(PendingShellRequest {
+                    root,
+                    command: trimmed.to_string(),
+                    timeout,
+                    mcp,
+                    wake_model,
+                    reply: None,
+                });
+                (None, false, false)
+            }
+        };
+        if sync_needed {
+            sync_activity_hook(&self.guard.shared);
+        }
+        if denied {
+            self.guard.shared.approval_cv.notify_all();
+            self.guard.shared.log_cv.notify_all();
+        }
+        self.guard.shared.work_cv.notify_one();
+        match rx_opt {
+            Some(rx) => rx
+                .recv()
+                .map_err(|_| ShellRunError::Failed("session worker stopped".to_string()))?
+                .map(ShellSubmission::Completed),
+            None => Ok(ShellSubmission::Queued(QueuedShellCommand {
+                queued: true,
+                command: trimmed.to_string(),
+                quiet: !wake_model,
+            })),
+        }
     }
 
     pub fn entries_after(&self, after: u64, wait: Duration) -> Vec<Entry> {
@@ -3185,7 +3301,7 @@ impl Session {
             model: state.model.clone(),
             effort: state.effort.clone(),
             busy: state.busy,
-            queued: state.queue.len(),
+            queued: state.queue.len() + state.pending_shells.len(),
             last_seq: state.last_seq,
             state: state.surface_state,
         }
@@ -3460,7 +3576,10 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                 if let Some(req) = state.pending_clear.take() {
                     break WorkerJob::Clear { req };
                 }
-                if let Some(req) = state.pending_shell.take() {
+                if let Some(req) = state.pending_shells.pop_front() {
+                    state.busy = true;
+                    state.surface_state = SurfaceState::Working;
+                    state.current_doing = Some(format!("! {}", req.command));
                     let effective_model = state.effective_model();
                     break WorkerJob::Shell {
                         req,
@@ -3540,15 +3659,24 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                                             "blyte: could not redact shell output: {err}"
                                         ),
                                     });
-                                    state.surface_state = SurfaceState::Idle;
-                                    state.current_doing = None;
-                                    state.busy = false;
+                                    if !state.pending_shells.is_empty()
+                                        || state.has_runnable_message()
+                                    {
+                                        state.surface_state = SurfaceState::Working;
+                                        state.current_doing = None;
+                                    } else {
+                                        state.surface_state = SurfaceState::Idle;
+                                        state.current_doing = None;
+                                        state.busy = false;
+                                    }
                                 }
                                 sync_activity_hook(&shared);
                                 shared.log_cv.notify_all();
-                                let _ = req.reply.send(Err(ShellRunError::Failed(format!(
-                                    "could not redact shell output: {err}"
-                                ))));
+                                if let Some(reply) = req.reply {
+                                    let _ = reply.send(Err(ShellRunError::Failed(format!(
+                                        "could not redact shell output: {err}"
+                                    ))));
+                                }
                                 continue;
                             }
                         };
@@ -3612,6 +3740,11 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                                     peer: None,
                                 });
                                 state.surface_state = SurfaceState::Working;
+                            } else if !state.pending_shells.is_empty()
+                                || state.has_runnable_message()
+                            {
+                                state.surface_state = SurfaceState::Working;
+                                state.current_doing = None;
                             } else {
                                 state.surface_state = SurfaceState::Idle;
                                 state.current_doing = None;
@@ -3634,16 +3767,31 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                     Err(err) => {
                         {
                             let mut state = shared.lock_state();
-                            state.surface_state = SurfaceState::Idle;
-                            state.current_doing = None;
-                            state.busy = false;
+                            if req.reply.is_none() {
+                                state.push_entry(EntryBody::Error {
+                                    message: format!(
+                                        "blyte: shell command `{}` failed: {err}",
+                                        req.command
+                                    ),
+                                });
+                            }
+                            if !state.pending_shells.is_empty() || state.has_runnable_message() {
+                                state.surface_state = SurfaceState::Working;
+                                state.current_doing = None;
+                            } else {
+                                state.surface_state = SurfaceState::Idle;
+                                state.current_doing = None;
+                                state.busy = false;
+                            }
                         }
                         sync_activity_hook(&shared);
                         shared.log_cv.notify_all();
                         Err(ShellRunError::Failed(err))
                     }
                 };
-                let _ = req.reply.send(response);
+                if let Some(reply) = req.reply {
+                    let _ = reply.send(response);
+                }
                 continue;
             }
             WorkerJob::Message {
@@ -3787,14 +3935,18 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
         {
             let mut state = shared.lock_state();
             state.context_stats = stats;
-            let seen_recently = state.last_seen.is_some_and(|at| {
-                at >= started && finished.saturating_duration_since(at) <= SEEN_GRACE_WINDOW
-            });
-            state.surface_state = if seen_recently {
-                SurfaceState::Idle
+            if !state.pending_shells.is_empty() {
+                state.surface_state = SurfaceState::Working;
             } else {
-                SurfaceState::Replied
-            };
+                let seen_recently = state.last_seen.is_some_and(|at| {
+                    at >= started && finished.saturating_duration_since(at) <= SEEN_GRACE_WINDOW
+                });
+                state.surface_state = if seen_recently {
+                    SurfaceState::Idle
+                } else {
+                    SurfaceState::Replied
+                };
+            }
             state.current_doing = None;
         }
         sync_activity_hook(&shared);
@@ -3834,7 +3986,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                 first_output_seconds,
             });
             state.current_cancel = None;
-            state.busy = false;
+            state.busy = !state.pending_shells.is_empty();
         }
         shared.log_cv.notify_all();
     }

@@ -306,11 +306,15 @@ fn shell_endpoint_returns_409_during_turn_concurrent_shell_or_reload() {
             "POST",
             "/api/shell",
             Some(&surface.token),
-            Some(json!({ "command": "echo nope" })),
+            Some(json!({ "command": "echo queued_after_turn", "quiet": true })),
         ),
         1_700_000_011,
     );
-    assert_eq!(during_turn.status, 409);
+    assert_eq!(during_turn.status, 202);
+    let during_turn_json: serde_json::Value = serde_json::from_slice(&during_turn.body).unwrap();
+    assert_eq!(during_turn_json["queued"], true);
+    assert_eq!(during_turn_json["command"], "echo queued_after_turn");
+    assert_eq!(during_turn_json["quiet"], true);
 
     release_tx.send(()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -318,6 +322,12 @@ fn shell_endpoint_returns_409_during_turn_concurrent_shell_or_reload() {
         thread::sleep(Duration::from_millis(10));
     }
     assert!(!surface.session.info().busy);
+    let entries_after_turn = surface.session.entries_after(0, Duration::ZERO);
+    assert!(entries_after_turn.iter().any(|e| matches!(
+        &e.body,
+        EntryBody::ShellCommand { command, output, exit_code, .. }
+            if command == "echo queued_after_turn" && *exit_code == 0 && output.contains("queued_after_turn")
+    )));
 
     transitions.lock().unwrap().clear();
 
@@ -349,16 +359,29 @@ fn shell_endpoint_returns_409_during_turn_concurrent_shell_or_reload() {
             "POST",
             "/api/shell",
             Some(&surface.token),
-            Some(json!({ "command": "echo second" })),
+            Some(json!({ "command": "echo second", "quiet": true })),
         ),
         1_700_000_013,
     );
-    assert_eq!(concurrent.status, 409);
+    assert_eq!(concurrent.status, 202);
+    let concurrent_json: serde_json::Value = serde_json::from_slice(&concurrent.body).unwrap();
+    assert_eq!(concurrent_json["queued"], true);
+    assert_eq!(concurrent_json["command"], "echo second");
 
     let slow_resp = slow_handle.join().unwrap();
     assert_eq!(slow_resp.status, 200);
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    while surface.session.info().busy && Instant::now() < deadline2 {
+        thread::sleep(Duration::from_millis(10));
+    }
     assert!(!surface.session.info().busy);
     assert_eq!(surface.session.info().state, SurfaceState::Idle);
+    let entries_after_concurrent = surface.session.entries_after(0, Duration::ZERO);
+    assert!(entries_after_concurrent.iter().any(|e| matches!(
+        &e.body,
+        EntryBody::ShellCommand { command, output, exit_code, .. }
+            if command == "echo second" && *exit_code == 0 && output.contains("second")
+    )));
 
     let recorded = transitions.lock().unwrap();
     assert!(

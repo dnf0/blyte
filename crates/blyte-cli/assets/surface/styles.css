@@ -2125,6 +2125,16 @@
       font-size: 11px;
     }
 
+    .composer-shell-indicator.shell-quiet {
+      background: var(--lane);
+      border-top-color: var(--color-muted);
+    }
+
+    .composer-shell-indicator.shell-quiet .composer-shell-badge {
+      color: var(--color-muted);
+      border-color: var(--color-muted);
+    }
+
     .composer-shell-indicator.shell-busy {
       background: var(--amber-soft);
       border-top-color: var(--amber);
@@ -2333,6 +2343,21 @@
     .shell-exit-running {
       background: var(--amber-soft);
       color: var(--amber);
+    }
+
+    .shell-exit-queued {
+      background: var(--amber-soft);
+      color: var(--amber);
+    }
+
+    .shell-exit-quiet {
+      background: var(--lane);
+      color: var(--color-muted);
+    }
+
+    .entry-shell.shell-queued {
+      border-left-color: var(--amber);
+      opacity: 0.9;
     }
 
     .shell-duration {

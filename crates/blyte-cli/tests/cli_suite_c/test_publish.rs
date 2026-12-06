@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-use blyte_cli::publish::{open_pull_request_with_gh, push_branch};
+use blyte_cli::publish::{
+    open_pull_request_with_gh, push_branch, validate_pr_title, CONVENTIONAL_COMMIT_TYPES,
+};
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -321,7 +323,7 @@ fn open_pull_request_runs_gh_with_expected_args_and_returns_url() {
     );
     write_executable(&fake_gh, &script);
 
-    let title = "Add publish helpers ($(not-a-subshell))";
+    let title = "feat: add publish helpers ($(not-a-subshell))";
     let body = "- first line with `backticks`\n- second line with 'quotes' and \"double quotes\"";
     let url =
         open_pull_request_with_gh(&work, "feat/open-pr", title, body, fake_gh.as_os_str()).unwrap();
@@ -361,7 +363,7 @@ fn open_pull_request_errors_when_gh_is_missing() {
     let err = open_pull_request_with_gh(
         &work,
         "feat/missing-gh",
-        "Title",
+        "feat: title",
         "Body",
         missing_gh.as_os_str(),
     )
@@ -388,7 +390,7 @@ fn open_pull_request_errors_when_gh_is_not_signed_in() {
     let err = open_pull_request_with_gh(
         &work,
         "feat/not-logged-in",
-        "Title",
+        "feat: title",
         "Body",
         fake_gh.as_os_str(),
     )
@@ -415,9 +417,14 @@ fn open_pull_request_refuses_empty_title_and_default_branch_before_running_gh() 
         open_pull_request_with_gh(&work, "feat/work", "   \n\t ", "Body", fake_gh.as_os_str())
             .unwrap_err();
     assert!(!marker.exists(), "gh should not run when title is empty");
-    let default_err =
-        open_pull_request_with_gh(&work, "main", "Valid title", "Body", fake_gh.as_os_str())
-            .unwrap_err();
+    let default_err = open_pull_request_with_gh(
+        &work,
+        "main",
+        "feat: valid title",
+        "Body",
+        fake_gh.as_os_str(),
+    )
+    .unwrap_err();
     assert!(empty_err.contains("title"), "unexpected error: {empty_err}");
     assert!(
         default_err.contains("default branch") && default_err.contains("main"),
@@ -427,4 +434,101 @@ fn open_pull_request_refuses_empty_title_and_default_branch_before_running_gh() 
         !marker.exists(),
         "gh should not run when branch is the default branch"
     );
+}
+
+#[test]
+fn validate_pr_title_accepts_all_allowed_types_scopes_and_breaking() {
+    for commit_type in [
+        "feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore",
+        "revert",
+    ] {
+        assert!(
+            validate_pr_title(&format!("{commit_type}: add change")).is_ok(),
+            "expected '{commit_type}: add change' to be valid"
+        );
+        assert!(
+            validate_pr_title(&format!("{commit_type}(publish): scoped change")).is_ok(),
+            "expected scoped {commit_type} title to be valid"
+        );
+        assert!(
+            validate_pr_title(&format!("{commit_type}!: breaking change")).is_ok(),
+            "expected breaking {commit_type} title to be valid"
+        );
+        assert!(
+            validate_pr_title(&format!(
+                "{commit_type}(cli/publish)!: scoped breaking change"
+            ))
+            .is_ok(),
+            "expected scoped breaking {commit_type} title to be valid"
+        );
+    }
+    assert!(validate_pr_title("feat: subject with (parens) and !bangs: ok").is_ok());
+}
+
+#[test]
+fn validate_pr_title_rejects_invalid_titles_with_allowed_types() {
+    let invalid_cases = [
+        "",
+        "   \t\n ",
+        "ui(surface): polish layout",
+        "feature: wrong prefix",
+        "FEAT: uppercase type",
+        "Fix(publish): capitalized type",
+        "feat:",
+        "feat: ",
+        "feat:   ",
+        "feat:missing space",
+        "feat missing colon",
+        "Add feature without prefix",
+        "feat(): empty scope",
+        "feat(   ): whitespace scope",
+        "feat(unclosed: missing paren",
+        "feat(a)(b): duplicate scope",
+        "feat!!: double bang",
+        "feat (scope): space before scope",
+        "feat : space before colon",
+        "feat: line one\nline two",
+    ];
+    for title in invalid_cases {
+        let err = validate_pr_title(title)
+            .expect_err(&format!("expected title {title:?} to be rejected"));
+        for allowed in CONVENTIONAL_COMMIT_TYPES {
+            assert!(
+                err.contains(allowed),
+                "error for {title:?} should list allowed type '{allowed}', got: {err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn open_pull_request_rejects_invalid_conventional_title_before_running_gh() {
+    let bin_tmp = tempfile::tempdir().unwrap();
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+    checkout_new_branch_at_head(&work, "feat/bad-title");
+
+    let marker = bin_tmp.path().join("gh-ran");
+    let fake_gh = bin_tmp.path().join("gh");
+    let script = format!("#!/bin/sh\n: > '{}'\nexit 0\n", marker.display());
+    write_executable(&fake_gh, &script);
+
+    let err = open_pull_request_with_gh(
+        &work,
+        "feat/bad-title",
+        "ui(surface): tweak button",
+        "Body",
+        fake_gh.as_os_str(),
+    )
+    .unwrap_err();
+    assert!(!marker.exists(), "gh should not run when title is invalid");
+    assert!(
+        err.contains("ui(surface): tweak button"),
+        "error should include rejected title: {err}"
+    );
+    for allowed in CONVENTIONAL_COMMIT_TYPES {
+        assert!(
+            err.contains(allowed),
+            "error should list allowed type '{allowed}': {err}"
+        );
+    }
 }

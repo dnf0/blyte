@@ -3461,7 +3461,7 @@ fn polling_a_done_request_records_no_session_error_and_refuses_push_and_pr() {
         &post_json(
             &surface,
             "/api/requests/req-done/pull-request",
-            &serde_json::json!({"title": "PR title", "body": "PR body"}),
+            &serde_json::json!({"title": "feat: PR title", "body": "PR body"}),
         ),
         now + 6,
     );
@@ -7526,4 +7526,217 @@ fn surfaces_reload_all_endpoint_auth_reloads_stale_skips_fresh_and_reports_self_
         *reload_calls.lock().unwrap(),
         vec!["surf-stale-ok".to_string()]
     );
+}
+
+#[test]
+fn shell_api_supports_quiet_mode_busy_queueing_and_interrupt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let (surface, calls) = make_surface(
+        root.clone(),
+        vec![Ok(vec![EntryBody::Turn {
+            n: 1,
+            text: "model noticed shell".to_string(),
+            input_tokens: 5,
+            output_tokens: 3,
+            cost_usd: None,
+            cached_tokens: None,
+            thinking_tokens: None,
+            first_event_ms: None,
+            first_output_ms: None,
+            total_ms: None,
+            retries: None,
+            retry_wait_ms: None,
+        }])],
+    );
+
+    let quiet_resp = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/shell",
+            &serde_json::json!({ "command": "echo quiet-mode", "quiet": true }),
+        ),
+        1_700_000_010,
+    );
+    assert_eq!(quiet_resp.status, 200);
+    let quiet_json = parse_json(&quiet_resp);
+    assert_eq!(quiet_json["exit_code"], 0);
+    assert!(quiet_json["output"]
+        .as_str()
+        .unwrap()
+        .contains("quiet-mode"));
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(calls.lock().unwrap().len(), 0);
+
+    let loud_resp = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/session/shell",
+            &serde_json::json!({ "command": "echo wake-mode", "quiet": false }),
+        ),
+        1_700_000_011,
+    );
+    assert_eq!(loud_resp.status, 200);
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        if !surface.session.info().busy && calls.lock().unwrap().len() == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(calls.lock().unwrap().len(), 1);
+
+    let bad_quiet = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/shell",
+            &serde_json::json!({ "command": "echo x", "quiet": "yes" }),
+        ),
+        1_700_000_012,
+    );
+    assert_eq!(bad_quiet.status, 400);
+
+    struct BlockingCancellableRunner {
+        started: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+        cancel: Option<Arc<AtomicBool>>,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+    impl PromptRunner for BlockingCancellableRunner {
+        fn set_cancel_flag(&mut self, cancel: Arc<AtomicBool>) {
+            self.cancel = Some(cancel);
+        }
+        fn run(
+            &mut self,
+            prompt: &str,
+            _model: &str,
+            _emit: &(dyn Fn(EntryBody) + Sync),
+        ) -> Result<(), String> {
+            self.calls.lock().unwrap().push(prompt.to_string());
+            let _ = self.started.send(());
+            let deadline = Instant::now() + WAIT;
+            while Instant::now() < deadline {
+                if self
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(Ordering::SeqCst))
+                {
+                    return Err("interrupted".to_string());
+                }
+                if self.release.try_recv().is_ok() {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        }
+    }
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let busy_calls = Arc::new(Mutex::new(Vec::new()));
+    let busy_session = Session::start(
+        Box::new(BlockingCancellableRunner {
+            started: started_tx,
+            release: release_rx,
+            cancel: None,
+            calls: Arc::clone(&busy_calls),
+        }),
+        "gemini-4-neon".to_string(),
+    );
+    let busy_surface = Surface {
+        surface_id: "s00000000000000bb".to_string(),
+        surface_name: "repo".to_string(),
+        root: root.clone(),
+        repo: "repo".to_string(),
+        session: busy_session,
+        session_id: "sess-test-busy".to_string(),
+        started_at: 1_700_000_000,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
+        days: 14,
+        token: generate_token().unwrap(),
+        message_credential: generate_token().unwrap(),
+        open_codes: blyte_cli::serve::OpenCodes::new(),
+        requests: Arc::new(blyte_cli::requests::RequestsState::new()),
+        publisher: Arc::new(blyte_cli::requests::RealPublisher),
+        mcp: Arc::new(blyte_cli::mcp::McpManager::empty_in(&root)),
+        reconcile_lock: Mutex::new(()),
+        reconcile_requested: AtomicBool::new(false),
+    };
+    busy_surface.set_custom_auth_checks_user_path(None);
+
+    let msg_resp = route(
+        &busy_surface,
+        &post_json(
+            &busy_surface,
+            "/api/session/messages",
+            &serde_json::json!({ "text": "hold open" }),
+        ),
+        1_700_000_020,
+    );
+    assert_eq!(msg_resp.status, 200);
+    started_rx.recv_timeout(WAIT).unwrap();
+
+    let queued_resp = route(
+        &busy_surface,
+        &post_json(
+            &busy_surface,
+            "/api/shell",
+            &serde_json::json!({ "command": "echo queued-while-busy", "quiet": true }),
+        ),
+        1_700_000_021,
+    );
+    assert_eq!(queued_resp.status, 202);
+    let queued_json = parse_json(&queued_resp);
+    assert_eq!(queued_json["queued"], true);
+    assert_eq!(queued_json["command"], "echo queued-while-busy");
+    assert_eq!(queued_json["quiet"], true);
+
+    release_tx.send(()).unwrap();
+    let deadline2 = Instant::now() + WAIT;
+    while busy_surface.session.info().busy && Instant::now() < deadline2 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!busy_surface.session.info().busy);
+    assert_eq!(busy_calls.lock().unwrap().len(), 1);
+    let entries = busy_surface.session.entries_after(0, Duration::ZERO);
+    assert!(entries.iter().any(|e| matches!(
+        &e.body,
+        EntryBody::ShellCommand { command, output, exit_code, .. }
+            if command == "echo queued-while-busy" && *exit_code == 0 && output.contains("queued-while-busy")
+    )));
+
+    let msg_resp2 = route(
+        &busy_surface,
+        &post_json(
+            &busy_surface,
+            "/api/session/messages",
+            &serde_json::json!({ "text": "interrupt me" }),
+        ),
+        1_700_000_022,
+    );
+    assert_eq!(msg_resp2.status, 200);
+    started_rx.recv_timeout(WAIT).unwrap();
+
+    let interrupt_resp = route(
+        &busy_surface,
+        &post_json(
+            &busy_surface,
+            "/api/shell",
+            &serde_json::json!({ "command": "echo interrupted-now", "quiet": true, "interrupt": true }),
+        ),
+        1_700_000_023,
+    );
+    assert_eq!(interrupt_resp.status, 200);
+    let interrupt_json = parse_json(&interrupt_resp);
+    assert_eq!(interrupt_json["exit_code"], 0);
+    assert!(interrupt_json["output"]
+        .as_str()
+        .unwrap()
+        .contains("interrupted-now"));
 }
