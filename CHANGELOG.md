@@ -1,3 +1,9 @@
+## v0.120.2 (2026-12-06)
+
+### Fix
+
+- **surface**: use defined :root CSS tokens in welcome tour spotlight and popover styles (#640)
+
 ## v0.120.1 (2026-12-06)
 
 ### Fix
