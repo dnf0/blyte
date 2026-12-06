@@ -52,32 +52,33 @@ uvx --with mkdocs-material mkdocs build --strict
   files open with a doc comment saying what went wrong and when, so the reason for the test
   survives.
 - **Measure claims.** "Faster" or "cheaper" needs a paired comparison: the same task, from the same
-  commit, with and without the change (or against another harness), run side by side. Maintainers
-  develop blyte this way, with every task implemented by both blyte and a baseline agent and the
-  better result merged. A pull request that claims a speed-up should say how it was measured.
+  commit, with the same model and timeout, with and without the change (or head-to-head against
+  another harness in `blyte-eval`). A pull request that claims a speed-up should say how it was
+  measured.
 - **Small and deletable.** Prefer a mechanical rule to a clever mechanism, and a deletion to an
   addition. If a feature stops paying for itself, remove it.
-- **Keep the boundary.** blyte implements tasks. Planning, review and memory across runs belong to
-  whatever drives it; proposals to add them will usually be declined.
+- **Keep the boundary.** Keep the implementer (`blyte-agent`) thin and mechanical: isolated
+  worktree, offline sandbox, sealed gate, zero orchestration bloat. Conversation, MCP and web
+  tools, review, combine, publish, and land belong on the live surface (`blyte-cli`) and must not
+  leak into the implementer loop.
 
 ## Commits and pull requests
 
 - [Conventional Commits](https://www.conventionalcommits.org/): `feat:`, `fix:`, `docs:`,
-  `style:`, `refactor:`, `perf:`, `test:`, `build:`, `ci:`, `chore:`, `revert:`. The PR title is checked
-  in CI. CI also checks dependency licences (`cargo deny check licenses`) and builds the documentation
-  site.
+  `style:`, `refactor:`, `perf:`, `test:`, `build:`, `ci:`, `chore:`, `revert:`. `scripts/land.sh`
+  checks the PR title, dependency licences (`cargo deny check licenses`), formatting, lint, tests,
+  `cargo doc`, and `mkdocs build --strict` before merging; GitHub Actions runs CI on Linux and
+  publishes the docs site.
 - One logical change per PR. Say what changed, why, and how you verified it.
 - Update the docs (`docs/`, `README.md`) in the same PR when behaviour or flags change.
 
 ## Layout
 
 ```
-crates/blyte-agent/     the loop, context, tools, shell and fs seams, sessions, search, sandbox
-crates/blyte-provider/  model providers and pricing
-crates/blyte-cli/       the binary: headless runs, REPL, reports
-docs/                   the docs site; research write-ups; architecture decisions
-docs/superpowers/       historical plans and specs, as written at the time (some use the
-                        harness's former name, superstate)
+crates/blyte-agent/     the implementer loop, folded context, tools, persistent shell, fs seams, search, redaction, sandbox
+crates/blyte-provider/  model providers, streaming, caching, non-LLM health probes, and pricing
+crates/blyte-cli/       the binary: live web & terminal surface, dispatch/review/combine/publish/land, MCP & web tools, headless runs, reports
+docs/                   the docs site; research write-ups; architecture decisions (`adr/`, `plans/`, `specs/`, `superpowers/` hold historical records)
 ```
 
 ## Security issues

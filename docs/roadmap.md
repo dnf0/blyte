@@ -1,6 +1,6 @@
 # Roadmap
 
-What is planned next for blyte, what has shipped through `v0.110.0`, and what is parked. Full
+What is planned next for blyte, what has shipped through `v0.119.0`, and what is parked. Full
 release notes for every version live in `CHANGELOG.md`.
 
 ## Next
@@ -15,56 +15,50 @@ blyte's own repository. Current priorities:
 - **Surface extensibility:** refine MCP integration UX, deferred tool discovery, and custom auth
   check diagnostics across larger repositories and tool catalogs.
 
-## Shipped (through v0.110.0)
+## Shipped (through v0.119.0)
 
 Major milestones delivered in recent releases (see `CHANGELOG.md` for version-by-version details):
 
-- **Modular web surface and live SSE streaming:** refactored the web UI into focused modules under
-  `crates/blyte-cli/assets/surface/*.js` (`state.js`, `chat.js`, `review.js`, `map.js`, `mcp.js`,
-  `palette.js`, `boot.js`), added end-to-end token-by-token SSE streaming (`/api/session/stream`)
-  across Gemini/Vertex, Anthropic, OpenAI/OpenRouter, and ChatGPT, live `Runs` pane, clickable
-  context-window popover with `Reset context` divider, auto-responding `!` bash commands, and
-  Review card metadata with optimistic clearing.
-- **Detached surfaces and graceful live reload:** detached-by-default surface launcher (`setsid`
-  with runtime logs in `$XDG_STATE_HOME/blyte/surface/<id>.log`, `--foreground`, `--new`,
-  interactive pre-launch resume/open/stop picker), clean shutdown (`blyte stop`, `POST /api/stop`),
-  binary fingerprint staleness detection, and graceful in-place reload (`blyte reload`,
-  `blyte rebuild --reload`, `POST /api/reload`, automatic browser reload on `boot_id` change).
-- **MCP integrations with OAuth 2.1 PKCE, per-tool overrides, and deferred tool loading:** user
-  (`~/.config/blyte/mcp.json`) and fingerprinted project (`.mcp.json`) server configuration, stdio
-  and Streamable HTTP transports, OAuth 2.1 PKCE browser flow (`blyte mcp auth|logout`),
-  per-server (`read_only`, `auto`, `ask`) and per-tool (`tool_approvals`: `auto`, `ask`, `deny`)
-  approval policies, deferred schema loading via `mcp_load_tools` for large catalogs, and the web
-  surface **Integrations** drawer with Notion and Slack presets.
-- **Built-in surface web tools with SSRF protections:** `web_fetch` and `web_search` for surface
-  conversations (`[surface] web = true`, live-toggleable, disabled on `tell` turns and never
-  exposed to dispatched implementers), enforcing HTTPS-only URLs, DNS and per-redirect IP
-  validation, size/time bounds, and secret redaction.
-- **Vertex AI explicit context caching and provider performance:** Vertex AI `cachedContents`
-  explicit context caching (`BLYTE_VERTEX_EXPLICIT_CACHE`, `BLYTE_VERTEX_CACHE_TTL_SECS`),
-  background Vertex ADC token refresh, default-off Gemini thought summaries
-  (`BLYTE_GEMINI_THOUGHT_SUMMARIES`), and incremental fold/digest caching.
-- **Deterministic non-LLM provider and custom CLI auth health checks:** zero-token provider probes
-  (`GET /api/health/provider`), custom CLI auth checks (`[[surface.auth_checks]]` in `blyte.toml`
-  and `~/.config/blyte/auth-checks.toml`), surface health banner, and one-click re-authentication
-  (`POST /api/health/provider/reauth`).
-- **`AGENTS.md` standardisation and configurable default process:** standardised personal
-  (`~/.config/blyte/AGENTS.md`) and repository (`AGENTS.md`) rules with automatic skill-block
-  stripping, streamlined built-in prompts, and `[surface] include_default_process = false` to omit
-  the default workflow process prompt.
-- **Direct edits and automatic post-land worktree cleanup:** gated 3-file direct edits in isolated
-  worktrees, `Dismiss`/`Archive` review bookkeeping, fresh request IDs after land, automatic
-  post-land worktree and branch cleanup (`clean_after_land`), and `blyte clean --caches` for
-  reclaiming cached build targets.
-- **Extended secret redaction:** known-secret, high-confidence pattern, line-split, encoded
-  (base64/base64url/hex), and opaque high-entropy assigned-secret redaction across tool results,
-  gate output, logs, and outgoing model requests.
-- **Multi-surface coordination, non-git folders, and publishing/landing:** multiple named surfaces
-  per machine (`blyte surfaces`, `blyte open`, `blyte tell`), non-git folder snapshots and
-  `blyte undo`, full terminal surface (`blyte --terminal`), machine-wide usage reporting, and
-  end-to-end `combine` → `publish` → `land`.
-- **Open-source release and docs hosting:** public repository at `github.com/dnf0/blyte`, automated
-  crates.io publishing, and GitHub Pages documentation at <https://dnf0.github.io/blyte/>.
+- **YOLO mode with hard safety invariants:** opt-in `--yolo`, `[surface] yolo = true`, and a
+  top-bar UI toggle auto-approve direct user turns (unsandboxed commands, writes, MCP tools,
+  `publish`, and `land`) while preserving `tell` isolation, OS sandboxes, sealed gates,
+  `land_check`, and secret redaction.
+- **3-layer configuration and `--config`:** layered TOML merging (`~/.config/blyte/config.toml` →
+  optional `<repo>/blyte.toml` → `--config` / `BLYTE_CONFIG` → CLI flags), preserved across
+  detach and live reload.
+- **Opt-in dispatch time/turn budgets:** `max_seconds` and `max_turns` are opt-in (unlimited by
+  default) on dispatches so complex runs are not cut short prematurely while `max_cost` remains
+  enforced.
+- **Surface ergonomics and onboarding:** `Escape`-to-cancel for active model turns and `!` host
+  commands, `!! <cmd>` quiet host shell mode, `Cmd+Shift+F` / `Ctrl+Shift+F` chat history search,
+  an interactive **Welcome to blyte** UI tour (`?` button and palette entry), live `AGENTS.md`
+  reload between turns, and a top-bar version pill shown only when an update is available.
+- **Streamlined init, publish, and review:** `blyte init` auto-detection of `[surface] land_check`,
+  on-demand `combine` inside `publish` (plus updating existing open PRs on republish), clearer
+  publish waiting states and comment-mode hints, and expanded `blyte review` output.
+- **Modular web surface and live SSE streaming:** dependency-free modular UI under
+  `crates/blyte-cli/assets/surface/*.js` (`state`, `chat`, `review`, `map`, `mcp`, `palette`,
+  `tour`, `boot`), end-to-end token-by-token SSE streaming (`/api/session/stream`), live `Runs`
+  pane, context-window popover with `Reset context`, and Review card metadata.
+- **Detached surfaces and graceful live reload:** detached-by-default surface launcher (`setsid`,
+  `--foreground`, `--new`, resume/open/stop picker), clean shutdown (`blyte stop`), binary
+  fingerprint staleness detection, and in-place reload (`blyte reload`, `blyte rebuild --reload`).
+- **MCP integrations with OAuth 2.1 PKCE and deferred loading:** user (`~/.config/blyte/mcp.json`)
+  and fingerprinted project (`.mcp.json`) servers over stdio and Streamable HTTP, OAuth 2.1 PKCE
+  (`blyte mcp auth|logout`), per-server and per-tool approval policies, deferred schema loading
+  (`mcp_load_tools`), and the **Integrations** drawer with Notion and Slack presets.
+- **Built-in surface web tools with SSRF protections:** `web_fetch` and `web_search` on surface
+  user turns (`[surface] web = true`, disabled on `tell` turns and never exposed to implementers),
+  with HTTPS-only, DNS/redirect IP checks, size/time bounds, and secret redaction.
+- **Vertex AI explicit context caching and non-LLM health probes:** Vertex `cachedContents`
+  caching, background ADC token refresh, zero-token provider probes (`GET /api/health/provider`),
+  custom CLI auth checks (`[[surface.auth_checks]]` and `~/.config/blyte/auth-checks.toml`), and
+  one-click re-authentication.
+- **Direct edits, secret redaction, and post-land cleanup:** gated 3-file direct edits in isolated
+  worktrees, known/encoded/opaque secret redaction, automatic post-land worktree and branch
+  cleanup (`clean_after_land`), `blyte clean --caches`, multi-surface `blyte tell`, non-git folder
+  snapshots with `blyte undo`, terminal mode (`blyte --terminal`), and automated crates.io and
+  GitHub Pages publishing.
 
 ## Parked
 

@@ -23,7 +23,7 @@
   <a href="#start-in-60-seconds">Quick Start</a> ·
   <a href="https://dnf0.github.io/blyte/">Docs</a> ·
   <a href="docs/security.md">Security</a> ·
-  <a href="docs/evidence.md">Evidence</a> ·
+  <a href="docs/architecture.md">Architecture</a> ·
   <a href="MANIFESTO.md">Manifesto</a>
 </p>
 
@@ -66,7 +66,7 @@ Prefer the terminal? Run `blyte --terminal`. Pass `--open-in browser` to open in
   <tr>
     <td valign="top">
       <strong>Workstation Speed</strong><br/>
-      Live SSE token streaming, <code>Cmd+K</code> command palette, <code>!</code> host bash mode, Vertex explicit context caching, live reload, and <code>/usage</code> USD spend tracking.
+      Live SSE streaming, <code>Cmd+K</code> palette, <code>Cmd+Shift+F</code> search, <code>!</code>/<code>!!</code> host shell, <code>Escape</code> cancel, Vertex explicit caching, live reload, and <code>/usage</code> USD spend.
     </td>
     <td valign="top">
       <strong>Native MCP Integrations</strong><br/>
@@ -80,7 +80,7 @@ Prefer the terminal? Run `blyte --terminal`. Pass `--open-in browser` to open in
     </td>
     <td valign="top">
       <strong>Any Provider, Your Rules</strong><br/>
-      Gemini, Vertex AI, Anthropic, OpenAI, OpenRouter, Ollama, and ChatGPT OAuth — governed by standard <code>AGENTS.md</code> and multi-surface <code>blyte tell</code>.
+      Gemini, Vertex AI, Anthropic, OpenAI, OpenRouter, Ollama, and ChatGPT OAuth — governed by live-reloaded <code>AGENTS.md</code>, 3-layer config (<code>config.toml</code> / <code>blyte.toml</code> / <code>--config</code>), opt-in YOLO mode, and <code>blyte tell</code>.
     </td>
   </tr>
 </table>
@@ -116,24 +116,19 @@ Pass `--project` for a repo-local install, `--model <id>` to set the default imp
 
 </details>
 
-<details>
-<summary><strong>Measured Evidence &amp; Trade-offs</strong></summary>
-
-We measure surface runs against single-agent sessions in [docs/evidence.md](docs/evidence.md) — including where handing work to isolated runs keeps conversations smaller and produces more tests, and where one agent doing small changes is cheaper.
-
-</details>
-
 ## Documentation
 
 [Getting started](docs/getting-started.md) ·
 [How it works](docs/how-it-works.md) ·
 [Workflow](docs/workflow.md) ·
 [Writing tasks](docs/writing-tasks.md) ·
-[CLI reference](docs/usage.md) ·
+[Usage](docs/usage.md) ·
+[CLI reference](docs/reference/cli.md) ·
 [Providers](docs/providers.md) ·
 [Security](docs/security.md) ·
-[Run reports](docs/reports.md) ·
-[Evidence](docs/evidence.md) ·
+[Reports](docs/reports.md) ·
+[Architecture](docs/architecture.md) ·
+[Roadmap](docs/roadmap.md) ·
 [Manifesto](MANIFESTO.md)
 
 ---
