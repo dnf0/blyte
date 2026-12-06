@@ -1,3 +1,9 @@
+## v0.112.0 (2026-12-06)
+
+### Feat
+
+- **surface,publish,cargo**: queue ! shell commands with !! quiet mode, validate PR titles, and silence Cargo warnings (#615)
+
 ## v0.111.0 (2026-12-06)
 
 ### Feat
