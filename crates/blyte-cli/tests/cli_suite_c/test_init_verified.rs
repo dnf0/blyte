@@ -7,7 +7,8 @@ use std::process::Command;
 
 use blyte_cli::config::load;
 use blyte_cli::init::{
-    classify, detect_ci, detect_env, detect_setup, render_verified, InitStep, Verdict,
+    classify, detect_ci, detect_env, detect_land_check, detect_setup, render_verified, InitStep,
+    Verdict,
 };
 
 fn git(dir: &Path, args: &[&str]) {
@@ -171,8 +172,7 @@ fn render_verified_handles_setup_states() {
     }];
     let env = std::collections::BTreeMap::new();
 
-    // Case 1: passed renders setup = "uv sync" before gate with comment
-    let passed_text = render_verified(&steps, &env, Some("uv sync"), true);
+    let passed_text = render_verified(&steps, &env, Some("uv sync"), true, None);
     assert!(
         passed_text.contains(
             "[dispatch]\n# prepares each new worktree before the implementer starts\nsetup = \"uv sync\"\ngate = \"\"\""
@@ -184,8 +184,7 @@ fn render_verified_handles_setup_states() {
     let cfg1 = load(d1.path()).unwrap().unwrap();
     assert_eq!(cfg1.dispatch.setup, Some("uv sync".to_string()));
 
-    // Case 2: failed renders setup commented out with reason
-    let failed_text = render_verified(&steps, &env, Some("uv sync"), false);
+    let failed_text = render_verified(&steps, &env, Some("uv sync"), false, None);
     assert!(
         failed_text.contains(
             "[dispatch]\n# setup = \"uv sync\"   # left out: failed in a fresh worktree\ngate = \"\"\""
@@ -197,13 +196,13 @@ fn render_verified_handles_setup_states() {
     let cfg2 = load(d2.path()).unwrap().unwrap();
     assert_eq!(cfg2.dispatch.setup, None);
 
-    // Case 3: None renders neither
-    let none_text = render_verified(&steps, &env, None, false);
+    let none_text = render_verified(&steps, &env, None, false, None);
     assert!(
         none_text.contains("[dispatch]\ngate = \"\"\""),
         "{none_text}"
     );
     assert!(!none_text.contains("setup"));
+    assert!(!none_text.contains("[surface]"));
     let d3 = tempfile::tempdir().unwrap();
     write(&d3.path().join("blyte.toml"), &none_text);
     let cfg3 = load(d3.path()).unwrap().unwrap();
@@ -212,6 +211,110 @@ fn render_verified_handles_setup_states() {
     assert!(!none_text.contains("max_turns"), "{none_text}");
     assert_eq!(cfg3.dispatch.max_seconds, None);
     assert_eq!(cfg3.dispatch.max_turns, None);
+    assert_eq!(cfg3.surface.land_check, None);
+}
+
+#[test]
+fn init_auto_detects_surface_land_check() {
+    let with_script = tempfile::tempdir().unwrap();
+    let r1 = with_script.path();
+    git(r1, &["init", "-q"]);
+    write(&r1.join("Makefile"), "check:\n\t@true\n");
+    write(&r1.join("scripts/land.sh"), "#!/usr/bin/env bash\nexit 0\n");
+    write(
+        &r1.join(".github/workflows/ci.yml"),
+        "jobs:\n  t:\n    steps:\n      - run: make check\n",
+    );
+    git(r1, &["add", "."]);
+    git(r1, &["commit", "-qm", "i", "--no-gpg-sign"]);
+
+    assert_eq!(
+        detect_land_check(r1).as_deref(),
+        Some("scripts/land.sh --check {pr}")
+    );
+    let out1 = Command::new(env!("CARGO_BIN_EXE_blyte"))
+        .args(["init", "--no-verify"])
+        .current_dir(r1)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out1.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let text1 = std::fs::read_to_string(r1.join("blyte.toml")).unwrap();
+    assert!(
+        text1.contains("[surface]\nland_check = \"scripts/land.sh --check {pr}\"\n"),
+        "{text1}"
+    );
+    let cfg1 = load(r1).unwrap().unwrap();
+    assert_eq!(
+        cfg1.surface.land_check.as_deref(),
+        Some("scripts/land.sh --check {pr}")
+    );
+
+    let with_workflow = tempfile::tempdir().unwrap();
+    let r2 = with_workflow.path();
+    git(r2, &["init", "-q"]);
+    write(&r2.join("Makefile"), "check:\n\t@true\n");
+    write(
+        &r2.join(".github/workflows/ci.yml"),
+        "jobs:\n  t:\n    steps:\n      - run: make check\n",
+    );
+    git(r2, &["add", "."]);
+    git(r2, &["commit", "-qm", "i", "--no-gpg-sign"]);
+
+    assert_eq!(
+        detect_land_check(r2).as_deref(),
+        Some("gh pr checks {pr} --watch")
+    );
+    let out2 = Command::new(env!("CARGO_BIN_EXE_blyte"))
+        .args(["init", "--no-verify"])
+        .current_dir(r2)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out2.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let text2 = std::fs::read_to_string(r2.join("blyte.toml")).unwrap();
+    assert!(
+        text2.contains("[surface]\nland_check = \"gh pr checks {pr} --watch\"\n"),
+        "{text2}"
+    );
+    let cfg2 = load(r2).unwrap().unwrap();
+    assert_eq!(
+        cfg2.surface.land_check.as_deref(),
+        Some("gh pr checks {pr} --watch")
+    );
+
+    let with_neither = tempfile::tempdir().unwrap();
+    let r3 = with_neither.path();
+    git(r3, &["init", "-q"]);
+    write(&r3.join("Makefile"), "check:\n\t@true\n");
+    git(r3, &["add", "."]);
+    git(r3, &["commit", "-qm", "i", "--no-gpg-sign"]);
+
+    assert_eq!(detect_land_check(r3), None);
+    let out3 = Command::new(env!("CARGO_BIN_EXE_blyte"))
+        .args(["init", "--no-verify"])
+        .current_dir(r3)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out3.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
+    let text3 = std::fs::read_to_string(r3.join("blyte.toml")).unwrap();
+    assert!(!text3.contains("[surface]"), "{text3}");
+    assert!(!text3.contains("land_check"), "{text3}");
+    let cfg3 = load(r3).unwrap().unwrap();
+    assert_eq!(cfg3.surface.land_check, None);
 }
 
 #[test]

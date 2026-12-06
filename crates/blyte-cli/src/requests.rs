@@ -2835,6 +2835,162 @@ pub fn verify_auto_publish_branch(
     Ok(expected)
 }
 
+fn format_publish_waiting_reason(root: &Path, status: &RequestStatus) -> String {
+    let wt_dir = root.join(".wt");
+    let left_out: BTreeSet<&str> = status.left_out.iter().map(String::as_str).collect();
+    let active_runs: Vec<&str> = status
+        .runs
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !left_out.contains(*id))
+        .collect();
+
+    if active_runs.is_empty() {
+        return "no active runs for request".to_string();
+    }
+
+    let mut disk = RunDiskCache::default();
+    let mut still_running: Vec<&str> = Vec::new();
+    let mut awaiting_review: Vec<&str> = Vec::new();
+    let mut on_hold: Vec<&str> = Vec::new();
+    let mut not_verified: Vec<String> = Vec::new();
+
+    for id in active_runs {
+        if crate::clean::is_run_currently_running(root, id).unwrap_or(false) {
+            still_running.push(id);
+            continue;
+        }
+        let outcome = match disk.summary(&wt_dir, id) {
+            Ok(Some(val)) => val
+                .get("outcome")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string),
+            Ok(None) => {
+                still_running.push(id);
+                None
+            }
+            Err(_) => {
+                not_verified.push(format!("{id} (unreadable summary)"));
+                None
+            }
+        };
+
+        if matches!(crate::queue_actions::read_hold(root, id), Ok(Some(_))) {
+            on_hold.push(id);
+        }
+
+        if let Some(outcome_str) = outcome {
+            if outcome_str != "verified" {
+                not_verified.push(format!("{id} ({outcome_str})"));
+            } else {
+                let checks_path = wt_dir.join(format!("{id}.checks.json"));
+                match crate::replay::read_checks(&checks_path) {
+                    Ok((false, _)) => not_verified.push(format!("{id} (no checks file)")),
+                    Ok((true, flags)) => {
+                        let card = crate::replay::card_for_run(false, &outcome_str, true, &flags);
+                        let cleared_by_verdict = matches!(
+                            disk.verdict(root, id),
+                            Ok(Some(ReviewVerdict::Accepted | ReviewVerdict::Fixed))
+                        );
+                        if card != "clean" && !cleared_by_verdict {
+                            awaiting_review.push(id);
+                        }
+                    }
+                    Err(_) => not_verified.push(format!("{id} (unreadable checks file)")),
+                }
+            }
+        }
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    if !still_running.is_empty() {
+        parts.push(format!("still running: {}", still_running.join(", ")));
+    }
+    if !awaiting_review.is_empty() {
+        parts.push(format!(
+            "awaiting review verdict: {}",
+            awaiting_review.join(", ")
+        ));
+    }
+    if !on_hold.is_empty() {
+        parts.push(format!("on hold: {}", on_hold.join(", ")));
+    }
+    if !not_verified.is_empty() {
+        parts.push(format!("not verified: {}", not_verified.join(", ")));
+    }
+
+    if !parts.is_empty() {
+        let next_step = match (!still_running.is_empty(), !awaiting_review.is_empty()) {
+            (true, true) => {
+                "wait for running tasks to finish and resolve flagged runs with review verdicts before calling publish"
+            }
+            (true, false) => "wait for running tasks to finish before calling publish",
+            (false, true) => "review and accept or fix flagged runs before calling publish",
+            (false, false) if !on_hold.is_empty() => "release held runs before calling publish",
+            (false, false) => "resolve or redo unverified runs before calling publish",
+        };
+        return format!("{} — {next_step}", parts.join("; "));
+    }
+
+    let is_combine_pending = status.waiting_reasons.is_empty()
+        || status
+            .waiting_reasons
+            .iter()
+            .all(|r| r == "the conversation model is still working" || r == "waiting to combine");
+    if is_combine_pending {
+        "all runs passed; combine runs automatically once this turn finishes — wait for the combined notification before calling publish".to_string()
+    } else {
+        status.waiting_reasons.join("; ")
+    }
+}
+
+fn format_publish_not_ready(root: &Path, status: &RequestStatus) -> String {
+    let prefix = format!(
+        "request {} is not ready to publish (state: {})",
+        status.request, status.state
+    );
+    let detail = match status.state.as_str() {
+        "waiting" => format_publish_waiting_reason(root, status),
+        "combining" | "checking" => {
+            "combine is currently running — wait for the combined notification before calling publish".to_string()
+        }
+        "conflict" => {
+            let reason = match (&status.conflicting_run, status.conflicting_files.is_empty()) {
+                (Some(run), false) => format!(
+                    "run {run} conflicted on {}",
+                    status.conflicting_files.join(", ")
+                ),
+                (Some(run), true) => format!("run {run} conflicted during combine"),
+                (None, _) => "runs conflicted during combine".to_string(),
+            };
+            format!("{reason} — resolve the conflict and wait for re-combine before calling publish")
+        }
+        "check_failed" => {
+            let reason = match &status.failing_step {
+                Some(step) => format!("combined gate failed at `{step}`"),
+                None => "combined gate failed".to_string(),
+            };
+            format!("{reason} — fix the failing check so the request can re-combine before calling publish")
+        }
+        "error" => {
+            let reason = status
+                .error
+                .as_deref()
+                .unwrap_or("combine encountered an error");
+            format!("{reason} — fix the error and re-combine before calling publish")
+        }
+        "done" => match &status.pull_request_url {
+            Some(url) => format!("already published at {url}"),
+            None => "already published".to_string(),
+        },
+        "landed" => "already merged into the default branch".to_string(),
+        "archived" => "request has been archived".to_string(),
+        "redone" => "all runs in this request were left out or redone".to_string(),
+        _ => return prefix,
+    };
+    format!("{prefix}: {detail}")
+}
+
 pub fn publish_request_with_approval(
     surface: &Surface,
     approver: &dyn blyte_agent::approval::Approver,
@@ -2881,7 +3037,9 @@ pub fn publish_request_with_approval(
         }
     }
     if surface.requests.is_combining(request) {
-        return Err(format!("request {request} is still combining"));
+        return Err(format!(
+            "request {request} is still combining — wait for the combined notification before calling publish"
+        ));
     }
     let statuses = list_requests(surface)?;
     let status = statuses
@@ -2889,10 +3047,7 @@ pub fn publish_request_with_approval(
         .find(|s| s.request == request)
         .ok_or_else(|| format!("unknown request {request}"))?;
     if status.state != "combined" {
-        return Err(format!(
-            "request {request} is not ready to publish (state: {})",
-            status.state
-        ));
+        return Err(format_publish_not_ready(&surface.root, &status));
     }
     let publish_approval = crate::config::load_with_fallback(&surface.root)?
         .map(|(cfg, _)| cfg.surface.publish)

@@ -1360,3 +1360,195 @@ fn publish_rejects_invalid_conventional_title_before_approval_push_or_pr() {
     assert_eq!(publisher.pr_calls().len(), 1);
     assert_eq!(publisher.pr_calls()[0].title, "fix(surface): polish panel");
 }
+
+#[test]
+fn publish_not_ready_explains_combine_pending_running_review_and_check_failed() {
+    let (dir, base_sha, _) = init_repo_with_origin("true");
+    let root = dir.path();
+    let wt_dir = root.join(".wt");
+
+    let publisher = FakePublisher::ok("https://github.com/example/blyte-test/pull/201");
+    let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+    let surface = make_surface(root, "surf-a", publisher, session);
+    let tool = SurfacePublishTool::new(Arc::clone(&surface));
+
+    write_completed_run(
+        root,
+        "R-pass",
+        "req-combine-pending",
+        Some("surf-a"),
+        &base_sha,
+        "pass.txt",
+        "pass\n",
+        "Passed change",
+    );
+    let err_pending = tool
+        .publish("req-combine-pending", "feat: ready soon", "Body")
+        .unwrap_err();
+    assert!(
+        err_pending.contains("state: waiting"),
+        "expected waiting state: {err_pending}"
+    );
+    assert!(
+        err_pending.contains(
+            "all runs passed; combine runs automatically once this turn finishes — wait for the combined notification before calling publish"
+        ),
+        "expected combine-pending hint: {err_pending}"
+    );
+
+    for run_id in ["R-run-1", "R-run-2"] {
+        let start = json!({
+            "id": run_id,
+            "request": "req-running",
+            "surface": "surf-a",
+            "started_at": 1700000000u64,
+            "base": "main",
+            "base_sha": base_sha,
+            "research": false,
+        });
+        std::fs::write(
+            wt_dir.join(format!("{run_id}.start.json")),
+            serde_json::to_string_pretty(&start).unwrap(),
+        )
+        .unwrap();
+    }
+    let err_running = tool
+        .publish("req-running", "feat: still running", "Body")
+        .unwrap_err();
+    assert!(
+        err_running.contains("still running: R-run-1, R-run-2"),
+        "expected running run list: {err_running}"
+    );
+
+    write_completed_run(
+        root,
+        "R-flagged",
+        "req-review",
+        Some("surf-a"),
+        &base_sha,
+        "flagged.txt",
+        "flagged\n",
+        "Flagged change",
+    );
+    std::fs::write(
+        wt_dir.join("R-flagged.checks.json"),
+        "{\"flags\":[\"risky file touched\"],\"fallbacks\":[]}\n",
+    )
+    .unwrap();
+    let err_review = tool
+        .publish("req-review", "feat: needs review", "Body")
+        .unwrap_err();
+    assert!(
+        err_review.contains("awaiting review verdict: R-flagged"),
+        "expected awaiting review hint: {err_review}"
+    );
+
+    write_completed_run(
+        root,
+        "R-mix-flag",
+        "req-mixed",
+        Some("surf-a"),
+        &base_sha,
+        "mix.txt",
+        "mix\n",
+        "Mixed flagged change",
+    );
+    std::fs::write(
+        wt_dir.join("R-mix-flag.checks.json"),
+        "{\"flags\":[\"touched lockfile\"],\"fallbacks\":[]}\n",
+    )
+    .unwrap();
+    let start_mix = json!({
+        "id": "R-mix-run",
+        "request": "req-mixed",
+        "surface": "surf-a",
+        "started_at": 1700000001u64,
+        "base": "main",
+        "base_sha": base_sha,
+        "research": false,
+    });
+    std::fs::write(
+        wt_dir.join("R-mix-run.start.json"),
+        serde_json::to_string_pretty(&start_mix).unwrap(),
+    )
+    .unwrap();
+    let err_mixed = tool
+        .publish("req-mixed", "feat: mixed blockers", "Body")
+        .unwrap_err();
+    assert!(
+        err_mixed.contains("still running: R-mix-run"),
+        "expected running blocker: {err_mixed}"
+    );
+    assert!(
+        err_mixed.contains("awaiting review verdict: R-mix-flag"),
+        "expected review blocker: {err_mixed}"
+    );
+
+    std::fs::write(
+        root.join("blyte.toml"),
+        "[dispatch]\ngate = \"false\"\n\n[surface]\npublish = \"ask\"\n",
+    )
+    .unwrap();
+    write_completed_run(
+        root,
+        "R-fail-gate",
+        "req-check-failed",
+        Some("surf-a"),
+        &base_sha,
+        "gate.txt",
+        "gate\n",
+        "Check failed change",
+    );
+    assert!(maybe_combine(&surface, "req-check-failed").unwrap());
+    surface.requests.wait_for_idle("req-check-failed");
+    let err_check_failed = tool
+        .publish("req-check-failed", "feat: failing gate", "Body")
+        .unwrap_err();
+    assert!(
+        err_check_failed.contains("state: check_failed"),
+        "expected check_failed state: {err_check_failed}"
+    );
+    assert!(
+        err_check_failed.contains("combined gate failed"),
+        "expected gate failure explanation: {err_check_failed}"
+    );
+
+    std::fs::write(
+        root.join("blyte.toml"),
+        "[dispatch]\ngate = \"true\"\n\n[surface]\npublish = \"ask\"\n",
+    )
+    .unwrap();
+    write_completed_run(
+        root,
+        "R-conf-1",
+        "req-conflict",
+        Some("surf-a"),
+        &base_sha,
+        "shared.txt",
+        "from run 1\n",
+        "Conflict change 1",
+    );
+    write_completed_run(
+        root,
+        "R-conf-2",
+        "req-conflict",
+        Some("surf-a"),
+        &base_sha,
+        "shared.txt",
+        "from run 2\n",
+        "Conflict change 2",
+    );
+    assert!(maybe_combine(&surface, "req-conflict").unwrap());
+    surface.requests.wait_for_idle("req-conflict");
+    let err_conflict = tool
+        .publish("req-conflict", "feat: conflicting runs", "Body")
+        .unwrap_err();
+    assert!(
+        err_conflict.contains("state: conflict"),
+        "expected conflict state: {err_conflict}"
+    );
+    assert!(
+        err_conflict.contains("shared.txt"),
+        "expected conflicting file in error: {err_conflict}"
+    );
+}
