@@ -849,6 +849,10 @@ pub struct Cli {
         help = "Auto-approve unsandboxed commands, writes, MCP tools, publish, and land in this surface"
     )]
     pub yolo: bool,
+
+    /// Explicit configuration file (highest file precedence; overrides BLYTE_CONFIG and repo blyte.toml)
+    #[arg(long = "config", value_name = "PATH", global = true)]
+    pub config: Option<PathBuf>,
 }
 
 fn parse_from_label(raw: &str) -> Result<String, String> {

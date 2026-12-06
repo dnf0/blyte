@@ -6110,6 +6110,10 @@ pub fn build_reload_args(
         out.push(OsString::from("--pass-env"));
         out.push(OsString::from(var));
     }
+    if let Some(cfg_path) = crate::config::explicit_config_path() {
+        out.push(OsString::from("--config"));
+        out.push(cfg_path.into_os_string());
+    }
     out
 }
 
@@ -6182,6 +6186,10 @@ pub fn build_detached_args(args: &SurfaceArgs, config: &ReplConfig) -> Vec<std::
     for var in &config.pass_env {
         out.push(OsString::from("--pass-env"));
         out.push(OsString::from(var));
+    }
+    if let Some(cfg_path) = crate::config::explicit_config_path() {
+        out.push(OsString::from("--config"));
+        out.push(cfg_path.into_os_string());
     }
     out
 }

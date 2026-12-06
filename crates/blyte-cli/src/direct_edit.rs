@@ -592,15 +592,16 @@ pub fn run_edit_finish_in(
         return 2;
     }
 
-    let (repo_config, from_main) = match crate::config::load_with_fallback(start_dir) {
-        Ok(Some((cfg, from_main))) => (Some(cfg), from_main),
-        Ok(None) => (None, false),
+    let loaded_config = match crate::config::load_layered(start_dir, None) {
+        Ok(loaded) => loaded,
         Err(e) => {
             eprintln!("error: {e}");
             return 2;
         }
     };
-    let dispatch_cfg = repo_config.map(|c| c.dispatch).unwrap_or_default();
+    let from_main = loaded_config.repo_from_main;
+    let gate_origin = loaded_config.gate_origin;
+    let dispatch_cfg = loaded_config.config.dispatch;
     let comments = match crate::config::comment_mode(dispatch_cfg.comments.as_deref()) {
         Ok(m) => m,
         Err(e) => {
@@ -611,18 +612,24 @@ pub fn run_edit_finish_in(
     let configured_gate = match dispatch_cfg.gate {
         Some(ref g) if !g.trim().is_empty() => g.clone(),
         Some(_) => {
-            eprintln!("error: the gate in blyte.toml is empty");
+            eprintln!("error: the configured gate is empty");
             return 2;
         }
         None => {
-            eprintln!("error: no gate configured in blyte.toml");
+            eprintln!("error: no gate configured");
             return 2;
         }
     };
-    let gate_source = if from_main {
-        "blyte.toml (main checkout)"
-    } else {
-        "blyte.toml"
+    let gate_source = match gate_origin {
+        Some(crate::config::GateOrigin::ExplicitConfig) => "config",
+        Some(crate::config::GateOrigin::UserConfig) => "user config",
+        Some(crate::config::GateOrigin::RepoConfig { .. }) | None => {
+            if from_main {
+                "blyte.toml (main checkout)"
+            } else {
+                "blyte.toml"
+            }
+        }
     };
 
     let full_gate = if comments == crate::config::CommentMode::Gate {

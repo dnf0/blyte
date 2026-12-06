@@ -988,6 +988,7 @@ where
     }
     cmd.env("BLYTE_DISPATCH_ID", cfg.id);
     cmd.env_remove(blyte_agent::shell::MODEL_SHELL_ENV);
+    cmd.env_remove(crate::config::CONFIG_ENV);
 
     let (gate_arg, base_sha_env) =
         implementer_gate_and_base_env(cfg.gate, base_sha, base_check_dir);
@@ -2233,69 +2234,6 @@ fn resolve_git_roots() -> Result<Option<(PathBuf, PathBuf, PathBuf)>, String> {
     Ok(Some((start_dir, root, common_dir)))
 }
 
-fn load_repo_config_from_file(
-    dir: &Path,
-    main_checkout: &Path,
-) -> Result<Option<(crate::config::RepoConfig, String)>, String> {
-    let path = dir.join("blyte.toml");
-    if !path.exists() {
-        return Ok(None);
-    }
-    let content = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let config: crate::config::RepoConfig =
-        toml::from_str(&content).map_err(|e| format!("{}: {e}", path.display()))?;
-    for (name, value) in &config.dispatch.env {
-        if name.starts_with("BLYTE_") {
-            return Err(format!(
-                "{}: variable `{name}` starts with BLYTE_: blyte's own settings are not set from blyte.toml",
-                path.display()
-            ));
-        }
-        if blyte_agent::shell::credential_like(name, value) {
-            return Err(format!(
-                "{}: variable `{name}` looks like a credential; credentials are never set from blyte.toml",
-                path.display()
-            ));
-        }
-    }
-    if !config.dispatch.allow_read.is_empty() {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        crate::config::expand_allow_read(
-            &config.dispatch.allow_read,
-            home.as_deref(),
-            main_checkout,
-        )?;
-    }
-    if !config.review.risky.is_empty() {
-        crate::config::match_risky_paths(&config.review.risky, &[String::new()])
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    if let Some(land_check) = &config.surface.land_check {
-        if land_check.trim().is_empty() {
-            return Err(format!(
-                "{}: [surface] land_check must not be blank",
-                path.display()
-            ));
-        }
-    }
-    Ok(Some((config, content)))
-}
-
-fn load_repo_config_with_raw(
-    start_dir: &Path,
-    main_checkout: &Path,
-) -> Result<Option<(crate::config::RepoConfig, bool, String)>, String> {
-    if let Some((cfg, content)) = load_repo_config_from_file(start_dir, main_checkout)? {
-        return Ok(Some((cfg, false, content)));
-    }
-    if start_dir != main_checkout {
-        if let Some((cfg, content)) = load_repo_config_from_file(main_checkout, main_checkout)? {
-            return Ok(Some((cfg, true, content)));
-        }
-    }
-    Ok(None)
-}
-
 pub fn run_dispatch(args: &DispatchArgs) -> i32 {
     if let Err(e) = validate_run_id(&args.id) {
         eprintln!("error: {e}");
@@ -2338,15 +2276,17 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
     };
     crate::registry::register(&root);
 
-    let (repo_config, from_main, raw_toml) = match load_repo_config_with_raw(&start_dir, &root) {
-        Ok(Some((cfg, from_main, raw))) => (Some(cfg), from_main, Some(raw)),
-        Ok(None) => (None, false, None),
+    let loaded_config = match crate::config::load_layered(&start_dir, None) {
+        Ok(loaded) => loaded,
         Err(e) => {
             eprintln!("{e}");
             return 2;
         }
     };
-    let dispatch_cfg = repo_config.map(|c| c.dispatch).unwrap_or_default();
+    let from_main = loaded_config.repo_from_main;
+    let raw_toml = loaded_config.repo_raw_toml;
+    let gate_origin = loaded_config.gate_origin;
+    let dispatch_cfg = loaded_config.config.dispatch;
     let comments = match crate::config::comment_mode(dispatch_cfg.comments.as_deref()) {
         Ok(m) => m,
         Err(e) => {
@@ -2361,46 +2301,68 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
     } else if let Some(ref g) = args.gate {
         (g.clone(), "flag")
     } else if let Some(ref g) = dispatch_cfg.gate {
-        let drift = match raw_toml.as_deref() {
-            Some(content) => load_gate_drift_from_content(&root, content, g),
-            None => {
-                let toml_path = if from_main {
-                    root.join("blyte.toml")
-                } else {
-                    start_dir.join("blyte.toml")
+        match gate_origin {
+            Some(crate::config::GateOrigin::ExplicitConfig) => {
+                if g.trim().is_empty() {
+                    eprintln!(
+                        "error: the gate in --config is empty; fix [dispatch] gate or pass --gate."
+                    );
+                    return 2;
+                }
+                (g.clone(), "config")
+            }
+            Some(crate::config::GateOrigin::UserConfig) => {
+                if g.trim().is_empty() {
+                    eprintln!("error: the gate in user config is empty; fix [dispatch] gate or pass --gate.");
+                    return 2;
+                }
+                (g.clone(), "user config")
+            }
+            Some(crate::config::GateOrigin::RepoConfig { .. }) | None => {
+                let drift = match raw_toml.as_deref() {
+                    Some(content) => load_gate_drift_from_content(&root, content, g),
+                    None => {
+                        let toml_path = if from_main {
+                            root.join("blyte.toml")
+                        } else {
+                            start_dir.join("blyte.toml")
+                        };
+                        load_gate_drift(&root, &toml_path, g)
+                    }
                 };
-                load_gate_drift(&root, &toml_path, g)
+                let drift = match drift {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return 2;
+                    }
+                };
+                left_out = drift.left_out;
+                if let Some(warning) = drift.warning {
+                    eprintln!("{warning}");
+                }
+                if !left_out.is_empty() {
+                    let formatted: Vec<String> = left_out
+                        .iter()
+                        .map(|(cmd, reason)| format!("{cmd} ({reason})"))
+                        .collect();
+                    eprintln!(
+                        "blyte: the gate is partial; left out: {}",
+                        formatted.join("; ")
+                    );
+                }
+                let source = if from_main {
+                    "blyte.toml (main checkout)"
+                } else {
+                    "blyte.toml"
+                };
+                (g.clone(), source)
             }
-        };
-        let drift = match drift {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("error: {e}");
-                return 2;
-            }
-        };
-        left_out = drift.left_out;
-        if let Some(warning) = drift.warning {
-            eprintln!("{warning}");
         }
-        if !left_out.is_empty() {
-            let formatted: Vec<String> = left_out
-                .iter()
-                .map(|(cmd, reason)| format!("{cmd} ({reason})"))
-                .collect();
-            eprintln!(
-                "blyte: the gate is partial; left out: {}",
-                formatted.join("; ")
-            );
-        }
-        let source = if from_main {
-            "blyte.toml (main checkout)"
-        } else {
-            "blyte.toml"
-        };
-        (g.clone(), source)
     } else {
-        eprintln!("no gate: pass --gate, or run blyte init to write blyte.toml");
+        eprintln!(
+            "no gate: pass --gate, supply --config / BLYTE_CONFIG / ~/.config/blyte/config.toml, or run blyte init to write blyte.toml"
+        );
         return 2;
     };
 

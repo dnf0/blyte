@@ -157,7 +157,25 @@ Gates acquire a machine-wide slot (`BLYTE_GATE_SLOTS`, defaulting to a quarter o
 
 To ablate or replace `blyte`'s built-in `process.md` workflow instructions on the conversation surface, set `[surface] include_default_process = false` in `blyte.toml`. Your `AGENTS.md` files then govern the conversation model's process directly without the built-in workflow rules.
 
-## Repository configuration (`blyte.toml`)
+## Layered configuration (`config.toml`, `blyte.toml`, `--config`)
+
+`blyte` does not require a `blyte.toml` in every repository. Configuration is loaded and merged across three TOML layers (lowest to highest precedence), with CLI flags always winning on top:
+
+| precedence | layer | source | when missing |
+|---|---|---|---|
+| 1 (lowest) | User global defaults | `$XDG_CONFIG_HOME/blyte/config.toml` (fallback `~/.config/blyte/config.toml`) | Optional (ignored) |
+| 2 | Repository config | `<repo_root>/blyte.toml` (falls back to main checkout in linked worktrees) | Optional (ignored) |
+| 3 | Explicit caller config | `--config <PATH>` or `BLYTE_CONFIG` (`--config` wins over `BLYTE_CONFIG`) | Fails fast naming the path |
+| 4 (highest) | CLI flags | `--gate`, `--model`, `--yolo`, etc. | — |
+
+Layers merge field-by-field without clobbering omitted settings:
+
+- Scalar, enum, and boolean keys (`model`, `yolo`, `web`, `include_default_process`, `fix_round`, `publish`, etc.) set in `~/.config/blyte/config.toml` stay active when `<repo>/blyte.toml` omits them.
+- `[dispatch.env]` merges key-by-key (higher layer overrides matching keys).
+- `[dispatch] allow_read` and `[review] risky` append and deduplicate in precedence order.
+- `[[surface.auth_checks]]` merges across legacy `~/.config/blyte/auth-checks.toml`, user `config.toml`, repo `blyte.toml`, and `--config` (deduplicated by case-insensitive `name`, higher layer winning).
+- Invalid TOML in any layer fails fast naming the offending file.
+- Programmatic callers can run `blyte --config /path/to/config.toml dispatch ...` (or set `BLYTE_CONFIG`) against a repository with no `blyte.toml` without creating or modifying files in the target repository. `--config` is preserved across live reloads (`blyte reload` / `POST /api/reload`), while dispatched implementers cannot override the sealed gate.
 
 ```bash
 blyte init [--force] [--print] [--no-verify] [--sandbox on|off] [--step-timeout SECONDS]
@@ -165,7 +183,7 @@ blyte init [--force] [--print] [--no-verify] [--sandbox on|off] [--step-timeout 
 
 `blyte init` derives a repository's gate and environment settings and proves each step in a detached worktree (`.wt/init-<pid>`) before writing `blyte.toml`. Pass `--print` to write to stdout, `--force` to overwrite an existing file, `--no-verify` to skip proving on `HEAD`, `--sandbox on|off` (default `on`), or `--step-timeout SECONDS` (default `600`). It parses CI workflows (`.github/workflows/*.yml`, `*.yaml`), strips reporting flags (like `--cov` and `| tee`), deduplicates overlapping pytest steps, detects environment needs (such as `UV_FROZEN = "1"` and `UV_OFFLINE = "1"`), and falls back to toolchain detection (Makefiles, Cargo, pyproject, package.json, go.mod) when needed.
 
-`blyte dispatch` reads `blyte.toml` when flags are omitted (falling back from a linked worktree to the main checkout):
+`blyte dispatch` and live surfaces read the merged config when flags are omitted (falling back from a linked worktree to the main checkout for `blyte.toml`):
 
 ```toml
 # blyte.toml: how this repository's work is checked, for `blyte dispatch`.

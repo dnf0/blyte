@@ -2101,7 +2101,9 @@ fn ensure_isolated_state_home() {
             .join(format!("test-requests-state-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
         std::env::set_var("XDG_STATE_HOME", &base);
+        std::env::set_var("XDG_CONFIG_HOME", base.join("config"));
         std::env::set_var("BLYTE_STATE_DIR", base.join("blyte"));
+        std::env::remove_var("BLYTE_CONFIG");
         base
     });
 }

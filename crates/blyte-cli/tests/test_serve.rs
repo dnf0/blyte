@@ -286,6 +286,7 @@ fn blyte_command() -> std::process::Command {
     for &name in HARNESS_ENV {
         cmd.env_remove(name);
     }
+    cmd.env_remove("BLYTE_CONFIG");
     cmd
 }
 
@@ -296,7 +297,9 @@ fn ensure_isolated_state_home() {
         std::fs::create_dir_all(base).unwrap();
         let dir = tempfile::tempdir_in(base).unwrap();
         std::env::set_var("XDG_STATE_HOME", dir.path());
+        std::env::set_var("XDG_CONFIG_HOME", dir.path().join("config"));
         std::env::set_var("BLYTE_STATE_DIR", dir.path().join("blyte"));
+        std::env::remove_var("BLYTE_CONFIG");
         for &name in HARNESS_ENV {
             std::env::remove_var(name);
         }
