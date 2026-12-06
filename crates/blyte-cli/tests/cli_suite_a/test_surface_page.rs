@@ -16809,3 +16809,232 @@ const assert = require("assert");
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn escape_cancels_active_work_after_overlays_and_exposes_palette_action() {
+    let html = blyte_cli::serve::surface_page_html();
+    assert!(html.contains("/api/session/cancel"));
+    assert!(html.contains("Stop running turn / command"));
+
+    let harness = r##"
+const assert = require("node:assert");
+
+(async () => {
+  const docListeners = {};
+  const elements = {};
+  function makeEl(id, tag) {
+    const attrs = {};
+    const classes = new Set();
+    const el = {
+      id,
+      tagName: tag || "DIV",
+      hidden: id === "palette-backdrop" || id === "chat-search-bar" || id === "context-popover" ||
+        id === "surface-switcher-menu" || id === "integrations-backdrop" ||
+        id === "run-log-drawer" || id === "report-reader" || id === "working-indicator",
+      disabled: false,
+      value: "",
+      textContent: "",
+      innerHTML: "",
+      style: {},
+      dataset: {},
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, force) {
+          if (force === undefined) {
+            if (classes.has(c)) classes.delete(c); else classes.add(c);
+            return classes.has(c);
+          }
+          if (force) classes.add(c); else classes.delete(c);
+          return classes.has(c);
+        },
+        contains(c) { return classes.has(c); }
+      },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+      removeAttribute(k) { delete attrs[k]; },
+      addEventListener() {},
+      focus() { global.document.activeElement = el; },
+      blur() {},
+      contains() { return false; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; }
+    };
+    return el;
+  }
+  function getEl(id, tag) {
+    if (!elements[id]) elements[id] = makeEl(id, tag);
+    return elements[id];
+  }
+  [
+    "working-indicator", "palette-backdrop", "palette-input", "palette-list",
+    "chat-search-bar", "chat-search-input", "chat-search-count", "chat-search-prev",
+    "chat-search-next", "context-popover", "context-trigger", "surface-switcher",
+    "surface-switcher-menu", "integrations-backdrop", "run-log-drawer", "report-reader",
+    "yolo-toggle", "conversation-input", "conversation-send", "conversation-thread",
+    "status-toast", "mode-tabs"
+  ].forEach(id => getEl(id));
+
+  global.document = {
+    activeElement: null,
+    title: "",
+    visibilityState: "visible",
+    body: makeEl("body", "BODY"),
+    getElementById(id) { return getEl(id); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    createElement(tag) { return makeEl("dyn-" + tag, tag.toUpperCase()); },
+    addEventListener(type, fn) { (docListeners[type] ||= []).push(fn); },
+    dispatch(type, evt) {
+      const e = Object.assign({
+        defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() {}
+      }, evt || {});
+      for (const fn of (docListeners[type] || [])) fn(e);
+      return e;
+    }
+  };
+  global.window = {
+    location: { hash: "#token=tok-esc-1", origin: "http://127.0.0.1:4100", href: "http://127.0.0.1:4100/#token=tok-esc-1", pathname: "/", search: "" },
+    history: { replaceState() {} },
+    addEventListener() {},
+    removeEventListener() {},
+    setTimeout,
+    clearTimeout,
+    matchMedia() { return { matches: false, addEventListener() {} }; }
+  };
+  global.navigator = { platform: "MacIntel", userAgent: "Mac" };
+  global.localStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+
+  const cancelCalls = [];
+  let pendingCancelResolve = null;
+  global.fetch = (url, opts) => {
+    if (url === "/api/session/cancel") {
+      cancelCalls.push({ url, method: opts && opts.method, headers: (opts && opts.headers) || {} });
+      return new Promise(resolve => {
+        pendingCancelResolve = resolve;
+      });
+    }
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      async json() { return {}; },
+      async text() { return "{}"; }
+    });
+  };
+
+  bindEvents();
+
+  surfaceToken = "tok-esc-1";
+  sessionBusy = false;
+  sessionState = { busy: false };
+  shellInFlight = false;
+  assert.strictEqual(
+    buildCommandPaletteItems().some(i => i.id === "action-cancel-active"),
+    false,
+    "idle palette must not include Stop running turn / command"
+  );
+
+  const idleEsc = global.document.dispatch("keydown", { key: "Escape" });
+  assert.strictEqual(idleEsc.defaultPrevented, false);
+  assert.strictEqual(cancelCalls.length, 0, "Escape while idle must not call /api/session/cancel");
+
+  sessionBusy = true;
+  sessionState = { busy: true };
+  updateWorkingState();
+  assert.strictEqual(getEl("working-indicator").hidden, false);
+  assert.strictEqual(getEl("working-indicator").textContent, "working");
+
+  const busyPaletteItem = buildCommandPaletteItems().find(i => i.id === "action-cancel-active");
+  assert.ok(busyPaletteItem, "busy palette must include Stop running turn / command");
+  assert.strictEqual(busyPaletteItem.title, "Stop running turn / command");
+  assert.strictEqual(busyPaletteItem.shortcut, "Esc");
+  assert.strictEqual(busyPaletteItem.disabled, false);
+
+  liveRuns = {
+    runs: [{ key: "report-1", id: "r1", title: "Report 1", kind: "research", status: "done", report: "hello", final_message: null, flags: [], task: "Question", hold: null, files: [] }],
+    running: []
+  };
+  mapTab = "system";
+  selectedMapUnit = "cli::serve";
+  openReportKey = "report-1";
+  getEl("report-reader").hidden = false;
+  openRunLogId = "run-1";
+  getEl("run-log-drawer").hidden = false;
+  mcpPanelOpen = true;
+  getEl("integrations-backdrop").hidden = false;
+  surfaceSwitcherOpen = true;
+  getEl("surface-switcher-menu").hidden = false;
+  contextPopoverOpen = true;
+  getEl("context-popover").hidden = false;
+  chatSearchOpen = true;
+  getEl("chat-search-bar").hidden = false;
+  yoloConfirmPending = true;
+  openCommandPalette();
+  assert.strictEqual(commandPaletteOpen, true);
+
+  const expectedCloses = [
+    ["Palette", () => commandPaletteOpen === false],
+    ["Chat search", () => chatSearchOpen === false],
+    ["Context popover", () => contextPopoverOpen === false],
+    ["Surface switcher", () => surfaceSwitcherOpen === false],
+    ["Integrations panel", () => mcpPanelOpen === false],
+    ["Run log drawer", () => openRunLogId === null],
+    ["Report reader", () => openReportKey === null],
+    ["Map module detail", () => selectedMapUnit === null],
+    ["YOLO confirm", () => yoloConfirmPending === false],
+  ];
+  for (const [label, check] of expectedCloses) {
+    const evt = global.document.dispatch("keydown", { key: "Escape" });
+    assert.strictEqual(evt.defaultPrevented, true, "Escape must prevent default when closing " + label);
+    assert.strictEqual(check(), true, "Escape must close " + label);
+    assert.strictEqual(cancelCalls.length, 0, "Escape closing " + label + " must not cancel active work");
+  }
+
+  const cancelEsc = global.document.dispatch("keydown", { key: "Escape" });
+  assert.strictEqual(cancelEsc.defaultPrevented, true, "Escape when busy with no overlay must prevent default");
+  assert.strictEqual(cancelCalls.length, 1, "Escape when busy with no overlay must POST /api/session/cancel");
+  assert.strictEqual(cancelCalls[0].method, "POST");
+  assert.strictEqual(cancelCalls[0].headers["X-Blyte-Token"], "tok-esc-1");
+  assert.strictEqual(getEl("working-indicator").hidden, false);
+  assert.strictEqual(getEl("working-indicator").textContent, "stopping\u2026");
+
+  global.document.dispatch("keydown", { key: "Escape" });
+  assert.strictEqual(cancelCalls.length, 1, "Escape while cancel is already in flight must not send duplicate request");
+
+  pendingCancelResolve({
+    ok: true,
+    status: 200,
+    async json() { return { cancelled: true, kind: "turn" }; }
+  });
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(cancelActiveInFlight, false);
+  assert.strictEqual(getEl("working-indicator").textContent, "working");
+
+  sessionBusy = false;
+  sessionState = { busy: false };
+  shellInFlight = true;
+  const shellPaletteItem = buildCommandPaletteItems().find(i => i.id === "action-cancel-active");
+  assert.ok(shellPaletteItem, "palette must include Stop running turn / command while shell command is in flight");
+  shellPaletteItem.run();
+  assert.strictEqual(cancelCalls.length, 2, "executing palette Stop action must POST /api/session/cancel");
+  assert.strictEqual(getEl("working-indicator").textContent, "stopping\u2026");
+  pendingCancelResolve({
+    ok: true,
+    status: 200,
+    async json() { return { cancelled: true, kind: "shell" }; }
+  });
+  await new Promise(r => setImmediate(r));
+  shellInFlight = false;
+  updateWorkingState();
+  assert.strictEqual(getEl("working-indicator").hidden, true);
+
+  stopAllPolling();
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}

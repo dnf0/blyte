@@ -1099,6 +1099,19 @@ struct ReloadTrigger {
     stop: StopTrigger,
 }
 
+fn handle_post_session_cancel(surface: &Surface) -> Response {
+    match surface.session.cancel_active() {
+        Ok(result) => Response::json(
+            200,
+            &serde_json::json!({
+                "cancelled": result.cancelled,
+                "kind": result.kind,
+            }),
+        ),
+        Err(err) => json_error(500, err),
+    }
+}
+
 fn handle_post_stop(surface: &Surface, stop_trigger: Option<&StopTrigger>) -> Response {
     if let Err(err) = surface.session.cancel_active_turn() {
         return json_error(500, err);
@@ -4276,6 +4289,12 @@ fn route_inner(
                 return method_not_allowed(req);
             }
             handle_post_surfaces_reload_all(surface, reload_trigger)
+        }
+        "/api/session/cancel" => {
+            if req.method != "POST" {
+                return method_not_allowed(req);
+            }
+            handle_post_session_cancel(surface)
         }
         "/api/session/stop" => {
             if req.method != "POST" {

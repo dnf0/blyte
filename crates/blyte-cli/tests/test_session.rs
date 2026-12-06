@@ -3842,3 +3842,143 @@ fn live_reload_agents_md_worktree_fallback_create_and_delete() {
         .unwrap()
         .contains("## Repository rules"));
 }
+
+#[test]
+fn cancel_active_handles_idle_active_turn_and_running_shell_command() {
+    use blyte_cli::session::{CancelKind, CancelResult};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct BlockingCancellableRunner {
+        started: mpsc::Sender<()>,
+        cancel: Option<Arc<AtomicBool>>,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl PromptRunner for BlockingCancellableRunner {
+        fn set_cancel_flag(&mut self, cancel: Arc<AtomicBool>) {
+            self.cancel = Some(cancel);
+        }
+
+        fn run(
+            &mut self,
+            prompt: &str,
+            _model: &str,
+            _emit: &(dyn Fn(EntryBody) + Sync),
+        ) -> Result<(), String> {
+            self.calls.lock().unwrap().push(prompt.to_string());
+            let _ = self.started.send(());
+            let deadline = Instant::now() + WAIT;
+            while Instant::now() < deadline {
+                if self
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(Ordering::SeqCst))
+                {
+                    return Err("cancelled".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let (started_tx, started_rx) = mpsc::channel();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let session = Session::start(
+        Box::new(BlockingCancellableRunner {
+            started: started_tx,
+            cancel: None,
+            calls: Arc::clone(&calls),
+        }),
+        "gemini-4-neon".to_string(),
+    );
+
+    assert_eq!(
+        session.cancel_active().unwrap(),
+        CancelResult {
+            cancelled: false,
+            kind: CancelKind::None,
+        }
+    );
+
+    session.submit("long running turn", Vec::new()).unwrap();
+    started_rx.recv_timeout(WAIT).unwrap();
+    assert!(session.info().busy);
+
+    assert_eq!(
+        session.cancel_active().unwrap(),
+        CancelResult {
+            cancelled: true,
+            kind: CancelKind::Turn,
+        }
+    );
+    let turn_deadline = Instant::now() + WAIT;
+    while session.info().busy && Instant::now() < turn_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!session.info().busy);
+    assert_eq!(calls.lock().unwrap().len(), 1);
+
+    let session_for_shell = session.clone();
+    let root_for_shell = root.clone();
+    let shell_started = Instant::now();
+    let shell_handle = std::thread::spawn(move || {
+        session_for_shell.submit_shell(root_for_shell, "sleep 30", None, true, false)
+    });
+
+    let busy_deadline = Instant::now() + WAIT;
+    while !session.info().busy && Instant::now() < busy_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(session.info().busy);
+
+    let shell_cancel = session.cancel_active().unwrap();
+    assert_eq!(
+        shell_cancel,
+        CancelResult {
+            cancelled: true,
+            kind: CancelKind::Shell,
+        }
+    );
+
+    let shell_res = shell_handle.join().unwrap().unwrap();
+    let elapsed = shell_started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "expected cancelled shell command to exit promptly, took {elapsed:?}"
+    );
+    match shell_res {
+        blyte_cli::session::ShellSubmission::Completed(res) => {
+            assert_eq!(res.exit_code, 130);
+            assert!(!res.timed_out);
+            assert!(
+                res.output.contains("[cancelled]"),
+                "expected [cancelled] in output, got: {:?}",
+                res.output
+            );
+        }
+        blyte_cli::session::ShellSubmission::Queued(_) => {
+            panic!("expected shell command to complete with cancelled result");
+        }
+    }
+
+    let idle_deadline = Instant::now() + WAIT;
+    while session.info().busy && Instant::now() < idle_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!session.info().busy);
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        1,
+        "cancelled ! shell command must not wake the model"
+    );
+    assert_eq!(
+        session.cancel_active().unwrap(),
+        CancelResult {
+            cancelled: false,
+            kind: CancelKind::None,
+        }
+    );
+}
