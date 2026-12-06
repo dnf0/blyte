@@ -5477,13 +5477,13 @@
     }
 
     .tour-btn:hover {
-      color: var(--color-ink);
-      border-color: var(--color-line-strong);
+      color: var(--color-strong);
+      border-color: var(--color-line-dark);
       background: var(--color-card);
     }
 
     .tour-btn:focus-visible {
-      outline: 2px solid var(--color-accent);
+      outline: 2px solid var(--focus-ring);
       outline-offset: 2px;
     }
 
@@ -5498,11 +5498,11 @@
       max-width: calc(100vw - 32px);
       padding: 10px 12px 10px 14px;
       background: var(--color-card);
-      border: 1px solid var(--color-line-strong);
+      border: 1px solid var(--color-line-dark);
       border-radius: 10px;
       box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24);
       font-size: 12.5px;
-      color: var(--color-ink);
+      color: var(--color-text);
     }
 
     .welcome-tour-banner[hidden] {
@@ -5529,11 +5529,11 @@
       position: fixed;
       z-index: 245;
       pointer-events: none;
-      border: 2px solid var(--color-accent);
+      border: 2px solid var(--brand-rust);
       border-radius: 8px;
       box-shadow:
-        0 0 0 4px color-mix(in srgb, var(--color-accent) 28%, transparent),
-        0 0 0 9999px rgba(0, 0, 0, 0.52);
+        0 0 0 4px color-mix(in srgb, var(--brand-rust) 32%, transparent),
+        0 0 0 9999px rgba(0, 0, 0, 0.54);
       transition: left 140ms ease, top 140ms ease, width 140ms ease, height 140ms ease;
     }
 
@@ -5542,9 +5542,9 @@
     }
 
     .tour-highlight {
-      outline: 2px solid var(--color-accent);
+      outline: 2px solid var(--brand-rust);
       outline-offset: -2px;
-      border-radius: var(--radius);
+      border-radius: 6px;
     }
 
     #bar.tour-highlight {
@@ -5558,10 +5558,10 @@
       width: min(360px, calc(100vw - 24px));
       padding: 14px 16px;
       background: var(--color-card);
-      border: 1px solid var(--color-line-strong);
+      border: 1px solid var(--color-line-dark);
       border-radius: 10px;
       box-shadow: 0 16px 40px rgba(0, 0, 0, 0.34);
-      color: var(--color-ink);
+      color: var(--color-text);
       display: flex;
       flex-direction: column;
       gap: 10px;
@@ -5587,7 +5587,7 @@
     .tour-step-counter {
       font-size: 11.5px;
       font-weight: 600;
-      color: var(--color-accent);
+      color: var(--brand-rust);
     }
 
     .tour-close-btn {
@@ -5600,7 +5600,7 @@
       font-size: 14.5px;
       font-weight: 600;
       line-height: 1.3;
-      color: var(--color-ink);
+      color: var(--color-strong);
     }
 
     .tour-copy {
@@ -5627,7 +5627,7 @@
       margin: 0;
       font-size: 12.5px;
       line-height: 1.45;
-      color: var(--color-ink);
+      color: var(--color-text);
     }
 
     .tour-popover-foot {
