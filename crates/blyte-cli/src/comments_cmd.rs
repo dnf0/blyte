@@ -110,6 +110,9 @@ pub fn run(base: &str, dir: &Path) -> i32 {
     println!(
         "Not counted: documentation comments (///, //!, /** */) and tool directives (noqa, eslint-disable, @ts-expect-error, SAFETY:)."
     );
+    println!(
+        "To change this behavior, set `[dispatch] comments = \"review\"` (flag in review without failing the gate) or `\"off\"` in blyte.toml or ~/.config/blyte/config.toml."
+    );
 
     1
 }

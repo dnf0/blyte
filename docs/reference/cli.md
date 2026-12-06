@@ -137,6 +137,12 @@ Options:
   -h, --help                    Print help
 ```
 
+When generating `blyte.toml`, `blyte init` also auto-detects `[surface] land_check`:
+
+- If `scripts/land.sh` exists in the repository root, it emits `land_check = "scripts/land.sh --check {pr}"`.
+- Otherwise, if `.github/workflows/` contains at least one `.yml` or `.yaml` workflow file, it emits `land_check = "gh pr checks {pr} --watch"`.
+- Otherwise, `[surface]` is omitted.
+
 ## blyte dashboard
 
 ```text
@@ -377,6 +383,14 @@ Options:
       --base <REV>  Base commit or revision to compare the working tree against
   -h, --help        Print help
 ```
+
+Dispatched runs invoke `blyte comments` as the first gate step by default (`[dispatch] comments = "gate"`). Configure `[dispatch] comments` in `blyte.toml` or `~/.config/blyte/config.toml` to change this behavior:
+
+| mode | behavior |
+|---|---|
+| `"gate"` (default) | Fail the gate when added non-doc comments are found. |
+| `"review"` | Do not fail the gate; flag added comments in `blyte review` instead. |
+| `"off"` | Skip comment checking entirely. |
 
 ## blyte cost
 

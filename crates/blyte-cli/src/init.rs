@@ -1434,12 +1434,35 @@ pub fn classify(output: &str, exit_code: i32) -> Verdict {
     Verdict::Failed
 }
 
+/// Detect a default `[surface] land_check` command for the repository.
+pub fn detect_land_check(root: &Path) -> Option<String> {
+    if root.join("scripts").join("land.sh").is_file() {
+        return Some("scripts/land.sh --check {pr}".to_string());
+    }
+    let workflows_dir = root.join(".github").join("workflows");
+    if let Ok(entries) = std::fs::read_dir(&workflows_dir) {
+        let has_workflow = entries.flatten().any(|entry| {
+            let path = entry.path();
+            path.is_file()
+                && matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("yml" | "yaml")
+                )
+        });
+        if has_workflow {
+            return Some("gh pr checks {pr} --watch".to_string());
+        }
+    }
+    None
+}
+
 /// Render the verified blyte.toml content.
 pub fn render_verified(
     steps: &[InitStep],
     env: &BTreeMap<String, String>,
     setup: Option<&str>,
     setup_passed: bool,
+    land_check: Option<&str>,
 ) -> String {
     let mut out = String::new();
     out.push_str("# blyte.toml: how this repository's work is checked, for `blyte dispatch`.\n");
@@ -1500,6 +1523,12 @@ pub fn render_verified(
         out.push_str(
             "# UV_FROZEN = \"1\"   # settings for every command and the gate; never credentials\n",
         );
+    }
+
+    if let Some(cmd) = land_check {
+        let escaped = cmd.replace('\\', "\\\\").replace('"', "\\\"");
+        out.push_str("\n[surface]\n");
+        out.push_str(&format!("land_check = \"{escaped}\"\n"));
     }
 
     out
@@ -1881,7 +1910,14 @@ pub fn run(args: &InitArgs) -> i32 {
         return 1;
     }
 
-    let rendered = render_verified(&verified_steps, &env, setup.as_deref(), setup_passed);
+    let land_check = detect_land_check(&root);
+    let rendered = render_verified(
+        &verified_steps,
+        &env,
+        setup.as_deref(),
+        setup_passed,
+        land_check.as_deref(),
+    );
 
     if args.print {
         print!("{rendered}");

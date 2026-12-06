@@ -153,3 +153,30 @@ fn test_7_nonexistent_base_revision_exits_2() {
         "stderr: {stderr}"
     );
 }
+
+#[test]
+fn test_8_failure_includes_config_hint_and_clean_output_stays_empty() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let sha = init_repo_with_base(dir, "a.rs", "fn main() {}\n");
+
+    let clean = run_comments(dir, &sha);
+    assert_eq!(clean.status.code(), Some(0));
+    assert!(clean.stdout.is_empty(), "clean stdout should be empty");
+    assert!(clean.stderr.is_empty(), "clean stderr should be empty");
+
+    std::fs::write(dir.join("a.rs"), "// stray comment\nfn main() {}\n").unwrap();
+    let failed = run_comments(dir, &sha);
+    assert_eq!(failed.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&failed.stdout);
+    assert!(
+        stdout.contains("[dispatch] comments = \"review\""),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("\"off\""), "stdout: {stdout}");
+    assert!(stdout.contains("blyte.toml"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("~/.config/blyte/config.toml"),
+        "stdout: {stdout}"
+    );
+}
