@@ -1,3 +1,9 @@
+## v0.120.0 (2026-12-06)
+
+### Feat
+
+- **surface**: add interactive Welcome to blyte guided UI tour (#635)
+
 ## v0.119.0 (2026-12-06)
 
 ### Feat
