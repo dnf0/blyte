@@ -970,13 +970,9 @@ fn load_gate_config(
     root: &Path,
     main_checkout: &Path,
 ) -> Result<crate::config::DispatchConfig, String> {
-    if let Some(cfg) = crate::config::load(root)? {
-        return Ok(cfg.dispatch);
-    }
-    if main_checkout != root {
-        if let Some(cfg) = crate::config::load(main_checkout)? {
-            return Ok(cfg.dispatch);
-        }
+    let loaded = crate::config::load_layered_with_main(root, Some(main_checkout), None)?;
+    if loaded.any_loaded {
+        return Ok(loaded.config.dispatch);
     }
     Err("no blyte.toml found in repository".to_string())
 }

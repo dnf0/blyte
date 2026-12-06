@@ -345,6 +345,8 @@ fn start_surface(repo: &Path, args: SurfaceArgs, model: &str) -> RunningSurface 
 fn setup_test_env(base_dir: &Path, openai_base_url: Option<&str>) -> EnvRestore {
     let restore = EnvRestore::capture(&[
         "XDG_STATE_HOME",
+        "XDG_CONFIG_HOME",
+        "BLYTE_CONFIG",
         "OPENAI_BASE_URL",
         "OPENAI_API_KEY",
         "GEMINI_API_KEY",
@@ -359,6 +361,8 @@ fn setup_test_env(base_dir: &Path, openai_base_url: Option<&str>) -> EnvRestore 
         "BLYTE_NO_KEEP_AWAKE",
     ]);
     std::env::set_var("XDG_STATE_HOME", base_dir.join("state"));
+    std::env::set_var("XDG_CONFIG_HOME", base_dir.join("config"));
+    std::env::remove_var("BLYTE_CONFIG");
     std::env::remove_var("GEMINI_API_KEY");
     std::env::remove_var("GOOGLE_API_KEY");
     std::env::remove_var("ANTHROPIC_API_KEY");

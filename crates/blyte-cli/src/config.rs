@@ -1,8 +1,30 @@
-//! `blyte.toml` repository configuration: gate detection, rendering, and loading.
+//! Layered configuration loading (`~/.config/blyte/config.toml`, `blyte.toml`, `--config`/`BLYTE_CONFIG`), gate detection, and rendering.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Environment variable pointing to an explicit caller-supplied config file.
+pub const CONFIG_ENV: &str = "BLYTE_CONFIG";
+
+/// Origin of the effective `[dispatch] gate` setting after merging config layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateOrigin {
+    UserConfig,
+    RepoConfig { from_main: bool },
+    ExplicitConfig,
+}
+
+/// Result of loading and merging all applicable configuration layers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedConfig {
+    pub config: RepoConfig,
+    pub any_loaded: bool,
+    pub repo_from_main: bool,
+    pub gate_origin: Option<GateOrigin>,
+    pub gate_source_path: Option<PathBuf>,
+    pub repo_raw_toml: Option<String>,
+}
 
 /// Default value for `[dispatch] fix_round`: enabled (`true`) is the intended default.
 fn default_fix_round() -> bool {
@@ -184,6 +206,328 @@ pub struct RepoConfig {
     pub surface: SurfaceConfig,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartialDispatchConfig {
+    gate: Option<String>,
+    setup: Option<String>,
+    base_check: Option<bool>,
+    comments: Option<String>,
+    fix_round: Option<bool>,
+    model: Option<String>,
+    max_seconds: Option<u64>,
+    max_turns: Option<u32>,
+    max_cost: Option<f64>,
+    fold_budget: Option<usize>,
+    network: Option<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    allow_read: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartialReviewConfig {
+    #[serde(default)]
+    risky: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartialSurfaceConfig {
+    publish: Option<PublishApproval>,
+    land_check: Option<String>,
+    #[serde(default)]
+    auth_checks: Vec<CustomAuthCheckConfig>,
+    web: Option<bool>,
+    include_default_process: Option<bool>,
+    yolo: Option<bool>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartialRepoConfig {
+    #[serde(default)]
+    dispatch: PartialDispatchConfig,
+    #[serde(default)]
+    review: PartialReviewConfig,
+    #[serde(default)]
+    surface: PartialSurfaceConfig,
+}
+
+fn apply_partial(target: &mut RepoConfig, layer: PartialRepoConfig) {
+    if let Some(gate) = layer.dispatch.gate {
+        target.dispatch.gate = Some(gate);
+    }
+    if let Some(setup) = layer.dispatch.setup {
+        target.dispatch.setup = Some(setup);
+    }
+    if let Some(base_check) = layer.dispatch.base_check {
+        target.dispatch.base_check = Some(base_check);
+    }
+    if let Some(comments) = layer.dispatch.comments {
+        target.dispatch.comments = Some(comments);
+    }
+    if let Some(fix_round) = layer.dispatch.fix_round {
+        target.dispatch.fix_round = fix_round;
+    }
+    if let Some(model) = layer.dispatch.model {
+        target.dispatch.model = Some(model);
+    }
+    if let Some(max_seconds) = layer.dispatch.max_seconds {
+        target.dispatch.max_seconds = Some(max_seconds);
+    }
+    if let Some(max_turns) = layer.dispatch.max_turns {
+        target.dispatch.max_turns = Some(max_turns);
+    }
+    if let Some(max_cost) = layer.dispatch.max_cost {
+        target.dispatch.max_cost = Some(max_cost);
+    }
+    if let Some(fold_budget) = layer.dispatch.fold_budget {
+        target.dispatch.fold_budget = Some(fold_budget);
+    }
+    if let Some(network) = layer.dispatch.network {
+        target.dispatch.network = Some(network);
+    }
+    for (name, value) in layer.dispatch.env {
+        target.dispatch.env.insert(name, value);
+    }
+    for entry in layer.dispatch.allow_read {
+        if !target.dispatch.allow_read.contains(&entry) {
+            target.dispatch.allow_read.push(entry);
+        }
+    }
+
+    for pattern in layer.review.risky {
+        if !target.review.risky.contains(&pattern) {
+            target.review.risky.push(pattern);
+        }
+    }
+
+    if let Some(publish) = layer.surface.publish {
+        target.surface.publish = publish;
+    }
+    if let Some(land_check) = layer.surface.land_check {
+        target.surface.land_check = Some(land_check);
+    }
+    if !layer.surface.auth_checks.is_empty() {
+        let existing = std::mem::take(&mut target.surface.auth_checks);
+        target.surface.auth_checks = merge_auth_checks(existing, layer.surface.auth_checks);
+    }
+    if let Some(web) = layer.surface.web {
+        target.surface.web = web;
+    }
+    if let Some(include_default_process) = layer.surface.include_default_process {
+        target.surface.include_default_process = include_default_process;
+    }
+    if let Some(yolo) = layer.surface.yolo {
+        target.surface.yolo = yolo;
+    }
+}
+
+fn load_partial_file(
+    path: &Path,
+    required: bool,
+    allow_read_base: &Path,
+) -> Result<Option<(PartialRepoConfig, String)>, String> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let mut partial: PartialRepoConfig =
+        toml::from_str(&content).map_err(|e| format!("{}: {e}", path.display()))?;
+    for (name, value) in &partial.dispatch.env {
+        if name.starts_with("BLYTE_") {
+            return Err(format!(
+                "{}: variable `{name}` starts with BLYTE_: blyte's own settings are not set from blyte.toml",
+                path.display()
+            ));
+        }
+        if blyte_agent::shell::credential_like(name, value) {
+            return Err(format!(
+                "{}: variable `{name}` looks like a credential; credentials are never set from blyte.toml",
+                path.display()
+            ));
+        }
+    }
+    if !partial.dispatch.allow_read.is_empty() {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        expand_allow_read(
+            &partial.dispatch.allow_read,
+            home.as_deref(),
+            allow_read_base,
+        )?;
+    }
+    if !partial.review.risky.is_empty() {
+        build_risky_globset(&partial.review.risky)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    if let Some(land_check) = &partial.surface.land_check {
+        if land_check.trim().is_empty() {
+            return Err(format!(
+                "{}: [surface] land_check must not be blank",
+                path.display()
+            ));
+        }
+    }
+    validate_auth_checks(
+        &mut partial.surface.auth_checks,
+        &path.display().to_string(),
+        "[[surface.auth_checks]]",
+    )?;
+    Ok(Some((partial, content)))
+}
+
+/// Resolves the user global config path from explicit `XDG_CONFIG_HOME` / `HOME` values.
+pub fn user_config_path_from(
+    xdg: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(dir) = xdg.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join("blyte").join("config.toml"));
+    }
+    home.filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".config/blyte/config.toml"))
+}
+
+/// Returns the user global config path (`$XDG_CONFIG_HOME/blyte/config.toml` or `~/.config/blyte/config.toml`).
+pub fn user_config_path() -> Option<PathBuf> {
+    user_config_path_from(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+/// Resolves the explicit config file path, giving CLI `--config` precedence over `BLYTE_CONFIG`.
+pub fn explicit_config_path_from(
+    cli_path: Option<&Path>,
+    env_val: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(path) = cli_path {
+        return Some(path.to_path_buf());
+    }
+    env_val.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// Returns the explicit config path from `BLYTE_CONFIG`, if set and non-empty.
+pub fn explicit_config_path() -> Option<PathBuf> {
+    explicit_config_path_from(None, std::env::var_os(CONFIG_ENV).as_deref())
+}
+
+/// Loads and merges configuration from explicit layer paths without running git discovery
+/// when the caller already knows the main checkout path.
+pub fn load_layered_from_with_main(
+    root: &Path,
+    main_dir: Option<&Path>,
+    user_path: Option<&Path>,
+    explicit_path: Option<&Path>,
+) -> Result<LoadedConfig, String> {
+    let main_fallback = main_dir.filter(|m| *m != root);
+    let allow_read_base = main_fallback.unwrap_or(root);
+
+    let mut config = RepoConfig::default();
+    let mut any_loaded = false;
+    let mut repo_from_main = false;
+    let mut gate_origin = None;
+    let mut gate_source_path = None;
+    let mut repo_raw_toml = None;
+
+    if let Some(path) = user_path {
+        if let Some((partial, _raw)) = load_partial_file(path, false, allow_read_base)? {
+            any_loaded = true;
+            if partial.dispatch.gate.is_some() {
+                gate_origin = Some(GateOrigin::UserConfig);
+                gate_source_path = Some(path.to_path_buf());
+            }
+            apply_partial(&mut config, partial);
+        }
+    }
+
+    let root_path = root.join("blyte.toml");
+    if let Some((partial, raw)) = load_partial_file(&root_path, false, allow_read_base)? {
+        any_loaded = true;
+        repo_from_main = false;
+        repo_raw_toml = Some(raw);
+        if partial.dispatch.gate.is_some() {
+            gate_origin = Some(GateOrigin::RepoConfig { from_main: false });
+            gate_source_path = Some(root_path);
+        }
+        apply_partial(&mut config, partial);
+    } else if let Some(main) = main_fallback {
+        let main_path = main.join("blyte.toml");
+        if let Some((partial, raw)) = load_partial_file(&main_path, false, allow_read_base)? {
+            any_loaded = true;
+            repo_from_main = true;
+            repo_raw_toml = Some(raw);
+            if partial.dispatch.gate.is_some() {
+                gate_origin = Some(GateOrigin::RepoConfig { from_main: true });
+                gate_source_path = Some(main_path);
+            }
+            apply_partial(&mut config, partial);
+        }
+    }
+
+    if let Some(path) = explicit_path {
+        if let Some((partial, _raw)) = load_partial_file(path, true, allow_read_base)? {
+            any_loaded = true;
+            if partial.dispatch.gate.is_some() {
+                gate_origin = Some(GateOrigin::ExplicitConfig);
+                gate_source_path = Some(path.to_path_buf());
+            }
+            apply_partial(&mut config, partial);
+        }
+    }
+
+    Ok(LoadedConfig {
+        config,
+        any_loaded,
+        repo_from_main,
+        gate_origin,
+        gate_source_path,
+        repo_raw_toml,
+    })
+}
+
+/// Loads and merges configuration from explicit layer paths in precedence order:
+/// defaults -> user config -> repo `blyte.toml` (falling back to main checkout) -> explicit config.
+pub fn load_layered_from(
+    root: &Path,
+    user_path: Option<&Path>,
+    explicit_path: Option<&Path>,
+) -> Result<LoadedConfig, String> {
+    let main_dir = main_checkout(root);
+    load_layered_from_with_main(root, main_dir.as_deref(), user_path, explicit_path)
+}
+
+/// Loads and merges configuration from user config (`~/.config/blyte/config.toml`), repo `blyte.toml`,
+/// and explicit `--config` / `BLYTE_CONFIG`, reusing a pre-resolved main checkout directory.
+pub fn load_layered_with_main(
+    root: &Path,
+    main_dir: Option<&Path>,
+    explicit_cli_path: Option<&Path>,
+) -> Result<LoadedConfig, String> {
+    let user_path = user_config_path();
+    let explicit_path =
+        explicit_config_path_from(explicit_cli_path, std::env::var_os(CONFIG_ENV).as_deref());
+    load_layered_from_with_main(
+        root,
+        main_dir,
+        user_path.as_deref(),
+        explicit_path.as_deref(),
+    )
+}
+
+/// Loads and merges configuration from user config (`~/.config/blyte/config.toml`), repo `blyte.toml`,
+/// and explicit `--config` / `BLYTE_CONFIG`.
+pub fn load_layered(root: &Path, explicit_cli_path: Option<&Path>) -> Result<LoadedConfig, String> {
+    let user_path = user_config_path();
+    let explicit_path =
+        explicit_config_path_from(explicit_cli_path, std::env::var_os(CONFIG_ENV).as_deref());
+    load_layered_from(root, user_path.as_deref(), explicit_path.as_deref())
+}
+
 pub fn match_risky_paths(
     patterns: &[String],
     changed_files: &[String],
@@ -221,48 +565,12 @@ fn build_risky_globset(patterns: &[String]) -> Result<globset::GlobSet, String> 
 
 pub fn load(root: &Path) -> Result<Option<RepoConfig>, String> {
     let path = root.join("blyte.toml");
-    if !path.exists() {
+    let allow_read_base = main_checkout(root).unwrap_or_else(|| root.to_path_buf());
+    let Some((partial, _raw)) = load_partial_file(&path, false, &allow_read_base)? else {
         return Ok(None);
-    }
-    let content = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut config: RepoConfig =
-        toml::from_str(&content).map_err(|e| format!("{}: {e}", path.display()))?;
-    for (name, value) in &config.dispatch.env {
-        if name.starts_with("BLYTE_") {
-            return Err(format!(
-                "{}: variable `{name}` starts with BLYTE_: blyte's own settings are not set from blyte.toml",
-                path.display()
-            ));
-        }
-        if blyte_agent::shell::credential_like(name, value) {
-            return Err(format!(
-                "{}: variable `{name}` looks like a credential; credentials are never set from blyte.toml",
-                path.display()
-            ));
-        }
-    }
-    if !config.dispatch.allow_read.is_empty() {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let main = main_checkout(root).unwrap_or_else(|| root.to_path_buf());
-        expand_allow_read(&config.dispatch.allow_read, home.as_deref(), &main)?;
-    }
-    if !config.review.risky.is_empty() {
-        build_risky_globset(&config.review.risky)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    if let Some(land_check) = &config.surface.land_check {
-        if land_check.trim().is_empty() {
-            return Err(format!(
-                "{}: [surface] land_check must not be blank",
-                path.display()
-            ));
-        }
-    }
-    validate_auth_checks(
-        &mut config.surface.auth_checks,
-        &path.display().to_string(),
-        "[[surface.auth_checks]]",
-    )?;
+    };
+    let mut config = RepoConfig::default();
+    apply_partial(&mut config, partial);
     Ok(Some(config))
 }
 
@@ -342,8 +650,8 @@ pub fn load_user_auth_checks_from(path: &Path) -> Result<Vec<CustomAuthCheckConf
     ))
 }
 
-/// Merges user-level and repo-level custom auth checks, deduplicated by `name` with repo entries
-/// overriding user entries of the same name.
+/// Merges lower- and higher-precedence custom auth checks, deduplicated by case-insensitive `name`
+/// with higher-precedence entries winning.
 pub fn merge_auth_checks(
     user_checks: Vec<CustomAuthCheckConfig>,
     repo_checks: Vec<CustomAuthCheckConfig>,
@@ -351,7 +659,10 @@ pub fn merge_auth_checks(
     let mut merged: Vec<CustomAuthCheckConfig> = Vec::new();
     for check in user_checks.into_iter().chain(repo_checks) {
         let key = check.name.trim();
-        if let Some(existing) = merged.iter_mut().find(|c| c.name.trim() == key) {
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|c| c.name.trim().eq_ignore_ascii_case(key))
+        {
             *existing = check;
         } else {
             merged.push(check);
@@ -361,7 +672,7 @@ pub fn merge_auth_checks(
 }
 
 /// Loads and merges custom auth checks from an explicit optional user config path and the
-/// repository's `blyte.toml` (falling back to the main checkout in worktrees).
+/// repository's `blyte.toml` (falling back to the main checkout in worktrees) plus `BLYTE_CONFIG`.
 pub fn load_auth_checks_with_user_path(
     root: &Path,
     user_path: Option<&Path>,
@@ -370,17 +681,27 @@ pub fn load_auth_checks_with_user_path(
         Some(path) => load_user_auth_checks_from(path)?,
         None => Vec::new(),
     };
-    let repo_checks = match load_with_fallback(root)? {
-        Some((cfg, _)) => cfg.surface.auth_checks,
-        None => Vec::new(),
-    };
-    Ok(merge_auth_checks(user_checks, repo_checks))
+    let explicit_path = explicit_config_path();
+    let layered = load_layered_from(root, None, explicit_path.as_deref())?;
+    Ok(merge_auth_checks(
+        user_checks,
+        layered.config.surface.auth_checks,
+    ))
 }
 
-/// Loads and merges effective custom auth checks from user config (`~/.config/blyte/auth-checks.toml`)
-/// and repository config (`blyte.toml`), with repo entries overriding user entries by `name`.
+/// Loads and merges effective custom auth checks from user config (`~/.config/blyte/auth-checks.toml`
+/// and `~/.config/blyte/config.toml`), repository config (`blyte.toml`), and explicit `--config` /
+/// `BLYTE_CONFIG`, with higher layers overriding lower layers by case-insensitive `name`.
 pub fn load_auth_checks(root: &Path) -> Result<Vec<CustomAuthCheckConfig>, String> {
-    load_auth_checks_with_user_path(root, user_auth_checks_path().as_deref())
+    let legacy_user_checks = match user_auth_checks_path() {
+        Some(path) => load_user_auth_checks_from(&path)?,
+        None => Vec::new(),
+    };
+    let layered = load_layered(root, None)?;
+    Ok(merge_auth_checks(
+        legacy_user_checks,
+        layered.config.surface.auth_checks,
+    ))
 }
 
 pub fn expand_allow_read(
@@ -438,15 +759,20 @@ pub fn main_checkout(root: &Path) -> Option<PathBuf> {
 }
 
 pub fn load_with_fallback(root: &Path) -> Result<Option<(RepoConfig, bool)>, String> {
-    if let Some(cfg) = load(root)? {
-        return Ok(Some((cfg, false)));
+    let loaded = load_layered(root, None)?;
+    if loaded.any_loaded {
+        Ok(Some((loaded.config, loaded.repo_from_main)))
+    } else {
+        Ok(None)
     }
-    if let Some(main) = main_checkout(root) {
-        if let Some(cfg) = load(&main)? {
-            return Ok(Some((cfg, true)));
-        }
-    }
-    Ok(None)
+}
+
+/// Validates an explicitly supplied configuration file (`--config` or `BLYTE_CONFIG`).
+/// Fails fast with an error naming the path if the file is missing, unreadable, or invalid.
+pub fn validate_explicit_config(path: &Path, root: &Path) -> Result<(), String> {
+    let allow_read_base = main_checkout(root).unwrap_or_else(|| root.to_path_buf());
+    load_partial_file(path, true, &allow_read_base)?;
+    Ok(())
 }
 
 pub fn detect(root: &Path) -> Vec<String> {

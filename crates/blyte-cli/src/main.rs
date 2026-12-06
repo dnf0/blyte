@@ -31,6 +31,14 @@ fn main() {
 
     let matches = Cli::command().get_matches();
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let config_arg: Option<std::path::PathBuf> = match cli.config.as_deref() {
+        Some(p) if p.as_os_str().is_empty() => {
+            eprintln!("error: --config path cannot be empty");
+            std::process::exit(2);
+        }
+        Some(p) => Some(p.to_path_buf()),
+        None => blyte_cli::config::explicit_config_path(),
+    };
     if std::env::var(blyte_agent::shell::MODEL_SHELL_ENV).as_deref() == Ok("1") {
         let refused = match &cli.command {
             Some(blyte_cli::cli::Command::Combine(_)) => Some("combine"),
@@ -67,6 +75,8 @@ fn main() {
                 Some("--pass-env")
             } else if args.gate.is_some() {
                 Some("--gate")
+            } else if config_arg.is_some() {
+                Some("--config")
             } else if args.no_path_check {
                 Some("--no-path-check")
             } else {
@@ -80,6 +90,25 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    }
+    if let Some(ref cfg_path) = config_arg {
+        let cwd = match std::env::current_dir() {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("blyte: cannot determine current directory: {e}");
+                std::process::exit(1);
+            }
+        };
+        let resolved = if cfg_path.is_absolute() {
+            cfg_path.clone()
+        } else {
+            cwd.join(cfg_path)
+        };
+        if let Err(e) = blyte_cli::config::validate_explicit_config(&resolved, &cwd) {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+        std::env::set_var(blyte_cli::config::CONFIG_ENV, &resolved);
     }
     let has_surface_flags = cli.port.is_some()
         || cli.no_open

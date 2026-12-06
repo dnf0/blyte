@@ -104,6 +104,8 @@ Options:
           Start a fresh surface without prompting to open or resume
       --yolo
           Auto-approve unsandboxed commands, writes, MCP tools, publish, and land in this surface
+      --config <PATH>
+          Explicit TOML configuration file (overrides repo blyte.toml and user config; also set via BLYTE_CONFIG) [env: BLYTE_CONFIG=]
   -h, --help
           Print help
   -V, --version
@@ -608,9 +610,29 @@ Running surfaces expose an **Integrations** button in the top bar displaying the
 
 While the drawer is open or an OAuth flow is in progress, the panel refreshes automatically so completing browser sign-in updates the server to `connected` and populates its tool list without reloading the page.
 
-## Surface configuration (`[surface]` in `blyte.toml`)
+## Configuration layering (`config.toml`, `blyte.toml`, `--config`)
 
-Configure live surface behavior per repository under `[surface]` in `blyte.toml`:
+`blyte` resolves TOML configuration through three layers merged in precedence order (lowest to highest), with CLI flags always taking highest precedence:
+
+| precedence | layer | path / source | missing file |
+|---|---|---|---|
+| 1 (lowest) | User global config | `$XDG_CONFIG_HOME/blyte/config.toml` (fallback `~/.config/blyte/config.toml`) | Optional (no-op) |
+| 2 | Repo config | `<repo_root>/blyte.toml` (falls back to main checkout in linked worktrees) | Optional (no-op) |
+| 3 | Explicit caller config | `--config <PATH>` CLI flag or `BLYTE_CONFIG` env var (`--config` wins over `BLYTE_CONFIG`) | **Fail fast** naming the path |
+| 4 (highest) | CLI flags | `--gate`, `--model`, `--yolo`, etc. | — |
+
+Merge rules:
+
+- Omitted fields in higher layers never clobber values set in lower layers (including booleans such as `[surface] yolo`, `[surface] web`, `[surface] include_default_process`, and `[dispatch] fix_round`).
+- `[dispatch.env]` merges key-by-key with higher layers overriding matching keys.
+- `[dispatch] allow_read` and `[review] risky` append and deduplicate in precedence order.
+- `[[surface.auth_checks]]` merges across `~/.config/blyte/auth-checks.toml`, user `config.toml`, repo `blyte.toml`, and `--config`, deduplicated by case-insensitive `name` with higher layers winning.
+- Invalid TOML or invalid values in any loaded layer fail fast naming the offending file path.
+- `--config <PATH>` is preserved across `blyte reload` / `POST /api/reload` and detached surface launches.
+
+## Surface configuration (`[surface]`)
+
+Configure live surface behavior under `[surface]` in user `config.toml`, repo `blyte.toml`, or an explicit `--config` file:
 
 ```toml
 [surface]
@@ -664,6 +686,7 @@ User-level and repository-level checks are merged by `name`, with entries in `bl
 
 | variable | meaning |
 |---|---|
+| `BLYTE_CONFIG` | explicit TOML configuration file path (overridden by `--config <PATH>`); fails fast if missing or unreadable; empty turns it off |
 | `BLYTE_MODEL` | default for `--model` |
 | `BLYTE_OPEN_IN` | default for `--open-in` on `blyte` and `blyte open`: `app` (default) opens a Chrome, Chromium, Edge or Brave app window (falling back to the default browser with a notice on stderr if none is installed); `browser` opens the default browser without the notice |
 | `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENROUTER_API_KEY`, `OLLAMA_HOST`, `OLLAMA_API_KEY` | provider credentials and endpoints; never passed to commands |

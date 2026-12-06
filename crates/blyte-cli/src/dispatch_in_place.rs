@@ -355,14 +355,15 @@ pub fn run(args: &DispatchArgs) -> i32 {
         }
     };
 
-    let repo_cfg = match crate::config::load(&root) {
+    let loaded_cfg = match crate::config::load_layered(&root, None) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("error: {e}");
             return 2;
         }
     };
-    let dispatch_cfg = repo_cfg.map(|c| c.dispatch).unwrap_or_default();
+    let gate_origin = loaded_cfg.gate_origin;
+    let dispatch_cfg = loaded_cfg.config.dispatch;
 
     let (gate, gate_source) = if args.research {
         research_gate()
@@ -370,7 +371,14 @@ pub fn run(args: &DispatchArgs) -> i32 {
         match (&args.gate, &dispatch_cfg.gate) {
             (Some(g), _) if !g.trim().is_empty() => (g.clone(), "flag"),
             (Some(_), _) => (String::new(), "none"),
-            (None, Some(g)) if !g.trim().is_empty() => (g.clone(), "blyte.toml"),
+            (None, Some(g)) if !g.trim().is_empty() => {
+                let source = match gate_origin {
+                    Some(crate::config::GateOrigin::ExplicitConfig) => "config",
+                    Some(crate::config::GateOrigin::UserConfig) => "user config",
+                    Some(crate::config::GateOrigin::RepoConfig { .. }) | None => "blyte.toml",
+                };
+                (g.clone(), source)
+            }
             _ => (String::new(), "none"),
         }
     };

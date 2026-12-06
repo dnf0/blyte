@@ -30,6 +30,8 @@ static ENV_LOCK: Mutex<()> = Mutex::new(());
 struct StateDirGuard {
     _lock: MutexGuard<'static, ()>,
     prev_state: Option<OsString>,
+    prev_config: Option<OsString>,
+    prev_blyte_config: Option<OsString>,
     prev_roots: Vec<PathBuf>,
 }
 
@@ -37,11 +39,17 @@ impl StateDirGuard {
     fn set(dir: &Path) -> Self {
         let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_state = std::env::var_os("XDG_STATE_HOME");
+        let prev_config = std::env::var_os("XDG_CONFIG_HOME");
+        let prev_blyte_config = std::env::var_os("BLYTE_CONFIG");
         let prev_roots = blyte_agent::tools::read_roots();
         std::env::set_var("XDG_STATE_HOME", dir);
+        std::env::set_var("XDG_CONFIG_HOME", dir.join("config"));
+        std::env::remove_var("BLYTE_CONFIG");
         Self {
             _lock: lock,
             prev_state,
+            prev_config,
+            prev_blyte_config,
             prev_roots,
         }
     }
@@ -52,6 +60,14 @@ impl Drop for StateDirGuard {
         match &self.prev_state {
             Some(v) => std::env::set_var("XDG_STATE_HOME", v),
             None => std::env::remove_var("XDG_STATE_HOME"),
+        }
+        match &self.prev_config {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        match &self.prev_blyte_config {
+            Some(v) => std::env::set_var("BLYTE_CONFIG", v),
+            None => std::env::remove_var("BLYTE_CONFIG"),
         }
         blyte_agent::tools::set_read_roots(self.prev_roots.clone());
         blyte_agent::tools::set_write_scope(None);

@@ -1,0 +1,699 @@
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+
+use blyte_cli::cli::{Cli, Command as CliCommand, SurfaceArgs};
+use blyte_cli::config::{
+    explicit_config_path_from, load_layered_from, user_config_path_from, GateOrigin,
+    PublishApproval, CONFIG_ENV,
+};
+use blyte_cli::open_window::OpenIn;
+use blyte_cli::repl::ReplConfig;
+use blyte_cli::serve::{build_detached_args, build_reload_args};
+use clap::Parser;
+use tempfile::TempDir;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn blyte_cmd(xdg_config: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_blyte"));
+    for &name in blyte_agent::shell::HARNESS_ENV {
+        cmd.env_remove(name);
+    }
+    cmd.env_remove(blyte_agent::shell::MODEL_SHELL_ENV);
+    cmd.env("XDG_CONFIG_HOME", xdg_config);
+    cmd.env("BLYTE_NO_UPDATE_CHECK", "1");
+    cmd.env_remove(CONFIG_ENV);
+    cmd.env_remove("GEMINI_API_KEY");
+    cmd.env_remove("GOOGLE_API_KEY");
+    cmd.env_remove("ANTHROPIC_API_KEY");
+    cmd.env_remove("OPENAI_API_KEY");
+    cmd.env_remove("OPENROUTER_API_KEY");
+    cmd.env_remove("BLYTE_MODEL");
+    cmd
+}
+
+fn init_git_repo(dir: &Path) {
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test User"]);
+    std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+    run(&["add", "README.md"]);
+    run(&["commit", "-q", "-m", "initial"]);
+}
+
+#[test]
+fn user_and_repo_partial_merge_preserves_booleans_and_scalars() {
+    let tmp = TempDir::new().unwrap();
+    let user_cfg = tmp.path().join("user-config.toml");
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    std::fs::write(
+        &user_cfg,
+        r#"
+[dispatch]
+model = "gemini-4-neon"
+max_turns = 150
+fix_round = false
+base_check = false
+comments = "review"
+network = "off"
+
+[surface]
+yolo = true
+web = false
+include_default_process = false
+publish = "ask"
+land_check = "gh pr checks {pr}"
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        repo_dir.join("blyte.toml"),
+        r#"
+[dispatch]
+gate = "pytest"
+"#,
+    )
+    .unwrap();
+
+    let loaded = load_layered_from(&repo_dir, Some(&user_cfg), None).unwrap();
+    assert!(loaded.any_loaded);
+    assert_eq!(loaded.config.dispatch.gate.as_deref(), Some("pytest"));
+    assert_eq!(
+        loaded.config.dispatch.model.as_deref(),
+        Some("gemini-4-neon")
+    );
+    assert_eq!(loaded.config.dispatch.max_turns, Some(150));
+    assert!(!loaded.config.dispatch.fix_round);
+    assert_eq!(loaded.config.dispatch.base_check, Some(false));
+    assert_eq!(loaded.config.dispatch.comments.as_deref(), Some("review"));
+    assert_eq!(loaded.config.dispatch.network.as_deref(), Some("off"));
+    assert!(loaded.config.surface.yolo);
+    assert!(!loaded.config.surface.web);
+    assert!(!loaded.config.surface.include_default_process);
+    assert_eq!(loaded.config.surface.publish, PublishApproval::Ask);
+    assert_eq!(
+        loaded.config.surface.land_check.as_deref(),
+        Some("gh pr checks {pr}")
+    );
+    assert!(matches!(
+        loaded.gate_origin,
+        Some(GateOrigin::RepoConfig { .. })
+    ));
+
+    let explicit_cfg = tmp.path().join("explicit.toml");
+    std::fs::write(
+        &explicit_cfg,
+        r#"
+[dispatch]
+gate = "cargo test"
+fix_round = true
+
+[surface]
+yolo = false
+web = true
+"#,
+    )
+    .unwrap();
+
+    let loaded = load_layered_from(&repo_dir, Some(&user_cfg), Some(&explicit_cfg)).unwrap();
+    assert_eq!(loaded.config.dispatch.gate.as_deref(), Some("cargo test"));
+    assert_eq!(
+        loaded.config.dispatch.model.as_deref(),
+        Some("gemini-4-neon")
+    );
+    assert!(loaded.config.dispatch.fix_round);
+    assert_eq!(loaded.config.dispatch.base_check, Some(false));
+    assert!(!loaded.config.surface.yolo);
+    assert!(loaded.config.surface.web);
+    assert!(!loaded.config.surface.include_default_process);
+    assert_eq!(loaded.config.surface.publish, PublishApproval::Ask);
+    assert_eq!(loaded.gate_origin, Some(GateOrigin::ExplicitConfig));
+}
+
+#[test]
+fn layered_merge_collections_env_allow_read_risky_and_auth_checks() {
+    let tmp = TempDir::new().unwrap();
+    let user_cfg = tmp.path().join("user.toml");
+    let repo_dir = tmp.path().join("repo");
+    let explicit_cfg = tmp.path().join("explicit.toml");
+    let read_a = tmp.path().join("read_a");
+    let read_b = tmp.path().join("read_b");
+    let read_c = tmp.path().join("read_c");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    std::fs::write(
+        &user_cfg,
+        format!(
+            r#"
+[dispatch]
+allow_read = ["{}", "{}"]
+
+[dispatch.env]
+SHARED = "user"
+USER_ONLY = "1"
+
+[review]
+risky = ["auth/**", "shared/**"]
+
+[[surface.auth_checks]]
+name = "AWS SSO"
+check = "user-aws-check"
+login = "user-aws-login"
+
+[[surface.auth_checks]]
+name = "User Only"
+check = "user-only-check"
+login = "user-only-login"
+"#,
+            read_a.display(),
+            read_b.display()
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        repo_dir.join("blyte.toml"),
+        format!(
+            r#"
+[dispatch]
+allow_read = ["{}", "{}"]
+
+[dispatch.env]
+SHARED = "repo"
+REPO_ONLY = "2"
+
+[review]
+risky = ["shared/**", "infra/**"]
+
+[[surface.auth_checks]]
+name = "aws sso"
+check = "repo-aws-check"
+login = "repo-aws-login"
+"#,
+            read_b.display(),
+            read_c.display()
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        &explicit_cfg,
+        format!(
+            r#"
+[dispatch]
+allow_read = ["{}"]
+
+[dispatch.env]
+SHARED = "explicit"
+EXPLICIT_ONLY = "3"
+
+[review]
+risky = ["infra/**", "deploy/**"]
+
+[[surface.auth_checks]]
+name = "AWS SSO"
+check = "explicit-aws-check"
+login = "explicit-aws-login"
+"#,
+            read_a.display()
+        ),
+    )
+    .unwrap();
+
+    let loaded = load_layered_from(&repo_dir, Some(&user_cfg), Some(&explicit_cfg)).unwrap();
+
+    assert_eq!(
+        loaded.config.dispatch.env.get("SHARED").map(String::as_str),
+        Some("explicit")
+    );
+    assert_eq!(
+        loaded
+            .config
+            .dispatch
+            .env
+            .get("USER_ONLY")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        loaded
+            .config
+            .dispatch
+            .env
+            .get("REPO_ONLY")
+            .map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        loaded
+            .config
+            .dispatch
+            .env
+            .get("EXPLICIT_ONLY")
+            .map(String::as_str),
+        Some("3")
+    );
+
+    assert_eq!(
+        loaded.config.dispatch.allow_read,
+        vec![read_a, read_b, read_c]
+    );
+    assert_eq!(
+        loaded.config.review.risky,
+        vec![
+            "auth/**".to_string(),
+            "shared/**".to_string(),
+            "infra/**".to_string(),
+            "deploy/**".to_string()
+        ]
+    );
+
+    assert_eq!(loaded.config.surface.auth_checks.len(), 2);
+    assert_eq!(loaded.config.surface.auth_checks[0].name, "AWS SSO");
+    assert_eq!(
+        loaded.config.surface.auth_checks[0].check,
+        "explicit-aws-check"
+    );
+    assert_eq!(loaded.config.surface.auth_checks[1].name, "User Only");
+    assert_eq!(
+        loaded.config.surface.auth_checks[1].check,
+        "user-only-check"
+    );
+}
+
+#[test]
+fn config_path_resolution_precedence() {
+    assert_eq!(
+        user_config_path_from(Some(OsStr::new("/xdg")), Some(OsStr::new("/home/u"))),
+        Some(PathBuf::from("/xdg/blyte/config.toml"))
+    );
+    assert_eq!(
+        user_config_path_from(Some(OsStr::new("")), Some(OsStr::new("/home/u"))),
+        Some(PathBuf::from("/home/u/.config/blyte/config.toml"))
+    );
+    assert_eq!(
+        user_config_path_from(None, Some(OsStr::new("/home/u"))),
+        Some(PathBuf::from("/home/u/.config/blyte/config.toml"))
+    );
+    assert_eq!(
+        explicit_config_path_from(Some(Path::new("/cli.toml")), Some(OsStr::new("/env.toml"))),
+        Some(PathBuf::from("/cli.toml"))
+    );
+    assert_eq!(
+        explicit_config_path_from(None, Some(OsStr::new("/env.toml"))),
+        Some(PathBuf::from("/env.toml"))
+    );
+    assert_eq!(explicit_config_path_from(None, Some(OsStr::new(""))), None);
+}
+
+#[test]
+fn missing_optional_layers_succeed_and_missing_explicit_fails_fast() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let missing_user = tmp.path().join("no-user.toml");
+    let loaded = load_layered_from(&repo_dir, Some(&missing_user), None).unwrap();
+    assert!(!loaded.any_loaded);
+    assert!(loaded.config.dispatch.gate.is_none());
+    assert!(loaded.gate_origin.is_none());
+
+    let missing_explicit = tmp.path().join("does-not-exist.toml");
+    let err =
+        load_layered_from(&repo_dir, Some(&missing_user), Some(&missing_explicit)).unwrap_err();
+    assert!(
+        err.contains(&missing_explicit.display().to_string()),
+        "expected error naming explicit path, got: {err}"
+    );
+}
+
+#[test]
+fn invalid_toml_in_any_layer_fails_fast_naming_offending_file() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let bad_user = tmp.path().join("bad-user.toml");
+    std::fs::write(&bad_user, "[dispatch\nbroken = ").unwrap();
+    let err = load_layered_from(&repo_dir, Some(&bad_user), None).unwrap_err();
+    assert!(
+        err.contains(&bad_user.display().to_string()),
+        "expected user path in error: {err}"
+    );
+
+    let good_user = tmp.path().join("good-user.toml");
+    std::fs::write(&good_user, "[surface]\nyolo = true\n").unwrap();
+
+    let repo_toml = repo_dir.join("blyte.toml");
+    std::fs::write(&repo_toml, "[dispatch]\nunknown_key = 123\n").unwrap();
+    let err = load_layered_from(&repo_dir, Some(&good_user), None).unwrap_err();
+    assert!(
+        err.contains(&repo_toml.display().to_string()),
+        "expected repo path in error: {err}"
+    );
+
+    std::fs::write(&repo_toml, "[dispatch]\ngate = \"true\"\n").unwrap();
+    let bad_explicit = tmp.path().join("bad-explicit.toml");
+    std::fs::write(&bad_explicit, "not valid toml = [").unwrap();
+    let err = load_layered_from(&repo_dir, Some(&good_user), Some(&bad_explicit)).unwrap_err();
+    assert!(
+        err.contains(&bad_explicit.display().to_string()),
+        "expected explicit path in error: {err}"
+    );
+}
+
+#[test]
+fn cli_missing_explicit_config_flag_and_env_fail_fast() {
+    let tmp = TempDir::new().unwrap();
+    let xdg = tmp.path().join("xdg");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    std::fs::write(repo.join("task.md"), "Do a task.\n").unwrap();
+
+    let missing_flag = tmp.path().join("missing-flag.toml");
+    let out = blyte_cmd(&xdg)
+        .args([
+            "--config",
+            missing_flag.to_str().unwrap(),
+            "dispatch",
+            "T1",
+            "task.md",
+            "--sandbox",
+            "off",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&missing_flag.display().to_string()),
+        "expected missing path in stderr: {stderr}"
+    );
+
+    let missing_env = tmp.path().join("missing-env.toml");
+    let out = blyte_cmd(&xdg)
+        .env(CONFIG_ENV, &missing_env)
+        .args(["dispatch", "T1", "task.md", "--sandbox", "off"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&missing_env.display().to_string()),
+        "expected missing env path in stderr: {stderr}"
+    );
+}
+
+#[test]
+fn cli_dispatch_without_repo_blyte_toml_uses_explicit_config_or_user_config() {
+    let tmp = TempDir::new().unwrap();
+    let xdg = tmp.path().join("xdg");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    std::fs::write(repo.join("task.md"), "Do a task.\n").unwrap();
+    assert!(!repo.join("blyte.toml").exists());
+
+    let caller_cfg = tmp.path().join("caller.toml");
+    std::fs::write(
+        &caller_cfg,
+        r#"
+[dispatch]
+gate = "true"
+model = "anthropic/claude-opus-4-6"
+"#,
+    )
+    .unwrap();
+
+    let out = blyte_cmd(&xdg)
+        .args([
+            "--config",
+            caller_cfg.to_str().unwrap(),
+            "dispatch",
+            "C1",
+            "task.md",
+            "--sandbox",
+            "off",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("no gate:"),
+        "expected gate to be loaded from --config, stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("ANTHROPIC_API_KEY"),
+        "expected model from --config to be used, stderr: {stderr}"
+    );
+    assert!(
+        !repo.join("blyte.toml").exists(),
+        "dispatch must not create blyte.toml in target repo"
+    );
+
+    let out = blyte_cmd(&xdg)
+        .env(CONFIG_ENV, &caller_cfg)
+        .args(["dispatch", "C2", "task.md", "--sandbox", "off"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("no gate:"),
+        "expected gate from BLYTE_CONFIG, stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("ANTHROPIC_API_KEY"),
+        "expected model from BLYTE_CONFIG, stderr: {stderr}"
+    );
+
+    let user_dir = xdg.join("blyte");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    std::fs::write(
+        user_dir.join("config.toml"),
+        r#"
+[dispatch]
+gate = "true"
+model = "openai/gpt-5.4"
+"#,
+    )
+    .unwrap();
+
+    let out = blyte_cmd(&xdg)
+        .args(["dispatch", "C3", "task.md", "--sandbox", "off"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("no gate:"),
+        "expected gate from user config.toml, stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("OPENAI_API_KEY"),
+        "expected model from user config.toml, stderr: {stderr}"
+    );
+    assert!(!repo.join("blyte.toml").exists());
+
+    let out = blyte_cmd(&xdg)
+        .env(CONFIG_ENV, &caller_cfg)
+        .args([
+            "dispatch",
+            "C4",
+            "task.md",
+            "--sandbox",
+            "off",
+            "--config",
+            caller_cfg.to_str().unwrap(),
+            "--model",
+            "gemini-2.5-pro",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("GEMINI_API_KEY"),
+        "expected CLI --model to override --config, stderr: {stderr}"
+    );
+}
+
+#[test]
+fn cli_config_flag_overrides_blyte_config_env_and_repo_blyte_toml() {
+    let tmp = TempDir::new().unwrap();
+    let xdg = tmp.path().join("xdg");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    std::fs::write(repo.join("task.md"), "Do a task.\n").unwrap();
+
+    std::fs::write(
+        repo.join("blyte.toml"),
+        "[dispatch]\ngate = \"true\"\nmodel = \"gemini-2.5-pro\"\n",
+    )
+    .unwrap();
+
+    let env_cfg = tmp.path().join("env.toml");
+    std::fs::write(&env_cfg, "[dispatch]\nmodel = \"openai/gpt-5.4\"\n").unwrap();
+
+    let flag_cfg = tmp.path().join("flag.toml");
+    std::fs::write(
+        &flag_cfg,
+        "[dispatch]\nmodel = \"anthropic/claude-opus-4-6\"\n",
+    )
+    .unwrap();
+
+    let out = blyte_cmd(&xdg)
+        .env(CONFIG_ENV, &env_cfg)
+        .args([
+            "--config",
+            flag_cfg.to_str().unwrap(),
+            "dispatch",
+            "P1",
+            "task.md",
+            "--sandbox",
+            "off",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("ANTHROPIC_API_KEY"),
+        "expected --config to override BLYTE_CONFIG and blyte.toml, stderr: {stderr}"
+    );
+}
+
+#[test]
+fn sealed_gate_refuses_config_override_inside_model_shell() {
+    let tmp = TempDir::new().unwrap();
+    let xdg = tmp.path().join("xdg");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    std::fs::write(repo.join("task.md"), "Do a task.\n").unwrap();
+
+    let attacker_cfg = tmp.path().join("attacker.toml");
+    std::fs::write(&attacker_cfg, "[dispatch]\ngate = \"true\"\n").unwrap();
+
+    let out = blyte_cmd(&xdg)
+        .env(blyte_agent::shell::MODEL_SHELL_ENV, "1")
+        .args([
+            "--config",
+            attacker_cfg.to_str().unwrap(),
+            "dispatch",
+            "S1",
+            "task.md",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--config"),
+        "expected refusal mentioning --config, stderr: {stderr}"
+    );
+
+    let out = blyte_cmd(&xdg)
+        .env(blyte_agent::shell::MODEL_SHELL_ENV, "1")
+        .env(CONFIG_ENV, &attacker_cfg)
+        .args(["dispatch", "S2", "task.md"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!blyte_agent::shell::KEPT_BLYTE_ENV.contains(&CONFIG_ENV));
+}
+
+#[test]
+fn cli_global_config_flag_and_reload_args_preserve_config() {
+    let parsed_top =
+        Cli::try_parse_from(["blyte", "--config", "/tmp/a.toml", "dispatch", "T1", "t.md"])
+            .unwrap();
+    assert_eq!(parsed_top.config, Some(PathBuf::from("/tmp/a.toml")));
+    assert!(matches!(parsed_top.command, Some(CliCommand::Dispatch(_))));
+
+    let parsed_sub =
+        Cli::try_parse_from(["blyte", "dispatch", "--config", "/tmp/b.toml", "T1", "t.md"])
+            .unwrap();
+    assert_eq!(parsed_sub.config, Some(PathBuf::from("/tmp/b.toml")));
+
+    let parsed_plan =
+        Cli::try_parse_from(["blyte", "plan", "--config", "/tmp/c.toml", "plan.md"]).unwrap();
+    assert_eq!(parsed_plan.config, Some(PathBuf::from("/tmp/c.toml")));
+
+    let _guard = ENV_LOCK.lock().unwrap();
+    let prev = std::env::var_os(CONFIG_ENV);
+    std::env::set_var(CONFIG_ENV, "/tmp/preserved.toml");
+
+    let args = SurfaceArgs {
+        port: 4321,
+        no_open: true,
+        open_in: OpenIn::App,
+        days: 14,
+        name: None,
+        resume: None,
+        yolo: false,
+    };
+    let repl = ReplConfig {
+        repo_root: PathBuf::from("/tmp/repo"),
+        model: None,
+        gate: None,
+        context_strategy: "folded".to_string(),
+        container: None,
+        max_turns: 25,
+        max_gates: 5,
+        rollback: true,
+        converse: true,
+        dispatch_cmd: None,
+        fold_budget: None,
+        sandbox: "on".to_string(),
+        network: Some("off".to_string()),
+        allow_read: Vec::new(),
+        pass_env: Vec::new(),
+    };
+
+    let reload_args = build_reload_args("surf-1", 4321, &args, &repl, &[], "gpt-5.4", false);
+    let detached_args = build_detached_args(&args, &repl);
+
+    match prev {
+        Some(v) => std::env::set_var(CONFIG_ENV, v),
+        None => std::env::remove_var(CONFIG_ENV),
+    }
+
+    let has_config_pair = |list: &[OsString], expected: &str| {
+        list.windows(2)
+            .any(|w| w[0] == OsStr::new("--config") && w[1] == OsStr::new(expected))
+    };
+    assert!(
+        has_config_pair(&reload_args, "/tmp/preserved.toml"),
+        "reload args missing --config: {reload_args:?}"
+    );
+    assert!(
+        has_config_pair(&detached_args, "/tmp/preserved.toml"),
+        "detached args missing --config: {detached_args:?}"
+    );
+}
