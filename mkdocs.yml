@@ -86,6 +86,7 @@ nav:
       - Architecture deep dive: architecture.md
       - Manifesto: manifesto.md
       - Roadmap: roadmap.md
+  - Benchmarks: benchmarks.md
   - Reference:
       - CLI flags: reference/cli.md
       - "Architecture decision: one loop, a sealed gate, an implementer": adr/0003-one-loop-implementer.md

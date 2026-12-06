@@ -49,6 +49,7 @@ See [Getting started](getting-started.md#using-blyte-under-another-harness) and 
 
 ## Background
 
+- [Benchmarks](benchmarks.md): 4-way paired `gemini-4-neon-high` harness evaluation and capability comparison.
 - [Architecture](architecture.md): crate layout, runtime loop, and internals.
 - [Manifesto](manifesto.md): the design rules behind a lean implementer, a sealed gate, and a separate steering surface.
 - [Roadmap](roadmap.md): planned work and shipped milestones.

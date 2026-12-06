@@ -22,6 +22,7 @@
 <p align="center">
   <a href="#start-in-60-seconds">Quick Start</a> ·
   <a href="https://dnf0.github.io/blyte/">Docs</a> ·
+  <a href="docs/benchmarks.md">Benchmarks</a> ·
   <a href="docs/security.md">Security</a> ·
   <a href="docs/architecture.md">Architecture</a> ·
   <a href="MANIFESTO.md">Manifesto</a>
@@ -116,10 +117,24 @@ Pass `--project` for a repo-local install, `--model <id>` to set the default imp
 
 </details>
 
+## Benchmarks
+
+4-way paired evaluation on `blyte-eval`'s `--core` corpus (`n=9` SWE repositories, 36/36 paired runs, identical model `gemini-4-neon-high`, task-declared timeouts, `--no-lease-extensions`, 0 skips/timeouts/cost caps):
+
+| Harness | Pass rate | Total cost (per pass) | Total wall time (median) | Cached tokens | Output + thinking |
+|---|---:|---:|---:|---:|---:|
+| **`blyte` (`v0.112.0`, folded)** | **7 / 9 (77.8%)** | **$26.69 ($3.81)** | **177.6 m (1266 s)** | **30.3 M** | **690 k** |
+| `pi` (`1.8.0`) | 7 / 9 (77.8%) | $28.56 ($4.08) | 189.0 m (1300 s) | 62.2 M | 783 k |
+| `agy` (`1.5.25`) | 7 / 9 (77.8%) | $29.53 ($4.22) | 232.2 m (1404 s) | 59.5 M | 788 k |
+| `dsh` (`0.2.2-rc.5`) | 7 / 9 (77.8%) | $31.03 ($4.43) | 188.8 m (1347 s) | 69.9 M | 822 k |
+
+All four passed the same 7 tasks and missed the same 2 (`katex`, `meriyah`); `blyte` ranked #1 on cost (6.5–14.0% cheaper), speed (6–23.5% faster), cached context (2.0×–2.3× less), and output+thinking tokens (12–16% fewer). See [docs/benchmarks.md](docs/benchmarks.md) for setup details, caveats (`n=9` corpus), and the capability comparison.
+
 ## Documentation
 
 [Getting started](docs/getting-started.md) ·
 [How it works](docs/how-it-works.md) ·
+[Benchmarks](docs/benchmarks.md) ·
 [Workflow](docs/workflow.md) ·
 [Writing tasks](docs/writing-tasks.md) ·
 [Usage](docs/usage.md) ·
