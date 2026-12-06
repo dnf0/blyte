@@ -270,6 +270,7 @@ pub struct SurfaceArgs {
     pub days: u64,
     pub name: Option<String>,
     pub resume: Option<String>,
+    pub yolo: bool,
 }
 
 impl Default for SurfaceArgs {
@@ -281,6 +282,7 @@ impl Default for SurfaceArgs {
             days: 14,
             name: None,
             resume: None,
+            yolo: false,
         }
     }
 }
@@ -841,6 +843,12 @@ pub struct Cli {
         help = "Start a fresh surface without prompting to open or resume"
     )]
     pub new: bool,
+
+    #[arg(
+        long,
+        help = "Auto-approve unsandboxed commands, writes, MCP tools, publish, and land in this surface"
+    )]
+    pub yolo: bool,
 }
 
 fn parse_from_label(raw: &str) -> Result<String, String> {

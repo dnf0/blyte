@@ -374,6 +374,7 @@ fn session_info_shape() {
         "boot_id",
         "stale",
         "web_enabled",
+        "yolo",
     ]
     .into_iter()
     .collect();
@@ -7196,6 +7197,161 @@ fn surfaces_stop_endpoint_auth_not_found_and_stops_only_target_surface() {
     assert_eq!(stop_self.status, 202);
     assert_eq!(parse_json(&stop_self)["stopping"], true);
     assert_eq!(stopped_calls.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn surface_yolo_endpoint_requires_auth_validates_payload_and_toggles_session() {
+    let dir = tempfile::tempdir().unwrap();
+    init_repo_with_commit(dir.path());
+    let (surface, _calls) = make_surface(dir.path().to_path_buf(), vec![]);
+    let t = now_secs();
+
+    let s0 = route(&surface, &get(&surface, "/api/session", vec![]), t);
+    assert_eq!(s0.status, 200);
+    assert_eq!(parse_json(&s0)["yolo"], false);
+
+    let unauth = route(
+        &surface,
+        &post_json_headers(
+            "/api/surface/yolo",
+            &serde_json::json!({ "enabled": true }),
+            vec![],
+        ),
+        t,
+    );
+    assert_eq!(unauth.status, 403);
+
+    let wrong_tok = route(
+        &surface,
+        &post_json_headers(
+            "/api/surface/yolo",
+            &serde_json::json!({ "enabled": true }),
+            vec![(TOKEN_HEADER, "wrong-token")],
+        ),
+        t,
+    );
+    assert_eq!(wrong_tok.status, 403);
+
+    let wrong_method = route(&surface, &get(&surface, "/api/surface/yolo", vec![]), t);
+    assert_eq!(wrong_method.status, 405);
+
+    let bad_json = route(
+        &surface,
+        &Request {
+            method: "POST".to_string(),
+            path: "/api/surface/yolo".to_string(),
+            query: Vec::new(),
+            headers: vec![(TOKEN_HEADER.to_string(), surface.token.clone())],
+            body: b"{not json".to_vec(),
+        },
+        t,
+    );
+    assert_eq!(bad_json.status, 400);
+
+    let bad_type = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/surface/yolo",
+            &serde_json::json!({ "enabled": "yes" }),
+        ),
+        t,
+    );
+    assert_eq!(bad_type.status, 400);
+
+    let missing_field = route(
+        &surface,
+        &post_json(&surface, "/api/surface/yolo", &serde_json::json!({})),
+        t,
+    );
+    assert_eq!(missing_field.status, 400);
+
+    let enable = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/surface/yolo",
+            &serde_json::json!({ "enabled": true }),
+        ),
+        t,
+    );
+    assert_eq!(enable.status, 200);
+    assert_eq!(parse_json(&enable)["yolo"], true);
+    assert!(surface.session.is_yolo());
+
+    let s1 = route(&surface, &get(&surface, "/api/session", vec![]), t);
+    assert_eq!(s1.status, 200);
+    assert_eq!(parse_json(&s1)["yolo"], true);
+
+    let disable = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/surface/yolo",
+            &serde_json::json!({ "enabled": false }),
+        ),
+        t,
+    );
+    assert_eq!(disable.status, 200);
+    assert_eq!(parse_json(&disable)["yolo"], false);
+    assert!(!surface.session.is_yolo());
+
+    let s2 = route(&surface, &get(&surface, "/api/session", vec![]), t);
+    assert_eq!(s2.status, 200);
+    assert_eq!(parse_json(&s2)["yolo"], false);
+}
+
+#[test]
+fn yolo_config_defaults_and_reload_args_preserve_yolo_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    init_repo_with_commit(dir.path());
+
+    let default_cfg = blyte_cli::config::load(dir.path())
+        .unwrap()
+        .unwrap_or_default();
+    assert!(!default_cfg.surface.yolo);
+
+    write_file(&dir.path().join("blyte.toml"), "[surface]\nyolo = true\n");
+    let loaded_cfg = blyte_cli::config::load(dir.path()).unwrap().unwrap();
+    assert!(loaded_cfg.surface.yolo);
+
+    let repl_cfg = default_repl_config(dir.path().to_path_buf());
+    let off_args = SurfaceArgs {
+        yolo: false,
+        ..Default::default()
+    };
+    let on_args = SurfaceArgs {
+        yolo: true,
+        ..Default::default()
+    };
+
+    let reload_off = blyte_cli::serve::build_reload_args(
+        "surf-1",
+        4000,
+        &off_args,
+        &repl_cfg,
+        &[],
+        "gemini-4-neon",
+        false,
+    );
+    assert!(!reload_off.iter().any(|a| a == "--yolo"));
+
+    let reload_on = blyte_cli::serve::build_reload_args(
+        "surf-1",
+        4000,
+        &on_args,
+        &repl_cfg,
+        &[],
+        "gemini-4-neon",
+        false,
+    );
+    assert!(reload_on.iter().any(|a| a == "--yolo"));
+
+    let detach_off = blyte_cli::serve::build_detached_args(&off_args, &repl_cfg);
+    assert!(!detach_off.iter().any(|a| a == "--yolo"));
+
+    let detach_on = blyte_cli::serve::build_detached_args(&on_args, &repl_cfg);
+    assert!(detach_on.iter().any(|a| a == "--yolo"));
 }
 
 #[test]

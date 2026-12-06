@@ -265,6 +265,7 @@ fn start_scripted_surface(
         name: Some(name.to_string()),
         resume: None,
         open_in: blyte_cli::open_window::OpenIn::Browser,
+        yolo: false,
     };
     let handle = std::thread::spawn(move || {
         let cfg = default_repl_config(repo_bg);

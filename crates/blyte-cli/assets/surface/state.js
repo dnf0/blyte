@@ -53,6 +53,9 @@
     let commandPaletteItems = [];
     let commandPaletteReturnFocus = null;
     let statusToastTimer = null;
+    let surfaceYoloEnabled = false;
+    let yoloConfirmPending = false;
+    let yoloToggleInFlight = false;
     let mcpServers = [];
     let mcpPanelOpen = false;
     let mcpError = "";
@@ -753,6 +756,9 @@
       }
       if (hasOwn(data, "stale") && data.stale !== undefined && typeof data.stale !== "boolean") {
         return route + ": invalid field stale";
+      }
+      if (hasOwn(data, "yolo") && data.yolo !== undefined && typeof data.yolo !== "boolean") {
+        return route + ": invalid field yolo";
       }
       if (hasOwn(data, "streaming_draft") && data.streaming_draft !== null && data.streaming_draft !== undefined) {
         if (
@@ -2507,10 +2513,153 @@
       if (typeof data.web_enabled === "boolean" && typeof syncSurfaceWebState === "function") {
         syncSurfaceWebState(data.web_enabled);
       }
+      if (typeof data.yolo === "boolean") {
+        syncSurfaceYoloState(data.yolo);
+      }
       if (hasOwn(data, "streaming_draft")) {
         syncStreamingDraftFromSession(data.streaming_draft);
       }
       updateWorkingState();
+    }
+
+    function renderYoloToggle() {
+      const btn = document.getElementById("yolo-toggle");
+      if (!btn) {
+        return;
+      }
+      const setAttr = typeof btn.setAttribute === "function"
+        ? (k, v) => btn.setAttribute(k, v)
+        : () => {};
+      const rmAttr = typeof btn.removeAttribute === "function"
+        ? (k) => btn.removeAttribute(k)
+        : () => {};
+      btn.disabled = yoloToggleInFlight;
+      if (surfaceYoloEnabled) {
+        yoloConfirmPending = false;
+        setAttr("data-yolo", "on");
+        setAttr("aria-pressed", "true");
+        rmAttr("data-yolo-confirm");
+        btn.textContent = "YOLO ON";
+      } else if (yoloConfirmPending) {
+        setAttr("data-yolo", "off");
+        setAttr("aria-pressed", "false");
+        setAttr("data-yolo-confirm", "1");
+        btn.textContent = "Enable YOLO?";
+      } else {
+        setAttr("data-yolo", "off");
+        setAttr("aria-pressed", "false");
+        rmAttr("data-yolo-confirm");
+        btn.textContent = "YOLO";
+      }
+    }
+
+    function syncSurfaceYoloState(enabled) {
+      surfaceYoloEnabled = Boolean(enabled);
+      if (surfaceYoloEnabled) {
+        yoloConfirmPending = false;
+      }
+      renderYoloToggle();
+      if (commandPaletteOpen && typeof renderCommandPaletteList === "function") {
+        renderCommandPaletteList();
+      }
+    }
+
+    function cancelYoloConfirm() {
+      if (!yoloConfirmPending) {
+        return;
+      }
+      yoloConfirmPending = false;
+      renderYoloToggle();
+    }
+
+    async function postSurfaceYolo(enabled) {
+      if (yoloToggleInFlight) {
+        return;
+      }
+      yoloToggleInFlight = true;
+      yoloConfirmPending = false;
+      renderYoloToggle();
+      try {
+        let res;
+        try {
+          res = await fetchWithRetry("/api/surface/yolo", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: Boolean(enabled) }),
+          });
+        } catch (err) {
+          appendConversationError("/api/surface/yolo request failed: " + (err && err.message ? err.message : String(err)));
+          return;
+        }
+        if (res.status === 403) {
+          return;
+        }
+        if (!res.ok) {
+          appendConversationError(await parseErrorPayload(res, "/api/surface/yolo"));
+          return;
+        }
+        let data;
+        try {
+          data = await res.json();
+        } catch (err) {
+          appendConversationError("/api/surface/yolo returned invalid JSON: " + (err && err.message ? err.message : String(err)));
+          return;
+        }
+        if (isPlainObject(data) && typeof data.yolo === "boolean") {
+          surfaceYoloEnabled = data.yolo;
+        } else {
+          surfaceYoloEnabled = Boolean(enabled);
+        }
+      } finally {
+        yoloToggleInFlight = false;
+        renderYoloToggle();
+        if (commandPaletteOpen && typeof renderCommandPaletteList === "function") {
+          renderCommandPaletteList();
+        }
+      }
+    }
+
+    function handleYoloToggleClick() {
+      if (yoloToggleInFlight) {
+        return;
+      }
+      if (surfaceYoloEnabled) {
+        postSurfaceYolo(false);
+      } else if (!yoloConfirmPending) {
+        yoloConfirmPending = true;
+        renderYoloToggle();
+      } else {
+        yoloConfirmPending = false;
+        postSurfaceYolo(true);
+      }
+    }
+
+    function bindYoloToggleEvents() {
+      const btn = document.getElementById("yolo-toggle");
+      if (!btn) {
+        return;
+      }
+      renderYoloToggle();
+      if (typeof btn.addEventListener === "function") {
+        btn.addEventListener("click", (e) => {
+          if (e && typeof e.stopPropagation === "function") {
+            e.stopPropagation();
+          }
+          handleYoloToggleClick();
+        });
+      }
+      if (typeof document.addEventListener === "function") {
+        document.addEventListener("click", (e) => {
+          if (yoloConfirmPending && (typeof btn.contains !== "function" || !btn.contains(e.target))) {
+            cancelYoloConfirm();
+          }
+        });
+        document.addEventListener("keydown", (e) => {
+          if (e.key === "Escape" && yoloConfirmPending) {
+            cancelYoloConfirm();
+          }
+        });
+      }
     }
 
     function updateFocusIndicator() {

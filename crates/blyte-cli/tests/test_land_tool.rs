@@ -1129,3 +1129,86 @@ fn dispatch_after_land_mints_fresh_request_id() {
 
     blyte_agent::tools::set_blyte_request(None);
 }
+
+#[test]
+fn land_with_yolo_still_runs_and_aborts_on_failed_check_then_auto_approves_on_pass() {
+    let _guard = ToolLockGuard::acquire();
+    let toml =
+        format!("[dispatch]\ngate = \"true\"\n\n[surface]\nland_check = {LAND_CHECK_CMD:?}\n");
+    let dir = init_repo_with_toml(Some(&toml));
+    let root = dir.path();
+    seed_published_request(root, "req-land", "surf-a");
+
+    let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+    session.set_yolo(true);
+    let surface = make_surface(root, "surf-a", session);
+    let lander = FakeLander::ready();
+    lander.set_check(Ok(CheckReport {
+        passed: false,
+        exit_code: Some(1),
+        output_tail: "unit test failed".to_string(),
+        output_log: root.join("land-check.log"),
+    }));
+
+    let tool = SurfaceLandTool::with_lander(
+        Arc::clone(&surface),
+        surface.session.approver(),
+        Arc::clone(&lander) as Arc<dyn Lander>,
+    );
+    let err = tool.land("req-land").unwrap_err();
+    assert!(
+        err.contains("landing check failed"),
+        "expected landing check failure error even with yolo on, got: {err}"
+    );
+    assert!(
+        !lander
+            .calls()
+            .iter()
+            .any(|c| matches!(c, LandCall::Merge { .. })),
+        "merge must not run when landing check fails under yolo"
+    );
+
+    lander.set_check(Ok(CheckReport {
+        passed: true,
+        exit_code: Some(0),
+        output_tail: "all checks green".to_string(),
+        output_log: root.join("land-check.log"),
+    }));
+    let out = tool.land("req-land").unwrap();
+    assert!(
+        out.contains(&format!(
+            "Merged pull request #42 ({PR_URL}) into main at {COMMIT_SHA}"
+        )),
+        "{out}"
+    );
+    assert!(
+        lander
+            .calls()
+            .iter()
+            .any(|c| matches!(c, LandCall::Check { .. })),
+        "landing check must have run before yolo auto-approved merge"
+    );
+    assert!(
+        lander
+            .calls()
+            .iter()
+            .any(|c| matches!(c, LandCall::Merge { .. })),
+        "merge must proceed automatically after passing landing check under yolo"
+    );
+    let entries = surface.session.entries_after(0, Duration::ZERO);
+    assert!(
+        !entries
+            .iter()
+            .any(|e| matches!(e.body, EntryBody::LandApprovalRequested { .. })),
+        "yolo land must not block on a LandApprovalRequested card"
+    );
+
+    seed_published_request(root, "req-tell", "surf-a");
+    set_blyte_started_by(Some("peer-surface".to_string()));
+    let tell_err = tool.land("req-tell").unwrap_err();
+    set_blyte_started_by(None);
+    assert!(
+        tell_err.contains("another surface"),
+        "inter-surface tell turn must still refuse land even with yolo on, got: {tell_err}"
+    );
+}

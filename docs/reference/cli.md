@@ -102,6 +102,8 @@ Options:
           Keep the surface attached to the terminal instead of detaching
       --new
           Start a fresh surface without prompting to open or resume
+      --yolo
+          Auto-approve unsandboxed commands, writes, MCP tools, publish, and land in this surface
   -h, --help
           Print help
   -V, --version

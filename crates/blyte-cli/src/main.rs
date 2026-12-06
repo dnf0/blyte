@@ -86,10 +86,11 @@ fn main() {
         || cli.open_in.is_some()
         || cli.days.is_some()
         || cli.name.is_some()
-        || cli.resume.is_some();
+        || cli.resume.is_some()
+        || cli.yolo;
     if has_surface_flags && (cli.prompt.is_some() || cli.command.is_some()) {
         eprintln!(
-            "error: --port, --no-open, --open-in, --days, --name, and --resume cannot be used with a prompt or a subcommand"
+            "error: --port, --no-open, --open-in, --days, --name, --resume, and --yolo cannot be used with a prompt or a subcommand"
         );
         std::process::exit(2);
     }
@@ -559,6 +560,7 @@ fn main() {
         days: cli.days.unwrap_or(14),
         name: cli.name,
         resume: cli.resume,
+        yolo: cli.yolo,
     };
     let cwd = match std::env::current_dir() {
         Ok(d) => d,

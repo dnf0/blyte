@@ -3193,3 +3193,104 @@ fn turn_telemetry_accumulates_replays_after_restart_and_resets_on_context_reset(
     assert_eq!(replayed.avg_ttft_ms, Some(700));
     assert_eq!(replayed.ttft_samples, 1);
 }
+
+#[test]
+fn yolo_mode_auto_approves_ask_and_mcp_but_refuses_during_tell_turns() {
+    let (runner, _) = ScriptedRunner::new(Vec::new());
+    let session = Session::start(Box::new(runner), "gemini-4-neon".into());
+    assert!(!session.is_yolo());
+
+    let approver = session.approver();
+    let (done_tx, done_rx) = mpsc::channel();
+    let approver_bg = Arc::clone(&approver);
+    let t = std::thread::spawn(move || {
+        let _ = done_tx.send(approver_bg.ask("git push", "needs network"));
+    });
+    let with_req = wait_for_entries(&session, 1);
+    let approval_id = match &with_req[0].body {
+        EntryBody::ApprovalRequested { id, .. } => id.clone(),
+        other => panic!("expected ApprovalRequested when yolo is off, got {other:?}"),
+    };
+    session
+        .answer_approval(&approval_id, ApprovalAnswer::Yes)
+        .unwrap();
+    assert_eq!(done_rx.recv_timeout(WAIT).unwrap(), Approval::Approved);
+    t.join().unwrap();
+    let count_before_yolo = session.entries_after(0, Duration::ZERO).len();
+
+    let mcp_details = blyte_agent::approval::McpToolDetails {
+        server: "github".to_string(),
+        tool: "create_issue".to_string(),
+        args_summary: r#"{"title":"hi"}"#.to_string(),
+        policy: "ask".to_string(),
+    };
+    session.set_yolo(true);
+    assert!(session.is_yolo());
+    assert_eq!(
+        approver.ask("git push origin main", "needs network"),
+        Approval::Approved
+    );
+    assert_eq!(approver.ask_mcp_tool(&mcp_details), Approval::Approved);
+    assert_eq!(
+        session.entries_after(0, Duration::ZERO).len(),
+        count_before_yolo,
+        "yolo auto-approval must not emit blocking ApprovalRequested entries"
+    );
+
+    blyte_agent::tools::set_blyte_started_by(Some("peer-surface".to_string()));
+    let tell_ask = approver.ask("git push", "peer requested");
+    let tell_mcp = approver.ask_mcp_tool(&mcp_details);
+    blyte_agent::tools::set_blyte_started_by(None);
+    assert_eq!(
+        tell_ask,
+        Approval::Denied,
+        "inter-surface tell turn must refuse unsandboxed approval even with yolo on"
+    );
+    assert_eq!(
+        tell_mcp,
+        Approval::Denied,
+        "inter-surface tell turn must refuse MCP approval even with yolo on"
+    );
+
+    let (tell_result_tx, tell_result_rx) = mpsc::channel();
+    struct PeerApprovalRunner {
+        approver: Arc<dyn Approver>,
+        tx: mpsc::Sender<(Approval, Approval)>,
+    }
+    impl PromptRunner for PeerApprovalRunner {
+        fn run(
+            &mut self,
+            _prompt: &str,
+            _model: &str,
+            _emit: &(dyn Fn(EntryBody) + Sync),
+        ) -> Result<(), String> {
+            let a1 = self.approver.ask("rm -rf /tmp/x", "from peer");
+            let a2 = self
+                .approver
+                .ask_mcp_tool(&blyte_agent::approval::McpToolDetails {
+                    server: "github".to_string(),
+                    tool: "delete_repo".to_string(),
+                    args_summary: "{}".to_string(),
+                    policy: "ask".to_string(),
+                });
+            let _ = self.tx.send((a1, a2));
+            Ok(())
+        }
+    }
+    let peer_session = Session::start_with_log("gemini-4-neon".into(), None, |approver| {
+        Box::new(PeerApprovalRunner {
+            approver,
+            tx: tell_result_tx,
+        })
+    })
+    .unwrap();
+    peer_session.set_yolo(true);
+    let _ = peer_session
+        .submit_peer("other-surface", "repo-a", "please run it")
+        .unwrap();
+    let (peer_ask, peer_mcp) = tell_result_rx
+        .recv_timeout(WAIT)
+        .expect("timed out waiting for peer turn approvals");
+    assert_eq!(peer_ask, Approval::Denied);
+    assert_eq!(peer_mcp, Approval::Denied);
+}

@@ -142,6 +142,25 @@
       } else if (surfaceReloading) {
         reloadHint = "Reloading...";
       }
+      const yoloDisabled = !surfaceToken || yoloToggleInFlight;
+      let yoloHint = "";
+      if (!surfaceToken) {
+        yoloHint = "Token required";
+      } else if (yoloToggleInFlight) {
+        yoloHint = "Updating...";
+      } else if (surfaceYoloEnabled) {
+        yoloHint = "Active";
+      }
+      items.push({
+        id: "action-toggle-yolo",
+        group: "Session Actions",
+        title: surfaceYoloEnabled ? "Disable YOLO mode" : "Enable YOLO mode",
+        shortcut: "",
+        keywords: "toggle yolo mode auto approve unsandboxed commands writes mcp publish land",
+        disabled: yoloDisabled,
+        hint: yoloHint,
+        run: () => postSurfaceYolo(!surfaceYoloEnabled)
+      });
       items.push({
         id: "action-reload-surface",
         group: "Session Actions",

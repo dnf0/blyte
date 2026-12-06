@@ -731,6 +731,11 @@ impl SurfaceApprover {
         })
     }
 
+    fn is_yolo_active(&self) -> bool {
+        self.shared.yolo.load(std::sync::atomic::Ordering::Relaxed)
+            && blyte_agent::tools::blyte_started_by().is_none()
+    }
+
     fn wait_for_approval(&self, id: &str) -> blyte_agent::approval::Approval {
         let mut state = self.shared.lock_state();
         loop {
@@ -751,6 +756,16 @@ impl SurfaceApprover {
 
 impl blyte_agent::approval::Approver for SurfaceApprover {
     fn ask(&self, command: &str, reason: &str) -> blyte_agent::approval::Approval {
+        if blyte_agent::tools::blyte_started_by().is_some() {
+            return blyte_agent::approval::Approval::Denied;
+        }
+        if self.is_yolo_active() {
+            let state = self.shared.lock_state();
+            if state.closed {
+                return blyte_agent::approval::Approval::Denied;
+            }
+            return blyte_agent::approval::Approval::Approved;
+        }
         let id = {
             let mut state = self.shared.lock_state();
             if state.closed {
@@ -786,6 +801,16 @@ impl blyte_agent::approval::Approver for SurfaceApprover {
         &self,
         details: &blyte_agent::approval::PublishDetails,
     ) -> blyte_agent::approval::Approval {
+        if blyte_agent::tools::blyte_started_by().is_some() {
+            return blyte_agent::approval::Approval::Denied;
+        }
+        if self.is_yolo_active() {
+            let state = self.shared.lock_state();
+            if state.closed {
+                return blyte_agent::approval::Approval::Denied;
+            }
+            return blyte_agent::approval::Approval::Approved;
+        }
         let id = {
             let mut state = self.shared.lock_state();
             if state.closed {
@@ -823,6 +848,16 @@ impl blyte_agent::approval::Approver for SurfaceApprover {
         &self,
         details: &blyte_agent::approval::LandDetails,
     ) -> blyte_agent::approval::Approval {
+        if blyte_agent::tools::blyte_started_by().is_some() {
+            return blyte_agent::approval::Approval::Denied;
+        }
+        if self.is_yolo_active() {
+            let state = self.shared.lock_state();
+            if state.closed {
+                return blyte_agent::approval::Approval::Denied;
+            }
+            return blyte_agent::approval::Approval::Approved;
+        }
         let id = {
             let mut state = self.shared.lock_state();
             if state.closed {
@@ -860,6 +895,16 @@ impl blyte_agent::approval::Approver for SurfaceApprover {
         &self,
         details: &blyte_agent::approval::McpToolDetails,
     ) -> blyte_agent::approval::Approval {
+        if blyte_agent::tools::blyte_started_by().is_some() {
+            return blyte_agent::approval::Approval::Denied;
+        }
+        if self.is_yolo_active() {
+            let state = self.shared.lock_state();
+            if state.closed {
+                return blyte_agent::approval::Approval::Denied;
+            }
+            return blyte_agent::approval::Approval::Approved;
+        }
         let id = {
             let mut state = self.shared.lock_state();
             if state.closed {
@@ -2138,6 +2183,7 @@ struct Shared {
     hook_run_lock: Mutex<()>,
     models_cache: Mutex<Option<CachedModelsDiscovery>>,
     web_enabled: Mutex<Arc<std::sync::atomic::AtomicBool>>,
+    yolo: Arc<std::sync::atomic::AtomicBool>,
     log_cv: Condvar,
     work_cv: Condvar,
     approval_cv: Condvar,
@@ -2192,6 +2238,7 @@ impl Shared {
             hook_run_lock: Mutex::new(()),
             models_cache: Mutex::new(None),
             web_enabled: Mutex::new(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+            yolo: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_cv: Condvar::new(),
             work_cv: Condvar::new(),
             approval_cv: Condvar::new(),
@@ -2315,6 +2362,7 @@ impl Shared {
             hook_run_lock: Mutex::new(()),
             models_cache: Mutex::new(None),
             web_enabled: Mutex::new(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+            yolo: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_cv: Condvar::new(),
             work_cv: Condvar::new(),
             approval_cv: Condvar::new(),
@@ -2672,6 +2720,20 @@ impl Session {
         if let Some(log) = &mut state.log {
             log.fail_writes_with = Some(reason.to_string());
         }
+    }
+
+    pub fn is_yolo(&self) -> bool {
+        self.guard
+            .shared
+            .yolo
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_yolo(&self, enabled: bool) {
+        self.guard
+            .shared
+            .yolo
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn approver(&self) -> Arc<SurfaceApprover> {

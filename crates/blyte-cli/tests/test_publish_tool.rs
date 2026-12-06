@@ -1244,3 +1244,52 @@ fn auto_publish_releases_the_guard_after_a_failure() {
     assert_eq!(publisher.push_calls().len(), 1);
     assert_eq!(publisher.pr_calls().len(), 2);
 }
+
+#[test]
+fn publish_with_yolo_auto_approves_ask_policy_but_still_refuses_peer_turn() {
+    let (dir, base_sha, _) =
+        init_repo_with_origin_toml("[dispatch]\ngate = \"true\"\n\n[surface]\npublish = \"ask\"\n");
+    let root = dir.path();
+
+    write_completed_run(
+        root,
+        "R1",
+        "req-yolo-pub",
+        Some("surf-a"),
+        &base_sha,
+        "yolo.txt",
+        "yolo\n",
+        "YOLO publish commit",
+    );
+
+    let pr_url = "https://github.com/example/blyte-test/pull/150";
+    let publisher = FakePublisher::ok(pr_url);
+    let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+    session.set_yolo(true);
+    let surface = make_surface(root, "surf-a", publisher.clone(), session);
+    assert!(maybe_combine(&surface, "req-yolo-pub").unwrap());
+    surface.requests.wait_for_idle("req-yolo-pub");
+
+    let tool = SurfacePublishTool::new(Arc::clone(&surface));
+
+    blyte_agent::tools::set_blyte_started_by(Some("other-surface".to_string()));
+    let err_peer = tool
+        .publish("req-yolo-pub", "feat: peer blocked", "Body")
+        .unwrap_err();
+    blyte_agent::tools::set_blyte_started_by(None);
+    assert!(err_peer.contains("other-surface"), "{err_peer}");
+    assert!(publisher.push_calls().is_empty());
+
+    let url = tool
+        .publish("req-yolo-pub", "feat: yolo publish", "Body")
+        .unwrap();
+    assert_eq!(url, pr_url);
+    assert_eq!(publisher.push_calls().len(), 1);
+    assert_eq!(publisher.pr_calls().len(), 1);
+
+    let entries = surface.session.entries_after(0, Duration::ZERO);
+    assert!(!entries.iter().any(|e| matches!(
+        e.body,
+        EntryBody::ApprovalRequested { .. } | EntryBody::PublishApprovalRequested { .. }
+    )));
+}
