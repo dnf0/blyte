@@ -1,3 +1,9 @@
+## v0.115.0 (2026-12-06)
+
+### Feat
+
+- **config**: add layered user config, optional repo blyte.toml, and --config/BLYTE_CONFIG override (#621)
+
 ## v0.114.0 (2026-12-06)
 
 ### Feat
