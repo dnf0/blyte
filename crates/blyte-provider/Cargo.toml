@@ -5,7 +5,6 @@ description = "Model providers for blyte (Gemini, Anthropic, OpenAI-compatible, 
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation.workspace = true
 
 [dependencies]
