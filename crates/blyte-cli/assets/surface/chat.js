@@ -2846,6 +2846,9 @@
         if (threadEl.children.length === 0) {
           threadEl.innerHTML = '<div class="thread-empty">Conversation with the conversation model will appear here.</div>';
         }
+        if (chatSearchOpen && chatSearchQuery.trim()) {
+          runChatSearch(chatSearchQuery, { preserveActive: true, skipScroll: true });
+        }
         if (atBottom || sawPendingApproval) {
           threadEl.scrollTop = threadEl.scrollHeight;
         }
@@ -2860,6 +2863,240 @@
       }
       if (sawDecision && initialEventsLoaded) {
         fetchRuns();
+      }
+    }
+
+    function getChatSearchContainer() {
+      if (typeof document === "undefined") return null;
+      return document.getElementById("conversation-thread") || document.getElementById("chat");
+    }
+
+    function setSearchClass(el, className, present) {
+      if (!el) return;
+      if (el.classList && typeof el.classList.add === "function" && typeof el.classList.remove === "function") {
+        if (present) {
+          el.classList.add(className);
+        } else {
+          el.classList.remove(className);
+        }
+        return;
+      }
+      const existing = typeof el.className === "string"
+        ? el.className.split(/\s+/).filter(Boolean)
+        : [];
+      const has = existing.includes(className);
+      if (present && !has) {
+        existing.push(className);
+        el.className = existing.join(" ");
+      } else if (!present && has) {
+        el.className = existing.filter(c => c !== className).join(" ");
+      }
+    }
+
+    function collectSearchableChatEntries(container) {
+      if (!container) return [];
+      let candidates = [];
+      if (Array.isArray(container.children) || (container.children && typeof container.children.length === "number")) {
+        candidates = Array.from(container.children);
+      } else if (typeof container.querySelectorAll === "function") {
+        candidates = Array.from(container.querySelectorAll(".entry"));
+      }
+      return candidates.filter(el => {
+        if (!el || el.hidden) return false;
+        if (el.classList && typeof el.classList.contains === "function") {
+          if (el.classList.contains("thread-empty")) return false;
+        } else if (typeof el.className === "string" && /\bthread-empty\b/.test(el.className)) {
+          return false;
+        }
+        return true;
+      });
+    }
+
+    function clearChatSearchHighlights() {
+      for (const el of chatSearchMatches) {
+        setSearchClass(el, "search-match", false);
+        setSearchClass(el, "search-match-active", false);
+      }
+      const container = getChatSearchContainer();
+      if (container) {
+        const entries = collectSearchableChatEntries(container);
+        for (const el of entries) {
+          setSearchClass(el, "search-match", false);
+          setSearchClass(el, "search-match-active", false);
+        }
+      }
+      chatSearchMatches = [];
+      chatSearchActiveIndex = -1;
+    }
+
+    function updateChatSearchUI() {
+      if (typeof document === "undefined") return;
+      const countEl = document.getElementById("chat-search-count");
+      const prevBtn = document.getElementById("chat-search-prev");
+      const nextBtn = document.getElementById("chat-search-next");
+      const hasQuery = chatSearchQuery.trim().length > 0;
+      const total = chatSearchMatches.length;
+      if (countEl) {
+        if (!hasQuery) {
+          countEl.textContent = "";
+        } else if (total === 0) {
+          countEl.textContent = "0 matches";
+        } else {
+          countEl.textContent = String(chatSearchActiveIndex + 1) + " / " + String(total);
+        }
+      }
+      const navDisabled = total === 0;
+      if (prevBtn) prevBtn.disabled = navDisabled;
+      if (nextBtn) nextBtn.disabled = navDisabled;
+    }
+
+    function applyChatSearchActiveMatch(scroll) {
+      for (let i = 0; i < chatSearchMatches.length; i++) {
+        const isActive = i === chatSearchActiveIndex;
+        setSearchClass(chatSearchMatches[i], "search-match-active", isActive);
+        if (isActive && scroll && typeof chatSearchMatches[i].scrollIntoView === "function") {
+          chatSearchMatches[i].scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+      }
+      updateChatSearchUI();
+    }
+
+    function runChatSearch(query, options) {
+      const nextQuery = String(query == null ? "" : query);
+      chatSearchQuery = nextQuery;
+      const prevActiveEl = chatSearchActiveIndex >= 0 && chatSearchActiveIndex < chatSearchMatches.length
+        ? chatSearchMatches[chatSearchActiveIndex]
+        : null;
+      clearChatSearchHighlights();
+      const needle = nextQuery.trim().toLowerCase();
+      if (!needle) {
+        updateChatSearchUI();
+        return;
+      }
+      const container = getChatSearchContainer();
+      const entries = collectSearchableChatEntries(container);
+      for (const el of entries) {
+        const text = String(el.textContent || "").toLowerCase();
+        if (text.includes(needle)) {
+          setSearchClass(el, "search-match", true);
+          chatSearchMatches.push(el);
+        }
+      }
+      if (chatSearchMatches.length === 0) {
+        chatSearchActiveIndex = -1;
+        updateChatSearchUI();
+        return;
+      }
+      if (options && options.preserveActive && prevActiveEl) {
+        const idx = chatSearchMatches.indexOf(prevActiveEl);
+        chatSearchActiveIndex = idx >= 0 ? idx : 0;
+      } else {
+        chatSearchActiveIndex = 0;
+      }
+      applyChatSearchActiveMatch(!(options && options.skipScroll));
+    }
+
+    function stepChatSearch(delta) {
+      if (chatSearchMatches.length === 0) return;
+      const len = chatSearchMatches.length;
+      const base = chatSearchActiveIndex < 0 ? 0 : chatSearchActiveIndex;
+      chatSearchActiveIndex = ((base + delta) % len + len) % len;
+      applyChatSearchActiveMatch(true);
+    }
+
+    function openChatSearch() {
+      if (mode !== "design" && typeof switchMode === "function") {
+        switchMode("design", null);
+      }
+      if (!chatSearchOpen && typeof document !== "undefined") {
+        const active = document.activeElement;
+        if (active && active.id !== "palette-input" && active.id !== "chat-search-input") {
+          chatSearchReturnFocus = active;
+        } else {
+          chatSearchReturnFocus = document.getElementById("conversation-input") || null;
+        }
+      }
+      chatSearchOpen = true;
+      if (typeof document !== "undefined") {
+        const bar = document.getElementById("chat-search-bar");
+        const input = document.getElementById("chat-search-input");
+        if (bar) bar.hidden = false;
+        if (input) {
+          if (typeof input.focus === "function") {
+            input.focus();
+          }
+          if (typeof input.select === "function") {
+            input.select();
+          }
+          if (input.value) {
+            runChatSearch(input.value, { preserveActive: true });
+          } else {
+            updateChatSearchUI();
+          }
+        } else {
+          updateChatSearchUI();
+        }
+      }
+    }
+
+    function closeChatSearch(restoreFocus) {
+      if (!chatSearchOpen) return;
+      chatSearchOpen = false;
+      chatSearchQuery = "";
+      clearChatSearchHighlights();
+      if (typeof document !== "undefined") {
+        const bar = document.getElementById("chat-search-bar");
+        const input = document.getElementById("chat-search-input");
+        if (bar) bar.hidden = true;
+        if (input) input.value = "";
+      }
+      updateChatSearchUI();
+      const prevFocus = chatSearchReturnFocus;
+      chatSearchReturnFocus = null;
+      if (restoreFocus !== false) {
+        if (prevFocus && typeof prevFocus.focus === "function" && !prevFocus.hidden) {
+          prevFocus.focus();
+        } else if (typeof document !== "undefined") {
+          const composer = document.getElementById("conversation-input");
+          if (composer && typeof composer.focus === "function") {
+            composer.focus();
+          }
+        }
+      }
+    }
+
+    function bindChatSearchEvents() {
+      if (typeof document === "undefined") return;
+      const input = document.getElementById("chat-search-input");
+      if (input && typeof input.addEventListener === "function") {
+        input.addEventListener("input", () => {
+          runChatSearch(input.value);
+        });
+        input.addEventListener("keydown", (e) => {
+          if (!e || e.isComposing || e.keyCode === 229) return;
+          if (e.key === "Enter") {
+            preventEventDefault(e);
+            stepChatSearch(e.shiftKey ? -1 : 1);
+          }
+        });
+      }
+      const prevBtn = document.getElementById("chat-search-prev");
+      if (prevBtn && typeof prevBtn.addEventListener === "function") {
+        prevBtn.addEventListener("click", () => {
+          stepChatSearch(-1);
+        });
+      }
+      const nextBtn = document.getElementById("chat-search-next");
+      if (nextBtn && typeof nextBtn.addEventListener === "function") {
+        nextBtn.addEventListener("click", () => {
+          stepChatSearch(1);
+        });
+      }
+      const closeBtn = document.getElementById("chat-search-close");
+      if (closeBtn && typeof closeBtn.addEventListener === "function") {
+        closeBtn.addEventListener("click", () => {
+          closeChatSearch(true);
+        });
       }
     }
 

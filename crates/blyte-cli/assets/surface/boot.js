@@ -119,6 +119,13 @@
         });
       }
 
+      const reloadAllTopbarBtn = document.getElementById("reload-all-topbar-btn");
+      if (reloadAllTopbarBtn) {
+        reloadAllTopbarBtn.addEventListener("click", () => handleReloadAllStale());
+      }
+
+      bindChatSearchEvents();
+
       document.getElementById("conversation-form").addEventListener("submit", (e) => {
         e.preventDefault();
         submitMessage();

@@ -51,6 +51,7 @@
           </div>
           <span id="surface-version" class="surface-version" hidden></span>
           <button id="surface-reload" class="btn btn-warn surface-reload-btn" type="button" hidden>Reload</button>
+          <button id="reload-all-topbar-btn" class="btn btn-warn reload-all-topbar-btn" type="button" hidden></button>
           <span id="no-repo-badge" class="no-repo-badge" hidden></span>
           <span id="working-indicator" class="working-pill" hidden>working</span>
         </div>
@@ -230,6 +231,15 @@
         </div>
 
         <div id="conversation">
+          <div id="chat-search-bar" class="chat-search-bar" role="search" aria-label="Search conversation" hidden>
+            <input id="chat-search-input" class="chat-search-input" type="search" placeholder="Search conversation..." aria-label="Search conversation" autocomplete="off">
+            <span id="chat-search-count" class="chat-search-count nums" aria-live="polite"></span>
+            <div class="chat-search-actions">
+              <button type="button" id="chat-search-prev" class="btn btn-ghost chat-search-btn" aria-label="Previous match" title="Previous match (Shift+Enter)" disabled>Prev</button>
+              <button type="button" id="chat-search-next" class="btn btn-ghost chat-search-btn" aria-label="Next match" title="Next match (Enter)" disabled>Next</button>
+              <button type="button" id="chat-search-close" class="btn btn-ghost chat-search-btn chat-search-close" aria-label="Close search" title="Close (Esc)">&times;</button>
+            </div>
+          </div>
           <div id="copy-indicator" class="copy-indicator" role="status" aria-live="polite" hidden>Copied</div>
           <div id="conversation-thread" class="thread"></div>
           <div id="attached-reports" class="attached-reports" hidden></div>
