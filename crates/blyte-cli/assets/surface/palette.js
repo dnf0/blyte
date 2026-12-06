@@ -125,6 +125,26 @@
         }
       ];
 
+      if (hasActiveSessionWork()) {
+        const cancelDisabled = !surfaceToken || cancelActiveInFlight;
+        let cancelHint = "";
+        if (!surfaceToken) {
+          cancelHint = "Token required";
+        } else if (cancelActiveInFlight) {
+          cancelHint = "Stopping...";
+        }
+        items.push({
+          id: "action-cancel-active",
+          group: "Session Actions",
+          title: "Stop running turn / command",
+          shortcut: "Esc",
+          keywords: "stop cancel abort kill interrupt running turn shell command escape",
+          disabled: cancelDisabled,
+          hint: cancelHint,
+          run: () => cancelActiveWork()
+        });
+      }
+
       const resetDisabled = !surfaceToken || sessionBusy || contextResetInFlight;
       let resetHint = "";
       if (!surfaceToken) {
@@ -455,6 +475,11 @@
         closeCommandPalette(true);
         return true;
       }
+      if (chatSearchOpen) {
+        preventEventDefault(e);
+        closeChatSearch(true);
+        return true;
+      }
       if (contextPopoverOpen) {
         preventEventDefault(e);
         closeContextPopover();
@@ -484,11 +509,6 @@
         closeReport();
         return true;
       }
-      if (chatSearchOpen) {
-        preventEventDefault(e);
-        closeChatSearch(true);
-        return true;
-      }
       if (mapTab === "system" && selectedMapUnit !== null) {
         preventEventDefault(e);
         selectedMapUnit = null;
@@ -499,6 +519,16 @@
         preventEventDefault(e);
         selectedMapStructure = null;
         renderAll(true);
+        return true;
+      }
+      if (yoloConfirmPending) {
+        preventEventDefault(e);
+        cancelYoloConfirm();
+        return true;
+      }
+      if (hasActiveSessionWork() && !cancelActiveInFlight && surfaceToken) {
+        preventEventDefault(e);
+        cancelActiveWork();
         return true;
       }
       return false;

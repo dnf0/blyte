@@ -7743,3 +7743,203 @@ fn shell_api_supports_quiet_mode_busy_queueing_and_interrupt() {
         .unwrap()
         .contains("interrupted-now"));
 }
+
+#[test]
+fn session_cancel_endpoint_auth_idle_turn_and_shell() {
+    struct BlockingCancellableRunner {
+        started: std::sync::mpsc::Sender<()>,
+        cancel: Option<Arc<AtomicBool>>,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl PromptRunner for BlockingCancellableRunner {
+        fn set_cancel_flag(&mut self, cancel: Arc<AtomicBool>) {
+            self.cancel = Some(cancel);
+        }
+
+        fn run(
+            &mut self,
+            prompt: &str,
+            _model: &str,
+            _emit: &(dyn Fn(EntryBody) + Sync),
+        ) -> Result<(), String> {
+            self.calls.lock().unwrap().push(prompt.to_string());
+            let _ = self.started.send(());
+            let deadline = Instant::now() + WAIT;
+            while Instant::now() < deadline {
+                if self
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(Ordering::SeqCst))
+                {
+                    return Err("cancelled".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let session = Session::start(
+        Box::new(BlockingCancellableRunner {
+            started: started_tx,
+            cancel: None,
+            calls: Arc::clone(&calls),
+        }),
+        "gemini-4-neon".to_string(),
+    );
+    let surface = Arc::new(Surface {
+        surface_id: "s00000000000000cc".to_string(),
+        surface_name: "repo".to_string(),
+        root: root.clone(),
+        repo: "repo".to_string(),
+        session,
+        session_id: "sess-test-cancel".to_string(),
+        started_at: 1_700_000_000,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
+        days: 14,
+        token: generate_token().unwrap(),
+        message_credential: generate_token().unwrap(),
+        open_codes: blyte_cli::serve::OpenCodes::new(),
+        requests: Arc::new(blyte_cli::requests::RequestsState::new()),
+        publisher: Arc::new(blyte_cli::requests::RealPublisher),
+        mcp: Arc::new(blyte_cli::mcp::McpManager::empty_in(&root)),
+        reconcile_lock: Mutex::new(()),
+        reconcile_requested: AtomicBool::new(false),
+    });
+    surface.set_custom_auth_checks_user_path(None);
+
+    let unauth = route(
+        &surface,
+        &Request {
+            method: "POST".into(),
+            path: "/api/session/cancel".into(),
+            query: Vec::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        },
+        1_700_000_100,
+    );
+    assert_eq!(unauth.status, 403);
+
+    let wrong_tok = route(
+        &surface,
+        &Request {
+            method: "POST".into(),
+            path: "/api/session/cancel".into(),
+            query: Vec::new(),
+            headers: vec![("x-blyte-token".into(), "wrong-token".into())],
+            body: Vec::new(),
+        },
+        1_700_000_101,
+    );
+    assert_eq!(wrong_tok.status, 403);
+
+    let wrong_method = route(
+        &surface,
+        &get(&surface, "/api/session/cancel", vec![]),
+        1_700_000_102,
+    );
+    assert_eq!(wrong_method.status, 405);
+
+    let idle_resp = route(
+        &surface,
+        &post_json(&surface, "/api/session/cancel", &serde_json::json!({})),
+        1_700_000_103,
+    );
+    assert_eq!(idle_resp.status, 200);
+    let idle_json = parse_json(&idle_resp);
+    assert_eq!(idle_json["cancelled"], false);
+    assert_eq!(idle_json["kind"], "none");
+
+    let msg_resp = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/session/messages",
+            &serde_json::json!({ "text": "slow turn to cancel" }),
+        ),
+        1_700_000_104,
+    );
+    assert_eq!(msg_resp.status, 200);
+    started_rx.recv_timeout(WAIT).unwrap();
+
+    let cancel_turn_resp = route(
+        &surface,
+        &post_json(&surface, "/api/session/cancel", &serde_json::json!({})),
+        1_700_000_105,
+    );
+    assert_eq!(cancel_turn_resp.status, 200);
+    let cancel_turn_json = parse_json(&cancel_turn_resp);
+    assert_eq!(cancel_turn_json["cancelled"], true);
+    assert_eq!(cancel_turn_json["kind"], "turn");
+
+    let turn_deadline = Instant::now() + WAIT;
+    while surface.session.info().busy && Instant::now() < turn_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!surface.session.info().busy);
+    assert_eq!(calls.lock().unwrap().len(), 1);
+
+    let surface_for_shell = Arc::clone(&surface);
+    let shell_started = Instant::now();
+    let shell_handle = std::thread::spawn(move || {
+        route(
+            &surface_for_shell,
+            &post_json(
+                &surface_for_shell,
+                "/api/shell",
+                &serde_json::json!({ "command": "sleep 30", "quiet": false }),
+            ),
+            1_700_000_106,
+        )
+    });
+
+    let busy_deadline = Instant::now() + WAIT;
+    while !surface.session.info().busy && Instant::now() < busy_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(surface.session.info().busy);
+
+    let cancel_shell_resp = route(
+        &surface,
+        &post_json(&surface, "/api/session/cancel", &serde_json::json!({})),
+        1_700_000_107,
+    );
+    assert_eq!(cancel_shell_resp.status, 200);
+    let cancel_shell_json = parse_json(&cancel_shell_resp);
+    assert_eq!(cancel_shell_json["cancelled"], true);
+    assert_eq!(cancel_shell_json["kind"], "shell");
+
+    let shell_resp = shell_handle.join().unwrap();
+    let elapsed = shell_started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "expected cancelled /api/shell sleep 30 to return quickly, took {elapsed:?}"
+    );
+    assert_eq!(shell_resp.status, 200);
+    let shell_json = parse_json(&shell_resp);
+    assert_eq!(shell_json["exit_code"], 130);
+    assert_eq!(shell_json["timed_out"], false);
+    assert!(
+        shell_json["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("[cancelled]"),
+        "expected [cancelled] in shell output, got: {shell_json}"
+    );
+
+    let health_resp = route(
+        &surface,
+        &get(&surface, "/api/health", vec![]),
+        1_700_000_108,
+    );
+    assert_eq!(health_resp.status, 200);
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}

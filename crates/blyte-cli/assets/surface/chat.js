@@ -3995,6 +3995,69 @@
       markApprovalCardAnswered(threadEl, id, "yes");
     }
 
+    function hasActiveSessionWork() {
+      return Boolean((sessionState && sessionState.busy) || sessionBusy || shellInFlight);
+    }
+
+    async function cancelActiveWork() {
+      if (!hasActiveSessionWork() || cancelActiveInFlight || !surfaceToken || typeof fetch !== "function") {
+        return false;
+      }
+      cancelActiveInFlight = true;
+      updateWorkingState();
+      if (commandPaletteOpen && typeof renderCommandPaletteList === "function") {
+        renderCommandPaletteList();
+      }
+      const headers = {};
+      headers[TOKEN_HEADER] = surfaceToken;
+      try {
+        const res = await fetch("/api/session/cancel", {
+          method: "POST",
+          headers,
+        });
+        if (!res) {
+          return false;
+        }
+        if (res.status === 403) {
+          clearSurfaceToken();
+          return false;
+        }
+        if (!res.ok) {
+          const errMsg = await parseErrorPayload(res, "/api/session/cancel");
+          if (typeof showStatusToast === "function") {
+            showStatusToast(errMsg);
+          }
+          return false;
+        }
+        let data = null;
+        if (typeof res.json === "function") {
+          try {
+            data = await res.json();
+          } catch (_) {
+            data = null;
+          }
+        }
+        if (isPlainObject(data) && data.cancelled) {
+          if (typeof showStatusToast === "function") {
+            const label = data.kind === "shell" ? "Stopping shell command\u2026" : "Stopping turn\u2026";
+            showStatusToast(label);
+          }
+        }
+        return Boolean(isPlainObject(data) && data.cancelled);
+      } catch (err) {
+        if (typeof showStatusToast === "function") {
+          showStatusToast("Cancel request failed: " + (err && err.message ? err.message : String(err)));
+        }
+        return false;
+      } finally {
+        cancelActiveInFlight = false;
+        updateWorkingState();
+        if (commandPaletteOpen && typeof renderCommandPaletteList === "function") {
+          renderCommandPaletteList();
+        }
+      }
+    }
+
     async function submitMessage(options) {
       const interrupt = Boolean(options && options.interrupt);
       if (!surfaceToken) {

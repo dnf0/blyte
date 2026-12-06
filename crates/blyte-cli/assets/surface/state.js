@@ -29,6 +29,7 @@
     const CONTEXT_RING_RADIUS = 7;
     const CONTEXT_RING_CIRCUMFERENCE = 2 * Math.PI * CONTEXT_RING_RADIUS;
     let sessionBusy = false;
+    let cancelActiveInFlight = false;
     let waitingReplyUnseen = false;
     let pendingApprovalFromSession = false;
     let lastSeqSeen = 0;
@@ -1142,7 +1143,9 @@
       if (typeof document === "undefined") return;
       const workingEl = document.getElementById("working-indicator");
       if (workingEl) {
-        const label = stateBadgeLabel(currentSurfaceState(), currentRunningRunsCount());
+        const label = cancelActiveInFlight
+          ? "stopping\u2026"
+          : stateBadgeLabel(currentSurfaceState(), currentRunningRunsCount());
         workingEl.textContent = label || "working";
         workingEl.hidden = !label;
       }
@@ -2708,7 +2711,7 @@
           }
         });
         document.addEventListener("keydown", (e) => {
-          if (e.key === "Escape" && yoloConfirmPending) {
+          if (e.key === "Escape" && !e.defaultPrevented && yoloConfirmPending) {
             cancelYoloConfirm();
           }
         });

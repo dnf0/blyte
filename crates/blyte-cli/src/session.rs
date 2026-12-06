@@ -987,6 +987,22 @@ pub struct SessionInfo {
     pub state: SurfaceState,
 }
 
+/// Kind of active work targeted by a session cancel request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelKind {
+    Turn,
+    Shell,
+    None,
+}
+
+/// Result of attempting to cancel the currently active model turn or shell command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct CancelResult {
+    pub cancelled: bool,
+    pub kind: CancelKind,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ShellCommandResult {
     pub seq: u64,
@@ -1727,6 +1743,7 @@ struct PendingShellRequest {
     timeout: Duration,
     mcp: Option<Arc<crate::mcp::McpManager>>,
     wake_model: bool,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
     reply: Option<std::sync::mpsc::Sender<Result<ShellCommandResult, ShellRunError>>>,
 }
 
@@ -2037,6 +2054,7 @@ struct SessionState {
     context_stats: ContextStats,
     busy: bool,
     current_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    current_shell_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     reloading: bool,
     closed: bool,
     approvals: HashMap<String, ApprovalRecord>,
@@ -2143,6 +2161,9 @@ impl SessionState {
         if let Some(cancel) = &self.current_cancel {
             cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         }
+        if let Some(shell_cancel) = &self.current_shell_cancel {
+            shell_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let denied = self.deny_all_pending();
         let sync_needed = if denied
             && !self.has_pending_approval()
@@ -2154,6 +2175,36 @@ impl SessionState {
             false
         };
         (denied, sync_needed)
+    }
+
+    fn cancel_active(&mut self) -> (CancelKind, bool, bool) {
+        if let Some(cancel) = &self.current_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            let denied = self.deny_all_pending();
+            let sync_needed = if denied
+                && !self.has_pending_approval()
+                && self.surface_state == SurfaceState::Approval
+            {
+                self.surface_state = SurfaceState::Working;
+                true
+            } else {
+                false
+            };
+            return (CancelKind::Turn, denied, sync_needed);
+        }
+        if let Some(shell_cancel) = &self.current_shell_cancel {
+            shell_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            return (CancelKind::Shell, false, false);
+        }
+        if self.busy {
+            if let Some(front_shell) = self.pending_shells.front() {
+                front_shell
+                    .cancel
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return (CancelKind::Shell, false, false);
+            }
+        }
+        (CancelKind::None, false, false)
     }
 
     fn effective_model(&self) -> String {
@@ -2248,6 +2299,7 @@ impl Shared {
                 context_stats: ContextStats::default(),
                 busy: false,
                 current_cancel: None,
+                current_shell_cancel: None,
                 reloading: false,
                 closed: false,
                 approvals: HashMap::new(),
@@ -2359,6 +2411,7 @@ impl Shared {
             context_stats: ContextStats::default(),
             busy: false,
             current_cancel: None,
+            current_shell_cancel: None,
             reloading: false,
             closed: false,
             approvals: HashMap::new(),
@@ -2987,6 +3040,31 @@ impl Session {
         stream_result
     }
 
+    /// Cancels the currently running model turn or `!` shell command, if any.
+    pub fn cancel_active(&self) -> Result<CancelResult, String> {
+        let (kind, denied, sync_needed) = {
+            let mut state = self.guard.shared.lock_state();
+            state.cancel_active()
+        };
+        let stream_result = if kind == CancelKind::Turn {
+            self.guard.shared.stream_end_active_turn()
+        } else {
+            Ok(())
+        };
+        if denied {
+            self.guard.shared.approval_cv.notify_all();
+            self.guard.shared.log_cv.notify_all();
+        }
+        if sync_needed {
+            sync_activity_hook(&self.guard.shared);
+        }
+        stream_result?;
+        Ok(CancelResult {
+            cancelled: kind != CancelKind::None,
+            kind,
+        })
+    }
+
     /// Returns the currently active in-flight streaming assistant draft, if any.
     pub fn streaming_draft(&self) -> Result<Option<StreamingDraft>, String> {
         let hub = self.guard.shared.lock_stream_hub()?;
@@ -3141,6 +3219,7 @@ impl Session {
                 timeout,
                 mcp,
                 wake_model,
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 reply: Some(tx),
             });
             self.guard.shared.work_cv.notify_one();
@@ -3198,6 +3277,7 @@ impl Session {
                     timeout,
                     mcp,
                     wake_model,
+                    cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     reply: Some(tx),
                 });
                 (Some(rx), false, false)
@@ -3209,6 +3289,7 @@ impl Session {
                     timeout,
                     mcp,
                     wake_model,
+                    cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     reply: Some(tx),
                 });
                 let (denied, sync_needed) = state.cancel_active_turn();
@@ -3220,6 +3301,7 @@ impl Session {
                     timeout,
                     mcp,
                     wake_model,
+                    cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     reply: None,
                 });
                 (None, false, false)
@@ -3548,6 +3630,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                 }
                 if let Some(req) = state.pending_shells.pop_front() {
                     state.busy = true;
+                    state.current_shell_cancel = Some(Arc::clone(&req.cancel));
                     state.surface_state = SurfaceState::Working;
                     state.current_doing = Some(format!("! {}", req.command));
                     let effective_model = state.effective_model();
@@ -3611,6 +3694,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                     &req.command,
                     req.timeout,
                     SHELL_MAX_OUTPUT_BYTES,
+                    &req.cancel,
                 );
                 let response = match exec {
                     Ok(out) => {
@@ -3624,6 +3708,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                             Err(err) => {
                                 {
                                     let mut state = shared.lock_state();
+                                    state.current_shell_cancel = None;
                                     state.push_entry(EntryBody::Error {
                                         message: format!(
                                             "blyte: could not redact shell output: {err}"
@@ -3665,6 +3750,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                         let stats = runner.context_stats();
                         let seq = {
                             let mut state = shared.lock_state();
+                            state.current_shell_cancel = None;
                             let seq = state.push_entry(EntryBody::ShellCommand {
                                 command: redacted_command.clone(),
                                 exit_code: out.exit_code,
@@ -3694,7 +3780,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                                 }
                             };
                             state.context_stats = stats;
-                            if req.wake_model && record_ok {
+                            if req.wake_model && !out.cancelled && record_ok {
                                 let followup = shell_followup_prompt(
                                     &redacted_command,
                                     out.exit_code,
@@ -3737,6 +3823,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                     Err(err) => {
                         {
                             let mut state = shared.lock_state();
+                            state.current_shell_cancel = None;
                             if req.reply.is_none() {
                                 state.push_entry(EntryBody::Error {
                                     message: format!(
@@ -3968,6 +4055,7 @@ struct DirectShellOutput {
     duration_ms: u64,
     truncated: bool,
     timed_out: bool,
+    cancelled: bool,
 }
 
 struct BoundedBuffer {
@@ -4050,7 +4138,19 @@ fn execute_direct_shell_command(
     command: &str,
     timeout: Duration,
     max_output_bytes: usize,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<DirectShellOutput, String> {
+    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(DirectShellOutput {
+            exit_code: 130,
+            output: "[cancelled]".to_string(),
+            duration_ms: 0,
+            truncated: false,
+            timed_out: false,
+            cancelled: true,
+        });
+    }
+
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
         .arg(command)
@@ -4089,7 +4189,15 @@ fn execute_direct_shell_command(
     let deadline = started + timeout;
     let mut poll = Duration::from_millis(5);
     let mut timed_out = false;
+    let mut cancelled = false;
     let exit_code = loop {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            cancelled = true;
+            kill_process_group(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            break 130;
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status_exit_code(&status),
             Ok(None) => {
@@ -4132,7 +4240,14 @@ fn execute_direct_shell_command(
         let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
         (std::mem::take(&mut guard.bytes), guard.truncated)
     };
-    let output = String::from_utf8_lossy(&bytes).into_owned();
+    let mut output = String::from_utf8_lossy(&bytes).into_owned();
+    if cancelled {
+        if output.is_empty() || output.ends_with('\n') {
+            output.push_str("[cancelled]");
+        } else {
+            output.push_str("\n[cancelled]");
+        }
+    }
 
     Ok(DirectShellOutput {
         exit_code,
@@ -4140,6 +4255,7 @@ fn execute_direct_shell_command(
         duration_ms,
         truncated,
         timed_out,
+        cancelled,
     })
 }
 
