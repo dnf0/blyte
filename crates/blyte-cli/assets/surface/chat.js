@@ -2548,7 +2548,6 @@
           seenSeqs.add(entry.seq);
           if (entry.seq > lastSeqSeen) lastSeqSeen = entry.seq;
         }
-        logEntries.push(entry);
 
         if (isPlainObject(entry) && entry.kind === "tool_started" && typeof entry.name === "string" && hasOwn(entry, "input") && hasValidSeq && isTimestamp(entry.ts)) {
           const reply = ensureActiveReply(entry.ts);

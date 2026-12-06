@@ -85,9 +85,10 @@
             <option value="max">max</option>
           </select>
           <span id="header-error" class="inline-error" hidden></span>
+          <button id="review-pill" class="metric metric-review nums" type="button" hidden><span class="review-dot" aria-hidden="true"></span><span class="metric-val"></span></button>
           <button id="running-pill" class="metric metric-running nums" type="button" hidden><span class="running-dot" aria-hidden="true"></span><span class="metric-val"></span></button>
           <button id="integrations-btn" class="integrations-btn" type="button" aria-expanded="false" aria-controls="integrations-panel">
-            <span class="integrations-btn-label">Integrations</span>
+            <span>Integrations</span>
             <span id="integrations-badge" class="integrations-badge nums">0</span>
             <span id="integrations-alert-dot" class="integrations-alert-dot" role="img" aria-label="integration needs attention" hidden></span>
           </button>
@@ -175,7 +176,7 @@
                 <span class="mcp-field-label">Headers (optional, one Key: Value per line)</span>
                 <textarea id="mcp-add-headers" rows="2" placeholder="X-Api-Key: ${MY_API_KEY}" autocomplete="off"></textarea>
               </label>
-              <div class="mcp-oauth-box" id="mcp-add-oauth-fields">
+              <div class="mcp-oauth-box">
                 <div class="mcp-field-label">OAuth client (optional, for non-DCR servers like Slack)</div>
                 <div class="mcp-oauth-grid">
                   <label class="mcp-field">
@@ -210,7 +211,7 @@
             </div>
             <div id="mcp-add-error" class="inline-error" hidden></div>
             <div class="mcp-form-actions">
-              <button id="mcp-add-submit" class="btn btn-primary" type="submit">Add integration</button>
+              <button class="btn btn-primary" type="submit">Add integration</button>
             </div>
           </form>
         </section>
@@ -269,7 +270,7 @@
           <div id="queue"></div>
         </div>
 
-        <div id="activity" class="thread activity-thread" hidden></div>
+        <div id="activity" class="thread" hidden></div>
       </section>
 
       <aside class="pane-right" aria-label="System map">

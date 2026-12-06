@@ -1164,6 +1164,45 @@
       flex-shrink: 0;
     }
 
+    .metric-review {
+      border-color: var(--amber);
+      background: var(--amber-soft);
+      color: var(--amber);
+      cursor: pointer;
+    }
+
+    .metric-review .metric-val {
+      color: var(--amber);
+      font-weight: 600;
+    }
+
+    .metric-review:hover {
+      background: var(--amber);
+      color: var(--color-card);
+    }
+
+    .metric-review:hover .metric-val {
+      color: var(--color-card);
+    }
+
+    .metric-review:hover .review-dot {
+      background: var(--color-card);
+    }
+
+    .metric-review:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 2px;
+    }
+
+    .review-dot {
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--status-amber);
+      flex-shrink: 0;
+    }
+
     .usage-link {
       display: inline-flex;
       align-items: center;
@@ -1252,6 +1291,25 @@
       border-color: var(--brand-rust);
       color: var(--color-strong);
       font-weight: 500;
+    }
+
+    .mode-btn.has-pending-review {
+      background: var(--amber-soft);
+      border-color: var(--amber);
+      color: var(--amber);
+      font-weight: 600;
+    }
+
+    .mode-btn.has-pending-review:hover {
+      background: var(--amber);
+      border-color: var(--amber);
+      color: var(--color-card);
+    }
+
+    .mode-btn.has-pending-review.active {
+      background: var(--brand-rust-soft);
+      border-color: var(--brand-rust);
+      color: var(--color-strong);
     }
 
     .focus-chip {

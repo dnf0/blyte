@@ -68,7 +68,6 @@
     const mcpPendingAuthUrls = new Map();
     let lastRenderedMcpListKey = null;
     const seenSeqs = new Set();
-    const logEntries = [];
     const composerHistory = [];
     const composerHistorySeqs = new Set();
     let composerHistoryIndex = -1;
@@ -1016,9 +1015,22 @@
           reviewTab.removeAttribute("title");
         }
       }
+      if (reviewTab.classList && typeof reviewTab.classList.toggle === "function") {
+        reviewTab.classList.toggle("has-pending-review", undecidedCount > 0);
+      }
     }
 
     function updateHeaderCounters(state) {
+      const reviewEl = document.getElementById("review-pill");
+      if (reviewEl) {
+        const reviewCount = state.undecidedArrived.length;
+        reviewEl.hidden = reviewCount === 0;
+        const valEl = typeof reviewEl.querySelector === "function" ? reviewEl.querySelector(".metric-val") : null;
+        if (valEl) {
+          valEl.textContent = reviewCount > 0 ? reviewCount + " to review" : "";
+        }
+      }
+
       const runningEl = document.getElementById("running-pill");
       if (runningEl) {
         const runningCount = state.inProgress.length;

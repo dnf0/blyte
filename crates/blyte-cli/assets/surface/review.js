@@ -631,7 +631,7 @@
         '</details>';
       }
 
-      queueEl.innerHTML = runningHtml + groupsHtml + mergedHtml;
+      queueEl.innerHTML = groupsHtml + runningHtml + mergedHtml;
 
       if (activeInputId) {
         const restored = queueEl.querySelector('[data-preserve-id="' + CSS.escape(activeInputId) + '"]');
@@ -1034,11 +1034,6 @@
         req.state === "conflict" ||
         req.state === "check_failed" ||
         req.state === "error";
-    }
-
-    function countOpenRequests(requests) {
-      if (!Array.isArray(requests)) return 0;
-      return requests.filter(isActiveRequest).length;
     }
 
     function renderRequestsList(requests, panelState) {

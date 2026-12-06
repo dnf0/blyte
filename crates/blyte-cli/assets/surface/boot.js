@@ -300,6 +300,21 @@
         setMapTab(btn.dataset.mapTab);
       });
 
+      const reviewPillEl = document.getElementById("review-pill");
+      if (reviewPillEl) {
+        reviewPillEl.addEventListener("click", () => {
+          switchMode("review", null);
+          const queueEl = document.getElementById("queue");
+          if (queueEl) {
+            queueEl.scrollTop = 0;
+          }
+          const reviewWrapEl = document.getElementById("review-wrap");
+          if (reviewWrapEl) {
+            reviewWrapEl.scrollTop = 0;
+          }
+        });
+      }
+
       const runningPillEl = document.getElementById("running-pill");
       if (runningPillEl) {
         runningPillEl.addEventListener("click", () => {
