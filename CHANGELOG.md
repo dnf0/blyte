@@ -1,3 +1,9 @@
+## v0.120.1 (2026-12-06)
+
+### Fix
+
+- **surface**: add fixed-position spotlight ring and dim backdrop for welcome tour (#637)
+
 ## v0.120.0 (2026-12-06)
 
 ### Feat
