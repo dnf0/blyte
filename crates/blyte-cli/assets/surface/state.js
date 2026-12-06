@@ -2103,10 +2103,14 @@
 
     function updateSurfaceRuntimeUI() {
       if (typeof document === "undefined") return;
+      const rawVersion = knownVersion || (sessionState && sessionState.version) || "";
+      const label = formatVersionLabel(rawVersion);
+      const brandEl = document.getElementById("brand");
+      if (brandEl) {
+        brandEl.title = label ? "blyte " + label : "blyte";
+      }
       const versionEl = document.getElementById("surface-version");
       if (versionEl) {
-        const rawVersion = knownVersion || (sessionState && sessionState.version) || "";
-        const label = formatVersionLabel(rawVersion);
         if (label) {
           versionEl.textContent = surfaceStale ? label + " (stale)" : label;
           versionEl.setAttribute("data-version", rawVersion);
@@ -2114,7 +2118,7 @@
           if (versionEl.classList && typeof versionEl.classList.toggle === "function") {
             versionEl.classList.toggle("surface-version-stale", surfaceStale);
           }
-          versionEl.hidden = false;
+          versionEl.hidden = !surfaceStale;
         } else {
           versionEl.textContent = "";
           versionEl.hidden = true;

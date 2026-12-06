@@ -30,7 +30,7 @@
     <header id="bar">
       <div class="bar-row">
         <div class="bar-group">
-          <span class="brand">
+          <span id="brand" class="brand" title="blyte">
             <svg viewBox="0 0 100 100" width="20" height="20" aria-hidden="true">
               <rect class="m-i" x="10" y="10" width="24" height="24" rx="3"/>
               <rect class="m-i" x="38" y="10" width="24" height="24" rx="3"/>
@@ -44,12 +44,12 @@
             </svg>
             <span class="brand-word">blyte</span>
           </span>
+          <span id="surface-version" class="surface-version" hidden></span>
           <div id="surface-switcher-wrap" class="surface-switcher-wrap">
             <button id="surface-switcher" class="repo-name" type="button" aria-haspopup="listbox" aria-expanded="false"><span class="surface-switcher-label"></span><span id="surface-switcher-dot" class="surface-switcher-dot" role="img" aria-label="another surface is waiting on you" hidden></span></button>
             <button id="surface-waiting-alert" class="surface-waiting-alert" type="button" hidden></button>
             <div id="surface-switcher-list" class="surface-switcher-list" role="listbox" aria-label="Running surfaces" hidden></div>
           </div>
-          <span id="surface-version" class="surface-version" hidden></span>
           <button id="surface-reload" class="btn btn-warn surface-reload-btn" type="button" hidden>Reload</button>
           <button id="reload-all-topbar-btn" class="btn btn-warn reload-all-topbar-btn" type="button" hidden></button>
           <span id="no-repo-badge" class="no-repo-badge" hidden></span>

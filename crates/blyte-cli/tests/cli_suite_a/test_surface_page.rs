@@ -6044,7 +6044,7 @@ applySessionState({
   stale: false,
 }, false);
 
-assert.strictEqual(elements["surface-version"].hidden, false);
+assert.strictEqual(elements["surface-version"].hidden, true);
 assert.strictEqual(elements["surface-version"].textContent, "v0.83.0");
 assert.strictEqual(elements["surface-version"].getAttribute("data-stale"), "false");
 assert.strictEqual(elements["surface-reload"].hidden, true);
