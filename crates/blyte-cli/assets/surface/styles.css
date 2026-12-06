@@ -5525,10 +5525,25 @@
       font-size: 12px;
     }
 
+    .tour-spotlight {
+      position: fixed;
+      z-index: 245;
+      pointer-events: none;
+      border: 2px solid var(--color-accent);
+      border-radius: 8px;
+      box-shadow:
+        0 0 0 9999px rgba(0, 0, 0, 0.52),
+        0 0 0 4px color-mix(in srgb, var(--color-accent) 28%, transparent);
+      transition: left 140ms ease, top 140ms ease, width 140ms ease, height 140ms ease;
+    }
+
+    .tour-spotlight[hidden] {
+      display: none;
+    }
+
     .tour-highlight {
       outline: 2px solid var(--color-accent);
-      outline-offset: 3px;
-      box-shadow: 0 0 0 6px color-mix(in srgb, var(--color-accent) 18%, transparent);
+      outline-offset: -2px;
       border-radius: var(--radius);
     }
 

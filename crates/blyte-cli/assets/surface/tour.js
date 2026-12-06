@@ -108,6 +108,37 @@
       return null;
     }
 
+    function positionWelcomeTourSpotlight(target) {
+      if (typeof document === "undefined") return;
+      const spotlight = document.getElementById("tour-spotlight");
+      if (!spotlight) return;
+      if (!isTourTargetVisible(target)) {
+        spotlight.hidden = true;
+        return;
+      }
+      const rect = target.getBoundingClientRect();
+      const vw = typeof window !== "undefined" && Number(window.innerWidth) > 0 ? Number(window.innerWidth) : 1024;
+      const vh = typeof window !== "undefined" && Number(window.innerHeight) > 0 ? Number(window.innerHeight) : 768;
+      const pad = 4;
+      const left = Math.max(2, rect.left - pad);
+      const top = Math.max(2, rect.top - pad);
+      const right = Math.min(vw - 2, rect.right + pad);
+      const bottom = Math.min(vh - 2, rect.bottom + pad);
+      const width = Math.max(0, right - left);
+      const height = Math.max(0, bottom - top);
+      if (width <= 0 || height <= 0) {
+        spotlight.hidden = true;
+        return;
+      }
+      if (spotlight.style) {
+        spotlight.style.left = Math.round(left) + "px";
+        spotlight.style.top = Math.round(top) + "px";
+        spotlight.style.width = Math.round(width) + "px";
+        spotlight.style.height = Math.round(height) + "px";
+      }
+      spotlight.hidden = false;
+    }
+
     function clearWelcomeTourHighlight() {
       if (
         welcomeTourHighlightedEl &&
@@ -117,6 +148,10 @@
         welcomeTourHighlightedEl.classList.remove("tour-highlight");
       }
       welcomeTourHighlightedEl = null;
+      if (typeof document !== "undefined") {
+        const spotlight = document.getElementById("tour-spotlight");
+        if (spotlight) spotlight.hidden = true;
+      }
     }
 
     function isTourTargetVisible(el) {
@@ -134,6 +169,7 @@
 
     function positionWelcomeTourPopover(target) {
       if (typeof document === "undefined") return;
+      positionWelcomeTourSpotlight(target);
       const popover = document.getElementById("tour-popover");
       if (!popover) return;
       const hasClassList = Boolean(popover.classList && typeof popover.classList.toggle === "function");
