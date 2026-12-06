@@ -1196,10 +1196,27 @@ fn handle_post_shell(
     if command.trim().is_empty() {
         return json_error(400, "command cannot be blank");
     }
-    let wake_model = match parsed.get("wake_model") {
-        None => true,
-        Some(serde_json::Value::Bool(b)) => *b,
+    let wake_model_opt = match parsed.get("wake_model") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Bool(b)) => Some(*b),
         Some(_) => return json_error(400, "field `wake_model` must be a boolean"),
+    };
+    let quiet_opt = match parsed.get("quiet") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Bool(b)) => Some(*b),
+        Some(_) => return json_error(400, "field `quiet` must be a boolean"),
+    };
+    let interrupt = match parsed.get("interrupt") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(_) => return json_error(400, "field `interrupt` must be a boolean"),
+    };
+    let wake_model = match (quiet_opt, wake_model_opt) {
+        (Some(true), _) => false,
+        (Some(false), Some(w)) => w,
+        (Some(false), None) => true,
+        (None, Some(w)) => w,
+        (None, None) => true,
     };
     if reload_trigger.is_some_and(|t| t.requested.load(Ordering::SeqCst))
         || surface.session.is_reloading()
@@ -1209,16 +1226,25 @@ fn handle_post_shell(
             "cannot run a shell command while reload is in progress",
         );
     }
-    match surface.session.run_shell_with_wake(
+    match surface.session.submit_shell(
         surface.root.clone(),
         command,
         Some(Arc::clone(&surface.mcp)),
         wake_model,
+        interrupt,
     ) {
-        Ok(result) => match serde_json::to_value(&result) {
-            Ok(value) => Response::json(200, &value),
-            Err(err) => json_error(500, format!("failed to serialize shell result: {err}")),
-        },
+        Ok(crate::session::ShellSubmission::Completed(result)) => {
+            match serde_json::to_value(&result) {
+                Ok(value) => Response::json(200, &value),
+                Err(err) => json_error(500, format!("failed to serialize shell result: {err}")),
+            }
+        }
+        Ok(crate::session::ShellSubmission::Queued(queued)) => {
+            match serde_json::to_value(&queued) {
+                Ok(value) => Response::json(202, &value),
+                Err(err) => json_error(500, format!("failed to serialize queued shell: {err}")),
+            }
+        }
         Err(crate::session::ShellRunError::EmptyCommand) => {
             json_error(400, "command cannot be blank")
         }

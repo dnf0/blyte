@@ -2,16 +2,25 @@
       return typeof value === "string" && value.startsWith("!");
     }
 
+    function isQuietShellModeValue(value) {
+      return typeof value === "string" && value.startsWith("!!");
+    }
+
     function parseShellCommand(value) {
       if (!isShellModeValue(value)) return "";
-      return value.slice(1).trim();
+      return value.slice(isQuietShellModeValue(value) ? 2 : 1).trim();
     }
 
     let shellInFlight = false;
     let pendingShellCardEl = null;
     let pendingShellTimer = null;
+    const queuedShellCards = [];
+    const SHELL_INDICATOR_DEFAULT_BADGE = "$ shell";
+    const SHELL_INDICATOR_QUIET_BADGE = "Shell (quiet)";
     const SHELL_INDICATOR_DEFAULT_NOTE = "Runs in the repository root and triggers a model response when finished";
-    const SHELL_INDICATOR_BUSY_NOTE = "Wait for the current turn to finish before running a shell command";
+    const SHELL_INDICATOR_QUIET_NOTE = "Runs in the repository root without triggering a model response";
+    const SHELL_INDICATOR_BUSY_NOTE = "Will queue to run after the current turn finishes (Ctrl+Enter to interrupt)";
+    const SHELL_INDICATOR_BUSY_QUIET_NOTE = "Will queue to run quietly after the current turn finishes (Ctrl+Enter to interrupt)";
 
     function removePendingShellCard() {
       if (pendingShellTimer !== null) {
@@ -92,6 +101,87 @@
       return cardEl;
     }
 
+    function insertQueuedShellCard(command, quiet) {
+      if (typeof document === "undefined") return null;
+      const threadEl = document.getElementById("conversation-thread");
+      if (!threadEl) return null;
+      if (typeof threadEl.querySelector === "function") {
+        const empty = threadEl.querySelector(".thread-empty");
+        if (empty && typeof empty.remove === "function") {
+          empty.remove();
+        }
+      }
+      const quietPill = quiet
+        ? '<span class="shell-exit-pill shell-exit-quiet">quiet</span>'
+        : "";
+      const cardHtml =
+        '<div class="entry entry-shell shell-queued" data-shell-queued="1" data-shell-command="' + escapeHtml(command) + '">' +
+          '<div class="shell-header">' +
+            '<span class="shell-cmd">' + escapeHtml(command) + '</span>' +
+            '<span class="shell-meta">' +
+              quietPill +
+              '<span class="shell-exit-pill shell-exit-queued">queued</span>' +
+            '</span>' +
+          '</div>' +
+        '</div>';
+      let cardEl = null;
+      if (typeof document.createElement === "function" && typeof threadEl.appendChild === "function") {
+        const wrap = document.createElement("div");
+        wrap.innerHTML = cardHtml;
+        cardEl = wrap.firstElementChild || (Array.isArray(wrap.children) ? wrap.children[0] : null);
+        if (cardEl) {
+          threadEl.appendChild(cardEl);
+        }
+      } else if (typeof threadEl.insertAdjacentHTML === "function") {
+        threadEl.insertAdjacentHTML("beforeend", cardHtml);
+        if (typeof threadEl.querySelectorAll === "function") {
+          const all = threadEl.querySelectorAll('[data-shell-queued="1"]');
+          cardEl = all.length > 0 ? all[all.length - 1] : null;
+        }
+      }
+      if (cardEl) {
+        queuedShellCards.push({ command, el: cardEl });
+      }
+      if (typeof threadEl.scrollHeight === "number") {
+        threadEl.scrollTop = threadEl.scrollHeight;
+      }
+      return cardEl;
+    }
+
+    function removeQueuedShellCard(command) {
+      let idx = -1;
+      if (typeof command === "string") {
+        idx = queuedShellCards.findIndex(item => item.command === command);
+      }
+      if (idx === -1 && queuedShellCards.length > 0) {
+        idx = 0;
+      }
+      if (idx !== -1) {
+        const [item] = queuedShellCards.splice(idx, 1);
+        if (item && item.el) {
+          if (typeof item.el.remove === "function") {
+            item.el.remove();
+          } else if (item.el.parentNode && typeof item.el.parentNode.removeChild === "function") {
+            item.el.parentNode.removeChild(item.el);
+          }
+        }
+        return;
+      }
+      if (typeof document !== "undefined") {
+        const threadEl = document.getElementById("conversation-thread");
+        if (threadEl && typeof threadEl.querySelector === "function") {
+          const el = threadEl.querySelector('[data-shell-queued="1"]');
+          if (el) {
+            if (typeof el.remove === "function") {
+              el.remove();
+            } else if (el.parentNode && typeof el.parentNode.removeChild === "function") {
+              el.parentNode.removeChild(el);
+            }
+          }
+        }
+      }
+    }
+
     function syncShellOutputExpandButtons(rootEl) {
       if (!rootEl || typeof rootEl.querySelectorAll !== "function") return;
       const cards = rootEl.querySelectorAll(".entry-shell");
@@ -115,25 +205,42 @@
       const indicator = document.getElementById("composer-shell-indicator");
       const sendBtn = document.getElementById("conversation-send");
       const shellMode = Boolean(input && isShellModeValue(input.value));
+      const shellQuiet = Boolean(input && isQuietShellModeValue(input.value));
       const shellBusy = shellMode && sessionBusy;
       if (form && form.classList && typeof form.classList.toggle === "function") {
         form.classList.toggle("shell-mode", shellMode);
+        form.classList.toggle("shell-quiet", shellQuiet);
       }
       if (indicator) {
         indicator.hidden = !shellMode;
         if (indicator.classList && typeof indicator.classList.toggle === "function") {
           indicator.classList.toggle("shell-busy", shellBusy);
+          indicator.classList.toggle("shell-quiet", shellQuiet);
+        }
+        const badgeEl = typeof indicator.querySelector === "function"
+          ? indicator.querySelector(".composer-shell-badge")
+          : null;
+        if (badgeEl) {
+          badgeEl.textContent = shellQuiet ? SHELL_INDICATOR_QUIET_BADGE : SHELL_INDICATOR_DEFAULT_BADGE;
         }
         const noteEl = typeof indicator.querySelector === "function"
           ? indicator.querySelector(".composer-shell-note")
           : null;
         if (noteEl) {
-          noteEl.textContent = shellBusy ? SHELL_INDICATOR_BUSY_NOTE : SHELL_INDICATOR_DEFAULT_NOTE;
+          if (shellBusy && shellQuiet) {
+            noteEl.textContent = SHELL_INDICATOR_BUSY_QUIET_NOTE;
+          } else if (shellBusy) {
+            noteEl.textContent = SHELL_INDICATOR_BUSY_NOTE;
+          } else if (shellQuiet) {
+            noteEl.textContent = SHELL_INDICATOR_QUIET_NOTE;
+          } else {
+            noteEl.textContent = SHELL_INDICATOR_DEFAULT_NOTE;
+          }
         }
       }
       if (sendBtn) {
-        sendBtn.textContent = shellMode ? "Run" : (sessionBusy ? "Queue" : "Send");
-        sendBtn.disabled = !surfaceToken || uploadsInFlight > 0 || shellInFlight || shellBusy;
+        sendBtn.textContent = shellMode ? (shellBusy ? "Queue" : "Run") : (sessionBusy ? "Queue" : "Send");
+        sendBtn.disabled = !surfaceToken || uploadsInFlight > 0 || shellInFlight;
       }
     }
 
@@ -2604,6 +2711,7 @@
         }
         if (isPlainObject(entry) && entry.kind === "shell_command") {
           removePendingShellCard();
+          removeQueuedShellCard(entry.command);
         }
         insertEntryHtml(threadEl, hasValidSeq ? entry.seq : null, renderEntry(entry));
         if (isPlainObject(entry) && entry.kind === "shell_command") {
@@ -3662,28 +3770,32 @@
       const rawInput = input.value;
       const sendBtn = document.getElementById("conversation-send");
       if (isShellModeValue(rawInput)) {
-        if (sessionBusy) {
-          updateComposerMode();
-          return;
-        }
         if (shellInFlight) return;
+        const quiet = isQuietShellModeValue(rawInput);
         const command = parseShellCommand(rawInput);
         if (!command) {
-          setComposerError("Enter a shell command after !");
+          setComposerError(quiet ? "Enter a shell command after !!" : "Enter a shell command after !");
           return;
         }
+        const willQueue = sessionBusy && !interrupt;
         shellInFlight = true;
         setComposerError("");
         input.value = "";
         resizeComposer();
         updateComposerMode();
-        insertPendingShellCard(command);
+        if (!willQueue) {
+          insertPendingShellCard(command);
+        }
         sendBtn.disabled = true;
+        const payload = { command, quiet };
+        if (interrupt) {
+          payload.interrupt = true;
+        }
         try {
           const res = await fetchWithRetry("/api/shell", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ command })
+            body: JSON.stringify(payload)
           });
           if (!res.ok) {
             const errMsg = await parseErrorPayload(res, "/api/shell");
@@ -3697,12 +3809,21 @@
             setComposerError("/api/shell returned invalid JSON: " + (err && err.message ? err.message : String(err)));
             return;
           }
+          const historyText = (quiet ? "!! " : "! ") + command;
+          if (res.status === 202 || (isPlainObject(data) && data.queued === true)) {
+            removePendingShellCard();
+            insertQueuedShellCard(command, quiet);
+            pushComposerHistory(historyText);
+            resetComposerHistoryNavigation(true);
+            setComposerError("");
+            return;
+          }
           if (!isPlainObject(data) || typeof data.seq !== "number" || !Number.isFinite(data.seq)) {
             setComposerError("/api/shell: missing or invalid field seq");
             return;
           }
           composerHistorySeqs.add(data.seq);
-          pushComposerHistory("! " + command);
+          pushComposerHistory(historyText);
           resetComposerHistoryNavigation(true);
           setComposerError("");
         } finally {

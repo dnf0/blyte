@@ -3294,3 +3294,174 @@ fn yolo_mode_auto_approves_ask_and_mcp_but_refuses_during_tell_turns() {
     assert_eq!(peer_ask, Approval::Denied);
     assert_eq!(peer_mcp, Approval::Denied);
 }
+
+#[test]
+fn submit_shell_quiet_skips_model_while_non_quiet_wakes_model() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let (runner, calls) = ScriptedRunner::new(vec![ScriptAction::Ok(vec![EntryBody::Turn {
+        n: 1,
+        text: "saw shell output".to_string(),
+        input_tokens: 10,
+        output_tokens: 5,
+        cost_usd: None,
+        cached_tokens: None,
+        thinking_tokens: None,
+        first_event_ms: None,
+        first_output_ms: None,
+        total_ms: None,
+        retries: None,
+        retry_wait_ms: None,
+    }])]);
+    let session = Session::start(Box::new(runner), "gemini-4-neon".to_string());
+
+    let quiet_sub = session
+        .submit_shell(root.clone(), "echo quiet-only", None, false, false)
+        .unwrap();
+    let quiet_res = match quiet_sub {
+        blyte_cli::session::ShellSubmission::Completed(res) => res,
+        blyte_cli::session::ShellSubmission::Queued(_) => panic!("expected immediate completion"),
+    };
+    assert_eq!(quiet_res.exit_code, 0);
+    assert!(quiet_res.output.contains("quiet-only"));
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(calls.lock().unwrap().len(), 0);
+    assert!(!session.info().busy);
+
+    let wake_sub = session
+        .submit_shell(root, "echo wake-up", None, true, false)
+        .unwrap();
+    let wake_res = match wake_sub {
+        blyte_cli::session::ShellSubmission::Completed(res) => res,
+        blyte_cli::session::ShellSubmission::Queued(_) => panic!("expected immediate completion"),
+    };
+    assert_eq!(wake_res.exit_code, 0);
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        if !session.info().busy && calls.lock().unwrap().len() == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    let entries = session.entries_after(0, Duration::ZERO);
+    assert!(entries.iter().any(|e| matches!(
+        &e.body,
+        EntryBody::ShellCommand { command, output, .. }
+            if command == "echo quiet-only" && output.contains("quiet-only")
+    )));
+    assert!(entries.iter().any(|e| matches!(
+        &e.body,
+        EntryBody::ShellCommand { command, output, .. }
+            if command == "echo wake-up" && output.contains("wake-up")
+    )));
+}
+
+#[test]
+fn submit_shell_queues_while_busy_and_interrupts_when_requested() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (runner, calls) = ScriptedRunner::new(vec![ScriptAction::Block {
+        entered: entered_tx,
+        release: release_rx,
+        emit: vec![EntryBody::Turn {
+            n: 1,
+            text: "first done".to_string(),
+            input_tokens: 1,
+            output_tokens: 1,
+            cost_usd: None,
+            cached_tokens: None,
+            thinking_tokens: None,
+            first_event_ms: None,
+            first_output_ms: None,
+            total_ms: None,
+            retries: None,
+            retry_wait_ms: None,
+        }],
+    }]);
+    let session = Session::start(Box::new(runner), "gemini-4-neon".to_string());
+    session.submit("slow turn", Vec::new()).unwrap();
+    entered_rx.recv_timeout(WAIT).unwrap();
+
+    let queued = session
+        .submit_shell(root.clone(), "echo after-turn", None, false, false)
+        .unwrap();
+    match queued {
+        blyte_cli::session::ShellSubmission::Queued(q) => {
+            assert!(q.queued);
+            assert_eq!(q.command, "echo after-turn");
+            assert!(q.quiet);
+        }
+        blyte_cli::session::ShellSubmission::Completed(_) => panic!("expected queued submission"),
+    }
+    assert!(session.info().queued >= 1);
+
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + WAIT;
+    while session.info().busy && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!session.info().busy);
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    let entries = session.entries_after(0, Duration::ZERO);
+    assert!(entries.iter().any(|e| matches!(
+        &e.body,
+        EntryBody::ShellCommand { command, output, exit_code, .. }
+            if command == "echo after-turn" && *exit_code == 0 && output.contains("after-turn")
+    )));
+
+    struct CancellableBlockingRunner {
+        started: mpsc::Sender<()>,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    }
+    impl PromptRunner for CancellableBlockingRunner {
+        fn set_cancel_flag(&mut self, cancel: Arc<std::sync::atomic::AtomicBool>) {
+            self.cancel = Some(cancel);
+        }
+        fn run(
+            &mut self,
+            _prompt: &str,
+            _model: &str,
+            _emit: &(dyn Fn(EntryBody) + Sync),
+        ) -> Result<(), String> {
+            let _ = self.started.send(());
+            let deadline = Instant::now() + WAIT;
+            while Instant::now() < deadline {
+                if self
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst))
+                {
+                    return Err("interrupted".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        }
+    }
+    let (cancel_started_tx, cancel_started_rx) = mpsc::channel();
+    let cancel_session = Session::start(
+        Box::new(CancellableBlockingRunner {
+            started: cancel_started_tx,
+            cancel: None,
+        }),
+        "gemini-4-neon".to_string(),
+    );
+    cancel_session.submit("long turn", Vec::new()).unwrap();
+    cancel_started_rx.recv_timeout(WAIT).unwrap();
+
+    let interrupted = cancel_session
+        .submit_shell(root, "echo urgent-shell", None, false, true)
+        .unwrap();
+    match interrupted {
+        blyte_cli::session::ShellSubmission::Completed(res) => {
+            assert_eq!(res.exit_code, 0);
+            assert!(res.output.contains("urgent-shell"));
+        }
+        blyte_cli::session::ShellSubmission::Queued(_) => {
+            panic!("expected interrupt shell to execute immediately")
+        }
+    }
+}
