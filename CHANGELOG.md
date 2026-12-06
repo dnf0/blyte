@@ -1,3 +1,9 @@
+## v0.111.0 (2026-12-06)
+
+### Feat
+
+- **surface**: add opt-in YOLO mode (--yolo, config, and live UI toggle) with sealed gates and tell isolation (#613)
+
 ## v0.110.2 (2026-12-06)
 
 ### Refactor
