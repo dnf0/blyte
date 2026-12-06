@@ -344,15 +344,46 @@
 
       if (groupKeys.length > 0) {
         const groupsHeading = inProgress.length > 0 ? '<div class="map-groups-head">Groups</div>' : '';
+        const groupRuns = new Map();
+        for (const r of inProgress) {
+          const g = runningGroupName(r);
+          if (!groupRuns.has(g)) groupRuns.set(g, []);
+          const label = r.title && r.title !== r.id ? r.id + " — " + r.title : r.id;
+          const turnPart = typeof r.turns === "number" && Number.isFinite(r.turns) && r.turns > 0
+            ? " (turn " + r.turns + ")"
+            : "";
+          groupRuns.get(g).push(label + turnPart);
+        }
+        for (const r of undecidedArrived) {
+          const g = runGroupName(r);
+          if (!groupRuns.has(g)) groupRuns.set(g, []);
+          const label = r.title && r.title !== r.id ? r.id + " — " + r.title : r.id;
+          groupRuns.get(g).push(label);
+        }
         const groupsHtml = groupKeys.map(g => {
           const c = counts.get(g) || { running: 0, waiting: 0 };
           const isFocused = focusedGroup === g;
+          const displayName = g === IN_PROGRESS_GROUP ? "implementer runs" : g;
+          const statParts = [];
+          if (c.running > 0) {
+            statParts.push('<span class="map-stat-running">' + c.running + ' running</span>');
+          }
+          if (c.waiting > 0) {
+            statParts.push('<span class="map-stat-waiting">' + c.waiting + ' waiting</span>');
+          }
+          if (statParts.length === 0) {
+            statParts.push('<span>idle</span>');
+          }
+          const runSummaries = groupRuns.get(g) || [];
+          const runsPreview = runSummaries.length > 0
+            ? '<span class="map-running-activity" title="' + escapeHtml(runSummaries.join(", ")) + '">' +
+                escapeHtml(runSummaries.slice(0, 2).join(" · ") + (runSummaries.length > 2 ? " +" + (runSummaries.length - 2) + " more" : "")) +
+              '</span>'
+            : '';
           return '<button type="button" class="map-box' + (isFocused ? " focused" : "") + '" data-map-group="' + escapeHtml(g) + '" aria-pressed="' + (isFocused ? "true" : "false") + '">' +
-            '<span class="map-box-name">' + escapeHtml(g) + '</span>' +
-            '<span class="map-box-stats nums">' +
-              '<span class="' + (c.running > 0 ? "map-stat-running" : "") + '">' + c.running + ' in progress</span>' +
-              '<span class="' + (c.waiting > 0 ? "map-stat-waiting" : "") + '">' + c.waiting + ' waiting</span>' +
-            '</span>' +
+            '<span class="map-box-name">' + escapeHtml(displayName) + '</span>' +
+            '<span class="map-box-stats nums">' + statParts.join('') + '</span>' +
+            runsPreview +
           '</button>';
         }).join("");
         sections.push(groupsHeading + groupsHtml);
