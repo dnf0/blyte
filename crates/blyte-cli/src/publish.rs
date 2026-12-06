@@ -23,6 +23,64 @@ pub(crate) fn output_detail(out: &Output) -> String {
     format!("exit status {}", out.status)
 }
 
+/// Conventional commit types allowed in pull request titles (matching `scripts/land.sh`).
+pub const CONVENTIONAL_COMMIT_TYPES: &[&str] = &[
+    "feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert",
+];
+
+fn invalid_pr_title_error(title: &str) -> String {
+    let allowed = CONVENTIONAL_COMMIT_TYPES.join(", ");
+    format!(
+        "invalid pull request title '{title}': must follow Conventional Commits (`<type>[(<scope>)][!]: <subject>`); allowed types: {allowed}"
+    )
+}
+
+/// Validate that `title` matches the conventional-commit pull request title rule enforced by
+/// `scripts/land.sh`: `^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([^)]+\))?!?: .+`.
+pub fn validate_pr_title(title: &str) -> Result<(), String> {
+    if title.trim().is_empty() {
+        let allowed = CONVENTIONAL_COMMIT_TYPES.join(", ");
+        return Err(format!(
+            "pull request title must not be empty; must follow Conventional Commits (`<type>[(<scope>)][!]: <subject>`); allowed types: {allowed}"
+        ));
+    }
+    if title.contains('\n') || title.contains('\r') {
+        return Err(invalid_pr_title_error(title));
+    }
+
+    let Some(sep_idx) = title.find(['(', '!', ':']) else {
+        return Err(invalid_pr_title_error(title));
+    };
+    let commit_type = &title[..sep_idx];
+    if !CONVENTIONAL_COMMIT_TYPES.contains(&commit_type) {
+        return Err(invalid_pr_title_error(title));
+    }
+
+    let mut rest = &title[sep_idx..];
+    if let Some(after_open) = rest.strip_prefix('(') {
+        let Some(close_idx) = after_open.find(')') else {
+            return Err(invalid_pr_title_error(title));
+        };
+        if after_open[..close_idx].trim().is_empty() {
+            return Err(invalid_pr_title_error(title));
+        }
+        rest = &after_open[close_idx + 1..];
+    }
+
+    if let Some(after_bang) = rest.strip_prefix('!') {
+        rest = after_bang;
+    }
+
+    let Some(subject) = rest.strip_prefix(": ") else {
+        return Err(invalid_pr_title_error(title));
+    };
+    if subject.trim().is_empty() {
+        return Err(invalid_pr_title_error(title));
+    }
+
+    Ok(())
+}
+
 fn validate_branch_name(branch: &str) -> Result<(), String> {
     if branch.trim().is_empty() {
         return Err("branch name must not be empty".to_string());
@@ -364,9 +422,7 @@ pub fn open_pull_request_with_gh_detailed(
     gh_bin: &OsStr,
 ) -> Result<OpenPullRequestResult, String> {
     let title = title.trim();
-    if title.is_empty() {
-        return Err("pull request title must not be empty".to_string());
-    }
+    validate_pr_title(title)?;
     validate_branch_name(branch)?;
     ensure_origin_remote(root)?;
     let default_branch = default_branch_from_origin_head(root)?;

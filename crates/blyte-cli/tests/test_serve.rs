@@ -3461,7 +3461,7 @@ fn polling_a_done_request_records_no_session_error_and_refuses_push_and_pr() {
         &post_json(
             &surface,
             "/api/requests/req-done/pull-request",
-            &serde_json::json!({"title": "PR title", "body": "PR body"}),
+            &serde_json::json!({"title": "feat: PR title", "body": "PR body"}),
         ),
         now + 6,
     );

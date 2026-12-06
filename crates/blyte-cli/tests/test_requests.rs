@@ -944,7 +944,7 @@ fn push_and_pull_request_routes_and_error_handling() {
         &post_json_with_token(
             "/api/requests/req-pub/pull-request",
             Some(&surface.token),
-            &json!({ "title": "My PR", "body": "Details" }),
+            &json!({ "title": "feat: my PR", "body": "Details" }),
         ),
         now,
     );
@@ -964,12 +964,27 @@ fn push_and_pull_request_routes_and_error_handling() {
     );
     assert_eq!(empty_title_pr.status, 400);
 
+    let invalid_title_pr = route(
+        &surface,
+        &post_json_with_token(
+            "/api/requests/req-pub/pull-request",
+            Some(&surface.token),
+            &json!({ "title": "ui(surface): bad prefix", "body": "Details" }),
+        ),
+        now,
+    );
+    assert_eq!(invalid_title_pr.status, 400);
+    assert!(parse_json(&invalid_title_pr)["error"]
+        .as_str()
+        .unwrap()
+        .contains("feat"));
+
     let unpushed_pr = route(
         &surface,
         &post_json_with_token(
             "/api/requests/req-pub/pull-request",
             Some(&surface.token),
-            &json!({ "title": "My PR", "body": "Details" }),
+            &json!({ "title": "feat: my PR", "body": "Details" }),
         ),
         now,
     );
@@ -998,7 +1013,7 @@ fn push_and_pull_request_routes_and_error_handling() {
         &post_json_with_token(
             "/api/requests/req-pub/pull-request",
             Some(&surface.token),
-            &json!({ "title": "Publishable PR", "body": "Line 1\nLine 2" }),
+            &json!({ "title": "feat: publishable PR", "body": "Line 1\nLine 2" }),
         ),
         now,
     );
@@ -1011,7 +1026,7 @@ fn push_and_pull_request_routes_and_error_handling() {
         *fake.pr_calls.lock().unwrap(),
         vec![PrCall {
             branch: "blyte/req-pub".to_string(),
-            title: "Publishable PR".to_string(),
+            title: "feat: publishable PR".to_string(),
             body: "Line 1\nLine 2".to_string(),
         }]
     );
@@ -1060,7 +1075,7 @@ fn push_and_pull_request_routes_and_error_handling() {
         &post_json_with_token(
             "/api/requests/req-pub/pull-request",
             Some(&surface.token),
-            &json!({ "title": "Another", "body": "" }),
+            &json!({ "title": "feat: another", "body": "" }),
         ),
         now,
     );
@@ -1368,7 +1383,7 @@ fn push_then_rebuild_invalidates_pushed_and_blocks_pr_until_repushed() {
         &post_json_with_token(
             "/api/requests/req-repush/pull-request",
             Some(&surface.token),
-            &json!({ "title": "PR v1", "body": "initial" }),
+            &json!({ "title": "feat: PR v1", "body": "initial" }),
         ),
         now,
     );
@@ -1399,7 +1414,7 @@ fn push_then_rebuild_invalidates_pushed_and_blocks_pr_until_repushed() {
         &post_json_with_token(
             "/api/requests/req-repush/pull-request",
             Some(&surface.token),
-            &json!({ "title": "PR v2", "body": "updated" }),
+            &json!({ "title": "feat: PR v2", "body": "updated" }),
         ),
         now + 2,
     );
@@ -1429,7 +1444,7 @@ fn push_then_rebuild_invalidates_pushed_and_blocks_pr_until_repushed() {
         &post_json_with_token(
             "/api/requests/req-repush/pull-request",
             Some(&surface.token),
-            &json!({ "title": "PR v2", "body": "updated" }),
+            &json!({ "title": "feat: PR v2", "body": "updated" }),
         ),
         now + 5,
     );
@@ -1523,7 +1538,7 @@ fn unparseable_attempt_and_old_shape_published_files_are_errors_naming_the_file(
         &post_json_with_token(
             "/api/requests/req-old-pub/pull-request",
             Some(&surface.token),
-            &json!({ "title": "Old shape", "body": "" }),
+            &json!({ "title": "feat: old shape", "body": "" }),
         ),
         now + 4,
     );
@@ -3142,7 +3157,7 @@ fn landed_request_shows_landed_in_api_and_rejects_publish_actions() {
         Err(RequestActionError::Conflict(_))
     ));
     assert!(matches!(
-        open_request_pull_request(&surface, "req-landed", "title", "body"),
+        open_request_pull_request(&surface, "req-landed", "feat: title", "body"),
         Err(RequestActionError::Conflict(_))
     ));
 

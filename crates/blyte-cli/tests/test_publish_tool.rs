@@ -443,7 +443,9 @@ fn publish_tool_refuses_unknown_other_surface_unready_combining_and_duplicate_pe
     let surface = make_surface(root, "surf-a", publisher.clone(), session);
     let tool = SurfacePublishTool::new(Arc::clone(&surface));
 
-    let err_unknown = tool.publish("req-missing", "Title", "Body").unwrap_err();
+    let err_unknown = tool
+        .publish("req-missing", "feat: title", "Body")
+        .unwrap_err();
     assert!(err_unknown.contains("unknown"), "{err_unknown}");
 
     write_completed_run(
@@ -456,7 +458,9 @@ fn publish_tool_refuses_unknown_other_surface_unready_combining_and_duplicate_pe
         "other\n",
         "Other change",
     );
-    let err_other = tool.publish("req-other", "Title", "Body").unwrap_err();
+    let err_other = tool
+        .publish("req-other", "feat: title", "Body")
+        .unwrap_err();
     assert!(err_other.contains("another surface"), "{err_other}");
 
     write_completed_run(
@@ -469,7 +473,7 @@ fn publish_tool_refuses_unknown_other_surface_unready_combining_and_duplicate_pe
         "wait\n",
         "Waiting change",
     );
-    let err_waiting = tool.publish("req-wait", "Title", "Body").unwrap_err();
+    let err_waiting = tool.publish("req-wait", "feat: title", "Body").unwrap_err();
     assert!(err_waiting.contains("waiting"), "{err_waiting}");
 
     write_completed_run(
@@ -501,7 +505,9 @@ fn publish_tool_refuses_unknown_other_surface_unready_combining_and_duplicate_pe
         serde_json::to_string_pretty(&failed_record).unwrap(),
     )
     .unwrap();
-    let err_failed = tool.publish("req-failed", "Title", "Body").unwrap_err();
+    let err_failed = tool
+        .publish("req-failed", "feat: title", "Body")
+        .unwrap_err();
     assert!(err_failed.contains("not ready to publish"), "{err_failed}");
 
     assert!(surface.session.entries_after(0, Duration::ZERO).is_empty());
@@ -539,18 +545,18 @@ fn publish_tool_refuses_unknown_other_surface_unready_combining_and_duplicate_pe
             assert!(Instant::now() < deadline, "combine gate never started");
             std::thread::sleep(Duration::from_millis(10));
         }
-        let err_combining = tool.publish("req-comb", "Title", "Body").unwrap_err();
+        let err_combining = tool.publish("req-comb", "feat: title", "Body").unwrap_err();
         assert!(err_combining.contains("combining"), "{err_combining}");
     }
 
     let surface_for_thread = Arc::clone(&surface);
     let handle = std::thread::spawn(move || {
         let t = SurfacePublishTool::new(surface_for_thread);
-        t.publish("req-comb", "First title", "First body")
+        t.publish("req-comb", "feat: first title", "First body")
     });
     let (approval_id, _) = wait_for_publish_approval(&surface.session);
     let err_dup = tool
-        .publish("req-comb", "Second title", "Second body")
+        .publish("req-comb", "feat: second title", "Second body")
         .unwrap_err();
     assert!(err_dup.contains("already waiting"), "{err_dup}");
 
@@ -586,7 +592,7 @@ fn publish_yes_no_moved_branch_and_retry_after_pr_failure() {
     let surface_no = Arc::clone(&surface);
     let h_no = std::thread::spawn(move || {
         let t = SurfacePublishTool::new(surface_no);
-        t.publish("req-pub", "Add feature", "Detailed body")
+        t.publish("req-pub", "feat: add feature", "Detailed body")
     });
     let (id1, details1) = wait_for_nth_publish_approval(&surface.session, 1);
     assert_eq!(details1.request, "req-pub");
@@ -595,7 +601,7 @@ fn publish_yes_no_moved_branch_and_retry_after_pr_failure() {
     assert_eq!(details1.base, "main");
     assert_eq!(details1.commit, expected_sha);
     assert_eq!(details1.commits, vec!["Add feature commit".to_string()]);
-    assert_eq!(details1.title, "Add feature");
+    assert_eq!(details1.title, "feat: add feature");
     assert_eq!(details1.body, "Detailed body");
 
     let denied_by_msg_cred = post_approval(
@@ -622,7 +628,7 @@ fn publish_yes_no_moved_branch_and_retry_after_pr_failure() {
     let surface_moved = Arc::clone(&surface);
     let h_moved = std::thread::spawn(move || {
         let t = SurfacePublishTool::new(surface_moved);
-        t.publish("req-pub", "Add feature", "Detailed body")
+        t.publish("req-pub", "feat: add feature", "Detailed body")
     });
     let (id2, _) = wait_for_nth_publish_approval(&surface.session, 2);
     let moved_sha = fast_import_commit(
@@ -648,7 +654,7 @@ fn publish_yes_no_moved_branch_and_retry_after_pr_failure() {
     let surface_pr_fail = Arc::clone(&surface);
     let h_pr_fail = std::thread::spawn(move || {
         let t = SurfacePublishTool::new(surface_pr_fail);
-        t.publish("req-pub", "Add feature", "Detailed body")
+        t.publish("req-pub", "feat: add feature", "Detailed body")
     });
     let (id3, _) = wait_for_nth_publish_approval(&surface.session, 3);
     let resp_pr_fail = post_approval(&surface, &id3, "yes", (TOKEN_HEADER, &surface.token));
@@ -670,7 +676,7 @@ fn publish_yes_no_moved_branch_and_retry_after_pr_failure() {
     let surface_retry = Arc::clone(&surface);
     let h_retry = std::thread::spawn(move || {
         let t = SurfacePublishTool::new(surface_retry);
-        t.publish("req-pub", "Add feature", "Detailed body")
+        t.publish("req-pub", "feat: add feature", "Detailed body")
     });
     let (id4, _) = wait_for_nth_publish_approval(&surface.session, 4);
     let resp_retry = post_approval(&surface, &id4, "yes", (TOKEN_HEADER, &surface.token));
@@ -680,7 +686,7 @@ fn publish_yes_no_moved_branch_and_retry_after_pr_failure() {
     assert_eq!(publisher.push_calls().len(), 1);
     assert_eq!(publisher.pr_calls().len(), 2);
     assert_eq!(publisher.pr_calls()[1].branch, "blyte/req-pub");
-    assert_eq!(publisher.pr_calls()[1].title, "Add feature");
+    assert_eq!(publisher.pr_calls()[1].title, "feat: add feature");
     assert_eq!(publisher.pr_calls()[1].body, "Detailed body");
 
     let pub_rec = load_published_record(root, "req-pub").unwrap();
@@ -745,7 +751,7 @@ fn allow_unsandboxed_git_rule_does_not_skip_publish_approval() {
             "publish",
             &json!({
                 "request": "req-rule",
-                "title": "Rule test",
+                "title": "feat: rule test",
                 "body": "Must still ask"
             }),
         )
@@ -789,7 +795,7 @@ impl PromptRunner for PublishCallingRunner {
             "publish",
             &json!({
                 "request": "req-peer",
-                "title": "Peer publish attempt",
+                "title": "feat: peer publish attempt",
                 "body": "Should be refused"
             }),
         );
@@ -997,7 +1003,9 @@ fn publish_auto_still_refuses_other_surface_uncombined_peer_turn_and_moved_branc
         "other\n",
         "Other surface commit",
     );
-    let err_other = tool.publish("req-other", "Title", "Body").unwrap_err();
+    let err_other = tool
+        .publish("req-other", "feat: title", "Body")
+        .unwrap_err();
     assert!(err_other.contains("another surface"), "{err_other}");
 
     write_completed_run(
@@ -1010,7 +1018,7 @@ fn publish_auto_still_refuses_other_surface_uncombined_peer_turn_and_moved_branc
         "wait\n",
         "Waiting commit",
     );
-    let err_uncombined = tool.publish("req-wait", "Title", "Body").unwrap_err();
+    let err_uncombined = tool.publish("req-wait", "feat: title", "Body").unwrap_err();
     assert!(
         err_uncombined.contains("not ready to publish"),
         "{err_uncombined}"
@@ -1030,7 +1038,7 @@ fn publish_auto_still_refuses_other_surface_uncombined_peer_turn_and_moved_branc
     surface.requests.wait_for_idle("req-comb");
 
     blyte_agent::tools::set_blyte_started_by(Some("other-surface".to_string()));
-    let err_peer = tool.publish("req-comb", "Title", "Body").unwrap_err();
+    let err_peer = tool.publish("req-comb", "feat: title", "Body").unwrap_err();
     blyte_agent::tools::set_blyte_started_by(None);
     assert!(err_peer.contains("other-surface"), "{err_peer}");
 
@@ -1043,7 +1051,7 @@ fn publish_auto_still_refuses_other_surface_uncombined_peer_turn_and_moved_branc
         "Unexpected commit",
     );
     assert_ne!(moved_sha, combined_sha);
-    let err_moved = tool.publish("req-comb", "Title", "Body").unwrap_err();
+    let err_moved = tool.publish("req-comb", "feat: title", "Body").unwrap_err();
     assert!(
         err_moved.contains("not ready to publish") || err_moved.contains("moved"),
         "{err_moved}"
@@ -1082,7 +1090,9 @@ fn publish_ask_records_notice_without_not_asked_and_invalid_config_errors() {
     )
     .unwrap();
     let tool = SurfacePublishTool::new(Arc::clone(&surface));
-    let err_cfg = tool.publish("req-ask-notice", "Title", "Body").unwrap_err();
+    let err_cfg = tool
+        .publish("req-ask-notice", "feat: title", "Body")
+        .unwrap_err();
     assert!(err_cfg.contains("never"), "{err_cfg}");
     assert!(publisher.push_calls().is_empty());
 
@@ -1292,4 +1302,61 @@ fn publish_with_yolo_auto_approves_ask_policy_but_still_refuses_peer_turn() {
         e.body,
         EntryBody::ApprovalRequested { .. } | EntryBody::PublishApprovalRequested { .. }
     )));
+}
+
+#[test]
+fn publish_rejects_invalid_conventional_title_before_approval_push_or_pr() {
+    let (dir, base_sha, _) = init_repo_with_origin_toml("[dispatch]\ngate = \"true\"\n");
+    let root = dir.path();
+
+    write_completed_run(
+        root,
+        "R1",
+        "req-bad-title",
+        Some("surf-a"),
+        &base_sha,
+        "bad-title.txt",
+        "content\n",
+        "feat: valid commit",
+    );
+
+    let pr_url = "https://github.com/example/blyte-test/pull/200";
+    let publisher = FakePublisher::ok(pr_url);
+    let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+    let surface = make_surface(root, "surf-a", publisher.clone(), session);
+    assert!(maybe_combine(&surface, "req-bad-title").unwrap());
+    surface.requests.wait_for_idle("req-bad-title");
+
+    let tool = SurfacePublishTool::new(Arc::clone(&surface));
+    let err = tool
+        .publish("req-bad-title", "ui(surface): polish panel", "Body")
+        .unwrap_err();
+    assert!(
+        err.contains("ui(surface): polish panel"),
+        "error should name the invalid title: {err}"
+    );
+    for allowed in blyte_cli::publish::CONVENTIONAL_COMMIT_TYPES {
+        assert!(
+            err.contains(allowed),
+            "error should list allowed type '{allowed}': {err}"
+        );
+    }
+    assert!(publisher.push_calls().is_empty());
+    assert!(publisher.pr_calls().is_empty());
+    assert!(!surface
+        .session
+        .entries_after(0, Duration::ZERO)
+        .iter()
+        .any(|e| matches!(
+            e.body,
+            EntryBody::ApprovalRequested { .. } | EntryBody::PublishApprovalRequested { .. }
+        )));
+
+    let url = tool
+        .publish("req-bad-title", "fix(surface): polish panel", "Body")
+        .unwrap();
+    assert_eq!(url, pr_url);
+    assert_eq!(publisher.push_calls().len(), 1);
+    assert_eq!(publisher.pr_calls().len(), 1);
+    assert_eq!(publisher.pr_calls()[0].title, "fix(surface): polish panel");
 }

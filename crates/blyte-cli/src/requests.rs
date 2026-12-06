@@ -2706,6 +2706,7 @@ pub fn open_request_pull_request(
             "field title must not be empty".to_string(),
         ));
     }
+    crate::publish::validate_pr_title(trimmed_title).map_err(RequestActionError::BadRequest)?;
     if surface.requests.is_combining(request) {
         return Err(RequestActionError::Conflict(format!(
             "request {request} is currently combining"
@@ -2814,6 +2815,7 @@ pub fn publish_request_with_approval(
             blyte_agent::tools::PUBLISH_TITLE_MAX_CHARS
         ));
     }
+    crate::publish::validate_pr_title(trimmed_title)?;
     if body.len() > blyte_agent::tools::PUBLISH_BODY_MAX_BYTES {
         return Err(format!(
             "publish body must be at most {} bytes",
