@@ -1,3 +1,9 @@
+## v0.116.0 (2026-12-06)
+
+### Feat
+
+- **dispatch**: make max_seconds and max_turns opt-in (unlimited by default) (#623)
+
 ## v0.115.0 (2026-12-06)
 
 ### Feat
