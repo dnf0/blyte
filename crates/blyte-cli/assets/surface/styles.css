@@ -5532,8 +5532,8 @@
       border: 2px solid var(--color-accent);
       border-radius: 8px;
       box-shadow:
-        0 0 0 9999px rgba(0, 0, 0, 0.52),
-        0 0 0 4px color-mix(in srgb, var(--color-accent) 28%, transparent);
+        0 0 0 4px color-mix(in srgb, var(--color-accent) 28%, transparent),
+        0 0 0 9999px rgba(0, 0, 0, 0.52);
       transition: left 140ms ease, top 140ms ease, width 140ms ease, height 140ms ease;
     }
 
