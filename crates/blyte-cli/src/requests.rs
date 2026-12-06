@@ -2835,7 +2835,7 @@ pub fn verify_auto_publish_branch(
     Ok(expected)
 }
 
-fn format_publish_waiting_reason(root: &Path, status: &RequestStatus) -> String {
+fn format_publish_waiting_reason(root: &Path, status: &RequestStatus) -> Result<String, String> {
     let wt_dir = root.join(".wt");
     let left_out: BTreeSet<&str> = status.left_out.iter().map(String::as_str).collect();
     let active_runs: Vec<&str> = status
@@ -2846,7 +2846,7 @@ fn format_publish_waiting_reason(root: &Path, status: &RequestStatus) -> String 
         .collect();
 
     if active_runs.is_empty() {
-        return "no active runs for request".to_string();
+        return Ok("no active runs for request".to_string());
     }
 
     let mut disk = RunDiskCache::default();
@@ -2856,7 +2856,12 @@ fn format_publish_waiting_reason(root: &Path, status: &RequestStatus) -> String 
     let mut not_verified: Vec<String> = Vec::new();
 
     for id in active_runs {
-        if crate::clean::is_run_currently_running(root, id).unwrap_or(false) {
+        if crate::clean::is_run_currently_running(root, id).map_err(|e| {
+            format!(
+                "cannot check whether run {id} for request {} is currently running: {e}",
+                status.request
+            )
+        })? {
             still_running.push(id);
             continue;
         }
@@ -2929,7 +2934,7 @@ fn format_publish_waiting_reason(root: &Path, status: &RequestStatus) -> String 
             (false, false) if !on_hold.is_empty() => "release held runs before calling publish",
             (false, false) => "resolve or redo unverified runs before calling publish",
         };
-        return format!("{} — {next_step}", parts.join("; "));
+        return Ok(format!("{} — {next_step}", parts.join("; ")));
     }
 
     let is_combine_pending = status.waiting_reasons.is_empty()
@@ -2938,19 +2943,19 @@ fn format_publish_waiting_reason(root: &Path, status: &RequestStatus) -> String 
             .iter()
             .all(|r| r == "the conversation model is still working" || r == "waiting to combine");
     if is_combine_pending {
-        "all runs passed; combine runs automatically once this turn finishes — wait for the combined notification before calling publish".to_string()
+        Ok("all runs passed; combine runs automatically once this turn finishes — wait for the combined notification before calling publish".to_string())
     } else {
-        status.waiting_reasons.join("; ")
+        Ok(status.waiting_reasons.join("; "))
     }
 }
 
-fn format_publish_not_ready(root: &Path, status: &RequestStatus) -> String {
+fn format_publish_not_ready(root: &Path, status: &RequestStatus) -> Result<String, String> {
     let prefix = format!(
         "request {} is not ready to publish (state: {})",
         status.request, status.state
     );
     let detail = match status.state.as_str() {
-        "waiting" => format_publish_waiting_reason(root, status),
+        "waiting" => format_publish_waiting_reason(root, status)?,
         "combining" | "checking" => {
             "combine is currently running — wait for the combined notification before calling publish".to_string()
         }
@@ -2986,9 +2991,9 @@ fn format_publish_not_ready(root: &Path, status: &RequestStatus) -> String {
         "landed" => "already merged into the default branch".to_string(),
         "archived" => "request has been archived".to_string(),
         "redone" => "all runs in this request were left out or redone".to_string(),
-        _ => return prefix,
+        _ => return Ok(prefix),
     };
-    format!("{prefix}: {detail}")
+    Ok(format!("{prefix}: {detail}"))
 }
 
 pub fn publish_request_with_approval(
@@ -3047,7 +3052,7 @@ pub fn publish_request_with_approval(
         .find(|s| s.request == request)
         .ok_or_else(|| format!("unknown request {request}"))?;
     if status.state != "combined" {
-        return Err(format_publish_not_ready(&surface.root, &status));
+        return Err(format_publish_not_ready(&surface.root, &status)?);
     }
     let publish_approval = crate::config::load_with_fallback(&surface.root)?
         .map(|(cfg, _)| cfg.surface.publish)

@@ -1552,3 +1552,46 @@ fn publish_not_ready_explains_combine_pending_running_review_and_check_failed() 
         "expected conflicting file in error: {err_conflict}"
     );
 }
+
+#[test]
+fn publish_waiting_fails_loudly_when_run_liveness_check_errors() {
+    let (dir, base_sha, _) = init_repo_with_origin("true");
+    let root = dir.path();
+    let wt_dir = root.join(".wt");
+
+    let publisher = FakePublisher::ok("https://github.com/example/blyte-test/pull/202");
+    let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+    let surface = make_surface(root, "surf-a", publisher, session);
+    let tool = SurfacePublishTool::new(Arc::clone(&surface));
+
+    write_completed_run(
+        root,
+        "R-bad-pid",
+        "req-bad-pid",
+        Some("surf-a"),
+        &base_sha,
+        "bad-pid.txt",
+        "bad pid\n",
+        "Bad pid change",
+    );
+    let start_path = wt_dir.join("R-bad-pid.start.json");
+    let mut start: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&start_path).unwrap()).unwrap();
+    start
+        .as_object_mut()
+        .unwrap()
+        .insert("pid".to_string(), json!("not-a-pid"));
+    std::fs::write(&start_path, serde_json::to_string_pretty(&start).unwrap()).unwrap();
+
+    let err = tool
+        .publish("req-bad-pid", "feat: bad pid start record", "Body")
+        .unwrap_err();
+    assert!(
+        err.contains("R-bad-pid") && err.contains("non-integer pid"),
+        "expected liveness check error naming the run and invalid pid, got: {err}"
+    );
+    assert!(
+        !err.contains("all runs passed"),
+        "must not silently fall back to combine-pending message: {err}"
+    );
+}
