@@ -1,3 +1,9 @@
+## v0.110.2 (2026-12-06)
+
+### Refactor
+
+- **surface**: show descriptive run titles and drop zero counts on Runs group cards (#611)
+
 ## v0.110.1 (2026-12-05)
 
 ### Refactor
