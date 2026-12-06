@@ -1847,7 +1847,7 @@ fn combine_ready_request_on_demand(
         let _reconcile_guard = surface
             .reconcile_lock
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .map_err(|_| format!("reconcile lock is poisoned while combining request {request}"))?;
         let wt_dir = surface.root.join(".wt");
         let mut metrics = PollMetrics::default();
         let index = StartIndex::load(&wt_dir, &mut metrics)?;
@@ -3999,5 +3999,26 @@ mod tests {
             .resolve(repo.path(), &[bogus_short], &mut metrics)
             .expect_err("whitespace commit input must fail");
         assert!(err.contains("foo commit"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn poisoned_reconcile_lock_returns_error_on_demand_combine() {
+        let repo = init_repo();
+        let surface = make_surface(repo.path().to_path_buf(), "s0000000000000004");
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = surface.reconcile_lock.lock().expect("lock before panic");
+            panic!("poison reconcile lock");
+        }));
+
+        let err = match combine_ready_request_on_demand(&surface, "req-poison") {
+            Err(e) => e,
+            Ok(_) => panic!("poisoned reconcile lock must fail"),
+        };
+        assert!(
+            err.contains("reconcile lock")
+                && err.contains("poisoned")
+                && err.contains("req-poison"),
+            "unexpected error: {err}"
+        );
     }
 }
