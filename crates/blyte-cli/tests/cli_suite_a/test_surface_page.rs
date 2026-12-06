@@ -6002,6 +6002,7 @@ function makeEl(tag) {
 }
 
 const elements = {
+  "brand": makeEl("span"),
   "surface-version": makeEl("span"),
   "surface-reload": makeEl("button"),
   "surface-switcher": makeEl("button"),
@@ -6044,6 +6045,7 @@ applySessionState({
   stale: false,
 }, false);
 
+assert.strictEqual(elements["brand"].title, "blyte v0.83.0");
 assert.strictEqual(elements["surface-version"].hidden, true);
 assert.strictEqual(elements["surface-version"].textContent, "v0.83.0");
 assert.strictEqual(elements["surface-version"].getAttribute("data-stale"), "false");
