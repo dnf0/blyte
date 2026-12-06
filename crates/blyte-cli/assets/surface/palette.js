@@ -112,6 +112,16 @@
           disabled: false,
           hint: "",
           run: () => openMcpPanel()
+        },
+        {
+          id: "action-search-conversation",
+          group: "Panes / Navigation",
+          title: "Search conversation",
+          shortcut: isMacPlatform() ? "Cmd+Shift+F" : "Ctrl+Shift+F",
+          keywords: "search find conversation chat transcript messages filter",
+          disabled: false,
+          hint: "",
+          run: () => openChatSearch()
         }
       ];
 
@@ -474,6 +484,11 @@
         closeReport();
         return true;
       }
+      if (chatSearchOpen) {
+        preventEventDefault(e);
+        closeChatSearch(true);
+        return true;
+      }
       if (mapTab === "system" && selectedMapUnit !== null) {
         preventEventDefault(e);
         selectedMapUnit = null;
@@ -498,6 +513,19 @@
       if (key === "Escape") {
         handleGlobalEscape(e);
         return;
+      }
+
+      if ((keyLower === "f" || code === "KeyF") && e.shiftKey && !e.altKey) {
+        const isCmdShiftF = Boolean(e.metaKey && !e.ctrlKey);
+        const isCtrlShiftF = Boolean(e.ctrlKey && !e.metaKey);
+        if (isCmdShiftF || isCtrlShiftF) {
+          preventEventDefault(e);
+          if (commandPaletteOpen) {
+            closeCommandPalette(false);
+          }
+          openChatSearch();
+          return;
+        }
       }
 
       if (keyLower === "k" && !e.altKey && !e.shiftKey) {

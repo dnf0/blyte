@@ -1,11 +1,21 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
+use blyte_agent::tools::PublishTool;
 use blyte_cli::publish::{
-    extract_pr_number_from_url, open_pull_request_with_gh, open_pull_request_with_gh_detailed,
-    parse_superseded_pr_numbers,
+    edit_pull_request_with_gh, extract_pr_number_from_url, open_pull_request_with_gh,
+    open_pull_request_with_gh_detailed, parse_superseded_pr_numbers, push_branch,
+    CONVENTIONAL_COMMIT_TYPES,
 };
+use blyte_cli::requests::{
+    load_published_record, maybe_combine, Publisher, RequestsState, SurfacePublishTool,
+};
+use blyte_cli::serve::Surface;
+use blyte_cli::session::{EntryBody, PromptRunner, Session};
+use serde_json::json;
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -299,4 +309,463 @@ fn body_without_supersedes_does_not_invoke_gh_pr_close() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0][0], "pr");
     assert_eq!(calls[0][1], "create");
+}
+
+fn make_stub_gh_with_edit(
+    dir: &Path,
+    pr_url: &str,
+    close_behavior: &str,
+    edit_behavior: &str,
+) -> (PathBuf, PathBuf) {
+    let log_file = dir.join("gh-calls.log");
+    let fake_gh = dir.join("gh");
+    let script = format!(
+        "#!/bin/sh\n\
+         printf '%s\\0' '---CALL---' >> '{log}'\n\
+         for arg in \"$@\"; do\n\
+           printf '%s\\0' \"$arg\" >> '{log}'\n\
+         done\n\
+         if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"create\" ]; then\n\
+           printf '%s\\n' '{url}'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"edit\" ]; then\n\
+           {edit_behavior}\n\
+         fi\n\
+         if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"close\" ]; then\n\
+           {close_behavior}\n\
+         fi\n\
+         exit 0\n",
+        log = log_file.display(),
+        url = pr_url,
+        close_behavior = close_behavior,
+        edit_behavior = edit_behavior
+    );
+    write_executable(&fake_gh, &script);
+    (fake_gh, log_file)
+}
+
+struct NoopRunner;
+
+impl PromptRunner for NoopRunner {
+    fn run(
+        &mut self,
+        _prompt: &str,
+        _model: &str,
+        _emit: &(dyn Fn(EntryBody) + Sync),
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+struct StubGhPublisher {
+    gh_bin: PathBuf,
+    push_branches: Mutex<Vec<String>>,
+}
+
+impl StubGhPublisher {
+    fn new(gh_bin: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            gh_bin,
+            push_branches: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn push_count(&self) -> usize {
+        self.push_branches.lock().unwrap().len()
+    }
+}
+
+impl Publisher for StubGhPublisher {
+    fn push_branch(&self, root: &Path, branch: &str) -> Result<(), String> {
+        self.push_branches.lock().unwrap().push(branch.to_string());
+        push_branch(root, branch)
+    }
+
+    fn open_pull_request(
+        &self,
+        root: &Path,
+        branch: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<String, String> {
+        open_pull_request_with_gh(root, branch, title, body, self.gh_bin.as_os_str())
+    }
+
+    fn edit_pull_request(
+        &self,
+        root: &Path,
+        pr_url: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<String, String> {
+        edit_pull_request_with_gh(root, pr_url, title, body, self.gh_bin.as_os_str())
+    }
+}
+
+fn setup_publish_surface_repo() -> (tempfile::TempDir, PathBuf, String) {
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("origin.git");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&bare).unwrap();
+
+    run_git(&bare, &["init", "--bare", "-b", "main"]);
+    run_git(&work, &["init", "-b", "main"]);
+    run_git(&work, &["config", "user.email", "test@example.com"]);
+    run_git(&work, &["config", "user.name", "Test User"]);
+    run_git(
+        &work,
+        &["remote", "add", "origin", bare.to_str().expect("utf8 path")],
+    );
+    std::fs::write(work.join("README.md"), "init\n").unwrap();
+    run_git(&work, &["add", "README.md"]);
+    run_git(&work, &["commit", "--no-gpg-sign", "-m", "initial commit"]);
+    std::fs::write(
+        work.join("blyte.toml"),
+        "[dispatch]\ngate = \"true\"\n\n[surface]\npublish = \"auto\"\n",
+    )
+    .unwrap();
+    run_git(&work, &["push", "-u", "origin", "main"]);
+    let head = run_git(&work, &["rev-parse", "HEAD"]);
+    let origin_refs = work.join(".git/refs/remotes/origin");
+    std::fs::create_dir_all(&origin_refs).unwrap();
+    std::fs::write(origin_refs.join("HEAD"), "ref: refs/remotes/origin/main\n").unwrap();
+    (tmp, work, head)
+}
+
+fn write_verified_run(root: &Path, run_id: &str, request: &str, surface_id: &str, base_sha: &str) {
+    let branch = format!("wip/{run_id}");
+    run_git(root, &["checkout", "-b", &branch, base_sha]);
+    std::fs::write(root.join("one.txt"), "one\n").unwrap();
+    run_git(root, &["add", "one.txt"]);
+    run_git(
+        root,
+        &["commit", "--no-gpg-sign", "-m", "feat: first change"],
+    );
+    run_git(root, &["checkout", "main"]);
+
+    let wt_dir = root.join(".wt");
+    std::fs::create_dir_all(&wt_dir).unwrap();
+    std::fs::write(
+        wt_dir.join(format!("{run_id}.start.json")),
+        serde_json::to_string_pretty(&json!({
+            "id": run_id,
+            "base": "main",
+            "base_sha": base_sha,
+            "started_at": 1700000000u64,
+            "task": format!("task {run_id}"),
+            "research": false,
+            "request": request,
+            "surface": surface_id,
+        }))
+        .unwrap()
+            + "\n",
+    )
+    .unwrap();
+    std::fs::write(
+        wt_dir.join(format!("{run_id}.json")),
+        serde_json::to_string_pretty(&json!({
+            "id": run_id,
+            "outcome": "verified",
+            "branch": branch,
+            "finished_at": 1700000010u64,
+        }))
+        .unwrap()
+            + "\n",
+    )
+    .unwrap();
+    std::fs::write(
+        wt_dir.join(format!("{run_id}.checks.json")),
+        "{\"flags\":[],\"fallbacks\":[]}\n",
+    )
+    .unwrap();
+}
+
+fn make_publish_surface(
+    root: &Path,
+    surface_id: &str,
+    publisher: Arc<dyn Publisher>,
+) -> Arc<Surface> {
+    let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+    Arc::new(Surface {
+        surface_id: surface_id.to_string(),
+        surface_name: "main-surface".to_string(),
+        root: root.to_path_buf(),
+        repo: "example/blyte-test".to_string(),
+        session,
+        session_id: "sess-1".to_string(),
+        started_at: 1700000000,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
+        days: 7,
+        token: "surface-secret-token".to_string(),
+        message_credential: "peer-msg-credential".to_string(),
+        open_codes: blyte_cli::serve::OpenCodes::new(),
+        requests: Arc::new(RequestsState::new()),
+        publisher,
+        mcp: Arc::new(blyte_cli::mcp::McpManager::empty_in(root)),
+        reconcile_lock: Mutex::new(()),
+        reconcile_requested: AtomicBool::new(false),
+    })
+}
+
+#[test]
+fn edit_pull_request_updates_title_and_body_via_gh_pr_edit_and_returns_url() {
+    let bin_tmp = tempfile::tempdir().unwrap();
+    let (_repo_tmp, work) = setup_repo("feat/edit-existing");
+    let pr_url = "https://github.com/example/repo/pull/520";
+    let (fake_gh, log_file) = make_stub_gh_with_edit(
+        bin_tmp.path(),
+        pr_url,
+        "exit 0",
+        "printf '%s\\n' 'https://github.com/example/repo/pull/520'; exit 0",
+    );
+
+    let returned = edit_pull_request_with_gh(
+        &work,
+        pr_url,
+        "fix(publish): update title",
+        "Updated body\nwith details",
+        fake_gh.as_os_str(),
+    )
+    .expect("editing existing PR should succeed");
+
+    assert_eq!(returned, pr_url);
+    let calls = read_recorded_invocations(&log_file);
+    assert_eq!(
+        calls,
+        vec![vec![
+            "pr",
+            "edit",
+            "520",
+            "--title",
+            "fix(publish): update title",
+            "--body",
+            "Updated body\nwith details",
+        ]]
+    );
+}
+
+#[test]
+fn edit_pull_request_rejects_invalid_conventional_title_before_invoking_gh() {
+    let bin_tmp = tempfile::tempdir().unwrap();
+    let (_repo_tmp, work) = setup_repo("feat/edit-bad-title");
+    let pr_url = "https://github.com/example/repo/pull/520";
+    let (fake_gh, log_file) = make_stub_gh_with_edit(bin_tmp.path(), pr_url, "exit 0", "exit 0");
+
+    let err = edit_pull_request_with_gh(
+        &work,
+        pr_url,
+        "Update existing PR title",
+        "Body",
+        fake_gh.as_os_str(),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("Update existing PR title"),
+        "error should name the invalid title: {err}"
+    );
+    for allowed in CONVENTIONAL_COMMIT_TYPES {
+        assert!(
+            err.contains(allowed),
+            "error should list allowed type '{allowed}': {err}"
+        );
+    }
+    assert!(
+        read_recorded_invocations(&log_file).is_empty(),
+        "gh pr edit must not be invoked when title validation fails"
+    );
+}
+
+#[test]
+fn edit_pull_request_returns_actionable_error_when_gh_pr_edit_fails() {
+    let bin_tmp = tempfile::tempdir().unwrap();
+    let (_repo_tmp, work) = setup_repo("feat/edit-closed");
+    let pr_url = "https://github.com/example/repo/pull/520";
+    let (fake_gh, log_file) = make_stub_gh_with_edit(
+        bin_tmp.path(),
+        pr_url,
+        "exit 0",
+        "printf 'GraphQL: Pull request #520 is already merged\\n' >&2; exit 1",
+    );
+
+    let err = edit_pull_request_with_gh(
+        &work,
+        pr_url,
+        "feat(publish): refine open pr",
+        "Body",
+        fake_gh.as_os_str(),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("#520"),
+        "error should mention PR number: {err}"
+    );
+    assert!(err.contains(pr_url), "error should mention PR URL: {err}");
+    assert!(
+        err.contains("closed or merged"),
+        "error should explain closed/merged state: {err}"
+    );
+    assert!(
+        err.contains("archive/land"),
+        "error should include actionable next step: {err}"
+    );
+    assert_eq!(read_recorded_invocations(&log_file).len(), 1);
+}
+
+#[test]
+fn publish_again_on_open_pr_updates_title_and_body_via_gh_pr_edit_and_pushes_if_head_changed() {
+    let bin_tmp = tempfile::tempdir().unwrap();
+    let (_repo_tmp, work, base_sha) = setup_publish_surface_repo();
+    let pr_url = "https://github.com/example/repo/pull/520";
+    let edit_fail_flag = bin_tmp.path().join("fail-edit");
+    let edit_behavior = format!(
+        "if [ -f '{flag}' ]; then printf 'Pull request #520 is already closed\\n' >&2; exit 1; fi; printf '%s\\n' '{url}'; exit 0",
+        flag = edit_fail_flag.display(),
+        url = pr_url
+    );
+    let (fake_gh, log_file) =
+        make_stub_gh_with_edit(bin_tmp.path(), pr_url, "exit 0", &edit_behavior);
+
+    write_verified_run(&work, "R1", "req-open-pr", "surf-a", &base_sha);
+
+    let publisher = StubGhPublisher::new(fake_gh);
+    let surface = make_publish_surface(&work, "surf-a", publisher.clone());
+    assert!(maybe_combine(&surface, "req-open-pr").unwrap());
+    surface.requests.wait_for_idle("req-open-pr");
+
+    let tool = SurfacePublishTool::new(Arc::clone(&surface));
+    let first_url = tool
+        .publish(
+            "req-open-pr",
+            "feat(publish): initial pr",
+            "Initial body\n\nSupersedes #515",
+        )
+        .expect("initial publish should create PR");
+    assert_eq!(first_url, pr_url);
+    assert_eq!(publisher.push_count(), 1);
+    let first_commit = run_git(&work, &["rev-parse", "blyte/req-open-pr"]);
+    let first_record = load_published_record(&work, "req-open-pr").unwrap();
+    assert_eq!(
+        first_record.pushed_commit.as_deref(),
+        Some(first_commit.as_str())
+    );
+    assert_eq!(first_record.pull_request_url.as_deref(), Some(pr_url));
+
+    let calls_after_create = read_recorded_invocations(&log_file);
+    assert_eq!(calls_after_create.len(), 2);
+    assert_eq!(calls_after_create[0][0], "pr");
+    assert_eq!(calls_after_create[0][1], "create");
+    assert_eq!(
+        calls_after_create[1],
+        vec!["pr", "close", "515", "--comment", "Superseded by #520."]
+    );
+
+    let invalid_err = tool
+        .publish("req-open-pr", "Invalid title without type", "Body")
+        .unwrap_err();
+    assert!(
+        invalid_err.contains("Invalid title without type"),
+        "unexpected error: {invalid_err}"
+    );
+    assert_eq!(publisher.push_count(), 1);
+    assert_eq!(
+        read_recorded_invocations(&log_file).len(),
+        2,
+        "invalid title must be rejected before invoking gh pr edit"
+    );
+
+    let updated_url = tool
+        .publish(
+            "req-open-pr",
+            "fix(publish): updated title",
+            "Updated PR description",
+        )
+        .expect("re-publishing open PR should update title and body cleanly");
+    assert_eq!(updated_url, pr_url);
+    assert_eq!(
+        publisher.push_count(),
+        1,
+        "unchanged branch head should not push again"
+    );
+    let calls_after_edit = read_recorded_invocations(&log_file);
+    assert_eq!(calls_after_edit.len(), 3);
+    assert_eq!(
+        calls_after_edit[2],
+        vec![
+            "pr",
+            "edit",
+            "520",
+            "--title",
+            "fix(publish): updated title",
+            "--body",
+            "Updated PR description",
+        ]
+    );
+
+    let combine_wt = work.join(".wt/combine-req-open-pr");
+    std::fs::write(combine_wt.join("two.txt"), "two\n").unwrap();
+    run_git(&combine_wt, &["add", "two.txt"]);
+    run_git(
+        &combine_wt,
+        &["commit", "--no-gpg-sign", "-m", "feat: second change"],
+    );
+    let second_commit = run_git(&combine_wt, &["rev-parse", "HEAD"]);
+    assert_ne!(second_commit, first_commit);
+    run_git(&work, &["branch", "-f", "wip/R1", &second_commit]);
+
+    let combine_path = work.join(".wt/combined/req-open-pr.json");
+    let mut combine_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&combine_path).unwrap()).unwrap();
+    combine_json["commits"] = json!([first_commit, second_commit]);
+    combine_json["runs"][0]["tip"] = json!(second_commit);
+    std::fs::write(
+        &combine_path,
+        serde_json::to_string_pretty(&combine_json).unwrap() + "\n",
+    )
+    .unwrap();
+
+    let pushed_and_edited_url = tool
+        .publish(
+            "req-open-pr",
+            "feat(publish): include second run",
+            "Now includes second run",
+        )
+        .expect("re-publishing after head change should push and update PR");
+    assert_eq!(pushed_and_edited_url, pr_url);
+    assert_eq!(
+        publisher.push_count(),
+        2,
+        "changed branch head must be pushed before editing PR"
+    );
+    let updated_record = load_published_record(&work, "req-open-pr").unwrap();
+    assert_eq!(
+        updated_record.pushed_commit.as_deref(),
+        Some(second_commit.as_str())
+    );
+    assert_eq!(updated_record.pull_request_url.as_deref(), Some(pr_url));
+    let calls_after_second_edit = read_recorded_invocations(&log_file);
+    assert_eq!(calls_after_second_edit.len(), 4);
+    assert_eq!(
+        calls_after_second_edit[3],
+        vec![
+            "pr",
+            "edit",
+            "520",
+            "--title",
+            "feat(publish): include second run",
+            "--body",
+            "Now includes second run",
+        ]
+    );
+
+    std::fs::write(&edit_fail_flag, "1").unwrap();
+    let closed_err = tool
+        .publish("req-open-pr", "feat(publish): fail closed", "Closed body")
+        .unwrap_err();
+    assert!(
+        closed_err.contains("updating the pull request failed")
+            && closed_err.contains("closed or merged"),
+        "expected actionable error when gh pr edit fails: {closed_err}"
+    );
 }

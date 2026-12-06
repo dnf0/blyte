@@ -30,6 +30,16 @@ pub trait Publisher: Send + Sync {
         title: &str,
         body: &str,
     ) -> Result<String, String>;
+    fn edit_pull_request(
+        &self,
+        root: &Path,
+        pr_url: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<String, String> {
+        let _ = (root, pr_url, title, body);
+        Err("updating an open pull request is not supported by this publisher".to_string())
+    }
 }
 
 pub struct RealPublisher;
@@ -47,6 +57,16 @@ impl Publisher for RealPublisher {
         body: &str,
     ) -> Result<String, String> {
         crate::publish::open_pull_request(root, branch, title, body)
+    }
+
+    fn edit_pull_request(
+        &self,
+        root: &Path,
+        pr_url: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<String, String> {
+        crate::publish::edit_pull_request(root, pr_url, title, body)
     }
 }
 
@@ -2731,6 +2751,11 @@ pub fn open_request_pull_request(
 
     let mut published =
         load_published_record(&surface.root, request).map_err(RequestActionError::Internal)?;
+    if published.archived_at.is_some() {
+        return Err(RequestActionError::Conflict(format!(
+            "request {request} is archived"
+        )));
+    }
     if published.landed_head.is_some() {
         return Err(RequestActionError::Conflict(format!(
             "request {request} is already landed"
@@ -2743,10 +2768,27 @@ pub fn open_request_pull_request(
         )));
     }
 
-    match surface
-        .publisher
-        .open_pull_request(&surface.root, &record.branch, trimmed_title, body)
-    {
+    let existing_pr_url = published
+        .pull_request_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(String::from);
+
+    let pr_result = match existing_pr_url.as_deref() {
+        Some(existing_url) => {
+            surface
+                .publisher
+                .edit_pull_request(&surface.root, existing_url, trimmed_title, body)
+        }
+        None => {
+            surface
+                .publisher
+                .open_pull_request(&surface.root, &record.branch, trimmed_title, body)
+        }
+    };
+
+    match pr_result {
         Ok(url) => {
             published.pull_request_url = Some(url.clone());
             write_published_record(&surface.root, request, &published)
@@ -2852,13 +2894,6 @@ pub fn publish_request_with_approval(
             status.state
         ));
     }
-    if status.pushed {
-        if let Some(url) = status.pull_request_url {
-            return Err(format!(
-                "request {request} already has an open pull request ({url})"
-            ));
-        }
-    }
     let publish_approval = crate::config::load_with_fallback(&surface.root)?
         .map(|(cfg, _)| cfg.surface.publish)
         .unwrap_or_default();
@@ -2925,6 +2960,12 @@ pub fn publish_request_with_approval(
     };
 
     let published = load_published_record(&surface.root, request)?;
+    let existing_pr_url = published
+        .pull_request_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(String::from);
     let already_pushed = published.pushed_commit.as_deref() == Some(commit.as_str());
     if !already_pushed {
         push_request(surface, request).map_err(request_action_error_message)?;
@@ -2932,7 +2973,11 @@ pub fn publish_request_with_approval(
 
     match open_request_pull_request(surface, request, trimmed_title, body) {
         Ok(url) => {
-            let mut notice = format!("Published {request}: branch {branch}, {url}");
+            let mut notice = if existing_pr_url.is_some() {
+                format!("Updated pull request for {request}: branch {branch}, {url}")
+            } else {
+                format!("Published {request}: branch {branch}, {url}")
+            };
             if publish_approval == crate::config::PublishApproval::Auto {
                 notice.push_str(" (not asked: [surface] publish = \"auto\")");
             } else if yolo_publish {
@@ -2950,13 +2995,18 @@ pub fn publish_request_with_approval(
         }
         Err(err) => {
             let detail = request_action_error_message(err);
+            let action = if existing_pr_url.is_some() {
+                "updating the pull request"
+            } else {
+                "opening the pull request"
+            };
             if already_pushed {
                 Err(format!(
-                    "branch {branch} was already pushed at {commit}, but opening the pull request failed: {detail}"
+                    "branch {branch} was already pushed at {commit}, but {action} failed: {detail}"
                 ))
             } else {
                 Err(format!(
-                    "push succeeded for {branch} ({commit}), but opening the pull request failed: {detail}"
+                    "push succeeded for {branch} ({commit}), but {action} failed: {detail}"
                 ))
             }
         }

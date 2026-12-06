@@ -52,6 +52,11 @@
     let commandPaletteActiveIndex = 0;
     let commandPaletteItems = [];
     let commandPaletteReturnFocus = null;
+    let chatSearchOpen = false;
+    let chatSearchQuery = "";
+    let chatSearchMatches = [];
+    let chatSearchActiveIndex = -1;
+    let chatSearchReturnFocus = null;
     let statusToastTimer = null;
     let surfaceYoloEnabled = false;
     let yoloConfirmPending = false;
@@ -1988,6 +1993,7 @@
       }
       cachedRunningSurfaces = Array.isArray(data.surfaces) ? data.surfaces.slice() : [];
       cachedSurfacesUpdatedAt = Date.now();
+      updateTopbarReloadAllUI(data.surfaces);
       if (commandPaletteOpen) {
         renderCommandPalette();
       }
@@ -2035,6 +2041,7 @@
       }
       cachedRunningSurfaces = Array.isArray(data.surfaces) ? data.surfaces.slice() : [];
       cachedSurfacesUpdatedAt = Date.now();
+      updateTopbarReloadAllUI(data.surfaces);
       if (commandPaletteOpen) {
         renderCommandPalette();
       }
@@ -2066,6 +2073,38 @@
       return trimmed.startsWith("v") ? trimmed : "v" + trimmed;
     }
 
+    function countStaleSurfaces(surfaces) {
+      const list = Array.isArray(surfaces) ? surfaces : cachedRunningSurfaces;
+      let count = 0;
+      for (const s of list) {
+        if (isPlainObject(s) && s.stale === true) {
+          count += 1;
+        }
+      }
+      return count;
+    }
+
+    function updateTopbarReloadAllUI(surfaces) {
+      if (typeof document === "undefined") return;
+      const btn = document.getElementById("reload-all-topbar-btn");
+      if (!btn) return;
+      const staleCount = countStaleSurfaces(surfaces);
+      const show = staleCount >= 2;
+      btn.hidden = !show;
+      btn.disabled = !show || reloadAllStaleInFlight || surfaceReloading || !surfaceToken;
+      if (!show) {
+        btn.textContent = "";
+      } else {
+        btn.textContent = reloadAllStaleInFlight
+          ? "Reloading..."
+          : "Reload all (" + staleCount + ")";
+      }
+      if (typeof btn.setAttribute === "function") {
+        btn.setAttribute("data-stale-count", String(staleCount));
+        btn.setAttribute("data-reloading", reloadAllStaleInFlight ? "true" : "false");
+      }
+    }
+
     function updateSurfaceRuntimeUI() {
       if (typeof document === "undefined") return;
       const versionEl = document.getElementById("surface-version");
@@ -2092,6 +2131,7 @@
         reloadBtn.textContent = surfaceReloading ? "Reloading…" : "Reload";
         reloadBtn.setAttribute("data-reloading", surfaceReloading ? "true" : "false");
       }
+      updateTopbarReloadAllUI();
     }
 
     function triggerPageReload() {
@@ -2239,6 +2279,7 @@
         summaryEl.textContent = "";
         summaryEl.hidden = true;
       }
+      updateTopbarReloadAllUI();
       if (commandPaletteOpen) {
         renderCommandPalette();
       }
@@ -2264,6 +2305,7 @@
           summaryEl.hidden = false;
         }
         setHeaderError(msg);
+        updateTopbarReloadAllUI();
         if (commandPaletteOpen) {
           renderCommandPalette();
         }
@@ -2288,6 +2330,7 @@
           summaryEl.hidden = false;
         }
         setHeaderError(msg);
+        updateTopbarReloadAllUI();
         if (commandPaletteOpen) {
           renderCommandPalette();
         }
@@ -2314,6 +2357,8 @@
       if (summaryEl) {
         summaryEl.textContent = reloadAllStaleSummary;
         summaryEl.hidden = !reloadAllStaleSummary;
+      } else if (reloadAllStaleSummary) {
+        setHeaderError(reloadAllStaleSummary);
       }
 
       if (data && data.self_reloading === true) {
@@ -2325,6 +2370,7 @@
 
       reloadAllStaleInFlight = false;
       await refreshSurfacesInBackground({ force: true });
+      updateTopbarReloadAllUI();
       if (commandPaletteOpen) {
         renderCommandPalette();
       }

@@ -16261,3 +16261,520 @@ fn top_bar_review_pill_and_review_tab_attention_highlight() {
     );
     run_surface_script(&script);
 }
+
+#[test]
+fn topbar_reload_all_button_visibility_and_reload_flow() {
+    let html = load_surface_html();
+    let reload_idx = html
+        .find(r#"id="surface-reload""#)
+        .expect("surface page must include #surface-reload");
+    let topbar_btn_markup = r#"<button id="reload-all-topbar-btn" class="btn btn-warn reload-all-topbar-btn" type="button" hidden></button>"#;
+    let topbar_idx = html
+        .find(topbar_btn_markup)
+        .expect("surface page must include #reload-all-topbar-btn");
+    assert!(
+        topbar_idx > reload_idx && topbar_idx - reload_idx < 200,
+        "#reload-all-topbar-btn must be placed next to #surface-reload in the top bar"
+    );
+
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  const elements = new Map();
+  const docListeners = new Map();
+
+  function makeEl(id, tag) {
+    const attrs = new Map();
+    const listeners = new Map();
+    const classes = new Set();
+    const el = {
+      id,
+      tagName: String(tag || "DIV").toUpperCase(),
+      textContent: "",
+      innerHTML: "",
+      value: "",
+      disabled: false,
+      hidden: id === "reload-all-topbar-btn" || id === "surface-reload" || id === "header-error",
+      className: "",
+      dataset: {},
+      style: {},
+      children: [],
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, force) {
+          if (force === undefined) {
+            if (classes.has(c)) classes.delete(c); else classes.add(c);
+          } else if (force) {
+            classes.add(c);
+          } else {
+            classes.delete(c);
+          }
+          return classes.has(c);
+        },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      contains(target) { return target === el; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      focus() {},
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      async trigger(type, evt) {
+        const event = Object.assign({
+          target: el,
+          preventDefault() {},
+          stopPropagation() {},
+        }, evt || {});
+        const fns = listeners.get(type) || [];
+        for (const fn of fns) {
+          await fn(event);
+        }
+      },
+    };
+    return el;
+  }
+
+  function getEl(id) {
+    if (!elements.has(id)) {
+      elements.set(id, makeEl(id, id.includes("btn") ? "BUTTON" : "DIV"));
+    }
+    return elements.get(id);
+  }
+
+  global.document = {
+    visibilityState: "visible",
+    hidden: false,
+    activeElement: null,
+    getElementById: getEl,
+    querySelectorAll() { return []; },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    createElement(tag) { return makeEl("", tag); },
+  };
+  global.window = {
+    location: { pathname: "/", search: "", hash: "#token=tok-top", reload() {} },
+    addEventListener() {},
+  };
+
+  function makeSurface(id, name, current, stale) {
+    return {
+      id,
+      name,
+      root: "/tmp/" + name,
+      branch: "main",
+      doing: "idle",
+      state: "idle",
+      current,
+      url: "http://127.0.0.1:4100/#token=tok-" + name,
+      error: null,
+      version: "0.90.0",
+      boot_id: "boot-" + id,
+      stale,
+    };
+  }
+
+  let liveSurfaces = [
+    makeSurface("s-1", "alpha", true, false),
+    makeSurface("s-2", "beta", false, false),
+  ];
+  const requests = [];
+  let reloadHandler = null;
+
+  global.fetch = async (url, opts) => {
+    const req = {
+      url,
+      method: (opts && opts.method) || "GET",
+      headers: (opts && opts.headers) || {},
+      body: opts && opts.body ? JSON.parse(opts.body) : null,
+    };
+    requests.push(req);
+    if (url === "/api/surfaces") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { surfaces: liveSurfaces, stopped: [], folders: [] };
+        },
+      };
+    }
+    if (url === "/api/surfaces/reload-all") {
+      return reloadHandler(req);
+    }
+    throw new Error("unexpected fetch: " + url);
+  };
+
+  surfaceToken = "tok-top";
+  pollingStopped = false;
+  bindEvents();
+
+  const topbarBtn = getEl("reload-all-topbar-btn");
+  const headerErr = getEl("header-error");
+
+  await refreshSurfacesInBackground({ force: true });
+  assert.strictEqual(topbarBtn.hidden, true, "#reload-all-topbar-btn must be hidden when 0 surfaces are stale");
+
+  liveSurfaces = [
+    makeSurface("s-1", "alpha", true, true),
+    makeSurface("s-2", "beta", false, false),
+  ];
+  await refreshSurfacesInBackground({ force: true });
+  assert.strictEqual(topbarBtn.hidden, true, "#reload-all-topbar-btn must be hidden when only 1 surface is stale");
+
+  liveSurfaces = [
+    makeSurface("s-1", "alpha", true, true),
+    makeSurface("s-2", "beta", false, true),
+    makeSurface("s-3", "gamma", false, true),
+  ];
+  await refreshSurfacesInBackground({ force: true });
+  assert.strictEqual(topbarBtn.hidden, false, "#reload-all-topbar-btn must be visible when 3 surfaces are stale");
+  assert.strictEqual(topbarBtn.disabled, false);
+  assert.strictEqual(topbarBtn.textContent, "Reload all (3)");
+
+  let resolveReload;
+  reloadHandler = () => new Promise(resolve => { resolveReload = resolve; });
+  const clickPromise = topbarBtn.trigger("click");
+  await Promise.resolve();
+  assert.strictEqual(topbarBtn.disabled, true, "#reload-all-topbar-btn must disable while reload-all is in flight");
+  assert.strictEqual(topbarBtn.textContent, "Reloading...");
+
+  resolveReload({
+    ok: false,
+    status: 500,
+    async text() { return JSON.stringify({ error: "reload daemon unavailable" }); },
+    async json() { return { error: "reload daemon unavailable" }; },
+  });
+  await clickPromise;
+  assert.strictEqual(topbarBtn.disabled, false, "#reload-all-topbar-btn must re-enable after error");
+  assert.strictEqual(topbarBtn.textContent, "Reload all (3)");
+  assert.ok(headerErr.textContent.includes("reload daemon unavailable"), "reload-all error must surface cleanly");
+
+  reloadHandler = async () => {
+    liveSurfaces = [
+      makeSurface("s-1", "alpha", true, false),
+      makeSurface("s-2", "beta", false, false),
+      makeSurface("s-3", "gamma", false, false),
+    ];
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          reloaded: [{ id: "s-2", name: "beta" }, { id: "s-3", name: "gamma" }],
+          self_reloading: false,
+          skipped: [],
+          failed: [],
+        };
+      },
+    };
+  };
+  await topbarBtn.trigger("click");
+  const reloadReqs = requests.filter(r => r.url === "/api/surfaces/reload-all");
+  assert.strictEqual(reloadReqs.length, 2);
+  assert.strictEqual(reloadReqs[1].method, "POST");
+  assert.strictEqual(reloadReqs[1].headers["X-Blyte-Token"], "tok-top");
+  assert.strictEqual(topbarBtn.hidden, true, "#reload-all-topbar-btn must hide once stale surfaces drop below 2");
+
+  stopAllPolling();
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn chat_transcript_search_shortcuts_palette_cycling_and_clear() {
+    let html = load_surface_html();
+    for needle in [
+        r#"id="chat-search-bar""#,
+        r#"id="chat-search-input""#,
+        r#"type="search""#,
+        r#"placeholder="Search conversation...""#,
+        r#"aria-label="Search conversation""#,
+        r#"id="chat-search-count""#,
+        r#"id="chat-search-prev""#,
+        r#"id="chat-search-next""#,
+        r#"id="chat-search-close""#,
+    ] {
+        assert!(
+            html.contains(needle),
+            "surface page must include {needle} for in-chat search"
+        );
+    }
+
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  const elements = new Map();
+  const docListeners = new Map();
+
+  function makeEl(id, tag, extra) {
+    const attrs = new Map();
+    const listeners = new Map();
+    const classes = new Set((extra && extra.classes) || []);
+    const el = Object.assign({
+      id,
+      tagName: String(tag || "DIV").toUpperCase(),
+      textContent: "",
+      innerHTML: "",
+      value: "",
+      disabled: false,
+      hidden: id === "chat-search-bar" || id === "palette-backdrop" || id === "command-palette",
+      className: Array.from(classes).join(" "),
+      dataset: {},
+      style: {},
+      children: [],
+      scrollCalls: [],
+      selected: false,
+      classList: {
+        add(c) { classes.add(c); el.className = Array.from(classes).join(" "); },
+        remove(c) { classes.delete(c); el.className = Array.from(classes).join(" "); },
+        contains(c) { return classes.has(c); },
+        toggle(c, force) {
+          if (force === undefined) {
+            if (classes.has(c)) classes.delete(c); else classes.add(c);
+          } else if (force) {
+            classes.add(c);
+          } else {
+            classes.delete(c);
+          }
+          el.className = Array.from(classes).join(" ");
+          return classes.has(c);
+        },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      contains(target) { return target === el; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      scrollIntoView(opts) { el.scrollCalls.push(opts || {}); },
+      focus() { global.document.activeElement = el; },
+      select() { el.selected = true; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      trigger(type, evt) {
+        const event = Object.assign({
+          target: el,
+          preventDefault() { this.defaultPrevented = true; },
+          stopPropagation() {},
+          defaultPrevented: false,
+        }, evt || {});
+        const fns = listeners.get(type) || [];
+        for (const fn of fns) fn(event);
+        return event;
+      },
+    }, extra || {});
+    delete el.classes;
+    return el;
+  }
+
+  function getEl(id) {
+    if (!elements.has(id)) {
+      const tag = id.includes("input") ? "INPUT" : id.includes("btn") || id.includes("prev") || id.includes("next") || id.includes("close") ? "BUTTON" : "DIV";
+      elements.set(id, makeEl(id, tag));
+    }
+    return elements.get(id);
+  }
+
+  global.document = {
+    visibilityState: "visible",
+    hidden: false,
+    activeElement: null,
+    getElementById: getEl,
+    querySelectorAll() { return []; },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    createElement(tag) { return makeEl("", tag); },
+  };
+  global.window = {
+    location: { pathname: "/", search: "", hash: "" },
+    addEventListener() {},
+  };
+  global.navigator = { platform: "MacIntel", userAgent: "Macintosh" };
+
+  function dispatchDocKeydown(evt) {
+    const event = Object.assign({
+      key: "",
+      code: "",
+      metaKey: false,
+      ctrlKey: false,
+      shiftKey: false,
+      altKey: false,
+      target: global.document.activeElement || getEl("conversation-input"),
+      preventDefault() { this.defaultPrevented = true; },
+      defaultPrevented: false,
+    }, evt || {});
+    const fns = docListeners.get("keydown") || [];
+    for (const fn of fns) fn(event);
+    return event;
+  }
+
+  const thread = getEl("conversation-thread");
+  const entry1 = makeEl("e1", "DIV", {
+    classes: ["entry", "msg-line", "user"],
+    textContent: "Can you fix the Auth Token bug?",
+    innerHTML: '<div class="msg-meta">you</div><div>Can you fix the Auth Token bug?</div>',
+  });
+  const entry2 = makeEl("e2", "DIV", {
+    classes: ["entry", "msg-line", "assistant"],
+    textContent: "Looking into the config parser now.",
+    innerHTML: "<div>Looking into the config parser now.</div>",
+  });
+  const entry3 = makeEl("e3", "DIV", {
+    classes: ["entry", "msg-line", "assistant"],
+    textContent: "Found an expired auth token check in middleware.",
+    innerHTML: "<div>Found an expired auth token check in middleware.</div>",
+  });
+  const entry4 = makeEl("e4", "DIV", {
+    classes: ["entry", "entry-tool-matched"],
+    textContent: "hidden auth token entry",
+    hidden: true,
+  });
+  const entry5 = makeEl("e5", "DIV", {
+    classes: ["entry", "msg-line", "user"],
+    textContent: "Great, verify AUTH TOKEN refresh too.",
+    innerHTML: "<div>Great, verify AUTH TOKEN refresh too.</div>",
+  });
+  thread.children = [entry1, entry2, entry3, entry4, entry5];
+  const origInnerHtml1 = entry1.innerHTML;
+  const origInnerHtml3 = entry3.innerHTML;
+
+  bindEvents();
+
+  const bar = getEl("chat-search-bar");
+  const input = getEl("chat-search-input");
+  const count = getEl("chat-search-count");
+  const prevBtn = getEl("chat-search-prev");
+  const nextBtn = getEl("chat-search-next");
+  const closeBtn = getEl("chat-search-close");
+  const composer = getEl("conversation-input");
+
+  composer.focus();
+  assert.strictEqual(bar.hidden, true, "#chat-search-bar must be hidden initially");
+
+  const cmdShiftF = dispatchDocKeydown({ key: "F", code: "KeyF", metaKey: true, shiftKey: true });
+  assert.strictEqual(cmdShiftF.defaultPrevented, true, "Cmd+Shift+F must be handled");
+  assert.strictEqual(bar.hidden, false, "Cmd+Shift+F must open #chat-search-bar");
+  assert.strictEqual(global.document.activeElement, input, "opening search must focus #chat-search-input");
+
+  input.value = "auth token";
+  input.trigger("input");
+
+  assert.strictEqual(count.textContent, "1 / 3");
+  assert.strictEqual(prevBtn.disabled, false);
+  assert.strictEqual(nextBtn.disabled, false);
+  assert.strictEqual(entry1.classList.contains("search-match"), true);
+  assert.strictEqual(entry1.classList.contains("search-match-active"), true);
+  assert.strictEqual(entry2.classList.contains("search-match"), false);
+  assert.strictEqual(entry3.classList.contains("search-match"), true);
+  assert.strictEqual(entry3.classList.contains("search-match-active"), false);
+  assert.strictEqual(entry4.classList.contains("search-match"), false, "hidden entries must not match");
+  assert.strictEqual(entry5.classList.contains("search-match"), true);
+  assert.strictEqual(entry1.innerHTML, origInnerHtml1, "search must not rewrite entry innerHTML");
+  assert.strictEqual(entry3.innerHTML, origInnerHtml3, "search must not rewrite entry innerHTML");
+  assert.strictEqual(entry1.scrollCalls.length, 1, "active match must scroll into view");
+
+  nextBtn.trigger("click");
+  assert.strictEqual(count.textContent, "2 / 3");
+  assert.strictEqual(entry1.classList.contains("search-match-active"), false);
+  assert.strictEqual(entry3.classList.contains("search-match-active"), true);
+  assert.strictEqual(entry3.scrollCalls.length, 1);
+
+  input.trigger("keydown", { key: "Enter", shiftKey: false });
+  assert.strictEqual(count.textContent, "3 / 3");
+  assert.strictEqual(entry5.classList.contains("search-match-active"), true);
+
+  nextBtn.trigger("click");
+  assert.strictEqual(count.textContent, "1 / 3", "Next must wrap around to first match");
+  assert.strictEqual(entry1.classList.contains("search-match-active"), true);
+
+  prevBtn.trigger("click");
+  assert.strictEqual(count.textContent, "3 / 3", "Prev must wrap around to last match");
+  assert.strictEqual(entry5.classList.contains("search-match-active"), true);
+
+  input.trigger("keydown", { key: "Enter", shiftKey: true });
+  assert.strictEqual(count.textContent, "2 / 3", "Shift+Enter must move to previous match");
+  assert.strictEqual(entry3.classList.contains("search-match-active"), true);
+
+  input.value = "nonexistent-needle";
+  input.trigger("input");
+  assert.strictEqual(count.textContent, "0 matches");
+  assert.strictEqual(prevBtn.disabled, true);
+  assert.strictEqual(nextBtn.disabled, true);
+  assert.strictEqual(entry1.classList.contains("search-match"), false);
+  assert.strictEqual(entry3.classList.contains("search-match"), false);
+  assert.strictEqual(entry5.classList.contains("search-match"), false);
+
+  input.value = "auth token";
+  input.trigger("input");
+  assert.strictEqual(count.textContent, "1 / 3");
+
+  input.value = "";
+  input.trigger("input");
+  assert.strictEqual(count.textContent, "");
+  assert.strictEqual(entry1.classList.contains("search-match"), false);
+  assert.strictEqual(entry1.classList.contains("search-match-active"), false);
+
+  input.value = "auth token";
+  input.trigger("input");
+  assert.strictEqual(entry1.classList.contains("search-match-active"), true);
+
+  const escEvt = dispatchDocKeydown({ key: "Escape" });
+  assert.strictEqual(escEvt.defaultPrevented, true, "Escape must close search bar via unified Escape stack");
+  assert.strictEqual(bar.hidden, true);
+  assert.strictEqual(input.value, "");
+  assert.strictEqual(count.textContent, "");
+  assert.strictEqual(entry1.classList.contains("search-match"), false);
+  assert.strictEqual(entry1.classList.contains("search-match-active"), false);
+  assert.strictEqual(global.document.activeElement, composer, "closing search must restore focus");
+
+  global.navigator = { platform: "Linux x86_64", userAgent: "Linux" };
+  const ctrlShiftF = dispatchDocKeydown({ key: "f", code: "KeyF", ctrlKey: true, shiftKey: true });
+  assert.strictEqual(ctrlShiftF.defaultPrevented, true, "Ctrl+Shift+F must open search on non-macOS");
+  assert.strictEqual(bar.hidden, false);
+
+  input.value = "config";
+  input.trigger("input");
+  assert.strictEqual(count.textContent, "1 / 1");
+  assert.strictEqual(entry2.classList.contains("search-match-active"), true);
+
+  closeBtn.trigger("click");
+  assert.strictEqual(bar.hidden, true);
+  assert.strictEqual(entry2.classList.contains("search-match"), false);
+  assert.strictEqual(entry2.classList.contains("search-match-active"), false);
+  assert.strictEqual(global.document.activeElement, composer);
+
+  openCommandPalette();
+  const paletteItems = buildCommandPaletteItems();
+  const searchCmdIdx = commandPaletteItems.findIndex(item => item.title === "Search conversation");
+  assert.ok(paletteItems.some(item => item.title === "Search conversation"), "Cmd+K must include Search conversation");
+  assert.ok(searchCmdIdx >= 0);
+  executeCommandPaletteItem(searchCmdIdx);
+  assert.strictEqual(commandPaletteOpen, false);
+  assert.strictEqual(bar.hidden, false, "executing Search conversation from Cmd+K must open #chat-search-bar");
+  assert.strictEqual(global.document.activeElement, input);
+
+  stopAllPolling();
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
