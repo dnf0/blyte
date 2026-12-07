@@ -1,3 +1,9 @@
+## v0.122.0 (2026-12-07)
+
+### Feat
+
+- **land**: default land_check to scripts/land.sh or gh pr checks when unset (#653)
+
 ## v0.121.3 (2026-12-07)
 
 ### Fix
