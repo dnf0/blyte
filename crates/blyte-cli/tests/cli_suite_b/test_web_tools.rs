@@ -13,8 +13,9 @@ use blyte_agent::tools;
 use blyte_cli::config::RepoConfig;
 use blyte_cli::web_tools::{
     extract_and_sanitize_html, filter_search_results, html_to_text, is_blocked_ip,
-    parse_duckduckgo_html, web_fetch, web_fetch_with_config, SurfaceWebTools, WebFetchConfig,
-    DEFAULT_MAX_OUTPUT_BYTES,
+    parse_duckduckgo_html, web_fetch, web_fetch_with_config, SearchResult, SurfaceWebTools,
+    WebFetchConfig, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_RAW_BYTES, DEFAULT_TIMEOUT_SECS,
+    MAX_SEARCH_MAX_RESULTS,
 };
 use serde_json::json;
 
@@ -134,15 +135,22 @@ fn html_to_text_strips_blocks_decodes_entities_enforces_cap_and_redacts_secrets(
         "expected redaction marker: {text}"
     );
 
-    let huge = format!("<p>{}</p>", "A".repeat(40 * 1024));
+    let medium = format!("<p>{}</p>", "M".repeat(40 * 1024));
+    let medium_out = extract_and_sanitize_html(&medium, DEFAULT_MAX_OUTPUT_BYTES, &redactor);
+    assert!(
+        !medium_out.contains("truncated"),
+        "40 KiB content should fit within 48 KiB default cap"
+    );
+
+    let huge = format!("<p>{}</p>", "A".repeat(64 * 1024));
     let capped = extract_and_sanitize_html(&huge, DEFAULT_MAX_OUTPUT_BYTES, &redactor);
     assert!(
         capped.contains("truncated"),
-        "expected truncation notice for >24 KiB content"
+        "expected truncation notice for >48 KiB content"
     );
     assert!(
-        capped.len() < 26 * 1024,
-        "expected capped output near 24 KiB, got {} bytes",
+        capped.len() < 50 * 1024,
+        "expected capped output near 48 KiB, got {} bytes",
         capped.len()
     );
 }
@@ -366,4 +374,68 @@ fn web_fetch_and_web_search_fail_when_redactor_root_is_unreadable() {
         "unexpected web_search error: {}",
         search_outcome.content
     );
+}
+
+#[test]
+fn web_tools_raised_defaults_allow_large_html_pages_and_up_to_20_search_results() {
+    assert_eq!(DEFAULT_TIMEOUT_SECS, 30);
+    assert_eq!(DEFAULT_MAX_RAW_BYTES, 4 * 1024 * 1024);
+    assert_eq!(DEFAULT_MAX_OUTPUT_BYTES, 48 * 1024);
+    assert_eq!(MAX_SEARCH_MAX_RESULTS, 20);
+
+    let cfg = WebFetchConfig::default();
+    assert_eq!(cfg.timeout, Duration::from_secs(30));
+    assert_eq!(cfg.max_raw_bytes, 4 * 1024 * 1024);
+    assert_eq!(cfg.max_output_bytes, 48 * 1024);
+
+    let many_results: Vec<SearchResult> = (1..=25)
+        .map(|i| SearchResult {
+            title: format!("Result {i}"),
+            url: format!("https://example.com/item/{i}"),
+            snippet: format!("Snippet {i}"),
+        })
+        .collect();
+    assert_eq!(
+        filter_search_results(many_results.clone(), 15, None).len(),
+        15
+    );
+    assert_eq!(
+        filter_search_results(many_results.clone(), 20, None).len(),
+        20
+    );
+    assert_eq!(filter_search_results(many_results, 50, None).len(), 20);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = stream.read(&mut buf);
+        let head_padding = "x".repeat(700 * 1024);
+        let body = format!(
+            "<html><head><script>{head_padding}</script></head><body><main><h1>Modern Page</h1><p>Reached main past 512 KiB</p></main></body></html>"
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    });
+
+    let loopback_cfg = WebFetchConfig {
+        allow_insecure_loopback: true,
+        ..WebFetchConfig::default()
+    };
+    let text = web_fetch_with_config(
+        &format!("http://{addr}/page"),
+        &loopback_cfg,
+        Path::new("."),
+    )
+    .unwrap();
+    server.join().unwrap();
+
+    assert!(text.contains("Modern Page"), "text={text}");
+    assert!(text.contains("Reached main past 512 KiB"), "text={text}");
+    assert!(!text.contains("source response truncated"), "text={text}");
 }

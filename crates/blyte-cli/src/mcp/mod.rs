@@ -9,7 +9,7 @@ pub mod oauth;
 pub mod protocol;
 pub mod stdio;
 
-pub use client::{McpClient, McpTransport, DEFAULT_TIMEOUT};
+pub use client::{McpClient, McpTransport, DEFAULT_TIMEOUT, DEFAULT_TOOL_CALL_TIMEOUT};
 pub use config::{
     add_user_server, expand_env_vars, load_config_file, load_configured_servers,
     project_config_path, remove_user_server, save_config_file, trust_store_path, user_config_dir,
