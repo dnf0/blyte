@@ -255,6 +255,7 @@ impl TokenSlot {
 type SharedTokenSlot = Arc<TokenSlot>;
 type SharedTokenMap = Mutex<std::collections::HashMap<VertexCacheKey, SharedTokenSlot>>;
 
+#[derive(Clone)]
 enum TokenCacheSlot {
     Shared(VertexCacheKey),
     Local(SharedTokenSlot),
@@ -280,6 +281,7 @@ fn shared_vertex_token_slot(key: VertexCacheKey) -> Result<SharedTokenSlot, Prov
 }
 
 /// Vertex AI authentication settings and access token cache.
+#[derive(Clone)]
 pub struct VertexAuth {
     pub project: String,
     pub location: String,
@@ -1056,6 +1058,7 @@ fn is_cached_content_error(status: u16, body: &str) -> bool {
 }
 
 /// Authentication credentials for Gemini: API key or Vertex AI.
+#[derive(Clone)]
 pub enum Auth {
     ApiKey(String),
     Vertex(VertexAuth),
@@ -2680,6 +2683,21 @@ impl Provider for Gemini {
             Err(ureq::Error::Status(status, r)) => Err(crate::api_error_from_response(status, r)),
             Err(e) => Err(ProviderError::Transport(e.to_string())),
         }
+    }
+
+    fn clone_handle(&self) -> Option<Arc<dyn Provider + Send + Sync>> {
+        Some(Arc::new(Self {
+            auth: self.auth.clone(),
+            api_root: self.api_root.clone(),
+            model: self.model.clone(),
+            thinking_level: self.thinking_level.clone(),
+            thought_summaries: self.thought_summaries,
+            idle_timeout: self.idle_timeout,
+            stream_cap: self.stream_cap,
+            helper_timeout_grace: self.helper_timeout_grace,
+            vertex_cache_min_bytes: self.vertex_cache_min_bytes,
+            last_timing: Mutex::new(None),
+        }))
     }
 }
 

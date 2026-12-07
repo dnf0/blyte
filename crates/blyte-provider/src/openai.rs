@@ -1027,4 +1027,8 @@ impl Provider for OpenAi {
             Err(e) => Err(ProviderError::Transport(e.to_string())),
         }
     }
+
+    fn clone_handle(&self) -> Option<std::sync::Arc<dyn Provider + Send + Sync>> {
+        Some(std::sync::Arc::new(self.clone()))
+    }
 }

@@ -1185,4 +1185,11 @@ pub trait Provider {
     fn last_stream_timing(&self) -> Option<StreamTiming> {
         None
     }
+    /// Returns an owned, thread-safe handle to this provider when supported.
+    ///
+    /// Allows callers holding only `&dyn Provider` to execute a blocking call on a
+    /// worker thread and unblock immediately on cancellation without dangling references.
+    fn clone_handle(&self) -> Option<std::sync::Arc<dyn Provider + Send + Sync>> {
+        None
+    }
 }

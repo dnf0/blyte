@@ -50,6 +50,7 @@ fn parse_model(raw: &str) -> (String, bool) {
 }
 
 /// Ollama Cloud and local/remote endpoint provider adapter.
+#[derive(Clone)]
 pub struct Ollama {
     api_key: Option<String>,
     api_root: String,
@@ -815,5 +816,9 @@ impl Provider for Ollama {
             Err(ureq::Error::Status(status, r)) => Err(crate::api_error_from_response(status, r)),
             Err(e) => Err(ProviderError::Transport(e.to_string())),
         }
+    }
+
+    fn clone_handle(&self) -> Option<std::sync::Arc<dyn Provider + Send + Sync>> {
+        Some(std::sync::Arc::new(self.clone()))
     }
 }
