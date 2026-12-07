@@ -36,6 +36,34 @@ pub struct CheckReport {
 pub const CHECK_OUTPUT_TAIL_BYTES: usize = 4000;
 pub const LAND_TREE_VERIFIED_ENV: &str = "BLYTE_LAND_TREE_VERIFIED";
 pub const WORKSPACE_PASSED_KEY: &str = "workspace";
+/// Built-in default `[surface] land_check` command when `<repo_root>/scripts/land.sh` exists.
+pub const DEFAULT_LAND_CHECK_SCRIPT: &str = "scripts/land.sh --check {pr}";
+/// Built-in default `[surface] land_check` command when `<repo_root>/scripts/land.sh` is absent.
+pub const DEFAULT_LAND_CHECK_GH: &str = "gh pr checks {pr} --watch";
+
+/// Resolves the effective `[surface] land_check` command for `root`.
+///
+/// When `configured` is `None` (unset across all config layers), defaults to
+/// `scripts/land.sh --check {pr}` if `<root>/scripts/land.sh` exists and is a file,
+/// otherwise `gh pr checks {pr} --watch`.
+/// When `configured` is `Some` and non-blank, returns it verbatim.
+/// When `configured` is `Some` and empty or whitespace-only, refuses to land.
+pub fn resolve_land_check(root: &Path, configured: Option<String>) -> Result<String, String> {
+    match configured {
+        Some(cmd) if cmd.trim().is_empty() => Err(
+            "no landing check is set: add land_check to [surface] in blyte.toml, the command that must pass before a merge ({pr} is replaced by the pull request number)"
+                .to_string(),
+        ),
+        Some(cmd) => Ok(cmd),
+        None => {
+            if root.join("scripts").join("land.sh").is_file() {
+                Ok(DEFAULT_LAND_CHECK_SCRIPT.to_string())
+            } else {
+                Ok(DEFAULT_LAND_CHECK_GH.to_string())
+            }
+        }
+    }
+}
 
 fn gate_command_segments(gate: &str) -> Vec<Vec<&str>> {
     let mut segments = Vec::new();
@@ -874,23 +902,9 @@ pub fn land_request(
         return Err(format!("request {request} is already landed ({url})"));
     }
 
-    let land_check = match crate::config::load_with_fallback(&surface.root)? {
-        Some((cfg, _)) => match cfg.surface.land_check {
-            Some(cmd) => cmd,
-            None => {
-                return Err(
-                    "no landing check is set: add land_check to [surface] in blyte.toml, the command that must pass before a merge ({pr} is replaced by the pull request number)"
-                        .to_string(),
-                );
-            }
-        },
-        None => {
-            return Err(
-                "no landing check is set: add land_check to [surface] in blyte.toml, the command that must pass before a merge ({pr} is replaced by the pull request number)"
-                    .to_string(),
-            );
-        }
-    };
+    let configured_land_check = crate::config::load_with_fallback(&surface.root)?
+        .and_then(|(cfg, _)| cfg.surface.land_check);
+    let land_check = resolve_land_check(&surface.root, configured_land_check)?;
 
     let _in_flight = surface
         .requests

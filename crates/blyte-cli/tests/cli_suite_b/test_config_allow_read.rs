@@ -168,11 +168,17 @@ fn test_load_surface_land_check() {
         "[surface]\nland_check = \"  \"\n",
     )
     .unwrap();
-    let err_blank = load(tmp_blank.path()).unwrap_err();
-    assert!(
-        err_blank.contains("[surface] land_check"),
-        "expected error naming `[surface] land_check`, got: {err_blank}"
-    );
+    let cfg_blank = load(tmp_blank.path()).unwrap().expect("should load config");
+    assert_eq!(cfg_blank.surface.land_check.as_deref(), Some("  "));
+
+    let tmp_empty = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp_empty.path().join("blyte.toml"),
+        "[surface]\nland_check = \"\"\n",
+    )
+    .unwrap();
+    let cfg_empty = load(tmp_empty.path()).unwrap().expect("should load config");
+    assert_eq!(cfg_empty.surface.land_check.as_deref(), Some(""));
 }
 
 fn git(dir: &Path, args: &[&str]) {
