@@ -364,3 +364,75 @@ fn user_parts_wire_shape() {
         })
     );
 }
+
+#[test]
+fn max_output_tokens_sets_options_num_predict_and_streaming_body_sets_stream_true() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let p = ollama_cloud();
+
+    let without_limit = p.body(&Request {
+        messages: vec![Message::User("hi".into())],
+        max_output_tokens: None,
+        ..Default::default()
+    });
+    assert!(without_limit.get("options").is_none());
+    assert_eq!(without_limit["stream"], false);
+
+    let with_limit_req = Request {
+        messages: vec![Message::User("hi".into())],
+        max_output_tokens: Some(12_345),
+        ..Default::default()
+    };
+    let with_limit = p.body(&with_limit_req);
+    assert_eq!(with_limit["options"]["num_predict"], 12_345);
+    assert_eq!(with_limit["stream"], false);
+
+    let streaming = p.streaming_body(&with_limit_req);
+    assert_eq!(streaming["stream"], true);
+    assert_eq!(streaming["options"]["num_predict"], 12_345);
+}
+
+#[test]
+fn parse_ndjson_reader_handles_content_thinking_tool_calls_usage_and_errors() {
+    let ndjson = concat!(
+        "{\"model\":\"qwen3:14b\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"thinking\":\"considering...\"},\"done\":false}\n",
+        "{\"model\":\"qwen3:14b\",\"message\":{\"role\":\"assistant\",\"content\":\"Hello\"},\"done\":false}\n",
+        "{\"model\":\"qwen3:14b\",\"message\":{\"role\":\"assistant\",\"content\":\" world\"},\"done\":false}\n",
+        "{\"model\":\"qwen3:14b\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"bash\",\"arguments\":{\"cmd\":\"pwd\"}}}]},\"done\":false}\n",
+        "{\"model\":\"qwen3:14b\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":77,\"eval_count\":23}\n"
+    );
+
+    let mut deltas = Vec::new();
+    let resp = Ollama::parse_ndjson_reader(std::io::Cursor::new(ndjson.as_bytes()), &mut |d| {
+        deltas.push(d.to_string())
+    })
+    .expect("NDJSON parsing should succeed");
+
+    assert_eq!(deltas, vec!["Hello", " world"]);
+    assert_eq!(resp.text, "Hello world");
+    assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
+    assert_eq!(resp.tool_calls.len(), 1);
+    assert_eq!(resp.tool_calls[0].id, "call_0");
+    assert_eq!(resp.tool_calls[0].name, "bash");
+    assert_eq!(resp.tool_calls[0].arguments, json!({"cmd": "pwd"}));
+    assert_eq!(
+        resp.usage,
+        Usage {
+            input: 77,
+            cached: 0,
+            output: 23,
+            thinking: 0,
+        }
+    );
+
+    let truncated = "{\"model\":\"qwen3:14b\",\"message\":{\"role\":\"assistant\",\"content\":\"cut\"},\"done\":false}\n";
+    let trunc_err =
+        Ollama::parse_ndjson_reader(std::io::Cursor::new(truncated.as_bytes()), &mut |_| {})
+            .unwrap_err();
+    assert!(matches!(trunc_err, ProviderError::Parse(_)));
+
+    let err_stream = "{\"error\":\"model not found\"}\n";
+    let err = Ollama::parse_ndjson_reader(std::io::Cursor::new(err_stream.as_bytes()), &mut |_| {})
+        .unwrap_err();
+    assert!(matches!(err, ProviderError::Parse(ref m) if m.contains("model not found")));
+}

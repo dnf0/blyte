@@ -6,6 +6,8 @@ use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 use blyte_provider::anthropic::Anthropic;
+use blyte_provider::gemini::Gemini;
+use blyte_provider::ollama::Ollama;
 use blyte_provider::openai::OpenAi;
 use blyte_provider::{Message, Provider, ProviderError, Request, ToolSpec, Usage};
 use serde_json::{json, Value};
@@ -889,4 +891,159 @@ fn streaming_surfaces_unreadable_http_error_response_body() {
         }
         other => panic!("expected ProviderError::Transport, got {other:?}"),
     }
+}
+
+#[test]
+fn ollama_streaming_live_ndjson_thinking_tool_calls_usage_and_num_predict() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (req_tx, req_rx) = mpsc::channel();
+    let (first_chunk_tx, first_chunk_rx) = mpsc::channel::<()>();
+
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let captured = read_http_request(&mut stream);
+        req_tx.send(captured).unwrap();
+
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        stream.flush().unwrap();
+
+        write_chunk(
+            &mut stream,
+            concat!(
+                "{\"model\":\"qwen3:14b\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"thinking\":\"private thought\"},\"done\":false}\n",
+                "{\"model\":\"qwen3:14b\",\"message\":{\"role\":\"assistant\",\"content\":\"Live \"},\"done\":false}\n"
+            ),
+        );
+
+        first_chunk_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("on_text should receive first Ollama NDJSON chunk before done=true");
+
+        write_chunk(
+            &mut stream,
+            concat!(
+                "{\"model\":\"qwen3:14b\",\"message\":{\"role\":\"assistant\",\"content\":\"Ollama!\"},\"done\":false}\n",
+                "{\"model\":\"qwen3:14b\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_ol1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":{\"path\":\"Cargo.toml\"}}}]},\"done\":false}\n",
+                "{\"model\":\"qwen3:14b\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":91,\"eval_count\":19}\n"
+            ),
+        );
+        finish_chunked(&mut stream);
+    });
+
+    let provider = Ollama::from_env_or_default()
+        .with_model("qwen3:14b+think")
+        .with_api_root(format!("http://{addr}"))
+        .with_api_key("ol-test-key");
+    let req = sample_request();
+
+    let mut chunks = Vec::new();
+    let mut signaled = false;
+    let resp = provider
+        .complete_streaming(&req, &mut |delta| {
+            chunks.push(delta.to_string());
+            if !signaled && delta == "Live " {
+                signaled = true;
+                let _ = first_chunk_tx.send(());
+            }
+        })
+        .expect("Ollama NDJSON streaming should succeed");
+
+    server.join().unwrap();
+
+    let captured = req_rx.recv().unwrap();
+    assert_eq!(captured.request_line, "POST /api/chat HTTP/1.1");
+    assert_eq!(captured.header("authorization"), Some("Bearer ol-test-key"));
+    assert_eq!(captured.body["stream"], json!(true));
+    assert_eq!(captured.body["think"], json!(true));
+    assert_eq!(captured.body["options"]["num_predict"], json!(1024));
+
+    assert_eq!(chunks, vec!["Live ", "Ollama!"]);
+    assert_eq!(resp.text, "Live Ollama!");
+    assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
+    assert_eq!(resp.tool_calls.len(), 1);
+    assert_eq!(resp.tool_calls[0].id, "call_ol1");
+    assert_eq!(resp.tool_calls[0].name, "read_file");
+    assert_eq!(resp.tool_calls[0].arguments, json!({"path": "Cargo.toml"}));
+    assert_eq!(
+        resp.usage,
+        Usage {
+            input: 91,
+            cached: 0,
+            output: 19,
+            thinking: 0,
+        }
+    );
+}
+
+fn spawn_status_with_retry_after_server(
+    status: u16,
+    retry_after: &'static str,
+    body: &'static str,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = read_http_request(&mut stream);
+            let resp = format!(
+                "HTTP/1.1 {status} Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: {retry_after}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+    });
+
+    format!("http://{addr}")
+}
+
+#[test]
+fn http_retry_after_header_captured_by_providers() {
+    let ant_url = spawn_status_with_retry_after_server(
+        429,
+        "19",
+        r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#,
+    );
+    let ant_err = Anthropic::new("sk-ant-test")
+        .with_api_root(ant_url)
+        .complete_streaming(&sample_request(), &mut |_| {})
+        .unwrap_err();
+    assert!(matches!(ant_err, ProviderError::Api { status: 429, .. }));
+    assert_eq!(ant_err.retry_after(), Some(Duration::from_secs(19)));
+
+    let oai_url =
+        spawn_status_with_retry_after_server(529, "27", r#"{"error":{"message":"overloaded"}}"#);
+    let oai_err = OpenAi::new("sk-oai-test")
+        .with_base_url(oai_url)
+        .complete(&sample_request())
+        .unwrap_err();
+    assert!(matches!(oai_err, ProviderError::Api { status: 529, .. }));
+    assert_eq!(oai_err.retry_after(), Some(Duration::from_secs(27)));
+
+    let gem_url = spawn_status_with_retry_after_server(
+        429,
+        "33",
+        r#"{"error":{"code":429,"message":"quota burst"}}"#,
+    );
+    let gem_err = Gemini::new_api_key("gem-test")
+        .with_api_root(gem_url)
+        .complete(&sample_request())
+        .unwrap_err();
+    assert!(matches!(gem_err, ProviderError::Api { status: 429, .. }));
+    assert_eq!(gem_err.retry_after(), Some(Duration::from_secs(33)));
+
+    let ol_url = spawn_status_with_retry_after_server(408, "12", r#"{"error":"timeout"}"#);
+    let ol_err = Ollama::from_env_or_default()
+        .with_api_root(ol_url)
+        .complete_streaming(&sample_request(), &mut |_| {})
+        .unwrap_err();
+    assert!(matches!(ol_err, ProviderError::Api { status: 408, .. }));
+    assert_eq!(ol_err.retry_after(), Some(Duration::from_secs(12)));
 }

@@ -34,11 +34,13 @@ pub use health::{
 };
 pub use registry::{detect_provider_kind, discover_all_models, resolve_provider, ProviderKind};
 
-/// Computes whole-call and read timeouts from an optional string value or defaults (180 s, 150 s).
+/// Computes whole-call and read timeouts from an optional string value or defaults (600 s, 570 s).
+/// Invalid or zero values fall back to the default.
 pub fn model_timeouts_from(val: Option<&str>) -> (std::time::Duration, std::time::Duration) {
     let whole = val
         .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(180);
+        .filter(|&v| v > 0)
+        .unwrap_or(600);
     let read = whole.saturating_sub(30).max(30);
     (
         std::time::Duration::from_secs(whole),
@@ -74,15 +76,19 @@ pub fn model_stream_cap_secs_from(val: Option<&str>) -> u64 {
         .unwrap_or(1800)
 }
 
-/// Streaming whole-call cap in seconds, derived from `BLYTE_MODEL_TIMEOUT_SECS` or default 1800 s, read once.
+/// Streaming whole-call cap in seconds, derived from `BLYTE_MODEL_STREAM_TIMEOUT_SECS` or default 1800 s, read once.
 pub fn model_stream_cap_secs() -> u64 {
     static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        model_stream_cap_secs_from(std::env::var("BLYTE_MODEL_TIMEOUT_SECS").ok().as_deref())
+        model_stream_cap_secs_from(
+            std::env::var("BLYTE_MODEL_STREAM_TIMEOUT_SECS")
+                .ok()
+                .as_deref(),
+        )
     })
 }
 
-/// Timeouts (whole-call, read) derived from `BLYTE_MODEL_TIMEOUT_SECS` or default (180 s, 150 s), read once.
+/// Timeouts (whole-call, read) derived from `BLYTE_MODEL_TIMEOUT_SECS` or default (600 s, 570 s), read once.
 pub fn model_timeouts() -> (std::time::Duration, std::time::Duration) {
     static TIMEOUTS: std::sync::OnceLock<(std::time::Duration, std::time::Duration)> =
         std::sync::OnceLock::new();
@@ -91,7 +97,7 @@ pub fn model_timeouts() -> (std::time::Duration, std::time::Duration) {
     })
 }
 
-/// Whole-call timeout in seconds, derived from `BLYTE_MODEL_TIMEOUT_SECS` or default 180 s.
+/// Whole-call timeout in seconds, derived from `BLYTE_MODEL_TIMEOUT_SECS` or default 600 s.
 pub fn model_timeout_secs() -> u64 {
     model_timeouts().0.as_secs()
 }
@@ -229,6 +235,11 @@ fn format_no_answer(reason: Option<&str>, message: Option<&str>) -> String {
 }
 
 impl ProviderError {
+    /// Whether an HTTP status code indicates a transient provider failure worth retrying.
+    pub fn is_transient_http_status(status: u16) -> bool {
+        matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529)
+    }
+
     /// Whether this error represents a transport timeout.
     pub fn is_timeout(&self) -> bool {
         match self {
@@ -240,6 +251,20 @@ impl ProviderError {
         }
     }
 
+    /// Parses a server-supplied retry delay from this error, when present.
+    ///
+    /// Recognizes `[retry-after: <N>s]` annotations captured from HTTP `Retry-After` headers
+    /// as well as Gemini's `"retryDelay": "<N>s"` JSON error field.
+    pub fn retry_after(&self) -> Option<std::time::Duration> {
+        let ProviderError::Api { body, .. } = self else {
+            return None;
+        };
+        if let Some(d) = parse_retry_after_tag(body) {
+            return Some(d);
+        }
+        parse_retry_delay_json_field(body)
+    }
+
     /// Classifies this error as a non-retryable authentication failure when applicable.
     pub fn classify_auth_error(&self) -> Option<AuthFailureInfo> {
         crate::health::classify_auth_error(self)
@@ -248,6 +273,222 @@ impl ProviderError {
     /// Whether this error represents a non-retryable authentication failure.
     pub fn is_auth_error(&self) -> bool {
         self.classify_auth_error().is_some()
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn parse_http_month(s: &str) -> Option<u32> {
+    if s.len() != 3 {
+        return None;
+    }
+    match s.to_ascii_lowercase().as_str() {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_hms(s: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = s.split(':');
+    let h: u64 = parts.next()?.parse().ok()?;
+    let m: u64 = parts.next()?.parse().ok()?;
+    let sec: u64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || h > 23 || m > 59 || sec > 60 {
+        return None;
+    }
+    Some((h, m, sec.min(59)))
+}
+
+fn parse_http_date_unix_secs(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let (year, month, day, hms) = if let Some((_, rest)) = trimmed.split_once(',') {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if tokens.len() == 5 && tokens[4].eq_ignore_ascii_case("GMT") {
+            let day: u32 = tokens[0].parse().ok()?;
+            let month = parse_http_month(tokens[1])?;
+            let year: i64 = tokens[2].parse().ok()?;
+            (year, month, day, tokens[3])
+        } else if tokens.len() == 3 && tokens[2].eq_ignore_ascii_case("GMT") {
+            let mut date_parts = tokens[0].split('-');
+            let day: u32 = date_parts.next()?.parse().ok()?;
+            let month = parse_http_month(date_parts.next()?)?;
+            let yy: i64 = date_parts.next()?.parse().ok()?;
+            if date_parts.next().is_some() || !(0..=99).contains(&yy) {
+                return None;
+            }
+            let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+            (year, month, day, tokens[1])
+        } else {
+            return None;
+        }
+    } else {
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if tokens.len() != 5 {
+            return None;
+        }
+        let month = parse_http_month(tokens[1])?;
+        let day: u32 = tokens[2].parse().ok()?;
+        let year: i64 = tokens[4].parse().ok()?;
+        (year, month, day, tokens[3])
+    };
+
+    if day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    let (h, m, s) = parse_hms(hms)?;
+    let days = days_from_civil(year, month, day);
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add((h * 3600 + m * 60 + s) as i64)?;
+    u64::try_from(secs).ok()
+}
+
+/// Parses an HTTP `Retry-After` header value (integer/decimal seconds or HTTP-date) relative to `now`.
+pub fn parse_retry_after_header_at(
+    value: &str,
+    now: std::time::SystemTime,
+) -> Option<std::time::Duration> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(std::time::Duration::from_secs(secs));
+    }
+    if !trimmed.starts_with('-') && !trimmed.starts_with('+') {
+        if let Ok(secs) = trimmed.parse::<f64>() {
+            if secs.is_finite() && secs >= 0.0 {
+                return Some(std::time::Duration::from_secs_f64(secs));
+            }
+        }
+    }
+    let target_secs = parse_http_date_unix_secs(trimmed)?;
+    let now_dur = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or(std::time::Duration::ZERO);
+    Some(std::time::Duration::from_secs(target_secs).saturating_sub(now_dur))
+}
+
+/// Parses an HTTP `Retry-After` header value (integer/decimal seconds or HTTP-date) relative to the current system clock.
+pub fn parse_retry_after_header(value: &str) -> Option<std::time::Duration> {
+    parse_retry_after_header_at(value, std::time::SystemTime::now())
+}
+
+pub(crate) fn extract_retry_after(resp: &ureq::Response) -> Option<std::time::Duration> {
+    resp.header("retry-after")
+        .and_then(parse_retry_after_header)
+        .or_else(|| {
+            resp.header("retry-after-ms")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(std::time::Duration::from_millis)
+        })
+}
+
+fn format_retry_after_secs(d: std::time::Duration) -> String {
+    if d.subsec_nanos() == 0 {
+        format!("{}s", d.as_secs())
+    } else {
+        let s = format!("{:.3}", d.as_secs_f64());
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        format!("{trimmed}s")
+    }
+}
+
+pub(crate) fn api_error_with_retry_after(
+    status: u16,
+    body: String,
+    retry_after: Option<std::time::Duration>,
+) -> ProviderError {
+    let body = match retry_after {
+        Some(d) => {
+            let tag = format!("[retry-after: {}]", format_retry_after_secs(d));
+            if body.is_empty() {
+                tag
+            } else {
+                format!("{body} {tag}")
+            }
+        }
+        None => body,
+    };
+    ProviderError::Api { status, body }
+}
+
+pub(crate) fn api_error_from_response(status: u16, resp: ureq::Response) -> ProviderError {
+    let retry_after = extract_retry_after(&resp);
+    let body = resp.into_string().unwrap_or_default();
+    api_error_with_retry_after(status, body, retry_after)
+}
+
+fn parse_retry_after_tag(body: &str) -> Option<std::time::Duration> {
+    let marker = "[retry-after:";
+    let start = body.rfind(marker)? + marker.len();
+    let rest = &body[start..];
+    let end = rest.find(']')?;
+    let val = rest[..end].trim();
+    if let Some(ms_str) = val.strip_suffix("ms") {
+        let ms: u64 = ms_str.trim().parse().ok()?;
+        return Some(std::time::Duration::from_millis(ms));
+    }
+    let secs_str = val.strip_suffix('s').unwrap_or(val).trim();
+    if let Ok(secs) = secs_str.parse::<u64>() {
+        return Some(std::time::Duration::from_secs(secs));
+    }
+    let secs: f64 = secs_str.parse().ok()?;
+    if secs.is_finite() && secs >= 0.0 {
+        Some(std::time::Duration::from_secs_f64(secs))
+    } else {
+        None
+    }
+}
+
+fn parse_retry_delay_json_field(body: &str) -> Option<std::time::Duration> {
+    let key = "\"retryDelay\"";
+    let rest = &body[body.find(key)? + key.len()..];
+    let value = &rest[rest.find('"')? + 1..];
+    let secs: f64 = value[..value.find('s')?].trim().parse().ok()?;
+    if secs.is_finite() && secs >= 0.0 {
+        Some(std::time::Duration::from_secs_f64(secs))
+    } else {
+        None
     }
 }
 
@@ -492,7 +733,15 @@ pub fn pricing(model_id: &str) -> Option<Pricing> {
 /// metadata has not reported an explicit `input_token_limit`.
 ///
 /// Strips any leading provider namespace (e.g. `vertex/`, `anthropic/`, `openrouter/anthropic/`)
-/// before matching model families.
+/// before matching model families:
+/// - Gemini (`gemini*`): `1_048_576`
+/// - Claude 4 Sonnet / Claude 4.5 & 4.6 Opus/Sonnet: `1_000_000`; other Claude: `200_000`
+/// - OpenAI GPT-5 / GPT-4.1: `1_047_576`; o1 / o3 / o4: `200_000`
+/// - Llama 4 (`llama-4*` / `llama4*`): `1_048_576`
+/// - Qwen3 (`qwen3*`) and Kimi (`kimi*`): `262_144`
+/// - Grok 4 (`grok-4*`): `256_000`; other Grok (`grok*`): `131_072`
+/// - DeepSeek (`deepseek*`): `131_072`
+/// - Other models (e.g. `gpt-4o`, `qwen2.5*`): `128_000`
 pub fn default_context_window_for_model(model: &str) -> u64 {
     let trimmed = model.trim();
     let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
@@ -500,11 +749,32 @@ pub fn default_context_window_for_model(model: &str) -> u64 {
     if lower.starts_with("gemini") {
         1_048_576
     } else if lower.starts_with("claude") {
-        200_000
+        if lower.starts_with("claude-sonnet-4")
+            || lower.starts_with("claude-opus-4-5")
+            || lower.starts_with("claude-opus-4.5")
+            || lower.starts_with("claude-opus-4-6")
+            || lower.starts_with("claude-opus-4.6")
+            || lower.starts_with("claude-4-5")
+            || lower.starts_with("claude-4.5")
+            || lower.starts_with("claude-4-6")
+            || lower.starts_with("claude-4.6")
+        {
+            1_000_000
+        } else {
+            200_000
+        }
     } else if lower.starts_with("gpt-5") || lower.starts_with("gpt-4.1") {
         1_047_576
     } else if lower.starts_with("o1") || lower.starts_with("o3") || lower.starts_with("o4") {
         200_000
+    } else if lower.starts_with("llama-4") || lower.starts_with("llama4") {
+        1_048_576
+    } else if lower.starts_with("qwen3") || lower.starts_with("kimi") {
+        262_144
+    } else if lower.starts_with("grok-4") {
+        256_000
+    } else if lower.starts_with("grok") || lower.starts_with("deepseek") {
+        131_072
     } else {
         128_000
     }
@@ -618,10 +888,34 @@ mod tests {
         );
         assert_eq!(
             default_context_window_for_model("anthropic/claude-sonnet-4-6"),
-            200_000
+            1_000_000
         );
         assert_eq!(
             default_context_window_for_model("openrouter/anthropic/claude-opus-4-6"),
+            1_000_000
+        );
+        assert_eq!(
+            default_context_window_for_model("anthropic/claude-sonnet-4-5"),
+            1_000_000
+        );
+        assert_eq!(
+            default_context_window_for_model("anthropic/claude-sonnet-4-20250514"),
+            1_000_000
+        );
+        assert_eq!(
+            default_context_window_for_model("anthropic/claude-opus-4-5"),
+            1_000_000
+        );
+        assert_eq!(
+            default_context_window_for_model("anthropic/claude-haiku-4-5"),
+            200_000
+        );
+        assert_eq!(
+            default_context_window_for_model("anthropic/claude-3-7-sonnet-latest"),
+            200_000
+        );
+        assert_eq!(
+            default_context_window_for_model("anthropic/claude-3-5-sonnet-latest"),
             200_000
         );
         assert_eq!(
@@ -633,6 +927,140 @@ mod tests {
         assert_eq!(
             default_context_window_for_model("ollama/qwen2.5-coder:32b"),
             128_000
+        );
+        assert_eq!(
+            default_context_window_for_model("ollama/qwen3-coder:30b"),
+            262_144
+        );
+        assert_eq!(
+            default_context_window_for_model("openrouter/deepseek/deepseek-r1"),
+            131_072
+        );
+        assert_eq!(
+            default_context_window_for_model("openrouter/x-ai/grok-4"),
+            256_000
+        );
+        assert_eq!(
+            default_context_window_for_model("openrouter/x-ai/grok-3"),
+            131_072
+        );
+        assert_eq!(
+            default_context_window_for_model("openrouter/moonshotai/kimi-k2.5"),
+            262_144
+        );
+        assert_eq!(
+            default_context_window_for_model("openrouter/meta-llama/llama-4-maverick"),
+            1_048_576
+        );
+    }
+
+    #[test]
+    fn test_is_transient_http_status() {
+        for status in [408, 429, 500, 502, 503, 504, 529] {
+            assert!(
+                ProviderError::is_transient_http_status(status),
+                "expected status {status} to be transient"
+            );
+        }
+        for status in [200, 400, 401, 403, 404, 413, 422, 501] {
+            assert!(
+                !ProviderError::is_transient_http_status(status),
+                "expected status {status} not to be transient"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_retry_after_header_seconds_and_http_dates() {
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_760_000_000);
+
+        assert_eq!(
+            parse_retry_after_header_at("30", now),
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert_eq!(
+            parse_retry_after_header_at(" 120 ", now),
+            Some(std::time::Duration::from_secs(120))
+        );
+        assert_eq!(
+            parse_retry_after_header_at("0", now),
+            Some(std::time::Duration::ZERO)
+        );
+        assert_eq!(
+            parse_retry_after_header_at("1.5", now),
+            Some(std::time::Duration::from_millis(1500))
+        );
+
+        let imf_target = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_796_083_200);
+        let imf_now = imf_target - std::time::Duration::from_secs(45);
+        assert_eq!(
+            parse_retry_after_header_at("Tue, 01 Dec 2026 00:00:00 GMT", imf_now),
+            Some(std::time::Duration::from_secs(45))
+        );
+        assert_eq!(
+            parse_retry_after_header_at(
+                "Tue, 01 Dec 2026 00:00:00 GMT",
+                imf_target + std::time::Duration::from_secs(10)
+            ),
+            Some(std::time::Duration::ZERO)
+        );
+        assert_eq!(
+            parse_retry_after_header_at("Tuesday, 01-Dec-26 00:00:00 GMT", imf_now),
+            Some(std::time::Duration::from_secs(45))
+        );
+        assert_eq!(
+            parse_retry_after_header_at("Tue Dec  1 00:00:00 2026", imf_now),
+            Some(std::time::Duration::from_secs(45))
+        );
+
+        assert_eq!(parse_retry_after_header_at("", now), None);
+        assert_eq!(parse_retry_after_header_at("-5", now), None);
+        assert_eq!(parse_retry_after_header_at("not-a-date", now), None);
+        assert_eq!(
+            parse_retry_after_header_at("Tue, 32 Dec 2026 00:00:00 GMT", imf_now),
+            None
+        );
+    }
+
+    #[test]
+    fn test_provider_error_retry_after_extraction() {
+        let with_header = api_error_with_retry_after(
+            429,
+            "rate limited".into(),
+            Some(std::time::Duration::from_secs(17)),
+        );
+        assert_eq!(
+            with_header.retry_after(),
+            Some(std::time::Duration::from_secs(17))
+        );
+
+        let with_fractional = api_error_with_retry_after(
+            429,
+            String::new(),
+            Some(std::time::Duration::from_millis(1500)),
+        );
+        assert_eq!(
+            with_fractional.retry_after(),
+            Some(std::time::Duration::from_millis(1500))
+        );
+
+        let gemini_json = ProviderError::Api {
+            status: 429,
+            body: r#"{"error":{"details":[{"retryDelay":"37s"}]}}"#.into(),
+        };
+        assert_eq!(
+            gemini_json.retry_after(),
+            Some(std::time::Duration::from_secs(37))
+        );
+
+        let plain = ProviderError::Api {
+            status: 503,
+            body: "service unavailable".into(),
+        };
+        assert_eq!(plain.retry_after(), None);
+        assert_eq!(
+            ProviderError::Transport("timeout".into()).retry_after(),
+            None
         );
     }
 }

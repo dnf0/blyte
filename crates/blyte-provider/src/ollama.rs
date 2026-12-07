@@ -11,6 +11,10 @@
 //! - Model discovery is performed via `GET /api/tags` parsing the `models` array and details.
 //! - Thinking is off unless the model name ends in `+think`.
 
+use std::io::BufRead;
+use std::ops::ControlFlow;
+use std::time::{Duration, Instant};
+
 use serde_json::{json, Value};
 
 use crate::{
@@ -269,7 +273,12 @@ impl Ollama {
             "messages": messages,
         });
 
-        // Tools schema is attached under "tools" using standard OpenAI-compatible function descriptors.
+        if let Some(max_tokens) = req.max_output_tokens {
+            body["options"] = json!({
+                "num_predict": max_tokens,
+            });
+        }
+
         if !req.tools.is_empty() {
             let tools_json: Vec<Value> = req
                 .tools
@@ -289,6 +298,21 @@ impl Ollama {
         }
 
         body
+    }
+
+    /// Serializes a normalised [`Request`] into Ollama's streaming `POST /chat` JSON body.
+    pub fn streaming_body(&self, req: &Request) -> Value {
+        let mut body = self.body(req);
+        body["stream"] = json!(true);
+        body
+    }
+
+    /// Parses an Ollama NDJSON stream from a buffered reader, invoking `on_text` on each content delta.
+    pub fn parse_ndjson_reader<R: BufRead>(
+        reader: R,
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<Response, ProviderError> {
+        parse_ollama_ndjson_reader(reader, on_text, None, None, Instant::now(), Duration::ZERO)
     }
 
     /// Parses an Ollama `POST /chat` response JSON payload into a normalised [`Response`].
@@ -435,6 +459,223 @@ impl Ollama {
     }
 }
 
+fn extract_ollama_error(v: &Value) -> Option<String> {
+    let err = v.get("error")?;
+    if err.is_null() {
+        return None;
+    }
+    Some(if let Some(s) = err.as_str() {
+        s.to_string()
+    } else if let Some(s) = err.get("message").and_then(|m| m.as_str()) {
+        s.to_string()
+    } else {
+        err.to_string()
+    })
+}
+
+fn parse_ollama_tool_calls(
+    message: &serde_json::Map<String, Value>,
+    tool_calls: &mut Vec<ToolCall>,
+) {
+    if let Some(calls) = message.get("tool_calls").and_then(|c| c.as_array()) {
+        for call in calls {
+            let function = call.get("function");
+            let name = function
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+                .unwrap_or_default()
+                .to_string();
+
+            let arguments = match function.and_then(|f| f.get("arguments")) {
+                Some(Value::Object(map)) => Value::Object(map.clone()),
+                Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
+                _ => json!({}),
+            };
+
+            let id = call
+                .get("id")
+                .and_then(|id_val| id_val.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("call_{}", tool_calls.len()));
+
+            tool_calls.push(ToolCall {
+                id,
+                name,
+                arguments,
+                signature: None,
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+struct OllamaStreamState {
+    text: String,
+    thinking: String,
+    tool_calls: Vec<ToolCall>,
+    usage: Usage,
+    finish_reason: Option<String>,
+    saw_done: bool,
+}
+
+impl OllamaStreamState {
+    fn handle_chunk(
+        &mut self,
+        line: &str,
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<ControlFlow<()>, ProviderError> {
+        let v: Value = serde_json::from_str(line).map_err(|e| {
+            ProviderError::Parse(format!("failed to parse Ollama NDJSON chunk: {e}"))
+        })?;
+
+        if let Some(msg) = extract_ollama_error(&v) {
+            return Err(ProviderError::Parse(msg));
+        }
+
+        if let Some(message) = v.get("message").and_then(Value::as_object) {
+            if let Some(thinking) = message
+                .get("thinking")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                self.thinking.push_str(thinking);
+            }
+            if let Some(content) = message
+                .get("content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                self.text.push_str(content);
+                on_text(content);
+            }
+            parse_ollama_tool_calls(message, &mut self.tool_calls);
+        }
+
+        if let Some(n) = v.get("prompt_eval_count").and_then(Value::as_u64) {
+            self.usage.input = n;
+        }
+        if let Some(n) = v.get("eval_count").and_then(Value::as_u64) {
+            self.usage.output = n;
+        }
+        if let Some(reason) = v
+            .get("done_reason")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.finish_reason = Some(reason.to_string());
+        }
+
+        if v.get("done").and_then(Value::as_bool) == Some(true) {
+            self.saw_done = true;
+            return Ok(ControlFlow::Break(()));
+        }
+
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn finish(self) -> Result<Response, ProviderError> {
+        if !self.saw_done {
+            return Err(ProviderError::Parse(
+                "incomplete Ollama NDJSON stream: missing done=true".to_string(),
+            ));
+        }
+        Ok(Response {
+            text: self.text,
+            tool_calls: self.tool_calls,
+            usage: self.usage,
+            finish_reason: self.finish_reason,
+        })
+    }
+}
+
+fn error_body_read_error(
+    status: u16,
+    e: std::io::Error,
+    req_timeout: Option<Duration>,
+    started: Instant,
+) -> ProviderError {
+    let msg = e.to_string();
+    let is_timeout = matches!(
+        e.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) || msg.to_ascii_lowercase().contains("timed out")
+        || req_timeout.is_some_and(|t| started.elapsed() >= t);
+    let err = if is_timeout {
+        ProviderError::Transport(format!(
+            "timed out reading HTTP {status} error response body: {msg}"
+        ))
+    } else {
+        ProviderError::Transport(format!(
+            "failed to read HTTP {status} error response body: {msg}"
+        ))
+    };
+    crate::with_request_timeout_message(err, req_timeout, started)
+}
+
+fn stream_io_error(
+    e: std::io::Error,
+    req_timeout: Option<Duration>,
+    started: Instant,
+) -> ProviderError {
+    let msg = e.to_string();
+    let is_timeout = matches!(
+        e.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) || msg.to_ascii_lowercase().contains("timed out")
+        || req_timeout.is_some_and(|t| started.elapsed() >= t);
+    let err = if is_timeout {
+        ProviderError::Transport(format!("timed out: {msg}"))
+    } else {
+        ProviderError::Transport(format!("stream read error: {msg}"))
+    };
+    crate::with_request_timeout_message(err, req_timeout, started)
+}
+
+fn parse_ollama_ndjson_reader<R: BufRead>(
+    mut reader: R,
+    on_text: &mut dyn FnMut(&str),
+    deadline: Option<Instant>,
+    req_timeout: Option<Duration>,
+    started: Instant,
+    cap: Duration,
+) -> Result<Response, ProviderError> {
+    let mut state = OllamaStreamState::default();
+    let mut line = String::new();
+
+    loop {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(crate::with_request_timeout_message(
+                ProviderError::Transport(format!("timed out: stream exceeded {cap:?}")),
+                req_timeout,
+                started,
+            ));
+        }
+
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| stream_io_error(e, req_timeout, started))?;
+        if n == 0 {
+            break;
+        }
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if matches!(
+            state.handle_chunk(trimmed, on_text)?,
+            ControlFlow::Break(())
+        ) {
+            break;
+        }
+    }
+
+    state.finish()
+}
+
 impl Provider for Ollama {
     /// Executes a synchronous completion request to Ollama's `POST /chat` endpoint.
     ///
@@ -442,7 +683,7 @@ impl Provider for Ollama {
     fn complete(&self, req: &Request) -> Result<Response, ProviderError> {
         let url = format!("{}/chat", self.api_root);
         let agent = crate::http_client();
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let mut req_builder = crate::apply_request_timeout(
             agent.post(&url).set("content-type", "application/json"),
             req.timeout,
@@ -461,10 +702,65 @@ impl Provider for Ollama {
                     .map_err(|e| crate::body_read_error(e, req.timeout, started))?;
                 Self::parse(&v)
             }
-            Err(ureq::Error::Status(status, r)) => Err(ProviderError::Api {
-                status,
-                body: r.into_string().unwrap_or_default(),
-            }),
+            Err(ureq::Error::Status(status, r)) => Err(crate::api_error_from_response(status, r)),
+            Err(e) => Err(crate::with_request_timeout_message(
+                ProviderError::Transport(e.to_string()),
+                req.timeout,
+                started,
+            )),
+        }
+    }
+
+    /// Executes a live NDJSON streaming completion request to Ollama's `POST /chat` endpoint.
+    fn complete_streaming(
+        &self,
+        req: &Request,
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<Response, ProviderError> {
+        let url = format!("{}/chat", self.api_root);
+        let agent = crate::streaming_http_client();
+        let started = Instant::now();
+        let stream_cap = Duration::from_secs(crate::model_stream_cap_secs());
+        let cap = req.timeout.map_or(stream_cap, |t| stream_cap.min(t));
+        let deadline = started.checked_add(cap);
+
+        let mut req_builder = agent
+            .post(&url)
+            .set("content-type", "application/json")
+            .set("accept", "application/x-ndjson");
+        if req.timeout.is_some() {
+            req_builder = req_builder.timeout(cap);
+        }
+        if let Some(ref key) = self.api_key {
+            req_builder = req_builder.set("Authorization", &format!("Bearer {key}"));
+        }
+
+        let resp = req_builder.send_json(self.streaming_body(req));
+
+        match resp {
+            Ok(r) => {
+                let content_type = r.content_type().to_ascii_lowercase();
+                if content_type == "application/json" || content_type.ends_with("+json") {
+                    let v: Value = r
+                        .into_json()
+                        .map_err(|e| crate::body_read_error(e, req.timeout, started))?;
+                    let parsed = Self::parse(&v)?;
+                    if !parsed.text.is_empty() {
+                        on_text(&parsed.text);
+                    }
+                    Ok(parsed)
+                } else {
+                    let reader = std::io::BufReader::new(r.into_reader());
+                    parse_ollama_ndjson_reader(reader, on_text, deadline, req.timeout, started, cap)
+                }
+            }
+            Err(ureq::Error::Status(status, r)) => {
+                let retry_after = crate::extract_retry_after(&r);
+                let body = r
+                    .into_string()
+                    .map_err(|e| error_body_read_error(status, e, req.timeout, started))?;
+                Err(crate::api_error_with_retry_after(status, body, retry_after))
+            }
             Err(e) => Err(crate::with_request_timeout_message(
                 ProviderError::Transport(e.to_string()),
                 req.timeout,
@@ -506,10 +802,7 @@ impl Provider for Ollama {
                     .map_err(|e| ProviderError::Parse(e.to_string()))?;
                 Self::parse_models_list(&v)
             }
-            Err(ureq::Error::Status(status, r)) => Err(ProviderError::Api {
-                status,
-                body: r.into_string().unwrap_or_default(),
-            }),
+            Err(ureq::Error::Status(status, r)) => Err(crate::api_error_from_response(status, r)),
             Err(e) => Err(ProviderError::Transport(e.to_string())),
         }
     }
