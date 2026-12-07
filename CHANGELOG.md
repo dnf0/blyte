@@ -1,3 +1,9 @@
+## v0.123.0 (2026-12-07)
+
+### Feat
+
+- **blyte**: unhobble agent/provider/mcp/web caps, combine stacked bases, and add away-only notifications (#657)
+
 ## v0.122.0 (2026-12-07)
 
 ### Feat
