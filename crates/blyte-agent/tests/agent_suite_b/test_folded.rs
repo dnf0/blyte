@@ -204,6 +204,10 @@ fn resolve_fold_budget_clamps_default_to_three_quarters_context_window() {
         resolve_fold_budget(Some(12_000), DEFAULT_FOLD_BUDGET, Some(1_048_576)),
         12_000
     );
+    assert_eq!(
+        resolve_fold_budget(None, DEFAULT_FOLD_BUDGET, Some(u64::MAX)),
+        DEFAULT_FOLD_BUDGET
+    );
 }
 
 #[test]
