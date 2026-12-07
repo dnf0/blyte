@@ -373,6 +373,7 @@ fn session_info_shape() {
         "last_seq",
         "state",
         "streaming_draft",
+        "streaming_shell",
         "version",
         "boot_id",
         "stale",
@@ -384,6 +385,10 @@ fn session_info_shape() {
     assert_eq!(keys, expected);
     assert_eq!(
         obj.get("streaming_draft").unwrap(),
+        &serde_json::Value::Null
+    );
+    assert_eq!(
+        obj.get("streaming_shell").unwrap(),
         &serde_json::Value::Null
     );
     let ctx = obj.get("context").unwrap().as_object().unwrap();
@@ -5629,6 +5634,309 @@ fn session_stream_auth_rejects_missing_or_invalid_token_and_does_not_block_shutd
         "open SSE connection delayed shutdown: {:?}",
         stop_started.elapsed()
     );
+}
+
+#[test]
+fn session_stream_sse_streams_redacted_shell_chunks_snapshot_and_cancel() {
+    let _reg_dir = test_registry_dir();
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("sse-shell-live-repo");
+    init_git_repo(&repo);
+
+    let env_secret = "env-live-shell-secret-88776655";
+    let gh_prefix = "ghp_1234567890abcdef";
+    let gh_suffix = "1234567890abcdef1234";
+    let gh_token = format!("{gh_prefix}{gh_suffix}");
+    std::fs::write(repo.join(".env"), format!("LIVE_API_KEY={env_secret}\n")).unwrap();
+
+    let running = start_stoppable_surface_with_args(
+        &repo,
+        SurfaceArgs {
+            no_open: true,
+            ..SurfaceArgs::default()
+        },
+        None,
+    );
+
+    let (mut sse1, headers1) = open_sse_stream(
+        running.port,
+        &format!(
+            "GET /api/session/stream?token={} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            running.token, running.port
+        ),
+    );
+    assert!(
+        headers1.starts_with("HTTP/1.1 200"),
+        "expected 200 SSE headers, got: {headers1}"
+    );
+
+    let ready_file = repo.join(".shell-mid-ready");
+    let release_file = repo.join(".shell-mid-release");
+    let script_path = repo.join("stream_test.py");
+    let py_script = [
+        "import pathlib, sys, time".to_string(),
+        format!("sys.stdout.write(\"chunk1 tok={gh_prefix}\")"),
+        "sys.stdout.flush()".to_string(),
+        "time.sleep(0.08)".to_string(),
+        format!("sys.stdout.write(\"{gh_suffix}\\nchunk2 env={env_secret}\\n\")"),
+        "sys.stdout.flush()".to_string(),
+        format!(
+            "pathlib.Path({:?}).write_text(\"ok\")",
+            ready_file.to_string_lossy()
+        ),
+        "deadline = time.time() + 10".to_string(),
+        format!(
+            "while not pathlib.Path({:?}).exists() and time.time() < deadline:",
+            release_file.to_string_lossy()
+        ),
+        "    time.sleep(0.02)".to_string(),
+        "sys.stdout.write(\"chunk3 done\\n\")".to_string(),
+        "sys.stdout.flush()".to_string(),
+    ]
+    .join("\n");
+    std::fs::write(&script_path, py_script).unwrap();
+    let script = format!("python3 -u stream_test.py {env_secret} {gh_token}");
+
+    let port = running.port;
+    let token = running.token.clone();
+    let shell_body = serde_json::json!({
+        "command": script,
+        "quiet": true,
+    })
+    .to_string();
+    let shell_handle = std::thread::spawn(move || {
+        send_http(
+            port,
+            &format!(
+                "POST /api/shell HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n{TOKEN_HEADER}: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{shell_body}",
+                shell_body.len()
+            ),
+        )
+    });
+
+    let (start_ev, start_data) = read_sse_event(&mut sse1);
+    assert_eq!(start_ev, "shell_start");
+    let shell_id = start_data["id"].as_u64().expect("numeric shell id");
+    assert_eq!(start_data["quiet"], true);
+    assert!(
+        !start_data["command"].as_str().unwrap().contains(env_secret),
+        "shell_start command must redact secrets: {start_data}"
+    );
+    assert!(
+        !start_data["command"].as_str().unwrap().contains(&gh_token),
+        "shell_start command must redact token: {start_data}"
+    );
+
+    let mut streamed = String::new();
+    for _ in 0..16 {
+        let (ev_name, ev_data) = read_sse_event(&mut sse1);
+        assert_eq!(
+            ev_name, "shell_delta",
+            "expected shell_delta mid-flight, got {ev_name}: {ev_data}"
+        );
+        assert_eq!(ev_data["id"], shell_id);
+        let chunk = ev_data["chunk"].as_str().unwrap();
+        assert!(
+            !chunk.contains(gh_prefix),
+            "partial github token leaked in shell_delta: {chunk}"
+        );
+        assert!(
+            !chunk.contains(env_secret),
+            ".env secret leaked in shell_delta: {chunk}"
+        );
+        streamed.push_str(chunk);
+        if streamed.contains("chunk2 env=") && streamed.contains("[redacted") {
+            break;
+        }
+    }
+    assert!(
+        streamed.contains("chunk1 tok=[redacted github token]"),
+        "expected redacted chunk1 before completion, got: {streamed:?}"
+    );
+    assert!(
+        streamed.contains("chunk2 env=[redacted LIVE_API_KEY]"),
+        "expected redacted chunk2 before completion, got: {streamed:?}"
+    );
+
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    while !ready_file.exists() && Instant::now() < ready_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        ready_file.exists(),
+        "shell command did not reach mid-flight marker"
+    );
+
+    let session_mid = http_json_body(&send_http(
+        running.port,
+        &format!(
+            "GET /api/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}: {}\r\nConnection: close\r\n\r\n",
+            running.port, TOKEN_HEADER, running.token
+        ),
+    ));
+    assert_eq!(session_mid["streaming_shell"]["id"], shell_id);
+    assert_eq!(session_mid["streaming_shell"]["quiet"], true);
+    let snap_out = session_mid["streaming_shell"]["output"].as_str().unwrap();
+    assert!(
+        snap_out.contains("chunk1 tok=[redacted github token]"),
+        "snap_out={snap_out}"
+    );
+    assert!(
+        snap_out.contains("chunk2 env=[redacted LIVE_API_KEY]"),
+        "snap_out={snap_out}"
+    );
+    assert!(!snap_out.contains(env_secret));
+    assert!(!snap_out.contains(gh_prefix));
+
+    let (mut sse2, headers2) = open_sse_stream(
+        running.port,
+        &format!(
+            "GET /api/session/stream?token={} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            running.token, running.port
+        ),
+    );
+    assert!(headers2.starts_with("HTTP/1.1 200"));
+    let (snap_start, snap_start_data) = read_sse_event(&mut sse2);
+    assert_eq!(snap_start, "shell_start");
+    assert_eq!(snap_start_data["id"], shell_id);
+    assert_eq!(snap_start_data["quiet"], true);
+    let (snap_delta, snap_delta_data) = read_sse_event(&mut sse2);
+    assert_eq!(snap_delta, "shell_delta");
+    assert_eq!(snap_delta_data["id"], shell_id);
+    assert!(snap_delta_data["chunk"]
+        .as_str()
+        .unwrap()
+        .contains("chunk2 env=[redacted LIVE_API_KEY]"));
+
+    std::fs::write(&release_file, "go").unwrap();
+
+    let mut after_release = String::new();
+    let mut end_code = None;
+    for _ in 0..16 {
+        let (ev_name, ev_data) = read_sse_event(&mut sse1);
+        match ev_name.as_str() {
+            "shell_delta" => {
+                after_release.push_str(ev_data["chunk"].as_str().unwrap());
+            }
+            "shell_end" => {
+                assert_eq!(ev_data["id"], shell_id);
+                end_code = ev_data["exit_code"].as_i64();
+                break;
+            }
+            other => panic!("unexpected SSE event: {other} {ev_data}"),
+        }
+    }
+    assert!(
+        after_release.contains("chunk3 done"),
+        "expected final chunk3 shell_delta, got: {after_release:?}"
+    );
+    assert_eq!(end_code, Some(0));
+
+    let mut sse2_ended = false;
+    for _ in 0..8 {
+        let (ev_name, ev_data) = read_sse_event(&mut sse2);
+        if ev_name == "shell_end" {
+            assert_eq!(ev_data["id"], shell_id);
+            assert_eq!(ev_data["exit_code"], 0);
+            sse2_ended = true;
+            break;
+        }
+    }
+    assert!(sse2_ended, "late-joining SSE client must receive shell_end");
+
+    let shell_resp = shell_handle.join().unwrap();
+    assert!(
+        shell_resp.starts_with("HTTP/1.1 200"),
+        "POST /api/shell failed: {shell_resp}"
+    );
+
+    let session_done = http_json_body(&send_http(
+        running.port,
+        &format!(
+            "GET /api/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}: {}\r\nConnection: close\r\n\r\n",
+            running.port, TOKEN_HEADER, running.token
+        ),
+    ));
+    assert!(
+        session_done["streaming_shell"].is_null(),
+        "streaming_shell must clear on completion: {session_done}"
+    );
+
+    let events = http_json_body(&send_http(
+        running.port,
+        &format!(
+            "GET /api/session/events?after=0&wait_ms=0 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}: {}\r\nConnection: close\r\n\r\n",
+            running.port, TOKEN_HEADER, running.token
+        ),
+    ));
+    let shell_entries: Vec<_> = events["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "shell_command")
+        .collect();
+    assert_eq!(shell_entries.len(), 1);
+    assert_eq!(shell_entries[0]["exit_code"], 0);
+    let persisted_out = shell_entries[0]["output"].as_str().unwrap();
+    assert!(persisted_out.contains("chunk3 done"));
+    assert!(!persisted_out.contains(env_secret));
+    assert!(!persisted_out.contains(gh_prefix));
+
+    let cancel_body = serde_json::json!({
+        "command": "sleep 30",
+        "quiet": true,
+    })
+    .to_string();
+    let port2 = running.port;
+    let token2 = running.token.clone();
+    let cancel_shell_handle = std::thread::spawn(move || {
+        send_http(
+            port2,
+            &format!(
+                "POST /api/shell HTTP/1.1\r\nHost: 127.0.0.1:{port2}\r\nOrigin: http://127.0.0.1:{port2}\r\n{TOKEN_HEADER}: {token2}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cancel_body}",
+                cancel_body.len()
+            ),
+        )
+    });
+
+    let (cancel_start, cancel_start_data) = read_sse_event(&mut sse1);
+    assert_eq!(cancel_start, "shell_start");
+    let cancel_shell_id = cancel_start_data["id"].as_u64().unwrap();
+
+    let cancel_resp = send_http(
+        running.port,
+        &format!(
+            "POST /api/session/cancel HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\n{}: {}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            running.port, running.port, TOKEN_HEADER, running.token
+        ),
+    );
+    assert!(
+        cancel_resp.starts_with("HTTP/1.1 200"),
+        "POST /api/session/cancel failed: {cancel_resp}"
+    );
+    let cancel_json = http_json_body(&cancel_resp);
+    assert_eq!(cancel_json["cancelled"], true);
+    assert_eq!(cancel_json["kind"], "shell");
+
+    let (cancel_end, cancel_end_data) = read_sse_event(&mut sse1);
+    assert_eq!(cancel_end, "shell_end");
+    assert_eq!(cancel_end_data["id"], cancel_shell_id);
+    assert_eq!(cancel_end_data["exit_code"], 130);
+
+    let cancelled_shell_resp = cancel_shell_handle.join().unwrap();
+    assert!(cancelled_shell_resp.starts_with("HTTP/1.1 200"));
+
+    let session_after_cancel = http_json_body(&send_http(
+        running.port,
+        &format!(
+            "GET /api/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}: {}\r\nConnection: close\r\n\r\n",
+            running.port, TOKEN_HEADER, running.token
+        ),
+    ));
+    assert!(session_after_cancel["streaming_shell"].is_null());
+
+    running.stop.store(true, Ordering::Relaxed);
+    assert_eq!(running.handle.join().unwrap(), 0);
 }
 
 #[test]

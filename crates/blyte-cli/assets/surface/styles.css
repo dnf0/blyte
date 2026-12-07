@@ -2391,6 +2391,16 @@
       border-left-color: var(--amber);
     }
 
+    .entry-shell.shell-streaming {
+      border-style: dashed;
+      border-left-style: solid;
+      border-left-color: var(--amber);
+    }
+
+    .shell-output-live {
+      margin: 0;
+    }
+
     .shell-header {
       display: flex;
       align-items: center;

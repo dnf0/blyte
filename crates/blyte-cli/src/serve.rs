@@ -19,7 +19,7 @@ use crate::repl::ReplConfig;
 use crate::requests::{Publisher, RealPublisher, RequestActionError, RequestsState};
 use crate::session::{
     AgentRunner, AnswerError, ApprovalAnswer, Attachment, EntryBody, PeerDelivery, PromptRunner,
-    Session, StreamEvent, StreamSubscription, StreamingDraft,
+    Session, StreamEvent, StreamSnapshot, StreamSubscription,
 };
 use crate::surface_dir::SurfaceRecord;
 
@@ -1342,6 +1342,10 @@ fn session_response(surface: &Surface) -> Response {
         }),
         Err(err) => return json_error(500, err),
     };
+    let streaming_shell = match surface.session.streaming_shell() {
+        Ok(shell) => shell,
+        Err(err) => return json_error(500, err),
+    };
     let web_enabled = match surface.session.web_enabled() {
         Ok(v) => v,
         Err(err) => return json_error(500, err),
@@ -1368,6 +1372,7 @@ fn session_response(surface: &Surface) -> Response {
             "yolo": surface.session.is_yolo(),
             "context": context_json(surface),
             "streaming_draft": streaming_draft,
+            "streaming_shell": streaming_shell,
         }),
     )
 }
@@ -1405,12 +1410,34 @@ fn format_stream_event(event: &StreamEvent) -> Result<String, String> {
         StreamEvent::TurnEnd { turn_id } => {
             format_sse_frame("turn_end", &serde_json::json!({ "turn_id": turn_id }))
         }
+        StreamEvent::ShellStart { id, command, quiet } => format_sse_frame(
+            "shell_start",
+            &serde_json::json!({
+                "id": id,
+                "command": command,
+                "quiet": quiet,
+            }),
+        ),
+        StreamEvent::ShellDelta { id, chunk } => format_sse_frame(
+            "shell_delta",
+            &serde_json::json!({
+                "id": id,
+                "chunk": chunk,
+            }),
+        ),
+        StreamEvent::ShellEnd { id, exit_code } => format_sse_frame(
+            "shell_end",
+            &serde_json::json!({
+                "id": id,
+                "exit_code": exit_code,
+            }),
+        ),
     }
 }
 
-fn format_snapshot_frames(snapshot: Option<&StreamingDraft>) -> Result<String, String> {
+fn format_snapshot_frames(snapshot: &StreamSnapshot) -> Result<String, String> {
     let mut out = String::new();
-    if let Some(draft) = snapshot {
+    if let Some(draft) = snapshot.draft.as_ref() {
         out.push_str(&format_sse_frame(
             "turn_start",
             &serde_json::json!({ "turn_id": draft.turn_id }),
@@ -1422,6 +1449,25 @@ fn format_snapshot_frames(snapshot: Option<&StreamingDraft>) -> Result<String, S
                     "turn_id": draft.turn_id,
                     "delta": draft.text,
                     "text": draft.text,
+                }),
+            )?);
+        }
+    }
+    if let Some(shell) = snapshot.shell.as_ref() {
+        out.push_str(&format_sse_frame(
+            "shell_start",
+            &serde_json::json!({
+                "id": shell.id,
+                "command": shell.command,
+                "quiet": shell.quiet,
+            }),
+        )?);
+        if !shell.output.is_empty() {
+            out.push_str(&format_sse_frame(
+                "shell_delta",
+                &serde_json::json!({
+                    "id": shell.id,
+                    "chunk": shell.output,
                 }),
             )?);
         }
@@ -1473,7 +1519,12 @@ fn handle_session_stream_buffered(surface: &Surface) -> Response {
         Ok(v) => v,
         Err(err) => return json_error(500, err),
     };
-    let body = match format_snapshot_frames(draft.as_ref()) {
+    let shell = match surface.session.streaming_shell() {
+        Ok(v) => v,
+        Err(err) => return json_error(500, err),
+    };
+    let snapshot = StreamSnapshot { draft, shell };
+    let body = match format_snapshot_frames(&snapshot) {
         Ok(v) => v,
         Err(err) => return json_error(500, err),
     };
@@ -1485,11 +1536,11 @@ fn handle_session_stream_buffered(surface: &Surface) -> Response {
 }
 
 fn handle_session_stream_sse(surface: &Surface) -> HandledResponse {
-    let (snapshot, sub) = match surface.session.subscribe_stream() {
+    let (snapshot, sub) = match surface.session.subscribe_stream_snapshot() {
         Ok(v) => v,
         Err(err) => return HandledResponse::Buffered(json_error(500, err)),
     };
-    let initial = match format_snapshot_frames(snapshot.as_ref()) {
+    let initial = match format_snapshot_frames(&snapshot) {
         Ok(v) => v,
         Err(err) => return HandledResponse::Buffered(json_error(500, err)),
     };

@@ -15,8 +15,8 @@ use blyte_cli::repl::ReplConfig;
 use blyte_cli::requests::{
     format_combined_message, list_requests, load_attempt_record, load_published_record,
     maybe_combine, open_request_pull_request, push_request, request_readiness,
-    write_attempt_record, write_published_record, AttemptRecord, AttemptResult, Publisher,
-    Readiness, RealPublisher, RequestActionError, RequestsState,
+    write_attempt_record, write_published_record, AttemptRecord, AttemptResult, PublishedRecord,
+    Publisher, Readiness, RealPublisher, RequestActionError, RequestsState,
 };
 use blyte_cli::serve::{generate_token, route, run_with_hooks, Surface, TOKEN_HEADER};
 use blyte_cli::session::{EntryBody, PromptRunner, Session};
@@ -4052,5 +4052,132 @@ fn pull_request_route_edits_existing_open_pr_and_validates_title_first() {
             title: "fix(publish): refine pr".to_string(),
             body: "updated body".to_string(),
         }]
+    );
+}
+
+#[test]
+fn combined_request_already_published_skips_publish_prompt_and_unpublished_queues_normally() {
+    let (repo, base) = init_repo_with_gate("true");
+    let root = repo.path();
+    let now = now_secs();
+
+    create_run_branch(root, "PUB1", &base, "pub.txt", "pub\n", "feat: pub");
+    write_start_file(root, "PUB1", Some("req-already-pub"), &base, now, false);
+    write_summary(root, "PUB1", "verified", Some("wip/PUB1"));
+    write_checks(root, "PUB1", &[]);
+    write_published_record(
+        root,
+        "req-already-pub",
+        &PublishedRecord {
+            pushed_commit: None,
+            pull_request_url: Some("https://github.com/example/repo/pull/88".to_string()),
+            landed_head: None,
+            archived_at: None,
+        },
+    )
+    .unwrap();
+
+    create_run_branch(root, "UNP1", &base, "unp.txt", "unp\n", "feat: unp");
+    write_start_file(root, "UNP1", Some("req-unpub"), &base, now + 1, false);
+    write_summary(root, "UNP1", "verified", Some("wip/UNP1"));
+    write_checks(root, "UNP1", &[]);
+
+    let (surface, prompts) = make_surface(root.to_path_buf(), Arc::new(RealPublisher));
+
+    assert!(maybe_combine(&surface, "req-already-pub").unwrap());
+    surface.requests.wait_for_idle("req-already-pub");
+    let pub_attempt = load_attempt_record(root, "req-already-pub")
+        .unwrap()
+        .expect("attempt record should exist");
+    assert_eq!(pub_attempt.result, AttemptResult::Combined);
+    assert!(pub_attempt.reported);
+    assert!(
+        prompts.lock().unwrap().is_empty(),
+        "already-published request must not queue publish prompt: {:?}",
+        prompts.lock().unwrap()
+    );
+
+    let mut unreported = pub_attempt;
+    unreported.reported = false;
+    write_attempt_record(root, "req-already-pub", &unreported).unwrap();
+    assert!(!maybe_combine(&surface, "req-already-pub").unwrap());
+    assert!(
+        load_attempt_record(root, "req-already-pub")
+            .unwrap()
+            .unwrap()
+            .reported,
+        "retry path must still record reported=true for already-published request"
+    );
+    assert!(
+        prompts.lock().unwrap().is_empty(),
+        "unreported retry for already-published request must not queue publish prompt: {:?}",
+        prompts.lock().unwrap()
+    );
+
+    std::fs::remove_file(root.join(".wt/combined/req-already-pub.published.json")).unwrap();
+    assert!(!maybe_combine(&surface, "req-already-pub").unwrap());
+    assert!(
+        prompts.lock().unwrap().is_empty(),
+        "marker must prevent re-firing on later polls: {:?}",
+        prompts.lock().unwrap()
+    );
+
+    assert!(maybe_combine(&surface, "req-unpub").unwrap());
+    surface.requests.wait_for_idle("req-unpub");
+    wait_for_idle_entries(&surface.session, 1);
+    {
+        let recorded = prompts.lock().unwrap();
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert!(
+            recorded[0].contains("is combined on branch")
+                && recorded[0].contains("ask to publish it"),
+            "{}",
+            recorded[0]
+        );
+    }
+    assert!(
+        load_attempt_record(root, "req-unpub")
+            .unwrap()
+            .unwrap()
+            .reported
+    );
+}
+
+#[test]
+fn already_published_request_still_queues_conflict_notification() {
+    let (repo, base) = init_repo_with_gate("true");
+    let root = repo.path();
+    let now = now_secs();
+
+    create_run_branch(root, "PC1", &base, "shared.txt", "from pc1\n", "feat: pc1");
+    create_run_branch(root, "PC2", &base, "shared.txt", "from pc2\n", "feat: pc2");
+    for id in ["PC1", "PC2"] {
+        write_start_file(root, id, Some("req-pub-conflict"), &base, now, false);
+        write_summary(root, id, "verified", Some(&format!("wip/{id}")));
+        write_checks(root, id, &[]);
+    }
+    write_published_record(
+        root,
+        "req-pub-conflict",
+        &PublishedRecord {
+            pushed_commit: None,
+            pull_request_url: Some("https://github.com/example/repo/pull/89".to_string()),
+            landed_head: None,
+            archived_at: None,
+        },
+    )
+    .unwrap();
+
+    let (surface, prompts) = make_surface(root.to_path_buf(), Arc::new(RealPublisher));
+    assert!(maybe_combine(&surface, "req-pub-conflict").unwrap());
+    surface.requests.wait_for_idle("req-pub-conflict");
+    wait_for_idle_entries(&surface.session, 1);
+
+    let recorded = prompts.lock().unwrap();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert!(
+        recorded[0].contains("Combine failed") && recorded[0].contains("conflict"),
+        "{}",
+        recorded[0]
     );
 }

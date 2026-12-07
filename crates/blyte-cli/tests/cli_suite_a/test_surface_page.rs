@@ -12031,6 +12031,372 @@ const assert = require("assert");
 }
 
 #[test]
+fn session_stream_sse_renders_live_shell_card_and_hands_off_cleanly() {
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  function makeNode(tag, initialHtml) {
+    const attrs = new Map();
+    const classes = new Set();
+    const listeners = new Map();
+    const htmlStr = typeof initialHtml === "string" ? initialHtml : "";
+    const seqMatch = htmlStr.match(/data-seq="([^"]+)"/);
+    if (seqMatch) attrs.set("data-seq", seqMatch[1]);
+    const classMatch = htmlStr.match(/class="([^"]+)"/);
+    if (classMatch) {
+      for (const c of classMatch[1].split(/\s+/).filter(Boolean)) classes.add(c);
+    }
+    if (htmlStr.includes('data-shell-pending="1"')) attrs.set("data-shell-pending", "1");
+    const node = {
+      tagName: String(tag || "div").toUpperCase(),
+      className: classMatch ? classMatch[1] : "",
+      innerHTML: htmlStr,
+      textContent: "",
+      hidden: false,
+      disabled: false,
+      value: "",
+      parentNode: null,
+      children: [],
+      scrollHeight: 400,
+      scrollTop: 185,
+      clientHeight: 200,
+      style: {},
+      dataset: {},
+      classList: {
+        add(c) { classes.add(c); node.className = Array.from(classes).join(" "); },
+        remove(c) { classes.delete(c); node.className = Array.from(classes).join(" "); },
+        toggle(c, force) {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) classes.add(c); else classes.delete(c);
+          node.className = Array.from(classes).join(" ");
+          return on;
+        },
+        contains(c) { return classes.has(c); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(child) {
+        if (child.parentNode && child.parentNode !== node) {
+          child.remove();
+        }
+        const existingIdx = node.children.indexOf(child);
+        if (existingIdx !== -1) node.children.splice(existingIdx, 1);
+        child.parentNode = node;
+        node.children.push(child);
+        return child;
+      },
+      insertBefore(child, ref) {
+        if (child.parentNode && child.parentNode !== node) {
+          child.remove();
+        }
+        const existingIdx = node.children.indexOf(child);
+        if (existingIdx !== -1) node.children.splice(existingIdx, 1);
+        child.parentNode = node;
+        const idx = node.children.indexOf(ref);
+        if (idx === -1) node.children.push(child);
+        else node.children.splice(idx, 0, child);
+        return child;
+      },
+      removeChild(child) {
+        const idx = node.children.indexOf(child);
+        if (idx !== -1) node.children.splice(idx, 1);
+        if (child.parentNode === node) child.parentNode = null;
+        return child;
+      },
+      remove() {
+        if (node.parentNode) {
+          node.parentNode.removeChild(node);
+        }
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      querySelector(sel) {
+        if (sel === '[data-streaming-shell="1"]') {
+          return node.children.find(c => c.getAttribute("data-streaming-shell") === "1") || null;
+        }
+        if (sel === '[data-shell-pending="1"]') {
+          return node.children.find(c => c.getAttribute("data-shell-pending") === "1") || null;
+        }
+        if (sel === ".thread-empty") {
+          return node.children.find(c => c.className.includes("thread-empty")) || null;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === '[data-streaming-shell="1"]') {
+          return node.children.filter(c => c.getAttribute("data-streaming-shell") === "1");
+        }
+        if (sel === '[data-shell-pending="1"]') {
+          return node.children.filter(c => c.getAttribute("data-shell-pending") === "1");
+        }
+        if (sel === ".entry-shell") {
+          return node.children.filter(c => c.className.includes("entry-shell"));
+        }
+        return [];
+      },
+    };
+    return node;
+  }
+
+  const elements = Object.create(null);
+  function getEl(id) {
+    if (!elements[id]) {
+      elements[id] = makeNode("div");
+      elements[id].id = id;
+    }
+    return elements[id];
+  }
+
+  global.window = {
+    addEventListener() {},
+    location: { hash: "", pathname: "/", search: "" },
+  };
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    createElement(tag) {
+      if (tag === "template") {
+        let raw = "";
+        return {
+          set innerHTML(v) { raw = String(v); },
+          get innerHTML() { return raw; },
+          get content() {
+            return { firstElementChild: makeNode("div", raw) };
+          },
+        };
+      }
+      const wrap = makeNode(tag);
+      Object.defineProperty(wrap, "firstElementChild", {
+        get() { return makeNode("div", wrap.innerHTML); },
+      });
+      return wrap;
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+
+  const createdSources = [];
+  class MockEventSource {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.closed = false;
+      this.listeners = new Map();
+      createdSources.push(this);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    emit(type, payload) {
+      const event = payload === undefined ? {} : { data: JSON.stringify(payload) };
+      for (const fn of this.listeners.get(type) || []) fn(event);
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 2;
+    }
+  }
+  global.EventSource = MockEventSource;
+
+  let nextRafId = 1;
+  const rafQueue = new Map();
+  let rafScheduleCount = 0;
+  global.requestAnimationFrame = (cb) => {
+    const id = nextRafId++;
+    rafScheduleCount += 1;
+    rafQueue.set(id, cb);
+    return id;
+  };
+  global.cancelAnimationFrame = (id) => {
+    rafQueue.delete(id);
+  };
+  function flushRaf() {
+    const items = Array.from(rafQueue.entries());
+    rafQueue.clear();
+    for (const [, cb] of items) cb();
+  }
+
+  const fetchCalls = [];
+  global.fetch = async (url, opts) => {
+    fetchCalls.push({ url, opts: opts || {} });
+    if (url === "/api/session/cancel") {
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { cancelled: true, kind: "shell" }; },
+      };
+    }
+    if (url.startsWith("/api/session/events")) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            entries: [
+              {
+                seq: 10,
+                ts: 1700000100,
+                kind: "shell_command",
+                command: "pytest -q",
+                exit_code: 0,
+                output: "collecting...\n<ok> 2 passed\n",
+                duration_ms: 420,
+                truncated: false,
+                timed_out: false,
+              },
+            ],
+            last_seq: 10,
+          };
+        },
+      };
+    }
+    if (url === "/api/session") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            session_id: "s-shell-stream",
+            surface_name: "demo",
+            repo: "demo",
+            repository: true,
+            started_at: 1700000000,
+            model: "m1",
+            effort: null,
+            effort_supported: false,
+            busy: false,
+            queued: 0,
+            last_seq: 10,
+            streaming_draft: null,
+            streaming_shell: null,
+          };
+        },
+      };
+    }
+    throw new Error("unexpected fetch: " + url);
+  };
+
+  try {
+    surfaceToken = "tok-shell-sse";
+    pollingStopped = false;
+    sessionBusy = false;
+    shellInFlight = false;
+
+    const es = connectSessionStream();
+    const threadEl = getEl("conversation-thread");
+
+    insertPendingShellCard("pytest -q");
+    assert.strictEqual(threadEl.querySelectorAll('[data-shell-pending="1"]').length, 1);
+
+    es.emit("shell_start", { id: 5, command: "pytest -q", quiet: false });
+    assert.strictEqual(
+      threadEl.querySelectorAll('[data-shell-pending="1"]').length,
+      0,
+      "shell_start must replace optimistic pending card with zero duplicate"
+    );
+    let liveCards = threadEl.querySelectorAll('[data-streaming-shell="1"]');
+    assert.strictEqual(liveCards.length, 1);
+    assert.strictEqual(liveCards[0].getAttribute("data-shell-id"), "5");
+    assert.ok(liveCards[0].innerHTML.includes("pytest -q"), liveCards[0].innerHTML);
+    assert.ok(liveCards[0].innerHTML.includes("Running\u2026"), liveCards[0].innerHTML);
+
+    es.emit("shell_delta", { id: 5, chunk: "collecting...\n" });
+    es.emit("shell_delta", { id: 5, chunk: "<ok> " });
+    assert.strictEqual(rafScheduleCount, 1, "rapid shell_delta chunks must coalesce into one animation frame");
+    flushRaf();
+
+    liveCards = threadEl.querySelectorAll('[data-streaming-shell="1"]');
+    assert.strictEqual(liveCards.length, 1);
+    assert.ok(liveCards[0].innerHTML.includes("shell-output-live"), liveCards[0].innerHTML);
+    assert.ok(liveCards[0].innerHTML.includes("collecting...\n&lt;ok&gt; "), liveCards[0].innerHTML);
+    assert.strictEqual(threadEl.scrollTop, 400, "pinned-to-bottom thread must auto-scroll on live output");
+
+    threadEl.scrollTop = 15;
+    es.emit("shell_delta", { id: 5, chunk: "2 passed\n" });
+    flushRaf();
+    assert.strictEqual(state.streamingShell.output, "collecting...\n<ok> 2 passed\n");
+    assert.strictEqual(threadEl.scrollTop, 15, "scrolled-up user must not be yanked to bottom");
+
+    let escPrevented = false;
+    const handledEsc = handleGlobalEscape({ key: "Escape", preventDefault() { escPrevented = true; } });
+    assert.strictEqual(handledEsc, true, "Escape must cancel active streaming shell even from another tab");
+    assert.strictEqual(escPrevented, true);
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+    assert.ok(
+      fetchCalls.some(c => c.url === "/api/session/cancel" && c.opts.method === "POST"),
+      "Escape while streaming shell must POST /api/session/cancel"
+    );
+
+    es.emit("shell_end", { id: 5, exit_code: 0 });
+    assert.strictEqual(state.streamingShell, null, "shell_end must clear state.streamingShell immediately");
+    assert.strictEqual(
+      threadEl.querySelectorAll('[data-streaming-shell="1"]').length,
+      0,
+      "ephemeral live shell card must be removed on shell_end"
+    );
+
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+
+    assert.strictEqual(threadEl.querySelectorAll('[data-streaming-shell="1"]').length, 0);
+    const shellCards = threadEl.querySelectorAll(".entry-shell");
+    assert.strictEqual(shellCards.length, 1, "persisted shell_command must appear once with zero duplicate");
+    assert.strictEqual(shellCards[0].getAttribute("data-seq"), "10");
+    assert.ok(shellCards[0].innerHTML.includes("exit 0"), shellCards[0].innerHTML);
+    assert.ok(shellCards[0].innerHTML.includes("&lt;ok&gt; 2 passed"), shellCards[0].innerHTML);
+
+    const baseSession = {
+      session_id: "s-shell-stream",
+      surface_name: "demo",
+      repo: "demo",
+      repository: true,
+      started_at: 1700000000,
+      model: "m1",
+      effort: null,
+      effort_supported: false,
+      busy: true,
+      queued: 0,
+      last_seq: 10,
+      streaming_draft: null,
+      streaming_shell: { id: 9, command: "cargo install ripgrep", output: "Compiling...\n", quiet: true },
+    };
+    assert.strictEqual(validateSession(baseSession, "/api/session"), null);
+    assert.ok(
+      validateSession(Object.assign({}, baseSession, { streaming_shell: { id: "bad", command: "x", output: "" } }), "/api/session"),
+      "invalid streaming_shell must fail validateSession"
+    );
+    applySessionState(baseSession, true);
+    const catchupCards = threadEl.querySelectorAll('[data-streaming-shell="1"]');
+    assert.strictEqual(catchupCards.length, 1);
+    assert.ok(catchupCards[0].innerHTML.includes("cargo install ripgrep"), catchupCards[0].innerHTML);
+    assert.ok(catchupCards[0].innerHTML.includes("Compiling..."), catchupCards[0].innerHTML);
+    assert.ok(catchupCards[0].innerHTML.includes("shell-exit-quiet"), catchupCards[0].innerHTML);
+
+    applySessionState(Object.assign({}, baseSession, { busy: false, streaming_shell: null }), true);
+    assert.strictEqual(state.streamingShell, null);
+    assert.strictEqual(threadEl.querySelectorAll('[data-streaming-shell="1"]').length, 0);
+  } finally {
+    disconnectSessionStream();
+    delete global.EventSource;
+    delete global.requestAnimationFrame;
+    delete global.cancelAnimationFrame;
+  }
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
 fn session_streaming_draft_fallback_renders_without_eventsource_and_clears_on_final_turn() {
     let harness = r##"
 const assert = require("assert");

@@ -1528,6 +1528,15 @@ fn is_record_pushed(published: &PublishedRecord, record: &CombineRecord) -> bool
     published.pushed_commit.as_deref() == Some(combine_record_tip(record))
 }
 
+fn is_request_already_published(published: &PublishedRecord) -> bool {
+    published
+        .pull_request_url
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty())
+        || published.landed_head.is_some()
+        || published.archived_at.is_some()
+}
+
 fn format_record_failure(record: &CombineRecord, record_path: &Path) -> Result<String, String> {
     match record.state {
         CombineState::Conflict => {
@@ -2087,6 +2096,14 @@ pub fn maybe_combine(surface: &Surface, request: &str) -> Result<bool, String> {
         if let Some(mut attempt) = load_attempt_record(&surface.root, request)? {
             if attempt.runs == current_runs {
                 if !attempt.reported {
+                    if attempt.result == AttemptResult::Combined {
+                        let published_now = load_published_record(&surface.root, request)?;
+                        if is_request_already_published(&published_now) {
+                            attempt.reported = true;
+                            write_attempt_record(&surface.root, request, &attempt)?;
+                            return Ok(false);
+                        }
+                    }
                     let event_kind = match attempt.result {
                         AttemptResult::Combined => "combine_ok",
                         AttemptResult::Conflict
@@ -2148,32 +2165,50 @@ pub fn maybe_combine(surface: &Surface, request: &str) -> Result<bool, String> {
                 if let Some(err_msg) = load_error {
                     session.record_error(&err_msg);
                 }
+                let already_published = if record.is_some() {
+                    match load_published_record(&root, &request_owned) {
+                        Ok(published) => is_request_already_published(&published),
+                        Err(e) => {
+                            session.record_error(&format!(
+                                "failed to read published record for {request_owned}: {e}"
+                            ));
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
                 let mut attempt = AttemptRecord {
                     runs,
                     result: AttemptResult::Combined,
                     error: None,
-                    reported: false,
+                    reported: already_published,
                 };
                 if let Err(e) = write_attempt_record(&root, &request_owned, &attempt) {
                     session.record_error(&format!(
                         "failed to write attempt record for {request_owned}: {e}"
                     ));
                 }
-                if let Some(rec) = record {
-                    let msg = format_combined_message(&rec);
-                    match session.queue_harness_event(&request_owned, &msg, Some("combine_ok")) {
-                        Ok(_) => {
-                            attempt.reported = true;
-                            if let Err(e) = write_attempt_record(&root, &request_owned, &attempt) {
+                if !already_published {
+                    if let Some(rec) = record {
+                        let msg = format_combined_message(&rec);
+                        match session.queue_harness_event(&request_owned, &msg, Some("combine_ok"))
+                        {
+                            Ok(_) => {
+                                attempt.reported = true;
+                                if let Err(e) =
+                                    write_attempt_record(&root, &request_owned, &attempt)
+                                {
+                                    session.record_error(&format!(
+                                        "failed to write attempt record for {request_owned}: {e}"
+                                    ));
+                                }
+                            }
+                            Err(e) => {
                                 session.record_error(&format!(
-                                    "failed to write attempt record for {request_owned}: {e}"
+                                    "failed to queue combine result for {request_owned}: {e}"
                                 ));
                             }
-                        }
-                        Err(e) => {
-                            session.record_error(&format!(
-                                "failed to queue combine result for {request_owned}: {e}"
-                            ));
                         }
                     }
                 }
