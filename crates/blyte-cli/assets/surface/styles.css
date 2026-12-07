@@ -3817,27 +3817,52 @@
       white-space: pre;
     }
 
+    .details-box .map-diff-pre {
+      max-height: 360px;
+      padding: 8px 0;
+    }
+
     .map-diff-line {
       display: block;
+      padding: 0 10px;
     }
 
     .map-diff-add {
       color: #15803d;
-      background: rgba(22, 163, 74, 0.1);
+      background: rgba(22, 163, 74, 0.12);
     }
 
     .map-diff-del {
       color: #b91c1c;
-      background: rgba(220, 38, 38, 0.1);
+      background: rgba(220, 38, 38, 0.12);
     }
 
     .map-diff-hunk {
       color: #2563eb;
+      background: rgba(37, 99, 235, 0.08);
       font-weight: 600;
     }
 
     .map-diff-meta {
       color: var(--color-muted);
+      font-weight: 600;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      .map-diff-add {
+        color: #4ade80;
+        background: rgba(46, 160, 67, 0.18);
+      }
+
+      .map-diff-del {
+        color: #f87171;
+        background: rgba(248, 81, 73, 0.18);
+      }
+
+      .map-diff-hunk {
+        color: #79c0ff;
+        background: rgba(56, 139, 253, 0.12);
+      }
     }
 
     #run-log-drawer {

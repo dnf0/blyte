@@ -158,7 +158,7 @@
         diffHtml = '<div class="card-error">' + escapeHtml(diffState.error) + '</div>';
       } else if (diffState && typeof diffState.text === "string") {
         diffHtml = diffState.text.length > 0
-          ? '<pre class="details-pre">' + escapeHtml(diffState.text) + '</pre>'
+          ? renderUnifiedDiffLinesHtml(diffState.text)
           : '<div class="mono" style="color: var(--color-muted);">(empty diff)</div>';
       }
       return '<div class="details-box">' +
