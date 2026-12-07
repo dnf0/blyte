@@ -15,8 +15,8 @@ use sha2::{Digest, Sha256};
 
 use super::client::{McpClient, DEFAULT_TOOL_CALL_TIMEOUT};
 use super::config::{
-    add_user_server, load_config_file, load_configured_servers, project_config_path,
-    remove_user_server, save_config_file, trust_store_path, user_config_path, ApprovalPolicy,
+    add_user_server, load_config_file, load_configured_servers, modify_config_file,
+    project_config_path, remove_user_server, trust_store_path, user_config_path, ApprovalPolicy,
     ConfiguredServer, EnvLookup, McpConfigFile, OAuthClientConfig, ProjectTrustStore, ServerConfig,
     ServerSource, ServerTransport, ToolApprovalMode, TransportKind,
 };
@@ -1076,11 +1076,15 @@ impl McpManager {
         self.bump_config_generation();
 
         if source == ServerSource::User {
-            let mut file = load_config_file(&self.user_config_path).map_err(|e| e.to_string())?;
-            if let Some(entry) = file.mcp_servers.get_mut(name) {
-                entry.enabled = enabled;
-                save_config_file(&self.user_config_path, &file).map_err(|e| e.to_string())?;
-            }
+            modify_config_file(&self.user_config_path, |file| {
+                if let Some(entry) = file.mcp_servers.get_mut(name) {
+                    entry.enabled = enabled;
+                    Ok((true, ()))
+                } else {
+                    Ok((false, ()))
+                }
+            })
+            .map_err(|e| e.to_string())?;
         }
 
         if enabled {
@@ -1107,11 +1111,15 @@ impl McpManager {
         self.bump_config_generation();
 
         if source == ServerSource::User {
-            let mut file = load_config_file(&self.user_config_path).map_err(|e| e.to_string())?;
-            if let Some(entry) = file.mcp_servers.get_mut(name) {
-                entry.approval = policy;
-                save_config_file(&self.user_config_path, &file).map_err(|e| e.to_string())?;
-            }
+            modify_config_file(&self.user_config_path, |file| {
+                if let Some(entry) = file.mcp_servers.get_mut(name) {
+                    entry.approval = policy;
+                    Ok((true, ()))
+                } else {
+                    Ok((false, ()))
+                }
+            })
+            .map_err(|e| e.to_string())?;
         }
         Ok(snapshot)
     }
@@ -1135,18 +1143,22 @@ impl McpManager {
         };
 
         if source == ServerSource::User {
-            let mut file = load_config_file(&self.user_config_path).map_err(|e| e.to_string())?;
-            if let Some(entry) = file.mcp_servers.get_mut(server_name) {
-                match mode {
-                    Some(m) => {
-                        entry.tool_approvals.insert(tool_name.to_string(), m);
+            modify_config_file(&self.user_config_path, |file| {
+                if let Some(entry) = file.mcp_servers.get_mut(server_name) {
+                    match mode {
+                        Some(m) => {
+                            entry.tool_approvals.insert(tool_name.to_string(), m);
+                        }
+                        None => {
+                            entry.tool_approvals.remove(tool_name);
+                        }
                     }
-                    None => {
-                        entry.tool_approvals.remove(tool_name);
-                    }
+                    Ok((true, ()))
+                } else {
+                    Ok((false, ()))
                 }
-                save_config_file(&self.user_config_path, &file).map_err(|e| e.to_string())?;
-            }
+            })
+            .map_err(|e| e.to_string())?;
         }
 
         let snapshot = {
@@ -1187,14 +1199,11 @@ impl McpManager {
             srv.configured.config.clone()
         };
 
-        let mut trust_store =
-            ProjectTrustStore::load(&self.trust_store_path).map_err(|e| e.to_string())?;
-        trust_store
-            .trust(project_root, name, &config)
-            .map_err(|e| e.to_string())?;
-        trust_store
-            .save(&self.trust_store_path)
-            .map_err(|e| e.to_string())?;
+        ProjectTrustStore::modify(&self.trust_store_path, |trust_store| {
+            trust_store.trust(project_root, name, &config)?;
+            Ok((true, ()))
+        })
+        .map_err(|e| e.to_string())?;
 
         let should_connect = {
             let mut guard = self.lock_state()?;
@@ -1675,13 +1684,18 @@ impl McpManager {
             (next_oauth, should_logout)
         };
 
-        let mut file = load_config_file(&self.user_config_path).map_err(|e| e.to_string())?;
-        let entry = file
-            .mcp_servers
-            .get_mut(name)
-            .ok_or_else(|| format!("MCP server '{name}' not found in user config"))?;
-        entry.oauth = next_oauth.clone();
-        save_config_file(&self.user_config_path, &file).map_err(|e| e.to_string())?;
+        let found = modify_config_file(&self.user_config_path, |file| {
+            if let Some(entry) = file.mcp_servers.get_mut(name) {
+                entry.oauth = next_oauth.clone();
+                Ok((true, true))
+            } else {
+                Ok((false, false))
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        if !found {
+            return Err(format!("MCP server '{name}' not found in user config"));
+        }
 
         let (old_client, should_connect) = {
             let mut guard = self.lock_state()?;
@@ -2394,7 +2408,8 @@ impl McpManager {
         let call_result = match call_result {
             Ok(res) => Ok(res),
             Err(McpError::NeedsAuth {
-                www_authenticate, ..
+                www_authenticate,
+                status,
             }) => self.retry_call_after_refresh(
                 &configured,
                 generation,
@@ -2402,6 +2417,7 @@ impl McpManager {
                 &tool.name,
                 args,
                 www_authenticate,
+                status,
             ),
             Err(e) => Err(e),
         };
@@ -2474,6 +2490,7 @@ impl McpManager {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn retry_call_after_refresh(
         &self,
         configured: &ConfiguredServer,
@@ -2482,6 +2499,7 @@ impl McpManager {
         tool_name: &str,
         args: &Value,
         www_authenticate: Option<String>,
+        initial_status: u16,
     ) -> Result<ToolCallResult, McpError> {
         let mut final_www_authenticate = www_authenticate.clone();
         if configured.transport_kind == TransportKind::Http {
@@ -2575,7 +2593,7 @@ impl McpManager {
                                                                     status: st2,
                                                                 });
                                                             }
-                                                            Err(_) => {}
+                                                            Err(other) => return Err(other),
                                                         }
                                                     }
                                                 }
@@ -2591,7 +2609,7 @@ impl McpManager {
                                             status,
                                         });
                                     }
-                                    Err(_) => {}
+                                    Err(other) => return Err(other),
                                 }
                             }
                         }
@@ -2603,7 +2621,7 @@ impl McpManager {
         self.mark_server_needs_auth(&configured.name, generation, final_www_authenticate.clone())?;
         Err(McpError::NeedsAuth {
             www_authenticate: final_www_authenticate,
-            status: 401,
+            status: initial_status,
         })
     }
 
@@ -3673,5 +3691,169 @@ mod tests {
         .unwrap();
         assert_eq!(trusted.len(), 1);
         assert!(trusted[0].trusted);
+    }
+
+    #[test]
+    fn retry_call_after_refresh_propagates_non_auth_errors_without_marking_needs_auth() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for step in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw_buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw_buf.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&raw_buf[..pos]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if raw_buf.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let end = header_end.unwrap_or(raw_buf.len());
+                let body = String::from_utf8_lossy(&raw_buf[end..]);
+                let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let id = parsed.get("id").cloned().unwrap_or(json!(1));
+                let method = parsed["method"].as_str().unwrap_or("");
+                let resp = match (step, method) {
+                    (0, "initialize") => {
+                        let b = serde_json::to_string(&json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": crate::mcp::protocol::MCP_PROTOCOL_VERSION,
+                                "capabilities": {},
+                                "serverInfo": {"name": "mock", "version": "1"}
+                            }
+                        }))
+                        .unwrap();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            b.len(),
+                            b
+                        )
+                    }
+                    (1, "notifications/initialized") => {
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                    (2, "tools/list") => {
+                        let b = serde_json::to_string(&json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [{
+                                    "name": "echo",
+                                    "description": "echo tool",
+                                    "inputSchema": {"type": "object", "properties": {}},
+                                    "annotations": {"readOnlyHint": true}
+                                }]
+                            }
+                        }))
+                        .unwrap();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            b.len(),
+                            b
+                        )
+                    }
+                    (3, "initialize") => {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 14\r\nConnection: close\r\n\r\nupstream broke"
+                            .to_string()
+                    }
+                    other => panic!("unexpected mock step {other:?}"),
+                };
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let td = tempfile::tempdir().unwrap();
+        let user_path = td.path().join("mcp.json");
+        let trust_path = td.path().join("mcp-trust.json");
+        let auth_path = td.path().join("mcp-auth.json");
+        let url = format!("http://127.0.0.1:{port}/mcp");
+        add_user_server(
+            &user_path,
+            "remote",
+            ServerConfig::http(&url, BTreeMap::new(), ApprovalPolicy::ReadOnly),
+            false,
+        )
+        .unwrap();
+
+        let mut store = McpAuthStore::default();
+        store.servers.insert(
+            "remote".to_string(),
+            StoredServerAuth {
+                server_url: url.clone(),
+                access_token: Some("old-token".to_string()),
+                ..Default::default()
+            },
+        );
+        store.save(&auth_path).unwrap();
+
+        let manager = McpManager::new(user_path, None, trust_path, auth_path.clone()).unwrap();
+        let snap = manager.connect_server("remote").unwrap();
+        assert_eq!(snap.status, ServerStatus::Connected);
+
+        let mut updated_store = McpAuthStore::default();
+        updated_store.servers.insert(
+            "remote".to_string(),
+            StoredServerAuth {
+                server_url: url,
+                access_token: Some("fresh-disk-token".to_string()),
+                ..Default::default()
+            },
+        );
+        updated_store.save(&auth_path).unwrap();
+
+        let (configured, generation) = {
+            let guard = manager.state.lock().unwrap();
+            let srv = guard.servers.get("remote").unwrap();
+            (srv.configured.clone(), srv.generation)
+        };
+        let err = manager
+            .retry_call_after_refresh(
+                &configured,
+                generation,
+                Some("old-token"),
+                "echo",
+                &json!({}),
+                Some("Bearer error=\"invalid_token\"".to_string()),
+                401,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, McpError::HttpStatus { status: 500, .. }),
+            "expected HttpStatus(500) to propagate, got: {err:?}"
+        );
+        let after = manager.get_server("remote").unwrap();
+        assert_eq!(
+            after.status,
+            ServerStatus::Connected,
+            "non-auth retry failure must not flip server status to NeedsAuth"
+        );
+        server.join().unwrap();
     }
 }

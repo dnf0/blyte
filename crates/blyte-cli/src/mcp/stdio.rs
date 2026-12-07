@@ -216,11 +216,42 @@ impl McpTransport for StdioTransport {
                             )),
                         }
                     })?;
-                    let has_method = raw.get("method").is_some();
+                    let method_field = raw.get("method");
                     let has_result_or_error =
                         raw.get("result").is_some() || raw.get("error").is_some();
-                    if has_method && !has_result_or_error {
-                        continue;
+                    if let Some(method_val) = method_field {
+                        if !has_result_or_error {
+                            let server_method = method_val.as_str().ok_or_else(|| {
+                                McpError::Protocol(format!(
+                                    "stdio MCP server sent JSON-RPC message with non-string 'method' field: {method_val}"
+                                ))
+                            })?;
+                            if let Some(req_id) = raw.get("id").filter(|id| !id.is_null()) {
+                                let reply = if server_method == "ping" {
+                                    serde_json::json!({
+                                        "jsonrpc": JSONRPC_VERSION,
+                                        "id": req_id,
+                                        "result": {}
+                                    })
+                                } else {
+                                    serde_json::json!({
+                                        "jsonrpc": JSONRPC_VERSION,
+                                        "id": req_id,
+                                        "error": {
+                                            "code": -32601,
+                                            "message": format!("Method not found: {server_method}")
+                                        }
+                                    })
+                                };
+                                let encoded_reply = serde_json::to_string(&reply).map_err(|e| {
+                                    McpError::Protocol(format!(
+                                        "failed to serialize response to server request '{server_method}': {e}"
+                                    ))
+                                })?;
+                                self.write_line(&mut inner, &encoded_reply)?;
+                            }
+                            continue;
+                        }
                     }
                     let resp: JsonRpcResponse = serde_json::from_value(raw).map_err(|e| {
                         McpError::Protocol(format!("malformed JSON-RPC response: {e}"))
@@ -296,5 +327,75 @@ impl Drop for StdioInner {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn stdio_replies_to_server_initiated_ping_and_unsupported_requests() {
+        let script = r#"
+import json, sys
+
+line = sys.stdin.readline()
+req = json.loads(line)
+
+sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/progress", "params": {}}) + "\n")
+sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": 42, "method": "ping"}) + "\n")
+sys.stdout.flush()
+ping_reply = json.loads(sys.stdin.readline())
+assert ping_reply == {"jsonrpc": "2.0", "id": 42, "result": {}}, f"bad ping reply: {ping_reply}"
+
+sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": "srv-2", "method": "sampling/createMessage", "params": {}}) + "\n")
+sys.stdout.flush()
+unsupported_reply = json.loads(sys.stdin.readline())
+assert unsupported_reply["id"] == "srv-2", f"bad id: {unsupported_reply}"
+assert unsupported_reply["error"]["code"] == -32601, f"bad error: {unsupported_reply}"
+
+sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"handled": True}}) + "\n")
+sys.stdout.flush()
+"#;
+
+        let transport = StdioTransport::spawn(
+            "python3",
+            &["-u".to_string(), "-c".to_string(), script.to_string()],
+            &BTreeMap::new(),
+        )
+        .expect("python3 mock stdio server should spawn");
+        let res = transport
+            .send_request(1, "tools/list", Some(json!({})), Duration::from_secs(5))
+            .expect("client request should succeed after replying to server requests");
+        assert_eq!(res, json!({"handled": true}));
+    }
+
+    #[test]
+    fn stdio_rejects_server_message_with_non_string_method() {
+        let script = r#"
+import json, sys
+
+sys.stdin.readline()
+sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": 7, "method": 123}) + "\n")
+sys.stdout.flush()
+"#;
+
+        let transport = StdioTransport::spawn(
+            "python3",
+            &["-u".to_string(), "-c".to_string(), script.to_string()],
+            &BTreeMap::new(),
+        )
+        .expect("python3 mock stdio server should spawn");
+        let err = transport
+            .send_request(1, "tools/list", Some(json!({})), Duration::from_secs(5))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                McpError::Protocol(ref m) if m.contains("non-string 'method'")
+            ),
+            "expected Protocol error for non-string method, got: {err:?}"
+        );
     }
 }

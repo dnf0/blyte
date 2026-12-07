@@ -55,6 +55,13 @@ pub fn detect_provider_kind(model: Option<&str>) -> ProviderKind {
         if m.starts_with("ollama/") || m == "ollama" || m.contains(':') {
             return ProviderKind::Ollama;
         }
+        if m.starts_with("gpt-")
+            || m.starts_with("o1")
+            || m.starts_with("o3")
+            || m.starts_with("o4")
+        {
+            return ProviderKind::OpenAi;
+        }
         if m.starts_with("gemini") || m.starts_with("gemini/") {
             return ProviderKind::Gemini;
         }
@@ -200,6 +207,11 @@ pub fn discover_all_models() -> Vec<(String, Result<Vec<ModelInfo>, ProviderErro
         (
             "Google Gemini",
             crate::gemini::Gemini::from_env().map(|p| Box::new(p) as Box<dyn Provider + Send>),
+        ),
+        (
+            "Vertex AI",
+            crate::gemini::Gemini::vertex_from_env()
+                .map(|p| Box::new(p) as Box<dyn Provider + Send>),
         ),
         (
             "Anthropic Claude",

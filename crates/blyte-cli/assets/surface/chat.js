@@ -2228,13 +2228,18 @@
         const turnId = typeof rawDraft.turn_id === "number" && Number.isFinite(rawDraft.turn_id)
           ? rawDraft.turn_id
           : null;
-        const preservedTool = state.streamingDraft && state.streamingDraft.turnId === turnId
-          ? state.streamingDraft.activeTool
-          : null;
+        let activeTool = null;
+        if (hasOwn(rawDraft, "active_tool")) {
+          if (typeof rawDraft.active_tool === "string" && rawDraft.active_tool.trim().length > 0) {
+            activeTool = rawDraft.active_tool.trim();
+          }
+        } else if (state.streamingDraft && state.streamingDraft.turnId === turnId) {
+          activeTool = state.streamingDraft.activeTool;
+        }
         state.streamingDraft = {
           turnId,
           text: rawDraft.text,
-          activeTool: preservedTool,
+          activeTool,
         };
         cancelStreamingDraftFrame();
         renderStreamingDraftNow();
@@ -2243,7 +2248,23 @@
       }
     }
 
+    const STREAMING_SHELL_MAX_CHARS = 256 * 1024;
+    const STREAMING_SHELL_TRUNCATION_PREFIX = "[...earlier live output truncated...]\n";
+    const STREAMING_SHELL_RENDER_INTERVAL_MS = 80;
+
+    function capStreamingShellOutput(text) {
+      if (typeof text !== "string" || text.length <= STREAMING_SHELL_MAX_CHARS) {
+        return typeof text === "string" ? text : "";
+      }
+      const keep = Math.max(0, STREAMING_SHELL_MAX_CHARS - STREAMING_SHELL_TRUNCATION_PREFIX.length);
+      return STREAMING_SHELL_TRUNCATION_PREFIX + text.slice(text.length - keep);
+    }
+
     function cancelStreamingShellFrame() {
+      if (streamingShellThrottleTimer !== null) {
+        clearTimeout(streamingShellThrottleTimer);
+        streamingShellThrottleTimer = null;
+      }
       if (streamingShellFrameId !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(streamingShellFrameId);
       }
@@ -2259,6 +2280,8 @@
         detachNodeFromParent(streamingShellEl, threadEl);
         streamingShellEl = null;
       }
+      streamingShellRenderedKey = null;
+      streamingShellRenderedOutput = "";
       if (threadEl && typeof threadEl.querySelectorAll === "function") {
         for (const el of threadEl.querySelectorAll('[data-streaming-shell="1"]')) {
           detachNodeFromParent(el, threadEl);
@@ -2275,6 +2298,7 @@
 
     function clearStreamingShell() {
       state.streamingShell = null;
+      streamingShellLastRenderAt = 0;
       cancelStreamingShellFrame();
       removeStreamingShellCard();
     }
@@ -2285,7 +2309,7 @@
         : "";
       const outputHtml = shell.output.length > 0
         ? '<pre class="shell-output shell-output-live">' + escapeHtml(shell.output) + '</pre>'
-        : "";
+        : '<pre class="shell-output shell-output-live" hidden></pre>';
       return (
         '<div class="shell-header">' +
           '<span class="shell-cmd">' + escapeHtml(shell.command) + '</span>' +
@@ -2326,6 +2350,35 @@
       return el;
     }
 
+    function updateStreamingShellLiveOutput(preEl, output) {
+      if (!preEl) return;
+      if (output.length === 0) {
+        preEl.hidden = true;
+        preEl.textContent = "";
+        return;
+      }
+      preEl.hidden = false;
+      if (output === streamingShellRenderedOutput) {
+        return;
+      }
+      if (streamingShellRenderedOutput.length > 0 && output.startsWith(streamingShellRenderedOutput)) {
+        const delta = output.slice(streamingShellRenderedOutput.length);
+        if (
+          preEl.firstChild &&
+          preEl.firstChild.nodeType === 3 &&
+          typeof preEl.firstChild.appendData === "function"
+        ) {
+          preEl.firstChild.appendData(delta);
+        } else if (typeof document.createTextNode === "function" && typeof preEl.appendChild === "function") {
+          preEl.appendChild(document.createTextNode(delta));
+        } else {
+          preEl.textContent = output;
+        }
+      } else {
+        preEl.textContent = output;
+      }
+    }
+
     function renderStreamingShellNow() {
       if (typeof document === "undefined") return;
       const shell = state.streamingShell;
@@ -2347,17 +2400,17 @@
       if (!el) return;
       let prevPreAtBottom = true;
       let prevPreScrollTop = 0;
-      if (typeof el.querySelector === "function") {
-        const prevPre = el.querySelector(".shell-output-live");
-        if (
-          prevPre &&
-          typeof prevPre.scrollHeight === "number" &&
-          typeof prevPre.scrollTop === "number" &&
-          typeof prevPre.clientHeight === "number"
-        ) {
-          prevPreScrollTop = prevPre.scrollTop;
-          prevPreAtBottom = prevPre.scrollHeight - prevPre.scrollTop - prevPre.clientHeight < 40;
-        }
+      const prevPre = typeof el.querySelector === "function"
+        ? el.querySelector(".shell-output-live")
+        : null;
+      if (
+        prevPre &&
+        typeof prevPre.scrollHeight === "number" &&
+        typeof prevPre.scrollTop === "number" &&
+        typeof prevPre.clientHeight === "number"
+      ) {
+        prevPreScrollTop = prevPre.scrollTop;
+        prevPreAtBottom = prevPre.scrollHeight - prevPre.scrollTop - prevPre.clientHeight < 40;
       }
       if (typeof el.setAttribute === "function") {
         el.setAttribute("data-streaming-shell", "1");
@@ -2367,7 +2420,20 @@
           el.removeAttribute("data-shell-id");
         }
       }
-      el.innerHTML = renderStreamingShellInnerHtml(shell);
+      const headerKey =
+        String(shell.id === null || shell.id === undefined ? "" : shell.id) +
+        "\0" +
+        (shell.quiet ? "1" : "0") +
+        "\0" +
+        shell.command;
+      if (streamingShellRenderedKey === headerKey && prevPre) {
+        updateStreamingShellLiveOutput(prevPre, shell.output);
+        streamingShellRenderedOutput = shell.output;
+      } else {
+        el.innerHTML = renderStreamingShellInnerHtml(shell);
+        streamingShellRenderedKey = headerKey;
+        streamingShellRenderedOutput = shell.output;
+      }
       const children = threadEl.children;
       const isLast = Boolean(children && children.length > 0 && children[children.length - 1] === el);
       if (!isLast && typeof threadEl.appendChild === "function") {
@@ -2387,21 +2453,38 @@
       }
     }
 
-    function scheduleStreamingShellRender() {
-      if (streamingShellPendingRender) return;
-      streamingShellPendingRender = true;
+    function scheduleStreamingShellFrameNow() {
       if (typeof requestAnimationFrame === "function") {
         streamingShellFrameId = requestAnimationFrame(() => {
           streamingShellFrameId = null;
           streamingShellPendingRender = false;
+          streamingShellLastRenderAt = Date.now();
           renderStreamingShellNow();
         });
       } else {
         Promise.resolve().then(() => {
           if (!streamingShellPendingRender) return;
           streamingShellPendingRender = false;
+          streamingShellLastRenderAt = Date.now();
           renderStreamingShellNow();
         });
+      }
+    }
+
+    function scheduleStreamingShellRender() {
+      if (streamingShellPendingRender) return;
+      streamingShellPendingRender = true;
+      const now = Date.now();
+      const elapsed = streamingShellLastRenderAt > 0 ? now - streamingShellLastRenderAt : STREAMING_SHELL_RENDER_INTERVAL_MS;
+      if (elapsed >= STREAMING_SHELL_RENDER_INTERVAL_MS || typeof setTimeout !== "function") {
+        scheduleStreamingShellFrameNow();
+      } else {
+        const waitMs = Math.max(1, STREAMING_SHELL_RENDER_INTERVAL_MS - elapsed);
+        streamingShellThrottleTimer = setTimeout(() => {
+          streamingShellThrottleTimer = null;
+          if (!streamingShellPendingRender) return;
+          scheduleStreamingShellFrameNow();
+        }, waitMs);
       }
     }
 
@@ -2415,11 +2498,12 @@
           ? rawShell.id
           : null;
         const quiet = Boolean(rawShell.quiet);
+        const cappedOutput = capStreamingShellOutput(rawShell.output);
         if (
           state.streamingShell &&
           id !== null &&
           state.streamingShell.id === id &&
-          state.streamingShell.output.length > rawShell.output.length
+          state.streamingShell.output.length > cappedOutput.length
         ) {
           if (!state.streamingShell.command && rawShell.command) {
             state.streamingShell.command = rawShell.command;
@@ -2432,9 +2516,10 @@
         state.streamingShell = {
           id,
           command: rawShell.command,
-          output: rawShell.output,
+          output: cappedOutput,
           quiet,
         };
+        streamingShellLastRenderAt = 0;
         cancelStreamingShellFrame();
         renderStreamingShellNow();
       } else if (rawShell === null) {
@@ -2456,6 +2541,7 @@
         output: "",
         quiet,
       };
+      streamingShellLastRenderAt = 0;
       cancelStreamingShellFrame();
       renderStreamingShellNow();
     }
@@ -2475,10 +2561,11 @@
           output: "",
           quiet: false,
         };
+        streamingShellLastRenderAt = 0;
       } else if (id !== null && state.streamingShell.id === null) {
         state.streamingShell.id = id;
       }
-      state.streamingShell.output += payload.chunk;
+      state.streamingShell.output = capStreamingShellOutput(state.streamingShell.output + payload.chunk);
       scheduleStreamingShellRender();
     }
 
@@ -2538,8 +2625,10 @@
       }
       if (typeof payload.text === "string") {
         state.streamingDraft.text = payload.text;
+        state.streamingDraft.activeTool = null;
       } else if (typeof payload.delta === "string") {
         state.streamingDraft.text += payload.delta;
+        state.streamingDraft.activeTool = null;
       }
       scheduleStreamingDraftRender();
     }
@@ -2576,6 +2665,7 @@
       try {
         res = await fetchWithRetry(url);
       } catch (err) {
+        if (pollingStopped) return;
         appendConversationError("Failed to fetch /api/session/events: " + (err && err.message ? err.message : String(err)));
         return;
       }
@@ -3037,8 +3127,13 @@
           }
           const nextReply = createReply(entry.text, entry.ts, hasValidSeq ? entry.seq : null);
           if (entry.queued) {
-            if (hasValidSeq) queuedUserSeqs.push(entry.seq);
-            queuedReplies.push(nextReply);
+            if (entry.interrupt === true) {
+              if (hasValidSeq) queuedUserSeqs.unshift(entry.seq);
+              queuedReplies.unshift(nextReply);
+            } else {
+              if (hasValidSeq) queuedUserSeqs.push(entry.seq);
+              queuedReplies.push(nextReply);
+            }
           } else {
             finalizeReply(threadEl, activeReply);
             activeReply = nextReply;
@@ -3861,8 +3956,8 @@
         return true;
       } finally {
         uploadsInFlight = Math.max(0, uploadsInFlight - 1);
-        if (sendBtn) sendBtn.disabled = !surfaceToken || uploadsInFlight > 0;
         if (attachBtn) attachBtn.disabled = !surfaceToken || uploadsInFlight > 0;
+        updateComposerMode();
       }
     }
 
@@ -4059,6 +4154,12 @@
       }
     }
 
+    function revokeAllMessageObjectUrls() {
+      for (const seq of Array.from(activeObjectUrlsBySeq.keys())) {
+        revokeMessageObjectUrl(seq);
+      }
+    }
+
     function resetAttachmentMarkerButtons(entryEl, exceptBtn) {
       if (!entryEl || typeof entryEl.querySelectorAll !== "function") return;
       const btns = entryEl.querySelectorAll(".msg-marker-image, .msg-marker-file");
@@ -4224,11 +4325,23 @@
         btn.disabled = true;
       }
       const route = "/api/session/approvals/" + encodeURIComponent(id);
-      const res = await fetchWithRetry(route, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ answer })
-      });
+      let res;
+      try {
+        res = await fetchWithRetry(route, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ answer })
+        });
+      } catch (err) {
+        setErr(route + " failed: " + (err && err.message ? err.message : String(err)));
+        if (rec) rec.inFlight = false;
+        if (surfaceToken && (!rec || rec.answer === null)) {
+          for (const btn of btns) {
+            btn.disabled = false;
+          }
+        }
+        return;
+      }
       if (!res.ok) {
         const errMsg = await parseErrorPayload(res, route);
         setErr(errMsg);
@@ -4418,6 +4531,13 @@
           return;
         }
         const willQueue = sessionBusy && !interrupt;
+        const restoreShellInput = () => {
+          if (input.value === "") {
+            input.value = rawInput;
+            resizeComposer();
+            updateComposerMode();
+          }
+        };
         shellInFlight = true;
         setComposerError("");
         input.value = "";
@@ -4440,6 +4560,7 @@
           if (!res.ok) {
             const errMsg = await parseErrorPayload(res, "/api/shell");
             setComposerError(errMsg);
+            restoreShellInput();
             return;
           }
           let data;
@@ -4447,6 +4568,7 @@
             data = await res.json();
           } catch (err) {
             setComposerError("/api/shell returned invalid JSON: " + (err && err.message ? err.message : String(err)));
+            restoreShellInput();
             return;
           }
           const historyText = (quiet ? "!! " : "! ") + command;
@@ -4461,6 +4583,7 @@
           }
           if (!isPlainObject(data) || typeof data.seq !== "number" || !Number.isFinite(data.seq)) {
             setComposerError("/api/shell: missing or invalid field seq");
+            restoreShellInput();
             return;
           }
           composerHistorySeqs.add(data.seq);
@@ -4468,6 +4591,9 @@
           recordShellHistoryCommand(historyText);
           resetComposerHistoryNavigation(true);
           setComposerError("");
+        } catch (err) {
+          setComposerError("/api/shell failed: " + (err && err.message ? err.message : String(err)));
+          restoreShellInput();
         } finally {
           shellInFlight = false;
           removePendingShellCard();
@@ -4521,8 +4647,10 @@
         pendingPastes.clear();
         nextPasteNumber = 0;
         renderAttachedReports();
+      } catch (err) {
+        setComposerError("/api/session/messages failed: " + (err && err.message ? err.message : String(err)));
       } finally {
-        sendBtn.disabled = !surfaceToken || uploadsInFlight > 0;
+        sendBtn.disabled = !surfaceToken || uploadsInFlight > 0 || shellInFlight;
       }
     }
 
@@ -4534,11 +4662,18 @@
         if (prevModel) select.value = prevModel;
         return;
       }
-      const res = await fetchWithRetry("/api/session/model", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model: nextModel })
-      });
+      let res;
+      try {
+        res = await fetchWithRetry("/api/session/model", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model: nextModel })
+        });
+      } catch (err) {
+        setHeaderError("/api/session/model failed: " + (err && err.message ? err.message : String(err)));
+        if (prevModel) select.value = prevModel;
+        return;
+      }
       if (!res.ok) {
         const errMsg = await parseErrorPayload(res, "/api/session/model");
         setHeaderError(errMsg);
@@ -4578,11 +4713,18 @@
         revertSelect();
         return;
       }
-      const res = await fetchWithRetry("/api/session/effort", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ effort: nextEffort })
-      });
+      let res;
+      try {
+        res = await fetchWithRetry("/api/session/effort", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ effort: nextEffort })
+        });
+      } catch (err) {
+        setHeaderError("/api/session/effort failed: " + (err && err.message ? err.message : String(err)));
+        revertSelect();
+        return;
+      }
       if (!res.ok) {
         const errMsg = await parseErrorPayload(res, "/api/session/effort");
         setHeaderError(errMsg);

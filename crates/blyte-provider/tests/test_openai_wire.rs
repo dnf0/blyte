@@ -384,3 +384,60 @@ fn openrouter_claude_skips_empty_text_only_content_arrays() {
     assert_eq!(msgs2[5]["content"][0]["cache_control"]["type"], "ephemeral");
     assert_eq!(msgs2[2]["content"][0]["cache_control"]["type"], "ephemeral");
 }
+
+#[test]
+fn assistant_prose_followed_by_tool_calls_merges_into_single_message() {
+    let req = Request {
+        system: "be brief".into(),
+        messages: vec![
+            Message::User("inspect".into()),
+            Message::Assistant("Checking files now.".into()),
+            Message::ToolCall {
+                id: "c1".into(),
+                name: "read".into(),
+                arguments: json!({"path": "a.rs"}),
+                signature: None,
+            },
+            Message::ToolCall {
+                id: "c2".into(),
+                name: "bash".into(),
+                arguments: json!({"command": "ls"}),
+                signature: None,
+            },
+            Message::ToolResult {
+                id: "c1".into(),
+                name: "read".into(),
+                content: "fn a() {}".into(),
+                is_error: false,
+            },
+            Message::ToolResult {
+                id: "c2".into(),
+                name: "bash".into(),
+                content: "a.rs".into(),
+                is_error: false,
+            },
+            Message::Assistant("All done.".into()),
+        ],
+        ..Default::default()
+    };
+
+    let b = provider().body(&req);
+    let m = b["messages"].as_array().unwrap();
+    assert_eq!(
+        m.len(),
+        6,
+        "system, user, merged assistant, 2 tool results, final assistant: {m:?}"
+    );
+    assert_eq!(m[2]["role"], "assistant");
+    assert_eq!(m[2]["content"], "Checking files now.");
+    let calls = m[2]["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["id"], "c1");
+    assert_eq!(calls[0]["function"]["name"], "read");
+    assert_eq!(calls[1]["id"], "c2");
+    assert_eq!(calls[1]["function"]["name"], "bash");
+
+    assert_eq!(m[5]["role"], "assistant");
+    assert_eq!(m[5]["content"], "All done.");
+    assert!(m[5].get("tool_calls").is_none());
+}

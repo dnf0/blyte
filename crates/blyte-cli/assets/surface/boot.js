@@ -328,6 +328,13 @@
         });
       }
 
+      const mapRefreshBtn = document.getElementById("map-refresh");
+      if (mapRefreshBtn) {
+        mapRefreshBtn.addEventListener("click", () => {
+          refreshMap();
+        });
+      }
+
       document.getElementById("map-wide").addEventListener("click", () => {
         mapWide = !mapWide;
         renderMapChrome();
@@ -422,6 +429,10 @@
 
       const sysEl = document.getElementById("map-system");
       sysEl.addEventListener("click", (e) => {
+        if (e.target.closest("[data-map-retry]")) {
+          refreshMap();
+          return;
+        }
         const unitBtn = e.target.closest("[data-unit-id]");
         if (unitBtn) {
           const uid = unitBtn.dataset.unitId;
@@ -451,6 +462,10 @@
       });
 
       document.getElementById("map-data").addEventListener("click", (e) => {
+        if (e.target.closest("[data-map-retry]")) {
+          refreshMap();
+          return;
+        }
         const row = e.target.closest("[data-struct-id]");
         if (row) {
           const sid = row.dataset.structId;
@@ -484,8 +499,12 @@
         }
       });
 
-      window.addEventListener("beforeunload", disconnectSessionStream);
-      window.addEventListener("pagehide", disconnectSessionStream);
+      const handleSurfaceUnload = () => {
+        disconnectSessionStream();
+        revokeAllMessageObjectUrls();
+      };
+      window.addEventListener("beforeunload", handleSurfaceUnload);
+      window.addEventListener("pagehide", handleSurfaceUnload);
 
       const switcherBtn = document.getElementById("surface-switcher");
       if (switcherBtn) {
@@ -751,7 +770,17 @@
       try {
         while (!pollingStopped) {
           const url = "/api/session/events?after=" + encodeURIComponent(String(lastSeqSeen)) + "&wait_ms=25000";
-          const res = await fetchWithRetry(url);
+          let res;
+          try {
+            res = await fetchWithRetry(url);
+          } catch (err) {
+            if (pollingStopped) {
+              return;
+            }
+            appendConversationError("Failed to fetch /api/session/events: " + (err && err.message ? err.message : String(err)));
+            await new Promise(resolve => setTimeout(resolve, 2000));
+            continue;
+          }
           if (res.status === 403 || pollingStopped) {
             return;
           }
@@ -787,8 +816,17 @@
     }
 
     async function loadInitialSession() {
-      const res = await fetchWithRetry("/api/session");
-      if (res.status === 403) {
+      let res;
+      try {
+        res = await fetchWithRetry("/api/session");
+      } catch (err) {
+        if (pollingStopped) {
+          return;
+        }
+        appendConversationError("Failed to fetch /api/session: " + (err && err.message ? err.message : String(err)));
+        return;
+      }
+      if (res.status === 403 || pollingStopped) {
         return;
       }
       if (!res.ok) {

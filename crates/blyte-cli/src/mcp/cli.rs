@@ -111,7 +111,7 @@ pub fn run_with_all_paths(
     match &args.action {
         McpAction::List { json } => run_list(user_path, project_root, trust_path, *json, out, err),
         McpAction::Add(add_args) => run_add(user_path, add_args, out, err),
-        McpAction::Remove { name } => run_remove(user_path, name, out, err),
+        McpAction::Remove { name } => run_remove(user_path, auth_path, name, out, err),
         McpAction::Auth { name, no_open } => run_auth(
             user_path,
             project_root,
@@ -569,10 +569,22 @@ fn run_add(user_path: &Path, args: &McpAddArgs, out: &mut impl Write, err: &mut 
     0
 }
 
-fn run_remove(user_path: &Path, name: &str, out: &mut impl Write, err: &mut impl Write) -> i32 {
+fn run_remove(
+    user_path: &Path,
+    auth_path: &Path,
+    name: &str,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> i32 {
     if let Err(e) = remove_user_server(user_path, name) {
         let _ = writeln!(err, "error: {e}");
         return 1;
+    }
+    if let Err(e) = logout_server(auth_path, name) {
+        let _ = writeln!(
+            err,
+            "warning: removed MCP server '{name}', but failed to clear OAuth credentials: {e}"
+        );
     }
     let _ = writeln!(
         out,
@@ -627,6 +639,59 @@ mod tests {
         assert!(
             stderr.contains("parent directory"),
             "expected parent directory error, got: {stderr}"
+        );
+    }
+
+    #[test]
+    fn run_remove_clears_stored_oauth_credentials() {
+        let td = tempfile::tempdir().unwrap();
+        let user_path = td.path().join("mcp.json");
+        let trust_path = td.path().join("mcp-trust.json");
+        let auth_path = td.path().join("mcp-auth.json");
+
+        let cfg = ServerConfig::http(
+            "https://mcp.example.test",
+            BTreeMap::new(),
+            crate::mcp::config::ApprovalPolicy::ReadOnly,
+        );
+        add_user_server(&user_path, "remote", cfg, false).unwrap();
+
+        let mut store = McpAuthStore::default();
+        store.servers.insert(
+            "remote".to_string(),
+            crate::mcp::oauth::StoredServerAuth {
+                access_token: Some("secret-access".to_string()),
+                ..Default::default()
+            },
+        );
+        store.save(&auth_path).unwrap();
+        assert!(McpAuthStore::load(&auth_path)
+            .unwrap()
+            .servers
+            .contains_key("remote"));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_all_paths(
+            &McpArgs {
+                action: McpAction::Remove {
+                    name: "remote".to_string(),
+                },
+            },
+            &user_path,
+            None,
+            &trust_path,
+            &auth_path,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(
+            !McpAuthStore::load(&auth_path)
+                .unwrap()
+                .servers
+                .contains_key("remote"),
+            "OAuth credentials for removed server must be cleared"
         );
     }
 }

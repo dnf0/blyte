@@ -133,7 +133,12 @@ impl FakePublisher {
 }
 
 impl Publisher for FakePublisher {
-    fn push_branch(&self, _root: &Path, branch: &str) -> Result<(), String> {
+    fn push_branch(
+        &self,
+        _root: &Path,
+        branch: &str,
+        _expected_remote_sha: Option<&str>,
+    ) -> Result<(), String> {
         self.push_calls.lock().unwrap().push(PushCall {
             branch: branch.to_string(),
         });

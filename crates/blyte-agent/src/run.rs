@@ -417,17 +417,10 @@ pub fn retry_delay(attempt: u32) -> Duration {
     retry_delay_with_seed(attempt, std::process::id() as u64)
 }
 
-/// How long the server asked us to wait, if it said: Gemini puts `"retryDelay": "37s"` in a
-/// 429's body. Capped at 120 seconds.
+/// How long the server asked us to wait, if it said: HTTP `Retry-After` headers
+/// (`[retry-after: <N>s]`) or Gemini's `"retryDelay": "<N>s"` field. Capped at 120 seconds.
 pub fn server_retry_hint(e: &ProviderError) -> Option<Duration> {
-    let ProviderError::Api { body, .. } = e else {
-        return None;
-    };
-    let key = "\"retryDelay\"";
-    let rest = &body[body.find(key)? + key.len()..];
-    let value = &rest[rest.find('"')? + 1..];
-    let secs: f64 = value[..value.find('s')?].trim().parse().ok()?;
-    Some(Duration::from_secs_f64(secs.max(0.0)).min(Duration::from_secs(120)))
+    e.retry_after().map(|d| d.min(Duration::from_secs(120)))
 }
 
 /// Wait before retry `attempt` (1-based): the backoff, or the server's hint when it is longer.
@@ -2036,11 +2029,17 @@ impl<'a> Runner<'a> {
 
                     if can_run_parallel {
                         if deadline.is_some_and(|d| now() >= d) {
+                            push_aborted_tool_results(
+                                history,
+                                redactor,
+                                &resp.tool_calls[range.start..],
+                                "budget exhausted: deadline exceeded",
+                            );
                             report.turn_usage.last_mut().unwrap().tools_ms =
                                 now().saturating_duration_since(tools_start).as_millis() as u64;
                             return (Outcome::BudgetExhausted, report);
                         }
-                        let batch = &resp.tool_calls[range];
+                        let batch = &resp.tool_calls[range.clone()];
                         let inputs: Vec<String> = batch.iter().map(format_tool_input).collect();
                         for (call, input) in batch.iter().zip(inputs.iter()) {
                             self.emit(Event::ToolStart {
@@ -2115,7 +2114,9 @@ impl<'a> Runner<'a> {
                                 })
                                 .collect()
                         });
-                        for ((call, input), mut outcome) in batch.iter().zip(inputs).zip(outcomes) {
+                        for (offset, ((call, input), mut outcome)) in
+                            batch.iter().zip(inputs).zip(outcomes).enumerate()
+                        {
                             report.tool_calls += 1;
                             *report.tool_counts.entry(call.name.clone()).or_default() += 1;
                             if !matches!(call.name.as_str(), "read" | "grep" | "glob") {
@@ -2177,6 +2178,12 @@ impl<'a> Runner<'a> {
                             if repeats >= READ_LOOP_LIMIT && read_loop_turn.is_none() {
                                 report.read_loop = true;
                                 if !self.research {
+                                    push_aborted_tool_results(
+                                        history,
+                                        redactor,
+                                        &resp.tool_calls[range.start + offset + 1..],
+                                        "budget exhausted: repeated read loop detected",
+                                    );
                                     report.turn_usage.last_mut().unwrap().tools_ms =
                                         now().saturating_duration_since(tools_start).as_millis()
                                             as u64;
@@ -2188,7 +2195,7 @@ impl<'a> Runner<'a> {
                         continue;
                     }
 
-                    for call in &resp.tool_calls[range] {
+                    for (offset, call) in resp.tool_calls[range.clone()].iter().enumerate() {
                         if interrupted_during_tools
                             || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
                         {
@@ -2202,6 +2209,12 @@ impl<'a> Runner<'a> {
                             continue;
                         }
                         if deadline.is_some_and(|d| now() >= d) {
+                            push_aborted_tool_results(
+                                history,
+                                redactor,
+                                &resp.tool_calls[range.start + offset..],
+                                "budget exhausted: deadline exceeded",
+                            );
                             report.turn_usage.last_mut().unwrap().tools_ms =
                                 now().saturating_duration_since(tools_start).as_millis() as u64;
                             return (Outcome::BudgetExhausted, report);
@@ -2322,6 +2335,12 @@ impl<'a> Runner<'a> {
                         if repeats >= READ_LOOP_LIMIT && read_loop_turn.is_none() {
                             report.read_loop = true;
                             if !self.research {
+                                push_aborted_tool_results(
+                                    history,
+                                    redactor,
+                                    &resp.tool_calls[range.start + offset + 1..],
+                                    "budget exhausted: repeated read loop detected",
+                                );
                                 report.turn_usage.last_mut().unwrap().tools_ms =
                                     now().saturating_duration_since(tools_start).as_millis() as u64;
                                 return (Outcome::BudgetExhausted, report);
@@ -2776,6 +2795,26 @@ fn hash_message_for_redaction(m: &Message) -> u64 {
 fn push_redacted(history: &mut Vec<Message>, redactor: &crate::redact::Redactor, mut msg: Message) {
     redactor.redact_message_in_place(&mut msg);
     history.push(msg);
+}
+
+fn push_aborted_tool_results(
+    history: &mut Vec<Message>,
+    redactor: &crate::redact::Redactor,
+    remaining_calls: &[blyte_provider::ToolCall],
+    reason: &str,
+) {
+    for call in remaining_calls {
+        push_redacted(
+            history,
+            redactor,
+            Message::ToolResult {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                content: reason.to_string(),
+                is_error: true,
+            },
+        );
+    }
 }
 
 fn format_tool_input(call: &blyte_provider::ToolCall) -> String {

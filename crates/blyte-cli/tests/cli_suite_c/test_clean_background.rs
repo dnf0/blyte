@@ -168,7 +168,9 @@ fn test_clean_quiet_live_lock_exits_zero_and_removes_nothing() {
     let root = repo.path();
 
     let lock_path = root.join(".wt/clean.lock");
-    write_file(&lock_path, &format!("{}\n", std::process::id()));
+    let _guard = blyte_cli::clean::try_acquire_worktree_lock(&lock_path)
+        .unwrap()
+        .expect("should acquire clean.lock");
 
     let out = Command::new(env!("CARGO_BIN_EXE_blyte"))
         .args(["clean", "--quiet"])
@@ -190,7 +192,7 @@ fn test_clean_quiet_live_lock_exits_zero_and_removes_nothing() {
 }
 
 #[test]
-fn test_clean_quiet_dead_lock_replaces_and_removes_lock_afterwards() {
+fn test_clean_quiet_unlocked_stale_lock_file_runs_and_releases_lock() {
     let repo = setup_repo_with_runs(&["A"], &[]);
     let root = repo.path();
 
@@ -217,16 +219,11 @@ fn test_clean_quiet_dead_lock_replaces_and_removes_lock_afterwards() {
     assert!(out.stdout.is_empty());
     assert!(
         !root.join(".wt/A").exists(),
-        "A should be removed after replacing stale lock"
+        "A should be removed after acquiring unlocked lock file"
     );
     assert!(
-        !lock_path.exists(),
-        "clean.lock should be removed when clean ends"
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("clean.lock"),
-        "expected stderr to mention replacing stale lock, got: {stderr}"
+        !blyte_cli::clean::is_worktree_lock_active(&lock_path).unwrap(),
+        "clean.lock must not remain locked after clean exits"
     );
 }
 
@@ -491,5 +488,59 @@ fn test_unix_timestamp_secs_errors_before_epoch() {
     assert!(
         err.contains("Unix epoch"),
         "error must name Unix epoch, got: {err}"
+    );
+}
+
+#[test]
+fn test_try_claim_background_clean_slot_respects_flock_clean_lock() {
+    let repo = setup_repo_with_runs(&["A"], &[]);
+    let root = repo.path();
+    let lock_path = root.join(".wt/clean.lock");
+
+    let guard = blyte_cli::clean::try_acquire_worktree_lock(&lock_path)
+        .unwrap()
+        .expect("should acquire clean.lock");
+    assert!(
+        !blyte_cli::clean::try_claim_background_clean_slot(root, 10_000).unwrap(),
+        "background clean slot must not be claimed while clean.lock is held"
+    );
+    drop(guard);
+
+    assert!(
+        blyte_cli::clean::try_claim_background_clean_slot(root, 10_000).unwrap(),
+        "background clean slot must be claimable once clean.lock is released"
+    );
+}
+
+#[test]
+fn test_combine_acquires_combine_lock_and_clean_recognizes_combine_worktree_lock() {
+    let repo = setup_repo_with_runs(&["A"], &[]);
+    let root = repo.path();
+    let combine_wt = root.join(".wt/combine-req-lock");
+    std::fs::create_dir_all(&combine_wt).unwrap();
+    let combine_lock = root.join(".wt/combine-req-lock.lock");
+
+    let guard = blyte_cli::clean::try_acquire_worktree_lock(&combine_lock)
+        .unwrap()
+        .expect("should acquire combine-req-lock.lock");
+    assert!(
+        blyte_cli::clean::is_check_worktree_locked(root, &combine_wt).unwrap(),
+        "clean must recognize active .wt/combine-<req>.lock"
+    );
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = blyte_cli::combine::combine_in(root, "req-lock", &mut out, &mut err);
+    assert_eq!(code, 2);
+    let stderr = String::from_utf8_lossy(&err);
+    assert!(
+        stderr.contains("already running"),
+        "combine must refuse when .wt/combine-<req>.lock is held, got: {stderr}"
+    );
+
+    drop(guard);
+    assert!(
+        !blyte_cli::clean::is_check_worktree_locked(root, &combine_wt).unwrap(),
+        "combine worktree lock must report inactive once released"
     );
 }

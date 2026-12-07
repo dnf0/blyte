@@ -66,9 +66,9 @@ pub enum Command {
         #[arg(long)]
         stopped: bool,
     },
-    /// Open a running surface's page by name
+    /// Open a running surface's page by name (or the current folder's surface)
     Open {
-        name: String,
+        name: Option<String>,
         /// Open the surface in an app window (`app`, default) or the default browser (`browser`)
         #[arg(long = "open-in", value_name = "app|browser")]
         open_in: Option<String>,

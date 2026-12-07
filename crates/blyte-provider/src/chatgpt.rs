@@ -377,51 +377,47 @@ impl ChatGpt {
                     continue;
                 }
 
-                let v: Value = serde_json::from_str(data)
-                    .map_err(|e| ProviderError::Parse(format!("failed to parse SSE data: {e}")))?;
-
-                if current_event.as_deref() == Some("error") {
-                    let msg = v
-                        .get("message")
-                        .and_then(|m| m.as_str())
-                        .unwrap_or(data)
-                        .to_string();
-                    return Err(ProviderError::Parse(msg));
-                }
+                let v: Value = match serde_json::from_str(data) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if current_event.as_deref() == Some("error") {
+                            return Err(ProviderError::Api {
+                                status: 500,
+                                body: data.to_string(),
+                            });
+                        }
+                        return Err(ProviderError::Parse(format!(
+                            "failed to parse SSE data: {e}"
+                        )));
+                    }
+                };
 
                 let event_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
 
-                if event_type == "response.failed" {
-                    let msg = v
+                if event_type == "response.failed"
+                    || current_event.as_deref() == Some("response.failed")
+                {
+                    let err_obj = v
                         .get("response")
                         .and_then(|r| r.get("error"))
-                        .map(|e| {
-                            if let Some(m) = e.get("message").and_then(|m| m.as_str()) {
-                                m.to_string()
-                            } else if let Some(s) = e.as_str() {
-                                s.to_string()
-                            } else {
-                                e.to_string()
-                            }
-                        })
-                        .unwrap_or_else(|| "response.failed".to_string());
-                    return Err(ProviderError::Parse(msg));
+                        .filter(|e| !e.is_null())
+                        .or_else(|| v.get("error").filter(|e| !e.is_null()))
+                        .unwrap_or(&v);
+                    return Err(ProviderError::Api {
+                        status: chatgpt_error_status(err_obj, &v, data)?,
+                        body: data.to_string(),
+                    });
                 }
 
-                if event_type == "error" || (v.get("error").is_some() && !v["error"].is_null()) {
-                    let err_obj = v.get("error");
-                    let msg = err_obj
-                        .map(|e| {
-                            if let Some(m) = e.get("message").and_then(|m| m.as_str()) {
-                                m.to_string()
-                            } else if let Some(s) = e.as_str() {
-                                s.to_string()
-                            } else {
-                                e.to_string()
-                            }
-                        })
-                        .unwrap_or_else(|| "error event".to_string());
-                    return Err(ProviderError::Parse(msg));
+                if current_event.as_deref() == Some("error")
+                    || event_type == "error"
+                    || v.get("error").is_some_and(|e| !e.is_null())
+                {
+                    let err_obj = v.get("error").filter(|e| !e.is_null()).unwrap_or(&v);
+                    return Err(ProviderError::Api {
+                        status: chatgpt_error_status(err_obj, &v, data)?,
+                        body: data.to_string(),
+                    });
                 }
 
                 if event_type == "response.output_text.delta" {
@@ -480,10 +476,28 @@ impl ChatGpt {
                             _ => {}
                         }
                     }
-                } else if event_type == "response.completed" {
+                } else if event_type == "response.completed"
+                    || event_type == "response.incomplete"
+                    || current_event.as_deref() == Some("response.completed")
+                    || current_event.as_deref() == Some("response.incomplete")
+                {
+                    let is_incomplete = event_type == "response.incomplete"
+                        || current_event.as_deref() == Some("response.incomplete");
                     if let Some(resp) = v.get("response") {
-                        if let Some(status) = resp.get("status").and_then(|s| s.as_str()) {
+                        if let Some(status) = resp
+                            .get("status")
+                            .and_then(|s| s.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
                             finish_reason = Some(status.to_string());
+                        } else if is_incomplete {
+                            let reason = resp
+                                .get("incomplete_details")
+                                .and_then(|d| d.get("reason"))
+                                .and_then(|r| r.as_str())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("incomplete");
+                            finish_reason = Some(reason.to_string());
                         }
                         if let Some(u) = resp.get("usage") {
                             let input_tokens =
@@ -511,6 +525,8 @@ impl ChatGpt {
                                 thinking,
                             };
                         }
+                    } else if is_incomplete {
+                        finish_reason = Some("incomplete".to_string());
                     }
                 }
             }
@@ -530,6 +546,105 @@ impl ChatGpt {
         let deadline = std::time::Instant::now() + cap;
         Self::parse_sse_reader(std::io::Cursor::new(text.as_bytes()), cap, cap, deadline)
     }
+}
+
+fn extract_chatgpt_error_status(obj: &Value) -> Option<u16> {
+    if let Some(status) = obj
+        .get("status")
+        .and_then(Value::as_u64)
+        .and_then(|c| u16::try_from(c).ok())
+        .filter(|&c| (400..=599).contains(&c))
+    {
+        return Some(status);
+    }
+    if let Some(code) = obj
+        .get("code")
+        .and_then(Value::as_u64)
+        .and_then(|c| u16::try_from(c).ok())
+        .filter(|&c| (400..=599).contains(&c))
+    {
+        return Some(code);
+    }
+    if let Some(code_str) = obj.get("code").and_then(Value::as_str) {
+        let lower = code_str.trim().to_ascii_lowercase();
+        if let Ok(code) = lower.parse::<u16>() {
+            if (400..=599).contains(&code) {
+                return Some(code);
+            }
+        }
+        match lower.as_str() {
+            "rate_limit_exceeded"
+            | "rate_limit_error"
+            | "rate_limit"
+            | "too_many_requests"
+            | "insufficient_quota"
+            | "usage_limit_reached"
+            | "quota_exceeded" => return Some(429),
+            "invalid_api_key"
+            | "authentication_error"
+            | "unauthorized"
+            | "unauthenticated"
+            | "token_expired"
+            | "expired_token"
+            | "invalid_token"
+            | "account_deactivated" => return Some(401),
+            "permission_error"
+            | "permission_denied"
+            | "forbidden"
+            | "access_denied"
+            | "unsupported_country_region_territory" => return Some(403),
+            "invalid_request_error"
+            | "invalid_request"
+            | "context_length_exceeded"
+            | "invalid_value"
+            | "bad_request"
+            | "missing_required_parameter" => return Some(400),
+            "not_found_error" | "not_found" | "model_not_found" => return Some(404),
+            "timeout" | "request_timeout" => return Some(408),
+            "bad_gateway" => return Some(502),
+            "overloaded_error"
+            | "overloaded"
+            | "server_overloaded"
+            | "service_unavailable"
+            | "engine_overloaded"
+            | "capacity_exceeded" => return Some(503),
+            "gateway_timeout" => return Some(504),
+            "server_error" | "internal_error" | "internal_server_error" => return Some(500),
+            _ => {
+                if lower.contains("rate_limit") || lower.contains("quota") {
+                    return Some(429);
+                }
+                if lower.contains("overloaded") || lower.contains("unavailable") {
+                    return Some(503);
+                }
+            }
+        }
+    }
+    if let Some(err_type) = obj.get("type").and_then(Value::as_str) {
+        match err_type.trim().to_ascii_lowercase().as_str() {
+            "invalid_request_error" => return Some(400),
+            "authentication_error" | "unauthorized" => return Some(401),
+            "permission_error" | "forbidden" => return Some(403),
+            "not_found_error" => return Some(404),
+            "rate_limit_error" | "rate_limit_exceeded" | "insufficient_quota" | "tokens" => {
+                return Some(429);
+            }
+            "overloaded_error" | "service_unavailable" => return Some(503),
+            "server_error" | "api_error" => return Some(500),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn chatgpt_error_status(err: &Value, root: &Value, data: &str) -> Result<u16, ProviderError> {
+    extract_chatgpt_error_status(err)
+        .or_else(|| extract_chatgpt_error_status(root))
+        .ok_or_else(|| {
+            ProviderError::Parse(format!(
+                "ChatGPT SSE error payload lacks a recognized status, code, or type: {data}"
+            ))
+        })
 }
 
 fn should_parse_sse_event(event_name: Option<&str>, want_text_deltas: bool) -> bool {

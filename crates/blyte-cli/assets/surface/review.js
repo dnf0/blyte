@@ -1213,6 +1213,9 @@
         if (typeof checkCurrentSurfaceRunsAttention === "function") {
           checkCurrentSurfaceRunsAttention(liveRuns.runs);
         }
+      } catch (err) {
+        if (pollingStopped) return;
+        setRunsError("/api/runs failed: " + (err && err.message ? err.message : String(err)));
       } finally {
         runsFetchInFlight = false;
         if (runsRefetchNeeded && !pollingStopped) {
@@ -1260,6 +1263,10 @@
         if (typeof checkCurrentSurfaceRequestsAttention === "function") {
           checkCurrentSurfaceRequestsAttention(liveRequests);
         }
+      } catch (err) {
+        if (pollingStopped) return;
+        requestsError = "/api/requests failed: " + (err && err.message ? err.message : String(err));
+        renderRequestsPanel(false);
       } finally {
         requestsFetchInFlight = false;
         if (requestsRefetchNeeded && !pollingStopped) {
@@ -1303,6 +1310,9 @@
         requestCardErrors.delete(requestId);
         await fetchRequests();
         return true;
+      } catch (err) {
+        requestCardErrors.set(requestId, route + " failed: " + (err && err.message ? err.message : String(err)));
+        return false;
       } finally {
         requestPushInFlight.delete(requestId);
         renderRequestsPanel(true);
@@ -1356,6 +1366,9 @@
         requestPrDrafts.delete(requestId);
         await fetchRequests();
         return true;
+      } catch (err) {
+        requestCardErrors.set(requestId, route + " failed: " + (err && err.message ? err.message : String(err)));
+        return false;
       } finally {
         requestPrInFlight.delete(requestId);
         renderRequestsPanel(true);
@@ -1518,6 +1531,13 @@
       cardErrors.delete(runKey);
       if (openReportKey === runKey) {
         reportReaderError = "";
+      }
+      if (action === "accept" || action === "redo") {
+        if (typeof invalidateMapState === "function") {
+          invalidateMapState();
+        } else {
+          mapState = null;
+        }
       }
       if (isOptimisticDismiss) {
         clearDecisionHeaderError();

@@ -65,6 +65,8 @@ pub struct Anthropic {
     api_key: String,
     api_root: String,
     model: String,
+    idle_timeout: Option<Duration>,
+    stream_cap: Option<Duration>,
 }
 
 impl Anthropic {
@@ -80,6 +82,8 @@ impl Anthropic {
             api_key: api_key.into(),
             api_root: API_ROOT.to_string(),
             model: DEFAULT_MODEL.into(),
+            idle_timeout: None,
+            stream_cap: None,
         }
     }
 
@@ -100,6 +104,8 @@ impl Anthropic {
             api_key,
             api_root: API_ROOT.to_string(),
             model: std::env::var("BLYTE_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into()),
+            idle_timeout: None,
+            stream_cap: None,
         })
     }
 
@@ -118,6 +124,13 @@ impl Anthropic {
     /// Overrides the API root URL (e.g. for local testing).
     pub fn with_api_root(mut self, api_root: impl Into<String>) -> Self {
         self.api_root = api_root.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_stream_timeouts(mut self, idle: Duration, cap: Duration) -> Self {
+        self.idle_timeout = Some(idle);
+        self.stream_cap = Some(cap);
         self
     }
 
@@ -870,21 +883,30 @@ impl Provider for Anthropic {
         on_text: &mut dyn FnMut(&str),
     ) -> Result<Response, ProviderError> {
         let url = format!("{}/messages", self.api_root);
-        let agent = crate::streaming_http_client();
+        let idle = self
+            .idle_timeout
+            .unwrap_or_else(|| Duration::from_secs(crate::model_idle_timeout_secs()));
+        let stream_cap = self
+            .stream_cap
+            .unwrap_or_else(|| Duration::from_secs(crate::model_stream_cap_secs()));
+        let agent = match self.idle_timeout {
+            Some(custom_idle) => crate::build_streaming_http_client(custom_idle),
+            None => crate::streaming_http_client().clone(),
+        };
         let started = Instant::now();
-        let stream_cap = Duration::from_secs(crate::model_stream_cap_secs());
         let cap = req.timeout.map_or(stream_cap, |t| stream_cap.min(t));
         let deadline = started.checked_add(cap);
 
-        let mut req_builder = agent
-            .post(&url)
-            .set("x-api-key", &self.api_key)
-            .set("anthropic-version", ANTHROPIC_VERSION)
-            .set("content-type", "application/json")
-            .set("accept", "text/event-stream");
-        if req.timeout.is_some() {
-            req_builder = req_builder.timeout(cap);
-        }
+        let req_builder = crate::apply_streaming_timeout(
+            agent
+                .post(&url)
+                .set("x-api-key", &self.api_key)
+                .set("anthropic-version", ANTHROPIC_VERSION)
+                .set("content-type", "application/json")
+                .set("accept", "text/event-stream"),
+            cap,
+            idle,
+        );
 
         let resp = req_builder.send_json(self.streaming_body(req));
 

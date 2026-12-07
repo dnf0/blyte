@@ -29,10 +29,23 @@ fn the_server_retry_hint_is_honoured_and_bounded() {
         server_retry_hint(&ProviderError::Transport("reset".into())),
         None
     );
-    // An absurd hint is capped.
     let long = r#"{"retryDelay": "900s"}"#;
     assert_eq!(
         server_retry_hint(&api(429, long)),
+        Some(Duration::from_secs(120))
+    );
+    let http_header = "[retry-after: 45s] rate limited";
+    assert_eq!(
+        server_retry_hint(&api(429, http_header)),
+        Some(Duration::from_secs(45))
+    );
+    assert_eq!(
+        retry_wait(&api(429, http_header), 1),
+        Duration::from_secs(45)
+    );
+    let http_header_capped = "[retry-after: 300s] rate limited";
+    assert_eq!(
+        server_retry_hint(&api(429, http_header_capped)),
         Some(Duration::from_secs(120))
     );
 }

@@ -1708,6 +1708,9 @@ fn execute_unbounded(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(1)
                 .max(1) as usize;
+            if lines.is_empty() && start == 1 {
+                return ToolOutcome::ok("(empty file)");
+            }
             let end = args
                 .get("end_line")
                 .and_then(|v| v.as_u64())
@@ -1910,62 +1913,31 @@ fn execute_unbounded(
                     MAX_MATCHES,
                     Arc::clone(protected),
                 ) {
-                    Ok(Some(res)) => return outcome(res.hits, Some(res.total_hits), res.skipped),
-                    Ok(None) => {}
-                    Err(e) => return ToolOutcome::err(e),
+                    Ok(Some(res)) => outcome(res.hits, Some(res.total_hits), res.skipped),
+                    Ok(None) => ToolOutcome::err(format!("invalid glob pattern: {pattern}")),
+                    Err(e) => ToolOutcome::err(e),
                 }
-            } else if let Ok(o) = shell.exec(
-                "if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then \
-                 git -c core.quotePath=off -c core.fsmonitor=false ls-files -co --exclude-standard; \
-                 else echo __BLYTE_NO_GIT__; fi",
-                &dir,
-                command_timeout,
-            ) {
-                if o.exit_code == 0 && !o.stdout.starts_with("__BLYTE_NO_GIT__") {
-                    if let Some(res) =
-                        crate::search::glob_filter_with_total(&o.stdout, &pattern, MAX_MATCHES)
-                    {
-                        return outcome(res.hits, Some(res.total_hits), 0);
-                    }
+            } else {
+                if !crate::search::is_valid_glob_pattern(&pattern) {
+                    return ToolOutcome::err(format!("invalid glob pattern: {pattern}"));
                 }
-            }
-            let cmd = format!(
-                "if shopt -s globstar 2>/dev/null; then \
-                     shopt -s nullglob dotglob 2>/dev/null; \
-                     printf '%s\\n' {pattern}; \
-                 elif command -v zsh >/dev/null 2>&1; then \
-                     zsh -c 'setopt null_glob glob_dots 2>/dev/null; printf \"%s\\n\" {pattern}'; \
-                 else \
-                     shopt -s nullglob dotglob 2>/dev/null; \
-                     printf '%s\\n' {pattern}; \
-                 fi | head -n {}",
-                MAX_MATCHES + 1
-            );
-            match shell.exec(&cmd, &dir, command_timeout) {
-                Ok(o) => {
-                    let raw_hits: Vec<String> = o
-                        .stdout
-                        .lines()
-                        .filter(|l| !l.trim().is_empty())
-                        .map(String::from)
-                        .collect();
-                    if let Some(protected) = local_protected {
-                        let mut hits = Vec::with_capacity(raw_hits.len());
-                        let mut skipped = 0usize;
-                        for hit in raw_hits {
-                            let full = dir.join(&hit);
-                            match crate::sandbox::is_protected_read_with(&full, &protected) {
-                                Ok(true) => skipped += 1,
-                                Ok(false) => hits.push(hit),
-                                Err(e) => return ToolOutcome::err(e),
-                            }
+                let list_cmd = "if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then \
+                     git -c core.quotePath=off -c core.fsmonitor=false ls-files -co --exclude-standard; \
+                     else find . -mindepth 1 \\( -name .git -prune \\) -o -print 2>/dev/null | sed 's|^\\./||'; fi";
+                match shell.exec(list_cmd, &dir, command_timeout) {
+                    Ok(o) if o.exit_code == 0 => {
+                        match crate::search::glob_filter_with_total(
+                            &o.stdout,
+                            &pattern,
+                            MAX_MATCHES,
+                        ) {
+                            Some(res) => outcome(res.hits, Some(res.total_hits), 0),
+                            None => ToolOutcome::err(format!("invalid glob pattern: {pattern}")),
                         }
-                        outcome(hits, None, skipped)
-                    } else {
-                        outcome(raw_hits, None, 0)
                     }
+                    Ok(o) => ToolOutcome::err(format!("glob failed: {}", o.merged().trim())),
+                    Err(e) => ToolOutcome::err(format!("glob failed: {e}")),
                 }
-                Err(e) => ToolOutcome::err(format!("glob failed: {e}")),
             }
         }
         "grep" => {

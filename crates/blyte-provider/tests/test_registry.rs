@@ -215,15 +215,15 @@ fn test_discover_all_models_enumerates_providers() {
     let temp_codex = tempfile::tempdir().unwrap();
     std::env::set_var("CODEX_HOME", temp_codex.path());
 
-    // Without credentials, discovery should report all 6 providers with missing key errors
     let results = discover_all_models();
-    assert_eq!(results.len(), 6);
+    assert_eq!(results.len(), 7);
 
     let provider_names: Vec<&str> = results.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(
         provider_names,
         vec![
             "Google Gemini",
+            "Vertex AI",
             "Anthropic Claude",
             "Ollama Cloud",
             "OpenAI",
@@ -238,6 +238,84 @@ fn test_discover_all_models_enumerates_providers() {
             other => panic!("expected MissingKey for {name}, got: {other:?}"),
         }
     }
+
+    clear_provider_env();
+}
+
+#[test]
+fn test_discover_all_models_vertex_adc_only_discovers_gemini_models() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    clear_provider_env();
+    let temp_codex = tempfile::tempdir().unwrap();
+    std::env::set_var("CODEX_HOME", temp_codex.path());
+    std::env::set_var("GOOGLE_CLOUD_PROJECT", "vertex-only-project");
+
+    let results = discover_all_models();
+    let vertex_entry = results
+        .iter()
+        .find(|(name, _)| name == "Vertex AI")
+        .expect("Vertex AI probe must be present");
+    let models = vertex_entry
+        .1
+        .as_ref()
+        .expect("Vertex AI discovery should succeed when GOOGLE_CLOUD_PROJECT is set");
+    assert!(
+        models
+            .iter()
+            .any(|m| m.id == "vertex/gemini-3.8-flash" && m.provider == "vertex"),
+        "expected vertex/gemini-3.8-flash in discovered models: {models:?}"
+    );
+    assert!(
+        models
+            .iter()
+            .any(|m| m.id == "vertex/gemini-4-argon" && m.provider == "vertex"),
+        "expected vertex/gemini-4-argon in discovered models: {models:?}"
+    );
+
+    let gemini_entry = results
+        .iter()
+        .find(|(name, _)| name == "Google Gemini")
+        .expect("Google Gemini probe must be present");
+    assert!(matches!(
+        gemini_entry.1,
+        Err(ProviderError::MissingKey("GEMINI_API_KEY"))
+    ));
+
+    clear_provider_env();
+}
+
+#[test]
+fn test_detect_provider_kind_bare_openai_prefixes_override_gemini_key() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    clear_provider_env();
+    std::env::set_var("GEMINI_API_KEY", "mock-gemini-key");
+
+    for model in [
+        "gpt-5", "gpt-5.5", "gpt-4o", "gpt-4.1", "o1", "o1-mini", "o3", "o3-mini", "o4", "o4-mini",
+    ] {
+        assert_eq!(
+            detect_provider_kind(Some(model)),
+            ProviderKind::OpenAi,
+            "expected bare OpenAI model '{model}' to route to OpenAI"
+        );
+    }
+
+    assert_eq!(
+        detect_provider_kind(Some("gpt-oss:20b")),
+        ProviderKind::Ollama
+    );
+    assert_eq!(
+        detect_provider_kind(Some("chatgpt/gpt-5")),
+        ProviderKind::ChatGpt
+    );
+    assert_eq!(
+        detect_provider_kind(Some("openrouter/openai/gpt-5")),
+        ProviderKind::OpenRouter
+    );
+    assert_eq!(
+        detect_provider_kind(Some("custom-model")),
+        ProviderKind::Gemini
+    );
 
     clear_provider_env();
 }

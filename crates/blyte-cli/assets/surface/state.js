@@ -111,6 +111,10 @@
     let streamingDraftPendingRender = false;
     let streamingDraftEl = null;
     let streamingShellFrameId = null;
+    let streamingShellThrottleTimer = null;
+    let streamingShellLastRenderAt = 0;
+    let streamingShellRenderedKey = null;
+    let streamingShellRenderedOutput = "";
     let streamingShellPendingRender = false;
     let streamingShellEl = null;
     let streamingDraftTurnEndRefreshInFlight = false;
@@ -149,6 +153,7 @@
     let mapTab = "runs";
     let mapWide = false;
     let mapState = null;
+    let mapLoadSeq = 0;
     let openMapGroup = null;
     let selectedMapUnit = null;
     let selectedMapStructure = null;
@@ -697,11 +702,17 @@
             refreshSurfacesInBackground();
           }
           return res;
-        } catch (_) {
+        } catch (err) {
+          if (pollingStopped || isMutation) {
+            throw err;
+          }
           setServerLost(true);
           const delay = RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)];
           attempt += 1;
           await new Promise(resolve => setTimeout(resolve, delay));
+          if (pollingStopped) {
+            throw err;
+          }
         }
       }
     }
@@ -780,7 +791,11 @@
           !isPlainObject(data.streaming_draft) ||
           typeof data.streaming_draft.turn_id !== "number" ||
           !Number.isFinite(data.streaming_draft.turn_id) ||
-          typeof data.streaming_draft.text !== "string"
+          typeof data.streaming_draft.text !== "string" ||
+          (hasOwn(data.streaming_draft, "active_tool") &&
+            data.streaming_draft.active_tool !== null &&
+            data.streaming_draft.active_tool !== undefined &&
+            typeof data.streaming_draft.active_tool !== "string")
         ) {
           return route + ": invalid field streaming_draft";
         }
@@ -2915,6 +2930,7 @@
       try {
         res = await fetchWithRetry("/api/session");
       } catch (err) {
+        if (pollingStopped) return;
         appendConversationError("Failed to fetch /api/session: " + (err && err.message ? err.message : String(err)));
         return;
       }

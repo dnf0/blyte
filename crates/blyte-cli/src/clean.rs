@@ -2153,7 +2153,12 @@ fn check_worktree_lock_path(root: &Path, wt_path: &Path) -> Result<Option<PathBu
     let Some(name) = wt_canon.file_name().and_then(|n| n.to_str()) else {
         return Ok(None);
     };
-    if name != "land-check" && name != "base-check" {
+    let is_locked_worktree = name == "land-check"
+        || name == "base-check"
+        || name
+            .strip_prefix("combine-")
+            .is_some_and(|req| !req.is_empty());
+    if !is_locked_worktree {
         return Ok(None);
     }
     Ok(Some(wt_dir_canon.join(format!("{name}.lock"))))
@@ -3802,83 +3807,18 @@ fn report_other_worktrees_with_ctx(
     }
 }
 
-struct CleanLockGuard(PathBuf);
-
-impl Drop for CleanLockGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 enum LockOutcome {
-    Acquired(CleanLockGuard),
+    Acquired(WorktreeLockGuard),
     AlreadyRunning,
     Error(String),
 }
 
 fn acquire_clean_lock(root: &Path) -> LockOutcome {
-    use std::io::Write;
-    let wt_dir = root.join(".wt");
-    if let Err(e) = std::fs::create_dir_all(&wt_dir) {
-        return LockOutcome::Error(format!("{}: {e}", wt_dir.display()));
-    }
-    let lock_path = wt_dir.join("clean.lock");
-    let pid_str = format!("{}\n", std::process::id());
-
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock_path)
-    {
-        Ok(mut f) => {
-            if let Err(e) = f.write_all(pid_str.as_bytes()) {
-                let _ = std::fs::remove_file(&lock_path);
-                return LockOutcome::Error(format!("{}: {e}", lock_path.display()));
-            }
-            LockOutcome::Acquired(CleanLockGuard(lock_path))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let contents = match std::fs::read_to_string(&lock_path) {
-                Ok(c) => c,
-                Err(read_err) => {
-                    return LockOutcome::Error(format!("{}: {read_err}", lock_path.display()));
-                }
-            };
-            let old_pid: i64 = match contents.trim().parse() {
-                Ok(p) => p,
-                Err(parse_err) => {
-                    return LockOutcome::Error(format!(
-                        "{}: invalid pid: {parse_err}",
-                        lock_path.display()
-                    ));
-                }
-            };
-            if is_pid_alive(old_pid) {
-                return LockOutcome::AlreadyRunning;
-            }
-            eprintln!(
-                "replacing stale {} from dead pid {old_pid}",
-                lock_path.display()
-            );
-            if let Err(rm_err) = std::fs::remove_file(&lock_path) {
-                return LockOutcome::Error(format!("{}: {rm_err}", lock_path.display()));
-            }
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut f) => {
-                    if let Err(write_err) = f.write_all(pid_str.as_bytes()) {
-                        let _ = std::fs::remove_file(&lock_path);
-                        return LockOutcome::Error(format!("{}: {write_err}", lock_path.display()));
-                    }
-                    LockOutcome::Acquired(CleanLockGuard(lock_path))
-                }
-                Err(open_err) => LockOutcome::Error(format!("{}: {open_err}", lock_path.display())),
-            }
-        }
-        Err(e) => LockOutcome::Error(format!("{}: {e}", lock_path.display())),
+    let lock_path = root.join(".wt").join("clean.lock");
+    match try_acquire_worktree_lock(&lock_path) {
+        Ok(Some(guard)) => LockOutcome::Acquired(guard),
+        Ok(None) => LockOutcome::AlreadyRunning,
+        Err(e) => LockOutcome::Error(e),
     }
 }
 
@@ -4096,16 +4036,6 @@ impl Drop for WorktreeLockGuard {
     }
 }
 
-fn is_pid_lock_active(lock_path: &Path) -> bool {
-    let Ok(contents) = std::fs::read_to_string(lock_path) else {
-        return false;
-    };
-    let Ok(pid) = contents.trim().parse::<i64>() else {
-        return false;
-    };
-    is_pid_alive(pid)
-}
-
 fn validate_worktree_lock_path(lock_path: &Path) -> Result<&Path, String> {
     let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Err(format!(
@@ -4214,8 +4144,10 @@ pub fn unix_timestamp_secs(now: std::time::SystemTime) -> Result<u64, String> {
 pub fn try_claim_background_clean_slot(root: &Path, now_secs: u64) -> Result<bool, std::io::Error> {
     let wt_dir = root.join(".wt");
     std::fs::create_dir_all(&wt_dir)?;
-    if is_pid_lock_active(&wt_dir.join("clean.lock")) {
-        return Ok(false);
+    match is_worktree_lock_active(&wt_dir.join("clean.lock")) {
+        Ok(true) => return Ok(false),
+        Ok(false) => {}
+        Err(e) => return Err(std::io::Error::other(e)),
     }
     let stamp_path = wt_dir.join("clean.last");
     if let Ok(contents) = std::fs::read_to_string(&stamp_path) {

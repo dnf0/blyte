@@ -97,9 +97,93 @@ fn ignored_files_and_dot_git_are_skipped_and_dotfiles_kept() {
 fn limits_and_patterns_it_does_not_handle() {
     let d = repo();
     assert_eq!(glob_paths(d.path(), "**/*.rs", 2).unwrap().len(), 2);
+    assert_eq!(glob_paths(d.path(), "src/", 200).unwrap(), vec!["src"]);
+    assert_eq!(
+        glob_paths(d.path(), "./src/*.rs", 200).unwrap(),
+        vec!["src/b.rs"]
+    );
+    assert_eq!(glob_paths(d.path(), "././src/", 200).unwrap(), vec!["src"]);
     assert!(glob_paths(d.path(), "/etc/*", 200).is_none());
     assert!(glob_paths(d.path(), "../*", 200).is_none());
-    assert!(glob_paths(d.path(), "src/", 200).is_none());
+    assert!(glob_paths(d.path(), "./../*", 200).is_none());
+    assert!(glob_paths(d.path(), ".//etc/*", 200).is_none());
+    assert!(glob_paths(d.path(), "", 200).is_none());
+    assert!(glob_paths(d.path(), ".", 200).is_none());
+    assert!(glob_paths(d.path(), "./", 200).is_none());
+}
+
+#[test]
+fn benign_dot_slash_and_trailing_slash_work_without_spawning() {
+    let d = repo();
+    let dot_slash = execute(
+        d.path(),
+        &NoShell,
+        &LocalFs,
+        "glob",
+        &json!({"pattern": "./src/**/*.rs"}),
+    );
+    assert!(!dot_slash.is_error, "{dot_slash:?}");
+    assert_eq!(dot_slash.content, "2 file(s):\nsrc/b.rs\nsrc/deep/c.rs");
+
+    let trailing = execute(
+        d.path(),
+        &NoShell,
+        &LocalFs,
+        "glob",
+        &json!({"pattern": "src/"}),
+    );
+    assert!(!trailing.is_error, "{trailing:?}");
+    assert_eq!(trailing.content, "1 file(s):\nsrc");
+}
+
+#[test]
+fn invalid_patterns_and_shell_metacharacters_return_error_without_shell_execution() {
+    let d = repo();
+    let marker = d.path().join("pwned");
+    let marker_str = marker.display();
+    let bad_patterns = [
+        format!("$(touch {marker_str})"),
+        format!("./$(touch {marker_str})"),
+        format!("*.rs; touch {marker_str}"),
+        format!("'$(touch {marker_str})'"),
+        format!("`touch {marker_str}`"),
+        "[unclosed".to_string(),
+        "/etc/*".to_string(),
+        "../*".to_string(),
+    ];
+    for pattern in &bad_patterns {
+        let local = execute(
+            d.path(),
+            &NoShell,
+            &LocalFs,
+            "glob",
+            &json!({"pattern": pattern}),
+        );
+        assert!(
+            local.is_error,
+            "local glob should reject {pattern:?}, got {local:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "local glob executed shell code for {pattern:?}"
+        );
+
+        let container = execute(
+            d.path(),
+            &NoShell,
+            &NotLocal,
+            "glob",
+            &json!({"pattern": pattern}),
+        );
+        assert!(
+            container.is_error,
+            "container glob should reject {pattern:?}, got {container:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "container glob executed shell code for {pattern:?}"
+        );
+    }
 }
 
 #[test]

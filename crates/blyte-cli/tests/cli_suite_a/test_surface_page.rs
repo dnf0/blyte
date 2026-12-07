@@ -18834,3 +18834,1083 @@ const assert = require("node:assert");
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn fetch_with_retry_never_retries_mutations_and_bails_when_polling_stopped() {
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  function makeEl(id) {
+    const classes = new Set();
+    const attrs = new Map();
+    const node = {
+      id: id || "",
+      className: "",
+      innerHTML: "",
+      textContent: "",
+      value: "",
+      hidden: false,
+      disabled: false,
+      scrollHeight: 60,
+      style: {},
+      dataset: {},
+      children: [],
+      classList: {
+        add(c) { classes.add(c); node.className = Array.from(classes).join(" "); },
+        remove(c) { classes.delete(c); node.className = Array.from(classes).join(" "); },
+        toggle(c, force) {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) classes.add(c); else classes.delete(c);
+          node.className = Array.from(classes).join(" ");
+          return on;
+        },
+        contains(c) { return classes.has(c); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      addEventListener() {},
+    };
+    return node;
+  }
+
+  const els = Object.create(null);
+  function getEl(id) {
+    if (!els[id]) els[id] = makeEl(id);
+    return els[id];
+  }
+
+  const approvalBtn = makeEl("approval-yes");
+  approvalBtn.disabled = false;
+  const approvalErrEl = makeEl("approval-err");
+  approvalErrEl.hidden = true;
+  const approvalCard = makeEl("approval-card");
+  approvalCard.setAttribute("data-approval-card", "appr-1");
+  approvalCard.querySelector = (sel) => (sel === ".approval-error" ? approvalErrEl : null);
+  approvalCard.querySelectorAll = (sel) => (sel === ".approval-btn" ? [approvalBtn] : []);
+  const threadEl = getEl("conversation-thread");
+  threadEl.querySelectorAll = (sel) => (sel === "[data-approval-card]" ? [approvalCard] : []);
+
+  global.window = { innerHeight: 800, addEventListener() {}, location: { hash: "", pathname: "/", search: "" } };
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    createElement(tag) { return makeEl(tag); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+
+  let fetchCalls = [];
+  global.fetch = async (url, opts) => {
+    fetchCalls.push({ url, method: (opts && opts.method) || "GET" });
+    throw new Error("connection refused");
+  };
+
+  surfaceToken = "tok-retry-guard";
+  pollingStopped = false;
+  serverLost = false;
+  getEl("lost-server").hidden = true;
+
+  let postErr = null;
+  try {
+    await fetchWithRetry("/api/session/messages", { method: "POST", body: "{}" });
+  } catch (err) {
+    postErr = err;
+  }
+  assert.ok(postErr && postErr.message === "connection refused");
+  assert.strictEqual(fetchCalls.length, 1, "POST must never be retried on network error");
+
+  fetchCalls = [];
+  let delErr = null;
+  try {
+    await fetchWithRetry("/api/mcp/servers/demo", { method: "DELETE" });
+  } catch (err) {
+    delErr = err;
+  }
+  assert.ok(delErr && delErr.message === "connection refused");
+  assert.strictEqual(fetchCalls.length, 1, "DELETE must never be retried on network error");
+
+  fetchCalls = [];
+  pollingStopped = true;
+  serverLost = false;
+  getEl("lost-server").hidden = true;
+  let stoppedGetErr = null;
+  try {
+    await fetchWithRetry("/api/session");
+  } catch (err) {
+    stoppedGetErr = err;
+  }
+  assert.ok(stoppedGetErr && stoppedGetErr.message === "connection refused");
+  assert.strictEqual(fetchCalls.length, 1, "GET must bail immediately without retrying when pollingStopped is true");
+  assert.strictEqual(serverLost, false, "stopped surface must not flip serverLost");
+  assert.strictEqual(getEl("lost-server").hidden, true, "stopped surface must not flash #lost-server");
+
+  pollingStopped = false;
+  fetchCalls = [];
+  getEl("conversation-input").value = "hello world";
+  await submitMessage();
+  assert.strictEqual(fetchCalls.length, 1);
+  assert.strictEqual(getEl("conversation-send").disabled, false, "send button must unlock after network failure");
+  assert.ok(getEl("composer-error").textContent.includes("connection refused"));
+
+  fetchCalls = [];
+  approvalsById.set("appr-1", { id: "appr-1", command: "rm -rf", answer: null, inFlight: false });
+  await submitApprovalAnswer("appr-1", "yes");
+  assert.strictEqual(fetchCalls.length, 1);
+  assert.strictEqual(approvalsById.get("appr-1").inFlight, false, "approval inFlight must clear on network failure");
+  assert.strictEqual(approvalBtn.disabled, false, "approval button must re-enable on network failure");
+  assert.ok(approvalErrEl.textContent.includes("connection refused"));
+
+  fetchCalls = [];
+  sessionState = { model: "model-a", effort: "medium" };
+  getEl("model-select").value = "model-b";
+  await changeModel("model-b");
+  assert.strictEqual(fetchCalls.length, 1);
+  assert.strictEqual(getEl("model-select").value, "model-a", "model select must revert on network failure");
+  assert.ok(getEl("header-error").textContent.includes("connection refused"));
+
+  fetchCalls = [];
+  getEl("effort-select").value = "high";
+  await changeEffort("high");
+  assert.strictEqual(fetchCalls.length, 1);
+  assert.strictEqual(getEl("effort-select").value, "medium", "effort select must revert on network failure");
+  assert.ok(getEl("header-error").textContent.includes("connection refused"));
+
+  fetchCalls = [];
+  const pushOk = await postRequestPush("req-1");
+  assert.strictEqual(pushOk, false);
+  assert.strictEqual(fetchCalls.length, 1);
+  assert.strictEqual(requestPushInFlight.has("req-1"), false);
+  assert.ok(requestCardErrors.get("req-1").includes("connection refused"));
+
+  fetchCalls = [];
+  const prOk = await postRequestPullRequest("req-1", "My PR", "Body");
+  assert.strictEqual(prOk, false);
+  assert.strictEqual(fetchCalls.length, 1);
+  assert.strictEqual(requestPrInFlight.has("req-1"), false);
+  assert.ok(requestCardErrors.get("req-1").includes("connection refused"));
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn ctrl_enter_interrupt_user_message_prepends_queued_replies_and_seqs() {
+    let harness = r##"
+const assert = require("assert");
+
+function makeNode(tag, html) {
+  const attrs = new Map();
+  const classes = new Set();
+  const str = typeof html === "string" ? html : "";
+  const seqMatch = str.match(/data-seq="([^"]+)"/);
+  if (seqMatch) attrs.set("data-seq", seqMatch[1]);
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    innerHTML: str,
+    textContent: "",
+    hidden: false,
+    disabled: false,
+    value: "",
+    children: [],
+    parentNode: null,
+    style: {},
+    dataset: {},
+    classList: {
+      add(c) { classes.add(c); node.className = Array.from(classes).join(" "); },
+      remove(c) { classes.delete(c); node.className = Array.from(classes).join(" "); },
+      toggle(c, f) {
+        const on = f === undefined ? !classes.has(c) : Boolean(f);
+        if (on) classes.add(c); else classes.delete(c);
+        node.className = Array.from(classes).join(" ");
+        return on;
+      },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    appendChild(child) { child.parentNode = node; node.children.push(child); return child; },
+    insertBefore(child, ref) {
+      child.parentNode = node;
+      const idx = node.children.indexOf(ref);
+      if (idx === -1) node.children.push(child); else node.children.splice(idx, 0, child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = node.children.indexOf(child);
+      if (idx !== -1) node.children.splice(idx, 1);
+      return child;
+    },
+    querySelector(sel) {
+      const m = sel.match(/\[data-seq="([^"]+)"\]/);
+      if (m) return node.children.find(c => c.getAttribute("data-seq") === m[1]) || null;
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+  return node;
+}
+
+const els = Object.create(null);
+function getEl(id) {
+  if (!els[id]) els[id] = makeNode("div");
+  return els[id];
+}
+
+global.window = { innerHeight: 800, addEventListener() {}, location: { hash: "", pathname: "/", search: "" } };
+global.document = {
+  title: "",
+  visibilityState: "visible",
+  getElementById(id) { return getEl(id); },
+  createElement(tag) {
+    if (tag === "template") {
+      let raw = "";
+      return {
+        set innerHTML(v) { raw = String(v); },
+        get innerHTML() { return raw; },
+        get content() { return { firstElementChild: makeNode("div", raw) }; },
+      };
+    }
+    const wrap = makeNode(tag);
+    Object.defineProperty(wrap, "firstElementChild", {
+      get() { return makeNode("div", wrap.innerHTML); },
+    });
+    return wrap;
+  },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+
+applyLogEntries([
+  { seq: 1, ts: 1700000001, kind: "user_message", text: "first active", reports: [], queued: false, interrupt: false },
+  { seq: 2, ts: 1700000002, kind: "user_message", text: "queued normal", reports: [], queued: true, interrupt: false },
+  { seq: 3, ts: 1700000003, kind: "user_message", text: "urgent interrupt", reports: [], queued: true, interrupt: true },
+], { isReplay: false });
+
+assert.deepStrictEqual(queuedUserSeqs, [3, 2], "interrupt user_message must be unshifted to the front of queuedUserSeqs");
+assert.deepStrictEqual(
+  queuedReplies.map(r => r.headingText),
+  ["urgent interrupt", "queued normal"],
+  "interrupt user_message must be unshifted to the front of queuedReplies"
+);
+
+applyLogEntries([
+  { seq: 4, ts: 1700000004, kind: "idle", turns: 1, cost_usd: null, seconds: 1.0 },
+], { isReplay: false });
+
+assert.strictEqual(activeReply.headingText, "urgent interrupt", "next idle must pop the interrupt reply first");
+assert.deepStrictEqual(queuedUserSeqs, [2]);
+assert.deepStrictEqual(queuedReplies.map(r => r.headingText), ["queued normal"]);
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn streaming_shell_caps_output_updates_live_pre_incrementally_and_throttles_renders() {
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  function makeLivePre(initialText, hidden) {
+    const textNode = {
+      nodeType: 3,
+      data: initialText,
+      appendData(chunk) {
+        this.data += chunk;
+      },
+    };
+    const pre = {
+      tagName: "PRE",
+      className: "shell-output shell-output-live",
+      hidden: Boolean(hidden),
+      scrollHeight: 120,
+      scrollTop: 0,
+      clientHeight: 120,
+      appendDataCalls: 0,
+      textContentSetCalls: 0,
+      get firstChild() {
+        return textNode.data.length > 0 ? textNode : null;
+      },
+      get textContent() {
+        return textNode.data;
+      },
+      set textContent(v) {
+        pre.textContentSetCalls += 1;
+        textNode.data = String(v);
+      },
+      appendChild(child) {
+        textNode.data += child.data || "";
+        return child;
+      },
+    };
+    const origAppend = textNode.appendData.bind(textNode);
+    textNode.appendData = (chunk) => {
+      pre.appendDataCalls += 1;
+      origAppend(chunk);
+    };
+    return pre;
+  }
+
+  function makeCardNode(tag) {
+    const attrs = new Map();
+    let rawHtml = "";
+    let livePre = null;
+    const node = {
+      tagName: String(tag || "div").toUpperCase(),
+      className: "",
+      innerHTMLSetCount: 0,
+      children: [],
+      parentNode: null,
+      scrollHeight: 400,
+      scrollTop: 200,
+      clientHeight: 200,
+      get innerHTML() { return rawHtml; },
+      set innerHTML(v) {
+        node.innerHTMLSetCount += 1;
+        rawHtml = String(v);
+        if (rawHtml.includes("shell-output-live")) {
+          const isHidden = rawHtml.includes('shell-output-live" hidden');
+          livePre = makeLivePre("", isHidden);
+        } else {
+          livePre = null;
+        }
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(child) {
+        child.parentNode = node;
+        if (!node.children.includes(child)) node.children.push(child);
+        return child;
+      },
+      remove() {
+        if (node.parentNode) {
+          const idx = node.parentNode.children.indexOf(node);
+          if (idx !== -1) node.parentNode.children.splice(idx, 1);
+          node.parentNode = null;
+        }
+      },
+      querySelector(sel) {
+        if (sel === ".shell-output-live") return livePre;
+        if (sel === '[data-streaming-shell="1"]') {
+          return node.children.find(c => c.getAttribute("data-streaming-shell") === "1") || null;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === '[data-streaming-shell="1"]') {
+          return node.children.filter(c => c.getAttribute("data-streaming-shell") === "1");
+        }
+        return [];
+      },
+    };
+    return node;
+  }
+
+  const els = Object.create(null);
+  function getEl(id) {
+    if (!els[id]) els[id] = makeCardNode("div");
+    return els[id];
+  }
+
+  global.window = { addEventListener() {}, location: { hash: "", pathname: "/", search: "" } };
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    createElement(tag) { return makeCardNode(tag); },
+    createTextNode(text) { return { nodeType: 3, data: String(text) }; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+
+  let fakeNow = 1000;
+  const origDateNow = Date.now;
+  Date.now = () => fakeNow;
+
+  const timers = [];
+  const origSetTimeout = global.setTimeout;
+  const origClearTimeout = global.clearTimeout;
+  global.setTimeout = (fn, delay) => {
+    const id = timers.length + 1;
+    timers.push({ id, fn, delay, cleared: false });
+    return id;
+  };
+  global.clearTimeout = (id) => {
+    const t = timers.find(x => x.id === id);
+    if (t) t.cleared = true;
+  };
+
+  const rafs = [];
+  global.requestAnimationFrame = (fn) => {
+    rafs.push(fn);
+    return rafs.length;
+  };
+  global.cancelAnimationFrame = () => {};
+
+  function flushRaf() {
+    while (rafs.length > 0) {
+      const fn = rafs.shift();
+      fn();
+    }
+  }
+
+  try {
+    handleStreamShellStart({ id: 7, command: "yes | head", quiet: false });
+    const card = getEl("conversation-thread").querySelector('[data-streaming-shell="1"]');
+    assert.ok(card, "shell card must be rendered on shell_start");
+    assert.strictEqual(card.innerHTMLSetCount, 1, "initial shell_start renders innerHTML once");
+
+    handleStreamShellDelta({ id: 7, chunk: "line-1\n" });
+    assert.strictEqual(rafs.length, 1, "first delta schedules animation frame immediately");
+    flushRaf();
+    assert.strictEqual(card.innerHTMLSetCount, 1, "delta render must NOT rebuild card innerHTML");
+    const pre = card.querySelector(".shell-output-live");
+    assert.strictEqual(pre.hidden, false);
+    assert.strictEqual(pre.textContent, "line-1\n");
+
+    fakeNow += 10;
+    handleStreamShellDelta({ id: 7, chunk: "line-2\n" });
+    handleStreamShellDelta({ id: 7, chunk: "line-3\n" });
+    assert.strictEqual(rafs.length, 0, "deltas within throttle window must wait for throttle timer");
+    assert.strictEqual(timers.filter(t => !t.cleared).length, 1, "multiple rapid deltas coalesce into one throttle timer");
+    assert.ok(timers[0].delay >= 60 && timers[0].delay <= 80, "throttle delay must target ~80ms: " + timers[0].delay);
+
+    fakeNow += timers[0].delay;
+    timers[0].fn();
+    flushRaf();
+    assert.strictEqual(card.innerHTMLSetCount, 1, "incremental delta must never rewrite card innerHTML");
+    assert.strictEqual(pre.textContent, "line-1\nline-2\nline-3\n");
+    assert.strictEqual(pre.appendDataCalls, 1, "subsequent delta must use appendData incrementally");
+
+    fakeNow += 100;
+    const hugeChunk = "A".repeat(260 * 1024) + "TAIL_MARKER_END\n";
+    handleStreamShellDelta({ id: 7, chunk: hugeChunk });
+    flushRaf();
+    assert.strictEqual(card.innerHTMLSetCount, 1, "truncated delta still must not rebuild card innerHTML");
+    assert.ok(
+      state.streamingShell.output.length <= 256 * 1024,
+      "client streamingShell.output must be capped at 256 KiB"
+    );
+    assert.ok(
+      state.streamingShell.output.startsWith("[...earlier live output truncated...]\n"),
+      "truncated live output must carry truncation prefix"
+    );
+    assert.ok(
+      state.streamingShell.output.endsWith("TAIL_MARKER_END\n"),
+      "truncated live output must keep the newest tail"
+    );
+    assert.strictEqual(pre.textContent, state.streamingShell.output);
+
+    clearStreamingShell();
+  } finally {
+    Date.now = origDateNow;
+    global.setTimeout = origSetTimeout;
+    global.clearTimeout = origClearTimeout;
+    delete global.requestAnimationFrame;
+    delete global.cancelAnimationFrame;
+  }
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn system_and_data_map_refresh_retry_and_decision_invalidation() {
+    let html = load_surface_html();
+    assert!(
+        html.contains("id=\"map-refresh\""),
+        "surface page must include #map-refresh button in .map-controls"
+    );
+
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  function makeEl(id) {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    const node = {
+      id: id || "",
+      className: "",
+      innerHTML: "",
+      textContent: "",
+      value: "",
+      hidden: false,
+      disabled: false,
+      checked: false,
+      dataset: {},
+      style: {},
+      children: [],
+      classList: {
+        add(c) { classes.add(c); node.className = Array.from(classes).join(" "); },
+        remove(c) { classes.delete(c); node.className = Array.from(classes).join(" "); },
+        toggle(c, f) {
+          const on = f === undefined ? !classes.has(c) : Boolean(f);
+          if (on) classes.add(c); else classes.delete(c);
+          node.className = Array.from(classes).join(" ");
+          return on;
+        },
+        contains(c) { return classes.has(c); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, evt) {
+        for (const fn of listeners.get(type) || []) fn(evt || { target: { closest() { return null; } } });
+      },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    };
+    return node;
+  }
+
+  const els = Object.create(null);
+  function getEl(id) {
+    if (!els[id]) els[id] = makeEl(id);
+    return els[id];
+  }
+
+  global.window = { innerHeight: 800, addEventListener() {}, location: { hash: "", pathname: "/", search: "" } };
+  global.requestAnimationFrame = (cb) => { cb(); return 1; };
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    createElement(tag) { return makeEl(tag); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+
+  let mapFetches = 0;
+  let failMap = true;
+  global.fetch = async (url, opts) => {
+    if (url === "/api/map") {
+      mapFetches += 1;
+      if (failMap) {
+        return {
+          ok: false,
+          status: 500,
+          async text() { return JSON.stringify({ error: "map scanner failed" }); },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            groups: [{ id: "g-" + mapFetches, path: "src", kind: "crate" }],
+            units: [],
+            edges: [],
+            structures: [],
+            unparsed: [],
+            unresolved: [],
+          };
+        },
+      };
+    }
+    if (url.endsWith("/decision")) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            seq: 1,
+            decision: { run: "R1", action: "accept", note: null, conversation_message: null },
+          };
+        },
+      };
+    }
+    if (url === "/api/runs") {
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { runs: [], combined: [] }; },
+      };
+    }
+    throw new Error("unexpected fetch: " + url);
+  };
+
+  surfaceToken = "tok-map";
+  pollingStopped = false;
+  bindEvents();
+
+  mapTab = "runs";
+  renderMapChrome();
+  assert.strictEqual(getEl("map-refresh").hidden, true, "Refresh button must be hidden on Runs tab");
+
+  setMapTab("system");
+  assert.strictEqual(getEl("map-refresh").hidden, false, "Refresh button must be visible on System tab");
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  assert.strictEqual(mapFetches, 1);
+  assert.strictEqual(mapState.status, "error");
+  assert.ok(
+    getEl("map-system").innerHTML.includes('data-map-retry="1"'),
+    "System map error must render a Retry button: " + getEl("map-system").innerHTML
+  );
+
+  setMapTab("data");
+  assert.strictEqual(getEl("map-refresh").hidden, false, "Refresh button must be visible on Data tab");
+  assert.ok(
+    getEl("map-data-body").innerHTML.includes('data-map-retry="1"'),
+    "Data map error must render a Retry button: " + getEl("map-data-body").innerHTML
+  );
+
+  failMap = false;
+  getEl("map-data").dispatch("click", {
+    target: { closest(sel) { return sel === "[data-map-retry]" ? {} : null; } },
+  });
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  assert.strictEqual(mapFetches, 2, "clicking Retry must reset mapState and re-fetch /api/map");
+  assert.strictEqual(mapState.status, "ok");
+
+  setMapTab("system");
+  getEl("map-refresh").dispatch("click");
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  assert.strictEqual(mapFetches, 3, "clicking #map-refresh must invalidate and re-fetch /api/map");
+  assert.ok(getEl("map-system").innerHTML.includes("g-3"));
+
+  mapTab = "runs";
+  liveRuns = {
+    running: [],
+    runs: [
+      { id: "R1", key: "grp/R1", card: "clean", verdict: null, changed_files: ["src/lib.rs"] },
+      { id: "R2", key: "grp/R2", card: "clean", verdict: null, changed_files: ["src/lib.rs"] },
+    ],
+    combined: [],
+  };
+  const acceptOk = await postDecision("grp/R1", "accept", "", false);
+  assert.strictEqual(acceptOk, true);
+  assert.strictEqual(mapState, null, "accepting a run must invalidate cached mapState");
+
+  mapState = { status: "ok", data: { groups: [], units: [], edges: [], structures: [], unparsed: [], unresolved: [] } };
+  const redoOk = await postDecision("grp/R2", "redo", "", false);
+  assert.strictEqual(redoOk, true);
+  assert.strictEqual(mapState, null, "redoing a run must invalidate cached mapState");
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn shell_failure_restores_input_upload_finally_respects_shell_and_unload_revokes_blob_urls() {
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  function makeEl(id) {
+    const classes = new Set();
+    const listeners = new Map();
+    const node = {
+      id: id || "",
+      className: "",
+      innerHTML: "",
+      textContent: "",
+      value: "",
+      hidden: false,
+      disabled: false,
+      scrollHeight: 60,
+      style: {},
+      dataset: {},
+      children: [],
+      classList: {
+        add(c) { classes.add(c); node.className = Array.from(classes).join(" "); },
+        remove(c) { classes.delete(c); node.className = Array.from(classes).join(" "); },
+        toggle(c, f) {
+          const on = f === undefined ? !classes.has(c) : Boolean(f);
+          if (on) classes.add(c); else classes.delete(c);
+          node.className = Array.from(classes).join(" ");
+          return on;
+        },
+        contains(c) { return classes.has(c); },
+      },
+      setAttribute() {},
+      getAttribute() { return null; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, evt) {
+        for (const fn of listeners.get(type) || []) fn(evt || {});
+      },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    };
+    return node;
+  }
+
+  const els = Object.create(null);
+  function getEl(id) {
+    if (!els[id]) els[id] = makeEl(id);
+    return els[id];
+  }
+
+  const windowListeners = new Map();
+  global.window = {
+    innerHeight: 800,
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, []);
+      windowListeners.get(type).push(fn);
+    },
+    dispatch(type) {
+      for (const fn of windowListeners.get(type) || []) fn();
+    },
+    location: { hash: "", pathname: "/", search: "" },
+  };
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    createElement(tag) { return makeEl(tag); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+
+  let shellModeResponse = "http500";
+  let resolveSlowShell = null;
+  global.fetch = async (url) => {
+    if (url === "/api/shell") {
+      if (shellModeResponse === "http500") {
+        return {
+          ok: false,
+          status: 500,
+          async text() { return JSON.stringify({ error: "shell runner unavailable" }); },
+        };
+      }
+      if (shellModeResponse === "network") {
+        throw new Error("socket closed");
+      }
+      return await new Promise(resolve => {
+        resolveSlowShell = resolve;
+      });
+    }
+    if (url.startsWith("/api/session/attachments")) {
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { id: "att-1", name: "a.txt", mime_type: "text/plain", size: 4, image: false }; },
+      };
+    }
+    throw new Error("unexpected fetch: " + url);
+  };
+
+  const revoked = [];
+  const origRevoke = URL.revokeObjectURL;
+  URL.revokeObjectURL = (u) => { revoked.push(u); };
+
+  try {
+    surfaceToken = "tok-polish";
+    pollingStopped = false;
+    bindEvents();
+
+    const input = getEl("conversation-input");
+    input.value = "! git status --short";
+    await submitMessage();
+    assert.strictEqual(
+      input.value,
+      "! git status --short",
+      "failed ! shell submission must restore input.value when user has not typed new text"
+    );
+    assert.ok(getEl("composer-error").textContent.includes("shell runner unavailable"));
+
+    shellModeResponse = "network";
+    input.value = "!! cargo test";
+    await submitMessage();
+    assert.strictEqual(
+      input.value,
+      "!! cargo test",
+      "network-failed ! shell submission must restore input.value"
+    );
+    assert.ok(getEl("composer-error").textContent.includes("socket closed"));
+
+    shellModeResponse = "slow";
+    input.value = "! echo hi";
+    const pendingShell = submitMessage();
+    input.value = "user started typing something else";
+    resolveSlowShell({
+      ok: false,
+      status: 500,
+      async text() { return JSON.stringify({ error: "boom" }); },
+    });
+    await pendingShell;
+    assert.strictEqual(
+      input.value,
+      "user started typing something else",
+      "failed ! shell submission must NOT overwrite new user input"
+    );
+
+    shellInFlight = true;
+    const okUpload = await uploadAttachmentFile({ name: "a.txt", size: 4 });
+    assert.strictEqual(okUpload, true);
+    assert.strictEqual(
+      getEl("conversation-send").disabled,
+      true,
+      "uploadAttachmentFile finally must respect shellInFlight via updateComposerMode"
+    );
+    shellInFlight = false;
+    updateComposerMode();
+    assert.strictEqual(getEl("conversation-send").disabled, false);
+
+    activeObjectUrlsBySeq.set(11, "blob:url-11");
+    activeObjectUrlsBySeq.set(12, "blob:url-12");
+    global.window.dispatch("beforeunload");
+    assert.deepStrictEqual(revoked.sort(), ["blob:url-11", "blob:url-12"]);
+    assert.strictEqual(activeObjectUrlsBySeq.size, 0);
+  } finally {
+    URL.revokeObjectURL = origRevoke;
+  }
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn provider_health_force_check_surfaces_errors_and_clears_token_on_403() {
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  function makeEl(id) {
+    return {
+      id: id || "",
+      textContent: "",
+      innerHTML: "",
+      hidden: true,
+      disabled: false,
+      dataset: {},
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      setAttribute() {},
+      getAttribute() { return null; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    };
+  }
+
+  const els = Object.create(null);
+  function getEl(id) {
+    if (!els[id]) els[id] = makeEl(id);
+    return els[id];
+  }
+
+  global.window = {
+    addEventListener() {},
+    location: { hash: "", pathname: "/", search: "" },
+    sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+  };
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    createElement(tag) { return makeEl(tag); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+
+  let mode = "http500";
+  global.fetch = async () => {
+    if (mode === "http500") {
+      return {
+        ok: false,
+        status: 500,
+        async text() { return JSON.stringify({ error: "health probe crashed" }); },
+      };
+    }
+    if (mode === "badjson") {
+      return {
+        ok: true,
+        status: 200,
+        async json() { throw new SyntaxError("Unexpected token"); },
+      };
+    }
+    if (mode === "network") {
+      throw new Error("network unreachable");
+    }
+    return {
+      ok: false,
+      status: 403,
+      async text() { return JSON.stringify({ error: "forbidden" }); },
+    };
+  };
+
+  surfaceToken = "tok-health";
+  pollingStopped = false;
+  providerHealthState = {
+    status: "expired",
+    provider: "openai",
+    scope: "llm",
+    message: "Session expired",
+    remediation: "",
+    can_reauth: true,
+    reauth_in_progress: false,
+    reauth_error: null,
+  };
+
+  mode = "http500";
+  await checkProviderHealth(true);
+  assert.ok(getEl("provider-health-reauth-error").textContent.includes("health probe crashed"));
+  assert.strictEqual(getEl("provider-health-reauth-error").hidden, false);
+  assert.ok(getEl("status-toast").textContent.includes("health probe crashed"));
+
+  mode = "badjson";
+  await checkProviderHealth(true);
+  assert.ok(getEl("provider-health-reauth-error").textContent.includes("invalid JSON"));
+  assert.ok(getEl("status-toast").textContent.includes("invalid JSON"));
+
+  mode = "network";
+  await checkProviderHealth(true);
+  assert.ok(getEl("provider-health-reauth-error").textContent.includes("network unreachable"));
+  assert.ok(getEl("status-toast").textContent.includes("network unreachable"));
+
+  mode = "403";
+  await checkProviderHealth(true);
+  assert.strictEqual(surfaceToken, null, "403 on checkProviderHealth must clear surfaceToken");
+  assert.ok(getEl("status-toast").textContent.includes("surface token"));
+  if (statusToastTimer !== null) {
+    clearTimeout(statusToastTimer);
+    statusToastTimer = null;
+  }
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn streaming_draft_hydrates_active_tool_on_reconnect_and_clears_on_text_delta() {
+    let harness = r##"
+const assert = require("assert");
+
+function makeNode(tag) {
+  const attrs = new Map();
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    innerHTML: "",
+    textContent: "",
+    hidden: false,
+    disabled: false,
+    children: [],
+    parentNode: null,
+    scrollHeight: 200,
+    scrollTop: 0,
+    clientHeight: 200,
+    style: {},
+    dataset: {},
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    removeAttribute(k) { attrs.delete(k); },
+    appendChild(child) {
+      child.parentNode = node;
+      if (!node.children.includes(child)) node.children.push(child);
+      return child;
+    },
+    remove() {
+      if (node.parentNode) {
+        const idx = node.parentNode.children.indexOf(node);
+        if (idx !== -1) node.parentNode.children.splice(idx, 1);
+        node.parentNode = null;
+      }
+    },
+    querySelector(sel) {
+      if (sel === '[data-streaming-draft="1"]') {
+        return node.children.find(c => c.getAttribute("data-streaming-draft") === "1") || null;
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === '[data-streaming-draft="1"]') {
+        return node.children.filter(c => c.getAttribute("data-streaming-draft") === "1");
+      }
+      return [];
+    },
+  };
+  return node;
+}
+
+const els = Object.create(null);
+function getEl(id) {
+  if (!els[id]) els[id] = makeNode("div");
+  return els[id];
+}
+
+global.window = { addEventListener() {}, location: { hash: "", pathname: "/", search: "" } };
+global.document = {
+  title: "",
+  visibilityState: "visible",
+  getElementById(id) { return getEl(id); },
+  createElement(tag) { return makeNode(tag); },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+
+const baseSession = {
+  session_id: "s-tool-hydrate",
+  surface_name: "demo",
+  repo: "demo",
+  repository: true,
+  started_at: 1700000000,
+  model: "m1",
+  effort: null,
+  effort_supported: false,
+  busy: true,
+  queued: 0,
+  last_seq: 1,
+  streaming_draft: { turn_id: 4, text: "Inspecting ", active_tool: "bash" },
+  streaming_shell: null,
+};
+
+assert.strictEqual(validateSession(baseSession, "/api/session"), null);
+assert.strictEqual(
+  validateSession(Object.assign({}, baseSession, { streaming_draft: { turn_id: 4, text: "", active_tool: null } }), "/api/session"),
+  null
+);
+assert.ok(
+  validateSession(Object.assign({}, baseSession, { streaming_draft: { turn_id: 4, text: "", active_tool: 123 } }), "/api/session"),
+  "non-string active_tool must fail validateSession"
+);
+
+applySessionState(baseSession, true);
+assert.deepStrictEqual(state.streamingDraft, { turnId: 4, text: "Inspecting ", activeTool: "bash" });
+const threadEl = getEl("conversation-thread");
+const bubble = threadEl.querySelector('[data-streaming-draft="1"]');
+assert.ok(bubble, "streaming draft bubble must render on reconnect");
+assert.ok(bubble.innerHTML.includes("Running bash\u2026"), bubble.innerHTML);
+
+handleStreamTextDelta({ turn_id: 4, delta: "now.", text: "Inspecting now." });
+renderStreamingDraftNow();
+assert.strictEqual(state.streamingDraft.activeTool, null, "text_delta must clear activeTool");
+assert.ok(bubble.innerHTML.includes("Streaming\u2026"), bubble.innerHTML);
+assert.ok(bubble.innerHTML.includes("Inspecting now."), bubble.innerHTML);
+"##;
+    run_surface_script(harness);
+}

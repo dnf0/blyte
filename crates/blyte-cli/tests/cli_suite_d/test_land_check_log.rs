@@ -64,7 +64,12 @@ impl PromptRunner for NoopRunner {
 struct UnusedPublisher;
 
 impl Publisher for UnusedPublisher {
-    fn push_branch(&self, _root: &Path, _branch: &str) -> Result<(), String> {
+    fn push_branch(
+        &self,
+        _root: &Path,
+        _branch: &str,
+        _expected_remote_sha: Option<&str>,
+    ) -> Result<(), String> {
         panic!("publisher must not be called by land");
     }
 

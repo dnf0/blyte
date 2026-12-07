@@ -2,10 +2,11 @@
 //! (set -e, LC_ALL) and output look like.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use blyte_agent::fs::{Fs, SessionFs};
-use blyte_agent::shell::{Output, PersistentShell, Shell};
+use blyte_agent::shell::{CancelHandle, LocalShell, Output, PersistentShell, Shell};
 
 const T: Duration = Duration::from_secs(30);
 
@@ -144,4 +145,147 @@ fn container_style_writes_are_exact_for_awkward_content() {
             });
         }
     });
+}
+
+#[test]
+fn set_e_survives_failing_commands_and_preserves_option_state() {
+    let (_d, root, p) = setup();
+    assert_eq!(p.exec_user("set -e", &root, T).unwrap().exit_code, 0);
+
+    let failing = p.exec_user("false", &root, T).unwrap();
+    assert_eq!(failing.exit_code, 1);
+
+    let flags = p.exec_user("printf '%s' \"$-\"", &root, T).unwrap();
+    assert_eq!(flags.exit_code, 0);
+    assert!(
+        flags.stdout.contains('e'),
+        "errexit should stay enabled after failing command: {:?}",
+        flags.stdout
+    );
+
+    assert_eq!(p.exec_user("set +e", &root, T).unwrap().exit_code, 0);
+    let flags_after = p.exec_user("printf '%s' \"$-\"", &root, T).unwrap();
+    assert!(
+        !flags_after.stdout.contains('e'),
+        "set +e should disable errexit: {:?}",
+        flags_after.stdout
+    );
+}
+
+#[test]
+fn nul_bytes_in_stdout_and_stderr_are_not_truncated() {
+    let (_d, root, p) = setup();
+    let out = p
+        .exec_user("printf 'pre\\0post'; printf 'err1\\0err2' >&2", &root, T)
+        .unwrap();
+    assert_eq!(out.exit_code, 0);
+    assert_eq!(out.stdout, "pre\0post");
+    assert_eq!(out.stderr, "err1\0err2");
+}
+
+#[test]
+fn per_command_temp_files_and_timeout_tmpdir_are_cleaned_up() {
+    let (_d, root, p) = setup();
+    let tmp_dir = PathBuf::from(
+        p.exec_user("printf '%s' \"$__blyte_t\"", &root, T)
+            .unwrap()
+            .stdout,
+    );
+    assert!(tmp_dir.is_dir(), "expected session tmp dir at {tmp_dir:?}");
+
+    for i in 0..3 {
+        let out = p
+            .exec_user(&format!("echo run-{i}; echo err-{i} >&2"), &root, T)
+            .unwrap();
+        assert_eq!(out.exit_code, 0);
+    }
+
+    let leftover: Vec<_> = std::fs::read_dir(&tmp_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "per-command temp files were not removed: {leftover:?}"
+    );
+
+    let timed_out = p
+        .exec_user("echo partial; sleep 10", &root, Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(timed_out.exit_code, 124);
+    assert_eq!(timed_out.stdout, "partial\n");
+    assert!(
+        !tmp_dir.exists(),
+        "session tmp dir {tmp_dir:?} was not cleaned up on timeout"
+    );
+}
+
+#[test]
+fn persistent_shell_cancellation_kills_session_and_cleans_tmpdir() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    let cancel = Arc::new(CancelHandle::new());
+    let shell = Arc::new(PersistentShell::local(root.clone()).with_cancel(Arc::clone(&cancel)));
+
+    let tmp_dir = PathBuf::from(
+        shell
+            .exec_user("printf '%s' \"$__blyte_t\"", &root, T)
+            .unwrap()
+            .stdout,
+    );
+    assert!(tmp_dir.is_dir());
+
+    let cancel_thread = Arc::clone(&cancel);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        cancel_thread.cancel();
+    });
+
+    let start = Instant::now();
+    let err = shell
+        .exec_user("sleep 30", &root, Duration::from_secs(30))
+        .unwrap_err();
+    assert_eq!(err, "command cancelled");
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "cancellation took too long: {:?}",
+        start.elapsed()
+    );
+    assert!(
+        !tmp_dir.exists(),
+        "session tmp dir {tmp_dir:?} was not cleaned up on cancel"
+    );
+}
+
+#[test]
+fn local_shell_handles_non_utf8_stdout_and_stderr_without_truncating() {
+    let d = tempfile::tempdir().unwrap();
+    let out = LocalShell
+        .exec(
+            "printf 'head\\377\\376tail\\n'; printf 'ehead\\200etail\\n' >&2",
+            d.path(),
+            T,
+        )
+        .unwrap();
+    assert_eq!(out.exit_code, 0);
+    assert!(out.stdout.starts_with("head"), "{:?}", out.stdout);
+    assert!(out.stdout.ends_with("tail\n"), "{:?}", out.stdout);
+    assert!(out.stdout.contains('\u{FFFD}'), "{:?}", out.stdout);
+    assert!(out.stderr.starts_with("ehead"), "{:?}", out.stderr);
+    assert!(out.stderr.ends_with("etail\n"), "{:?}", out.stderr);
+    assert!(out.stderr.contains('\u{FFFD}'), "{:?}", out.stderr);
+
+    let large = LocalShell
+        .exec(
+            "python3 -c 'import sys; sys.stdout.buffer.write(b\"\\xff\" * 200000 + b\"END\")'",
+            d.path(),
+            T,
+        )
+        .unwrap();
+    assert_eq!(large.exit_code, 0, "stderr: {}", large.stderr);
+    assert!(
+        large.stdout.ends_with("END"),
+        "tail lost on large non-UTF-8 output"
+    );
 }
