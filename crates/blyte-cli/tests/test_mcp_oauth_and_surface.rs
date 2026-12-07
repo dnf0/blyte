@@ -3576,3 +3576,459 @@ fn set_tool_approval_persists_live_updates_and_preserves_other_fields() {
         .set_tool_approval("notion", "   ", Some(ToolApprovalMode::Auto))
         .is_err());
 }
+
+#[test]
+fn cross_surface_sync_oauth_token_brings_other_surface_online_and_noop_when_unchanged() {
+    let oauth_server = MockOAuthServer::start(None);
+    let proj_server = MockOAuthServer::start(None);
+    proj_server
+        .state
+        .lock()
+        .unwrap()
+        .valid_access_tokens
+        .push("proj-static-tok".to_string());
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_dir = dir.path().join("cfg");
+    let user_config_path = cfg_dir.join("mcp.json");
+    let trust_store_path = cfg_dir.join("mcp-trust.json");
+    let auth_store_path = cfg_dir.join("mcp-auth.json");
+
+    let root_a = dir.path().join("repo-a");
+    let root_b = dir.path().join("repo-b");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+
+    let mut proj_headers = BTreeMap::new();
+    proj_headers.insert(
+        "Authorization".to_string(),
+        "Bearer proj-static-tok".to_string(),
+    );
+    let mut proj_cfg_file = McpConfigFile::default();
+    proj_cfg_file.mcp_servers.insert(
+        "repo_tool".to_string(),
+        ServerConfig::http(&proj_server.mcp_url, proj_headers, ApprovalPolicy::Auto),
+    );
+    save_config_file(&root_b.join(".mcp.json"), &proj_cfg_file).unwrap();
+
+    let mut user_cfg = McpConfigFile::default();
+    user_cfg.mcp_servers.insert(
+        "notion".to_string(),
+        ServerConfig::http(&oauth_server.mcp_url, BTreeMap::new(), ApprovalPolicy::Auto),
+    );
+    save_config_file(&user_config_path, &user_cfg).unwrap();
+
+    let surface_a = Arc::new(
+        McpManager::new(
+            user_config_path.clone(),
+            Some(root_a),
+            trust_store_path.clone(),
+            auth_store_path.clone(),
+        )
+        .unwrap()
+        .with_timeouts(Duration::from_secs(5), Duration::from_secs(5)),
+    );
+    let surface_b = Arc::new(
+        McpManager::new(
+            user_config_path,
+            Some(root_b),
+            trust_store_path,
+            auth_store_path.clone(),
+        )
+        .unwrap()
+        .with_timeouts(Duration::from_secs(5), Duration::from_secs(5)),
+    );
+
+    surface_a.connect_all();
+    surface_b.connect_all();
+    assert_eq!(
+        surface_b.trust_project_server("repo_tool").unwrap().status,
+        ServerStatus::Connected
+    );
+    assert_eq!(
+        surface_a.get_server("notion").unwrap().status,
+        ServerStatus::NeedsAuth
+    );
+    assert_eq!(
+        surface_b.get_server("notion").unwrap().status,
+        ServerStatus::NeedsAuth
+    );
+
+    let reqs_before_noop = oauth_server.state.lock().unwrap().mcp_requests;
+    assert!(!surface_b.sync_from_disk_if_changed().unwrap());
+    assert_eq!(
+        oauth_server.state.lock().unwrap().mcp_requests,
+        reqs_before_noop,
+        "unchanged disk fingerprints must perform zero network calls"
+    );
+
+    let authorize_url = surface_a.start_oauth("notion").unwrap();
+    let (status, _) = simulate_browser_authorize(&authorize_url);
+    assert_eq!(status, 200);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if surface_a.get_server("notion").unwrap().status == ServerStatus::Connected {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        surface_a.get_server("notion").unwrap().status,
+        ServerStatus::Connected
+    );
+
+    assert!(surface_b.sync_from_disk_if_changed().unwrap());
+    assert_eq!(
+        surface_b.get_server("notion").unwrap().status,
+        ServerStatus::Connected,
+        "Surface B must auto-connect when Surface A writes fresh OAuth tokens"
+    );
+    assert!(surface_b
+        .tool_specs()
+        .iter()
+        .any(|s| s.name == "mcp__notion__search_pages"));
+    let proj_after = surface_b.get_server("repo_tool").unwrap();
+    assert!(proj_after.trusted);
+    assert_eq!(proj_after.status, ServerStatus::Connected);
+
+    assert!(!surface_b.sync_from_disk_if_changed().unwrap());
+
+    surface_b.disconnect_server("notion").unwrap();
+    assert_eq!(
+        surface_b.get_server("notion").unwrap().status,
+        ServerStatus::Error("disconnected".to_string())
+    );
+    refresh_access_token(
+        &auth_store_path,
+        "notion",
+        &oauth_server.mcp_url,
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(surface_b.sync_from_disk_if_changed().unwrap());
+    assert_eq!(
+        surface_b.get_server("notion").unwrap().status,
+        ServerStatus::Connected,
+        "Disconnected enabled USER server must reconnect when mcp-auth.json updates"
+    );
+}
+
+#[test]
+fn cross_surface_rotating_token_adoption_on_401_and_concurrent_refresh_race() {
+    let server = MockOAuthServer::start(None);
+    {
+        let mut st = server.state.lock().unwrap();
+        st.valid_access_tokens.push("access-tok-1".to_string());
+        st.valid_refresh_tokens
+            .insert("refresh-tok-1".to_string(), "notion-client".to_string());
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_dir = dir.path().join("cfg");
+    let user_config_path = cfg_dir.join("mcp.json");
+    let trust_store_path = cfg_dir.join("mcp-trust.json");
+    let auth_store_path = cfg_dir.join("mcp-auth.json");
+    let root_a = dir.path().join("repo-a");
+    let root_b = dir.path().join("repo-b");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+
+    let mut cfg = McpConfigFile::default();
+    cfg.mcp_servers.insert(
+        "notion".to_string(),
+        ServerConfig::http(&server.mcp_url, BTreeMap::new(), ApprovalPolicy::Auto),
+    );
+    save_config_file(&user_config_path, &cfg).unwrap();
+
+    let mut auth_store = McpAuthStore::default();
+    auth_store.upsert(
+        "notion",
+        StoredServerAuth {
+            server_url: server.mcp_url.clone(),
+            token_endpoint: Some(format!("{}/token", server.base_url)),
+            client_id: Some("notion-client".to_string()),
+            access_token: Some("access-tok-1".to_string()),
+            refresh_token: Some("refresh-tok-1".to_string()),
+            expires_at: Some(u64::MAX / 2),
+            ..StoredServerAuth::default()
+        },
+    );
+    auth_store.save(&auth_store_path).unwrap();
+
+    let surface_a = Arc::new(
+        McpManager::new(
+            user_config_path.clone(),
+            Some(root_a.clone()),
+            trust_store_path.clone(),
+            auth_store_path.clone(),
+        )
+        .unwrap()
+        .with_timeouts(Duration::from_secs(5), Duration::from_secs(5)),
+    );
+    let surface_b = Arc::new(
+        McpManager::new(
+            user_config_path,
+            Some(root_b.clone()),
+            trust_store_path,
+            auth_store_path.clone(),
+        )
+        .unwrap()
+        .with_timeouts(Duration::from_secs(5), Duration::from_secs(5)),
+    );
+
+    assert_eq!(
+        surface_a.connect_server("notion").unwrap().status,
+        ServerStatus::Connected
+    );
+    assert_eq!(
+        surface_b.connect_server("notion").unwrap().status,
+        ServerStatus::Connected
+    );
+
+    server.state.lock().unwrap().valid_access_tokens.clear();
+
+    let res_a = surface_a
+        .execute_exposed_tool(
+            "mcp__notion__search_pages",
+            &json!({"query": "from-a"}),
+            &root_a,
+            None,
+        )
+        .unwrap();
+    assert!(!res_a.is_error, "Surface A call failed: {}", res_a.content);
+    assert!(res_a.content.contains("found page for 'from-a'"));
+    assert_eq!(server.state.lock().unwrap().refresh_calls, 1);
+
+    let res_b = surface_b
+        .execute_exposed_tool(
+            "mcp__notion__search_pages",
+            &json!({"query": "from-b-stale"}),
+            &root_b,
+            None,
+        )
+        .unwrap();
+    assert!(
+        !res_b.is_error,
+        "Surface B must adopt Surface A's rotated token on 401: {}",
+        res_b.content
+    );
+    assert!(res_b.content.contains("found page for 'from-b-stale'"));
+    assert_eq!(
+        surface_b.get_server("notion").unwrap().status,
+        ServerStatus::Connected
+    );
+    assert_eq!(
+        server.state.lock().unwrap().refresh_calls,
+        1,
+        "Surface B must adopt fresh disk token without rotating refresh_token again"
+    );
+
+    let res_a_again = surface_a
+        .execute_exposed_tool(
+            "mcp__notion__search_pages",
+            &json!({"query": "from-a-still-valid"}),
+            &root_a,
+            None,
+        )
+        .unwrap();
+    assert!(
+        !res_a_again.is_error,
+        "Surface A token must remain valid after Surface B adopted it: {}",
+        res_a_again.content
+    );
+
+    server.state.lock().unwrap().valid_access_tokens.clear();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let (concurrent_a, concurrent_b) = thread::scope(|scope| {
+        let sa = Arc::clone(&surface_a);
+        let ra = root_a.clone();
+        let ba = Arc::clone(&barrier);
+        let t1 = scope.spawn(move || {
+            ba.wait();
+            sa.execute_exposed_tool(
+                "mcp__notion__search_pages",
+                &json!({"query": "race-a"}),
+                &ra,
+                None,
+            )
+            .unwrap()
+        });
+        let sb = Arc::clone(&surface_b);
+        let rb = root_b.clone();
+        let bb = Arc::clone(&barrier);
+        let t2 = scope.spawn(move || {
+            bb.wait();
+            sb.execute_exposed_tool(
+                "mcp__notion__search_pages",
+                &json!({"query": "race-b"}),
+                &rb,
+                None,
+            )
+            .unwrap()
+        });
+        (t1.join().unwrap(), t2.join().unwrap())
+    });
+
+    assert!(
+        !concurrent_a.is_error,
+        "concurrent Surface A failed: {}",
+        concurrent_a.content
+    );
+    assert!(
+        !concurrent_b.is_error,
+        "concurrent Surface B failed: {}",
+        concurrent_b.content
+    );
+    assert_eq!(
+        surface_a.get_server("notion").unwrap().status,
+        ServerStatus::Connected
+    );
+    assert_eq!(
+        surface_b.get_server("notion").unwrap().status,
+        ServerStatus::Connected
+    );
+    assert_eq!(
+        server.state.lock().unwrap().refresh_calls,
+        2,
+        "concurrent 401 race must serialize via file lock and perform only one token refresh"
+    );
+}
+
+#[test]
+fn cross_surface_user_mcp_json_add_toggle_approval_and_remove_preserves_project_trust() {
+    let user_srv = MockOAuthServer::start(None);
+    user_srv
+        .state
+        .lock()
+        .unwrap()
+        .valid_access_tokens
+        .push("user-tok".to_string());
+    let proj_srv = MockOAuthServer::start(None);
+    proj_srv
+        .state
+        .lock()
+        .unwrap()
+        .valid_access_tokens
+        .push("proj-tok".to_string());
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_dir = dir.path().join("cfg");
+    let user_config_path = cfg_dir.join("mcp.json");
+    let trust_store_path = cfg_dir.join("mcp-trust.json");
+    let auth_store_path = cfg_dir.join("mcp-auth.json");
+    let root_a = dir.path().join("repo-a");
+    let root_b = dir.path().join("repo-b");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+
+    let mut proj_headers = BTreeMap::new();
+    proj_headers.insert("Authorization".to_string(), "Bearer proj-tok".to_string());
+    let mut proj_cfg = McpConfigFile::default();
+    proj_cfg.mcp_servers.insert(
+        "trusted_proj".to_string(),
+        ServerConfig::http(
+            &proj_srv.mcp_url,
+            proj_headers.clone(),
+            ApprovalPolicy::Auto,
+        ),
+    );
+    proj_cfg.mcp_servers.insert(
+        "untrusted_proj".to_string(),
+        ServerConfig::http(&proj_srv.mcp_url, proj_headers, ApprovalPolicy::ReadOnly),
+    );
+    save_config_file(&root_b.join(".mcp.json"), &proj_cfg).unwrap();
+
+    let surface_a = McpManager::new(
+        user_config_path.clone(),
+        Some(root_a),
+        trust_store_path.clone(),
+        auth_store_path.clone(),
+    )
+    .unwrap();
+    let surface_b = McpManager::new(
+        user_config_path,
+        Some(root_b),
+        trust_store_path,
+        auth_store_path,
+    )
+    .unwrap();
+    assert_eq!(
+        surface_b
+            .trust_project_server("trusted_proj")
+            .unwrap()
+            .status,
+        ServerStatus::Connected
+    );
+    assert_eq!(
+        surface_b.get_server("untrusted_proj").unwrap().status,
+        ServerStatus::UntrustedProject
+    );
+
+    let mut user_headers = BTreeMap::new();
+    user_headers.insert("Authorization".to_string(), "Bearer user-tok".to_string());
+    assert_eq!(
+        surface_a
+            .add_server(
+                "docs",
+                ServerConfig::http(&user_srv.mcp_url, user_headers, ApprovalPolicy::ReadOnly),
+                false,
+            )
+            .unwrap()
+            .status,
+        ServerStatus::Connected
+    );
+
+    assert!(surface_b.sync_from_disk_if_changed().unwrap());
+    let docs_b = surface_b
+        .get_server("docs")
+        .expect("Surface B must pick up newly added USER server");
+    assert_eq!(docs_b.status, ServerStatus::Connected);
+    assert_eq!(docs_b.approval, ApprovalPolicy::ReadOnly);
+
+    let init_calls_before_policy = user_srv.state.lock().unwrap().initialize_calls;
+    surface_a
+        .set_approval_policy("docs", ApprovalPolicy::Auto)
+        .unwrap();
+    surface_a
+        .set_tool_approval("docs", "create_page", Some(ToolApprovalMode::Deny))
+        .unwrap();
+    assert!(surface_b.sync_from_disk_if_changed().unwrap());
+    let docs_b_policy = surface_b.get_server("docs").unwrap();
+    assert_eq!(docs_b_policy.status, ServerStatus::Connected);
+    assert_eq!(docs_b_policy.approval, ApprovalPolicy::Auto);
+    assert_eq!(
+        docs_b_policy.tool_approvals.get("create_page"),
+        Some(&ToolApprovalMode::Deny)
+    );
+    assert_eq!(
+        user_srv.state.lock().unwrap().initialize_calls,
+        init_calls_before_policy,
+        "policy-only mcp.json edits must update in place without reconnecting"
+    );
+
+    surface_a.set_enabled("docs", false).unwrap();
+    assert!(surface_b.sync_from_disk_if_changed().unwrap());
+    let docs_b_disabled = surface_b.get_server("docs").unwrap();
+    assert!(!docs_b_disabled.enabled);
+    assert_eq!(docs_b_disabled.status, ServerStatus::Disabled);
+    assert!(docs_b_disabled.tools.is_empty());
+
+    surface_a.set_enabled("docs", true).unwrap();
+    assert!(surface_b.sync_from_disk_if_changed().unwrap());
+    let docs_b_reenabled = surface_b.get_server("docs").unwrap();
+    assert!(docs_b_reenabled.enabled);
+    assert_eq!(docs_b_reenabled.status, ServerStatus::Connected);
+
+    surface_a.remove_server("docs").unwrap();
+    assert!(surface_b.sync_from_disk_if_changed().unwrap());
+    assert!(surface_b.get_server("docs").is_none());
+
+    let trusted_after = surface_b.get_server("trusted_proj").unwrap();
+    assert!(trusted_after.trusted);
+    assert_eq!(trusted_after.status, ServerStatus::Connected);
+    let untrusted_after = surface_b.get_server("untrusted_proj").unwrap();
+    assert!(!untrusted_after.trusted);
+    assert_eq!(untrusted_after.status, ServerStatus::UntrustedProject);
+}

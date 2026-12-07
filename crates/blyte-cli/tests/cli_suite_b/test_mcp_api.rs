@@ -1545,3 +1545,152 @@ fn mcp_api_per_tool_approval_endpoint_auth_methods_persistence_and_clear() {
         serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
     assert!(cfg_after_null["mcpServers"]["team@work:1"]["tool_approvals"].is_null());
 }
+
+#[test]
+fn mcp_api_list_servers_syncs_user_server_and_oauth_across_surfaces() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root_a = tmp.path().join("repo-a");
+    let root_b = tmp.path().join("repo-b");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+    let user_cfg = tmp.path().join("config").join("mcp.json");
+    let trust = tmp.path().join("config").join("mcp-trust.json");
+    let auth = tmp.path().join("config").join("mcp-auth.json");
+
+    let mcp_a = Arc::new(
+        McpManager::new(
+            user_cfg.clone(),
+            Some(root_a.clone()),
+            trust.clone(),
+            auth.clone(),
+        )
+        .unwrap(),
+    );
+    let mcp_b = Arc::new(McpManager::new(user_cfg, Some(root_b.clone()), trust, auth).unwrap());
+    let surface_a = make_surface_with_mcp(root_a, mcp_a);
+    let surface_b = make_surface_with_mcp(root_b, mcp_b);
+    let mock = MockMcpHttpServer::start(true);
+
+    let add_resp = dispatch(
+        &surface_a,
+        &req(
+            "POST",
+            "/api/mcp/servers",
+            Some(&surface_a.token),
+            Some(json!({
+                "name": "notion",
+                "url": mock.mcp_url,
+                "approval": "read_only"
+            })),
+        ),
+    );
+    assert_eq!(add_resp.status, 200);
+    assert_eq!(parse_json(&add_resp)["server"]["status"], "needs_auth");
+
+    let list_b_before_auth = dispatch(
+        &surface_b,
+        &req("GET", "/api/mcp/servers", Some(&surface_b.token), None),
+    );
+    assert_eq!(list_b_before_auth.status, 200);
+    let b_before = parse_json(&list_b_before_auth);
+    assert_eq!(b_before["servers"].as_array().unwrap().len(), 1);
+    assert_eq!(b_before["servers"][0]["name"], "notion");
+    assert_eq!(b_before["servers"][0]["status"], "needs_auth");
+
+    let auth_resp = dispatch(
+        &surface_a,
+        &req(
+            "POST",
+            "/api/mcp/servers/notion/auth",
+            Some(&surface_a.token),
+            Some(json!({})),
+        ),
+    );
+    assert_eq!(auth_resp.status, 200);
+    let authorize_url = parse_json(&auth_resp)["authorize_url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let agent = ureq::AgentBuilder::new().redirects(5).build();
+    assert_eq!(agent.get(&authorize_url).call().unwrap().status(), 200);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let poll_a = parse_json(&dispatch(
+            &surface_a,
+            &req("GET", "/api/mcp/servers", Some(&surface_a.token), None),
+        ));
+        if poll_a["servers"][0]["status"] == "connected" {
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+
+    let list_b_after_auth = dispatch(
+        &surface_b,
+        &req("GET", "/api/mcp/servers", Some(&surface_b.token), None),
+    );
+    assert_eq!(list_b_after_auth.status, 200);
+    let b_after_auth = parse_json(&list_b_after_auth);
+    assert_eq!(b_after_auth["servers"][0]["status"], "connected");
+    assert_eq!(b_after_auth["servers"][0]["has_oauth_tokens"], true);
+    assert_eq!(
+        b_after_auth["servers"][0]["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let toggle_resp = dispatch(
+        &surface_a,
+        &req(
+            "POST",
+            "/api/mcp/servers/notion/toggle",
+            Some(&surface_a.token),
+            Some(json!({ "enabled": false })),
+        ),
+    );
+    assert_eq!(toggle_resp.status, 200);
+
+    let list_b_disabled = parse_json(&dispatch(
+        &surface_b,
+        &req("GET", "/api/mcp/servers", Some(&surface_b.token), None),
+    ));
+    assert_eq!(list_b_disabled["servers"][0]["enabled"], false);
+    assert_eq!(list_b_disabled["servers"][0]["status"], "disabled");
+    assert_eq!(list_b_disabled["servers"][0]["tools"], json!([]));
+
+    let reenable_resp = dispatch(
+        &surface_a,
+        &req(
+            "POST",
+            "/api/mcp/servers/notion/toggle",
+            Some(&surface_a.token),
+            Some(json!({ "enabled": true })),
+        ),
+    );
+    assert_eq!(reenable_resp.status, 200);
+    let list_b_reenabled = parse_json(&dispatch(
+        &surface_b,
+        &req("GET", "/api/mcp/servers", Some(&surface_b.token), None),
+    ));
+    assert_eq!(list_b_reenabled["servers"][0]["status"], "connected");
+
+    let logout_resp = dispatch(
+        &surface_a,
+        &req(
+            "POST",
+            "/api/mcp/servers/notion/logout",
+            Some(&surface_a.token),
+            Some(json!({})),
+        ),
+    );
+    assert_eq!(logout_resp.status, 200);
+    let list_b_logged_out = parse_json(&dispatch(
+        &surface_b,
+        &req("GET", "/api/mcp/servers", Some(&surface_b.token), None),
+    ));
+    assert_eq!(list_b_logged_out["servers"][0]["status"], "needs_auth");
+    assert_eq!(list_b_logged_out["servers"][0]["has_oauth_tokens"], false);
+}

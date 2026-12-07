@@ -11,18 +11,19 @@ use blyte_agent::tools::{McpToolAccess, ToolOutcome};
 use blyte_provider::ToolSpec;
 use serde::Serialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::client::McpClient;
 use super::config::{
-    add_user_server, load_config_file, load_configured_servers, remove_user_server,
-    save_config_file, trust_store_path, user_config_path, ApprovalPolicy, ConfiguredServer,
-    EnvLookup, OAuthClientConfig, ProjectTrustStore, ServerConfig, ServerSource, ServerTransport,
-    ToolApprovalMode, TransportKind,
+    add_user_server, load_config_file, load_configured_servers, project_config_path,
+    remove_user_server, save_config_file, trust_store_path, user_config_path, ApprovalPolicy,
+    ConfiguredServer, EnvLookup, OAuthClientConfig, ProjectTrustStore, ServerConfig, ServerSource,
+    ServerTransport, ToolApprovalMode, TransportKind,
 };
 use super::oauth::{
     logout_server as oauth_logout_server, prepare_oauth_flow_with_config,
-    refresh_access_token_with_config, resolve_bearer_token_with_config, McpAuthStore,
-    DEFAULT_CALLBACK_TIMEOUT, DEFAULT_OAUTH_HTTP_TIMEOUT,
+    refresh_or_adopt_access_token_with_config, resolve_bearer_token_with_config, McpAuthStore,
+    StoredServerAuth, DEFAULT_CALLBACK_TIMEOUT, DEFAULT_OAUTH_HTTP_TIMEOUT,
 };
 use super::protocol::{McpError, Tool, ToolCallResult};
 
@@ -109,6 +110,7 @@ struct ManagedServer {
     configured: ConfiguredServer,
     status: ServerStatus,
     client: Option<Arc<McpClient>>,
+    active_bearer_token: Option<String>,
     tools: Vec<McpToolInfo>,
     tool_bytes: usize,
     tool_specs: Vec<ToolSpec>,
@@ -124,6 +126,7 @@ impl ManagedServer {
             configured,
             status,
             client: None,
+            active_bearer_token: None,
             tools: Vec::new(),
             tool_bytes: 0,
             tool_specs: Vec::new(),
@@ -161,6 +164,7 @@ impl ManagedServer {
 
     fn clear_connection(&mut self, status: ServerStatus) -> Option<Arc<McpClient>> {
         let old = self.client.take();
+        self.active_bearer_token = None;
         self.clear_tools();
         self.status = status;
         old
@@ -520,6 +524,12 @@ fn expand_secret_templates(
     extra_pairs
 }
 
+struct DiskSyncFingerprints {
+    user_config_fp: FileFingerprint,
+    auth_store_fp: FileFingerprint,
+    last_auth_hashes: Option<BTreeMap<String, [u8; 32]>>,
+}
+
 pub struct McpManager {
     user_config_path: PathBuf,
     project_root: Option<PathBuf>,
@@ -530,6 +540,8 @@ pub struct McpManager {
     callback_timeout: Duration,
     config_generation: AtomicU64,
     redactor_cache: Mutex<RedactorCache>,
+    disk_sync_fps: Mutex<DiskSyncFingerprints>,
+    disk_sync_op_lock: Mutex<()>,
     state: Mutex<ManagerState>,
 }
 
@@ -540,6 +552,8 @@ impl McpManager {
         trust_store_path: PathBuf,
         auth_store_path: PathBuf,
     ) -> Result<Self, String> {
+        let user_config_fp = fingerprint_path(&user_config_path);
+        let auth_store_fp = fingerprint_path(&auth_store_path);
         let configured = load_configured_servers(
             &user_config_path,
             project_root.as_deref(),
@@ -560,6 +574,12 @@ impl McpManager {
             callback_timeout: DEFAULT_CALLBACK_TIMEOUT,
             config_generation: AtomicU64::new(0),
             redactor_cache: Mutex::new(RedactorCache::default()),
+            disk_sync_fps: Mutex::new(DiskSyncFingerprints {
+                user_config_fp,
+                auth_store_fp,
+                last_auth_hashes: None,
+            }),
+            disk_sync_op_lock: Mutex::new(()),
             state: Mutex::new(ManagerState {
                 servers,
                 loaded_tools: Vec::new(),
@@ -581,16 +601,26 @@ impl McpManager {
     }
 
     pub fn empty_in(base_dir: &Path) -> Self {
+        let user_config_path = base_dir.join("mcp.json");
+        let auth_store_path = base_dir.join("mcp-auth.json");
+        let user_config_fp = fingerprint_path(&user_config_path);
+        let auth_store_fp = fingerprint_path(&auth_store_path);
         Self {
-            user_config_path: base_dir.join("mcp.json"),
+            user_config_path,
             project_root: None,
             trust_store_path: base_dir.join("mcp-trust.json"),
-            auth_store_path: base_dir.join("mcp-auth.json"),
+            auth_store_path,
             env_lookup: None,
             http_timeout: DEFAULT_OAUTH_HTTP_TIMEOUT,
             callback_timeout: DEFAULT_CALLBACK_TIMEOUT,
             config_generation: AtomicU64::new(0),
             redactor_cache: Mutex::new(RedactorCache::default()),
+            disk_sync_fps: Mutex::new(DiskSyncFingerprints {
+                user_config_fp,
+                auth_store_fp,
+                last_auth_hashes: None,
+            }),
+            disk_sync_op_lock: Mutex::new(()),
             state: Mutex::new(ManagerState {
                 servers: BTreeMap::new(),
                 loaded_tools: Vec::new(),
@@ -966,8 +996,9 @@ impl McpManager {
                 (Ok(srv.snapshot()), None)
             } else {
                 let old = match outcome.take().unwrap() {
-                    Ok((client, defs)) => {
+                    Ok((client, defs, used_bearer)) => {
                         let old = srv.client.replace(Arc::new(client));
+                        srv.active_bearer_token = used_bearer;
                         srv.status = ServerStatus::Connected;
                         srv.last_www_authenticate = None;
                         let assigned = assign_exposed_names(&srv.configured.name, &defs, &existing);
@@ -1246,6 +1277,7 @@ impl McpManager {
     }
 
     pub fn reload_config(&self) -> Result<Vec<McpServerSnapshot>, String> {
+        let loaded_user_config_fp = fingerprint_path(&self.user_config_path);
         let configured = load_configured_servers(
             &self.user_config_path,
             self.project_root.as_deref(),
@@ -1288,6 +1320,9 @@ impl McpManager {
             guard.servers = next;
             guard.prune_loaded_tools();
         }
+        if let Ok(mut fps) = self.disk_sync_fps.lock() {
+            fps.user_config_fp = loaded_user_config_fp;
+        }
         self.bump_config_generation();
         drop(old_clients);
 
@@ -1298,6 +1333,275 @@ impl McpManager {
             .values()
             .map(ManagedServer::snapshot)
             .collect())
+    }
+
+    /// Synchronizes user-level (`USER`) MCP definitions and OAuth credentials from disk
+    /// when `mcp.json` or `mcp-auth.json` has changed on disk.
+    ///
+    /// Returns `Ok(false)` immediately with zero file reads or network calls if neither
+    /// file's metadata fingerprint changed.
+    pub fn sync_from_disk_if_changed(&self) -> Result<bool, String> {
+        let cur_config_fp = fingerprint_path(&self.user_config_path);
+        let cur_auth_fp = fingerprint_path(&self.auth_store_path);
+        {
+            let fps = self.lock_disk_sync_fps()?;
+            if cur_config_fp == fps.user_config_fp && cur_auth_fp == fps.auth_store_fp {
+                return Ok(false);
+            }
+        }
+
+        let _sync_guard = self
+            .disk_sync_op_lock
+            .lock()
+            .map_err(|_| "MCP disk sync lock is poisoned".to_string())?;
+
+        let cur_config_fp = fingerprint_path(&self.user_config_path);
+        let cur_auth_fp = fingerprint_path(&self.auth_store_path);
+        let (config_changed, auth_changed, prev_auth_hashes) = {
+            let fps = self.lock_disk_sync_fps()?;
+            let cfg_changed = cur_config_fp != fps.user_config_fp;
+            let auth_changed = cur_auth_fp != fps.auth_store_fp;
+            if !cfg_changed && !auth_changed {
+                return Ok(false);
+            }
+            (cfg_changed, auth_changed, fps.last_auth_hashes.clone())
+        };
+
+        let mut old_clients: Vec<Arc<McpClient>> = Vec::new();
+        let mut to_connect: Vec<String> = Vec::new();
+
+        if config_changed {
+            let user_file = load_config_file(&self.user_config_path).map_err(|e| e.to_string())?;
+            let mut user_servers: BTreeMap<String, ConfiguredServer> = BTreeMap::new();
+            for (name, config) in user_file.mcp_servers {
+                let transport_kind = config
+                    .resolve_transport_kind(&name)
+                    .map_err(|e| e.to_string())?;
+                user_servers.insert(
+                    name.clone(),
+                    ConfiguredServer {
+                        name,
+                        source: ServerSource::User,
+                        source_path: self.user_config_path.clone(),
+                        enabled: config.enabled,
+                        approval: config.approval,
+                        trusted: true,
+                        transport_kind,
+                        config,
+                    },
+                );
+            }
+
+            let mut removed_user_names: Vec<String> = Vec::new();
+            let mut any_config_change = false;
+            {
+                let mut guard = self.lock_state()?;
+                let mut next = BTreeMap::new();
+                for (name, mut existing) in std::mem::take(&mut guard.servers) {
+                    if existing.configured.source == ServerSource::Project {
+                        if user_servers.contains_key(&name) {
+                            if let Some(c) = existing.client.take() {
+                                old_clients.push(c);
+                            }
+                            any_config_change = true;
+                        } else {
+                            next.insert(name, existing);
+                        }
+                        continue;
+                    }
+
+                    if let Some(new_cfg) = user_servers.remove(&name) {
+                        if existing.configured == new_cfg {
+                            next.insert(name, existing);
+                        } else if only_approval_policy_changed(&existing.configured, &new_cfg) {
+                            existing.configured = new_cfg;
+                            next.insert(name, existing);
+                            any_config_change = true;
+                        } else {
+                            let next_gen = existing.generation.wrapping_add(1);
+                            if let Some(c) = existing.client.take() {
+                                old_clients.push(c);
+                            }
+                            let should_connect = new_cfg.enabled && new_cfg.trusted;
+                            let mut managed = ManagedServer::from_configured(new_cfg);
+                            managed.generation = next_gen;
+                            next.insert(name.clone(), managed);
+                            if should_connect {
+                                to_connect.push(name);
+                            }
+                            any_config_change = true;
+                        }
+                    } else {
+                        if let Some(c) = existing.client.take() {
+                            old_clients.push(c);
+                        }
+                        removed_user_names.push(name);
+                        any_config_change = true;
+                    }
+                }
+
+                for (name, new_cfg) in user_servers {
+                    let should_connect = new_cfg.enabled && new_cfg.trusted;
+                    next.insert(name.clone(), ManagedServer::from_configured(new_cfg));
+                    if should_connect {
+                        to_connect.push(name);
+                    }
+                    any_config_change = true;
+                }
+
+                guard.servers = next;
+                if any_config_change {
+                    guard.prune_loaded_tools();
+                }
+            }
+
+            if !removed_user_names.is_empty() {
+                if let Some(ref root) = self.project_root {
+                    let proj_path = project_config_path(root);
+                    if let Ok(proj_file) = load_config_file(&proj_path) {
+                        if !proj_file.mcp_servers.is_empty() {
+                            if let Ok(trust_store) = ProjectTrustStore::load(&self.trust_store_path)
+                            {
+                                let mut guard = self.lock_state()?;
+                                for name in removed_user_names {
+                                    if guard.servers.contains_key(&name) {
+                                        continue;
+                                    }
+                                    let Some(cfg) = proj_file.mcp_servers.get(&name) else {
+                                        continue;
+                                    };
+                                    let Ok(transport_kind) = cfg.resolve_transport_kind(&name)
+                                    else {
+                                        continue;
+                                    };
+                                    let trusted =
+                                        trust_store.is_trusted(root, &name, cfg).unwrap_or(false);
+                                    let configured = ConfiguredServer {
+                                        name: name.clone(),
+                                        source: ServerSource::Project,
+                                        source_path: proj_path.clone(),
+                                        enabled: cfg.enabled,
+                                        approval: cfg.approval,
+                                        trusted,
+                                        transport_kind,
+                                        config: cfg.clone(),
+                                    };
+                                    let should_connect = configured.enabled && configured.trusted;
+                                    guard.servers.insert(
+                                        name.clone(),
+                                        ManagedServer::from_configured(configured),
+                                    );
+                                    if should_connect {
+                                        to_connect.push(name);
+                                    }
+                                    any_config_change = true;
+                                }
+                                if any_config_change {
+                                    guard.prune_loaded_tools();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            {
+                let mut fps = self.lock_disk_sync_fps()?;
+                fps.user_config_fp = cur_config_fp;
+            }
+            if any_config_change {
+                self.bump_config_generation();
+            }
+        }
+
+        if auth_changed {
+            let auth_store =
+                McpAuthStore::load(&self.auth_store_path).map_err(|e| e.to_string())?;
+            let mut new_auth_hashes = BTreeMap::new();
+            for (name, entry) in &auth_store.servers {
+                new_auth_hashes.insert(name.clone(), auth_entry_hash(entry));
+            }
+            let env_lookup = self.resolve_env_lookup().ok();
+
+            let mut any_auth_change = false;
+            {
+                let mut guard = self.lock_state()?;
+                for (name, srv) in &mut guard.servers {
+                    if srv.configured.source != ServerSource::User
+                        || srv.configured.transport_kind != TransportKind::Http
+                        || !srv.configured.enabled
+                        || !srv.configured.trusted
+                        || srv.auth_in_progress
+                    {
+                        continue;
+                    }
+                    if to_connect.iter().any(|n| n == name) {
+                        continue;
+                    }
+
+                    let resolved_url = match env_lookup
+                        .as_ref()
+                        .and_then(|lookup| srv.configured.resolve_transport(lookup).ok())
+                    {
+                        Some(ServerTransport::Http { url, headers }) => {
+                            if has_authorization_header(&headers) {
+                                continue;
+                            }
+                            Some(url)
+                        }
+                        _ => srv.configured.config.url.clone(),
+                    };
+
+                    let is_reconnectable = matches!(srv.status, ServerStatus::NeedsAuth)
+                        || matches!(&srv.status, ServerStatus::Error(msg) if msg == "disconnected");
+
+                    if is_reconnectable {
+                        let Some(entry) = auth_store.get(name) else {
+                            continue;
+                        };
+                        if !has_usable_auth_credentials(entry) {
+                            continue;
+                        }
+                        if resolved_url
+                            .as_deref()
+                            .is_some_and(|url| entry.server_url != url)
+                        {
+                            continue;
+                        }
+                        let entry_changed = prev_auth_hashes
+                            .as_ref()
+                            .is_none_or(|prev| prev.get(name) != new_auth_hashes.get(name));
+                        if entry_changed {
+                            to_connect.push(name.clone());
+                        }
+                    } else if srv.is_live_connected() && srv.active_bearer_token.is_some() {
+                        let credentials_removed = auth_store
+                            .get(name)
+                            .is_none_or(|entry| !has_usable_auth_credentials(entry));
+                        if credentials_removed {
+                            srv.generation = srv.generation.wrapping_add(1);
+                            if let Some(c) = srv.clear_connection(ServerStatus::NeedsAuth) {
+                                old_clients.push(c);
+                            }
+                            any_auth_change = true;
+                        }
+                    }
+                }
+                if any_auth_change {
+                    guard.prune_loaded_tools();
+                }
+            }
+
+            {
+                let mut fps = self.lock_disk_sync_fps()?;
+                fps.auth_store_fp = cur_auth_fp;
+                fps.last_auth_hashes = Some(new_auth_hashes);
+            }
+        }
+
+        drop(old_clients);
+        self.connect_servers_parallel(&to_connect);
+        Ok(true)
     }
 
     pub fn update_server_oauth(
@@ -1535,7 +1839,7 @@ impl McpManager {
     fn establish_connection(
         &self,
         configured: &ConfiguredServer,
-    ) -> Result<(McpClient, Vec<Tool>), ConnectFailure> {
+    ) -> Result<(McpClient, Vec<Tool>, Option<String>), ConnectFailure> {
         let lookup = self.resolve_env_lookup().map_err(ConnectFailure::Error)?;
         let resolved = configured
             .resolve_transport(&lookup)
@@ -1561,32 +1865,82 @@ impl McpManager {
             _ => None,
         };
 
-        match connect_and_list(configured, &lookup, bearer, self.http_timeout) {
-            Ok(res) => Ok(res),
+        match connect_and_list(configured, &lookup, bearer.clone(), self.http_timeout) {
+            Ok((client, tools)) => Ok((client, tools, bearer)),
             Err(McpError::NeedsAuth {
                 www_authenticate, ..
             }) => {
                 if let Some(url) = http_target {
-                    if let Ok(refreshed) = refresh_access_token_with_config(
+                    if let Ok(recovery) = refresh_or_adopt_access_token_with_config(
                         &self.auth_store_path,
                         &configured.name,
                         &url,
+                        bearer.as_deref(),
                         www_authenticate.as_deref(),
                         resolved_oauth.as_ref(),
                         self.http_timeout,
                     ) {
-                        if let Some(new_token) = refreshed.access_token {
+                        if let Some(new_token) = recovery.auth.access_token {
                             match connect_and_list(
                                 configured,
                                 &lookup,
-                                Some(new_token),
+                                Some(new_token.clone()),
                                 self.http_timeout,
                             ) {
-                                Ok(res) => return Ok(res),
+                                Ok((client, tools)) => {
+                                    return Ok((client, tools, Some(new_token)));
+                                }
                                 Err(McpError::NeedsAuth {
                                     www_authenticate: retry_hdr,
                                     ..
                                 }) => {
+                                    if recovery.adopted_from_disk {
+                                        if let Ok(fallback) =
+                                            refresh_or_adopt_access_token_with_config(
+                                                &self.auth_store_path,
+                                                &configured.name,
+                                                &url,
+                                                Some(&new_token),
+                                                retry_hdr.as_deref(),
+                                                resolved_oauth.as_ref(),
+                                                self.http_timeout,
+                                            )
+                                        {
+                                            if let Some(refreshed_token) =
+                                                fallback.auth.access_token
+                                            {
+                                                if refreshed_token != new_token {
+                                                    match connect_and_list(
+                                                        configured,
+                                                        &lookup,
+                                                        Some(refreshed_token.clone()),
+                                                        self.http_timeout,
+                                                    ) {
+                                                        Ok((client, tools)) => {
+                                                            return Ok((
+                                                                client,
+                                                                tools,
+                                                                Some(refreshed_token),
+                                                            ));
+                                                        }
+                                                        Err(McpError::NeedsAuth {
+                                                            www_authenticate: hdr2,
+                                                            ..
+                                                        }) => {
+                                                            return Err(ConnectFailure::NeedsAuth(
+                                                                hdr2,
+                                                            ));
+                                                        }
+                                                        Err(e) => {
+                                                            return Err(ConnectFailure::Error(
+                                                                e.to_string(),
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     return Err(ConnectFailure::NeedsAuth(retry_hdr));
                                 }
                                 Err(e) => return Err(ConnectFailure::Error(e.to_string())),
@@ -1613,6 +1967,7 @@ impl McpManager {
     }
 
     pub fn tool_specs(&self) -> Vec<ToolSpec> {
+        let _ = self.sync_from_disk_if_changed();
         let mut guard = self.lock_state().unwrap_or_else(|e| panic!("{e}"));
         if let Some(ref cached) = guard.cached_tool_specs {
             return cached.clone();
@@ -1901,12 +2256,19 @@ impl McpManager {
         root: &Path,
         approver: Option<&Arc<dyn Approver>>,
     ) -> Option<ToolOutcome> {
+        let _ = self.sync_from_disk_if_changed();
         if exposed_name == MCP_LOAD_TOOLS_NAME {
             return Some(self.execute_load_tools(args, root));
         }
 
         enum ExposedLookup {
-            Connected(Box<ConfiguredServer>, Arc<McpClient>, McpToolInfo, u64),
+            Connected(
+                Box<ConfiguredServer>,
+                Arc<McpClient>,
+                Option<String>,
+                McpToolInfo,
+                u64,
+            ),
             Unavailable(ToolOutcome),
             Unknown,
         }
@@ -1928,6 +2290,7 @@ impl McpManager {
                     hit = ExposedLookup::Connected(
                         Box::new(srv.configured.clone()),
                         Arc::clone(client),
+                        srv.active_bearer_token.clone(),
                         tool.clone(),
                         srv.generation,
                     );
@@ -1955,8 +2318,8 @@ impl McpManager {
             hit
         };
 
-        let (configured, client, tool, generation) = match lookup {
-            ExposedLookup::Connected(c, cl, t, g) => (c, cl, t, g),
+        let (configured, client, active_bearer_token, tool, generation) = match lookup {
+            ExposedLookup::Connected(c, cl, tok, t, g) => (c, cl, tok, t, g),
             ExposedLookup::Unavailable(outcome) => {
                 return Some(self.redact_outcome_cached(outcome, root));
             }
@@ -2023,6 +2386,7 @@ impl McpManager {
             }) => self.retry_call_after_refresh(
                 &configured,
                 generation,
+                active_bearer_token.as_deref(),
                 &tool.name,
                 args,
                 www_authenticate,
@@ -2042,118 +2406,48 @@ impl McpManager {
         Some(self.redact_outcome_cached(raw_outcome, root))
     }
 
-    fn retry_call_after_refresh(
+    fn install_refreshed_client(
         &self,
-        configured: &ConfiguredServer,
+        server_name: &str,
         generation: u64,
-        tool_name: &str,
-        args: &Value,
-        www_authenticate: Option<String>,
-    ) -> Result<ToolCallResult, McpError> {
-        if configured.transport_kind == TransportKind::Http {
-            if let Ok(lookup) = self.resolve_env_lookup() {
-                if let Ok(ServerTransport::Http { url, headers }) =
-                    configured.resolve_transport(&lookup)
+        new_client: McpClient,
+        new_token: String,
+    ) -> Result<(), McpError> {
+        let new_arc = Arc::new(new_client);
+        let dropped = {
+            let mut guard = self.lock_state().map_err(McpError::Protocol)?;
+            if let Some(srv) = guard.servers.get_mut(server_name) {
+                if srv.generation == generation && srv.configured.enabled && srv.configured.trusted
                 {
-                    let resolved_oauth = configured.resolve_oauth(&lookup).ok().flatten();
-                    if !has_authorization_header(&headers) {
-                        if let Ok(refreshed) = refresh_access_token_with_config(
-                            &self.auth_store_path,
-                            &configured.name,
-                            &url,
-                            www_authenticate.as_deref(),
-                            resolved_oauth.as_ref(),
-                            self.http_timeout,
-                        ) {
-                            if let Some(new_token) = refreshed.access_token {
-                                if let Ok((new_client, _)) = McpClient::connect_server(
-                                    configured,
-                                    &lookup,
-                                    Some(new_token),
-                                    self.http_timeout,
-                                ) {
-                                    let retry = new_client.call_tool(tool_name, args.clone());
-                                    match retry {
-                                        Err(McpError::NeedsAuth {
-                                            www_authenticate: retry_www_auth,
-                                            status,
-                                        }) => {
-                                            let old_client = {
-                                                let mut guard = self
-                                                    .lock_state()
-                                                    .map_err(McpError::Protocol)?;
-                                                let old = if let Some(srv) =
-                                                    guard.servers.get_mut(&configured.name)
-                                                {
-                                                    if srv.generation == generation
-                                                        && srv.configured.enabled
-                                                        && srv.configured.trusted
-                                                    {
-                                                        let old = srv.clear_connection(
-                                                            ServerStatus::NeedsAuth,
-                                                        );
-                                                        srv.last_www_authenticate =
-                                                            retry_www_auth.clone();
-                                                        old
-                                                    } else {
-                                                        None
-                                                    }
-                                                } else {
-                                                    None
-                                                };
-                                                guard.prune_loaded_tools();
-                                                old
-                                            };
-                                            drop(old_client);
-                                            drop(new_client);
-                                            return Err(McpError::NeedsAuth {
-                                                www_authenticate: retry_www_auth,
-                                                status,
-                                            });
-                                        }
-                                        other => {
-                                            let new_arc = Arc::new(new_client);
-                                            let dropped = {
-                                                let mut guard = self
-                                                    .lock_state()
-                                                    .map_err(McpError::Protocol)?;
-                                                if let Some(srv) =
-                                                    guard.servers.get_mut(&configured.name)
-                                                {
-                                                    if srv.generation == generation
-                                                        && srv.configured.enabled
-                                                        && srv.configured.trusted
-                                                    {
-                                                        let old = srv.client.replace(new_arc);
-                                                        srv.status = ServerStatus::Connected;
-                                                        srv.last_www_authenticate = None;
-                                                        old
-                                                    } else {
-                                                        Some(new_arc)
-                                                    }
-                                                } else {
-                                                    Some(new_arc)
-                                                }
-                                            };
-                                            drop(dropped);
-                                            return other;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    let old = srv.client.replace(new_arc);
+                    srv.active_bearer_token = Some(new_token);
+                    srv.status = ServerStatus::Connected;
+                    srv.last_www_authenticate = None;
+                    old
+                } else {
+                    Some(new_arc)
                 }
+            } else {
+                Some(new_arc)
             }
-        }
+        };
+        drop(dropped);
+        Ok(())
+    }
 
+    fn mark_server_needs_auth(
+        &self,
+        server_name: &str,
+        generation: u64,
+        www_authenticate: Option<String>,
+    ) -> Result<(), McpError> {
         let old_client = {
             let mut guard = self.lock_state().map_err(McpError::Protocol)?;
-            let old = if let Some(srv) = guard.servers.get_mut(&configured.name) {
+            let old = if let Some(srv) = guard.servers.get_mut(server_name) {
                 if srv.generation == generation && srv.configured.enabled && srv.configured.trusted
                 {
                     let old = srv.clear_connection(ServerStatus::NeedsAuth);
-                    srv.last_www_authenticate = www_authenticate.clone();
+                    srv.last_www_authenticate = www_authenticate;
                     old
                 } else {
                     None
@@ -2165,10 +2459,143 @@ impl McpManager {
             old
         };
         drop(old_client);
+        Ok(())
+    }
+
+    fn retry_call_after_refresh(
+        &self,
+        configured: &ConfiguredServer,
+        generation: u64,
+        failed_access_token: Option<&str>,
+        tool_name: &str,
+        args: &Value,
+        www_authenticate: Option<String>,
+    ) -> Result<ToolCallResult, McpError> {
+        let mut final_www_authenticate = www_authenticate.clone();
+        if configured.transport_kind == TransportKind::Http {
+            if let Ok(lookup) = self.resolve_env_lookup() {
+                if let Ok(ServerTransport::Http { url, headers }) =
+                    configured.resolve_transport(&lookup)
+                {
+                    let resolved_oauth = configured.resolve_oauth(&lookup).ok().flatten();
+                    if !has_authorization_header(&headers) {
+                        if let Ok(recovery) = refresh_or_adopt_access_token_with_config(
+                            &self.auth_store_path,
+                            &configured.name,
+                            &url,
+                            failed_access_token,
+                            www_authenticate.as_deref(),
+                            resolved_oauth.as_ref(),
+                            self.http_timeout,
+                        ) {
+                            if let Some(new_token) = recovery.auth.access_token {
+                                match try_connect_and_call(
+                                    configured,
+                                    &lookup,
+                                    new_token.clone(),
+                                    tool_name,
+                                    args,
+                                    self.http_timeout,
+                                ) {
+                                    Ok((new_client, outcome)) => {
+                                        self.install_refreshed_client(
+                                            &configured.name,
+                                            generation,
+                                            new_client,
+                                            new_token,
+                                        )?;
+                                        return outcome;
+                                    }
+                                    Err(McpError::NeedsAuth {
+                                        www_authenticate: retry_www_auth,
+                                        status,
+                                    }) => {
+                                        final_www_authenticate = retry_www_auth.clone();
+                                        if recovery.adopted_from_disk {
+                                            if let Ok(fallback) =
+                                                refresh_or_adopt_access_token_with_config(
+                                                    &self.auth_store_path,
+                                                    &configured.name,
+                                                    &url,
+                                                    Some(&new_token),
+                                                    retry_www_auth.as_deref(),
+                                                    resolved_oauth.as_ref(),
+                                                    self.http_timeout,
+                                                )
+                                            {
+                                                if let Some(refreshed_token) =
+                                                    fallback.auth.access_token
+                                                {
+                                                    if refreshed_token != new_token {
+                                                        match try_connect_and_call(
+                                                            configured,
+                                                            &lookup,
+                                                            refreshed_token.clone(),
+                                                            tool_name,
+                                                            args,
+                                                            self.http_timeout,
+                                                        ) {
+                                                            Ok((new_client, outcome)) => {
+                                                                self.install_refreshed_client(
+                                                                    &configured.name,
+                                                                    generation,
+                                                                    new_client,
+                                                                    refreshed_token,
+                                                                )?;
+                                                                return outcome;
+                                                            }
+                                                            Err(McpError::NeedsAuth {
+                                                                www_authenticate: hdr2,
+                                                                status: st2,
+                                                            }) => {
+                                                                self.mark_server_needs_auth(
+                                                                    &configured.name,
+                                                                    generation,
+                                                                    hdr2.clone(),
+                                                                )?;
+                                                                return Err(McpError::NeedsAuth {
+                                                                    www_authenticate: hdr2,
+                                                                    status: st2,
+                                                                });
+                                                            }
+                                                            Err(_) => {}
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        self.mark_server_needs_auth(
+                                            &configured.name,
+                                            generation,
+                                            final_www_authenticate.clone(),
+                                        )?;
+                                        return Err(McpError::NeedsAuth {
+                                            www_authenticate: final_www_authenticate,
+                                            status,
+                                        });
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.mark_server_needs_auth(&configured.name, generation, final_www_authenticate.clone())?;
         Err(McpError::NeedsAuth {
-            www_authenticate,
+            www_authenticate: final_www_authenticate,
             status: 401,
         })
+    }
+
+    fn lock_disk_sync_fps(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, DiskSyncFingerprints>, String> {
+        self.disk_sync_fps
+            .lock()
+            .map_err(|_| "MCP disk sync fingerprint lock is poisoned".to_string())
     }
 
     fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, ManagerState>, String> {
@@ -2452,6 +2879,86 @@ fn connect_and_list(
     let (client, _) = McpClient::connect_server(configured, lookup, bearer_token, timeout)?;
     let tools = client.list_tools()?;
     Ok((client, tools))
+}
+
+fn try_connect_and_call(
+    configured: &ConfiguredServer,
+    lookup: &EnvLookup,
+    bearer_token: String,
+    tool_name: &str,
+    args: &Value,
+    timeout: Duration,
+) -> Result<(McpClient, Result<ToolCallResult, McpError>), McpError> {
+    let (new_client, _) =
+        McpClient::connect_server(configured, lookup, Some(bearer_token), timeout)?;
+    match new_client.call_tool(tool_name, args.clone()) {
+        Err(McpError::NeedsAuth {
+            www_authenticate,
+            status,
+        }) => Err(McpError::NeedsAuth {
+            www_authenticate,
+            status,
+        }),
+        other => Ok((new_client, other)),
+    }
+}
+
+fn only_approval_policy_changed(old: &ConfiguredServer, new: &ConfiguredServer) -> bool {
+    old.name == new.name
+        && old.source == new.source
+        && old.source_path == new.source_path
+        && old.enabled == new.enabled
+        && old.trusted == new.trusted
+        && old.transport_kind == new.transport_kind
+        && old.config.transport == new.config.transport
+        && old.config.command == new.config.command
+        && old.config.args == new.config.args
+        && old.config.env == new.config.env
+        && old.config.url == new.config.url
+        && old.config.headers == new.config.headers
+        && old.config.oauth == new.config.oauth
+        && old.config.enabled == new.config.enabled
+}
+
+fn has_usable_auth_credentials(entry: &StoredServerAuth) -> bool {
+    entry
+        .access_token
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty())
+        || entry
+            .refresh_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
+}
+
+fn auth_entry_hash(entry: &StoredServerAuth) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    let update_opt = |h: &mut Sha256, opt: Option<&str>| match opt {
+        Some(s) => {
+            h.update([1u8]);
+            h.update((s.len() as u64).to_be_bytes());
+            h.update(s.as_bytes());
+        }
+        None => h.update([0u8]),
+    };
+    update_opt(&mut hasher, Some(&entry.server_url));
+    update_opt(&mut hasher, entry.authorization_server.as_deref());
+    update_opt(&mut hasher, entry.token_endpoint.as_deref());
+    update_opt(&mut hasher, entry.client_id.as_deref());
+    update_opt(&mut hasher, entry.client_secret.as_deref());
+    update_opt(&mut hasher, entry.redirect_uri.as_deref());
+    update_opt(&mut hasher, entry.access_token.as_deref());
+    update_opt(&mut hasher, entry.refresh_token.as_deref());
+    update_opt(&mut hasher, entry.token_type.as_deref());
+    update_opt(&mut hasher, entry.scope.as_deref());
+    match entry.expires_at {
+        Some(exp) => {
+            hasher.update([1u8]);
+            hasher.update(exp.to_be_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+    hasher.finalize().into()
 }
 
 fn has_authorization_header(headers: &BTreeMap<String, String>) -> bool {
