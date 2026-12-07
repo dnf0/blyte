@@ -1,3 +1,9 @@
+## v0.126.0 (2026-12-07)
+
+### Feat
+
+- **blyte**: add land setup/timeout, live auth streaming, provider StreamTiming/pricing, responsive UI, and FolderLock Drop unlock (#667)
+
 ## v0.125.1 (2026-12-07)
 
 ### Fix
