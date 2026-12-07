@@ -158,13 +158,19 @@
         diffHtml = '<div class="card-error">' + escapeHtml(diffState.error) + '</div>';
       } else if (diffState && typeof diffState.text === "string") {
         diffHtml = diffState.text.length > 0
-          ? '<pre class="details-pre">' + escapeHtml(diffState.text) + '</pre>'
+          ? renderUnifiedDiffLinesHtml(diffState.text)
           : '<div class="mono" style="color: var(--color-muted);">(empty diff)</div>';
       }
+      const finalMsgHtml = finalMsg && finalMsg !== "(no final message)"
+        ? '<div class="details-markdown">' + renderReportMarkdown(finalMsg) + '</div>'
+        : '<div class="mono" style="color: var(--color-muted);">(no final message)</div>';
+      const taskHtml = run.task && String(run.task).trim().length > 0
+        ? '<div class="details-markdown">' + renderReportMarkdown(String(run.task)) + '</div>'
+        : '<div class="mono" style="color: var(--color-muted);">(no task)</div>';
       return '<div class="details-box">' +
         '<div><div class="details-label">diff</div>' + diffHtml + '</div>' +
-        '<div><div class="details-label">final_message</div><pre class="details-pre">' + escapeHtml(finalMsg) + '</pre></div>' +
-        '<div><div class="details-label">task</div><pre class="details-pre">' + escapeHtml(run.task) + '</pre></div>' +
+        '<div><div class="details-label">final_message</div>' + finalMsgHtml + '</div>' +
+        '<div><div class="details-label">task</div>' + taskHtml + '</div>' +
         extraFlagsHtml +
         '<div><div class="details-label">changed_files</div>' + filesHtml + '</div>' +
         '<div><div class="details-label">commits</div>' + commitsHtml + '</div>' +
