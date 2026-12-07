@@ -58,3 +58,57 @@ fn the_fold_budget_defaults_to_unset() {
     let cli = Cli::try_parse_from(["blyte", "fix it"]).unwrap();
     assert_eq!(TaskConfig::from(&cli).fold_budget, None);
 }
+
+#[test]
+fn default_fold_budget_clamps_by_model_context_window() {
+    use blyte_cli::task_runner::effective_fold_budget;
+    use blyte_provider::default_context_window_for_model;
+
+    let cli = Cli::try_parse_from(["blyte", "fix it"]).unwrap();
+    let config = TaskConfig::from(&cli);
+
+    let gemini_window = default_context_window_for_model("vertex/gemini-4-argon");
+    assert_eq!(gemini_window, 1_048_576);
+    assert_eq!(effective_fold_budget(&config, gemini_window), 200_000);
+
+    let claude_window = default_context_window_for_model("anthropic/claude-sonnet-4-6");
+    assert_eq!(claude_window, 200_000);
+    assert_eq!(effective_fold_budget(&config, claude_window), 100_000);
+
+    let small_window = default_context_window_for_model("ollama/qwen2.5-coder:32b");
+    assert_eq!(small_window, 128_000);
+    assert_eq!(effective_fold_budget(&config, small_window), 64_000);
+}
+
+#[test]
+fn explicit_fold_budget_cli_and_dispatch_config_override_verbatim() {
+    use blyte_cli::config::RepoConfig;
+    use blyte_cli::task_runner::effective_fold_budget;
+    use blyte_provider::default_context_window_for_model;
+
+    let cli = Cli::try_parse_from(["blyte", "--fold-budget", "150000", "fix it"]).unwrap();
+    let config = TaskConfig::from(&cli);
+    let claude_window = default_context_window_for_model("claude-sonnet-4-6");
+    let small_window = default_context_window_for_model("gpt-4o");
+    assert_eq!(effective_fold_budget(&config, claude_window), 150_000);
+    assert_eq!(effective_fold_budget(&config, small_window), 150_000);
+
+    let parsed: RepoConfig = toml::from_str(
+        r#"
+[dispatch]
+fold_budget = 90000
+"#,
+    )
+    .unwrap();
+    assert_eq!(parsed.dispatch.fold_budget, Some(90_000));
+    let mut cfg_override = TaskConfig::from(&Cli::try_parse_from(["blyte", "fix it"]).unwrap());
+    cfg_override.fold_budget = parsed.dispatch.fold_budget;
+    assert_eq!(effective_fold_budget(&cfg_override, small_window), 90_000);
+    assert_eq!(
+        effective_fold_budget(
+            &cfg_override,
+            default_context_window_for_model("gemini-4-argon")
+        ),
+        90_000
+    );
+}

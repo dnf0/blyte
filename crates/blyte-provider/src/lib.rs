@@ -488,6 +488,28 @@ pub fn pricing(model_id: &str) -> Option<Pricing> {
     pricing_on(model_id, today_utc())
 }
 
+/// Returns a fallback context window size in tokens for a model when provider discovery
+/// metadata has not reported an explicit `input_token_limit`.
+///
+/// Strips any leading provider namespace (e.g. `vertex/`, `anthropic/`, `openrouter/anthropic/`)
+/// before matching model families.
+pub fn default_context_window_for_model(model: &str) -> u64 {
+    let trimmed = model.trim();
+    let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let lower = base.to_ascii_lowercase();
+    if lower.starts_with("gemini") {
+        1_048_576
+    } else if lower.starts_with("claude") {
+        200_000
+    } else if lower.starts_with("gpt-5") || lower.starts_with("gpt-4.1") {
+        1_047_576
+    } else if lower.starts_with("o1") || lower.starts_with("o3") || lower.starts_with("o4") {
+        200_000
+    } else {
+        128_000
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,6 +605,36 @@ mod tests {
         );
         assert_eq!(Message::Assistant("hi".into()).user_text(), None);
     }
+
+    #[test]
+    fn test_default_context_window_for_model() {
+        assert_eq!(
+            default_context_window_for_model("gemini-3.8-flash"),
+            1_048_576
+        );
+        assert_eq!(
+            default_context_window_for_model("vertex/gemini-4-argon"),
+            1_048_576
+        );
+        assert_eq!(
+            default_context_window_for_model("anthropic/claude-sonnet-4-6"),
+            200_000
+        );
+        assert_eq!(
+            default_context_window_for_model("openrouter/anthropic/claude-opus-4-6"),
+            200_000
+        );
+        assert_eq!(
+            default_context_window_for_model("openai/gpt-5.5"),
+            1_047_576
+        );
+        assert_eq!(default_context_window_for_model("openai/o3"), 200_000);
+        assert_eq!(default_context_window_for_model("openai/gpt-4o"), 128_000);
+        assert_eq!(
+            default_context_window_for_model("ollama/qwen2.5-coder:32b"),
+            128_000
+        );
+    }
 }
 
 /// Metadata describing a model supported by a provider.
@@ -621,6 +673,12 @@ pub trait Provider {
     }
     /// Identifier recorded in telemetry, e.g. `gemini/gemini-3.8-flash`.
     fn model_id(&self) -> String;
+    /// Known context window size in tokens for this provider's active model.
+    ///
+    /// Defaults to [`default_context_window_for_model`] applied to [`Self::model_id`].
+    fn context_window(&self) -> u64 {
+        default_context_window_for_model(&self.model_id())
+    }
     /// Effort level if configured for this provider, e.g. "high".
     fn effort(&self) -> Option<String> {
         None

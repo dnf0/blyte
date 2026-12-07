@@ -35,7 +35,7 @@ Bare `blyte` detaches the surface server, logs to `$XDG_STATE_HOME/blyte/surface
 | Flag | Default | Purpose |
 |---|---|---|
 | `-g, --gate <GATE>` | none | Sealed gate command (one step per line; conflicts with `--converse`) |
-| `--converse` | off | Run as conversation model (defaults: `--max-turns 1000`, `--fold-budget 100000`, `--network off`) |
+| `--converse` | off | Run as conversation model (defaults: `--max-turns 1000`, `--network off`) |
 | `--dispatch-cmd <CMD>` | none | Host command invoked by the `dispatch` tool (requires `--converse`) |
 | `--context <MODE>` | `folded` | `folded` (digest oldest half past budget) or `conversational` (append-all) |
 | `-m, --model <MODEL>` | `$BLYTE_MODEL` | Model ID or provider selection |
@@ -46,7 +46,7 @@ Bare `blyte` detaches the surface server, logs to `$XDG_STATE_HOME/blyte/surface
 | `--max-seconds <N>` | none | Wall-clock budget in seconds |
 | `--max-cost <USD>` | none | Spend cap in USD (stops before next model call) |
 | `--report <PATH>` | none | Write JSON run report on exit (see [Run reports](../reports.md)) |
-| `--fold-budget <N>` | `48000` | Verbatim tail token budget before folding (`100000` under `--converse`) |
+| `--fold-budget <N>` | `200000` (clamped) | Verbatim tail token budget before folding (default `min(200000, context_window / 2)` for smaller-context models) |
 | `--sandbox <on\|off>` | `on` | OS command sandbox (macOS Seatbelt / Linux Landlock) |
 | `--network <on\|off>` | `on` | Outbound command network (`off` under `--converse`; requires sandbox) |
 | `--allow-read <PATH>` | none | Repeatable; allow sandboxed reads past credential deny-list |
@@ -78,7 +78,7 @@ Runs a task in an isolated git worktree (`.wt/<id>`, branch `wip/<id>`) and prin
 | `--max-seconds <N>` | unlimited | Opt-in wall-clock budget in seconds |
 | `--max-turns <N>` | unlimited | Opt-in turn budget |
 | `--max-cost <USD>` | `25` | Spend cap in USD |
-| `--fold-budget <N>` | `48000` | Verbatim tail token budget before folding |
+| `--fold-budget <N>` | `200000` (clamped) | Verbatim tail token budget before folding (default `min(200000, context_window / 2)` for smaller-context models) |
 | `--sandbox <on\|off>`, `--network <on\|off>` | `on` / `on` | Sandbox and outbound network mode |
 | `--allow-read <PATH>`, `--pass-env <VAR>` | none | Repeatable sandbox read exceptions and env passthroughs |
 | `--no-path-check`, `--no-base-check` | off | Skip outside-workspace path check / skip pre-run gate on untouched worktree |

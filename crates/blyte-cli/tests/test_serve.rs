@@ -411,7 +411,7 @@ fn session_info_shape() {
     assert_eq!(ctx_keys, expected_ctx);
     assert_eq!(ctx["input_tokens"], 0);
     assert_eq!(ctx["context_window"], 1_048_576);
-    assert_eq!(ctx["fold_budget"], 100_000);
+    assert_eq!(ctx["fold_budget"], 200_000);
     assert_eq!(ctx["message_count"], 0);
     assert_eq!(ctx["folded_count"], 0);
     assert_eq!(ctx["mcp_tool_count"], 0);

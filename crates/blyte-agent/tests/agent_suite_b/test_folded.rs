@@ -169,7 +169,41 @@ fn recent_calls_keep_their_thought_signatures() {
         })
         .expect("a call in the tail");
     assert_eq!(last_call, Some("sig150".into()));
-    assert_eq!(Folded::default().budget_tokens, 48_000);
+    assert_eq!(
+        Folded::default().budget_tokens,
+        blyte_agent::context::DEFAULT_FOLD_BUDGET
+    );
+    assert_eq!(Folded::default().budget_tokens, 200_000);
+}
+
+#[test]
+fn resolve_fold_budget_clamps_default_to_half_context_window() {
+    use blyte_agent::context::{resolve_fold_budget, DEFAULT_FOLD_BUDGET};
+
+    assert_eq!(
+        resolve_fold_budget(None, DEFAULT_FOLD_BUDGET, Some(1_048_576)),
+        200_000
+    );
+    assert_eq!(
+        resolve_fold_budget(None, DEFAULT_FOLD_BUDGET, Some(200_000)),
+        100_000
+    );
+    assert_eq!(
+        resolve_fold_budget(None, DEFAULT_FOLD_BUDGET, Some(128_000)),
+        64_000
+    );
+    assert_eq!(
+        resolve_fold_budget(None, DEFAULT_FOLD_BUDGET, None),
+        200_000
+    );
+    assert_eq!(
+        resolve_fold_budget(Some(150_000), DEFAULT_FOLD_BUDGET, Some(128_000)),
+        150_000
+    );
+    assert_eq!(
+        resolve_fold_budget(Some(12_000), DEFAULT_FOLD_BUDGET, Some(1_048_576)),
+        12_000
+    );
 }
 
 #[test]
