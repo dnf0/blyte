@@ -1,3 +1,9 @@
+## v0.125.1 (2026-12-07)
+
+### Fix
+
+- **blyte**: harden agent core, providers, CLI/MCP locks, and web surface SSE/UI lifecycles (#665)
+
 ## v0.125.0 (2026-12-07)
 
 ### Feat
