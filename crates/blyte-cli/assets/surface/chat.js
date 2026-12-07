@@ -2038,6 +2038,18 @@
       );
     }
 
+    function isStreamingShellNode(node) {
+      return Boolean(
+        node &&
+        typeof node.getAttribute === "function" &&
+        node.getAttribute("data-streaming-shell") === "1"
+      );
+    }
+
+    function isEphemeralStreamNode(node) {
+      return isStreamingDraftNode(node) || isStreamingShellNode(node);
+    }
+
     function detachNodeFromParent(node, fallbackParent) {
       if (!node) return;
       if (typeof node.remove === "function") {
@@ -2228,6 +2240,259 @@
       } else if (rawDraft === null) {
         clearStreamingDraft();
       }
+    }
+
+    function cancelStreamingShellFrame() {
+      if (streamingShellFrameId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(streamingShellFrameId);
+      }
+      streamingShellFrameId = null;
+      streamingShellPendingRender = false;
+    }
+
+    function removeStreamingShellCard() {
+      const threadEl = typeof document !== "undefined"
+        ? document.getElementById("conversation-thread")
+        : null;
+      if (streamingShellEl) {
+        detachNodeFromParent(streamingShellEl, threadEl);
+        streamingShellEl = null;
+      }
+      if (threadEl && typeof threadEl.querySelectorAll === "function") {
+        for (const el of threadEl.querySelectorAll('[data-streaming-shell="1"]')) {
+          detachNodeFromParent(el, threadEl);
+        }
+      }
+      if (threadEl && Array.isArray(threadEl.children)) {
+        for (let i = threadEl.children.length - 1; i >= 0; i--) {
+          if (isStreamingShellNode(threadEl.children[i])) {
+            detachNodeFromParent(threadEl.children[i], threadEl);
+          }
+        }
+      }
+    }
+
+    function clearStreamingShell() {
+      state.streamingShell = null;
+      cancelStreamingShellFrame();
+      removeStreamingShellCard();
+    }
+
+    function renderStreamingShellInnerHtml(shell) {
+      const quietPill = shell.quiet
+        ? '<span class="shell-exit-pill shell-exit-quiet">quiet</span>'
+        : "";
+      const outputHtml = shell.output.length > 0
+        ? '<pre class="shell-output shell-output-live">' + escapeHtml(shell.output) + '</pre>'
+        : "";
+      return (
+        '<div class="shell-header">' +
+          '<span class="shell-cmd">' + escapeHtml(shell.command) + '</span>' +
+          '<span class="shell-meta">' +
+            quietPill +
+            '<span class="shell-exit-pill shell-exit-running">Running\u2026</span>' +
+          '</span>' +
+        '</div>' +
+        outputHtml
+      );
+    }
+
+    function ensureStreamingShellElement(threadEl) {
+      if (!threadEl) return null;
+      if (streamingShellEl) {
+        const inThread = streamingShellEl.parentNode === threadEl ||
+          (threadEl.children && Array.prototype.indexOf.call(threadEl.children, streamingShellEl) !== -1);
+        if (inThread) {
+          return streamingShellEl;
+        }
+      }
+      if (typeof threadEl.querySelector === "function") {
+        const existing = threadEl.querySelector('[data-streaming-shell="1"]');
+        if (existing) {
+          streamingShellEl = existing;
+          return existing;
+        }
+      }
+      if (typeof document === "undefined" || typeof document.createElement !== "function") {
+        return null;
+      }
+      const el = document.createElement("div");
+      el.className = "entry entry-shell shell-running shell-streaming";
+      if (typeof el.setAttribute === "function") {
+        el.setAttribute("data-streaming-shell", "1");
+      }
+      streamingShellEl = el;
+      return el;
+    }
+
+    function renderStreamingShellNow() {
+      if (typeof document === "undefined") return;
+      const shell = state.streamingShell;
+      if (!shell) {
+        removeStreamingShellCard();
+        return;
+      }
+      removePendingShellCard();
+      const threadEl = document.getElementById("conversation-thread");
+      if (!threadEl) return;
+      const atBottom = isNearThreadBottom(threadEl);
+      if (typeof threadEl.querySelector === "function") {
+        const emptyEl = threadEl.querySelector(".thread-empty");
+        if (emptyEl) {
+          detachNodeFromParent(emptyEl, threadEl);
+        }
+      }
+      const el = ensureStreamingShellElement(threadEl);
+      if (!el) return;
+      let prevPreAtBottom = true;
+      let prevPreScrollTop = 0;
+      if (typeof el.querySelector === "function") {
+        const prevPre = el.querySelector(".shell-output-live");
+        if (
+          prevPre &&
+          typeof prevPre.scrollHeight === "number" &&
+          typeof prevPre.scrollTop === "number" &&
+          typeof prevPre.clientHeight === "number"
+        ) {
+          prevPreScrollTop = prevPre.scrollTop;
+          prevPreAtBottom = prevPre.scrollHeight - prevPre.scrollTop - prevPre.clientHeight < 40;
+        }
+      }
+      if (typeof el.setAttribute === "function") {
+        el.setAttribute("data-streaming-shell", "1");
+        if (shell.id !== null && shell.id !== undefined) {
+          el.setAttribute("data-shell-id", String(shell.id));
+        } else if (typeof el.removeAttribute === "function") {
+          el.removeAttribute("data-shell-id");
+        }
+      }
+      el.innerHTML = renderStreamingShellInnerHtml(shell);
+      const children = threadEl.children;
+      const isLast = Boolean(children && children.length > 0 && children[children.length - 1] === el);
+      if (!isLast && typeof threadEl.appendChild === "function") {
+        if (children && Array.prototype.indexOf.call(children, el) !== -1) {
+          detachNodeFromParent(el, threadEl);
+        }
+        threadEl.appendChild(el);
+      }
+      if (typeof el.querySelector === "function") {
+        const nextPre = el.querySelector(".shell-output-live");
+        if (nextPre && typeof nextPre.scrollHeight === "number") {
+          nextPre.scrollTop = prevPreAtBottom ? nextPre.scrollHeight : prevPreScrollTop;
+        }
+      }
+      if (atBottom) {
+        threadEl.scrollTop = threadEl.scrollHeight;
+      }
+    }
+
+    function scheduleStreamingShellRender() {
+      if (streamingShellPendingRender) return;
+      streamingShellPendingRender = true;
+      if (typeof requestAnimationFrame === "function") {
+        streamingShellFrameId = requestAnimationFrame(() => {
+          streamingShellFrameId = null;
+          streamingShellPendingRender = false;
+          renderStreamingShellNow();
+        });
+      } else {
+        Promise.resolve().then(() => {
+          if (!streamingShellPendingRender) return;
+          streamingShellPendingRender = false;
+          renderStreamingShellNow();
+        });
+      }
+    }
+
+    function syncStreamingShellFromSession(rawShell) {
+      if (
+        isPlainObject(rawShell) &&
+        typeof rawShell.command === "string" &&
+        typeof rawShell.output === "string"
+      ) {
+        const id = typeof rawShell.id === "number" && Number.isFinite(rawShell.id)
+          ? rawShell.id
+          : null;
+        const quiet = Boolean(rawShell.quiet);
+        if (
+          state.streamingShell &&
+          id !== null &&
+          state.streamingShell.id === id &&
+          state.streamingShell.output.length > rawShell.output.length
+        ) {
+          if (!state.streamingShell.command && rawShell.command) {
+            state.streamingShell.command = rawShell.command;
+            scheduleStreamingShellRender();
+          }
+          return;
+        }
+        removePendingShellCard();
+        removeQueuedShellCard(rawShell.command);
+        state.streamingShell = {
+          id,
+          command: rawShell.command,
+          output: rawShell.output,
+          quiet,
+        };
+        cancelStreamingShellFrame();
+        renderStreamingShellNow();
+      } else if (rawShell === null) {
+        clearStreamingShell();
+      }
+    }
+
+    function handleStreamShellStart(payload) {
+      if (!isPlainObject(payload) || typeof payload.command !== "string") return;
+      const id = typeof payload.id === "number" && Number.isFinite(payload.id)
+        ? payload.id
+        : null;
+      const quiet = Boolean(payload.quiet);
+      removePendingShellCard();
+      removeQueuedShellCard(payload.command);
+      state.streamingShell = {
+        id,
+        command: payload.command,
+        output: "",
+        quiet,
+      };
+      cancelStreamingShellFrame();
+      renderStreamingShellNow();
+    }
+
+    function handleStreamShellDelta(payload) {
+      if (!isPlainObject(payload) || typeof payload.chunk !== "string" || payload.chunk.length === 0) return;
+      const id = typeof payload.id === "number" && Number.isFinite(payload.id)
+        ? payload.id
+        : (state.streamingShell ? state.streamingShell.id : null);
+      if (
+        !state.streamingShell ||
+        (id !== null && state.streamingShell.id !== null && state.streamingShell.id !== id)
+      ) {
+        state.streamingShell = {
+          id,
+          command: "",
+          output: "",
+          quiet: false,
+        };
+      } else if (id !== null && state.streamingShell.id === null) {
+        state.streamingShell.id = id;
+      }
+      state.streamingShell.output += payload.chunk;
+      scheduleStreamingShellRender();
+    }
+
+    function handleStreamShellEnd(payload) {
+      const id = isPlainObject(payload) && typeof payload.id === "number" && Number.isFinite(payload.id)
+        ? payload.id
+        : null;
+      if (
+        state.streamingShell &&
+        (id === null || state.streamingShell.id === null || state.streamingShell.id === id)
+      ) {
+        clearStreamingShell();
+      }
+      removePendingShellCard();
+      refreshAfterTurnEnd();
     }
 
     function parseSseJson(event) {
@@ -2434,6 +2699,18 @@
         if (sessionStreamSource !== es) return;
         handleStreamTurnEnd(parseSseJson(event));
       });
+      bindListener("shell_start", (event) => {
+        if (sessionStreamSource !== es) return;
+        handleStreamShellStart(parseSseJson(event));
+      });
+      bindListener("shell_delta", (event) => {
+        if (sessionStreamSource !== es) return;
+        handleStreamShellDelta(parseSseJson(event));
+      });
+      bindListener("shell_end", (event) => {
+        if (sessionStreamSource !== es) return;
+        handleStreamShellEnd(parseSseJson(event));
+      });
       bindListener("error", () => {
         if (sessionStreamSource !== es) return;
         sessionStreamSource = null;
@@ -2466,7 +2743,7 @@
       const children = threadEl.children;
       if (typeof seq === "number" && Number.isFinite(seq)) {
         for (let i = children.length - 1; i >= 0; i--) {
-          if (isStreamingDraftNode(children[i])) continue;
+          if (isEphemeralStreamNode(children[i])) continue;
           const rawSeq = typeof children[i].getAttribute === "function"
             ? children[i].getAttribute("data-seq")
             : null;
@@ -2485,11 +2762,11 @@
           return node;
         }
       }
-      const draftNode = children.length > 0 && isStreamingDraftNode(children[children.length - 1])
+      const ephemeralNode = children.length > 0 && isEphemeralStreamNode(children[children.length - 1])
         ? children[children.length - 1]
         : null;
-      if (draftNode && typeof threadEl.insertBefore === "function") {
-        threadEl.insertBefore(node, draftNode);
+      if (ephemeralNode && typeof threadEl.insertBefore === "function") {
+        threadEl.insertBefore(node, ephemeralNode);
         return node;
       }
       threadEl.appendChild(node);
@@ -2728,6 +3005,9 @@
           renderContextPopover();
         }
         if (isPlainObject(entry) && entry.kind === "shell_command") {
+          if (!isReplay && state.streamingShell) {
+            clearStreamingShell();
+          }
           removePendingShellCard();
           removeQueuedShellCard(entry.command);
         }
@@ -2865,6 +3145,9 @@
         pendingApprovalFromSession = false;
         if (!sessionBusy && state.streamingDraft) {
           clearStreamingDraft();
+        }
+        if (!sessionBusy && state.streamingShell) {
+          clearStreamingShell();
         }
         if (wasBusyBeforeReplay && !sessionBusy) {
           if (isPageVisible()) {
@@ -4030,7 +4313,7 @@
     }
 
     function hasActiveSessionWork() {
-      return Boolean((sessionState && sessionState.busy) || sessionBusy || shellInFlight);
+      return Boolean((sessionState && sessionState.busy) || sessionBusy || shellInFlight || state.streamingShell);
     }
 
     async function cancelActiveWork() {

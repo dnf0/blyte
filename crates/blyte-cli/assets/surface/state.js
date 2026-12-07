@@ -95,6 +95,7 @@
 
     const state = {
       streamingDraft: null,
+      streamingShell: null,
     };
 
     const STREAM_RECONNECT_DELAYS_MS = [500, 1000, 2000, 5000, 10000];
@@ -104,6 +105,9 @@
     let streamingDraftFrameId = null;
     let streamingDraftPendingRender = false;
     let streamingDraftEl = null;
+    let streamingShellFrameId = null;
+    let streamingShellPendingRender = false;
+    let streamingShellEl = null;
     let streamingDraftTurnEndRefreshInFlight = false;
     let streamingDraftTurnEndRefreshNeeded = false;
     let liveRequests = [];
@@ -653,6 +657,7 @@
       stopProviderReauthPolling();
       disconnectSessionStream();
       cancelStreamingDraftFrame();
+      cancelStreamingShellFrame();
       if (typeof dismissAttentionToast === "function") {
         dismissAttentionToast();
       }
@@ -773,6 +778,18 @@
           typeof data.streaming_draft.text !== "string"
         ) {
           return route + ": invalid field streaming_draft";
+        }
+      }
+      if (hasOwn(data, "streaming_shell") && data.streaming_shell !== null && data.streaming_shell !== undefined) {
+        if (
+          !isPlainObject(data.streaming_shell) ||
+          typeof data.streaming_shell.id !== "number" ||
+          !Number.isFinite(data.streaming_shell.id) ||
+          typeof data.streaming_shell.command !== "string" ||
+          typeof data.streaming_shell.output !== "string" ||
+          (hasOwn(data.streaming_shell, "quiet") && typeof data.streaming_shell.quiet !== "boolean")
+        ) {
+          return route + ": invalid field streaming_shell";
         }
       }
       return null;
@@ -2651,6 +2668,9 @@
       }
       if (hasOwn(data, "streaming_draft")) {
         syncStreamingDraftFromSession(data.streaming_draft);
+      }
+      if (hasOwn(data, "streaming_shell")) {
+        syncStreamingShellFromSession(data.streaming_shell);
       }
       updateWorkingState();
     }

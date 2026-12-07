@@ -996,3 +996,169 @@ fn shell_output_and_context_preserve_head_and_tail_when_exceeding_raised_caps() 
         "tail missing from truncated !shell output"
     );
 }
+
+#[test]
+fn shell_live_stream_redacts_across_chunks_tracks_snapshot_and_keeps_entries_jsonl_completion_only()
+{
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let secret = "split-env-secret-value-77889900";
+    std::fs::write(root.join(".env"), format!("SPLIT_KEY={secret}\n")).unwrap();
+    let entries_path = tmp.path().join("entries.jsonl");
+
+    let (runner, _, _) = CountingRunner::new();
+    let mut err_buf = Vec::new();
+    let session = Session::start_with_log_io(
+        "gemini-4-neon".to_string(),
+        Some(entries_path.clone()),
+        &mut err_buf,
+        |_| Box::new(runner),
+    )
+    .unwrap();
+    let mcp = Arc::new(McpManager::empty_in(&root));
+    let surface = Arc::new(make_surface(root.clone(), session, mcp));
+
+    let (initial_snap, sub) = surface.session.subscribe_stream_snapshot().unwrap();
+    assert!(initial_snap.shell.is_none());
+
+    let ready_file = root.join(".live-ready");
+    let release_file = root.join(".live-release");
+    let script_path = root.join("live_test.py");
+    let py_script = [
+        "import pathlib, sys, time".to_string(),
+        "sys.stdout.write(\"partA split-env-secret-\")".to_string(),
+        "sys.stdout.flush()".to_string(),
+        "time.sleep(0.08)".to_string(),
+        "sys.stdout.write(\"value-77889900 partB\\n\")".to_string(),
+        "sys.stdout.flush()".to_string(),
+        format!(
+            "pathlib.Path({:?}).write_text(\"1\")",
+            ready_file.to_string_lossy()
+        ),
+        "deadline = time.time() + 10".to_string(),
+        format!(
+            "while not pathlib.Path({:?}).exists() and time.time() < deadline:",
+            release_file.to_string_lossy()
+        ),
+        "    time.sleep(0.02)".to_string(),
+        "sys.stderr.write(\"partC err\\n\")".to_string(),
+        "sys.stderr.flush()".to_string(),
+    ]
+    .join("\n");
+    std::fs::write(&script_path, py_script).unwrap();
+    let cmd = "python3 -u live_test.py";
+
+    let surface_bg = Arc::clone(&surface);
+    let tok = surface.token.clone();
+    let handle = thread::spawn(move || {
+        route(
+            &surface_bg,
+            &req(
+                "POST",
+                "/api/shell",
+                Some(&tok),
+                Some(json!({ "command": cmd, "quiet": true })),
+            ),
+            1_700_000_080,
+        )
+    });
+
+    let start_ev = sub.recv_timeout(Duration::from_secs(5)).unwrap();
+    let shell_id = match start_ev {
+        blyte_cli::session::StreamEvent::ShellStart { id, quiet, .. } => {
+            assert!(quiet);
+            id
+        }
+        other => panic!("expected ShellStart, got {other:?}"),
+    };
+
+    let mut received = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !received.contains("partB") {
+        if let Ok(ev) = sub.recv_timeout(Duration::from_millis(100)) {
+            match ev {
+                blyte_cli::session::StreamEvent::ShellDelta { id, chunk } => {
+                    assert_eq!(id, shell_id);
+                    assert!(
+                        !chunk.contains("split-env-secret-"),
+                        "secret prefix leaked across chunk boundary: {chunk}"
+                    );
+                    assert!(!chunk.contains(secret), "secret leaked: {chunk}");
+                    received.push_str(&chunk);
+                }
+                other => panic!("unexpected event mid-flight: {other:?}"),
+            }
+        }
+    }
+    assert!(
+        received.contains("[redacted SPLIT_KEY]"),
+        "expected redacted secret in streamed chunks, got: {received:?}"
+    );
+    assert!(received.contains("partA "));
+    assert!(received.contains("partB"));
+
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    while !ready_file.exists() && Instant::now() < ready_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ready_file.exists());
+
+    let mid_snap = surface
+        .session
+        .streaming_shell()
+        .unwrap()
+        .expect("streaming_shell snapshot must be active mid-flight");
+    assert_eq!(mid_snap.id, shell_id);
+    assert!(mid_snap.quiet);
+    assert!(mid_snap.output.contains("[redacted SPLIT_KEY]"));
+    assert!(!mid_snap.output.contains(secret));
+
+    let mid_disk = std::fs::read_to_string(&entries_path).unwrap_or_default();
+    assert!(
+        mid_disk.is_empty(),
+        "entries.jsonl must not receive per-chunk writes mid-flight: {mid_disk:?}"
+    );
+
+    std::fs::write(&release_file, "go").unwrap();
+
+    let mut after_release = String::new();
+    let mut saw_end = false;
+    let end_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end_deadline && !saw_end {
+        if let Ok(ev) = sub.recv_timeout(Duration::from_millis(100)) {
+            match ev {
+                blyte_cli::session::StreamEvent::ShellDelta { id, chunk } => {
+                    assert_eq!(id, shell_id);
+                    after_release.push_str(&chunk);
+                }
+                blyte_cli::session::StreamEvent::ShellEnd { id, exit_code } => {
+                    assert_eq!(id, shell_id);
+                    assert_eq!(exit_code, 0);
+                    saw_end = true;
+                }
+                other => panic!("unexpected event after release: {other:?}"),
+            }
+        }
+    }
+    assert!(
+        after_release.contains("partC err"),
+        "expected stderr chunk partC err, got: {after_release:?}"
+    );
+    assert!(saw_end, "expected ShellEnd");
+    assert!(surface.session.streaming_shell().unwrap().is_none());
+
+    let resp = handle.join().unwrap();
+    assert_eq!(resp.status, 200);
+
+    let final_disk = std::fs::read_to_string(&entries_path).unwrap();
+    let lines: Vec<_> = final_disk.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "entries.jsonl must contain exactly one persisted shell_command line: {final_disk}"
+    );
+    assert!(final_disk.contains("\"kind\":\"shell_command\""));
+    assert!(!final_disk.contains("shell_delta"));
+    assert!(!final_disk.contains(secret));
+}
