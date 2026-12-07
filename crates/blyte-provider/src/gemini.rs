@@ -27,6 +27,14 @@ const API_ROOT: &str = "https://generativelanguage.googleapis.com/v1beta/models"
 /// API rejects the request instead of running at a silently different effort.
 const EFFORT_LEVELS: [&str; 3] = ["low", "medium", "high"];
 
+const VERTEX_STANDARD_MODELS: &[(&str, &str)] = &[
+    ("vertex/gemini-3.8-flash", "Gemini 3.8 Flash (Vertex AI)"),
+    ("vertex/gemini-4-argon", "Gemini 4 Argon (Vertex AI)"),
+    ("vertex/gemini-4-carbon", "Gemini 4 Carbon (Vertex AI)"),
+    ("vertex/gemini-4-hydrogen", "Gemini 4 Hydrogen (Vertex AI)"),
+    ("vertex/gemini-4-neon", "Gemini 4 Neon (Vertex AI)"),
+];
+
 /// Split `gemini-3.8-flash-high` into `("gemini-3.8-flash", Some("high"))`.
 ///
 /// The eval pins every driver to one model string, agy's, which carries the effort as a
@@ -2663,7 +2671,31 @@ impl Provider for Gemini {
     fn list_models_with_timeout(&self, timeout: Duration) -> Result<Vec<ModelInfo>, ProviderError> {
         let api_key = match &self.auth {
             Auth::ApiKey(key) => key,
-            Auth::Vertex(_) => return Ok(Vec::new()),
+            Auth::Vertex(_) => {
+                let mut models: Vec<ModelInfo> = VERTEX_STANDARD_MODELS
+                    .iter()
+                    .map(|&(id, display_name)| ModelInfo {
+                        id: id.to_string(),
+                        display_name: display_name.to_string(),
+                        description: None,
+                        provider: "vertex".to_string(),
+                        input_token_limit: Some(crate::default_context_window_for_model(id)),
+                    })
+                    .collect();
+                let configured_id = format!("vertex/{}", self.model);
+                if !models.iter().any(|m| m.id == configured_id) {
+                    models.push(ModelInfo {
+                        id: configured_id.clone(),
+                        display_name: configured_id.clone(),
+                        description: None,
+                        provider: "vertex".to_string(),
+                        input_token_limit: Some(crate::default_context_window_for_model(
+                            &configured_id,
+                        )),
+                    });
+                }
+                return Ok(models);
+            }
         };
         let url = self.api_root.as_deref().unwrap_or(API_ROOT);
         let agent = crate::http_client();

@@ -56,6 +56,8 @@ pub struct Ollama {
     api_root: String,
     model: String,
     think: bool,
+    idle_timeout: Option<Duration>,
+    stream_cap: Option<Duration>,
 }
 
 impl Ollama {
@@ -124,6 +126,8 @@ impl Ollama {
             api_root,
             model,
             think,
+            idle_timeout: None,
+            stream_cap: None,
         }
     }
 
@@ -168,6 +172,13 @@ impl Ollama {
         self
     }
 
+    #[doc(hidden)]
+    pub fn with_stream_timeouts(mut self, idle: Duration, cap: Duration) -> Self {
+        self.idle_timeout = Some(idle);
+        self.stream_cap = Some(cap);
+        self
+    }
+
     /// Returns the configured API root base URL.
     pub fn api_root(&self) -> &str {
         &self.api_root
@@ -196,8 +207,8 @@ impl Ollama {
             }));
         }
 
-        // Map conversation turns into Ollama wire message objects.
-        for m in &req.messages {
+        let mut iter = req.messages.iter().peekable();
+        while let Some(m) = iter.next() {
             match m {
                 Message::User(text) => {
                     messages.push(json!({
@@ -231,10 +242,31 @@ impl Ollama {
                     messages.push(entry);
                 }
                 Message::Assistant(text) => {
-                    messages.push(json!({
-                        "role": "assistant",
-                        "content": text,
-                    }));
+                    let mut tool_calls = Vec::new();
+                    while let Some(Message::ToolCall { .. }) = iter.peek() {
+                        if let Some(Message::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                            ..
+                        }) = iter.next()
+                        {
+                            tool_calls.push(ollama_tool_call_json(id, name, arguments));
+                        }
+                    }
+
+                    if tool_calls.is_empty() {
+                        messages.push(json!({
+                            "role": "assistant",
+                            "content": text,
+                        }));
+                    } else {
+                        messages.push(json!({
+                            "role": "assistant",
+                            "content": text,
+                            "tool_calls": tool_calls,
+                        }));
+                    }
                 }
                 Message::ToolCall {
                     id,
@@ -242,22 +274,25 @@ impl Ollama {
                     arguments,
                     ..
                 } => {
-                    // Assistant tool invocations are represented with role "assistant" and tool_calls array.
+                    let mut tool_calls = vec![ollama_tool_call_json(id, name, arguments)];
+                    while let Some(Message::ToolCall { .. }) = iter.peek() {
+                        if let Some(Message::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                            ..
+                        }) = iter.next()
+                        {
+                            tool_calls.push(ollama_tool_call_json(id, name, arguments));
+                        }
+                    }
                     messages.push(json!({
                         "role": "assistant",
                         "content": "",
-                        "tool_calls": [{
-                            "id": id,
-                            "type": "function",
-                            "function": {
-                                "name": name,
-                                "arguments": arguments,
-                            }
-                        }]
+                        "tool_calls": tool_calls,
                     }));
                 }
                 Message::ToolResult { id, content, .. } => {
-                    // Tool execution results are returned with role "tool" and tool_call_id.
                     messages.push(json!({
                         "role": "tool",
                         "tool_call_id": id,
@@ -460,6 +495,17 @@ impl Ollama {
     }
 }
 
+fn ollama_tool_call_json(id: &str, name: &str, arguments: &Value) -> Value {
+    json!({
+        "id": id,
+        "type": "function",
+        "function": {
+            "name": name,
+            "arguments": arguments,
+        }
+    })
+}
+
 fn extract_ollama_error(v: &Value) -> Option<String> {
     let err = v.get("error")?;
     if err.is_null() {
@@ -523,7 +569,6 @@ fn parse_ollama_tool_calls(
 #[derive(Default)]
 struct OllamaStreamState {
     text: String,
-    thinking: String,
     tool_calls: Vec<ToolCall>,
     usage: Usage,
     finish_reason: Option<String>,
@@ -545,13 +590,6 @@ impl OllamaStreamState {
         }
 
         if let Some(message) = v.get("message").and_then(Value::as_object) {
-            if let Some(thinking) = message
-                .get("thinking")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                self.thinking.push_str(thinking);
-            }
             if let Some(content) = message
                 .get("content")
                 .and_then(Value::as_str)
@@ -729,19 +767,28 @@ impl Provider for Ollama {
         on_text: &mut dyn FnMut(&str),
     ) -> Result<Response, ProviderError> {
         let url = format!("{}/chat", self.api_root);
-        let agent = crate::streaming_http_client();
+        let idle = self
+            .idle_timeout
+            .unwrap_or_else(|| Duration::from_secs(crate::model_idle_timeout_secs()));
+        let stream_cap = self
+            .stream_cap
+            .unwrap_or_else(|| Duration::from_secs(crate::model_stream_cap_secs()));
+        let agent = match self.idle_timeout {
+            Some(custom_idle) => crate::build_streaming_http_client(custom_idle),
+            None => crate::streaming_http_client().clone(),
+        };
         let started = Instant::now();
-        let stream_cap = Duration::from_secs(crate::model_stream_cap_secs());
         let cap = req.timeout.map_or(stream_cap, |t| stream_cap.min(t));
         let deadline = started.checked_add(cap);
 
-        let mut req_builder = agent
-            .post(&url)
-            .set("content-type", "application/json")
-            .set("accept", "application/x-ndjson");
-        if req.timeout.is_some() {
-            req_builder = req_builder.timeout(cap);
-        }
+        let mut req_builder = crate::apply_streaming_timeout(
+            agent
+                .post(&url)
+                .set("content-type", "application/json")
+                .set("accept", "application/x-ndjson"),
+            cap,
+            idle,
+        );
         if let Some(ref key) = self.api_key {
             req_builder = req_builder.set("Authorization", &format!("Bearer {key}"));
         }

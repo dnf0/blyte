@@ -146,6 +146,21 @@ pub fn streaming_http_client() -> &'static ureq::Agent {
 
 pub(crate) const DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Applies `cap` as a whole-call timeout only when it is shorter than the streaming agent's
+/// `timeout_read(idle)`. In ureq 2, `.timeout(..)` replaces `timeout_read(..)`, so applying a
+/// larger `cap` would disable the idle read timeout.
+pub(crate) fn apply_streaming_timeout(
+    req: ureq::Request,
+    cap: std::time::Duration,
+    idle: std::time::Duration,
+) -> ureq::Request {
+    if cap < idle {
+        req.timeout(cap)
+    } else {
+        req
+    }
+}
+
 /// Applies an optional per-request timeout to a pooled `ureq::Request`, clamping to the configured
 /// whole-call timeout so the process-wide connection pool stays shared across turns.
 pub(crate) fn apply_request_timeout(

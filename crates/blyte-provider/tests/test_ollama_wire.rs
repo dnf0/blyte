@@ -474,3 +474,83 @@ fn parse_ndjson_reader_rejects_invalid_tool_call_arguments_json() {
         other => panic!("expected Parse error for invalid tool call arguments, got {other:?}"),
     }
 }
+
+#[test]
+fn assistant_prose_and_consecutive_tool_calls_merge_into_single_assistant_messages() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let req = Request {
+        messages: vec![
+            Message::User("inspect".into()),
+            Message::Assistant("Inspecting files.".into()),
+            Message::ToolCall {
+                id: "c1".into(),
+                name: "read".into(),
+                arguments: json!({"path": "a.rs"}),
+                signature: None,
+            },
+            Message::ToolCall {
+                id: "c2".into(),
+                name: "bash".into(),
+                arguments: json!({"cmd": "ls"}),
+                signature: None,
+            },
+            Message::ToolResult {
+                id: "c1".into(),
+                name: "read".into(),
+                content: "fn a() {}".into(),
+                is_error: false,
+            },
+            Message::ToolResult {
+                id: "c2".into(),
+                name: "bash".into(),
+                content: "a.rs".into(),
+                is_error: false,
+            },
+            Message::ToolCall {
+                id: "c3".into(),
+                name: "read".into(),
+                arguments: json!({"path": "b.rs"}),
+                signature: None,
+            },
+            Message::ToolCall {
+                id: "c4".into(),
+                name: "bash".into(),
+                arguments: json!({"cmd": "pwd"}),
+                signature: None,
+            },
+        ],
+        ..Default::default()
+    };
+
+    let b = ollama_cloud().body(&req);
+    let msgs = b["messages"].as_array().unwrap();
+    assert_eq!(
+        msgs.len(),
+        5,
+        "user, merged prose+calls, 2 tool results, merged standalone calls: {msgs:?}"
+    );
+
+    assert_eq!(msgs[1]["role"], "assistant");
+    assert_eq!(msgs[1]["content"], "Inspecting files.");
+    let first_calls = msgs[1]["tool_calls"].as_array().unwrap();
+    assert_eq!(first_calls.len(), 2);
+    assert_eq!(first_calls[0]["id"], "c1");
+    assert_eq!(first_calls[0]["function"]["name"], "read");
+    assert_eq!(
+        first_calls[0]["function"]["arguments"],
+        json!({"path": "a.rs"})
+    );
+    assert_eq!(first_calls[1]["id"], "c2");
+    assert_eq!(first_calls[1]["function"]["name"], "bash");
+    assert_eq!(
+        first_calls[1]["function"]["arguments"],
+        json!({"cmd": "ls"})
+    );
+
+    assert_eq!(msgs[4]["role"], "assistant");
+    assert_eq!(msgs[4]["content"], "");
+    let second_calls = msgs[4]["tool_calls"].as_array().unwrap();
+    assert_eq!(second_calls.len(), 2);
+    assert_eq!(second_calls[0]["id"], "c3");
+    assert_eq!(second_calls[1]["id"], "c4");
+}

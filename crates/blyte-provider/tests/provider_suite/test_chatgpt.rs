@@ -427,3 +427,112 @@ fn chatgpt_enforces_base_cap_when_no_request_timeout_and_server_stalls_near_cap(
         "expected stream to stop near 350ms base_cap rather than blocking for 5s base_idle, took {elapsed:?}"
     );
 }
+
+#[test]
+fn mid_stream_error_and_response_failed_classify_as_api_errors() {
+    let cases = [
+        (
+            "event: error\ndata: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"Too many requests\"}\n\n",
+            429,
+            true,
+            false,
+        ),
+        (
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Server overloaded\"}}\n\n",
+            503,
+            true,
+            false,
+        ),
+        (
+            "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"Internal error\"}}}\n\n",
+            500,
+            true,
+            false,
+        ),
+        (
+            "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"insufficient_quota\",\"message\":\"Quota exceeded\"}}}\n\n",
+            429,
+            true,
+            false,
+        ),
+        (
+            "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"Bad token\"}}}\n\n",
+            401,
+            false,
+            true,
+        ),
+        (
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"permission_error\",\"message\":\"Forbidden\"}}\n\n",
+            403,
+            false,
+            true,
+        ),
+        (
+            "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Too long\"}}}\n\n",
+            400,
+            false,
+            false,
+        ),
+    ];
+
+    for (sse, expected_status, expected_transient, expected_auth) in cases {
+        let err = ChatGpt::parse_sse(sse).expect_err("error SSE event must fail");
+        match &err {
+            ProviderError::Api { status, body } => {
+                assert_eq!(*status, expected_status, "wrong status for SSE: {sse}");
+                assert!(!body.is_empty(), "body should carry raw SSE payload");
+                assert_eq!(
+                    ProviderError::is_transient_http_status(*status),
+                    expected_transient,
+                    "unexpected transient classification for status {status}"
+                );
+            }
+            other => panic!("expected ProviderError::Api for SSE {sse}, got {other:?}"),
+        }
+        assert_eq!(
+            err.is_auth_error(),
+            expected_auth,
+            "unexpected auth classification for {err:?}"
+        );
+    }
+}
+
+#[test]
+fn response_incomplete_records_finish_reason_and_usage() {
+    let sse_with_status = [
+        r#"event: response.output_item.done"#,
+        r#"data: {"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Partial output"}]}}"#,
+        "",
+        r#"event: response.incomplete"#,
+        r#"data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":800,"input_tokens_details":{"cached_tokens":300},"output_tokens":4096,"output_tokens_details":{"reasoning_tokens":500}}}}"#,
+        "",
+    ]
+    .join("\n");
+
+    let r = ChatGpt::parse_sse(&sse_with_status).unwrap();
+    assert_eq!(r.text, "Partial output");
+    assert_eq!(r.finish_reason.as_deref(), Some("incomplete"));
+    assert_eq!(
+        (
+            r.usage.input,
+            r.usage.cached,
+            r.usage.output,
+            r.usage.thinking
+        ),
+        (500, 300, 3596, 500)
+    );
+
+    let sse_reason_only = concat!(
+        "event: response.incomplete\n",
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"content_filter\"},\"usage\":{\"input_tokens\":50,\"output_tokens\":10}}}\n\n"
+    );
+    let r2 = ChatGpt::parse_sse(sse_reason_only).unwrap();
+    assert_eq!(r2.finish_reason.as_deref(), Some("content_filter"));
+    assert_eq!(r2.usage.input, 50);
+    assert_eq!(r2.usage.output, 10);
+
+    let sse_minimal =
+        "event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{}}\n\n";
+    let r3 = ChatGpt::parse_sse(sse_minimal).unwrap();
+    assert_eq!(r3.finish_reason.as_deref(), Some("incomplete"));
+}

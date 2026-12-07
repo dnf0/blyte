@@ -1047,3 +1047,92 @@ fn http_retry_after_header_captured_by_providers() {
     assert!(matches!(ol_err, ProviderError::Api { status: 408, .. }));
     assert_eq!(ol_err.retry_after(), Some(Duration::from_secs(12)));
 }
+
+fn spawn_stall_after_first_chunk_server(
+    content_type: &'static str,
+    first_chunk: &'static str,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = read_http_request(&mut stream);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let chunk = format!("{:x}\r\n{}\r\n", first_chunk.len(), first_chunk);
+            let _ = stream.write_all(chunk.as_bytes());
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_secs(15));
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[test]
+fn streaming_preserves_idle_timeout_when_request_timeout_exceeds_idle() {
+    let long_req_timeout = Request {
+        system: String::new(),
+        messages: vec![Message::User("hi".into())],
+        tools: Vec::new(),
+        max_output_tokens: None,
+        timeout: Some(Duration::from_secs(10)),
+    };
+    let short_idle = Duration::from_millis(200);
+    let long_cap = Duration::from_secs(30);
+
+    let ant_url = spawn_stall_after_first_chunk_server(
+        "text/event-stream",
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+    );
+    let ant = Anthropic::new("sk-ant-test")
+        .with_api_root(ant_url)
+        .with_stream_timeouts(short_idle, long_cap);
+    let start = Instant::now();
+    let ant_err = ant
+        .complete_streaming(&long_req_timeout, &mut |_| {})
+        .unwrap_err();
+    let ant_elapsed = start.elapsed();
+    assert!(ant_err.is_timeout(), "expected timeout, got {ant_err:?}");
+    assert!(
+        ant_elapsed < Duration::from_secs(3),
+        "Anthropic stalled stream should hit 200ms idle timeout rather than 10s req.timeout, took {ant_elapsed:?}"
+    );
+
+    let oai_url = spawn_stall_after_first_chunk_server(
+        "text/event-stream",
+        "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+    );
+    let oai = OpenAi::new("sk-oai-test")
+        .with_base_url(oai_url)
+        .with_stream_timeouts(short_idle, long_cap);
+    let start = Instant::now();
+    let oai_err = oai
+        .complete_streaming(&long_req_timeout, &mut |_| {})
+        .unwrap_err();
+    let oai_elapsed = start.elapsed();
+    assert!(oai_err.is_timeout(), "expected timeout, got {oai_err:?}");
+    assert!(
+        oai_elapsed < Duration::from_secs(3),
+        "OpenAI stalled stream should hit 200ms idle timeout rather than 10s req.timeout, took {oai_elapsed:?}"
+    );
+
+    let ol_url = spawn_stall_after_first_chunk_server(
+        "application/x-ndjson",
+        "{\"model\":\"qwen3:14b\",\"message\":{\"role\":\"assistant\",\"content\":\"hi\"},\"done\":false}\n",
+    );
+    let ol = Ollama::from_env_or_default()
+        .with_api_root(ol_url)
+        .with_stream_timeouts(short_idle, long_cap);
+    let start = Instant::now();
+    let ol_err = ol
+        .complete_streaming(&long_req_timeout, &mut |_| {})
+        .unwrap_err();
+    let ol_elapsed = start.elapsed();
+    assert!(ol_err.is_timeout(), "expected timeout, got {ol_err:?}");
+    assert!(
+        ol_elapsed < Duration::from_secs(3),
+        "Ollama stalled stream should hit 200ms idle timeout rather than 10s req.timeout, took {ol_elapsed:?}"
+    );
+}

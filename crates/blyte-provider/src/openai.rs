@@ -30,6 +30,8 @@ pub struct OpenAi {
     api_key: Option<String>,
     base_url: String,
     model: String,
+    idle_timeout: Option<Duration>,
+    stream_cap: Option<Duration>,
 }
 
 impl OpenAi {
@@ -40,6 +42,8 @@ impl OpenAi {
             api_key: Some(api_key.into()),
             base_url: "https://api.openai.com/v1".to_string(),
             model: "gpt-5.5".to_string(),
+            idle_timeout: None,
+            stream_cap: None,
         }
     }
 
@@ -83,6 +87,8 @@ impl OpenAi {
             api_key,
             base_url,
             model,
+            idle_timeout: None,
+            stream_cap: None,
         })
     }
 
@@ -115,6 +121,8 @@ impl OpenAi {
             api_key: Some(api_key),
             base_url,
             model,
+            idle_timeout: None,
+            stream_cap: None,
         })
     }
 
@@ -135,6 +143,13 @@ impl OpenAi {
     /// Sets or overrides the API key for Bearer authentication.
     pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
         self.api_key = Some(api_key.into());
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_stream_timeouts(mut self, idle: Duration, cap: Duration) -> Self {
+        self.idle_timeout = Some(idle);
+        self.stream_cap = Some(cap);
         self
     }
 
@@ -206,10 +221,31 @@ impl OpenAi {
                     }));
                 }
                 Message::Assistant(text) => {
-                    messages.push(json!({
-                        "role": "assistant",
-                        "content": text,
-                    }));
+                    let mut tool_calls = Vec::new();
+                    while let Some(Message::ToolCall { .. }) = iter.peek() {
+                        if let Some(Message::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                            ..
+                        }) = iter.next()
+                        {
+                            tool_calls.push(openai_tool_call_json(id, name, arguments));
+                        }
+                    }
+
+                    if tool_calls.is_empty() {
+                        messages.push(json!({
+                            "role": "assistant",
+                            "content": text,
+                        }));
+                    } else {
+                        messages.push(json!({
+                            "role": "assistant",
+                            "content": text,
+                            "tool_calls": tool_calls,
+                        }));
+                    }
                 }
                 Message::ToolCall {
                     id,
@@ -217,17 +253,7 @@ impl OpenAi {
                     arguments,
                     ..
                 } => {
-                    let mut tool_calls = vec![json!({
-                        "id": id,
-                        "type": "function",
-                        "function": {
-                            "name": name,
-                            "arguments": match arguments {
-                                Value::String(s) => s.clone(),
-                                other => other.to_string(),
-                            },
-                        }
-                    })];
+                    let mut tool_calls = vec![openai_tool_call_json(id, name, arguments)];
 
                     while let Some(Message::ToolCall { .. }) = iter.peek() {
                         if let Some(Message::ToolCall {
@@ -237,17 +263,7 @@ impl OpenAi {
                             ..
                         }) = iter.next()
                         {
-                            tool_calls.push(json!({
-                                "id": id,
-                                "type": "function",
-                                "function": {
-                                    "name": name,
-                                    "arguments": match arguments {
-                                        Value::String(s) => s.clone(),
-                                        other => other.to_string(),
-                                    },
-                                }
-                            }));
+                            tool_calls.push(openai_tool_call_json(id, name, arguments));
                         }
                     }
 
@@ -444,6 +460,20 @@ impl OpenAi {
 
         Ok(out)
     }
+}
+
+fn openai_tool_call_json(id: &str, name: &str, arguments: &Value) -> Value {
+    json!({
+        "id": id,
+        "type": "function",
+        "function": {
+            "name": name,
+            "arguments": match arguments {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            },
+        }
+    })
 }
 
 fn is_openrouter_part_cacheable(part: &Value) -> bool {
@@ -935,19 +965,28 @@ impl Provider for OpenAi {
         on_text: &mut dyn FnMut(&str),
     ) -> Result<Response, ProviderError> {
         let url = format!("{}/chat/completions", self.base_url);
-        let agent = crate::streaming_http_client();
+        let idle = self
+            .idle_timeout
+            .unwrap_or_else(|| Duration::from_secs(crate::model_idle_timeout_secs()));
+        let stream_cap = self
+            .stream_cap
+            .unwrap_or_else(|| Duration::from_secs(crate::model_stream_cap_secs()));
+        let agent = match self.idle_timeout {
+            Some(custom_idle) => crate::build_streaming_http_client(custom_idle),
+            None => crate::streaming_http_client().clone(),
+        };
         let started = Instant::now();
-        let stream_cap = Duration::from_secs(crate::model_stream_cap_secs());
         let cap = req.timeout.map_or(stream_cap, |t| stream_cap.min(t));
         let deadline = started.checked_add(cap);
 
-        let mut req_builder = agent
-            .post(&url)
-            .set("content-type", "application/json")
-            .set("accept", "text/event-stream");
-        if req.timeout.is_some() {
-            req_builder = req_builder.timeout(cap);
-        }
+        let mut req_builder = crate::apply_streaming_timeout(
+            agent
+                .post(&url)
+                .set("content-type", "application/json")
+                .set("accept", "text/event-stream"),
+            cap,
+            idle,
+        );
         if let Some(ref key) = self.api_key {
             req_builder = req_builder.set("Authorization", &format!("Bearer {key}"));
         }
