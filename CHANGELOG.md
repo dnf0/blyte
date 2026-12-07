@@ -1,3 +1,9 @@
+## v0.121.1 (2026-12-07)
+
+### Perf
+
+- **agent,cli,docs**: raise default fold budget to 200k and publish 54/54 ablation benchmarks (#646)
+
 ## v0.121.0 (2026-12-07)
 
 ### Feat
