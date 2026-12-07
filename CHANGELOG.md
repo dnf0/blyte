@@ -1,3 +1,9 @@
+## v0.123.1 (2026-12-07)
+
+### Fix
+
+- **agent**: abort in-flight provider calls and retry sleeps immediately on turn cancel (#659)
+
 ## v0.123.0 (2026-12-07)
 
 ### Feat
