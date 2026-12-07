@@ -1,3 +1,9 @@
+## v0.121.0 (2026-12-07)
+
+### Feat
+
+- **surface**: highlight review diffs and render markdown in review details (#645)
+
 ## v0.120.2 (2026-12-06)
 
 ### Fix
