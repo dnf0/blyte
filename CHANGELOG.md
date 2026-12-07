@@ -1,3 +1,9 @@
+## v0.121.3 (2026-12-07)
+
+### Fix
+
+- **agent,mcp**: remove per-line tool clipping under 60 KB and sync user MCP across surfaces (#651)
+
 ## v0.121.2 (2026-12-07)
 
 ### Fix
