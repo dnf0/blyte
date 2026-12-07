@@ -16,6 +16,7 @@ use ignore::WalkBuilder;
 
 pub(crate) struct SearchOutput {
     pub(crate) hits: Vec<String>,
+    pub(crate) total_hits: usize,
     pub(crate) skipped: usize,
 }
 
@@ -124,19 +125,25 @@ pub(crate) fn grep_lines_checked_with(
         if crate::sandbox::is_protected_read_with(&base, &protected)? {
             return Ok(SearchOutput {
                 hits: Vec::new(),
+                total_hits: 0,
                 skipped: 1,
             });
         }
+        let mut total_hits = 0usize;
         let _ = searcher.search_path(
             &matcher,
             &base,
             UTF8(|n, line| {
-                out.push(format!("{n}:{}", line.trim_end_matches(['\n', '\r'])));
-                Ok(out.len() < max)
+                total_hits += 1;
+                if out.len() < max {
+                    out.push(format!("{n}:{}", line.trim_end_matches(['\n', '\r'])));
+                }
+                Ok(true)
             }),
         );
         return Ok(SearchOutput {
             hits: out,
+            total_hits,
             skipped: 0,
         });
     }
@@ -207,6 +214,7 @@ pub(crate) fn grep_lines_checked_with(
         }
         true
     });
+    let mut total_hits = 0usize;
     for entry in walk.build() {
         if let Some(err) = walk_err.lock().unwrap_or_else(|er| er.into_inner()).clone() {
             return Err(err);
@@ -225,22 +233,23 @@ pub(crate) fn grep_lines_checked_with(
             &matcher,
             entry.path(),
             UTF8(|n, line| {
-                out.push(format!(
-                    "{shown}:{n}:{}",
-                    line.trim_end_matches(['\n', '\r'])
-                ));
-                Ok(out.len() < max)
+                total_hits += 1;
+                if out.len() < max {
+                    out.push(format!(
+                        "{shown}:{n}:{}",
+                        line.trim_end_matches(['\n', '\r'])
+                    ));
+                }
+                Ok(true)
             }),
         );
-        if out.len() >= max {
-            break;
-        }
     }
     if let Some(err) = walk_err.lock().unwrap_or_else(|er| er.into_inner()).take() {
         return Err(err);
     }
     Ok(SearchOutput {
         hits: out,
+        total_hits,
         skipped: skipped.load(Ordering::Relaxed),
     })
 }
@@ -311,6 +320,7 @@ pub(crate) fn glob_paths_checked_with(
             {
                 return Ok(Some(SearchOutput {
                     hits: Vec::new(),
+                    total_hits: 0,
                     skipped: 0,
                 }));
             }
@@ -319,15 +329,19 @@ pub(crate) fn glob_paths_checked_with(
         if crate::sandbox::is_protected_read_with(&candidate, &protected)? {
             return Ok(Some(SearchOutput {
                 hits: Vec::new(),
+                total_hits: 0,
                 skipped: 1,
             }));
         }
+        let hits = if candidate.exists() {
+            vec![pattern.to_string()]
+        } else {
+            Vec::new()
+        };
+        let total_hits = hits.len();
         return Ok(Some(SearchOutput {
-            hits: if candidate.exists() {
-                vec![pattern.to_string()]
-            } else {
-                Vec::new()
-            },
+            hits,
+            total_hits,
             skipped: 0,
         }));
     }
@@ -349,6 +363,7 @@ pub(crate) fn glob_paths_checked_with(
         {
             return Ok(Some(SearchOutput {
                 hits: Vec::new(),
+                total_hits: 0,
                 skipped: 0,
             }));
         }
@@ -357,12 +372,14 @@ pub(crate) fn glob_paths_checked_with(
     if lit > 0 && crate::sandbox::is_protected_read_with(&base, &protected)? {
         return Ok(Some(SearchOutput {
             hits: Vec::new(),
+            total_hits: 0,
             skipped: 1,
         }));
     }
     if !base.is_dir() {
         return Ok(Some(SearchOutput {
             hits: Vec::new(),
+            total_hits: 0,
             skipped: 0,
         }));
     }
@@ -438,18 +455,20 @@ pub(crate) fn glob_paths_checked_with(
         return Err(err);
     }
     hits.sort();
+    let total_hits = hits.len();
     hits.truncate(max);
     Ok(Some(SearchOutput {
         hits,
+        total_hits,
         skipped: skipped.load(Ordering::Relaxed),
     }))
 }
 
-/// Paths from a newline-separated file listing (e.g. `git ls-files`) matching a glob, with the
-/// listed files' ancestor directories as candidates too, so `src/*` still shows `src/deep`. The
-/// container route: one command lists the repository, matching happens here with the same rules
-/// as [`glob_paths`]. Sorted bytewise, at most `max`. `None` for patterns not handled here.
-pub fn glob_filter(listing: &str, pattern: &str, max: usize) -> Option<Vec<String>> {
+pub(crate) fn glob_filter_with_total(
+    listing: &str,
+    pattern: &str,
+    max: usize,
+) -> Option<SearchOutput> {
     let matcher = glob_matcher(pattern)?;
     let mut candidates = std::collections::BTreeSet::new();
     for line in listing.lines().map(str::trim_end).filter(|l| !l.is_empty()) {
@@ -467,6 +486,19 @@ pub fn glob_filter(listing: &str, pattern: &str, max: usize) -> Option<Vec<Strin
         .into_iter()
         .filter(|c| matcher.is_match(Path::new(c)))
         .collect();
+    let total_hits = hits.len();
     hits.truncate(max);
-    Some(hits)
+    Some(SearchOutput {
+        hits,
+        total_hits,
+        skipped: 0,
+    })
+}
+
+/// Paths from a newline-separated file listing (e.g. `git ls-files`) matching a glob, with the
+/// listed files' ancestor directories as candidates too, so `src/*` still shows `src/deep`. The
+/// container route: one command lists the repository, matching happens here with the same rules
+/// as [`glob_paths`]. Sorted bytewise, at most `max`. `None` for patterns not handled here.
+pub fn glob_filter(listing: &str, pattern: &str, max: usize) -> Option<Vec<String>> {
+    glob_filter_with_total(listing, pattern, max).map(|res| res.hits)
 }

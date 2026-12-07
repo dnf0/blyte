@@ -14,8 +14,11 @@ use crate::mcp::protocol::{
 };
 use crate::mcp::stdio::StdioTransport;
 
-/// Default request timeout for MCP JSON-RPC calls.
+/// Default request timeout for MCP handshake and metadata JSON-RPC calls.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default request timeout for MCP `tools/call` invocations.
+pub const DEFAULT_TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 const MAX_TOOLS_PAGES: usize = 100;
 
@@ -42,6 +45,7 @@ pub struct McpClient {
     transport: Box<dyn McpTransport>,
     next_id: AtomicU64,
     timeout: Duration,
+    tool_call_timeout: Duration,
 }
 
 impl McpClient {
@@ -51,18 +55,41 @@ impl McpClient {
             transport: Box::new(transport),
             next_id: AtomicU64::new(1),
             timeout: DEFAULT_TIMEOUT,
+            tool_call_timeout: DEFAULT_TOOL_CALL_TIMEOUT,
         }
     }
 
-    /// Overrides the per-request timeout.
+    /// Overrides the handshake and metadata per-request timeout.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
 
-    /// Updates the per-request timeout on an existing client.
+    /// Overrides the `tools/call` per-request timeout.
+    pub fn with_tool_call_timeout(mut self, timeout: Duration) -> Self {
+        self.tool_call_timeout = timeout;
+        self
+    }
+
+    /// Updates both handshake and `tools/call` timeouts on an existing client.
     pub fn set_timeout(&mut self, timeout: Duration) {
         self.timeout = timeout;
+        self.tool_call_timeout = timeout;
+    }
+
+    /// Updates the `tools/call` timeout on an existing client without changing handshake timeout.
+    pub fn set_tool_call_timeout(&mut self, timeout: Duration) {
+        self.tool_call_timeout = timeout;
+    }
+
+    /// Returns the configured handshake and metadata request timeout.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Returns the configured `tools/call` request timeout.
+    pub fn tool_call_timeout(&self) -> Duration {
+        self.tool_call_timeout
     }
 
     /// Spawns a stdio MCP server and returns an uninitialized client.
@@ -101,14 +128,18 @@ impl McpClient {
                 path: server.source_path.clone(),
             });
         }
-        match server.resolve_transport(env_lookup)? {
+        let tool_call_timeout = server
+            .config
+            .tool_call_timeout_or(DEFAULT_TOOL_CALL_TIMEOUT);
+        let client = match server.resolve_transport(env_lookup)? {
             ServerTransport::Stdio { command, args, env } => {
-                Self::open_stdio(&command, &args, &env, timeout)
+                Self::open_stdio(&command, &args, &env, timeout)?
             }
             ServerTransport::Http { url, headers } => {
-                Ok(Self::open_http(url, headers, bearer_token, timeout))
+                Self::open_http(url, headers, bearer_token, timeout)
             }
-        }
+        };
+        Ok(client.with_tool_call_timeout(tool_call_timeout))
     }
 
     /// Opens and performs the MCP `initialize` handshake for a [`ConfiguredServer`].
@@ -171,16 +202,25 @@ impl McpClient {
             "name": name,
             "arguments": arguments,
         });
-        let raw = self.request("tools/call", Some(params))?;
+        let raw = self.request_with_timeout("tools/call", Some(params), self.tool_call_timeout)?;
         serde_json::from_value(raw)
             .map_err(|e| McpError::Protocol(format!("invalid 'tools/call' result payload: {e}")))
     }
 
-    /// Sends a JSON-RPC 2.0 request and returns its `result` value.
+    /// Sends a JSON-RPC 2.0 request using the default timeout and returns its `result` value.
     pub fn request(&self, method: &str, params: Option<Value>) -> Result<Value, McpError> {
+        self.request_with_timeout(method, params, self.timeout)
+    }
+
+    /// Sends a JSON-RPC 2.0 request with an explicit timeout and returns its `result` value.
+    pub fn request_with_timeout(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, McpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.transport
-            .send_request(id, method, params, self.timeout)
+        self.transport.send_request(id, method, params, timeout)
     }
 
     /// Sends a JSON-RPC 2.0 notification (no `id`).

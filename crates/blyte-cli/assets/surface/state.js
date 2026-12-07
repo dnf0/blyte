@@ -17,6 +17,7 @@
     const RELOAD_TIMEOUT_MS = 20000;
     const VALID_SURFACE_STATES = new Set(["idle", "working", "approval", "replied"]);
     let sessionState = null;
+    let hasAppliedInitialSession = false;
     let knownBootId = null;
     let knownVersion = null;
     let surfaceStale = false;
@@ -652,6 +653,9 @@
       stopProviderReauthPolling();
       disconnectSessionStream();
       cancelStreamingDraftFrame();
+      if (typeof dismissAttentionToast === "function") {
+        dismissAttentionToast();
+      }
     }
 
     async function fetchWithRetry(url, options) {
@@ -1061,9 +1065,16 @@
       return hasPendingApproval() || waitingReplyUnseen;
     }
 
-    function formatSurfaceTitle(surfaceName, busy, waiting) {
-      if (waiting) return surfaceName + ": waiting on you - blyte";
-      return busy ? surfaceName + ": working - blyte" : surfaceName + " - blyte";
+    function formatSurfaceTitle(surfaceName, busy, waiting, attentionCount) {
+      const base = waiting
+        ? surfaceName + ": waiting on you - blyte"
+        : (busy ? surfaceName + ": working - blyte" : surfaceName + " - blyte");
+      const count = typeof attentionCount === "number" && Number.isFinite(attentionCount) && attentionCount > 0
+        ? Math.floor(attentionCount)
+        : 0;
+      if (count === 1) return "\u25cf " + base;
+      if (count > 1) return "(" + count + ") " + base;
+      return base;
     }
 
     function updateDocumentTitle(surfaceName) {
@@ -1072,7 +1083,11 @@
         ? surfaceName
         : (sessionState && typeof sessionState.surface_name === "string" ? sessionState.surface_name : "");
       if (name) {
-        document.title = formatSurfaceTitle(name, sessionBusy, isCurrentSurfaceWaiting());
+        const looking = typeof isUserLookingAtCurrentSurface === "function"
+          ? isUserLookingAtCurrentSurface()
+          : isPageVisible();
+        const badgeCount = looking ? 0 : (typeof unreadAttentionCount === "number" ? unreadAttentionCount : 0);
+        document.title = formatSurfaceTitle(name, sessionBusy, isCurrentSurfaceWaiting(), badgeCount);
       }
     }
 
@@ -1101,6 +1116,11 @@
           updateWorkingState();
         }
         reportSessionSeen();
+      }
+      if (typeof isUserLookingAtCurrentSurface === "function" && isUserLookingAtCurrentSurface()) {
+        if (typeof clearCurrentSurfaceAttention === "function") {
+          clearCurrentSurfaceAttention();
+        }
       }
       if (!pollingStopped) {
         fetchRuns();
@@ -1163,9 +1183,13 @@
       const dotEl = document.getElementById("surface-switcher-dot");
       if (!dotEl) return;
       const list = Array.isArray(surfaces) ? surfaces : [];
-      const otherWaiting = list.some(s => s && !s.current && isSurfaceWaiting(s));
+      const needsAttn = typeof isSurfaceNeedingAttention === "function"
+        ? isSurfaceNeedingAttention
+        : isSurfaceWaiting;
+      const otherAttentionCount = list.filter(s => s && !s.current && needsAttn(s)).length;
       dotEl.setAttribute("aria-label", "another surface is waiting on you");
-      dotEl.hidden = !otherWaiting;
+      dotEl.setAttribute("data-attention-count", String(otherAttentionCount));
+      dotEl.hidden = otherAttentionCount === 0;
     }
 
     function waitingSurfaces(surfaces) {
@@ -1271,6 +1295,15 @@
         }
         if (hasOwn(s, "stale") && s.stale !== undefined && s.stale !== null && typeof s.stale !== "boolean") {
           return "/api/surfaces: surfaces[" + i + "] invalid field stale";
+        }
+        if (hasOwn(s, "attention_count") && s.attention_count !== undefined && s.attention_count !== null && (typeof s.attention_count !== "number" || !Number.isFinite(s.attention_count))) {
+          return "/api/surfaces: surfaces[" + i + "] invalid field attention_count";
+        }
+        if (hasOwn(s, "attention_reason") && s.attention_reason !== undefined && s.attention_reason !== null && typeof s.attention_reason !== "string") {
+          return "/api/surfaces: surfaces[" + i + "] invalid field attention_reason";
+        }
+        if (hasOwn(s, "attention_key") && s.attention_key !== undefined && s.attention_key !== null && typeof s.attention_key !== "string") {
+          return "/api/surfaces: surfaces[" + i + "] invalid field attention_key";
         }
       }
       if (!Array.isArray(data.stopped)) {
@@ -1562,8 +1595,11 @@
     }
 
     function renderSurfaceList(container, surfaces, stopped, folders) {
+      const needsAttn = typeof isSurfaceNeedingAttention === "function"
+        ? isSurfaceNeedingAttention
+        : isSurfaceWaiting;
       const list = Array.isArray(surfaces)
-        ? surfaces.slice().sort((a, b) => (isSurfaceWaiting(b) ? 1 : 0) - (isSurfaceWaiting(a) ? 1 : 0))
+        ? surfaces.slice().sort((a, b) => (needsAttn(b) ? 1 : 0) - (needsAttn(a) ? 1 : 0))
         : [];
       const stoppedList = Array.isArray(stopped) ? stopped : [];
       const folderList = Array.isArray(folders) ? folders : [];
@@ -1649,6 +1685,13 @@
         const head = document.createElement("div");
         head.className = "surface-switcher-head";
 
+        if (!isCurrent && needsAttn(s)) {
+          const rowDot = document.createElement("span");
+          rowDot.className = "surface-switcher-attention-dot";
+          rowDot.setAttribute("aria-hidden", "true");
+          head.appendChild(rowDot);
+        }
+
         const nameEl = document.createElement("span");
         nameEl.className = "surface-switcher-name";
         nameEl.textContent = nameStr;
@@ -1693,6 +1736,11 @@
           detailEl.className = "surface-switcher-state-detail";
           detailEl.textContent = stateStr === "approval" ? "needs your approval" : "replied";
           head.appendChild(detailEl);
+        } else if (needsAttn(s) && s && typeof s.attention_reason === "string" && s.attention_reason.trim()) {
+          const stateBadge = document.createElement("span");
+          stateBadge.className = "surface-switcher-state-badge surface-switcher-state-waiting";
+          stateBadge.textContent = s.attention_reason.trim();
+          head.appendChild(stateBadge);
         } else if (stateStr === "working") {
           const stateBadge = document.createElement("span");
           stateBadge.className = "surface-switcher-state-badge surface-switcher-state-working";
@@ -1923,6 +1971,9 @@
 
     function navigateToSurface(url) {
       closeSurfaceSwitcher();
+      if (typeof dismissAttentionToast === "function") {
+        dismissAttentionToast();
+      }
       if (typeof window === "undefined" || !window.location) return;
       let sameOrigin = false;
       try {
@@ -1998,6 +2049,9 @@
       }
       updateSwitcherWaitingDot(data.surfaces);
       updateSwitcherWaitingAlert(data.surfaces);
+      if (typeof processCrossSurfaceAttention === "function") {
+        processCrossSurfaceAttention(data.surfaces);
+      }
       const currentSurface = data.surfaces.find(s => s && s.current);
       if (currentSurface && syncSurfaceRuntime(currentSurface)) {
         return;
@@ -2046,6 +2100,9 @@
       }
       updateSwitcherWaitingDot(data.surfaces);
       updateSwitcherWaitingAlert(data.surfaces);
+      if (typeof processCrossSurfaceAttention === "function") {
+        processCrossSurfaceAttention(data.surfaces);
+      }
       const currentSurface = data.surfaces.find(s => s && s.current);
       if (currentSurface && syncSurfaceRuntime(currentSurface)) {
         return;
@@ -2518,14 +2575,34 @@
     }
 
     function applySessionState(data, syncBusy) {
+      const prevBusy = sessionBusy;
+      const wasPendingApproval = hasPendingApproval();
+      const isFirstSync = !hasAppliedInitialSession;
       sessionState = data;
       syncTelemetryFromSession(data);
       if (syncBusy) {
+        hasAppliedInitialSession = true;
         sessionBusy = data.busy;
         pendingApprovalFromSession = data.state === "approval";
         waitingReplyUnseen = data.state === "replied";
         if (isPageVisible() && !sessionBusy) {
           waitingReplyUnseen = false;
+        }
+        if (!isFirstSync && typeof notifyCurrentSurfaceAttention === "function") {
+          if (prevBusy && !data.busy) {
+            notifyCurrentSurfaceAttention(
+              "turn:" + String(data.last_seq),
+              currentSurfaceDisplayName() + " finished turn",
+              "Turn completed"
+            );
+          }
+          if (!wasPendingApproval && data.state === "approval" && approvalsById.size === 0) {
+            notifyCurrentSurfaceAttention(
+              "approval-session:" + String(data.last_seq),
+              currentSurfaceDisplayName() + " needs approval",
+              "Approval requested"
+            );
+          }
         }
       }
       if (typeof document === "undefined") return;
@@ -2973,4 +3050,495 @@
     function pollMcpServersIfVisible() {
       if (!isPageVisible()) return;
       fetchMcpServers();
+    }
+
+    const DESKTOP_NOTIF_STORAGE_KEY = "blyte.desktopNotifications";
+    const ATTENTION_TOAST_DURATION_MS = 8000;
+
+    let desktopNotifMemoryPref = false;
+    let unreadAttentionCount = 0;
+    const seenCurrentAttentionKeys = new Set();
+    const seenCrossSurfaceAttentionKeys = new Map();
+    const prevOtherSurfaceStates = new Map();
+    let baselineRunsAttentionLoaded = false;
+    const seenRunAttentionKeys = new Set();
+    let baselineRequestsAttentionLoaded = false;
+    const seenRequestAttentionKeys = new Set();
+    let attentionToastTimer = null;
+    let activeAttentionToast = null;
+
+    function getNotificationCtor() {
+      if (typeof Notification === "function") return Notification;
+      if (typeof window !== "undefined" && window && typeof window.Notification === "function") {
+        return window.Notification;
+      }
+      return null;
+    }
+
+    function isNotificationApiAvailable() {
+      return getNotificationCtor() !== null;
+    }
+
+    function getNotificationPermission() {
+      const ctor = getNotificationCtor();
+      if (!ctor) return "unsupported";
+      return typeof ctor.permission === "string" ? ctor.permission : "default";
+    }
+
+    function readDesktopNotifPref() {
+      try {
+        if (typeof localStorage !== "undefined" && localStorage && typeof localStorage.getItem === "function") {
+          const raw = localStorage.getItem(DESKTOP_NOTIF_STORAGE_KEY);
+          if (raw === null) return false;
+          return raw === "1" || raw === "true";
+        }
+      } catch (_err) {
+      }
+      return desktopNotifMemoryPref;
+    }
+
+    function writeDesktopNotifPref(enabled) {
+      desktopNotifMemoryPref = Boolean(enabled);
+      try {
+        if (typeof localStorage !== "undefined" && localStorage && typeof localStorage.setItem === "function") {
+          localStorage.setItem(DESKTOP_NOTIF_STORAGE_KEY, desktopNotifMemoryPref ? "1" : "0");
+        }
+      } catch (_err) {
+      }
+    }
+
+    function isDesktopNotificationsEnabled() {
+      return readDesktopNotifPref() && getNotificationPermission() === "granted";
+    }
+
+    function isPageFocused() {
+      if (typeof document === "undefined") return false;
+      if (typeof document.hasFocus === "function") {
+        try {
+          return Boolean(document.hasFocus());
+        } catch (_err) {
+          return true;
+        }
+      }
+      return true;
+    }
+
+    function isUserLookingAtCurrentSurface() {
+      return isPageVisible() && isPageFocused();
+    }
+
+    function currentSurfaceDisplayName() {
+      if (sessionState && typeof sessionState.surface_name === "string" && sessionState.surface_name) {
+        return sessionState.surface_name;
+      }
+      if (sessionState && typeof sessionState.repo === "string" && sessionState.repo) {
+        return sessionState.repo;
+      }
+      return "blyte";
+    }
+
+    function renderNotifToggle() {
+      if (typeof document === "undefined") return;
+      const btn = document.getElementById("notif-toggle");
+      if (!btn) return;
+      const ctor = getNotificationCtor();
+      const perm = getNotificationPermission();
+      const pref = readDesktopNotifPref();
+      let stateVal = "off";
+      let tooltip = "Desktop notifications when away: off";
+      let pressed = "false";
+      if (!ctor) {
+        stateVal = "unsupported";
+        tooltip = "Desktop notifications unavailable";
+      } else if (pref && perm === "granted") {
+        stateVal = "on";
+        tooltip = "Desktop notifications when away: on";
+        pressed = "true";
+      } else if (perm === "denied") {
+        stateVal = "denied";
+        tooltip = "Desktop notifications when away: blocked by browser";
+      }
+      if (typeof btn.setAttribute === "function") {
+        btn.setAttribute("data-notif", stateVal);
+        btn.setAttribute("aria-pressed", pressed);
+        btn.setAttribute("aria-label", tooltip);
+        btn.setAttribute("title", tooltip);
+      }
+      btn.title = tooltip;
+    }
+
+    async function toggleDesktopNotifications() {
+      const currentlyPrefOn = readDesktopNotifPref();
+      if (currentlyPrefOn && getNotificationPermission() === "granted") {
+        writeDesktopNotifPref(false);
+        renderNotifToggle();
+        if (commandPaletteOpen && typeof renderCommandPalette === "function") {
+          renderCommandPalette();
+        }
+        if (typeof showStatusToast === "function") {
+          showStatusToast("Desktop notifications muted");
+        }
+        return false;
+      }
+      const ctor = getNotificationCtor();
+      if (!ctor) {
+        writeDesktopNotifPref(false);
+        renderNotifToggle();
+        if (commandPaletteOpen && typeof renderCommandPalette === "function") {
+          renderCommandPalette();
+        }
+        if (typeof showStatusToast === "function") {
+          showStatusToast("Desktop notifications unavailable in this browser");
+        }
+        return false;
+      }
+      let perm = getNotificationPermission();
+      if (perm === "denied") {
+        writeDesktopNotifPref(false);
+        renderNotifToggle();
+        if (commandPaletteOpen && typeof renderCommandPalette === "function") {
+          renderCommandPalette();
+        }
+        if (typeof showStatusToast === "function") {
+          showStatusToast("Desktop notifications blocked by browser");
+        }
+        return false;
+      }
+      if (perm !== "granted") {
+        if (typeof ctor.requestPermission === "function") {
+          try {
+            perm = await Promise.resolve(ctor.requestPermission());
+          } catch (_err) {
+            perm = "denied";
+          }
+        } else {
+          perm = "denied";
+        }
+      }
+      if (perm === "granted") {
+        writeDesktopNotifPref(true);
+        renderNotifToggle();
+        if (commandPaletteOpen && typeof renderCommandPalette === "function") {
+          renderCommandPalette();
+        }
+        if (typeof showStatusToast === "function") {
+          showStatusToast("Desktop notifications enabled");
+        }
+        return true;
+      }
+      writeDesktopNotifPref(false);
+      renderNotifToggle();
+      if (commandPaletteOpen && typeof renderCommandPalette === "function") {
+        renderCommandPalette();
+      }
+      if (typeof showStatusToast === "function") {
+        showStatusToast("Desktop notifications permission not granted");
+      }
+      return false;
+    }
+
+    function fireDesktopNotification(title, body, tag, onClick) {
+      if (!isDesktopNotificationsEnabled()) return false;
+      const ctor = getNotificationCtor();
+      if (!ctor) return false;
+      try {
+        const notif = new ctor(title, { body: String(body || ""), tag: String(tag || "") });
+        if (notif && typeof onClick === "function") {
+          notif.onclick = () => {
+            try {
+              onClick();
+            } finally {
+              if (typeof notif.close === "function") {
+                notif.close();
+              }
+            }
+          };
+        }
+        return true;
+      } catch (_err) {
+        return false;
+      }
+    }
+
+    function notifyCurrentSurfaceAttention(eventKey, title, body) {
+      if (typeof eventKey !== "string" || !eventKey) return false;
+      if (seenCurrentAttentionKeys.has(eventKey)) {
+        return false;
+      }
+      seenCurrentAttentionKeys.add(eventKey);
+
+      if (isUserLookingAtCurrentSurface()) {
+        return false;
+      }
+
+      unreadAttentionCount += 1;
+      updateDocumentTitle();
+
+      const notifTitle = title || (currentSurfaceDisplayName() + " \u2014 blyte");
+      fireDesktopNotification(notifTitle, body || "", "blyte-current:" + eventKey, () => {
+        if (typeof window !== "undefined" && typeof window.focus === "function") {
+          window.focus();
+        }
+        clearCurrentSurfaceAttention();
+      });
+      return true;
+    }
+
+    function dismissAttentionToast() {
+      if (attentionToastTimer !== null) {
+        clearTimeout(attentionToastTimer);
+        attentionToastTimer = null;
+      }
+      activeAttentionToast = null;
+      if (typeof document === "undefined") return;
+      const toastEl = document.getElementById("attention-toast");
+      if (toastEl) {
+        toastEl.hidden = true;
+      }
+      const textEl = document.getElementById("attention-toast-text");
+      if (textEl) {
+        textEl.textContent = "";
+      }
+      const openBtn = document.getElementById("attention-toast-open");
+      if (openBtn) {
+        openBtn.hidden = true;
+      }
+    }
+
+    function showAttentionToast(payload) {
+      if (!payload || typeof document === "undefined") return;
+      const toastEl = document.getElementById("attention-toast");
+      if (!toastEl) return;
+      const textEl = document.getElementById("attention-toast-text");
+      const openBtn = document.getElementById("attention-toast-open");
+      const label = payload.surfaceName + " " + payload.reason;
+      activeAttentionToast = payload;
+      if (textEl) {
+        textEl.textContent = label;
+      }
+      if (openBtn) {
+        openBtn.hidden = !(typeof payload.url === "string" && payload.url.length > 0);
+      }
+      toastEl.hidden = false;
+      if (attentionToastTimer !== null) {
+        clearTimeout(attentionToastTimer);
+        attentionToastTimer = null;
+      }
+      attentionToastTimer = setTimeout(() => {
+        attentionToastTimer = null;
+        dismissAttentionToast();
+      }, ATTENTION_TOAST_DURATION_MS);
+    }
+
+    function clearCurrentSurfaceAttention() {
+      const hadUnread = unreadAttentionCount > 0;
+      unreadAttentionCount = 0;
+      if (hadUnread) {
+        updateDocumentTitle();
+      }
+      dismissAttentionToast();
+    }
+
+    function handleWindowFocus() {
+      if (!isUserLookingAtCurrentSurface()) {
+        return;
+      }
+      if (!sessionBusy) {
+        if (waitingReplyUnseen) {
+          waitingReplyUnseen = false;
+          updateWorkingState();
+        }
+        reportSessionSeen();
+      }
+      clearCurrentSurfaceAttention();
+      updateDocumentTitle();
+    }
+
+    function checkCurrentSurfaceRunsAttention(runs) {
+      const list = Array.isArray(runs) ? runs : [];
+      if (!baselineRunsAttentionLoaded) {
+        baselineRunsAttentionLoaded = true;
+        for (const r of list) {
+          if (!r || !isUndecided(r) || isAlreadyMerged(r)) continue;
+          const isFailure = r.card === "exception" || (r.outcome !== "verified" && r.outcome !== "finished");
+          seenRunAttentionKeys.add("run:" + r.key + ":" + (isFailure ? "failed" : "review"));
+        }
+        return;
+      }
+      for (const r of list) {
+        if (!r || !isUndecided(r) || isAlreadyMerged(r)) continue;
+        const isFailure = r.card === "exception" || (r.outcome !== "verified" && r.outcome !== "finished");
+        const key = "run:" + r.key + ":" + (isFailure ? "failed" : "review");
+        if (seenRunAttentionKeys.has(key)) continue;
+        seenRunAttentionKeys.add(key);
+        const title = currentSurfaceDisplayName() + (isFailure ? " run failed" : " ready for review");
+        const body = r.title || r.id || r.key;
+        notifyCurrentSurfaceAttention(key, title, body);
+      }
+    }
+
+    function checkCurrentSurfaceRequestsAttention(requests) {
+      const list = Array.isArray(requests) ? requests : [];
+      if (!baselineRequestsAttentionLoaded) {
+        baselineRequestsAttentionLoaded = true;
+        for (const r of list) {
+          if (!isPlainObject(r)) continue;
+          if (r.state === "conflict" || r.state === "check_failed" || r.state === "error") {
+            seenRequestAttentionKeys.add("request:" + r.request + ":" + r.state);
+          }
+        }
+        return;
+      }
+      for (const r of list) {
+        if (!isPlainObject(r)) continue;
+        if (r.state !== "conflict" && r.state !== "check_failed" && r.state !== "error") continue;
+        const key = "request:" + r.request + ":" + r.state;
+        if (seenRequestAttentionKeys.has(key)) continue;
+        seenRequestAttentionKeys.add(key);
+        const reason = r.state === "conflict"
+          ? "combine conflict"
+          : (r.state === "check_failed" ? "combine check failed" : "combine error");
+        const detail = typeof r.error === "string" && r.error ? (r.request + ": " + r.error) : r.request;
+        notifyCurrentSurfaceAttention(key, currentSurfaceDisplayName() + " " + reason, detail);
+      }
+    }
+
+    function isSurfaceNeedingAttention(s) {
+      if (!isPlainObject(s)) return false;
+      if (isSurfaceWaiting(s)) return true;
+      if (typeof s.attention_count === "number" && Number.isFinite(s.attention_count) && s.attention_count > 0) {
+        return true;
+      }
+      if (typeof s.attention_reason === "string" && s.attention_reason.trim().length > 0) {
+        return true;
+      }
+      return false;
+    }
+
+    function extractCrossSurfaceAttention(s, prevState) {
+      const surfaceId = typeof s.id === "string" && s.id ? s.id : (typeof s.name === "string" ? s.name : "");
+      if (!surfaceId) return null;
+      const doingStr = typeof s.doing === "string" ? s.doing : "";
+      if (isSurfaceNeedingAttention(s)) {
+        const reason = typeof s.attention_reason === "string" && s.attention_reason.trim()
+          ? s.attention_reason.trim()
+          : (s.state === "approval" ? "needs approval" : (s.state === "replied" ? "replied" : "needs attention"));
+        const key = typeof s.attention_key === "string" && s.attention_key.trim()
+          ? s.attention_key.trim()
+          : (surfaceId + ":" + s.state + ":" + doingStr);
+        return { key, reason };
+      }
+      if (prevState === "working" && s.state === "idle") {
+        return {
+          key: surfaceId + ":working->idle:" + doingStr,
+          reason: "finished working",
+        };
+      }
+      return null;
+    }
+
+    function processCrossSurfaceAttention(surfaces) {
+      if (!Array.isArray(surfaces)) return;
+      const activeIds = new Set();
+      for (const s of surfaces) {
+        if (!isPlainObject(s) || s.current) continue;
+        const surfaceId = typeof s.id === "string" && s.id ? s.id : (typeof s.name === "string" ? s.name : "");
+        if (!surfaceId) continue;
+        activeIds.add(surfaceId);
+        const surfaceName = typeof s.name === "string" && s.name ? s.name : surfaceId;
+        const url = typeof s.url === "string" && s.url ? s.url : null;
+        const prevState = prevOtherSurfaceStates.get(surfaceId);
+
+        if (s.state === "working") {
+          const seenSet = seenCrossSurfaceAttentionKeys.get(surfaceId);
+          if (seenSet) {
+            for (const k of Array.from(seenSet)) {
+              if (k.includes(":working->idle:")) {
+                seenSet.delete(k);
+              }
+            }
+          }
+        }
+
+        const attn = extractCrossSurfaceAttention(s, prevState);
+        prevOtherSurfaceStates.set(surfaceId, s.state);
+
+        if (!attn) {
+          if (activeAttentionToast && activeAttentionToast.surfaceId === surfaceId) {
+            dismissAttentionToast();
+          }
+          continue;
+        }
+
+        let seenSet = seenCrossSurfaceAttentionKeys.get(surfaceId);
+        if (!seenSet) {
+          seenSet = new Set();
+          seenCrossSurfaceAttentionKeys.set(surfaceId, seenSet);
+        }
+        if (seenSet.has(attn.key)) {
+          continue;
+        }
+        seenSet.add(attn.key);
+
+        if (!isUserLookingAtCurrentSurface()) {
+          fireDesktopNotification(
+            surfaceName + " \u2014 blyte",
+            surfaceName + " " + attn.reason,
+            "blyte-surface:" + attn.key,
+            () => {
+              if (typeof window !== "undefined" && typeof window.focus === "function") {
+                window.focus();
+              }
+              if (url) {
+                navigateToSurface(url);
+              }
+            }
+          );
+        }
+      }
+
+      for (const knownId of Array.from(prevOtherSurfaceStates.keys())) {
+        if (!activeIds.has(knownId)) {
+          prevOtherSurfaceStates.delete(knownId);
+          if (activeAttentionToast && activeAttentionToast.surfaceId === knownId) {
+            dismissAttentionToast();
+          }
+        }
+      }
+    }
+
+    function bindNotificationEvents() {
+      if (typeof document === "undefined") return;
+      renderNotifToggle();
+      const toggleBtn = document.getElementById("notif-toggle");
+      if (toggleBtn && typeof toggleBtn.addEventListener === "function") {
+        toggleBtn.addEventListener("click", () => {
+          toggleDesktopNotifications();
+        });
+      }
+      const openBtn = document.getElementById("attention-toast-open");
+      if (openBtn && typeof openBtn.addEventListener === "function") {
+        openBtn.addEventListener("click", (e) => {
+          if (e && typeof e.stopPropagation === "function") {
+            e.stopPropagation();
+          }
+          const targetUrl = activeAttentionToast && activeAttentionToast.url ? activeAttentionToast.url : null;
+          dismissAttentionToast();
+          if (targetUrl) {
+            navigateToSurface(targetUrl);
+          }
+        });
+      }
+      const dismissBtn = document.getElementById("attention-toast-dismiss");
+      if (dismissBtn && typeof dismissBtn.addEventListener === "function") {
+        dismissBtn.addEventListener("click", (e) => {
+          if (e && typeof e.stopPropagation === "function") {
+            e.stopPropagation();
+          }
+          dismissAttentionToast();
+        });
+      }
+      if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+        window.addEventListener("focus", handleWindowFocus);
+      }
     }

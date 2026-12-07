@@ -271,12 +271,12 @@ fn verified_run_adds_notice_once_writes_marker_and_queues_nothing() {
 }
 
 #[test]
-fn gate_failed_run_adds_notice_and_queues_one_message_with_last_20_failure_lines() {
+fn gate_failed_run_adds_notice_and_queues_one_message_with_last_60_failure_lines() {
     let (repo, base) = init_wt_dir();
     let root = repo.path();
     let now = now_secs();
 
-    let failure_lines: Vec<String> = (1..=25).map(|i| format!("failure line {i}")).collect();
+    let failure_lines: Vec<String> = (1..=65).map(|i| format!("failure line {i}")).collect();
     write_start_file(root, "F1", Some("req-fail"), &base, now, false);
     write_summary(
         root,
@@ -318,7 +318,7 @@ fn gate_failed_run_adds_notice_and_queues_one_message_with_last_20_failure_lines
     assert!(msg.starts_with("Run F1 did not pass: gate_failed.\n"));
     assert!(!msg.contains("failure line 5\n"));
     assert!(msg.contains("failure line 6\n"));
-    assert!(msg.contains("failure line 25\n"));
+    assert!(msg.contains("failure line 65\n"));
     assert!(msg.ends_with("Read blyte review F1 and tell the user, or dispatch it again."));
 
     let marker_path = root.join(".wt/F1.reported.json");
@@ -369,12 +369,12 @@ fn ignores_runs_without_request_and_unfinished_runs() {
 }
 
 #[test]
-fn truncates_5000_char_final_message_at_4000_char_boundary() {
+fn truncates_9000_char_final_message_at_8000_char_boundary() {
     let (repo, base) = init_wt_dir();
     let root = repo.path();
     let now = now_secs();
 
-    let long_message: String = std::iter::repeat_n('é', 5000).collect();
+    let long_message: String = std::iter::repeat_n('é', 9000).collect();
     write_start_file(root, "LONG1", Some("req-long"), &base, now, false);
     write_summary(
         root,
@@ -403,7 +403,7 @@ fn truncates_5000_char_final_message_at_4000_char_boundary() {
     let lines: Vec<&str> = note.lines().collect();
     assert_eq!(lines.len(), 3);
     assert_eq!(lines[0], "Run LONG1: verified, 10 turns, USD 1.25, 5.0 min");
-    assert_eq!(lines[1].chars().count(), 4000);
+    assert_eq!(lines[1].chars().count(), 8000);
     assert_eq!(lines[2], "… (the rest: blyte review LONG1)");
 }
 

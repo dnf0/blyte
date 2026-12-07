@@ -919,10 +919,7 @@ impl Provider for OpenAi {
                     .map_err(|e| crate::body_read_error(e, req.timeout, started))?;
                 Self::parse(&v)
             }
-            Err(ureq::Error::Status(status, r)) => Err(ProviderError::Api {
-                status,
-                body: r.into_string().unwrap_or_default(),
-            }),
+            Err(ureq::Error::Status(status, r)) => Err(crate::api_error_from_response(status, r)),
             Err(e) => Err(crate::with_request_timeout_message(
                 ProviderError::Transport(e.to_string()),
                 req.timeout,
@@ -981,10 +978,11 @@ impl Provider for OpenAi {
                 }
             }
             Err(ureq::Error::Status(status, r)) => {
+                let retry_after = crate::extract_retry_after(&r);
                 let body = r
                     .into_string()
                     .map_err(|e| error_body_read_error(status, e, req.timeout, started))?;
-                Err(ProviderError::Api { status, body })
+                Err(crate::api_error_with_retry_after(status, body, retry_after))
             }
             Err(e) => Err(crate::with_request_timeout_message(
                 ProviderError::Transport(e.to_string()),
@@ -1025,10 +1023,7 @@ impl Provider for OpenAi {
                     .map_err(|e| ProviderError::Parse(e.to_string()))?;
                 self.parse_models_list(&v)
             }
-            Err(ureq::Error::Status(status, r)) => Err(ProviderError::Api {
-                status,
-                body: r.into_string().unwrap_or_default(),
-            }),
+            Err(ureq::Error::Status(status, r)) => Err(crate::api_error_from_response(status, r)),
             Err(e) => Err(ProviderError::Transport(e.to_string())),
         }
     }

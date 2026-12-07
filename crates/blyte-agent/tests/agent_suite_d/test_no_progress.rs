@@ -28,7 +28,7 @@ impl Shell for NoopShell {
 }
 
 const NUDGE_PREFIX: &str =
-    "[blyte] You have spent 20 turns without changing any file or running the gate.";
+    "[blyte] You have spent 40 turns without changing any file or running the gate.";
 const NUDGE_MARKER: &str =
     "turns without changing any file or running the gate. Stop exploring and decide now: make the change the task asks for, or, if the task needs no code change or the problem cannot be reproduced, stop calling tools and explain why in your reply.";
 const LAST_CALL_TEXT: &str = "[blyte] Still no change after the last reminder. Reply now with your conclusion and why, and do not call any tools: the run stops if this reply calls a tool without changing anything.";
@@ -93,7 +93,8 @@ fn count_user_messages_with(messages: &[Message], needle: &str) -> usize {
 }
 
 #[test]
-fn fix_run_without_progress_nudges_at_21_last_calls_at_31_and_stops_at_32() {
+fn fix_run_without_progress_nudges_at_41_last_calls_at_56_and_stops_at_57() {
+    assert_eq!(Budget::default().max_gate_attempts, 10);
     let dir = tempfile::tempdir().unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let provider = AlwaysBash {
@@ -127,22 +128,22 @@ fn fix_run_without_progress_nudges_at_21_last_calls_at_31_and_stops_at_32() {
     let reqs = requests.lock().unwrap();
     assert_eq!(
         reqs.len(),
-        31,
-        "stop must happen at top of turn 32 before the model call"
+        56,
+        "stop must happen at top of turn 57 before the model call"
     );
 
     let first_nudge = reqs
         .iter()
         .position(|msgs| count_user_messages_with(msgs, NUDGE_PREFIX) > 0)
         .expect("nudge must appear");
-    assert_eq!(first_nudge, 20, "nudge must first appear on turn 21");
+    assert_eq!(first_nudge, 40, "nudge must first appear on turn 41");
     assert_eq!(
-        count_user_messages_with(&reqs[20], NUDGE_PREFIX),
+        count_user_messages_with(&reqs[40], NUDGE_PREFIX),
         1,
-        "nudge must appear exactly once in turn 21 request"
+        "nudge must appear exactly once in turn 41 request"
     );
     assert_eq!(
-        count_user_messages_with(&reqs[20], NUDGE_MARKER),
+        count_user_messages_with(&reqs[40], NUDGE_MARKER),
         1,
         "full nudge wording must match"
     );
@@ -152,18 +153,18 @@ fn fix_run_without_progress_nudges_at_21_last_calls_at_31_and_stops_at_32() {
         .position(|msgs| count_user_messages_with(msgs, LAST_CALL_TEXT) > 0)
         .expect("last call must appear");
     assert_eq!(
-        first_last_call, 30,
-        "last call must first appear on turn 31"
+        first_last_call, 55,
+        "last call must first appear on turn 56"
     );
     assert_eq!(
-        count_user_messages_with(&reqs[30], LAST_CALL_TEXT),
+        count_user_messages_with(&reqs[55], LAST_CALL_TEXT),
         1,
-        "last call must appear exactly once in turn 31 request"
+        "last call must appear exactly once in turn 56 request"
     );
     assert_eq!(
-        count_user_messages_with(&reqs[30], NUDGE_PREFIX),
+        count_user_messages_with(&reqs[55], NUDGE_PREFIX),
         1,
-        "nudge must still appear only once on turn 31"
+        "nudge must still appear only once on turn 56"
     );
 }
 
@@ -330,7 +331,7 @@ fn research_run_never_receives_no_progress_nudge_or_stops() {
         shell: &NoopShell,
         root: dir.path().to_path_buf(),
         budget: Budget {
-            max_turns: 40,
+            max_turns: 60,
             max_gate_attempts: 1,
             max_duration: None,
         },
@@ -348,7 +349,7 @@ fn research_run_never_receives_no_progress_nudge_or_stops() {
     assert!(!report.stalled);
 
     let reqs = requests.lock().unwrap();
-    assert_eq!(reqs.len(), 40);
+    assert_eq!(reqs.len(), 60);
     for msgs in reqs.iter() {
         assert_eq!(count_user_messages_with(msgs, NUDGE_MARKER), 0);
         assert_eq!(count_user_messages_with(msgs, LAST_CALL_TEXT), 0);
@@ -414,9 +415,9 @@ fn time_fraction_triggers_nudge_early_and_last_call_before_end() {
         "last call (turn {first_last_call_turn}) must appear after nudge (turn {first_nudge_turn})"
     );
     assert!(
-        first_last_call_turn < first_nudge_turn + 10,
+        first_last_call_turn < first_nudge_turn + 15,
         "expected time-triggered last call before turn {}, got turn {first_last_call_turn}",
-        first_nudge_turn + 10
+        first_nudge_turn + 15
     );
     assert_eq!(
         count_user_messages_with(reqs.last().unwrap(), NUDGE_MARKER),

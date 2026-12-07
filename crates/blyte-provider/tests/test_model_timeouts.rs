@@ -9,10 +9,13 @@ use blyte_provider::{ProviderError, StreamTiming};
 #[test]
 fn default_timeouts() {
     let (whole, read) = blyte_provider::model_timeouts_from(None);
-    assert_eq!(whole, Duration::from_secs(180));
-    assert_eq!(read, Duration::from_secs(150));
+    assert_eq!(whole, Duration::from_secs(600));
+    assert_eq!(read, Duration::from_secs(570));
 
-    // At least 30s read timeout
+    let (whole0, read0) = blyte_provider::model_timeouts_from(Some("0"));
+    assert_eq!(whole0, Duration::from_secs(600));
+    assert_eq!(read0, Duration::from_secs(570));
+
     let (whole40, read40) = blyte_provider::model_timeouts_from(Some("40"));
     assert_eq!(whole40, Duration::from_secs(40));
     assert_eq!(read40, Duration::from_secs(30));
@@ -43,17 +46,22 @@ fn streaming_timeout_helpers_defaults_and_parsing() {
         1800
     );
     assert_eq!(blyte_provider::model_stream_cap_secs_from(Some("600")), 600);
+    assert_eq!(
+        blyte_provider::model_stream_cap_secs_from(Some(" 3600 ")),
+        3600
+    );
 }
 
 #[test]
-fn env_override_gives_60_and_30() {
+fn env_override_separates_non_streaming_and_streaming_caps() {
     unsafe {
         std::env::set_var("BLYTE_MODEL_TIMEOUT_SECS", "60");
+        std::env::remove_var("BLYTE_MODEL_STREAM_TIMEOUT_SECS");
     }
     let (whole, read) = blyte_provider::model_timeouts();
     assert_eq!(whole, Duration::from_secs(60));
     assert_eq!(read, Duration::from_secs(30));
-    assert_eq!(blyte_provider::model_stream_cap_secs(), 60);
+    assert_eq!(blyte_provider::model_stream_cap_secs(), 1800);
     let client = blyte_provider::http_client();
     let _ = client;
     let a = blyte_provider::streaming_http_client() as *const ureq::Agent;

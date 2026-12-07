@@ -4988,7 +4988,7 @@ fn surface_waiting_title_badges_sort_dot_seen_and_validation() {
     { seq: 3, ts, kind: "idle", turns: 1, cost_usd: 0.0, seconds: 0.5 },
   ]);
   assert.strictEqual(seenCalls.length, 2);
-  assert.strictEqual(document.title, "demo: waiting on you - blyte");
+  assert.strictEqual(document.title, "● demo: waiting on you - blyte");
 
   document.visibilityState = "visible";
   handleVisibilityChange();
@@ -17345,6 +17345,523 @@ global.fetch = async (url) => {
   assert.strictEqual(getEl("welcome-tour-banner").hidden, false, "restricted localStorage must not throw");
   getEl("welcome-tour-dismiss").dispatch("click");
   assert.strictEqual(getEl("welcome-tour-banner").hidden, true);
+
+  stopAllPolling();
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn zero_nag_attention_notifications_current_and_cross_surface_and_bell_toggle() {
+    let html = load_surface_html();
+    for needle in [
+        "id=\"notif-toggle\"",
+        "data-notif=\"off\"",
+        "title=\"Desktop notifications when away: off\"",
+        "id=\"attention-toast\"",
+        "id=\"attention-toast-text\"",
+        "id=\"attention-toast-open\"",
+        "id=\"attention-toast-dismiss\"",
+    ] {
+        assert!(
+            html.contains(needle),
+            "surface HTML must contain {needle} for attention notifications"
+        );
+    }
+
+    let harness = r##"
+const assert = require("node:assert");
+
+function makeEl(id, tag = "DIV") {
+  const listeners = {};
+  const classes = new Set();
+  const attrs = {};
+  const el = {
+    id,
+    tagName: tag,
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    title: "",
+    hidden:
+      id === "attention-toast" ||
+      id === "attention-toast-open" ||
+      id === "status-toast" ||
+      id === "surface-switcher-dot" ||
+      id === "surface-waiting-alert" ||
+      id === "surface-switcher-list" ||
+      id === "palette-backdrop" ||
+      id === "command-palette" ||
+      id === "welcome-tour-banner" ||
+      id === "tour-popover" ||
+      id === "context-popover" ||
+      id === "integrations-backdrop" ||
+      id === "run-log-drawer" ||
+      id === "report-reader" ||
+      id === "map-detail" ||
+      id === "provider-health-banner",
+    disabled: false,
+    dataset: {},
+    style: {},
+    children: [],
+    scrollHeight: 0,
+    scrollTop: 0,
+    clientHeight: 100,
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      toggle(c, on) {
+        if (on === undefined) {
+          if (classes.has(c)) classes.delete(c);
+          else classes.add(c);
+        } else if (on) classes.add(c);
+        else classes.delete(c);
+      },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute(k, v) {
+      attrs[k] = String(v);
+      if (k === "title") el.title = String(v);
+    },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : ""; },
+    removeAttribute(k) { delete attrs[k]; },
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    dispatch(type, evt) {
+      const e = Object.assign({
+        target: el,
+        defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() {},
+      }, evt || {});
+      for (const fn of listeners[type] || []) fn(e);
+      return e;
+    },
+    querySelector(sel) {
+      if (sel === ".surface-switcher-label") {
+        if (!el._labelEl) el._labelEl = makeEl(id + "::label", "SPAN");
+        return el._labelEl;
+      }
+      if (sel === ".metric-val") {
+        if (!el._metricEl) el._metricEl = makeEl(id + "::metric", "SPAN");
+        return el._metricEl;
+      }
+      return null;
+    },
+    querySelectorAll() { return []; },
+    appendChild(child) { el.children.push(child); return child; },
+    insertBefore(child) { el.children.push(child); return child; },
+    closest() { return null; },
+    contains() { return false; },
+    focus() {},
+    scrollIntoView() {},
+    getBoundingClientRect() { return { left: 10, top: 10, width: 100, height: 32, right: 110, bottom: 42 }; },
+  };
+  return el;
+}
+
+const elements = {};
+function getEl(id, tag) {
+  if (!elements[id]) {
+    elements[id] = makeEl(id, tag || "DIV");
+  }
+  return elements[id];
+}
+
+const docListeners = {};
+const winListeners = {};
+let docFocused = true;
+let windowFocusCalls = 0;
+const navUrls = [];
+
+global.document = {
+  title: "alpha - blyte",
+  visibilityState: "visible",
+  hasFocus() { return docFocused; },
+  body: makeEl("body", "BODY"),
+  activeElement: null,
+  documentElement: { style: { setProperty() {} } },
+  getElementById(id) { return getEl(id); },
+  createElement(tag) {
+    if (tag === "template") {
+      return {
+        _inner: "",
+        set innerHTML(v) { this._inner = v; },
+        get content() {
+          return {
+            firstElementChild: {
+              html: this._inner,
+              hasAttribute() { return false; },
+              getAttribute() { return null; },
+              querySelector() { return null; },
+              querySelectorAll() { return []; },
+            },
+          };
+        },
+      };
+    }
+    return makeEl("", tag.toUpperCase());
+  },
+  querySelector(sel) {
+    if (typeof sel === "string" && sel.startsWith("#")) return getEl(sel.slice(1));
+    return null;
+  },
+  querySelectorAll() { return []; },
+  addEventListener(type, fn) { (docListeners[type] = docListeners[type] || []).push(fn); },
+  dispatch(type, evt) {
+    const e = Object.assign({ defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } }, evt || {});
+    for (const fn of docListeners[type] || []) fn(e);
+    return e;
+  },
+};
+
+global.window = {
+  innerWidth: 1280,
+  innerHeight: 800,
+  location: {
+    search: "",
+    hash: "",
+    pathname: "/",
+    origin: "http://127.0.0.1:4100",
+    _href: "http://127.0.0.1:4100/",
+    get href() { return this._href; },
+    set href(v) { this._href = v; navUrls.push(v); },
+    assign(v) { navUrls.push(v); },
+    reload() {},
+  },
+  history: { replaceState() {} },
+  focus() { windowFocusCalls += 1; },
+  addEventListener(type, fn) { (winListeners[type] = winListeners[type] || []).push(fn); },
+  dispatch(type, evt) {
+    for (const fn of winListeners[type] || []) fn(evt || {});
+  },
+  removeEventListener() {},
+  requestAnimationFrame(fn) { fn(); return 1; },
+  cancelAnimationFrame() {},
+  setTimeout,
+  clearTimeout,
+  matchMedia() { return { matches: false, addEventListener() {} }; },
+};
+global.navigator = { platform: "MacIntel", userAgent: "Mac" };
+global.CSS = { escape(s) { return String(s); } };
+global.ResizeObserver = class { observe() {} disconnect() {} };
+
+const storage = new Map();
+let throwStorage = false;
+global.localStorage = {
+  getItem(k) {
+    if (throwStorage) throw new Error("SecurityError");
+    return storage.has(k) ? storage.get(k) : null;
+  },
+  setItem(k, v) {
+    if (throwStorage) throw new Error("SecurityError");
+    storage.set(k, String(v));
+  },
+  removeItem(k) {
+    if (throwStorage) throw new Error("SecurityError");
+    storage.delete(k);
+  },
+};
+
+const firedNotifications = [];
+let permissionRequestCount = 0;
+let mockPermission = "default";
+let nextRequestedPermission = "granted";
+
+class FakeNotification {
+  constructor(title, opts) {
+    this.title = title;
+    this.body = opts && opts.body ? opts.body : "";
+    this.tag = opts && opts.tag ? opts.tag : "";
+    this.onclick = null;
+    this.closed = false;
+    firedNotifications.push(this);
+  }
+  close() {
+    this.closed = true;
+  }
+  static get permission() {
+    return mockPermission;
+  }
+  static async requestPermission() {
+    permissionRequestCount += 1;
+    mockPermission = nextRequestedPermission;
+    return mockPermission;
+  }
+}
+
+global.Notification = FakeNotification;
+global.window.Notification = FakeNotification;
+
+let mockedSurfaces = [
+  {
+    id: "surf-self",
+    name: "alpha",
+    root: "/repo/alpha",
+    branch: "main",
+    doing: "idle",
+    state: "idle",
+    current: true,
+    url: "http://127.0.0.1:4100/#token=t1",
+    error: null,
+    attention_count: 0,
+    attention_reason: null,
+    attention_key: null,
+  },
+];
+
+let mockedRuns = { generated_at: 1, repo: "alpha", running: [], runs: [], skipped: [] };
+let mockedRequests = [];
+
+global.fetch = async (url) => {
+  const s = String(url);
+  if (s === "/api/surfaces") {
+    return { ok: true, status: 200, async json() { return { surfaces: mockedSurfaces, stopped: [], folders: [] }; } };
+  }
+  if (s === "/api/runs") {
+    return { ok: true, status: 200, async json() { return mockedRuns; } };
+  }
+  if (s === "/api/requests") {
+    return { ok: true, status: 200, async json() { return mockedRequests; } };
+  }
+  if (s === "/api/session/seen") {
+    return { ok: true, status: 204 };
+  }
+  return { ok: true, status: 200, async json() { return {}; } };
+};
+
+(async () => {
+  surfaceToken = "tok-notif-1";
+  pollingStopped = false;
+  sessionState = {
+    session_id: "sess-notif",
+    surface_name: "alpha",
+    repo: "alpha",
+    repository: true,
+    started_at: 1700000000,
+    model: "claude",
+    effort: null,
+    effort_supported: false,
+    busy: false,
+    queued: 0,
+    last_seq: 0,
+    state: "idle",
+  };
+  applySessionState(sessionState, true);
+
+  bindEvents();
+
+  assert.strictEqual(permissionRequestCount, 0, "Notification.requestPermission must NEVER be called automatically on load");
+  assert.strictEqual(getEl("notif-toggle").getAttribute("data-notif"), "off");
+  assert.strictEqual(getEl("notif-toggle").getAttribute("title"), "Desktop notifications when away: off");
+
+  const paletteEnable = buildCommandPaletteItems().find(i => i.id === "action-toggle-desktop-notifications");
+  assert.ok(paletteEnable, "Cmd+K palette must expose desktop notifications toggle");
+  assert.strictEqual(paletteEnable.title, "Enable desktop notifications");
+
+  getEl("notif-toggle").dispatch("click");
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(permissionRequestCount, 1, "explicit click on #notif-toggle must request permission");
+  assert.strictEqual(storage.get("blyte.desktopNotifications"), "1", "enabled preference must persist in localStorage");
+  assert.strictEqual(getEl("notif-toggle").getAttribute("data-notif"), "on");
+  assert.strictEqual(getEl("notif-toggle").getAttribute("aria-pressed"), "true");
+  assert.strictEqual(getEl("notif-toggle").getAttribute("title"), "Desktop notifications when away: on");
+
+  const paletteMute = buildCommandPaletteItems().find(i => i.id === "action-toggle-desktop-notifications");
+  assert.strictEqual(paletteMute.title, "Mute desktop notifications");
+
+  await fetchRuns();
+  await fetchRequests();
+
+  global.document.visibilityState = "visible";
+  docFocused = true;
+  sessionBusy = true;
+  const ts = 1700000200;
+  applyLogEntries([
+    { seq: 10, ts, kind: "approval_requested", id: "appr-visible", command: "rm -rf /tmp/x", reason: "cleanup" },
+    { seq: 11, ts, kind: "approval_answered", id: "appr-visible", command: "rm -rf /tmp/x", answer: "yes" },
+    { seq: 12, ts, kind: "idle", turns: 1, cost_usd: 0.01, seconds: 1.0 },
+  ]);
+  assert.strictEqual(firedNotifications.length, 0, "ZERO desktop notification when tab is visible and focused");
+  assert.strictEqual(getEl("attention-toast").hidden, true, "ZERO toast for current surface when visible and focused");
+  assert.strictEqual(document.title, "alpha - blyte", "ZERO title badge when visible and focused");
+
+  docFocused = false;
+  sessionBusy = true;
+  applyLogEntries([
+    { seq: 20, ts, kind: "approval_requested", id: "appr-away-1", command: "git push origin main", reason: "publish" },
+  ]);
+  assert.strictEqual(firedNotifications.length, 1, "approval while unfocused must fire 1 desktop notification");
+  assert.ok(firedNotifications[0].title.includes("alpha"), firedNotifications[0].title);
+  assert.ok(firedNotifications[0].body.includes("git push origin main"), firedNotifications[0].body);
+  assert.strictEqual(document.title, "● alpha: waiting on you - blyte", "1st away attention must prepend ● to document.title");
+
+  notifyCurrentSurfaceAttention("approval:appr-away-1", "alpha needs approval", "git push origin main");
+  assert.strictEqual(firedNotifications.length, 1, "duplicate event key must never re-notify");
+  assert.strictEqual(document.title, "● alpha: waiting on you - blyte");
+
+  applyLogEntries([
+    { seq: 21, ts, kind: "approval_answered", id: "appr-away-1", command: "git push origin main", answer: "yes" },
+    { seq: 22, ts, kind: "idle", turns: 1, cost_usd: 0.02, seconds: 1.5 },
+  ]);
+  assert.strictEqual(firedNotifications.length, 2, "busy->idle while unfocused must fire once");
+  assert.strictEqual(document.title, "(2) alpha - blyte", "2nd away attention must prepend (2) to document.title");
+
+  applyLogEntries([
+    { seq: 22, ts, kind: "idle", turns: 1, cost_usd: 0.02, seconds: 1.5 },
+  ]);
+  assert.strictEqual(firedNotifications.length, 2, "replayed/duplicate seq must never re-notify");
+
+  mockedRuns = {
+    generated_at: 2,
+    repo: "alpha",
+    running: [],
+    runs: [{
+      key: "run-failed-1",
+      id: "R1",
+      repo: "alpha",
+      title: "Fix flaky test",
+      task: "Fix test",
+      outcome: "failed",
+      research: false,
+      checks_recorded: true,
+      combined: false,
+      started_at: 1,
+      finished_at: 2,
+      turns: 2,
+      plan_file: null,
+      plan_task: null,
+      final_message: "gate failed",
+      group: "cli",
+      verdict: null,
+      verdict_notes: null,
+      report: null,
+      cost_usd: 0.01,
+      verdict_ts: null,
+      card: "exception",
+      flags: ["check_failed"],
+      changed_files: ["src/lib.rs"],
+      commits: [],
+      hold: null,
+    }],
+    skipped: [],
+  };
+  await fetchRuns();
+  assert.strictEqual(firedNotifications.length, 3, "new failed review run while unfocused must notify once");
+  assert.strictEqual(document.title, "(3) alpha - blyte");
+  await fetchRuns();
+  assert.strictEqual(firedNotifications.length, 3, "subsequent identical /api/runs poll must not duplicate notification");
+
+  firedNotifications[0].onclick();
+  assert.strictEqual(windowFocusCalls, 1, "clicking current-surface OS notification must call window.focus()");
+  assert.strictEqual(firedNotifications[0].closed, true);
+
+  docFocused = false;
+  notifyCurrentSurfaceAttention("error:99", "alpha error", "boom");
+  assert.strictEqual(document.title, "● alpha - blyte");
+
+  docFocused = true;
+  global.window.dispatch("focus");
+  assert.strictEqual(document.title, "alpha - blyte", "focus event must immediately restore clean title");
+
+  mockedSurfaces = [
+    {
+      id: "surf-self",
+      name: "alpha",
+      root: "/repo/alpha",
+      branch: "main",
+      doing: "idle",
+      state: "idle",
+      current: true,
+      url: "http://127.0.0.1:4100/#token=t1",
+      error: null,
+      attention_count: 0,
+      attention_reason: null,
+      attention_key: null,
+    },
+    {
+      id: "surf-other",
+      name: "worker-service",
+      root: "/repo/worker",
+      branch: "fix/retry",
+      doing: "cargo publish --dry-run",
+      state: "approval",
+      current: false,
+      url: "http://127.0.0.1:4200/#token=t2",
+      error: null,
+    },
+  ];
+  const beforeCrossCount = firedNotifications.length;
+  await refreshSurfacesInBackground({ force: true });
+  assert.strictEqual(getEl("surface-switcher-dot").hidden, false, "switcher amber dot must show when other surface needs attention");
+  assert.strictEqual(getEl("surface-switcher-dot").getAttribute("data-attention-count"), "1");
+  assert.strictEqual(getEl("attention-toast").hidden, true, "no in-app pop-up toast while viewing blyte");
+  assert.strictEqual(firedNotifications.length, beforeCrossCount, "ZERO OS notification while user is actively looking at a blyte surface");
+
+  const listContainer = makeEl("test-list", "DIV");
+  renderSurfaceList(listContainer, mockedSurfaces, [], []);
+  function hasClassInTree(node, cls) {
+    if (node.className && String(node.className).includes(cls)) return true;
+    for (const c of node.children || []) {
+      if (hasClassInTree(c, cls)) return true;
+    }
+    return false;
+  }
+  assert.strictEqual(hasClassInTree(listContainer, "surface-switcher-attention-dot"), true, "switcher dropdown row must render amber attention dot");
+
+  mockedSurfaces[1] = Object.assign({}, mockedSurfaces[1], {
+    state: "working",
+    doing: "running tests",
+    attention_count: 0,
+    attention_reason: null,
+    attention_key: null,
+  });
+  await refreshSurfacesInBackground({ force: true });
+  assert.strictEqual(getEl("surface-switcher-dot").hidden, true);
+  assert.strictEqual(getEl("attention-toast").hidden, true);
+
+  global.document.visibilityState = "hidden";
+  docFocused = false;
+  const beforeAwayCrossCount = firedNotifications.length;
+  mockedSurfaces[1] = Object.assign({}, mockedSurfaces[1], {
+    state: "idle",
+    doing: "idle",
+    attention_count: 0,
+    attention_reason: null,
+    attention_key: null,
+  });
+  await refreshSurfacesInBackground({ force: true });
+  assert.strictEqual(getEl("attention-toast").hidden, true, "no in-app pop-up toast even when away");
+  assert.strictEqual(firedNotifications.length, beforeAwayCrossCount + 1, "away-from-blyte OS notification must fire once when other surface finishes");
+
+  await refreshSurfacesInBackground({ force: true });
+  assert.strictEqual(firedNotifications.length, beforeAwayCrossCount + 1, "subsequent identical poll must NOT re-fire OS notification");
+
+  const crossNotif = firedNotifications[firedNotifications.length - 1];
+  crossNotif.onclick();
+  assert.strictEqual(navUrls[navUrls.length - 1], "http://127.0.0.1:4200/#token=t2", "clicking cross-surface OS notification must jump to that surface URL");
+  global.document.visibilityState = "visible";
+  docFocused = true;
+
+  getEl("notif-toggle").dispatch("click");
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(storage.get("blyte.desktopNotifications"), "0", "second click must mute in one click");
+  assert.strictEqual(getEl("notif-toggle").getAttribute("data-notif"), "off");
+  assert.strictEqual(getEl("notif-toggle").getAttribute("title"), "Desktop notifications when away: off");
+
+  delete global.Notification;
+  delete global.window.Notification;
+  renderNotifToggle();
+  assert.strictEqual(getEl("notif-toggle").getAttribute("data-notif"), "unsupported");
+  const toggleRes = await toggleDesktopNotifications();
+  assert.strictEqual(toggleRes, false, "missing Notification API must degrade cleanly");
+
+  throwStorage = true;
+  renderNotifToggle();
+  await toggleDesktopNotifications();
 
   stopAllPolling();
 })().catch(err => {

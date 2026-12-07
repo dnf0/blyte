@@ -178,9 +178,9 @@ fn empty_and_legacy_files_are_skipped_and_oversized_rules_are_truncated() {
         let _guard = XdgGuard::set(xdg.path());
         build_with_sandbox(false, Answers::Nobody, root.path(), true, 0).unwrap()
     };
-    assert!(built_long
-        .instructions
-        .contains("[cut at 12000 characters; the rest is in "));
+    assert!(built_long.instructions.contains(&format!(
+        "[cut at {MAX_RULES_CHARS} characters; the rest is in "
+    )));
 }
 
 #[test]

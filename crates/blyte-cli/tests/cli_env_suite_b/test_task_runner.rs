@@ -55,7 +55,7 @@ fn test_task_config_defaults() {
     assert_eq!(config.model, None);
     assert_eq!(config.container, None);
     assert_eq!(config.max_turns, 25);
-    assert_eq!(config.max_gates, 5);
+    assert_eq!(config.max_gates, 10);
     assert!(config.rollback);
     assert_eq!(config.sandbox, "on");
     assert_eq!(

@@ -614,7 +614,17 @@
       width: 7px;
       height: 7px;
       border-radius: 50%;
-      background: var(--brand-rust);
+      background: var(--status-amber);
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--status-amber) 24%, transparent);
+      flex-shrink: 0;
+    }
+
+    .surface-switcher-attention-dot {
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--status-amber);
       flex-shrink: 0;
     }
 
@@ -5365,6 +5375,125 @@
 
     .status-toast[hidden] {
       display: none;
+    }
+
+    .attention-toast {
+      position: fixed;
+      right: 16px;
+      bottom: 56px;
+      z-index: 315;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      max-width: min(420px, calc(100vw - 32px));
+      padding: 8px 10px 8px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--status-amber);
+      background: var(--color-card);
+      color: var(--color-strong);
+      font-size: 12.5px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+    }
+
+    .attention-toast[hidden] {
+      display: none;
+    }
+
+    .attention-toast-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--status-amber);
+      flex-shrink: 0;
+    }
+
+    .attention-toast-text {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: 500;
+    }
+
+    .attention-toast-open {
+      padding: 2px 8px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--status-amber);
+      border: 1px solid color-mix(in srgb, var(--status-amber) 45%, transparent);
+      border-radius: 5px;
+      flex-shrink: 0;
+    }
+
+    .attention-toast-open:hover {
+      background: color-mix(in srgb, var(--status-amber) 14%, transparent);
+    }
+
+    .attention-toast-open[hidden] {
+      display: none;
+    }
+
+    .attention-toast-dismiss {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 22px;
+      height: 22px;
+      padding: 0;
+      border: 0;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--color-muted);
+      font-size: 15px;
+      line-height: 1;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .attention-toast-dismiss:hover {
+      color: var(--color-strong);
+      background: var(--lane);
+    }
+
+    .notif-toggle {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      color: var(--color-muted);
+      background: transparent;
+      border: 1px solid var(--color-line);
+      border-radius: 6px;
+      cursor: pointer;
+      transition: color 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+    }
+
+    .notif-toggle:hover {
+      color: var(--color-strong);
+      border-color: var(--color-line-dark);
+      background: var(--color-card);
+    }
+
+    .notif-toggle:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 2px;
+    }
+
+    .notif-toggle[data-notif="on"] {
+      color: var(--status-amber);
+      border-color: color-mix(in srgb, var(--status-amber) 55%, var(--color-line));
+      background: color-mix(in srgb, var(--status-amber) 10%, transparent);
+    }
+
+    .notif-toggle[data-notif="on"] .notif-bell-slash {
+      display: none;
+    }
+
+    .notif-toggle[data-notif="denied"],
+    .notif-toggle[data-notif="unsupported"] {
+      opacity: 0.6;
     }
 
     .palette-backdrop {

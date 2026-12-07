@@ -5,10 +5,10 @@ use blyte_provider::{Message, Provider, ProviderError, Request, Usage};
 use crate::research_check::{Claim, Evidence};
 
 /// Maximum number of claims checked per report; any beyond this are counted as `unchecked`.
-pub const MAX_CLAIMS: usize = 64;
+pub const MAX_CLAIMS: usize = 128;
 
 /// Number of claims sent per checker model call.
-pub const BATCH_SIZE: usize = 8;
+pub const BATCH_SIZE: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VerdictItem {
@@ -331,10 +331,10 @@ mod tests {
     }
 
     #[test]
-    fn seventeen_claims_batched_into_8_8_1() {
+    fn thirty_three_claims_batched_into_16_16_1() {
         let provider = ScriptedProvider::new(Vec::new());
         let redactor = crate::redact::Redactor::from_pairs(vec![]);
-        let claims = make_claims(17);
+        let claims = make_claims(33);
         let res = check_claims_with_clock(
             &provider,
             &redactor,
@@ -342,18 +342,18 @@ mod tests {
             None,
             &std::time::Instant::now,
         );
-        assert_eq!(res.checked, 17);
+        assert_eq!(res.checked, 33);
         assert_eq!(res.unchecked, 0);
         assert_eq!(res.calls, 3);
         assert_eq!(res.parse_errors, 0);
-        assert_eq!(*provider.batch_sizes.lock().unwrap(), vec![8, 8, 1]);
+        assert_eq!(*provider.batch_sizes.lock().unwrap(), vec![16, 16, 1]);
     }
 
     #[test]
-    fn seventy_claims_caps_at_64_checked_and_6_unchecked() {
+    fn over_cap_claims_caps_at_128_checked_and_6_unchecked() {
         let provider = ScriptedProvider::new(Vec::new());
         let redactor = crate::redact::Redactor::from_pairs(vec![]);
-        let claims = make_claims(70);
+        let claims = make_claims(134);
         let res = check_claims_with_clock(
             &provider,
             &redactor,
@@ -361,7 +361,7 @@ mod tests {
             None,
             &std::time::Instant::now,
         );
-        assert_eq!(res.checked, 64);
+        assert_eq!(res.checked, 128);
         assert_eq!(res.unchecked, 6);
         assert_eq!(res.calls, 8);
         assert_eq!(res.parse_errors, 0);
@@ -531,12 +531,12 @@ mod tests {
             timeouts: Mutex::new(Vec::new()),
         };
         let redactor = crate::redact::Redactor::from_pairs(vec![]);
-        let claims = make_claims(17);
+        let claims = make_claims(33);
         let deadline = Some(Instant::now() + Duration::from_millis(200));
         let res = check_claims_with_clock(&provider, &redactor, &claims, deadline, &Instant::now);
         assert_eq!(res.calls, 1);
-        assert_eq!(res.checked, 8);
-        assert_eq!(res.unchecked, 9);
+        assert_eq!(res.checked, 16);
+        assert_eq!(res.unchecked, 17);
         assert_eq!(
             res.skipped.as_deref(),
             Some("out of time after 1 of 3 batches")

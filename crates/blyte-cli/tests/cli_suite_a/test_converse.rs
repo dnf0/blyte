@@ -34,6 +34,23 @@ fn explicit_flags_win() {
 }
 
 #[test]
+fn interactive_surface_defaults_to_1000_turns_and_preserves_explicit_25() {
+    let default_matches = Cli::command().try_get_matches_from(["blyte"]).unwrap();
+    let mut default_cli = Cli::from_arg_matches(&default_matches).unwrap();
+    default_cli.converse = true;
+    apply_converse_defaults(&mut default_cli, &default_matches);
+    assert_eq!(default_cli.max_turns, 1000);
+
+    let explicit_matches = Cli::command()
+        .try_get_matches_from(["blyte", "--max-turns", "25"])
+        .unwrap();
+    let mut explicit_cli = Cli::from_arg_matches(&explicit_matches).unwrap();
+    explicit_cli.converse = true;
+    apply_converse_defaults(&mut explicit_cli, &explicit_matches);
+    assert_eq!(explicit_cli.max_turns, 25);
+}
+
+#[test]
 fn without_converse_nothing_changes() {
     let matches = Cli::command().try_get_matches_from(["blyte"]).unwrap();
     let mut cli = Cli::from_arg_matches(&matches).unwrap();

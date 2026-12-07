@@ -15,13 +15,13 @@ use blyte_agent::tools::{ToolOutcome, WebToolAccess};
 use blyte_provider::ToolSpec;
 use serde_json::{json, Value};
 
-pub const DEFAULT_TIMEOUT_SECS: u64 = 15;
+pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_MAX_REDIRECTS: usize = 5;
-pub const DEFAULT_MAX_RAW_BYTES: usize = 512 * 1024;
-pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 24 * 1024;
+pub const DEFAULT_MAX_RAW_BYTES: usize = 4 * 1024 * 1024;
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 48 * 1024;
 pub const DEFAULT_SEARCH_MAX_RESULTS: usize = 5;
 pub const MIN_SEARCH_MAX_RESULTS: usize = 1;
-pub const MAX_SEARCH_MAX_RESULTS: usize = 10;
+pub const MAX_SEARCH_MAX_RESULTS: usize = 20;
 
 const BRAVE_SEARCH_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
 const TAVILY_SEARCH_ENDPOINT: &str = "https://api.tavily.com/search";
@@ -166,7 +166,7 @@ impl WebToolAccess for SurfaceWebTools {
 pub fn web_fetch_spec() -> ToolSpec {
     ToolSpec {
         name: "web_fetch".into(),
-        description: "Fetch an HTTPS web page and return clean readable text (up to 24 KiB). Only public HTTPS hosts are allowed; private and local network addresses are blocked.".into(),
+        description: "Fetch an HTTPS web page and return clean readable text (up to 48 KiB). Only public HTTPS hosts are allowed; private and local network addresses are blocked.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -183,7 +183,7 @@ pub fn web_fetch_spec() -> ToolSpec {
 pub fn web_search_spec() -> ToolSpec {
     ToolSpec {
         name: "web_search".into(),
-        description: "Search the public web and return titles, URLs, and snippets. Supports optional max_results (1-10, default 5) and allowed_domains filtering.".into(),
+        description: "Search the public web and return titles, URLs, and snippets. Supports optional max_results (1-20, default 5) and allowed_domains filtering.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -193,7 +193,7 @@ pub fn web_search_spec() -> ToolSpec {
                 },
                 "max_results": {
                     "type": "integer",
-                    "description": "Maximum number of results to return (1-10, default 5)"
+                    "description": "Maximum number of results to return (1-20, default 5)"
                 },
                 "allowed_domains": {
                     "type": "array",

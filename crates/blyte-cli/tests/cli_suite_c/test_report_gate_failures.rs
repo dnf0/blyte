@@ -66,19 +66,19 @@ fn a_long_check_failure_keeps_its_end_in_the_summary() {
     let mut entry = String::from(first_line);
     entry.push('\n');
     let mut line_no = 1usize;
-    while entry.chars().count() + last_line.chars().count() + 40 < 4_000 {
+    while entry.chars().count() + last_line.chars().count() + 40 < 8_000 {
         entry.push_str(&format!(
             "collecting item {line_no:04} ..................\n"
         ));
         line_no += 1;
     }
-    let pad = 4_000usize.saturating_sub(entry.chars().count() + last_line.chars().count() + 1);
+    let pad = 8_000usize.saturating_sub(entry.chars().count() + last_line.chars().count() + 1);
     for _ in 0..pad {
         entry.push('x');
     }
     entry.push('\n');
     entry.push_str(last_line);
-    assert_eq!(entry.chars().count(), 4_000);
+    assert_eq!(entry.chars().count(), 8_000);
 
     let cut = cut_summary_gate_failure(&entry);
     let lines: Vec<&str> = cut.lines().collect();
@@ -102,14 +102,14 @@ fn a_long_check_failure_keeps_its_end_in_the_summary() {
         .chars()
         .count();
     assert!(
-        kept_head + kept_tail <= 1_000,
+        kept_head + kept_tail <= 4_000,
         "{} + {}",
         kept_head,
         kept_tail
     );
-    assert_eq!(omitted, 4_000 - kept_head - kept_tail);
+    assert_eq!(omitted, 8_000 - kept_head - kept_tail);
     assert!(
-        cut.chars().count() <= 1_000 + marker.chars().count() + 2,
+        cut.chars().count() <= 4_000 + marker.chars().count() + 2,
         "{}",
         cut.chars().count()
     );
@@ -120,15 +120,15 @@ fn a_short_check_failure_is_kept_whole() {
     let short = "exit 1\nFAILED tests/x.py::test_y";
     assert_eq!(cut_summary_gate_failure(short), short);
 
-    let exact_limit = "a".repeat(1_000);
+    let exact_limit = "a".repeat(4_000);
     assert_eq!(cut_summary_gate_failure(&exact_limit), exact_limit);
 }
 
 #[test]
 fn a_cut_never_splits_a_character() {
-    let entry = "é".repeat(3_000);
+    let entry = "é".repeat(6_000);
     let cut = cut_summary_gate_failure(&entry);
     assert!(cut.starts_with(&"é".repeat(200)));
     assert!(cut.contains("[... 2000 characters left out ...]"));
-    assert!(cut.ends_with(&"é".repeat(800)));
+    assert!(cut.ends_with(&"é".repeat(3_800)));
 }

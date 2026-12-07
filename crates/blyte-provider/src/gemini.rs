@@ -1880,14 +1880,22 @@ enum StreamEvent {
     HeadOk,
     Chunk(Vec<u8>),
     Eof,
-    ApiError { status: u16, body: String },
+    ApiError {
+        status: u16,
+        body: String,
+        retry_after: Option<Duration>,
+    },
     TransportError(String),
     IoError(std::io::Error),
 }
 
 enum HeadOutcome {
     Ok(std::sync::mpsc::Receiver<StreamEvent>),
-    Api { status: u16, body: String },
+    Api {
+        status: u16,
+        body: String,
+        retry_after: Option<Duration>,
+    },
     Transport(String),
 }
 
@@ -2047,8 +2055,13 @@ fn start_stream_request(
                 }
             }
             Err(ureq::Error::Status(status, r)) => {
+                let retry_after = crate::extract_retry_after(&r);
                 let body = r.into_string().unwrap_or_default();
-                let _ = tx.send(StreamEvent::ApiError { status, body });
+                let _ = tx.send(StreamEvent::ApiError {
+                    status,
+                    body,
+                    retry_after,
+                });
             }
             Err(e) => {
                 let _ = tx.send(StreamEvent::TransportError(e.to_string()));
@@ -2059,7 +2072,15 @@ fn start_stream_request(
     let wait = idle.min(deadline.saturating_duration_since(Instant::now()));
     match rx.recv_timeout(wait) {
         Ok(StreamEvent::HeadOk) => HeadOutcome::Ok(rx),
-        Ok(StreamEvent::ApiError { status, body }) => HeadOutcome::Api { status, body },
+        Ok(StreamEvent::ApiError {
+            status,
+            body,
+            retry_after,
+        }) => HeadOutcome::Api {
+            status,
+            body,
+            retry_after,
+        },
         Ok(StreamEvent::TransportError(msg)) => HeadOutcome::Transport(msg),
         Ok(StreamEvent::IoError(e)) => HeadOutcome::Transport(e.to_string()),
         Ok(StreamEvent::Chunk(_)) | Ok(StreamEvent::Eof) => {
@@ -2159,7 +2180,10 @@ fn send_vertex_stream_request(
             body_bytes,
             timeouts,
         );
-        if let HeadOutcome::Api { status: 401, body } = second {
+        if let HeadOutcome::Api {
+            status: 401, body, ..
+        } = second
+        {
             *timing = Some(no_data_timing(started));
             return Err(ProviderError::Auth(format!(
                 "Vertex AI rejected credentials (HTTP 401) after token refresh: {}; run `{}`",
@@ -2167,7 +2191,12 @@ fn send_vertex_stream_request(
                 crate::health::GCLOUD_ADC_RECOVERY_COMMAND
             )));
         }
-        if let HeadOutcome::Api { status: 403, body } = second {
+        if let HeadOutcome::Api {
+            status: 403,
+            body,
+            retry_after,
+        } = second
+        {
             if is_vertex_auth_403(&body) {
                 *timing = Some(no_data_timing(started));
                 return Err(ProviderError::Auth(format!(
@@ -2176,10 +2205,19 @@ fn send_vertex_stream_request(
                     crate::health::GCLOUD_ADC_RECOVERY_COMMAND
                 )));
             }
-            return Ok(HeadOutcome::Api { status: 403, body });
+            return Ok(HeadOutcome::Api {
+                status: 403,
+                body,
+                retry_after,
+            });
         }
         Ok(second)
-    } else if let HeadOutcome::Api { status: 403, body } = first {
+    } else if let HeadOutcome::Api {
+        status: 403,
+        body,
+        retry_after,
+    } = first
+    {
         if is_vertex_auth_403(&body) {
             *timing = Some(no_data_timing(started));
             return Err(ProviderError::Auth(format!(
@@ -2188,7 +2226,11 @@ fn send_vertex_stream_request(
                 crate::health::GCLOUD_ADC_RECOVERY_COMMAND
             )));
         }
-        Ok(HeadOutcome::Api { status: 403, body })
+        Ok(HeadOutcome::Api {
+            status: 403,
+            body,
+            retry_after,
+        })
     } else {
         Ok(first)
     }
@@ -2499,7 +2541,10 @@ impl Gemini {
                     timing,
                 )?;
                 if let Some(resolved) = cached {
-                    if let HeadOutcome::Api { status, ref body } = outcome {
+                    if let HeadOutcome::Api {
+                        status, ref body, ..
+                    } = outcome
+                    {
                         if is_cached_content_error(status, body) {
                             vertex_explicit_cache().evict(&resolved.key);
                             let fallback_contents = full_contents
@@ -2555,9 +2600,13 @@ impl Gemini {
                 *timing = Some(call_timing);
                 parsed
             }
-            HeadOutcome::Api { status, body } => {
+            HeadOutcome::Api {
+                status,
+                body,
+                retry_after,
+            } => {
                 *timing = Some(no_data_timing(started));
-                Err(ProviderError::Api { status, body })
+                Err(crate::api_error_with_retry_after(status, body, retry_after))
             }
             HeadOutcome::Transport(msg) => {
                 *timing = Some(no_data_timing(started));
@@ -2628,10 +2677,7 @@ impl Provider for Gemini {
                     .map_err(|e| ProviderError::Parse(e.to_string()))?;
                 Self::parse_models_list(&v)
             }
-            Err(ureq::Error::Status(status, r)) => Err(ProviderError::Api {
-                status,
-                body: r.into_string().unwrap_or_default(),
-            }),
+            Err(ureq::Error::Status(status, r)) => Err(crate::api_error_from_response(status, r)),
             Err(e) => Err(ProviderError::Transport(e.to_string())),
         }
     }

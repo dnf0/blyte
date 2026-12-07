@@ -38,6 +38,27 @@ const STANDARD_ALIASES: &[(&str, &str)] = &[
     ("claude-3-5-haiku-latest", "Claude 3.5 Haiku (Latest)"),
 ];
 
+/// Returns the default `max_tokens` value for an Anthropic model when a request does not specify
+/// `max_output_tokens`.
+///
+/// Uses `64_000` for Claude 4 and 3.7 families (`claude-opus-4*`, `claude-sonnet-4*`,
+/// `claude-haiku-4*`, `claude-3-7*`) and `16_384` for other Claude models.
+pub fn default_max_tokens_for_model(model: &str) -> u32 {
+    let trimmed = model.trim();
+    let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let lower = base.to_ascii_lowercase();
+    if lower.starts_with("claude-opus-4")
+        || lower.starts_with("claude-sonnet-4")
+        || lower.starts_with("claude-haiku-4")
+        || lower.starts_with("claude-3-7")
+        || lower.starts_with("claude-3.7")
+    {
+        64_000
+    } else {
+        16_384
+    }
+}
+
 /// Anthropic Claude model provider adapter.
 pub struct Anthropic {
     api_key: String,
@@ -221,7 +242,9 @@ impl Anthropic {
 
         let mut body = json!({
             "model": self.model,
-            "max_tokens": req.max_output_tokens.unwrap_or(8192),
+            "max_tokens": req
+                .max_output_tokens
+                .unwrap_or_else(|| default_max_tokens_for_model(&self.model)),
             "messages": messages,
         });
 
@@ -831,10 +854,7 @@ impl Provider for Anthropic {
                     .map_err(|e| crate::body_read_error(e, req.timeout, started))?;
                 Self::parse(&v)
             }
-            Err(ureq::Error::Status(status, r)) => Err(ProviderError::Api {
-                status,
-                body: r.into_string().unwrap_or_default(),
-            }),
+            Err(ureq::Error::Status(status, r)) => Err(crate::api_error_from_response(status, r)),
             Err(e) => Err(crate::with_request_timeout_message(
                 ProviderError::Transport(e.to_string()),
                 req.timeout,
@@ -893,10 +913,11 @@ impl Provider for Anthropic {
                 }
             }
             Err(ureq::Error::Status(status, r)) => {
+                let retry_after = crate::extract_retry_after(&r);
                 let body = r
                     .into_string()
                     .map_err(|e| error_body_read_error(status, e, req.timeout, started))?;
-                Err(ProviderError::Api { status, body })
+                Err(crate::api_error_with_retry_after(status, body, retry_after))
             }
             Err(e) => Err(crate::with_request_timeout_message(
                 ProviderError::Transport(e.to_string()),
@@ -934,10 +955,7 @@ impl Provider for Anthropic {
                     .map_err(|e| ProviderError::Parse(e.to_string()))?;
                 Self::parse_models_list(&v)
             }
-            Err(ureq::Error::Status(status, r)) => Err(ProviderError::Api {
-                status,
-                body: r.into_string().unwrap_or_default(),
-            }),
+            Err(ureq::Error::Status(status, r)) => Err(crate::api_error_from_response(status, r)),
             Err(e) => Err(ProviderError::Transport(e.to_string())),
         }
     }

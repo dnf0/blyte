@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::client::McpClient;
+use super::client::{McpClient, DEFAULT_TOOL_CALL_TIMEOUT};
 use super::config::{
     add_user_server, load_config_file, load_configured_servers, project_config_path,
     remove_user_server, save_config_file, trust_store_path, user_config_path, ApprovalPolicy,
@@ -44,11 +44,11 @@ const BUILTIN_TOOL_NAMES: &[&str] = &[
 ];
 
 pub const MCP_LOAD_TOOLS_NAME: &str = "mcp_load_tools";
-pub const DEFERRED_TOOL_COUNT_THRESHOLD: usize = 10;
-pub const DEFERRED_SCHEMA_BYTES_THRESHOLD: usize = 16 * 1024;
-pub const MAX_LOADED_DEFERRED_TOOLS: usize = 16;
-pub const MAX_QUERY_ACTIVATIONS: usize = 8;
-const MAX_CATALOG_CHARS: usize = 6 * 1024;
+pub const DEFERRED_TOOL_COUNT_THRESHOLD: usize = 30;
+pub const DEFERRED_SCHEMA_BYTES_THRESHOLD: usize = 48 * 1024;
+pub const MAX_LOADED_DEFERRED_TOOLS: usize = 32;
+pub const MAX_QUERY_ACTIVATIONS: usize = 16;
+const MAX_CATALOG_CHARS: usize = 16 * 1024;
 const SUMMARY_DESC_MAX_CHARS: usize = 140;
 
 const APPROVAL_ARGS_DISPLAY_MAX_CHARS: usize = 1024;
@@ -537,6 +537,7 @@ pub struct McpManager {
     auth_store_path: PathBuf,
     env_lookup: Option<EnvLookup>,
     http_timeout: Duration,
+    tool_call_timeout: Duration,
     callback_timeout: Duration,
     config_generation: AtomicU64,
     redactor_cache: Mutex<RedactorCache>,
@@ -571,6 +572,7 @@ impl McpManager {
             auth_store_path,
             env_lookup: None,
             http_timeout: DEFAULT_OAUTH_HTTP_TIMEOUT,
+            tool_call_timeout: DEFAULT_TOOL_CALL_TIMEOUT,
             callback_timeout: DEFAULT_CALLBACK_TIMEOUT,
             config_generation: AtomicU64::new(0),
             redactor_cache: Mutex::new(RedactorCache::default()),
@@ -612,6 +614,7 @@ impl McpManager {
             auth_store_path,
             env_lookup: None,
             http_timeout: DEFAULT_OAUTH_HTTP_TIMEOUT,
+            tool_call_timeout: DEFAULT_TOOL_CALL_TIMEOUT,
             callback_timeout: DEFAULT_CALLBACK_TIMEOUT,
             config_generation: AtomicU64::new(0),
             redactor_cache: Mutex::new(RedactorCache::default()),
@@ -637,6 +640,11 @@ impl McpManager {
     pub fn with_timeouts(mut self, http_timeout: Duration, callback_timeout: Duration) -> Self {
         self.http_timeout = http_timeout;
         self.callback_timeout = callback_timeout;
+        self
+    }
+
+    pub fn with_tool_call_timeout(mut self, tool_call_timeout: Duration) -> Self {
+        self.tool_call_timeout = tool_call_timeout;
         self
     }
 
@@ -1857,7 +1865,17 @@ impl McpManager {
             _ => None,
         };
 
-        match connect_and_list(configured, &lookup, bearer.clone(), self.http_timeout) {
+        let tool_call_timeout = configured
+            .config
+            .tool_call_timeout_or(self.tool_call_timeout);
+
+        match connect_and_list(
+            configured,
+            &lookup,
+            bearer.clone(),
+            self.http_timeout,
+            tool_call_timeout,
+        ) {
             Ok((client, tools)) => Ok((client, tools, bearer)),
             Err(McpError::NeedsAuth {
                 www_authenticate, ..
@@ -1878,6 +1896,7 @@ impl McpManager {
                                 &lookup,
                                 Some(new_token.clone()),
                                 self.http_timeout,
+                                tool_call_timeout,
                             ) {
                                 Ok((client, tools)) => {
                                     return Ok((client, tools, Some(new_token)));
@@ -1907,6 +1926,7 @@ impl McpManager {
                                                         &lookup,
                                                         Some(refreshed_token.clone()),
                                                         self.http_timeout,
+                                                        tool_call_timeout,
                                                     ) {
                                                         Ok((client, tools)) => {
                                                             return Ok((
@@ -2480,6 +2500,9 @@ impl McpManager {
                             resolved_oauth.as_ref(),
                             self.http_timeout,
                         ) {
+                            let tool_call_timeout = configured
+                                .config
+                                .tool_call_timeout_or(self.tool_call_timeout);
                             if let Some(new_token) = recovery.auth.access_token {
                                 match try_connect_and_call(
                                     configured,
@@ -2488,6 +2511,7 @@ impl McpManager {
                                     tool_name,
                                     args,
                                     self.http_timeout,
+                                    tool_call_timeout,
                                 ) {
                                     Ok((new_client, outcome)) => {
                                         self.install_refreshed_client(
@@ -2526,6 +2550,7 @@ impl McpManager {
                                                             tool_name,
                                                             args,
                                                             self.http_timeout,
+                                                            tool_call_timeout,
                                                         ) {
                                                             Ok((new_client, outcome)) => {
                                                                 self.install_refreshed_client(
@@ -2866,9 +2891,12 @@ fn connect_and_list(
     configured: &ConfiguredServer,
     lookup: &EnvLookup,
     bearer_token: Option<String>,
-    timeout: Duration,
+    handshake_timeout: Duration,
+    tool_call_timeout: Duration,
 ) -> Result<(McpClient, Vec<Tool>), McpError> {
-    let (client, _) = McpClient::connect_server(configured, lookup, bearer_token, timeout)?;
+    let (mut client, _) =
+        McpClient::connect_server(configured, lookup, bearer_token, handshake_timeout)?;
+    client.set_tool_call_timeout(tool_call_timeout);
     let tools = client.list_tools()?;
     Ok((client, tools))
 }
@@ -2879,10 +2907,12 @@ fn try_connect_and_call(
     bearer_token: String,
     tool_name: &str,
     args: &Value,
-    timeout: Duration,
+    handshake_timeout: Duration,
+    tool_call_timeout: Duration,
 ) -> Result<(McpClient, Result<ToolCallResult, McpError>), McpError> {
-    let (new_client, _) =
-        McpClient::connect_server(configured, lookup, Some(bearer_token), timeout)?;
+    let (mut new_client, _) =
+        McpClient::connect_server(configured, lookup, Some(bearer_token), handshake_timeout)?;
+    new_client.set_tool_call_timeout(tool_call_timeout);
     match new_client.call_tool(tool_name, args.clone()) {
         Err(McpError::NeedsAuth {
             www_authenticate,
@@ -2942,6 +2972,7 @@ fn only_approval_policy_changed(old: &ConfiguredServer, new: &ConfiguredServer) 
         && old.config.headers == new.config.headers
         && old.config.oauth == new.config.oauth
         && old.config.enabled == new.config.enabled
+        && old.config.timeout_secs == new.config.timeout_secs
 }
 
 fn has_usable_auth_credentials(entry: &StoredServerAuth) -> bool {

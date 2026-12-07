@@ -5432,12 +5432,7 @@ where
         }
     };
 
-    if !config.converse {
-        config.converse = true;
-        if config.max_turns == 25 || config.max_turns == 60 {
-            config.max_turns = 1000;
-        }
-    }
+    config.converse = true;
     config.repo_root = main_checkout.clone();
 
     let is_resume = args.resume.is_some();

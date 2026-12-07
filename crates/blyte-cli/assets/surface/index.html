@@ -102,6 +102,13 @@
             title="Auto-approve unsandboxed commands, writes, MCP tools, publish, and land in this surface"
           >YOLO</button>
           <a id="usage-link" class="usage-link" href="/usage">Usage</a>
+          <button id="notif-toggle" class="notif-toggle" type="button" aria-label="Desktop notifications when away: off" aria-pressed="false" title="Desktop notifications when away: off" data-notif="off">
+            <svg class="notif-bell-icon" viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10 2.5a4.5 4.5 0 0 0-4.5 4.5v2.7c0 .7-.3 1.4-.8 1.9l-.7.7c-.4.4-.1 1.2.5 1.2h11c.6 0 .9-.8.5-1.2l-.7-.7c-.5-.5-.8-1.2-.8-1.9V7A4.5 4.5 0 0 0 10 2.5Z"></path>
+              <path d="M8.2 15.5a2 2 0 0 0 3.6 0"></path>
+              <line class="notif-bell-slash" x1="3.5" y1="3.5" x2="16.5" y2="16.5"></line>
+            </svg>
+          </button>
           <button id="tour-btn" class="tour-btn" type="button" aria-label="Welcome tour" title="Welcome to blyte tour" aria-expanded="false" aria-controls="tour-popover">?</button>
         </div>
       </div>
@@ -311,6 +318,13 @@
     </div>
 
     <div id="status-toast" class="status-toast" role="status" aria-live="polite" hidden></div>
+
+    <div id="attention-toast" class="attention-toast" role="status" aria-live="polite" hidden>
+      <span class="attention-toast-dot" aria-hidden="true"></span>
+      <span id="attention-toast-text" class="attention-toast-text"></span>
+      <button id="attention-toast-open" class="btn btn-ghost attention-toast-open" type="button" hidden>Open</button>
+      <button id="attention-toast-dismiss" class="attention-toast-dismiss" type="button" aria-label="Dismiss notification">&times;</button>
+    </div>
 
     <div id="welcome-tour-banner" class="welcome-tour-banner" role="region" aria-label="Welcome tour prompt" hidden>
       <span class="welcome-tour-banner-text">New to blyte? Take a 1-minute tour</span>

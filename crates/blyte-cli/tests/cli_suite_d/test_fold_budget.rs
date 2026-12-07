@@ -71,13 +71,17 @@ fn default_fold_budget_clamps_by_model_context_window() {
     assert_eq!(gemini_window, 1_048_576);
     assert_eq!(effective_fold_budget(&config, gemini_window), 200_000);
 
-    let claude_window = default_context_window_for_model("anthropic/claude-sonnet-4-6");
-    assert_eq!(claude_window, 200_000);
-    assert_eq!(effective_fold_budget(&config, claude_window), 100_000);
+    let claude4_window = default_context_window_for_model("anthropic/claude-sonnet-4-6");
+    assert_eq!(claude4_window, 1_000_000);
+    assert_eq!(effective_fold_budget(&config, claude4_window), 200_000);
+
+    let claude3_window = default_context_window_for_model("anthropic/claude-3-7-sonnet-latest");
+    assert_eq!(claude3_window, 200_000);
+    assert_eq!(effective_fold_budget(&config, claude3_window), 150_000);
 
     let small_window = default_context_window_for_model("ollama/qwen2.5-coder:32b");
     assert_eq!(small_window, 128_000);
-    assert_eq!(effective_fold_budget(&config, small_window), 64_000);
+    assert_eq!(effective_fold_budget(&config, small_window), 96_000);
 }
 
 #[test]

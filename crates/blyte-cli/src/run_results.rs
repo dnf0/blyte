@@ -7,8 +7,8 @@ use serde::Serialize;
 
 use crate::serve::Surface;
 
-const MAX_FINAL_MESSAGE_CHARS: usize = 4000;
-const MAX_GATE_FAILURE_LINES: usize = 20;
+const MAX_FINAL_MESSAGE_CHARS: usize = 8000;
+const MAX_GATE_FAILURE_LINES: usize = 60;
 const MAX_BLOCKED_FINAL_MESSAGE_LINES: usize = 20;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);

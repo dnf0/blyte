@@ -648,7 +648,7 @@ pub fn summary_error(outcome: &str, error: Option<&str>) -> Option<String> {
 
 /// Bounds a gate failure entry for `.wt/<id>.json`, keeping its first line and tail.
 pub fn cut_summary_gate_failure(s: &str) -> String {
-    const MAX_CHARS: usize = 1_000;
+    const MAX_CHARS: usize = 4_000;
     const FIRST_LINE_MAX: usize = 200;
 
     let total_chars = s.chars().count();

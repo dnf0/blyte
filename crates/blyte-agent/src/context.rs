@@ -63,8 +63,8 @@ pub const DEFAULT_FOLD_BUDGET: usize = 200_000;
 /// and an optional model context window in tokens.
 ///
 /// Explicit overrides are returned verbatim. Otherwise `default_budget` is clamped to at most
-/// half of `context_window` so smaller-context models never exceed half their context window
-/// before folding.
+/// three quarters of `context_window` so smaller-context models never exceed three quarters of
+/// their context window before folding.
 pub fn resolve_fold_budget(
     explicit: Option<usize>,
     default_budget: usize,
@@ -75,8 +75,11 @@ pub fn resolve_fold_budget(
     }
     match context_window.filter(|&w| w > 0) {
         Some(window) => {
-            let half = usize::try_from(window / 2).unwrap_or(usize::MAX);
-            default_budget.min(half)
+            let three_quarters = (window / 4)
+                .saturating_mul(3)
+                .saturating_add((window % 4) * 3 / 4);
+            let limit = usize::try_from(three_quarters).unwrap_or(usize::MAX);
+            default_budget.min(limit)
         }
         None => default_budget,
     }
@@ -146,16 +149,37 @@ pub fn approx_tokens(m: &Message) -> usize {
     }
 }
 
-fn clip(text: &str, max: usize) -> String {
-    let one_line = text.lines().next().unwrap_or("").trim();
-    if one_line.chars().count() > max {
-        format!("{}...", one_line.chars().take(max).collect::<String>())
+const DIGEST_USER_MAX_CHARS: usize = 1_500;
+const DIGEST_ASSISTANT_MAX_CHARS: usize = 400;
+
+fn clip_multiline(text: &str, max: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut kept = Vec::new();
+    let mut prev_blank = false;
+    for line in trimmed.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            if !prev_blank {
+                kept.push("");
+                prev_blank = true;
+            }
+        } else {
+            kept.push(line);
+            prev_blank = false;
+        }
+    }
+    let normalized = kept.join("\n");
+    if normalized.chars().count() > max {
+        format!("{}...", normalized.chars().take(max).collect::<String>())
     } else {
-        one_line.to_string()
+        normalized
     }
 }
 
-/// One harness-written line per folded item, from the same summarisers as the action ledger.
+/// Harness-written summary of folded items, from the same summarisers as the action ledger.
 /// Calls are paired with results by position within their turn block (calls, then results, in
 /// call order). Not by id: Gemini issues no ids, the adapter numbers calls from `call_0` every
 /// turn, so ids repeat across turns and an id match would pair a call with another turn's result.
@@ -196,21 +220,31 @@ pub fn digest(folded: &[Message], first: usize, last: usize) -> Message {
                 i = results_end.max(i + 1);
             }
             Message::Assistant(t) => {
-                text.push_str(&format!("- you said: {}\n", clip(t, 160)));
+                text.push_str(&format!(
+                    "- you said: {}\n",
+                    clip_multiline(t, DIGEST_ASSISTANT_MAX_CHARS)
+                ));
                 i += 1;
             }
             Message::User(t) => {
-                text.push_str(&format!("- harness: {}\n", clip(t, 160)));
+                text.push_str(&format!(
+                    "- harness: {}\n",
+                    clip_multiline(t, DIGEST_USER_MAX_CHARS)
+                ));
                 i += 1;
             }
             Message::UserParts(parts) => {
                 let mut pieces = Vec::new();
+                let mut remaining = DIGEST_USER_MAX_CHARS;
                 for part in parts {
                     match part {
                         UserPart::Text(t) => {
-                            let c = clip(t, 160);
-                            if !c.is_empty() {
-                                pieces.push(c);
+                            if remaining > 0 {
+                                let c = clip_multiline(t, remaining);
+                                if !c.is_empty() {
+                                    remaining = remaining.saturating_sub(c.chars().count());
+                                    pieces.push(c);
+                                }
                             }
                         }
                         UserPart::Image { mime_type, .. } => {

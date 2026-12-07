@@ -3,6 +3,7 @@ mod test_clean_base;
 mod test_clean_quiet_squash;
 mod test_clean_running_stale_summary;
 mod test_cli_smoke;
+mod test_combine_bases;
 mod test_combine_git_calls;
 mod test_dashboard;
 mod test_dashboard_attention;
