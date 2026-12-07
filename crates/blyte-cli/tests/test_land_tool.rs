@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
@@ -24,19 +25,40 @@ const LAND_CHECK_CMD: &str = "scripts/land.sh --check {pr}";
 
 struct ToolLockGuard {
     _lock: MutexGuard<'static, ()>,
+    _xdg_dir: tempfile::TempDir,
+    prev_xdg_config: Option<OsString>,
+    prev_blyte_config: Option<OsString>,
 }
 
 impl ToolLockGuard {
     fn acquire() -> Self {
         let lock = GLOBAL_LAND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let xdg_dir = tempfile::tempdir().expect("temp xdg dir");
+        let prev_xdg_config = std::env::var_os("XDG_CONFIG_HOME");
+        let prev_blyte_config = std::env::var_os("BLYTE_CONFIG");
+        std::env::set_var("XDG_CONFIG_HOME", xdg_dir.path());
+        std::env::remove_var("BLYTE_CONFIG");
         set_land_tool(None);
         set_blyte_started_by(None);
-        Self { _lock: lock }
+        Self {
+            _lock: lock,
+            _xdg_dir: xdg_dir,
+            prev_xdg_config,
+            prev_blyte_config,
+        }
     }
 }
 
 impl Drop for ToolLockGuard {
     fn drop(&mut self) {
+        match &self.prev_xdg_config {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        match &self.prev_blyte_config {
+            Some(v) => std::env::set_var("BLYTE_CONFIG", v),
+            None => std::env::remove_var("BLYTE_CONFIG"),
+        }
         set_land_tool(None);
         set_blyte_started_by(None);
     }

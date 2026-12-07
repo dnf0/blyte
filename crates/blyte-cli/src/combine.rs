@@ -1,6 +1,6 @@
 //! `blyte combine <request>`: combine a request's passed runs on a work branch and run the gate.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -298,8 +298,6 @@ fn run_combine_inner(
 ) -> Result<CombineRecord, String> {
     let wt_dir = root.join(".wt");
     let runs = discover_and_validate_runs(root, request)?;
-    let ordered = order_runs(runs)?;
-    let run_id_set: BTreeSet<&str> = ordered.iter().map(|r| r.id.as_str()).collect();
 
     let branch = format!("blyte/{request}");
     let worktree_dir = wt_dir.join(format!("combine-{request}"));
@@ -307,9 +305,12 @@ fn run_combine_inner(
     let record_path = combined_dir.join(format!("{request}.json"));
 
     let repo_dirs = dirs.unwrap_or_else(|| resolve_repo_dirs(root));
-    let starting = resolve_starting_refs(root, &ordered, &run_id_set, &branch)?;
+    let starting = resolve_starting_refs(root, runs, &branch)?;
+    let ordered = starting.ordered;
     let group_base = starting.group_base;
+    let base_shas = starting.base_shas;
     let tips = starting.tips;
+    let mut precomputed_commits = starting.precomputed_commits;
     let combined_runs = starting.combined_runs;
     let existing_branch_tip = starting.existing_branch_tip;
 
@@ -360,18 +361,29 @@ fn run_combine_inner(
     )?;
 
     let mut last_good_head = group_base.clone();
+    let mut applied_shas: HashSet<String> = HashSet::new();
     for (idx, run) in ordered.iter().enumerate() {
         let tip = &tips[&run.id];
-        let parent_base = match parent_run_id(run, &run_id_set) {
-            Some(parent_id) => tips[parent_id].as_str(),
-            None => group_base.as_str(),
+        let run_base = &base_shas[&run.id];
+        let raw_commits = if run_base == &group_base {
+            match precomputed_commits.remove(&run.id) {
+                Some(commits) => commits,
+                None => git_rev_list_range(root, run_base, tip)?,
+            }
+        } else {
+            git_rev_list_excluding(root, &[run_base.as_str(), group_base.as_str()], tip)?
         };
-        let commits = git_rev_list_range(root, parent_base, tip)?;
+        let commits: Vec<String> = raw_commits
+            .into_iter()
+            .filter(|sha| !applied_shas.contains(sha))
+            .collect();
         if commits.is_empty() {
             continue;
         }
         match git_cherry_pick_x_batch(&worktree_dir, &run.id, &commits) {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => {
+                applied_shas.extend(commits);
+            }
             Ok(Err(conflict_files)) => {
                 if has_cherry_pick_state(&worktree_dir) {
                     let _ = git_cmd(&worktree_dir, &["cherry-pick", "--abort"]);
@@ -724,21 +736,34 @@ fn parent_run_id<'a>(run: &'a RunMeta, run_ids: &BTreeSet<&str>) -> Option<&'a s
     }
 }
 
-fn order_runs(runs: Vec<RunMeta>) -> Result<Vec<RunMeta>, String> {
+fn order_runs(
+    runs: Vec<RunMeta>,
+    extra_parents: &HashMap<String, BTreeSet<String>>,
+) -> Result<(Vec<RunMeta>, BTreeSet<String>), String> {
     let by_id: HashMap<String, RunMeta> = runs.into_iter().map(|r| (r.id.clone(), r)).collect();
     let id_set: BTreeSet<&str> = by_id.keys().map(String::as_str).collect();
 
     let mut in_degree: HashMap<String, usize> = HashMap::new();
     let mut children: HashMap<String, Vec<String>> = HashMap::new();
+    let mut root_ids: BTreeSet<String> = BTreeSet::new();
     for (id, run) in &by_id {
+        let mut parents: BTreeSet<String> = BTreeSet::new();
         if let Some(parent) = parent_run_id(run, &id_set) {
-            in_degree.insert(id.clone(), 1);
-            children
-                .entry(parent.to_string())
-                .or_default()
-                .push(id.clone());
-        } else {
-            in_degree.insert(id.clone(), 0);
+            parents.insert(parent.to_string());
+        }
+        if let Some(extra) = extra_parents.get(id) {
+            for parent in extra {
+                if id_set.contains(parent.as_str()) {
+                    parents.insert(parent.clone());
+                }
+            }
+        }
+        if parents.is_empty() {
+            root_ids.insert(id.clone());
+        }
+        in_degree.insert(id.clone(), parents.len());
+        for parent in parents {
+            children.entry(parent).or_default().push(id.clone());
         }
     }
 
@@ -776,53 +801,58 @@ fn order_runs(runs: Vec<RunMeta>) -> Result<Vec<RunMeta>, String> {
         ));
     }
 
-    Ok(ordered)
+    Ok((ordered, root_ids))
 }
 
 struct StartingRefs {
+    ordered: Vec<RunMeta>,
     group_base: String,
+    base_shas: HashMap<String, String>,
     tips: HashMap<String, String>,
+    precomputed_commits: HashMap<String, Vec<String>>,
     combined_runs: Vec<CombinedRun>,
     existing_branch_tip: Option<String>,
 }
 
 fn resolve_starting_refs(
     root: &Path,
-    ordered: &[RunMeta],
-    run_ids: &BTreeSet<&str>,
+    runs: Vec<RunMeta>,
     branch: &str,
 ) -> Result<StartingRefs, String> {
-    let mut root_base_specs: Vec<(&str, &str, String)> = Vec::new();
-    for run in ordered {
-        if parent_run_id(run, run_ids).is_some() {
-            continue;
+    let run_ids: BTreeSet<&str> = runs.iter().map(|r| r.id.as_str()).collect();
+    let mut base_specs: Vec<(String, String, String)> = Vec::new();
+    for run in &runs {
+        let spec = run.base_sha.as_deref().filter(|s| !s.is_empty());
+        match spec {
+            Some(spec) => {
+                base_specs.push((
+                    run.id.clone(),
+                    spec.to_string(),
+                    format!("{spec}^{{commit}}"),
+                ));
+            }
+            None => {
+                if parent_run_id(run, &run_ids).is_none() {
+                    return Err(format!("run {} has no base_sha in start.json", run.id));
+                }
+            }
         }
-        let spec = run
-            .base_sha
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("run {} has no base_sha in start.json", run.id))?;
-        root_base_specs.push((run.id.as_str(), spec, format!("{spec}^{{commit}}")));
     }
 
-    if root_base_specs.is_empty() {
-        return Err("no root run found to determine base commit".to_string());
-    }
-
-    let mut run_branch_specs: Vec<(&str, String, String)> = Vec::with_capacity(ordered.len());
-    for run in ordered {
+    let mut run_branch_specs: Vec<(String, String, String)> = Vec::with_capacity(runs.len());
+    for run in &runs {
         let run_branch = match run.branch_hint.as_deref() {
             Some(b) => b.to_string(),
             None => format!("wip/{}", run.id),
         };
         let rev = format!("refs/heads/{run_branch}^{{commit}}");
-        run_branch_specs.push((run.id.as_str(), run_branch, rev));
+        run_branch_specs.push((run.id.clone(), run_branch, rev));
     }
     let combined_branch_rev = format!("refs/heads/{branch}^{{commit}}");
 
     let mut unique_revs: Vec<&str> = Vec::new();
     let mut seen: BTreeSet<&str> = BTreeSet::new();
-    for (_, _, rev) in &root_base_specs {
+    for (_, _, rev) in &base_specs {
         if seen.insert(rev.as_str()) {
             unique_revs.push(rev.as_str());
         }
@@ -838,38 +868,7 @@ fn resolve_starting_refs(
 
     let resolved = git_batch_resolve_commits(root, &unique_revs)?;
 
-    let mut root_bases: Vec<(String, String)> = Vec::with_capacity(root_base_specs.len());
-    for (run_id, spec, rev) in &root_base_specs {
-        let sha = match resolved.get(rev.as_str()).and_then(|v| v.as_ref()) {
-            Some(sha) => sha.clone(),
-            None => {
-                let detail = git_rev_parse(root, rev)
-                    .err()
-                    .unwrap_or_else(|| format!("Needed a single revision: {rev}"));
-                return Err(format!(
-                    "cannot resolve base_sha {spec} for run {run_id}: {detail}"
-                ));
-            }
-        };
-        root_bases.push(((*run_id).to_string(), sha));
-    }
-
-    let first_sha = &root_bases[0].1;
-    let all_same = root_bases.iter().all(|(_, sha)| sha == first_sha);
-    if !all_same {
-        let details: Vec<String> = root_bases
-            .iter()
-            .map(|(id, sha)| format!("{id} ({})", &sha[..sha.len().min(7)]))
-            .collect();
-        return Err(format!(
-            "runs started from different base commits: {}",
-            details.join(", ")
-        ));
-    }
-    let group_base = first_sha.clone();
-
     let mut tips: HashMap<String, String> = HashMap::with_capacity(run_branch_specs.len());
-    let mut combined_runs: Vec<CombinedRun> = Vec::with_capacity(run_branch_specs.len());
     for (run_id, run_branch, rev) in &run_branch_specs {
         let tip = match resolved.get(rev.as_str()).and_then(|v| v.as_ref()) {
             Some(sha) => sha.clone(),
@@ -882,23 +881,194 @@ fn resolve_starting_refs(
                 ));
             }
         };
-        tips.insert((*run_id).to_string(), tip.clone());
-        combined_runs.push(CombinedRun {
-            id: (*run_id).to_string(),
-            tip,
-        });
+        tips.insert(run_id.clone(), tip);
     }
+
+    let mut base_shas: HashMap<String, String> = HashMap::with_capacity(runs.len());
+    for (run_id, spec, rev) in &base_specs {
+        let sha = match resolved.get(rev.as_str()).and_then(|v| v.as_ref()) {
+            Some(sha) => sha.clone(),
+            None => {
+                let detail = git_rev_parse(root, rev)
+                    .err()
+                    .unwrap_or_else(|| format!("Needed a single revision: {rev}"));
+                return Err(format!(
+                    "cannot resolve base_sha {spec} for run {run_id}: {detail}"
+                ));
+            }
+        };
+        base_shas.insert(run_id.clone(), sha);
+    }
+    for run in &runs {
+        if !base_shas.contains_key(&run.id) {
+            let parent_id = parent_run_id(run, &run_ids)
+                .ok_or_else(|| format!("run {} has no base_sha in start.json", run.id))?;
+            base_shas.insert(run.id.clone(), tips[parent_id].clone());
+        }
+    }
+
+    let first_base = &base_shas[&runs[0].id];
+    let all_same_base = runs.iter().all(|r| &base_shas[&r.id] == first_base);
+
+    let (ordered, group_base, precomputed_commits) = if all_same_base {
+        let group_base = first_base.clone();
+        let (ordered, _root_ids) = order_runs(runs, &HashMap::new())?;
+        (ordered, group_base, HashMap::new())
+    } else {
+        let mut precomputed: HashMap<String, Vec<String>> = HashMap::with_capacity(runs.len());
+        let mut commit_producers: HashMap<String, Vec<String>> = HashMap::new();
+        for run in &runs {
+            let commits = git_rev_list_range(root, &base_shas[&run.id], &tips[&run.id])?;
+            for sha in &commits {
+                commit_producers
+                    .entry(sha.clone())
+                    .or_default()
+                    .push(run.id.clone());
+            }
+            precomputed.insert(run.id.clone(), commits);
+        }
+
+        let mut extra_parents: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for run in &runs {
+            if let Some(producers) = commit_producers.get(&base_shas[&run.id]) {
+                for parent_id in producers {
+                    if parent_id != &run.id {
+                        extra_parents
+                            .entry(run.id.clone())
+                            .or_default()
+                            .insert(parent_id.clone());
+                    }
+                }
+            }
+        }
+
+        let (ordered, root_ids) = order_runs(runs, &extra_parents)?;
+        let root_bases: Vec<(String, u64, String)> = ordered
+            .iter()
+            .filter(|r| root_ids.contains(&r.id))
+            .map(|r| (r.id.clone(), r.started_at, base_shas[&r.id].clone()))
+            .collect();
+        if root_bases.is_empty() {
+            return Err("no root run found to determine base commit".to_string());
+        }
+        let group_base = resolve_group_base(root, &root_bases)?;
+        (ordered, group_base, precomputed)
+    };
+
+    let combined_runs: Vec<CombinedRun> = ordered
+        .iter()
+        .map(|r| CombinedRun {
+            id: r.id.clone(),
+            tip: tips[&r.id].clone(),
+        })
+        .collect();
 
     let existing_branch_tip = resolved
         .get(combined_branch_rev.as_str())
         .and_then(|v| v.clone());
 
     Ok(StartingRefs {
+        ordered,
         group_base,
+        base_shas,
         tips,
+        precomputed_commits,
         combined_runs,
         existing_branch_tip,
     })
+}
+
+fn resolve_group_base(root: &Path, root_bases: &[(String, u64, String)]) -> Result<String, String> {
+    let mut distinct: Vec<(String, u64, String)> = Vec::new();
+    let mut index_by_sha: HashMap<String, usize> = HashMap::new();
+    for (id, started_at, sha) in root_bases {
+        if let Some(&idx) = index_by_sha.get(sha) {
+            if (*started_at, id.as_str()) > (distinct[idx].1, distinct[idx].2.as_str()) {
+                distinct[idx].1 = *started_at;
+                distinct[idx].2 = id.clone();
+            }
+        } else {
+            index_by_sha.insert(sha.clone(), distinct.len());
+            distinct.push((sha.clone(), *started_at, id.clone()));
+        }
+    }
+
+    if distinct.len() == 1 {
+        return Ok(distinct[0].0.clone());
+    }
+
+    let mut ancestor_cache: HashMap<(usize, usize), bool> = HashMap::new();
+    let mut is_anc = |a: usize, b: usize| -> Result<bool, String> {
+        if a == b {
+            return Ok(true);
+        }
+        if let Some(&cached) = ancestor_cache.get(&(a, b)) {
+            return Ok(cached);
+        }
+        let res = git_is_ancestor(root, &distinct[a].0, &distinct[b].0)?;
+        ancestor_cache.insert((a, b), res);
+        Ok(res)
+    };
+
+    let mut candidate_idx = 0usize;
+    for idx in 1..distinct.len() {
+        if is_anc(candidate_idx, idx)? {
+            candidate_idx = idx;
+        }
+    }
+
+    let mut all_ancestors = true;
+    for idx in 0..distinct.len() {
+        if !is_anc(idx, candidate_idx)? {
+            all_ancestors = false;
+            break;
+        }
+    }
+    if all_ancestors {
+        return Ok(distinct[candidate_idx].0.clone());
+    }
+
+    let mut maximal_indices: Vec<usize> = Vec::new();
+    for i in 0..distinct.len() {
+        let mut dominated = false;
+        for j in 0..distinct.len() {
+            if i != j && is_anc(i, j)? {
+                dominated = true;
+                break;
+            }
+        }
+        if !dominated {
+            maximal_indices.push(i);
+        }
+    }
+
+    let fallback_idx = maximal_indices
+        .into_iter()
+        .max_by(|&a, &b| {
+            distinct[a]
+                .1
+                .cmp(&distinct[b].1)
+                .then_with(|| distinct[a].2.cmp(&distinct[b].2))
+        })
+        .unwrap_or(0);
+
+    for idx in 0..distinct.len() {
+        if idx == fallback_idx || is_anc(idx, fallback_idx)? {
+            continue;
+        }
+        if !git_has_common_ancestor(root, &distinct[idx].0, &distinct[fallback_idx].0)? {
+            let details: Vec<String> = root_bases
+                .iter()
+                .map(|(id, _, sha)| format!("{id} ({})", &sha[..sha.len().min(7)]))
+                .collect();
+            return Err(format!(
+                "runs started from unrelated git histories: {}",
+                details.join(", ")
+            ));
+        }
+    }
+
+    Ok(distinct[fallback_idx].0.clone())
 }
 
 fn git_batch_resolve_commits(
@@ -1179,6 +1349,72 @@ fn git_rev_list_range(dir: &Path, base: &str, tip: &str) -> Result<Vec<String>, 
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .collect())
+}
+
+fn git_rev_list_excluding(
+    dir: &Path,
+    exclude_bases: &[&str],
+    tip: &str,
+) -> Result<Vec<String>, String> {
+    let mut args: Vec<String> = Vec::with_capacity(exclude_bases.len() + 3);
+    args.push("rev-list".to_string());
+    args.push("--reverse".to_string());
+    args.push(tip.to_string());
+    for base in exclude_bases {
+        args.push(format!("^{base}"));
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = git_cmd(dir, &arg_refs)?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect())
+}
+
+fn git_is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> Result<bool, String> {
+    if ancestor == descendant {
+        return Ok(true);
+    }
+    let out = Command::new("git")
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .current_dir(dir)
+        .output()
+        .map_err(|e| format!("failed to execute git merge-base --is-ancestor: {e}"))?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            Err(format!(
+                "git merge-base --is-ancestor {ancestor} {descendant} failed: {detail}"
+            ))
+        }
+    }
+}
+
+fn git_has_common_ancestor(dir: &Path, a: &str, b: &str) -> Result<bool, String> {
+    if a == b {
+        return Ok(true);
+    }
+    let out = Command::new("git")
+        .args(["merge-base", a, b])
+        .current_dir(dir)
+        .output()
+        .map_err(|e| format!("failed to execute git merge-base: {e}"))?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            Err(format!("git merge-base {a} {b} failed: {detail}"))
+        }
+    }
 }
 
 fn git_cherry_pick_x_batch(
@@ -1794,7 +2030,7 @@ mod tests {
     }
 
     #[test]
-    fn mismatched_root_bases_and_no_runs_are_errors() {
+    fn unrelated_root_bases_and_no_runs_are_errors() {
         let (dir, _base_sha) = init_repo("true");
         let root = dir.path();
 
@@ -1807,20 +2043,23 @@ mod tests {
         create_run_branch(
             root,
             "T1",
-            "req-diffbase",
+            "req-unrelated",
             "main",
             100,
             &[("a.txt", "a\n", "add a")],
             Some("verified"),
         );
-        std::fs::write(root.join("main_extra.txt"), "extra\n").unwrap();
-        git(root, &["add", "main_extra.txt"]);
-        git(root, &["commit", "--no-gpg-sign", "-m", "advance main"]);
+        git(root, &["checkout", "--orphan", "orphan-base"]);
+        git(root, &["rm", "-rf", "."]);
+        std::fs::write(root.join("orphan.txt"), "unrelated\n").unwrap();
+        git(root, &["add", "orphan.txt"]);
+        git(root, &["commit", "--no-gpg-sign", "-m", "orphan root"]);
+        git(root, &["checkout", "main"]);
         create_run_branch(
             root,
             "T2",
-            "req-diffbase",
-            "main",
+            "req-unrelated",
+            "orphan-base",
             200,
             &[("b.txt", "b\n", "add b")],
             Some("verified"),
@@ -1828,11 +2067,11 @@ mod tests {
 
         out.clear();
         err.clear();
-        let code = combine_in(root, "req-diffbase", &mut out, &mut err);
-        assert_ne!(code, 0);
+        let code = combine_in(root, "req-unrelated", &mut out, &mut err);
+        assert_eq!(code, 2);
         let err_str = String::from_utf8(err).unwrap();
         assert!(
-            err_str.contains("T1") && err_str.contains("T2"),
+            err_str.contains("T1") && err_str.contains("T2") && err_str.contains("unrelated"),
             "{err_str}"
         );
     }
