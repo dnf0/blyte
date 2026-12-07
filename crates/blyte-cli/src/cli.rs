@@ -391,7 +391,7 @@ pub struct DispatchArgs {
     #[arg(long = "max-cost")]
     pub max_cost_usd: Option<f64>,
 
-    /// Approximate token budget for the verbatim tail before folding
+    /// Approximate token budget for the verbatim tail before folding (default 200000, clamped to half the model context window)
     #[arg(long)]
     pub fold_budget: Option<usize>,
 
@@ -720,7 +720,7 @@ pub struct Cli {
     #[arg(long)]
     pub report: Option<PathBuf>,
 
-    /// Approximate token budget for the verbatim tail before folding (folded context; default 48000)
+    /// Approximate token budget for the verbatim tail before folding (folded context; default 200000, clamped to half the model context window)
     #[arg(long)]
     pub fold_budget: Option<usize>,
 
@@ -864,15 +864,12 @@ fn parse_from_label(raw: &str) -> Result<String, String> {
     Ok(raw.to_string())
 }
 
-/// Turn and context defaults for `--converse`. A flag the user gave explicitly wins.
+/// Turn defaults for `--converse`. A flag the user gave explicitly wins.
 pub fn apply_converse_defaults(cli: &mut Cli, matches: &clap::ArgMatches) {
     if !cli.converse {
         return;
     }
     if matches.value_source("max_turns") == Some(clap::parser::ValueSource::DefaultValue) {
         cli.max_turns = 1000;
-    }
-    if cli.fold_budget.is_none() {
-        cli.fold_budget = Some(100_000);
     }
 }

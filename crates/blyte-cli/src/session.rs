@@ -944,7 +944,7 @@ pub struct ContextStats {
 impl Default for ContextStats {
     fn default() -> Self {
         Self {
-            fold_budget: 100_000,
+            fold_budget: blyte_agent::context::DEFAULT_FOLD_BUDGET,
             message_count: 0,
             folded_count: 0,
         }
@@ -1501,7 +1501,11 @@ impl PromptRunner for AgentRunner {
     }
 
     fn context_stats(&self) -> ContextStats {
-        let fold_budget = self.repl.fold_budget.unwrap_or(100_000);
+        let fold_budget = blyte_agent::context::resolve_fold_budget(
+            self.repl.fold_budget,
+            blyte_agent::context::DEFAULT_FOLD_BUDGET,
+            Some(default_context_window_for_model(&self.repl.model)),
+        );
         let conversation = self
             .repl
             .state
@@ -1609,26 +1613,7 @@ fn shell_followup_prompt(command: &str, exit_code: i32, timed_out: bool) -> Stri
     }
 }
 
-/// Returns a fallback context window size in tokens for a model when provider discovery
-/// metadata has not cached an explicit `input_token_limit`.
-pub fn default_context_window_for_model(model: &str) -> u64 {
-    let lower = model.trim().to_ascii_lowercase();
-    if lower.starts_with("gemini") {
-        1_048_576
-    } else if lower.starts_with("claude") {
-        200_000
-    } else if lower.starts_with("gpt-5") || lower.starts_with("gpt-4.1") {
-        1_047_576
-    } else if lower.starts_with("gpt-")
-        || lower.starts_with("o1")
-        || lower.starts_with("o3")
-        || lower.starts_with("o4")
-    {
-        200_000
-    } else {
-        128_000
-    }
-}
+pub use blyte_provider::default_context_window_for_model;
 
 /// Returns the slice of entries strictly after the last `EntryBody::ContextReset`,
 /// or all entries if no context reset has occurred.

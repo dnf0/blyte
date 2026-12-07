@@ -56,7 +56,7 @@ blyte init [--force] [--print] [--no-verify] [--sandbox on|off] [--step-timeout 
 | `[dispatch] max_seconds` | int (unlimited) | Opt-in wall-clock budget in seconds |
 | `[dispatch] max_turns` | int (unlimited) | Opt-in turn budget |
 | `[dispatch] max_cost` | float (`25.0`) | Max USD spend (for models with built-in list pricing; see [Providers](providers.md)) |
-| `[dispatch] fold_budget` | int (`48000`) | Approximate token budget before folding older turns |
+| `[dispatch] fold_budget` | int (`200000`, clamped) | Approximate token budget before folding older turns (default `min(200000, context_window / 2)`) |
 | `[dispatch] network` | string (`"on"`) | Outbound network mode (`"on"` or `"off"`) |
 | `[dispatch.env]` | table | Non-secret env vars for commands and gate (e.g. `UV_FROZEN = "1"`) |
 | `[review] risky` | string[] (`[]`) | Path globs that always trigger fresh model review (stored in `.wt/<id>.checks.json`) |
@@ -100,7 +100,7 @@ blyte "<task>" --gate "<cmd>" [--model M] [--max-turns N] [--max-gates N] \
 | `--max-seconds N` | **unlimited** (opt-in) | `N` wall-clock seconds pass (reports within 30 s) |
 | `--max-cost USD` | none (`25` in dispatch) | Known list-price spend reaches `USD` |
 
-- **Context folding:** `--context folded` (default) stays append-only for prompt-cache hits, folding older turns into a digest past `--fold-budget` (`48000`; lower to e.g. `16000` for small local models). `--context conversational` keeps all turns verbatim.
+- **Context folding:** `--context folded` (default) stays append-only for prompt-cache hits, folding older turns into a digest past `--fold-budget` (`200000` by default, automatically clamped to `min(200000, context_window / 2)` for models with `< 400k` context windows so e.g. 200k models fold at `100000` and 128k models fold at `64000`; explicit `--fold-budget` or `[dispatch] fold_budget` overrides verbatim). `--context conversational` keeps all turns verbatim.
 - **Containers:** `--container <id> [--container-workdir /workspace]` executes all commands and file ops via persistent `docker exec` without inheriting host env or host sandbox — isolate the container directly.
 - **`AGENTS.md` rules:** Loads `~/.config/blyte/AGENTS.md` then `<repo>/AGENTS.md` (skipped in `--research` and containers; strips `<!-- blyte:default -->` / `<!-- blyte:context -->`; caps at 12,000 chars per file). Surface sessions live-reload on file metadata changes between turns.
 
@@ -110,7 +110,7 @@ blyte "<task>" --gate "<cmd>" [--model M] [--max-turns N] [--max-gates N] \
 blyte dispatch Q1 question.md --research [--report-to path.md] [--no-brief-check] [--no-claim-check]
 ```
 
-- Runs in an isolated scratch dir under `.wt/<id>` with `--read-root <repo>` so the repo is read-only. Defaults: **unlimited** turns & wall-clock time (opt-in `--max-seconds` / `--max-turns`) and `180000` token fold budget.
+- Runs in an isolated scratch dir under `.wt/<id>` with `--read-root <repo>` so the repo is read-only. Defaults: **unlimited** turns & wall-clock time (opt-in `--max-seconds` / `--max-turns`) and `200000` token fold budget (clamped to half the model's context window for smaller-context models).
 - **Brief & input checks:** Warns if `Objective`, `Start from`, `Out of scope`, or `Answer format` is missing (logged in `.wt/<id>.start.json`); refuses inputs referencing `> **Not verified.**` drafts unless `--no-brief-check`.
 - **Verification gate:** Checks `test -s report.md`, then **quote check** (every `path:N[-M]` exists, fenced quotes match lines, identifiers/refs appeared in observed tool results; supports `<<quote /abs/path:N-M>>` up to 200 lines), then **model claim check** (`supported`/`contradicted`/`not_enough_evidence`, giving one fix round on contradictions unless `--no-claim-check`).
 - 10 turns before an explicit turn budget ends, non-write tools close until `report.md` is updated; unverified drafts are stamped `> **Not verified.**`. Final report copies to `.wt/<id>.report.md` and `--report-to`.

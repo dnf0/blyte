@@ -5428,9 +5428,6 @@ where
         if config.max_turns == 25 || config.max_turns == 60 {
             config.max_turns = 1000;
         }
-        if config.fold_budget.is_none() {
-            config.fold_budget = Some(100_000);
-        }
     }
     config.repo_root = main_checkout.clone();
 

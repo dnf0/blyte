@@ -8,9 +8,23 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// Fold budget for research runs, which quote code read many turns before they write it up.
-/// High enough that folding is only a safety net: unfolded research runs were cheaper, shorter and
-/// invented fewer names than runs folded at 96k (`docs/specs/2026-10-19-claim-check.md`, FX).
-pub const RESEARCH_FOLD_BUDGET: usize = 180_000;
+/// Unified with [`blyte_agent::context::DEFAULT_FOLD_BUDGET`] (clamped to half the model's
+/// context window when `--fold-budget` is not explicitly set).
+pub const RESEARCH_FOLD_BUDGET: usize = blyte_agent::context::DEFAULT_FOLD_BUDGET;
+
+/// Computes the active fold budget for `config` given the provider's context window in tokens.
+pub fn effective_fold_budget(config: &TaskConfig, context_window: u64) -> usize {
+    let default_budget = if config.research {
+        RESEARCH_FOLD_BUDGET
+    } else {
+        blyte_agent::context::DEFAULT_FOLD_BUDGET
+    };
+    blyte_agent::context::resolve_fold_budget(
+        config.fold_budget,
+        default_budget,
+        Some(context_window),
+    )
+}
 
 /// Tracks turn and gate progress across the run, for the deadline watchdog.
 #[derive(Debug, Default, Clone, Copy)]
@@ -994,12 +1008,7 @@ fn run_task_with_event_callback(
 
     // 2. Select context assembly strategy.
     let folded = blyte_agent::context::Folded {
-        // Research quotes code read many turns earlier, so it keeps more before folding.
-        budget_tokens: config.fold_budget.unwrap_or(if config.research {
-            RESEARCH_FOLD_BUDGET
-        } else {
-            blyte_agent::context::Folded::default().budget_tokens
-        }),
+        budget_tokens: effective_fold_budget(config, provider.context_window()),
     };
     let conversational = blyte_agent::context::Conversational;
     let context_strategy: &dyn blyte_agent::context::ContextStrategy =

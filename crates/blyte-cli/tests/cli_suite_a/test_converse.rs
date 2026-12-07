@@ -11,7 +11,7 @@ fn converse_sets_defaults() {
     let mut cli = Cli::from_arg_matches(&matches).unwrap();
     apply_converse_defaults(&mut cli, &matches);
     assert_eq!(cli.max_turns, 1000);
-    assert_eq!(cli.fold_budget, Some(100_000));
+    assert_eq!(cli.fold_budget, None);
     assert_eq!(cli.context, "folded");
 }
 

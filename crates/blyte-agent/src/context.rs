@@ -56,6 +56,32 @@ impl ContextStrategy for Conversational {
     }
 }
 
+/// Default approximate token budget for the verbatim tail before folding.
+pub const DEFAULT_FOLD_BUDGET: usize = 200_000;
+
+/// Resolves the effective fold budget from an optional explicit override, a base default,
+/// and an optional model context window in tokens.
+///
+/// Explicit overrides are returned verbatim. Otherwise `default_budget` is clamped to at most
+/// half of `context_window` so smaller-context models never exceed half their context window
+/// before folding.
+pub fn resolve_fold_budget(
+    explicit: Option<usize>,
+    default_budget: usize,
+    context_window: Option<u64>,
+) -> usize {
+    if let Some(budget) = explicit {
+        return budget;
+    }
+    match context_window.filter(|&w| w > 0) {
+        Some(window) => {
+            let half = usize::try_from(window / 2).unwrap_or(usize::MAX);
+            default_budget.min(half)
+        }
+        None => default_budget,
+    }
+}
+
 /// An append-only conversation, bounded by folding.
 ///
 /// `Folded` sends `[opening] [digest 1] … [digest k] [verbatim tail]`. Once the verbatim part
@@ -72,7 +98,7 @@ pub struct Folded {
 impl Default for Folded {
     fn default() -> Self {
         Self {
-            budget_tokens: 48_000,
+            budget_tokens: DEFAULT_FOLD_BUDGET,
         }
     }
 }
