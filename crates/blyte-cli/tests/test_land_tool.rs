@@ -24,14 +24,27 @@ const LAND_CHECK_CMD: &str = "scripts/land.sh --check {pr}";
 
 struct ToolLockGuard {
     _lock: MutexGuard<'static, ()>,
+    _xdg_dir: tempfile::TempDir,
+    prev_xdg: Option<std::ffi::OsString>,
+    prev_config: Option<std::ffi::OsString>,
 }
 
 impl ToolLockGuard {
     fn acquire() -> Self {
         let lock = GLOBAL_LAND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let xdg_dir = tempfile::tempdir().unwrap();
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let prev_config = std::env::var_os("BLYTE_CONFIG");
+        std::env::set_var("XDG_CONFIG_HOME", xdg_dir.path());
+        std::env::remove_var("BLYTE_CONFIG");
         set_land_tool(None);
         set_blyte_started_by(None);
-        Self { _lock: lock }
+        Self {
+            _lock: lock,
+            _xdg_dir: xdg_dir,
+            prev_xdg,
+            prev_config,
+        }
     }
 }
 
@@ -39,6 +52,14 @@ impl Drop for ToolLockGuard {
     fn drop(&mut self) {
         set_land_tool(None);
         set_blyte_started_by(None);
+        match &self.prev_xdg {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        match &self.prev_config {
+            Some(v) => std::env::set_var("BLYTE_CONFIG", v),
+            None => std::env::remove_var("BLYTE_CONFIG"),
+        }
     }
 }
 
@@ -420,14 +441,16 @@ fn land_merges_after_check_and_approval() {
 }
 
 #[test]
-fn land_refuses_without_land_check() {
+fn land_refuses_explicitly_empty_land_check() {
     let _guard = ToolLockGuard::acquire();
     let expected = "no landing check is set: add land_check to [surface] in blyte.toml, the command that must pass before a merge ({pr} is replaced by the pull request number)";
 
-    let dir_no_file = init_repo_with_toml(None);
-    seed_published_request(dir_no_file.path(), "req-land", "surf-a");
+    let dir_empty = init_repo_with_toml(Some("[surface]\nland_check = \"\"\n"));
+    std::fs::create_dir_all(dir_empty.path().join("scripts")).unwrap();
+    std::fs::write(dir_empty.path().join("scripts/land.sh"), "#!/bin/sh\n").unwrap();
+    seed_published_request(dir_empty.path(), "req-land", "surf-a");
     let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
-    let surface = make_surface(dir_no_file.path(), "surf-a", session);
+    let surface = make_surface(dir_empty.path(), "surf-a", session);
     let lander = FakeLander::ready();
     let approver = FakeApprover::new(Approval::Approved);
     let err = land_request(&surface, approver.as_ref(), lander.as_ref(), "req-land").unwrap_err();
@@ -435,10 +458,12 @@ fn land_refuses_without_land_check() {
     assert!(lander.calls().is_empty());
     assert!(approver.seen().is_empty());
 
-    let dir_no_key = init_repo_with_toml(Some("[dispatch]\ngate = \"true\"\n"));
-    seed_published_request(dir_no_key.path(), "req-land", "surf-a");
+    let dir_whitespace = init_repo_with_toml(Some(
+        "[dispatch]\ngate = \"true\"\n\n[surface]\nland_check = \"   \"\n",
+    ));
+    seed_published_request(dir_whitespace.path(), "req-land", "surf-a");
     let session2 = Session::start(Box::new(NoopRunner), "test-model".to_string());
-    let surface2 = make_surface(dir_no_key.path(), "surf-a", session2);
+    let surface2 = make_surface(dir_whitespace.path(), "surf-a", session2);
     let lander2 = FakeLander::ready();
     let approver2 = FakeApprover::new(Approval::Approved);
     let err2 =
@@ -446,6 +471,101 @@ fn land_refuses_without_land_check() {
     assert_eq!(err2, expected);
     assert!(lander2.calls().is_empty());
     assert!(approver2.seen().is_empty());
+}
+
+#[test]
+fn land_defaults_to_scripts_land_sh_when_unset() {
+    let _guard = ToolLockGuard::acquire();
+
+    for toml in [None, Some("[dispatch]\ngate = \"true\"\n")] {
+        let dir = init_repo_with_toml(toml);
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join("scripts/land.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        seed_published_request(root, "req-land", "surf-a");
+
+        let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+        let surface = make_surface(root, "surf-a", session);
+        let lander = FakeLander::ready();
+        let approver = FakeApprover::new(Approval::Approved);
+
+        land_request(&surface, approver.as_ref(), lander.as_ref(), "req-land").unwrap();
+        assert_eq!(
+            lander.calls()[1],
+            LandCall::Check {
+                command: "scripts/land.sh --check {pr}".to_string(),
+                number: 42,
+                commit: COMMIT_SHA.to_string(),
+            }
+        );
+        assert_eq!(
+            approver.seen()[0].check_command,
+            "scripts/land.sh --check 42"
+        );
+    }
+}
+
+#[test]
+fn land_defaults_to_gh_pr_checks_when_unset_without_land_script() {
+    let _guard = ToolLockGuard::acquire();
+
+    for (toml, make_dir) in [
+        (None, false),
+        (Some("[dispatch]\ngate = \"true\"\n"), false),
+        (None, true),
+    ] {
+        let dir = init_repo_with_toml(toml);
+        let root = dir.path();
+        if make_dir {
+            std::fs::create_dir_all(root.join("scripts/land.sh")).unwrap();
+        }
+        seed_published_request(root, "req-land", "surf-a");
+
+        let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+        let surface = make_surface(root, "surf-a", session);
+        let lander = FakeLander::ready();
+        let approver = FakeApprover::new(Approval::Approved);
+
+        land_request(&surface, approver.as_ref(), lander.as_ref(), "req-land").unwrap();
+        assert_eq!(
+            lander.calls()[1],
+            LandCall::Check {
+                command: "gh pr checks {pr} --watch".to_string(),
+                number: 42,
+                commit: COMMIT_SHA.to_string(),
+            }
+        );
+        assert_eq!(approver.seen()[0].check_command, "gh pr checks 42 --watch");
+    }
+}
+
+#[test]
+fn land_uses_explicit_land_check_verbatim_over_default() {
+    let _guard = ToolLockGuard::acquire();
+
+    let dir = init_repo_with_toml(Some(
+        "[surface]\nland_check = \"make custom-check PR={pr}\"\n",
+    ));
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("scripts")).unwrap();
+    std::fs::write(root.join("scripts/land.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    seed_published_request(root, "req-land", "surf-a");
+
+    let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+    let surface = make_surface(root, "surf-a", session);
+    let lander = FakeLander::ready();
+    let approver = FakeApprover::new(Approval::Approved);
+
+    land_request(&surface, approver.as_ref(), lander.as_ref(), "req-land").unwrap();
+    assert_eq!(
+        lander.calls()[1],
+        LandCall::Check {
+            command: "make custom-check PR={pr}".to_string(),
+            number: 42,
+            commit: COMMIT_SHA.to_string(),
+        }
+    );
+    assert_eq!(approver.seen()[0].check_command, "make custom-check PR=42");
 }
 
 #[test]

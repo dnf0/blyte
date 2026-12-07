@@ -188,7 +188,7 @@ Omitted fields in higher layers never clobber lower layers (including booleans).
 | Key | Default | Purpose |
 |---|---|---|
 | `publish` | `"auto"` | `"auto"` pushes combined branches & opens PRs without asking; `"ask"` prompts first |
-| `land_check` | none | Shell command required before `land` merges a PR (`{pr}` expands to PR number) |
+| `land_check` | `scripts/land.sh --check {pr}` if `scripts/land.sh` exists, else `gh pr checks {pr} --watch` | Shell command required before `land` merges a PR (`{pr}` expands to PR number; set `""` to disable landing) |
 | `web` | `true` | Enable surface-only `web_fetch` and `web_search` (never exposed to implementers or `tell` turns) |
 | `include_default_process` | `true` | Include built-in `process.md` workflow prompt (`false` relies on tool reference + `AGENTS.md`) |
 | `yolo` | `false` | Start surface in YOLO mode (auto-approves direct user turns; never weakens `tell`, sandboxes, gates, or redaction) |

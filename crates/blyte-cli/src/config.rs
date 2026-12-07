@@ -364,14 +364,6 @@ fn load_partial_file(
         build_risky_globset(&partial.review.risky)
             .map_err(|e| format!("{}: {e}", path.display()))?;
     }
-    if let Some(land_check) = &partial.surface.land_check {
-        if land_check.trim().is_empty() {
-            return Err(format!(
-                "{}: [surface] land_check must not be blank",
-                path.display()
-            ));
-        }
-    }
     validate_auth_checks(
         &mut partial.surface.auth_checks,
         &path.display().to_string(),
