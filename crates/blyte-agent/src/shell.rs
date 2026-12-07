@@ -405,14 +405,14 @@ fn exec_command_cancellable(
     let mut so = child.stdout.take().ok_or("no stdout")?;
     let mut se = child.stderr.take().ok_or("no stderr")?;
     let t_out = std::thread::spawn(move || {
-        let mut b = String::new();
-        let _ = so.read_to_string(&mut b);
-        b
+        let mut b = Vec::new();
+        let _ = so.read_to_end(&mut b);
+        String::from_utf8_lossy(&b).into_owned()
     });
     let t_err = std::thread::spawn(move || {
-        let mut b = String::new();
-        let _ = se.read_to_string(&mut b);
-        b
+        let mut b = Vec::new();
+        let _ = se.read_to_end(&mut b);
+        String::from_utf8_lossy(&b).into_owned()
     });
 
     let deadline = std::time::Instant::now() + timeout;
@@ -958,32 +958,44 @@ impl Launcher {
     /// The process-per-command executor this launcher replaces, used whenever a session
     /// cannot start.
     fn fallback(&self) -> Box<dyn Shell> {
+        self.fallback_with_cancel(None)
+    }
+
+    fn fallback_with_cancel(&self, cancel: Option<Arc<CancelHandle>>) -> Box<dyn Shell> {
         match self {
             Launcher::Local {
                 profile,
                 tmpdir,
                 extra_env,
                 ..
-            } => match profile {
-                Some(p) => Box::new(
-                    LocalShell::sandboxed(p.clone())
+            } => {
+                let inner = match profile {
+                    Some(p) => LocalShell::sandboxed(p.clone())
                         .with_tmpdir(tmpdir.clone())
                         .with_extra_env(extra_env.clone()),
-                ),
-                None => Box::new(
-                    LocalShell::new()
+                    None => LocalShell::new()
                         .with_tmpdir(tmpdir.clone())
                         .with_extra_env(extra_env.clone()),
-                ),
-            },
+                };
+                match cancel {
+                    Some(cancel) => Box::new(CancellableLocalShell { inner, cancel }),
+                    None => Box::new(inner),
+                }
+            }
             Launcher::Container {
                 container_id,
                 workdir,
                 ..
-            } => Box::new(ContainerShell {
-                container_id: container_id.clone(),
-                workdir: workdir.clone(),
-            }),
+            } => {
+                let inner = ContainerShell {
+                    container_id: container_id.clone(),
+                    workdir: workdir.clone(),
+                };
+                match cancel {
+                    Some(cancel) => Box::new(CancellableContainerShell { inner, cancel }),
+                    None => Box::new(inner),
+                }
+            }
         }
     }
 }
@@ -996,6 +1008,8 @@ pub enum RunResult {
         out: String,
         err: String,
     },
+    /// The command was cancelled via [`CancelHandle`]; the session must be killed.
+    Cancelled,
     /// The shell ended before reporting (e.g. the command ran `exit`).
     Died {
         out: String,
@@ -1005,15 +1019,14 @@ pub enum RunResult {
 }
 
 /// One long-lived `bash -l`. A command arrives through a heredoc read by the `read` builtin; its
-/// stdout and stderr go to their own files and come back with one `printf` behind a header of
-/// byte lengths. Only the command itself runs as a process: the previous protocol spawned about
-/// six helpers per command (`base64`, `tr`, `rm`), about 25 ms on macOS.
+/// stdout and stderr go to their own files and come back behind a header of exact byte lengths.
 pub struct Session {
     child: Child,
     stdin: ChildStdin,
     chunks: Receiver<Vec<u8>>,
     buf: Vec<u8>,
     tmp: String,
+    is_local: bool,
     next: u64,
     nonce: String,
 }
@@ -1031,6 +1044,7 @@ fn nonce() -> String {
 
 enum ReadErr {
     Timeout,
+    Cancelled,
     Closed,
     Malformed(String),
 }
@@ -1061,10 +1075,17 @@ fn parse_header(header: &str) -> Result<(i32, usize, usize), String> {
 
 impl Session {
     pub fn start(launcher: &Launcher) -> Result<Session, String> {
-        Self::start_with_marker(launcher, false)
+        Self::start_with_marker(launcher, false, None)
     }
 
-    fn start_with_marker(launcher: &Launcher, model_shell: bool) -> Result<Session, String> {
+    fn start_with_marker(
+        launcher: &Launcher,
+        model_shell: bool,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<Session, String> {
+        if cancel.is_some_and(CancelHandle::is_cancelled) {
+            return Err("command cancelled".into());
+        }
         let mut cmd = launcher
             .command(model_shell)
             .map_err(|e| format!("cannot start a shell session: {e}"))?;
@@ -1095,12 +1116,14 @@ impl Session {
                 }
             }
         });
+        let is_local = matches!(launcher, Launcher::Local { .. });
         let mut s = Session {
             child,
             stdin,
             chunks: rx,
             buf: Vec::new(),
             tmp: String::new(),
+            is_local,
             next: 0,
             nonce: nonce(),
         };
@@ -1109,17 +1132,22 @@ impl Session {
             Launcher::Container { .. } => String::new(),
         };
         s.send(&format!(
-            "{init}__blyte_t=$(mktemp -d 2>/dev/null || {{ mkdir -p /tmp/blyte.$$ && echo /tmp/blyte.$$; }}); \
+            "{init}__blyte_p=\"$PATH\"; \
+             __blyte_t=$(mktemp -d 2>/dev/null || {{ mkdir -p /tmp/blyte.$$ && echo /tmp/blyte.$$; }}); \
              echo \"__BLYTE_READY__ $__blyte_t\"\n",
         ))?;
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            match s.read_line(deadline) {
+            match s.read_line(deadline, cancel) {
                 Ok(l) if l.starts_with(READY) => {
                     s.tmp = l[READY.len()..].trim().to_string();
                     return Ok(s);
                 }
-                Ok(_) => continue, // profile output on stdout
+                Ok(_) => continue,
+                Err(ReadErr::Cancelled) => {
+                    s.kill();
+                    return Err("command cancelled".into());
+                }
                 Err(_) => {
                     s.kill();
                     return Err("the shell session did not start".into());
@@ -1135,41 +1163,73 @@ impl Session {
             .map_err(|e| format!("the shell session closed: {e}"))
     }
 
-    fn fill(&mut self, deadline: Instant) -> Result<(), ReadErr> {
-        match self
-            .chunks
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
-            Ok(c) => {
-                self.buf.extend_from_slice(&c);
-                Ok(())
+    fn fill(&mut self, deadline: Instant, cancel: Option<&CancelHandle>) -> Result<(), ReadErr> {
+        let mut poll = POLL_START;
+        loop {
+            if cancel.is_some_and(CancelHandle::is_cancelled) {
+                return Err(ReadErr::Cancelled);
             }
-            Err(RecvTimeoutError::Timeout) => Err(ReadErr::Timeout),
-            Err(RecvTimeoutError::Disconnected) => Err(ReadErr::Closed),
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(ReadErr::Timeout);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let wait = if cancel.is_some() {
+                let (w, next) = poll_backoff(poll, remaining);
+                poll = next;
+                w
+            } else {
+                remaining
+            };
+            match self.chunks.recv_timeout(wait) {
+                Ok(c) => {
+                    self.buf.extend_from_slice(&c);
+                    return Ok(());
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if cancel.is_none() || Instant::now() >= deadline {
+                        return Err(ReadErr::Timeout);
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    if cancel.is_some_and(CancelHandle::is_cancelled) {
+                        return Err(ReadErr::Cancelled);
+                    }
+                    return Err(ReadErr::Closed);
+                }
+            }
         }
     }
 
     /// The next line of session output, without its newline.
-    fn read_line(&mut self, deadline: Instant) -> Result<String, ReadErr> {
+    fn read_line(
+        &mut self,
+        deadline: Instant,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<String, ReadErr> {
         loop {
             if let Some(i) = self.buf.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = self.buf.drain(..=i).collect();
                 return Ok(String::from_utf8_lossy(&line[..i]).into_owned());
             }
-            self.fill(deadline)?;
+            self.fill(deadline, cancel)?;
         }
     }
 
     /// Exactly `n` bytes of session output.
-    fn read_exact(&mut self, n: usize, deadline: Instant) -> Result<Vec<u8>, ReadErr> {
+    fn read_exact(
+        &mut self,
+        n: usize,
+        deadline: Instant,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<Vec<u8>, ReadErr> {
         while self.buf.len() < n {
-            self.fill(deadline)?;
+            self.fill(deadline, cancel)?;
         }
         Ok(self.buf.drain(..n).collect())
     }
 
-    /// Kill the session and everything it started.
-    pub fn kill(&mut self) {
+    fn kill_process(&mut self) {
         #[cfg(unix)]
         {
             let pgid = self.child.id() as i32;
@@ -1183,9 +1243,30 @@ impl Session {
         let _ = self.child.wait();
     }
 
+    /// Kill the session and everything it started, removing its local scratch directory.
+    pub fn kill(&mut self) {
+        self.kill_process();
+        if self.is_local && !self.tmp.is_empty() {
+            let _ = std::fs::remove_dir_all(&self.tmp);
+        }
+    }
+
     /// Run `command` to completion. `cwd: Some(dir)` runs it in a subshell in `dir`, so nothing
     /// it does persists; `None` runs it in the session itself, so `cd` and `export` carry over.
     pub fn run(&mut self, command: &str, cwd: Option<&Path>, timeout: Duration) -> RunResult {
+        self.run_cancellable(command, cwd, timeout, None)
+    }
+
+    fn run_cancellable(
+        &mut self,
+        command: &str,
+        cwd: Option<&Path>,
+        timeout: Duration,
+        cancel: Option<&CancelHandle>,
+    ) -> RunResult {
+        if cancel.is_some_and(CancelHandle::is_cancelled) {
+            return RunResult::Cancelled;
+        }
         let id = self.next;
         self.next += 1;
         let (out, err) = (
@@ -1201,20 +1282,32 @@ impl Session {
             ),
             None => "eval \"$__blyte_c\"".to_string(),
         };
-        // `|| true` on the protocol's own reads: a model's `set -e` must not end the session
-        // because `read` reports end of input. LC_ALL=C makes `${#var}` count bytes; the
-        // model's LC_ALL is put back afterwards.
-        // Recreate tmp before each command so output redirects succeed even if a command deleted it.
+        let safe_path = "${PATH:+${PATH}:}${__blyte_p:+${__blyte_p}:}/usr/bin:/bin";
+        let cleanup_cmd = if self.is_local {
+            String::new()
+        } else {
+            format!("PATH=\"{safe_path}\" command rm -f -- {qo} {qe} 2>/dev/null\n")
+        };
         let script = format!(
-            "IFS= read -r -d '' __blyte_c <<'{delim}' || true\n{command}\n{delim}\n\
-             [ -d {qt} ] || mkdir -p {qt} 2>/dev/null; {body} </dev/null >{qo} 2>{qe}; __blyte_r=$?; \
-             IFS= read -r -d '' __blyte_o <{qo} || true; \
-             IFS= read -r -d '' __blyte_e <{qe} || true; \
-             __blyte_l=${{LC_ALL-__blyte_unset__}}; LC_ALL=C; \
-             printf '__BLYTE_{id}__ %s %s %s\\n%s%s' \"$__blyte_r\" \"${{#__blyte_o}}\" \
-             \"${{#__blyte_e}}\" \"$__blyte_o\" \"$__blyte_e\"; \
-             if [ \"$__blyte_l\" = __blyte_unset__ ]; then unset LC_ALL; else LC_ALL=$__blyte_l; fi; \
-             unset __blyte_c __blyte_o __blyte_e __blyte_l\n"
+            "__blyte_e_on=0; case $- in *e*) __blyte_e_on=1; set +e ;; esac\n\
+             IFS= read -r -d '' __blyte_c <<'{delim}'\n{command}\n{delim}\n\
+             [ -d {qt} ] || PATH=\"{safe_path}\" command mkdir -p {qt} 2>/dev/null\n\
+             if [ \"$__blyte_e_on\" = 1 ]; then set -e; fi\n\
+             __blyte_r=0; {body} </dev/null >{qo} 2>{qe} || __blyte_r=$?\n\
+             __blyte_e_on=0; case $- in *e*) __blyte_e_on=1; set +e ;; esac\n\
+             __blyte_no=0; [ -s {qo} ] && __blyte_no=$(LC_ALL=C PATH=\"{safe_path}\" command wc -c < {qo})\n\
+             __blyte_ne=0; [ -s {qe} ] && __blyte_ne=$(LC_ALL=C PATH=\"{safe_path}\" command wc -c < {qe})\n\
+             printf '__BLYTE_{id}__ %d %d %d\\n' \"$__blyte_r\" \"${{__blyte_no:-0}}\" \"${{__blyte_ne:-0}}\"\n\
+             if [ \"${{__blyte_no:-0}}\" -gt 0 ] && [ \"${{__blyte_ne:-0}}\" -gt 0 ]; then \
+                 PATH=\"{safe_path}\" command cat -- {qo} {qe}; \
+             elif [ \"${{__blyte_no:-0}}\" -gt 0 ]; then \
+                 PATH=\"{safe_path}\" command cat -- {qo}; \
+             elif [ \"${{__blyte_ne:-0}}\" -gt 0 ]; then \
+                 PATH=\"{safe_path}\" command cat -- {qe}; \
+             fi\n\
+             {cleanup_cmd}\
+             unset __blyte_c __blyte_no __blyte_ne __blyte_r\n\
+             if [ \"$__blyte_e_on\" = 1 ]; then unset __blyte_e_on; set -e; else unset __blyte_e_on; fi\n"
         );
         if self.send(&script).is_err() {
             return RunResult::Died { out, err };
@@ -1223,11 +1316,12 @@ impl Session {
         let deadline = Instant::now() + timeout;
         let fail = |e: ReadErr, out: String, err: String| match e {
             ReadErr::Timeout => RunResult::TimedOut { out, err },
+            ReadErr::Cancelled => RunResult::Cancelled,
             ReadErr::Closed => RunResult::Died { out, err },
             ReadErr::Malformed(msg) => RunResult::Failed(msg),
         };
         let header = loop {
-            match self.read_line(deadline) {
+            match self.read_line(deadline, cancel) {
                 Ok(l) => {
                     if let Some(rest) = l.strip_prefix(&marker) {
                         break rest.to_string();
@@ -1240,12 +1334,18 @@ impl Session {
             Ok(parsed) => parsed,
             Err(msg) => return fail(ReadErr::Malformed(msg), out, err),
         };
-        match self.read_exact(no + ne, deadline) {
-            Ok(bytes) => RunResult::Done(Output {
-                stdout: String::from_utf8_lossy(&bytes[..no]).into_owned(),
-                stderr: String::from_utf8_lossy(&bytes[no..]).into_owned(),
-                exit_code,
-            }),
+        match self.read_exact(no + ne, deadline, cancel) {
+            Ok(bytes) => {
+                if self.is_local {
+                    let _ = std::fs::remove_file(&out);
+                    let _ = std::fs::remove_file(&err);
+                }
+                RunResult::Done(Output {
+                    stdout: String::from_utf8_lossy(&bytes[..no]).into_owned(),
+                    stderr: String::from_utf8_lossy(&bytes[no..]).into_owned(),
+                    exit_code,
+                })
+            }
             Err(e) => fail(e, out, err),
         }
     }
@@ -1256,6 +1356,9 @@ impl Session {
         let deadline = Instant::now() + Duration::from_millis(300);
         while Instant::now() < deadline {
             if let Ok(Some(_)) = self.child.try_wait() {
+                if self.is_local && !self.tmp.is_empty() {
+                    let _ = std::fs::remove_dir_all(&self.tmp);
+                }
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -1285,6 +1388,7 @@ struct UserSession {
 pub struct PersistentShell {
     launcher: Launcher,
     profile_builder: Option<ProfileBuilder>,
+    cancel: Option<Arc<CancelHandle>>,
     harness: Mutex<Option<Session>>,
     user: Mutex<Option<UserSession>>,
     fallback: Box<dyn Shell>,
@@ -1296,6 +1400,7 @@ impl PersistentShell {
         Self {
             launcher,
             profile_builder: None,
+            cancel: None,
             harness: Mutex::new(None),
             user: Mutex::new(None),
             fallback,
@@ -1307,6 +1412,12 @@ impl PersistentShell {
         self
     }
 
+    pub fn with_cancel(mut self, cancel: Arc<CancelHandle>) -> Self {
+        self.cancel = Some(cancel);
+        self.fallback = self.launcher.fallback_with_cancel(self.cancel.clone());
+        self
+    }
+
     pub fn with_tmpdir(mut self, tmpdir: Option<PathBuf>) -> Self {
         if let Launcher::Local {
             tmpdir: ref mut slot,
@@ -1314,7 +1425,7 @@ impl PersistentShell {
         } = self.launcher
         {
             *slot = tmpdir;
-            self.fallback = self.launcher.fallback();
+            self.fallback = self.launcher.fallback_with_cancel(self.cancel.clone());
         }
         self
     }
@@ -1326,7 +1437,7 @@ impl PersistentShell {
                 extra_env.push(pair);
             }
         }
-        self.fallback = self.launcher.fallback();
+        self.fallback = self.launcher.fallback_with_cancel(self.cancel.clone());
         self
     }
 
@@ -1360,14 +1471,30 @@ impl PersistentShell {
     pub fn is_persistent(&self) -> bool {
         let mut g = self.harness.lock().unwrap_or_else(|e| e.into_inner());
         if g.is_none() {
-            *g = Session::start(&self.launcher).ok();
+            *g = Session::start_with_marker(&self.launcher, false, self.cancel.as_deref()).ok();
         }
         g.is_some()
+    }
+
+    fn cleanup_tmp_dir(&self, fallback: &dyn Shell, tmp: &str) {
+        if tmp.is_empty() {
+            return;
+        }
+        if matches!(self.launcher, Launcher::Local { .. }) {
+            let _ = std::fs::remove_dir_all(tmp);
+        } else {
+            let _ = fallback.exec(
+                &format!("rm -rf -- {}", quote(tmp)),
+                Path::new("/"),
+                Duration::from_secs(10),
+            );
+        }
     }
 
     fn collect_aborted_output(
         &self,
         fallback: &dyn Shell,
+        tmp: &str,
         out: &str,
         err: &str,
         note: String,
@@ -1384,6 +1511,7 @@ impl PersistentShell {
                 .unwrap_or_default()
         };
         let (stdout, stderr) = (cat(out), cat(err));
+        self.cleanup_tmp_dir(fallback, tmp);
         Output {
             stdout,
             stderr: format!("{stderr}{note}"),
@@ -1398,16 +1526,42 @@ impl PersistentShell {
         cwd: &Path,
         timeout: Duration,
     ) -> Option<Result<Output, String>> {
+        if self
+            .cancel
+            .as_deref()
+            .is_some_and(CancelHandle::is_cancelled)
+        {
+            return Some(Err("command cancelled".into()));
+        }
         let mut g = self.harness.lock().unwrap_or_else(|e| e.into_inner());
         if g.is_none() {
-            *g = Session::start_with_marker(&self.launcher, false).ok();
+            match Session::start_with_marker(&self.launcher, false, self.cancel.as_deref()) {
+                Ok(session) => *g = Some(session),
+                Err(e) if e == "command cancelled" => return Some(Err(e)),
+                Err(_) => return None,
+            }
         }
         let session = g.as_mut()?;
-        let (out, err, note, code) = match session.run(command, Some(cwd), timeout) {
+        let tmp = session.tmp.clone();
+        let (out, err, note, code) = match session.run_cancellable(
+            command,
+            Some(cwd),
+            timeout,
+            self.cancel.as_deref(),
+        ) {
             RunResult::Done(o) => return Some(Ok(o)),
+            RunResult::Cancelled => {
+                session.kill();
+                *g = None;
+                drop(g);
+                self.cleanup_tmp_dir(self.launcher.fallback().as_ref(), &tmp);
+                return Some(Err("command cancelled".into()));
+            }
             RunResult::Failed(msg) => {
                 session.kill();
                 *g = None;
+                drop(g);
+                self.cleanup_tmp_dir(self.launcher.fallback().as_ref(), &tmp);
                 return Some(Err(msg));
             }
             RunResult::TimedOut { out, err } => (
@@ -1424,11 +1578,13 @@ impl PersistentShell {
                 1,
             ),
         };
-        session.kill();
+        session.kill_process();
         *g = None;
         drop(g);
+        let cleanup_fallback = self.launcher.fallback();
         Some(Ok(self.collect_aborted_output(
-            self.fallback.as_ref(),
+            cleanup_fallback.as_ref(),
+            &tmp,
             &out,
             &err,
             note,
@@ -1437,6 +1593,13 @@ impl PersistentShell {
     }
 
     fn run_user(&self, command: &str, cwd: &Path, timeout: Duration) -> Result<Output, String> {
+        if self
+            .cancel
+            .as_deref()
+            .is_some_and(CancelHandle::is_cancelled)
+        {
+            return Err("command cancelled".into());
+        }
         let desired_profile = match &self.profile_builder {
             Some(builder) => Some(builder()?),
             None => None,
@@ -1455,9 +1618,12 @@ impl PersistentShell {
         let mut saved_cwd = None;
         if let (Some(desired), Some(existing)) = (&desired_profile, g.as_mut()) {
             if existing.profile.as_ref() != Some(desired) {
-                if let RunResult::Done(o) =
-                    existing.session.run("pwd", None, Duration::from_secs(5))
-                {
+                if let RunResult::Done(o) = existing.session.run_cancellable(
+                    "pwd",
+                    None,
+                    Duration::from_secs(5),
+                    self.cancel.as_deref(),
+                ) {
                     if o.exit_code == 0 {
                         let dir = o.stdout.trim_end_matches(&['\n', '\r'][..]);
                         if !dir.is_empty() {
@@ -1472,13 +1638,14 @@ impl PersistentShell {
         }
 
         if g.is_none() {
-            match Session::start_with_marker(&launcher, true) {
+            match Session::start_with_marker(&launcher, true, self.cancel.as_deref()) {
                 Ok(mut session) => {
                     if let Some(dir) = saved_cwd {
-                        let _ = session.run(
+                        let _ = session.run_cancellable(
                             &format!("cd -- {}", quote(&dir.to_string_lossy())),
                             None,
                             Duration::from_secs(5),
+                            self.cancel.as_deref(),
                         );
                     }
                     *g = Some(UserSession {
@@ -1486,10 +1653,13 @@ impl PersistentShell {
                         profile: desired_profile,
                     });
                 }
+                Err(e) if e == "command cancelled" => return Err(e),
                 Err(_) => {
                     drop(g);
                     let mut out = if self.profile_builder.is_some() {
-                        launcher.fallback().exec_user(command, cwd, timeout)?
+                        launcher
+                            .fallback_with_cancel(self.cancel.clone())
+                            .exec_user(command, cwd, timeout)?
                     } else {
                         self.fallback.exec_user(command, cwd, timeout)?
                     };
@@ -1502,15 +1672,40 @@ impl PersistentShell {
         }
 
         let user = g.as_mut().unwrap();
-        let mut output = match user.session.run(command, None, timeout) {
+        let tmp = user.session.tmp.clone();
+        let mut output = match user.session.run_cancellable(
+            command,
+            None,
+            timeout,
+            self.cancel.as_deref(),
+        ) {
             RunResult::Done(o) => o,
+            RunResult::Cancelled => {
+                user.session.kill();
+                *g = None;
+                drop(g);
+                let cleanup_fallback = if self.profile_builder.is_some() {
+                    launcher.fallback()
+                } else {
+                    self.launcher.fallback()
+                };
+                self.cleanup_tmp_dir(cleanup_fallback.as_ref(), &tmp);
+                return Err("command cancelled".into());
+            }
             RunResult::Failed(msg) => {
                 user.session.kill();
                 *g = None;
+                drop(g);
+                let cleanup_fallback = if self.profile_builder.is_some() {
+                    launcher.fallback()
+                } else {
+                    self.launcher.fallback()
+                };
+                self.cleanup_tmp_dir(cleanup_fallback.as_ref(), &tmp);
                 return Err(msg);
             }
             RunResult::TimedOut { out, err } => {
-                user.session.kill();
+                user.session.kill_process();
                 *g = None;
                 drop(g);
                 let fallback = if self.profile_builder.is_some() {
@@ -1520,6 +1715,7 @@ impl PersistentShell {
                 };
                 self.collect_aborted_output(
                     fallback.as_ref(),
+                    &tmp,
                     &out,
                     &err,
                     format!("\n[killed by blyte after {}s]", timeout.as_secs()),
@@ -1527,7 +1723,7 @@ impl PersistentShell {
                 )
             }
             RunResult::Died { out, err } => {
-                user.session.kill();
+                user.session.kill_process();
                 *g = None;
                 drop(g);
                 let fallback = if self.profile_builder.is_some() {
@@ -1537,6 +1733,7 @@ impl PersistentShell {
                 };
                 self.collect_aborted_output(
                     fallback.as_ref(),
+                    &tmp,
                     &out,
                     &err,
                     "[the shell exited; the next command starts a fresh shell in the workspace root]"

@@ -12,10 +12,12 @@ pub struct GrantRules<'a> {
     pub own_protected: &'a [PathBuf],
     /// Temp folders that may be dropped and replaced by a private one.
     pub temp_dirs: &'a [PathBuf],
-    /// Folders granted by their children when they contain a protected path (`$HOME/.cargo`).
+    /// Folders granted by their children when they contain a protected or write-protected path.
     pub carve_dirs: &'a [PathBuf],
     /// Child names of a carved folder that are not granted for writes.
     pub carve_write_excluded: &'a [&'a str],
+    /// Paths under carved folders that are not granted for writes (while still readable).
+    pub write_protected: &'a [PathBuf],
     /// Read grants that may be replaced by their parts when they contain a protected path.
     pub descend_dirs: &'a [PathBuf],
     /// Folders that are never granted and never listed while descending.
@@ -38,6 +40,7 @@ struct ResolvedRules<'a> {
     temp_dirs: Vec<PathBuf>,
     carve_dirs: Vec<PathBuf>,
     carve_write_excluded: &'a [&'a str],
+    write_protected: Vec<PathBuf>,
     descend_dirs: Vec<PathBuf>,
     descend_stop: Vec<(&'a PathBuf, PathBuf)>,
     user_allow_read: Vec<PathBuf>,
@@ -117,6 +120,68 @@ fn descend(
     Ok(())
 }
 
+fn carve_dir(
+    dir: &Path,
+    is_write: bool,
+    is_top: bool,
+    rules: &ResolvedRules<'_>,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot read {}: {e}", dir.display())),
+    };
+    let mut children = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        children.push(entry.path());
+    }
+    children.sort();
+    for child in children {
+        let child_res = super::resolve_protected_prefix(&child)?;
+        let touches_protected = rules
+            .protected
+            .iter()
+            .any(|(_, p_res)| p_res.starts_with(&child_res) || child_res.starts_with(p_res));
+        if touches_protected {
+            continue;
+        }
+        if is_write {
+            if is_top
+                && rules
+                    .carve_write_excluded
+                    .iter()
+                    .any(|ex| child.file_name() == Some(OsStr::new(ex)))
+            {
+                continue;
+            }
+            if rules
+                .write_protected
+                .iter()
+                .any(|w_res| child_res.starts_with(w_res))
+            {
+                continue;
+            }
+            if rules
+                .write_protected
+                .iter()
+                .any(|w_res| w_res.starts_with(&child_res) && *w_res != child_res)
+            {
+                let meta = std::fs::symlink_metadata(&child)
+                    .map_err(|e| format!("cannot read {}: {e}", child.display()))?;
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                carve_dir(&child, true, false, rules, out)?;
+                continue;
+            }
+        }
+        out.push(child);
+    }
+    Ok(())
+}
+
 fn confine_list(
     grants: Vec<PathBuf>,
     is_write: bool,
@@ -135,8 +200,14 @@ fn confine_list(
             .protected
             .iter()
             .find(|(_, p_res)| g_res.starts_with(p_res));
+        let strictly_contains_write_protected = is_write
+            && rules.carve_dirs.contains(&g_res)
+            && rules
+                .write_protected
+                .iter()
+                .any(|w_res| w_res.starts_with(&g_res) && *w_res != g_res);
 
-        if contained.is_none() && enclosing.is_none() {
+        if contained.is_none() && enclosing.is_none() && !strictly_contains_write_protected {
             out.push(g);
             continue;
         }
@@ -169,36 +240,11 @@ fn confine_list(
             .protected
             .iter()
             .any(|(_, p_res)| p_res.starts_with(&g_res) && *p_res != g_res);
-        if enclosing.is_none() && strictly_contains_protected && rules.carve_dirs.contains(&g_res) {
-            let entries = match std::fs::read_dir(&g) {
-                Ok(e) => e,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(format!("cannot read {}: {e}", g.display())),
-            };
-            let mut children = Vec::new();
-            for entry in entries {
-                let entry = entry.map_err(|e| format!("cannot read {}: {e}", g.display()))?;
-                children.push(entry.path());
-            }
-            children.sort();
-            for child in children {
-                let child_res = super::resolve_protected_prefix(&child)?;
-                let touches_protected = rules.protected.iter().any(|(_, p_res)| {
-                    p_res.starts_with(&child_res) || child_res.starts_with(p_res)
-                });
-                if touches_protected {
-                    continue;
-                }
-                if is_write
-                    && rules
-                        .carve_write_excluded
-                        .iter()
-                        .any(|ex| child.file_name() == Some(OsStr::new(ex)))
-                {
-                    continue;
-                }
-                out.push(child);
-            }
+        if enclosing.is_none()
+            && (strictly_contains_protected || strictly_contains_write_protected)
+            && rules.carve_dirs.contains(&g_res)
+        {
+            carve_dir(&g, is_write, true, rules, &mut out)?;
             continue;
         }
 
@@ -248,6 +294,7 @@ pub fn confine_grants(
         temp_dirs: resolve_paths(rules.temp_dirs)?,
         carve_dirs: resolve_paths(rules.carve_dirs)?,
         carve_write_excluded: rules.carve_write_excluded,
+        write_protected: resolve_paths(rules.write_protected)?,
         descend_dirs: resolve_paths(rules.descend_dirs)?,
         descend_stop: resolve_pairs(rules.descend_stop)?,
         user_allow_read: resolve_paths(rules.user_allow_read)?,
@@ -333,6 +380,7 @@ mod tests {
             temp_dirs: &[],
             carve_dirs: &[],
             carve_write_excluded: &[],
+            write_protected: &[],
             descend_dirs: &[],
             descend_stop: &[],
             user_allow_read: &[],
@@ -371,14 +419,8 @@ mod tests {
         let protected = [tmp.join("home/.aws")];
         let temp_dirs = [tmp.clone()];
         let rules = GrantRules {
-            protected: &protected,
-            own_protected: &[],
             temp_dirs: &temp_dirs,
-            carve_dirs: &[],
-            carve_write_excluded: &[],
-            descend_dirs: &[],
-            descend_stop: &[],
-            user_allow_read: &[],
+            ..empty_rules(&protected)
         };
 
         let got = confine_grants(
@@ -438,14 +480,8 @@ mod tests {
         let protected = [aws.clone()];
         let allow = [aws.clone()];
         let rules = GrantRules {
-            protected: &protected,
-            own_protected: &[],
-            temp_dirs: &[],
-            carve_dirs: &[],
-            carve_write_excluded: &[],
-            descend_dirs: &[],
-            descend_stop: &[],
             user_allow_read: &allow,
+            ..empty_rules(&protected)
         };
 
         let got = confine_grants(vec![], vec![aws.clone()], &rules).unwrap();
@@ -460,14 +496,9 @@ mod tests {
         let own = [env.clone()];
         let allow = [env.clone()];
         let rules = GrantRules {
-            protected: &protected,
             own_protected: &own,
-            temp_dirs: &[],
-            carve_dirs: &[],
-            carve_write_excluded: &[],
-            descend_dirs: &[],
-            descend_stop: &[],
             user_allow_read: &allow,
+            ..empty_rules(&protected)
         };
 
         let err = confine_grants(vec![], vec![env], &rules).unwrap_err();
@@ -483,14 +514,8 @@ mod tests {
         let protected = [aws];
         let allow = [home.clone()];
         let rules = GrantRules {
-            protected: &protected,
-            own_protected: &[],
-            temp_dirs: &[],
-            carve_dirs: &[],
-            carve_write_excluded: &[],
-            descend_dirs: &[],
-            descend_stop: &[],
             user_allow_read: &allow,
+            ..empty_rules(&protected)
         };
 
         let err = confine_grants(vec![], vec![home], &rules).unwrap_err();
@@ -511,14 +536,9 @@ mod tests {
         let protected = [cargo.join("credentials.toml"), cargo.join("credentials")];
         let carve_dirs = [cargo.clone()];
         let rules = GrantRules {
-            protected: &protected,
-            own_protected: &[],
-            temp_dirs: &[],
             carve_dirs: &carve_dirs,
             carve_write_excluded: &["bin", "config.toml"],
-            descend_dirs: &[],
-            descend_stop: &[],
-            user_allow_read: &[],
+            ..empty_rules(&protected)
         };
 
         let got = confine_grants(vec![cargo.clone()], vec![cargo.clone()], &rules).unwrap();
@@ -541,14 +561,8 @@ mod tests {
         let protected = [cargo.join("credentials.toml")];
         let carve_dirs = [cargo.clone()];
         let rules = GrantRules {
-            protected: &protected,
-            own_protected: &[],
-            temp_dirs: &[],
             carve_dirs: &carve_dirs,
-            carve_write_excluded: &[],
-            descend_dirs: &[],
-            descend_stop: &[],
-            user_allow_read: &[],
+            ..empty_rules(&protected)
         };
 
         let got = confine_grants(vec![cargo.clone()], vec![cargo], &rules).unwrap();
@@ -565,14 +579,8 @@ mod tests {
         let protected = [root.path().join("home/.aws")];
         let carve_dirs = [cargo.clone()];
         let rules = GrantRules {
-            protected: &protected,
-            own_protected: &[],
-            temp_dirs: &[],
             carve_dirs: &carve_dirs,
-            carve_write_excluded: &[],
-            descend_dirs: &[],
-            descend_stop: &[],
-            user_allow_read: &[],
+            ..empty_rules(&protected)
         };
 
         let got = confine_grants(vec![cargo.clone()], vec![cargo.clone()], &rules).unwrap();
@@ -673,14 +681,9 @@ mod tests {
         let descend_dirs = [v.clone()];
         let descend_stop = [home];
         let rules = GrantRules {
-            protected: &protected,
-            own_protected: &[],
-            temp_dirs: &[],
-            carve_dirs: &[],
-            carve_write_excluded: &[],
             descend_dirs: &descend_dirs,
             descend_stop: &descend_stop,
-            user_allow_read: &[],
+            ..empty_rules(&protected)
         };
 
         let got = confine_grants(vec![], vec![v], &rules).unwrap();
@@ -701,14 +704,8 @@ mod tests {
         let protected = [tokens];
         let descend_dirs = [v.clone()];
         let rules = GrantRules {
-            protected: &protected,
-            own_protected: &[],
-            temp_dirs: &[],
-            carve_dirs: &[],
-            carve_write_excluded: &[],
             descend_dirs: &descend_dirs,
-            descend_stop: &[],
-            user_allow_read: &[],
+            ..empty_rules(&protected)
         };
 
         let got = confine_grants(vec![], vec![v], &rules).unwrap();
@@ -725,14 +722,8 @@ mod tests {
         let protected = [root.path().join("home/.aws")];
         let descend_dirs = [v.clone()];
         let rules = GrantRules {
-            protected: &protected,
-            own_protected: &[],
-            temp_dirs: &[],
-            carve_dirs: &[],
-            carve_write_excluded: &[],
             descend_dirs: &descend_dirs,
-            descend_stop: &[],
-            user_allow_read: &[],
+            ..empty_rules(&protected)
         };
 
         let got = confine_grants(vec![], vec![v.clone()], &rules).unwrap();
@@ -749,14 +740,8 @@ mod tests {
         let protected = [tokens];
         let descend_dirs = [v.clone()];
         let rules = GrantRules {
-            protected: &protected,
-            own_protected: &[],
-            temp_dirs: &[],
-            carve_dirs: &[],
-            carve_write_excluded: &[],
             descend_dirs: &descend_dirs,
-            descend_stop: &[],
-            user_allow_read: &[],
+            ..empty_rules(&protected)
         };
 
         let err = confine_grants(vec![v], vec![], &rules).unwrap_err();
@@ -780,14 +765,8 @@ mod tests {
         let protected = [outside_secret, v_tokens];
         let descend_dirs = [v.path().to_path_buf()];
         let rules = GrantRules {
-            protected: &protected,
-            own_protected: &[],
-            temp_dirs: &[],
-            carve_dirs: &[],
-            carve_write_excluded: &[],
             descend_dirs: &descend_dirs,
-            descend_stop: &[],
-            user_allow_read: &[],
+            ..empty_rules(&protected)
         };
 
         let err = confine_grants(vec![], vec![v.path().to_path_buf()], &rules).unwrap_err();
@@ -803,17 +782,72 @@ mod tests {
         let descend_dirs = [v.clone()];
         let descend_stop = [home];
         let rules = GrantRules {
-            protected: &protected,
-            own_protected: &[],
-            temp_dirs: &[],
-            carve_dirs: &[],
-            carve_write_excluded: &[],
             descend_dirs: &descend_dirs,
             descend_stop: &descend_stop,
-            user_allow_read: &[],
+            ..empty_rules(&protected)
         };
 
         let got = confine_grants(vec![], vec![v], &rules).unwrap();
         assert!(got.read.is_empty());
+    }
+
+    #[test]
+    fn carves_gradle_m2_and_local_share_write_protected_paths_while_keeping_reads() {
+        let root = tempfile::tempdir().unwrap();
+        let gradle = root.path().join(".gradle");
+        let m2 = root.path().join(".m2");
+        let share = root.path().join(".local/share");
+
+        std::fs::create_dir_all(gradle.join("caches")).unwrap();
+        std::fs::create_dir_all(gradle.join("init.d")).unwrap();
+        std::fs::create_dir_all(m2.join("repository")).unwrap();
+        std::fs::write(m2.join("settings.xml"), "<settings/>").unwrap();
+        std::fs::create_dir_all(share.join("pnpm")).unwrap();
+        std::fs::create_dir_all(share.join("uv/python")).unwrap();
+        std::fs::create_dir_all(share.join("uv/tools")).unwrap();
+        std::fs::create_dir_all(share.join("mise")).unwrap();
+        std::fs::create_dir_all(share.join("pipx")).unwrap();
+        std::fs::create_dir_all(share.join("keyrings")).unwrap();
+
+        let carve_dirs = [gradle.clone(), m2.clone(), share.clone()];
+        let write_protected = [
+            gradle.join("init.d"),
+            m2.join("settings.xml"),
+            share.join("uv/tools"),
+            share.join("mise"),
+            share.join("pipx"),
+            share.join("keyrings"),
+        ];
+        let rules = GrantRules {
+            carve_dirs: &carve_dirs,
+            write_protected: &write_protected,
+            ..empty_rules(&[])
+        };
+
+        let got = confine_grants(
+            vec![gradle.clone(), m2.clone(), share.clone()],
+            vec![
+                gradle.clone(),
+                m2.clone(),
+                share.join("uv"),
+                share.join("mise"),
+            ],
+            &rules,
+        )
+        .unwrap();
+
+        assert_eq!(
+            got.write,
+            vec![
+                gradle.join("caches"),
+                m2.join("repository"),
+                share.join("pnpm"),
+                share.join("uv/python"),
+            ]
+        );
+        assert_eq!(
+            got.read,
+            vec![gradle, m2, share.join("uv"), share.join("mise")]
+        );
     }
 }

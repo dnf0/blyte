@@ -616,3 +616,231 @@ fn claim_check_runs_in_the_reserve_after_the_loop_runs_out() {
         timeouts[1]
     );
 }
+
+struct AdvancingTurnProvider {
+    clock: Arc<FakeClock>,
+    advance_by: Duration,
+    calls: Vec<ToolCall>,
+    served: AtomicUsize,
+}
+
+impl Provider for AdvancingTurnProvider {
+    fn complete(&self, _req: &Request) -> Result<Response, ProviderError> {
+        let idx = self.served.fetch_add(1, Ordering::SeqCst);
+        self.clock.advance(self.advance_by);
+        if idx == 0 {
+            Ok(Response {
+                text: String::new(),
+                tool_calls: self.calls.clone(),
+                finish_reason: Some("STOP".into()),
+                ..Default::default()
+            })
+        } else {
+            Ok(Response {
+                text: "done".into(),
+                tool_calls: Vec::new(),
+                finish_reason: Some("STOP".into()),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn model_id(&self) -> String {
+        "fake/advancing".into()
+    }
+}
+
+fn assert_all_tool_calls_paired(history: &[blyte_provider::Message]) {
+    let calls: Vec<(&str, &str)> = history
+        .iter()
+        .filter_map(|m| match m {
+            blyte_provider::Message::ToolCall { id, name, .. } => {
+                Some((id.as_str(), name.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    let results: Vec<(&str, &str)> = history
+        .iter()
+        .filter_map(|m| match m {
+            blyte_provider::Message::ToolResult { id, name, .. } => {
+                Some((id.as_str(), name.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls, results,
+        "unpaired ToolCall/ToolResult in {history:#?}"
+    );
+}
+
+#[test]
+fn deadline_during_parallel_tool_batch_backfills_aborted_tool_results() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+
+    let clock = FakeClock::new();
+    let shell = RecordingShell::new();
+    let provider = AdvancingTurnProvider {
+        clock: Arc::clone(&clock),
+        advance_by: Duration::from_secs(5),
+        calls: vec![
+            ToolCall {
+                id: "p1".into(),
+                name: "read".into(),
+                arguments: json!({"path": "a.txt"}),
+                signature: None,
+            },
+            ToolCall {
+                id: "p2".into(),
+                name: "read".into(),
+                arguments: json!({"path": "b.txt"}),
+                signature: None,
+            },
+        ],
+        served: AtomicUsize::new(0),
+    };
+    let runner = Runner {
+        provider: &provider,
+        shell: &shell,
+        fs: &LocalFs,
+        context: &Conversational,
+        root: dir.path().to_path_buf(),
+        budget: Budget {
+            max_turns: 5,
+            max_gate_attempts: 1,
+            max_duration: Some(Duration::from_secs(2)),
+        },
+        rollback: false,
+        on_event: None,
+        research: false,
+        claim_check: false,
+        base_check: blyte_agent::run::BaseCheck::None,
+    };
+
+    let mut state = State::new("read files", "");
+    state.runtime.conversation = Some(Vec::new());
+    let (outcome, _) = runner.run_with_clock(&mut state, &|| clock.now());
+
+    assert_eq!(outcome, Outcome::BudgetExhausted);
+    let history = state.runtime.conversation.as_deref().unwrap();
+    assert_all_tool_calls_paired(history);
+    let aborted: Vec<_> = history
+        .iter()
+        .filter(|m| {
+            matches!(
+                m,
+                blyte_provider::Message::ToolResult { is_error: true, .. }
+            )
+        })
+        .collect();
+    assert_eq!(aborted.len(), 2);
+}
+
+struct ClockAdvancingUserShell {
+    clock: Arc<FakeClock>,
+    advance_by: Duration,
+}
+
+impl Shell for ClockAdvancingUserShell {
+    fn describe(&self) -> String {
+        "clock advancing user shell".into()
+    }
+
+    fn available_binaries(
+        &self,
+        _cwd: &Path,
+        _candidates: &[&'static str],
+    ) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+
+    fn exec(&self, _command: &str, _cwd: &Path, _timeout: Duration) -> Result<Output, String> {
+        Ok(Output {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: 0,
+        })
+    }
+
+    fn exec_user(&self, _command: &str, _cwd: &Path, _timeout: Duration) -> Result<Output, String> {
+        self.clock.advance(self.advance_by);
+        Ok(Output {
+            stdout: "ok\n".into(),
+            stderr: String::new(),
+            exit_code: 0,
+        })
+    }
+}
+
+#[test]
+fn deadline_during_sequential_tool_batch_backfills_remaining_tool_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new();
+    let shell = ClockAdvancingUserShell {
+        clock: Arc::clone(&clock),
+        advance_by: Duration::from_secs(5),
+    };
+    let provider = AdvancingTurnProvider {
+        clock: Arc::clone(&clock),
+        advance_by: Duration::from_secs(0),
+        calls: vec![
+            ToolCall {
+                id: "s1".into(),
+                name: "bash".into(),
+                arguments: json!({"command": "echo first"}),
+                signature: None,
+            },
+            ToolCall {
+                id: "s2".into(),
+                name: "bash".into(),
+                arguments: json!({"command": "echo second"}),
+                signature: None,
+            },
+            ToolCall {
+                id: "s3".into(),
+                name: "bash".into(),
+                arguments: json!({"command": "echo third"}),
+                signature: None,
+            },
+        ],
+        served: AtomicUsize::new(0),
+    };
+    let runner = Runner {
+        provider: &provider,
+        shell: &shell,
+        fs: &LocalFs,
+        context: &Conversational,
+        root: dir.path().to_path_buf(),
+        budget: Budget {
+            max_turns: 5,
+            max_gate_attempts: 1,
+            max_duration: Some(Duration::from_secs(2)),
+        },
+        rollback: false,
+        on_event: None,
+        research: false,
+        claim_check: false,
+        base_check: blyte_agent::run::BaseCheck::None,
+    };
+
+    let mut state = State::new("run commands", "");
+    state.runtime.conversation = Some(Vec::new());
+    let (outcome, _) = runner.run_with_clock(&mut state, &|| clock.now());
+
+    assert_eq!(outcome, Outcome::BudgetExhausted);
+    let history = state.runtime.conversation.as_deref().unwrap();
+    assert_all_tool_calls_paired(history);
+    let results: Vec<(&str, bool)> = history
+        .iter()
+        .filter_map(|m| match m {
+            blyte_provider::Message::ToolResult { id, is_error, .. } => {
+                Some((id.as_str(), *is_error))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, vec![("s1", false), ("s2", true), ("s3", true)]);
+}

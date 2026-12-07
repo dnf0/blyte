@@ -723,15 +723,24 @@ mod linux {
         let ws = tempfile::tempdir().unwrap();
 
         for dir in [
+            ".gradle/caches",
+            ".gradle/init.d",
+            ".m2/repository",
             ".local/bin",
             ".local/lib",
-            ".local/share",
+            ".local/share/pnpm",
+            ".local/share/uv/python",
+            ".local/share/uv/tools",
+            ".local/share/mise",
+            ".local/share/pipx",
+            ".local/share/keyrings",
             ".rustup",
             "go/bin",
             "go/pkg",
         ] {
             std::fs::create_dir_all(home.path().join(dir)).unwrap();
         }
+        std::fs::write(home.path().join(".m2/settings.xml"), "<settings/>").unwrap();
 
         let _env = EnvGuard::set_home(Some(home.path()));
 
@@ -742,15 +751,35 @@ mod linux {
                 conversation_allowed(ws.path()).unwrap(),
             ),
         ] {
-            assert!(
-                allowed.contains(&home.path().join(".local/share")),
-                "{label}: expected .local/share in {allowed:?}"
-            );
-            assert!(
-                allowed.contains(&home.path().join("go/pkg")),
-                "{label}: expected go/pkg in {allowed:?}"
-            );
-            for excluded in [".local/bin", ".local/lib", ".rustup", "go", "go/bin"] {
+            for expected in [
+                ".gradle/caches",
+                ".m2/repository",
+                ".local/share/pnpm",
+                ".local/share/uv/python",
+                "go/pkg",
+            ] {
+                assert!(
+                    allowed.contains(&home.path().join(expected)),
+                    "{label}: expected {expected} in {allowed:?}"
+                );
+            }
+            for excluded in [
+                ".gradle",
+                ".gradle/init.d",
+                ".m2",
+                ".m2/settings.xml",
+                ".local/bin",
+                ".local/lib",
+                ".local/share",
+                ".local/share/uv",
+                ".local/share/uv/tools",
+                ".local/share/mise",
+                ".local/share/pipx",
+                ".local/share/keyrings",
+                ".rustup",
+                "go",
+                "go/bin",
+            ] {
                 assert!(
                     !allowed.contains(&home.path().join(excluded)),
                     "{label}: {excluded} must not be in {allowed:?}"

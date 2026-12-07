@@ -162,6 +162,52 @@ fn read_numbers_lines_so_edits_can_be_precise() {
 }
 
 #[test]
+fn read_empty_file_returns_ok_marker_for_default_or_line_one() {
+    let d = ws();
+    std::fs::write(d.path().join("empty.txt"), "").unwrap();
+
+    let default_read = execute(
+        d.path(),
+        &LocalShell,
+        &LocalFs,
+        "read",
+        &json!({"path": "empty.txt"}),
+    );
+    assert!(!default_read.is_error, "{default_read:?}");
+    assert_eq!(default_read.content, "(empty file)");
+
+    let line_one = execute(
+        d.path(),
+        &LocalShell,
+        &LocalFs,
+        "read",
+        &json!({"path": "empty.txt", "start_line": 1}),
+    );
+    assert!(!line_one.is_error, "{line_one:?}");
+    assert_eq!(line_one.content, "(empty file)");
+
+    let line_one_range = execute(
+        d.path(),
+        &LocalShell,
+        &LocalFs,
+        "read",
+        &json!({"path": "empty.txt", "start_line": 1, "end_line": 10}),
+    );
+    assert!(!line_one_range.is_error, "{line_one_range:?}");
+    assert_eq!(line_one_range.content, "(empty file)");
+
+    let past_end = execute(
+        d.path(),
+        &LocalShell,
+        &LocalFs,
+        "read",
+        &json!({"path": "empty.txt", "start_line": 2}),
+    );
+    assert!(past_end.is_error, "{past_end:?}");
+    assert!(past_end.content.contains("past the end"), "{past_end:?}");
+}
+
+#[test]
 fn distil_keeps_the_tail_because_test_runners_summarise_at_the_end() {
     // Head-only truncation would hide the answer and keep the noise -- the opposite of useful
     // for the 25,105-line `go test` output this exists for (FINDINGS 13.26).

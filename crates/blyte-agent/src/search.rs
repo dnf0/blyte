@@ -254,24 +254,45 @@ pub(crate) fn grep_lines_checked_with(
     })
 }
 
-/// The glob matcher shared by local and container globs. `None` for patterns not handled here
-/// (absolute, `.` or `..` components, a trailing `/`); callers send those to the shell.
-fn glob_matcher(pattern: &str) -> Option<globset::GlobMatcher> {
+fn normalize_glob_pattern(pattern: &str) -> Option<&str> {
     if pattern.is_empty()
         || pattern.starts_with('/')
-        || pattern.ends_with('/')
-        || pattern.split('/').any(|c| c == "." || c == "..")
+        || pattern.contains("$(")
+        || pattern.contains([';', '\'', '`', '\n', '\r', '\0'])
     {
         return None;
     }
+    let mut normalized = pattern;
+    while let Some(rest) = normalized.strip_prefix("./") {
+        normalized = rest;
+    }
+    normalized = normalized.trim_end_matches('/');
+    if normalized.is_empty()
+        || normalized.starts_with('/')
+        || normalized.split('/').any(|c| c == "." || c == "..")
+    {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// The glob matcher shared by local and container globs. Normalizes benign leading `./`
+/// prefixes and trailing `/`, and returns `None` for empty, absolute, `..`, invalid-syntax,
+/// or shell-metacharacter patterns.
+fn glob_matcher(pattern: &str) -> Option<globset::GlobMatcher> {
+    let normalized = normalize_glob_pattern(pattern)?;
     Some(
-        globset::GlobBuilder::new(pattern)
+        globset::GlobBuilder::new(normalized)
             .literal_separator(true)
             .backslash_escape(true)
             .build()
             .ok()?
             .compile_matcher(),
     )
+}
+
+pub(crate) fn is_valid_glob_pattern(pattern: &str) -> bool {
+    glob_matcher(pattern).is_some()
 }
 
 fn is_meta(s: &str) -> bool {
@@ -305,11 +326,14 @@ pub(crate) fn glob_paths_checked_with(
     max: usize,
     protected: Arc<Vec<PathBuf>>,
 ) -> Result<Option<SearchOutput>, String> {
-    let Some(matcher) = glob_matcher(pattern) else {
+    let Some(normalized) = normalize_glob_pattern(pattern) else {
         return Ok(None);
     };
-    if !is_meta(pattern) {
-        let candidate = root.join(pattern);
+    let Some(matcher) = glob_matcher(normalized) else {
+        return Ok(None);
+    };
+    if !is_meta(normalized) {
+        let candidate = root.join(normalized);
         match std::fs::symlink_metadata(&candidate) {
             Ok(_) => {}
             Err(e)
@@ -334,7 +358,7 @@ pub(crate) fn glob_paths_checked_with(
             }));
         }
         let hits = if candidate.exists() {
-            vec![pattern.to_string()]
+            vec![normalized.to_string()]
         } else {
             Vec::new()
         };
@@ -345,7 +369,7 @@ pub(crate) fn glob_paths_checked_with(
             skipped: 0,
         }));
     }
-    let comps: Vec<&str> = pattern.split('/').collect();
+    let comps: Vec<&str> = normalized.split('/').collect();
     let lit = comps[..comps.len() - 1]
         .iter()
         .take_while(|c| !is_meta(c))
@@ -432,7 +456,7 @@ pub(crate) fn glob_paths_checked_with(
                 }
             }
         });
-    if !pattern.contains("**") {
+    if !normalized.contains("**") {
         walk.max_depth(Some(comps.len() - lit));
     }
     let mut hits: Vec<String> = Vec::new();

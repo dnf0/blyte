@@ -681,3 +681,179 @@ fn folding_resets_read_loop_counters() {
     assert!(!report.read_loop);
     assert!(!report.fold_thrash);
 }
+
+#[test]
+fn read_loop_mid_batch_backfills_aborted_tool_results() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("target.txt"), "hello world\n").unwrap();
+
+    let mut replies: Vec<Response> = (1..=30).map(|t| read_response(t, "target.txt")).collect();
+    replies.push(Response {
+        text: String::new(),
+        tool_calls: vec![
+            ToolCall {
+                id: "trigger".into(),
+                name: "read".into(),
+                arguments: json!({ "path": "target.txt" }),
+                signature: None,
+            },
+            ToolCall {
+                id: "trailing_read".into(),
+                name: "read".into(),
+                arguments: json!({ "path": "target.txt" }),
+                signature: None,
+            },
+            ToolCall {
+                id: "trailing_bash".into(),
+                name: "bash".into(),
+                arguments: json!({ "command": "echo never" }),
+                signature: None,
+            },
+        ],
+        finish_reason: Some("STOP".into()),
+        ..Default::default()
+    });
+    let provider = ScriptedProvider::new(replies);
+
+    let runner = Runner {
+        provider: &provider,
+        shell: &StubShell,
+        fs: &LocalFs,
+        context: &Conversational,
+        root: d.path().to_path_buf(),
+        budget: Budget {
+            max_turns: 40,
+            max_gate_attempts: 1,
+            max_duration: None,
+        },
+        rollback: false,
+        on_event: None,
+        research: false,
+        claim_check: false,
+        base_check: blyte_agent::run::BaseCheck::None,
+    };
+
+    let mut state = State::new("goal", "");
+    state.runtime.conversation = Some(Vec::new());
+    let (outcome, report) = runner.run(&mut state);
+
+    assert_eq!(outcome, Outcome::BudgetExhausted);
+    assert!(report.read_loop);
+
+    let history = state.runtime.conversation.as_deref().unwrap();
+    let call_ids: Vec<&str> = history
+        .iter()
+        .filter_map(|m| match m {
+            Message::ToolCall { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let result_ids: Vec<&str> = history
+        .iter()
+        .filter_map(|m| match m {
+            Message::ToolResult { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(call_ids, result_ids);
+
+    let tail_results: Vec<(&str, bool)> = history
+        .iter()
+        .rev()
+        .take(3)
+        .filter_map(|m| match m {
+            Message::ToolResult { id, is_error, .. } => Some((id.as_str(), *is_error)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tail_results,
+        vec![
+            ("trailing_bash", true),
+            ("trailing_read", true),
+            ("trigger", false),
+        ]
+    );
+}
+
+#[test]
+fn read_loop_mid_parallel_batch_backfills_aborted_tool_results() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("target.txt"), "hello world\n").unwrap();
+
+    let mut replies: Vec<Response> = (1..=28).map(|t| read_response(t, "target.txt")).collect();
+    replies.push(Response {
+        text: String::new(),
+        tool_calls: vec![
+            ToolCall {
+                id: "p1".into(),
+                name: "read".into(),
+                arguments: json!({ "path": "target.txt" }),
+                signature: None,
+            },
+            ToolCall {
+                id: "p2".into(),
+                name: "read".into(),
+                arguments: json!({ "path": "target.txt" }),
+                signature: None,
+            },
+            ToolCall {
+                id: "p3".into(),
+                name: "read".into(),
+                arguments: json!({ "path": "target.txt" }),
+                signature: None,
+            },
+            ToolCall {
+                id: "p4".into(),
+                name: "read".into(),
+                arguments: json!({ "path": "target.txt" }),
+                signature: None,
+            },
+        ],
+        finish_reason: Some("STOP".into()),
+        ..Default::default()
+    });
+    let provider = ScriptedProvider::new(replies);
+
+    let runner = Runner {
+        provider: &provider,
+        shell: &StubShell,
+        fs: &LocalFs,
+        context: &Conversational,
+        root: d.path().to_path_buf(),
+        budget: Budget {
+            max_turns: 40,
+            max_gate_attempts: 1,
+            max_duration: None,
+        },
+        rollback: false,
+        on_event: None,
+        research: false,
+        claim_check: false,
+        base_check: blyte_agent::run::BaseCheck::None,
+    };
+
+    let mut state = State::new("goal", "");
+    state.runtime.conversation = Some(Vec::new());
+    let (outcome, report) = runner.run(&mut state);
+
+    assert_eq!(outcome, Outcome::BudgetExhausted);
+    assert!(report.read_loop);
+
+    let history = state.runtime.conversation.as_deref().unwrap();
+    let call_ids: Vec<&str> = history
+        .iter()
+        .filter_map(|m| match m {
+            Message::ToolCall { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let result_ids: Vec<&str> = history
+        .iter()
+        .filter_map(|m| match m {
+            Message::ToolResult { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(call_ids, result_ids);
+}

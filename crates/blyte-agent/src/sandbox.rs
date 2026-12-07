@@ -250,57 +250,67 @@ pub fn profile_with(
     out
 }
 
-fn push_home_local_grants(home_path: &Path, allowed: &mut Vec<PathBuf>) {
-    #[cfg(target_os = "macos")]
-    {
-        allowed.push(home_path.join(".local"));
+#[cfg(any(not(target_os = "macos"), test))]
+fn push_carved_children(dir: &Path, excluded: &[&str], allowed: &mut Vec<PathBuf>) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name();
+                !excluded.iter().any(|ex| name == std::ffi::OsStr::new(ex))
+            })
+            .map(|entry| entry.path())
+            .collect();
+        paths.sort();
+        allowed.extend(paths);
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let local_dir = home_path.join(".local");
-        if let Ok(entries) = std::fs::read_dir(&local_dir) {
-            let mut paths: Vec<PathBuf> = entries
-                .flatten()
-                .filter(|entry| {
-                    let name = entry.file_name();
-                    name != std::ffi::OsStr::new("state")
-                        && name != std::ffi::OsStr::new("bin")
-                        && name != std::ffi::OsStr::new("lib")
-                })
-                .map(|entry| entry.path())
-                .collect();
-            paths.sort();
-            allowed.extend(paths);
-        }
-        let state_dir = local_dir.join("state");
-        if let Ok(entries) = std::fs::read_dir(&state_dir) {
-            let mut paths: Vec<PathBuf> = entries
-                .flatten()
-                .filter(|entry| entry.file_name() != std::ffi::OsStr::new("blyte"))
-                .map(|entry| entry.path())
-                .collect();
-            paths.sort();
-            allowed.extend(paths);
-        }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn push_linux_home_grants(home_path: &Path, allowed: &mut Vec<PathBuf>) {
+    for sub in [
+        ".cargo",
+        ".cache",
+        ".npm",
+        "Library/Caches",
+        "go/pkg",
+        ".docker/buildx",
+    ] {
+        allowed.push(home_path.join(sub));
     }
+    push_carved_children(&home_path.join(".gradle"), &["init.d"], allowed);
+    push_carved_children(&home_path.join(".m2"), &["settings.xml"], allowed);
+    let local_dir = home_path.join(".local");
+    push_carved_children(&local_dir, &["state", "bin", "lib", "share"], allowed);
+    push_carved_children(&local_dir.join("state"), &["blyte"], allowed);
+    let share_dir = local_dir.join("share");
+    push_carved_children(&share_dir, &["uv", "mise", "pipx", "keyrings"], allowed);
+    push_carved_children(&share_dir.join("uv"), &["tools"], allowed);
 }
 
 fn push_home_grants(allowed: &mut Vec<PathBuf>) {
     if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
         let home_path = PathBuf::from(home);
-        for sub in [
-            ".cargo",
-            ".cache",
-            ".npm",
-            "Library/Caches",
-            ".gradle",
-            ".m2",
-            "go/pkg",
-            ".docker/buildx",
-        ] {
-            allowed.push(home_path.join(sub));
+        #[cfg(target_os = "macos")]
+        {
+            for sub in [
+                ".cargo",
+                ".cache",
+                ".npm",
+                "Library/Caches",
+                ".gradle",
+                ".m2",
+                "go/pkg",
+                ".docker/buildx",
+                ".local",
+            ] {
+                allowed.push(home_path.join(sub));
+            }
         }
-        push_home_local_grants(&home_path, allowed);
+        #[cfg(not(target_os = "macos"))]
+        {
+            push_linux_home_grants(&home_path, allowed);
+        }
     }
 }
 
@@ -721,7 +731,6 @@ fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-#[cfg(target_os = "macos")]
 const PROTECTED_HOME_PATHS: &[&str] = &[
     ".cargo/bin",
     ".cargo/config",
@@ -1294,18 +1303,6 @@ pub fn conversation_sandbox_net(
 }
 
 #[cfg(not(target_os = "macos"))]
-const CARVE_WRITE_EXCLUDED: &[&str] = &[
-    "credentials",
-    "credentials.toml",
-    "bin",
-    "config",
-    "config.toml",
-    "env",
-    "env.fish",
-    "env.nu",
-];
-
-#[cfg(not(target_os = "macos"))]
 fn confine_linux_sandbox(
     write: Vec<PathBuf>,
     read: Vec<PathBuf>,
@@ -1355,8 +1352,22 @@ fn confine_linux_sandbox(
     }
 
     let mut carve_dirs = Vec::new();
+    let mut write_protected = Vec::new();
     if let Some(home_path) = home.as_deref() {
-        carve_dirs.push(home_path.join(".cargo"));
+        for sub in [
+            ".cargo",
+            ".gradle",
+            ".m2",
+            ".local",
+            ".local/state",
+            ".local/share",
+            ".local/share/uv",
+        ] {
+            carve_dirs.push(home_path.join(sub));
+        }
+        for sub in PROTECTED_HOME_PATHS {
+            write_protected.push(home_path.join(sub));
+        }
     }
 
     let descend_dirs = [PathBuf::from("/var"), PathBuf::from("/opt")];
@@ -1367,7 +1378,8 @@ fn confine_linux_sandbox(
         own_protected: &own_protected,
         temp_dirs: &temp_dirs,
         carve_dirs: &carve_dirs,
-        carve_write_excluded: CARVE_WRITE_EXCLUDED,
+        carve_write_excluded: &[],
+        write_protected: &write_protected,
         descend_dirs: &descend_dirs,
         descend_stop: &descend_stop,
         user_allow_read: allow_read,
@@ -1993,5 +2005,69 @@ mod tests {
             r#"(allow file-write* (subpath "{escaped_wt}"))(deny file-write* (literal "{escaped_git}"))"#
         );
         assert!(sbpl.contains(&expected), "{sbpl}");
+    }
+
+    #[test]
+    fn linux_home_grants_carve_gradle_m2_and_local_share() {
+        let home = tempfile::tempdir().unwrap();
+        for dir in [
+            ".gradle/caches",
+            ".gradle/init.d",
+            ".m2/repository",
+            ".local/bin",
+            ".local/lib",
+            ".local/state/blyte",
+            ".local/state/other",
+            ".local/share/pnpm",
+            ".local/share/uv/python",
+            ".local/share/uv/tools",
+            ".local/share/mise",
+            ".local/share/pipx",
+            ".local/share/keyrings",
+            ".local/custom",
+        ] {
+            std::fs::create_dir_all(home.path().join(dir)).unwrap();
+        }
+        std::fs::write(home.path().join(".m2/settings.xml"), "<settings/>").unwrap();
+
+        let mut allowed = Vec::new();
+        push_linux_home_grants(home.path(), &mut allowed);
+
+        for expected in [
+            ".gradle/caches",
+            ".m2/repository",
+            ".local/state/other",
+            ".local/share/pnpm",
+            ".local/share/uv/python",
+            ".local/custom",
+            "go/pkg",
+        ] {
+            assert!(
+                allowed.contains(&home.path().join(expected)),
+                "expected {expected} in {allowed:?}"
+            );
+        }
+        for excluded in [
+            ".gradle",
+            ".gradle/init.d",
+            ".m2",
+            ".m2/settings.xml",
+            ".local",
+            ".local/bin",
+            ".local/lib",
+            ".local/state",
+            ".local/state/blyte",
+            ".local/share",
+            ".local/share/uv",
+            ".local/share/uv/tools",
+            ".local/share/mise",
+            ".local/share/pipx",
+            ".local/share/keyrings",
+        ] {
+            assert!(
+                !allowed.contains(&home.path().join(excluded)),
+                "{excluded} must not be in {allowed:?}"
+            );
+        }
     }
 }
