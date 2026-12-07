@@ -10217,6 +10217,16 @@ const assert = require("node:assert");
   assert.strictEqual(handleCodeBlockClick({ target: bangRunBtn }), true);
   assert.strictEqual(input.value, "! git status -sb");
 
+  const quietBangRunBtn = {
+    closest(sel) {
+      if (sel === "[data-run-code]") return this;
+      if (sel === ".code-block") return { querySelector: () => ({ textContent: "!! gh pr close 644" }) };
+      return null;
+    },
+  };
+  assert.strictEqual(handleCodeBlockClick({ target: quietBangRunBtn }), true);
+  assert.strictEqual(input.value, "!! gh pr close 644");
+
   let prevented = false;
   const inlineCode = {
     tagName: "CODE",
