@@ -11,7 +11,8 @@ use blyte_cli::publish::{
     CONVENTIONAL_COMMIT_TYPES,
 };
 use blyte_cli::requests::{
-    load_published_record, maybe_combine, Publisher, RequestsState, SurfacePublishTool,
+    list_requests, load_published_record, maybe_combine, Publisher, RequestsState,
+    SurfacePublishTool,
 };
 use blyte_cli::serve::Surface;
 use blyte_cli::session::{EntryBody, PromptRunner, Session};
@@ -767,5 +768,369 @@ fn publish_again_on_open_pr_updates_title_and_body_via_gh_pr_edit_and_pushes_if_
         closed_err.contains("updating the pull request failed")
             && closed_err.contains("closed or merged"),
         "expected actionable error when gh pr edit fails: {closed_err}"
+    );
+}
+
+fn write_verified_run_with_worktree(
+    root: &Path,
+    run_id: &str,
+    request: &str,
+    surface_id: &str,
+    base_sha: &str,
+    file: &str,
+) {
+    let branch = format!("wip/{run_id}");
+    let wt_dir = root.join(".wt");
+    std::fs::create_dir_all(&wt_dir).unwrap();
+    let run_wt = wt_dir.join(run_id);
+    run_git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            &branch,
+            run_wt.to_str().expect("utf8 path"),
+            base_sha,
+        ],
+    );
+    std::fs::write(run_wt.join(file), format!("from {run_id}\n")).unwrap();
+    run_git(&run_wt, &["add", file]);
+    let subject = format!("feat: {run_id} change");
+    run_git(&run_wt, &["commit", "--no-gpg-sign", "-m", &subject]);
+
+    std::fs::write(
+        wt_dir.join(format!("{run_id}.start.json")),
+        serde_json::to_string_pretty(&json!({
+            "id": run_id,
+            "base": "main",
+            "base_sha": base_sha,
+            "started_at": 1700000000u64,
+            "task": format!("task {run_id}"),
+            "research": false,
+            "request": request,
+            "surface": surface_id,
+        }))
+        .unwrap()
+            + "\n",
+    )
+    .unwrap();
+    std::fs::write(
+        wt_dir.join(format!("{run_id}.json")),
+        serde_json::to_string_pretty(&json!({
+            "id": run_id,
+            "outcome": "verified",
+            "branch": branch,
+            "finished_at": 1700000010u64,
+        }))
+        .unwrap()
+            + "\n",
+    )
+    .unwrap();
+    std::fs::write(
+        wt_dir.join(format!("{run_id}.checks.json")),
+        "{\"flags\":[],\"fallbacks\":[]}\n",
+    )
+    .unwrap();
+}
+
+fn make_sequential_stub_gh(
+    dir: &Path,
+    first_url: &str,
+    second_url: &str,
+    close_behavior: &str,
+) -> (PathBuf, PathBuf) {
+    let log_file = dir.join("gh-calls.log");
+    let count_file = dir.join("gh-create-count");
+    let fake_gh = dir.join("gh");
+    let script = format!(
+        "#!/bin/sh\n\
+         printf '%s\\0' '---CALL---' >> '{log}'\n\
+         for arg in \"$@\"; do\n\
+           printf '%s\\0' \"$arg\" >> '{log}'\n\
+         done\n\
+         if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"create\" ]; then\n\
+           if [ ! -f '{count}' ]; then\n\
+             printf '1' > '{count}'\n\
+             printf '%s\\n' '{first_url}'\n\
+           else\n\
+             printf '%s\\n' '{second_url}'\n\
+           fi\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"close\" ]; then\n\
+           {close_behavior}\n\
+         fi\n\
+         exit 0\n",
+        log = log_file.display(),
+        count = count_file.display(),
+        first_url = first_url,
+        second_url = second_url,
+        close_behavior = close_behavior
+    );
+    write_executable(&fake_gh, &script);
+    (fake_gh, log_file)
+}
+
+fn branch_exists(root: &Path, branch: &str) -> bool {
+    Command::new("git")
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ])
+        .current_dir(root)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[test]
+fn publish_with_supersedes_archives_old_request_and_cleans_worktrees_and_branches() {
+    let bin_tmp = tempfile::tempdir().unwrap();
+    let (_repo_tmp, work, base_sha) = setup_publish_surface_repo();
+    let pr_a_url = "https://github.com/example/repo/pull/10";
+    let pr_b_url = "https://github.com/example/repo/pull/11";
+    let (fake_gh, log_file) = make_sequential_stub_gh(bin_tmp.path(), pr_a_url, pr_b_url, "exit 0");
+
+    write_verified_run_with_worktree(&work, "RA1", "req-a", "surf-a", &base_sha, "a.txt");
+
+    let publisher = StubGhPublisher::new(fake_gh);
+    let surface = make_publish_surface(&work, "surf-a", publisher.clone());
+    assert!(maybe_combine(&surface, "req-a").unwrap());
+    surface.requests.wait_for_idle("req-a");
+
+    let tool = SurfacePublishTool::new(Arc::clone(&surface));
+    let url_a = tool
+        .publish("req-a", "feat: request A", "Initial attempt")
+        .expect("Request A publish should succeed");
+    assert_eq!(url_a, pr_a_url);
+    assert!(work.join(".wt/combine-req-a").exists());
+    assert!(branch_exists(&work, "blyte/req-a"));
+    assert!(work.join(".wt/RA1").exists());
+    assert!(branch_exists(&work, "wip/RA1"));
+
+    let before_reqs = list_requests(&surface).expect("list_requests before supersede");
+    let req_a_before = before_reqs
+        .iter()
+        .find(|r| r.request == "req-a")
+        .expect("req-a must be listed");
+    assert_eq!(req_a_before.state, "combined");
+    assert_eq!(req_a_before.archived_at, None);
+
+    write_verified_run_with_worktree(&work, "RB1", "req-b", "surf-a", &base_sha, "b.txt");
+    assert!(maybe_combine(&surface, "req-b").unwrap());
+    surface.requests.wait_for_idle("req-b");
+
+    let url_b = tool
+        .publish(
+            "req-b",
+            "feat: request B",
+            "Reworked implementation.\n\nSupersedes #10\n",
+        )
+        .expect("Request B publish should succeed");
+    assert_eq!(url_b, pr_b_url);
+
+    let calls = read_recorded_invocations(&log_file);
+    assert_eq!(calls.len(), 3);
+    assert_eq!(
+        calls[2],
+        vec!["pr", "close", "10", "--comment", "Superseded by #11."]
+    );
+
+    let pub_a = load_published_record(&work, "req-a").expect("load req-a published record");
+    assert!(
+        pub_a.archived_at.is_some(),
+        "superseded Request A must have archived_at set: {pub_a:?}"
+    );
+    assert_eq!(pub_a.pull_request_url.as_deref(), Some(pr_a_url));
+
+    let pub_b = load_published_record(&work, "req-b").expect("load req-b published record");
+    assert_eq!(pub_b.archived_at, None);
+    assert_eq!(pub_b.pull_request_url.as_deref(), Some(pr_b_url));
+
+    let after_reqs = list_requests(&surface).expect("list_requests after supersede");
+    let active_req_ids: Vec<&str> = after_reqs
+        .iter()
+        .filter(|r| !matches!(r.state.as_str(), "archived" | "landed" | "done" | "redone"))
+        .map(|r| r.request.as_str())
+        .collect();
+    assert_eq!(
+        active_req_ids,
+        vec!["req-b"],
+        "Request A must no longer appear as active in list_requests: {after_reqs:?}"
+    );
+    let req_a_after = after_reqs
+        .iter()
+        .find(|r| r.request == "req-a")
+        .expect("req-a archived entry");
+    assert_eq!(req_a_after.state, "archived");
+    assert!(req_a_after.archived_at.is_some());
+
+    assert!(
+        !work.join(".wt/combine-req-a").exists(),
+        ".wt/combine-req-a must be removed"
+    );
+    assert!(
+        !branch_exists(&work, "blyte/req-a"),
+        "blyte/req-a branch must be deleted"
+    );
+    assert!(
+        !work.join(".wt/RA1").exists(),
+        "superseded constituent worktree .wt/RA1 must be removed"
+    );
+    assert!(
+        !branch_exists(&work, "wip/RA1"),
+        "superseded constituent branch wip/RA1 must be deleted"
+    );
+
+    assert!(
+        work.join(".wt/combine-req-b").exists(),
+        "current request combine worktree must remain intact"
+    );
+    assert!(branch_exists(&work, "blyte/req-b"));
+    assert!(work.join(".wt/RB1").exists());
+    assert!(branch_exists(&work, "wip/RB1"));
+}
+
+#[test]
+fn publish_with_supersedes_archives_even_when_pr_already_closed_and_respects_locks_and_shared_runs()
+{
+    let bin_tmp = tempfile::tempdir().unwrap();
+    let (_repo_tmp, work, base_sha) = setup_publish_surface_repo();
+    let pr_a_url = "https://github.com/example/repo/pull/10";
+    let pr_b_url = "https://github.com/example/repo/pull/11";
+    let (fake_gh, _log_file) = make_sequential_stub_gh(
+        bin_tmp.path(),
+        pr_a_url,
+        pr_b_url,
+        "printf 'Pull request #10 is already closed\\n' >&2; exit 1",
+    );
+
+    write_verified_run_with_worktree(
+        &work,
+        "RA_LOCKED",
+        "req-a",
+        "surf-a",
+        &base_sha,
+        "locked.txt",
+    );
+    write_verified_run_with_worktree(&work, "RA_CLEAN", "req-a", "surf-a", &base_sha, "clean.txt");
+    write_verified_run_with_worktree(
+        &work,
+        "R_SHARED",
+        "req-b",
+        "surf-a",
+        &base_sha,
+        "shared.txt",
+    );
+
+    let publisher = StubGhPublisher::new(fake_gh);
+    let surface = make_publish_surface(&work, "surf-a", publisher.clone());
+    assert!(maybe_combine(&surface, "req-a").unwrap());
+    surface.requests.wait_for_idle("req-a");
+
+    let tool = SurfacePublishTool::new(Arc::clone(&surface));
+    assert_eq!(
+        tool.publish("req-a", "feat: request A", "Old PR").unwrap(),
+        pr_a_url
+    );
+
+    let req_a_combine_path = work.join(".wt/combined/req-a.json");
+    let mut req_a_combine: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&req_a_combine_path).unwrap()).unwrap();
+    let shared_tip = run_git(&work, &["rev-parse", "wip/R_SHARED"]);
+    req_a_combine["runs"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "id": "R_SHARED", "tip": shared_tip }));
+    std::fs::write(
+        &req_a_combine_path,
+        serde_json::to_string_pretty(&req_a_combine).unwrap() + "\n",
+    )
+    .unwrap();
+
+    run_git(
+        &work,
+        &[
+            "worktree",
+            "lock",
+            work.join(".wt/combine-req-a").to_str().unwrap(),
+        ],
+    );
+    run_git(
+        &work,
+        &[
+            "worktree",
+            "lock",
+            work.join(".wt/RA_LOCKED").to_str().unwrap(),
+        ],
+    );
+
+    assert!(maybe_combine(&surface, "req-b").unwrap());
+    surface.requests.wait_for_idle("req-b");
+
+    let url_b = tool
+        .publish("req-b", "feat: request B", "Supersedes #10")
+        .expect("publish must succeed even when gh pr close fails and old worktrees are locked");
+    assert_eq!(url_b, pr_b_url);
+
+    let pub_a = load_published_record(&work, "req-a").unwrap();
+    assert!(
+        pub_a.archived_at.is_some(),
+        "Request A must still be archived even when PR #10 was already closed"
+    );
+
+    assert!(
+        work.join(".wt/combine-req-a").exists(),
+        "git-locked combine worktree must be kept"
+    );
+    assert!(
+        branch_exists(&work, "blyte/req-a"),
+        "branch of locked combine worktree must be kept"
+    );
+    assert!(
+        work.join(".wt/RA_LOCKED").exists(),
+        "git-locked constituent worktree must be kept"
+    );
+    assert!(
+        branch_exists(&work, "wip/RA_LOCKED"),
+        "branch of git-locked constituent worktree must be kept"
+    );
+
+    assert!(
+        !work.join(".wt/RA_CLEAN").exists(),
+        "unlocked constituent worktree .wt/RA_CLEAN must be removed"
+    );
+    assert!(
+        !branch_exists(&work, "wip/RA_CLEAN"),
+        "unlocked constituent branch wip/RA_CLEAN must be deleted"
+    );
+
+    assert!(
+        work.join(".wt/R_SHARED").exists(),
+        "constituent worktree belonging to current request must be kept"
+    );
+    assert!(
+        branch_exists(&work, "wip/R_SHARED"),
+        "constituent branch belonging to current request must be kept"
+    );
+
+    run_git(
+        &work,
+        &[
+            "worktree",
+            "unlock",
+            work.join(".wt/combine-req-a").to_str().unwrap(),
+        ],
+    );
+    run_git(
+        &work,
+        &[
+            "worktree",
+            "unlock",
+            work.join(".wt/RA_LOCKED").to_str().unwrap(),
+        ],
     );
 }

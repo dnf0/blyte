@@ -1963,6 +1963,175 @@ fn test_clean_after_land_respects_in_use_locks_live_pids_and_remove_failures() {
 }
 
 #[test]
+fn test_clean_superseded_request_respects_locks_in_use_dirty_live_pid_and_current_request() {
+    let repo = init_repo();
+    let root = repo.path();
+    let wt_dir = root.join(".wt");
+
+    let run_clean = wt_dir.join("SUP1");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wip/SUP1",
+            run_clean.to_str().unwrap(),
+        ],
+    );
+    write_file(&run_clean.join("sup1.txt"), "old work\n");
+    git(&run_clean, &["add", "."]);
+    git(
+        &run_clean,
+        &["commit", "-qm", "feat: sup1", "--no-gpg-sign"],
+    );
+
+    let run_dirty = wt_dir.join("SUP_DIRTY");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wip/SUP_DIRTY",
+            run_dirty.to_str().unwrap(),
+        ],
+    );
+    write_file(&run_dirty.join("uncommitted.txt"), "wip\n");
+
+    let combine_wt = wt_dir.join("combine-req-old");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "blyte/req-old",
+            combine_wt.to_str().unwrap(),
+            "wip/SUP1",
+        ],
+    );
+
+    write_file(
+        &wt_dir.join("SUP1.start.json"),
+        &serde_json::json!({
+            "id": "SUP1",
+            "request": "req-old",
+            "pid": 999999,
+            "started_at": 1000
+        })
+        .to_string(),
+    );
+    write_file(
+        &wt_dir.join("SUP_DIRTY.start.json"),
+        &serde_json::json!({
+            "id": "SUP_DIRTY",
+            "request": "req-old",
+            "pid": 999999,
+            "started_at": 1000
+        })
+        .to_string(),
+    );
+
+    let err_cwds: Result<Vec<std::path::PathBuf>, String> = Err("procfs unavailable".to_string());
+    let w_err = blyte_cli::clean::clean_superseded_request_with_cwds(
+        root,
+        "req-old",
+        Some("req-new"),
+        &err_cwds,
+    );
+    assert!(!w_err.is_empty());
+    assert!(
+        combine_wt.exists() && run_clean.exists(),
+        "must fail closed when process cwds cannot be inspected"
+    );
+
+    let in_use_cwds = Ok(vec![combine_wt.clone(), run_clean.clone()]);
+    let w_use = blyte_cli::clean::clean_superseded_request_with_cwds(
+        root,
+        "req-old",
+        Some("req-new"),
+        &in_use_cwds,
+    );
+    assert!(!w_use.is_empty());
+    assert!(
+        combine_wt.exists() && run_clean.exists(),
+        "must keep worktrees in use by another process"
+    );
+
+    git(root, &["worktree", "lock", combine_wt.to_str().unwrap()]);
+    git(root, &["worktree", "lock", run_clean.to_str().unwrap()]);
+    let empty_cwds = Ok(Vec::new());
+    let w_lock = blyte_cli::clean::clean_superseded_request_with_cwds(
+        root,
+        "req-old",
+        Some("req-new"),
+        &empty_cwds,
+    );
+    assert!(!w_lock.is_empty());
+    assert!(
+        combine_wt.exists() && run_clean.exists(),
+        "must keep git-locked worktrees"
+    );
+
+    git(root, &["worktree", "unlock", combine_wt.to_str().unwrap()]);
+    git(root, &["worktree", "unlock", run_clean.to_str().unwrap()]);
+
+    let w_self = blyte_cli::clean::clean_superseded_request_with_cwds(
+        root,
+        "req-old",
+        Some("req-old"),
+        &empty_cwds,
+    );
+    assert!(w_self.is_empty());
+    assert!(
+        combine_wt.exists() && run_clean.exists(),
+        "must skip when superseded_request equals current_request"
+    );
+
+    let w_ok = blyte_cli::clean::clean_superseded_request_with_cwds(
+        root,
+        "req-old",
+        Some("req-new"),
+        &empty_cwds,
+    );
+    assert!(
+        !combine_wt.exists(),
+        "unlocked combine worktree must be removed"
+    );
+    assert!(
+        !run_clean.exists(),
+        "unlocked clean superseded constituent worktree must be removed"
+    );
+    assert!(
+        run_dirty.exists(),
+        "constituent worktree with uncommitted changes must be kept"
+    );
+    assert!(
+        w_ok.iter().any(|w| w.contains("uncommitted changes")),
+        "keeping dirty worktree must log a warning: {w_ok:?}"
+    );
+    assert!(
+        !blyte_cli::removal_record::path(root, "SUP1").exists(),
+        "unmerged superseded run must not write a merged removal record"
+    );
+
+    let non_wt_combine = wt_dir.join("combine-req-not-wt");
+    write_file(&non_wt_combine.join("keep.txt"), "not a git worktree\n");
+    let w_non_wt = blyte_cli::clean::clean_superseded_request_with_cwds(
+        root,
+        "req-not-wt",
+        Some("req-new"),
+        &empty_cwds,
+    );
+    assert!(!w_non_wt.is_empty());
+    assert!(
+        non_wt_combine.exists(),
+        "must not fall back to remove_dir_all when git worktree remove fails"
+    );
+}
+
+#[test]
 fn test_clean_does_not_delete_locked_combine_worktree_and_reports_error() {
     let repo = init_repo();
     let root = repo.path();
