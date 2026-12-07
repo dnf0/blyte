@@ -73,7 +73,7 @@ impl Default for Budget {
     fn default() -> Self {
         Self {
             max_turns: 60,
-            max_gate_attempts: 5,
+            max_gate_attempts: 10,
             max_duration: None,
         }
     }
@@ -280,15 +280,17 @@ turn: they run in order and you see every result together. Batch them whenever o
 does not depend on another's result; every turn you save is a full model call.\n";
 
 /// Turns a fix run may spend without changing a file or running the gate before getting a nudge.
-pub const NO_PROGRESS_TURNS: u32 = 20;
+pub const NO_PROGRESS_TURNS: u32 = 40;
 /// Minimum turns before the time-based no-progress nudge may fire.
 pub const NO_PROGRESS_MIN_TURNS: u32 = 8;
 /// Fraction of `max_duration` after which the no-progress nudge may fire (past `NO_PROGRESS_MIN_TURNS`).
 pub const NO_PROGRESS_TIME_FRACTION: f64 = 0.25;
 /// Turns after the no-progress nudge before the last call is sent.
-pub const LAST_CALL_TURNS: u32 = 10;
+pub const LAST_CALL_TURNS: u32 = 15;
 /// Fraction of `max_duration` after which the last call may fire (once nudged).
 pub const LAST_CALL_TIME_FRACTION: f64 = 0.5;
+/// Consecutive truncated replies allowed before ending the run with an error.
+pub const MAX_CONSECUTIVE_TRUNCATIONS: u32 = 4;
 
 /// Turn on which a research run reminds the model to start `report.md` if it is still missing or empty.
 pub const RESEARCH_FIRST_REPORT_TURN: u32 = 8;
@@ -361,34 +363,58 @@ pub fn quota_exhausted(e: &ProviderError) -> Option<String> {
 }
 
 /// Transient provider failures worth waiting out: rate limits, overload, server errors and
-/// dropped connections. Anything else (a malformed request, a bad key) fails the run at once.
+/// dropped connections. Anything else (a malformed request, a bad key, safety blocks) fails the run at once.
 pub fn is_transient(e: &ProviderError) -> bool {
     if quota_exhausted(e).is_some() {
         return false;
     }
     match e {
-        ProviderError::Api { status, .. } => matches!(status, 429 | 500 | 502 | 503 | 504),
-        ProviderError::Transport(_) | ProviderError::NoAnswer { .. } => true,
+        ProviderError::Api { status, .. } => {
+            matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529)
+        }
+        ProviderError::Transport(_)
+        | ProviderError::NoAnswer {
+            block_reason: None, ..
+        } => true,
         _ => false,
     }
 }
 
 fn max_retries_for(e: &ProviderError) -> u32 {
     match e {
-        ProviderError::NoAnswer { .. } => 1,
+        ProviderError::NoAnswer {
+            block_reason: None, ..
+        } => 2,
+        ProviderError::NoAnswer {
+            block_reason: Some(_),
+            ..
+        } => 0,
         _ => MAX_PROVIDER_RETRIES,
     }
 }
 
-/// Wait before retry `attempt` (1-based): 2, 4, 8, 16, 32, then 60 seconds.
+/// Wait before retry `attempt` (1-based) with deterministic ±15% jitter derived from `seed`.
+pub fn retry_delay_with_seed(attempt: u32, seed: u64) -> Duration {
+    let exp = attempt.saturating_sub(1).min(5);
+    let base_ms = (2u64 << exp).min(60) * 1_000;
+    let mut x = seed.wrapping_add((attempt as u64).wrapping_mul(0x9e3779b97f4a7c15));
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^= x >> 31;
+    let max_jitter = base_ms * 15 / 100;
+    let span = max_jitter * 2 + 1;
+    let offset = x % span;
+    Duration::from_millis(base_ms - max_jitter + offset)
+}
+
+/// Wait before retry `attempt` (1-based): 2, 4, 8, 16, 32, then 60 seconds with ±15% jitter.
 pub fn retry_delay(attempt: u32) -> Duration {
     if let Ok(ms) = std::env::var("BLYTE_RETRY_DELAY_MS") {
         if let Ok(ms) = ms.trim().parse::<u64>() {
             return Duration::from_millis(ms);
         }
     }
-    let exp = attempt.saturating_sub(1).min(5);
-    Duration::from_secs((2u64 << exp).min(60))
+    retry_delay_with_seed(attempt, std::process::id() as u64)
 }
 
 /// How long the server asked us to wait, if it said: Gemini puts `"retryDelay": "37s"` in a
@@ -1289,6 +1315,8 @@ impl<'a> Runner<'a> {
         let mut wrap_up_sent = false;
         let mut wrap_up_tools_closed = false;
         let mut wrap_up_report: Option<String> = None;
+        let mut prev_fold_count: usize = 0;
+        let mut consecutive_truncations: u32 = 0;
 
         if matches!(self.base_check, BaseCheck::BeforeFirstTurn)
             && !gate_steps(&state.brief.verification_cmd).is_empty()
@@ -1536,6 +1564,12 @@ impl<'a> Runner<'a> {
                 Err(err) => return (Outcome::Error(err), report),
             };
             let (mut messages, current_folds) = self.context.build_with_folds(state, history);
+            if current_folds.len() > prev_fold_count {
+                call_counts.clear();
+                repeats = 0;
+                read_warn_sent = false;
+            }
+            prev_fold_count = current_folds.len();
             if !self.context.history_only() {
                 for msg in &mut messages {
                     redactor.redact_message_in_place(msg);
@@ -1780,11 +1814,30 @@ impl<'a> Runner<'a> {
             if truncated(resp.finish_reason.as_deref()) {
                 last_turn_called_tools = false;
                 report.truncated_turns += 1;
-                history.push(Message::User(
-                    "Your last reply hit the output token limit and was cut off, so none of it was used. Reply again more briefly: make one tool call at a time and keep edits small.".to_string(),
-                ));
+                consecutive_truncations += 1;
+                if resp.tool_calls.is_empty() && !trimmed.is_empty() {
+                    report.final_message = Some(trimmed.to_string());
+                    push_redacted(history, redactor, Message::Assistant(resp.text.clone()));
+                }
+                if consecutive_truncations >= MAX_CONSECUTIVE_TRUNCATIONS {
+                    return (
+                        Outcome::Error(format!(
+                            "stopped after {consecutive_truncations} consecutive output-token-limit truncations"
+                        )),
+                        report,
+                    );
+                }
+                let nudge = if !resp.tool_calls.is_empty() {
+                    "Your last reply hit the output token limit before finishing its tool calls, so those calls were not run. Split large edits or replies into smaller steps."
+                } else if !trimmed.is_empty() {
+                    "Your last reply hit the output token limit. Continue from where you stopped."
+                } else {
+                    "Your last reply hit the output token limit before producing a response. Reply more briefly or break the work into smaller steps."
+                };
+                history.push(Message::User(nudge.to_string()));
                 continue;
             }
+            consecutive_truncations = 0;
             if trimmed.is_empty() && resp.tool_calls.is_empty() {
                 report.empty_turns += 1;
             }

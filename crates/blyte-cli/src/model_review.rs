@@ -609,14 +609,15 @@ pub fn format_concern(c: &Concern) -> String {
 }
 
 /// Maximum number of provider attempts for a single model-review request.
-pub const MODEL_REVIEW_MAX_ATTEMPTS: usize = 3;
+pub const MODEL_REVIEW_MAX_ATTEMPTS: usize = 4;
 
 const MODEL_REVIEW_RETRY_BACKOFFS: &[std::time::Duration] = &[
-    std::time::Duration::from_secs(1),
-    std::time::Duration::from_secs(3),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(4),
+    std::time::Duration::from_secs(8),
 ];
 
-/// Returns whether a provider error during model review is a transient transport or gateway/overload 5xx failure.
+/// Returns whether a provider error during model review is a transient transport or HTTP failure.
 pub fn is_retryable_review_error(err: &blyte_provider::ProviderError) -> bool {
     if err.is_auth_error() {
         return false;
@@ -624,7 +625,7 @@ pub fn is_retryable_review_error(err: &blyte_provider::ProviderError) -> bool {
     match err {
         blyte_provider::ProviderError::Transport(_) => true,
         blyte_provider::ProviderError::Api { status, .. } => {
-            matches!(status, 502 | 503 | 504 | 529)
+            blyte_provider::ProviderError::is_transient_http_status(*status)
         }
         blyte_provider::ProviderError::MissingKey(_)
         | blyte_provider::ProviderError::Auth(_)
@@ -658,11 +659,17 @@ fn complete_with_retry(
                 if attempt >= total_attempts || !is_retryable_review_error(&err) {
                     return Err(err);
                 }
-                let delay = backoffs
+                let base_delay = backoffs
                     .get(attempt - 1)
                     .copied()
                     .or_else(|| backoffs.last().copied())
                     .unwrap_or(std::time::Duration::ZERO);
+                let delay = match err.retry_after() {
+                    Some(hint) if !base_delay.is_zero() => {
+                        base_delay.max(hint.min(std::time::Duration::from_secs(60)))
+                    }
+                    _ => base_delay,
+                };
                 eprintln!(
                     "model review: transient error on attempt {attempt}/{total_attempts} ({err}); retrying in {}",
                     format_retry_delay(delay)
@@ -760,7 +767,12 @@ pub fn run_with_provider_and_backoffs(
 }
 
 fn is_max_tokens(finish_reason: Option<&str>) -> bool {
-    finish_reason.is_some_and(|r| r.eq_ignore_ascii_case("MAX_TOKENS"))
+    finish_reason.is_some_and(|r| {
+        r.eq_ignore_ascii_case("MAX_TOKENS")
+            || r.eq_ignore_ascii_case("length")
+            || r.eq_ignore_ascii_case("incomplete")
+            || r.eq_ignore_ascii_case("CONTINUATION")
+    })
 }
 
 fn sum_costs(a: Option<f64>, b: Option<f64>) -> Option<f64> {
@@ -1591,7 +1603,7 @@ Overall looks okay otherwise.
         assert!(is_retryable_review_error(
             &blyte_provider::ProviderError::Transport("request timed out".into())
         ));
-        for status in [502, 503, 504, 529] {
+        for status in [408, 429, 500, 502, 503, 504, 529] {
             assert!(
                 is_retryable_review_error(&blyte_provider::ProviderError::Api {
                     status,
@@ -1601,7 +1613,7 @@ Overall looks okay otherwise.
             );
         }
 
-        for status in [400, 401, 403, 404, 422, 429, 500, 501] {
+        for status in [400, 401, 403, 404, 422, 501] {
             assert!(
                 !is_retryable_review_error(&blyte_provider::ProviderError::Api {
                     status,
@@ -1629,8 +1641,44 @@ Overall looks okay otherwise.
     }
 
     #[test]
-    fn test_complete_with_retry_succeeds_after_transient_transport_or_503() {
-        let zero_backoffs = [std::time::Duration::ZERO, std::time::Duration::ZERO];
+    fn test_model_review_retry_backoffs_and_is_max_tokens() {
+        assert_eq!(MODEL_REVIEW_MAX_ATTEMPTS, 4);
+        assert_eq!(
+            MODEL_REVIEW_RETRY_BACKOFFS,
+            &[
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(4),
+                std::time::Duration::from_secs(8),
+            ]
+        );
+
+        for reason in [
+            "MAX_TOKENS",
+            "max_tokens",
+            "length",
+            "incomplete",
+            "CONTINUATION",
+        ] {
+            assert!(
+                is_max_tokens(Some(reason)),
+                "expected finish_reason {reason:?} to be recognized as truncated"
+            );
+        }
+        for reason in [None, Some("STOP"), Some("stop"), Some("end_turn"), Some("")] {
+            assert!(
+                !is_max_tokens(reason),
+                "expected finish_reason {reason:?} not to be recognized as truncated"
+            );
+        }
+    }
+
+    #[test]
+    fn test_complete_with_retry_succeeds_after_transient_transport_or_http_errors() {
+        let zero_backoffs = [
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        ];
         let req = stub_request();
 
         let p_transport = StubReviewProvider::new(vec![
@@ -1649,27 +1697,38 @@ Overall looks okay otherwise.
         assert_eq!(resp.text, r#"{"concerns":[]}"#);
         assert_eq!(p_transport.calls(), 2);
 
-        let p_503 = StubReviewProvider::new(vec![
-            Err(blyte_provider::ProviderError::Api {
-                status: 503,
-                body: "service unavailable".into(),
-            }),
-            Ok(stub_ok_response(r#"{"concerns":[]}"#)),
-        ]);
-        let resp2 = complete_with_retry(&p_503, &req, MODEL_REVIEW_MAX_ATTEMPTS, &zero_backoffs)
-            .expect("should recover from 503 on attempt 2");
-        assert_eq!(resp2.text, r#"{"concerns":[]}"#);
-        assert_eq!(p_503.calls(), 2);
+        for status in [408, 429, 500, 503, 529] {
+            let p_http = StubReviewProvider::new(vec![
+                Err(blyte_provider::ProviderError::Api {
+                    status,
+                    body: "transient error".into(),
+                }),
+                Ok(stub_ok_response(r#"{"concerns":[]}"#)),
+            ]);
+            let resp_http =
+                complete_with_retry(&p_http, &req, MODEL_REVIEW_MAX_ATTEMPTS, &zero_backoffs)
+                    .unwrap_or_else(|e| panic!("should recover from {status} on attempt 2: {e}"));
+            assert_eq!(resp_http.text, r#"{"concerns":[]}"#);
+            assert_eq!(p_http.calls(), 2);
+        }
     }
 
     #[test]
-    fn test_complete_with_retry_exhausts_three_transient_attempts() {
-        let zero_backoffs = [std::time::Duration::ZERO, std::time::Duration::ZERO];
+    fn test_complete_with_retry_exhausts_four_transient_attempts() {
+        let zero_backoffs = [
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        ];
         let req = stub_request();
         let provider = StubReviewProvider::new(vec![
             Err(blyte_provider::ProviderError::Api {
-                status: 502,
-                body: "bad gateway".into(),
+                status: 429,
+                body: "rate limited".into(),
+            }),
+            Err(blyte_provider::ProviderError::Api {
+                status: 500,
+                body: "internal error".into(),
             }),
             Err(blyte_provider::ProviderError::Transport(
                 "timed out waiting for response".into(),
@@ -1680,8 +1739,8 @@ Overall looks okay otherwise.
             }),
         ]);
         let err = complete_with_retry(&provider, &req, MODEL_REVIEW_MAX_ATTEMPTS, &zero_backoffs)
-            .expect_err("expected failure after exhausting 3 attempts");
-        assert_eq!(provider.calls(), 3);
+            .expect_err("expected failure after exhausting 4 attempts");
+        assert_eq!(provider.calls(), 4);
         assert!(err.to_string().contains("504"), "err={err}");
     }
 

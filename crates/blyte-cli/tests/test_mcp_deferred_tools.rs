@@ -364,6 +364,7 @@ fn small_server_below_threshold_exposes_tools_directly_without_meta_tool() {
     assert_eq!(names, sorted);
     assert!(names.contains(&"mcp__tiny__small_tool_01"));
     assert!(names.contains(&"mcp__tiny__small_tool_10"));
+    assert!(names.contains(&"mcp__tiny__small_tool_30"));
 }
 
 #[test]
@@ -408,9 +409,9 @@ fn large_tool_count_triggers_deferred_mode_with_compact_catalog() {
     assert!(specs[0].description.contains("slack (13 tools)"));
     assert!(specs[0].description.contains("mcp__notion__notion_op_01"));
     assert!(specs[0].description.contains("mcp__slack__slack_op_01"));
-    assert!(specs[0].description.len() < 8 * 1024);
+    assert!(specs[0].description.len() < 16 * 1024);
 
-    let mega_tools: Vec<Value> = (1..=300)
+    let mega_tools: Vec<Value> = (1..=500)
         .map(|i| {
             make_tool(
                 &format!("very_long_enterprise_operation_name_{i:03}"),
@@ -428,11 +429,11 @@ fn large_tool_count_triggers_deferred_mode_with_compact_catalog() {
     );
     let specs2 = manager2.tool_specs();
     assert_eq!(specs2.len(), 1);
-    assert!(specs2[0].description.contains("mega (300 tools)"));
+    assert!(specs2[0].description.contains("mega (500 tools)"));
     assert!(specs2[0]
         .description
         .contains("more; search with server=\"mega\""));
-    assert!(specs2[0].description.len() <= 7 * 1024);
+    assert!(specs2[0].description.len() <= 17 * 1024);
 }
 
 #[test]
@@ -477,7 +478,7 @@ fn large_schema_bytes_below_count_threshold_triggers_deferred_mode() {
 #[test]
 fn load_tools_by_names_activates_deterministically_and_never_requires_approval() {
     let td = tempfile::tempdir().unwrap();
-    let tools: Vec<Value> = (1..=15)
+    let tools: Vec<Value> = (1..=(DEFERRED_TOOL_COUNT_THRESHOLD + 5))
         .map(|i| {
             make_tool(
                 &format!("tool_{i:02}"),
@@ -548,7 +549,7 @@ fn load_tools_by_names_activates_deterministically_and_never_requires_approval()
 #[test]
 fn load_tools_by_query_server_filter_and_lru_eviction() {
     let td = tempfile::tempdir().unwrap();
-    let notion_tools: Vec<Value> = (1..=22)
+    let notion_tools: Vec<Value> = (1..=30)
         .map(|i| {
             make_tool(
                 &format!("page_action_{i:02}"),
@@ -558,7 +559,7 @@ fn load_tools_by_query_server_filter_and_lru_eviction() {
             )
         })
         .collect();
-    let slack_tools: Vec<Value> = (1..=12)
+    let slack_tools: Vec<Value> = (1..=20)
         .map(|i| {
             make_tool(
                 &format!("channel_msg_{i:02}"),
@@ -632,9 +633,9 @@ fn load_tools_by_query_server_filter_and_lru_eviction() {
             MCP_LOAD_TOOLS_NAME,
             &json!({
                 "names": [
-                    "mcp__notion__page_action_20",
-                    "mcp__notion__page_action_21",
-                    "mcp__notion__page_action_22"
+                    "mcp__notion__page_action_28",
+                    "mcp__notion__page_action_29",
+                    "mcp__notion__page_action_30"
                 ]
             }),
             td.path(),
@@ -650,9 +651,9 @@ fn load_tools_by_query_server_filter_and_lru_eviction() {
     assert!(!loaded.contains(&"mcp__notion__page_action_02".to_string()));
     assert!(!loaded.contains(&"mcp__notion__page_action_03".to_string()));
     assert!(!loaded.contains(&"mcp__notion__page_action_04".to_string()));
-    assert!(loaded.contains(&"mcp__notion__page_action_20".to_string()));
-    assert!(loaded.contains(&"mcp__notion__page_action_21".to_string()));
-    assert!(loaded.contains(&"mcp__notion__page_action_22".to_string()));
+    assert!(loaded.contains(&"mcp__notion__page_action_28".to_string()));
+    assert!(loaded.contains(&"mcp__notion__page_action_29".to_string()));
+    assert!(loaded.contains(&"mcp__notion__page_action_30".to_string()));
 
     let bad_server = manager
         .execute_exposed_tool(
@@ -689,7 +690,7 @@ fn lifecycle_transitions_prune_loaded_tools_immediately() {
             )
         })
         .collect();
-    let gamma_tools: Vec<Value> = (1..=12)
+    let gamma_tools: Vec<Value> = (1..=(DEFERRED_TOOL_COUNT_THRESHOLD + 2))
         .map(|i| {
             make_tool(
                 &format!("gamma_{i:02}"),
@@ -774,7 +775,7 @@ fn lifecycle_transitions_prune_loaded_tools_immediately() {
 #[test]
 fn disconnecting_large_server_switches_remaining_small_server_back_to_direct_mode() {
     let td = tempfile::tempdir().unwrap();
-    let big_tools: Vec<Value> = (1..=12)
+    let big_tools: Vec<Value> = (1..=(DEFERRED_TOOL_COUNT_THRESHOLD + 2))
         .map(|i| {
             make_tool(
                 &format!("big_{i:02}"),
@@ -829,7 +830,7 @@ fn direct_execution_without_loading_enforces_approval_and_redaction() {
     let secret = "sk-deferred-live-secret-token-998877";
     std::fs::write(td.path().join(".env"), format!("API_SECRET={secret}\n")).unwrap();
 
-    let mut tools: Vec<Value> = (1..=12)
+    let mut tools: Vec<Value> = (1..=(DEFERRED_TOOL_COUNT_THRESHOLD + 2))
         .map(|i| {
             make_tool(
                 &format!("read_item_{i:02}"),
@@ -906,7 +907,7 @@ fn end_to_end_conversation_loop_loads_then_executes_deferred_mcp_tool() {
     let root = td.path().join("repo");
     std::fs::create_dir_all(&root).unwrap();
 
-    let mut notion_tools: Vec<Value> = (1..=20)
+    let mut notion_tools: Vec<Value> = (1..=DEFERRED_TOOL_COUNT_THRESHOLD)
         .map(|i| {
             make_tool(
                 &format!("notion_misc_{i:02}"),

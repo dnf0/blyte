@@ -320,7 +320,7 @@ fn grep_can_be_restricted_by_glob() {
 #[test]
 fn grep_says_when_it_capped_rather_than_implying_completeness() {
     let d = ws();
-    let many: String = (0..500).map(|i| format!("needle {i}\n")).collect();
+    let many: String = (0..600).map(|i| format!("needle {i}\n")).collect();
     std::fs::write(d.path().join("big.txt"), many).unwrap();
     let r = execute(
         d.path(),
@@ -330,8 +330,8 @@ fn grep_says_when_it_capped_rather_than_implying_completeness() {
         &json!({"pattern": "needle"}),
     );
     assert!(
-        r.content.contains("capped at"),
-        "a truncated search must not read as complete: {}",
+        r.content.contains("capped at 500 of 600 matches"),
+        "a truncated search must report the cap and total: {}",
         &r.content[r.content.len().saturating_sub(200)..]
     );
 }

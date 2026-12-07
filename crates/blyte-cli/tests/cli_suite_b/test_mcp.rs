@@ -10,8 +10,9 @@ use std::time::Duration;
 use blyte_cli::mcp::{
     add_user_server, expand_env_vars, load_config_file, load_configured_servers,
     project_config_path, remove_user_server, save_config_file, ApprovalPolicy, ContentBlock,
-    EnvLookup, McpClient, McpConfigError, McpConfigFile, McpError, ProjectTrustStore, ServerConfig,
-    ServerSource, ServerTransport, StreamableHttpTransport, ToolApprovalMode, TransportKind,
+    EnvLookup, McpClient, McpConfigError, McpConfigFile, McpError, McpTransport, ProjectTrustStore,
+    ServerConfig, ServerSource, ServerTransport, StreamableHttpTransport, ToolApprovalMode,
+    ToolCallResult, TransportKind, DEFAULT_TIMEOUT, DEFAULT_TOOL_CALL_TIMEOUT,
 };
 use serde_json::{json, Value};
 
@@ -1199,4 +1200,302 @@ fn config_tool_approvals_roundtrip_and_backward_compatibility() {
         load_config_file(&invalid_path),
         Err(McpConfigError::Parse { .. })
     ));
+}
+
+#[test]
+fn tool_call_result_renders_structured_content_and_resource_link_metadata() {
+    let structured_only = ToolCallResult {
+        content: Vec::new(),
+        is_error: false,
+        structured_content: Some(json!({ "status": "ok", "count": 3 })),
+    };
+    let rendered = structured_only.text_content();
+    assert!(!rendered.is_empty());
+    let parsed: Value = serde_json::from_str(&rendered).expect("must emit valid pretty JSON");
+    assert_eq!(parsed, json!({ "status": "ok", "count": 3 }));
+    assert!(rendered.contains('\n'), "expected pretty-printed JSON");
+
+    let with_summary = ToolCallResult {
+        content: vec![ContentBlock::Text {
+            text: "Found 3 records.".to_string(),
+        }],
+        is_error: false,
+        structured_content: Some(json!({ "count": 3 })),
+    };
+    let combined = with_summary.text_content();
+    assert!(combined.starts_with("Found 3 records.\n"));
+    assert!(combined.contains("\"count\": 3"));
+
+    let with_duplicate_compact_json = ToolCallResult {
+        content: vec![ContentBlock::Text {
+            text: r#"{"count":3,"status":"ok"}"#.to_string(),
+        }],
+        is_error: false,
+        structured_content: Some(json!({ "status": "ok", "count": 3 })),
+    };
+    assert_eq!(
+        with_duplicate_compact_json.text_content(),
+        r#"{"count":3,"status":"ok"}"#
+    );
+
+    let links = ToolCallResult {
+        content: vec![
+            ContentBlock::ResourceLink {
+                uri: "file:///docs/report.md".to_string(),
+                name: Some("Q4 Report".to_string()),
+                description: Some("Quarterly summary".to_string()),
+                mime_type: Some("text/markdown".to_string()),
+            },
+            ContentBlock::ResourceLink {
+                uri: "https://example.com/data.json".to_string(),
+                name: None,
+                description: Some("Raw payload".to_string()),
+                mime_type: None,
+            },
+            ContentBlock::ResourceLink {
+                uri: "file:///plain.txt".to_string(),
+                name: Some("Plain".to_string()),
+                description: None,
+                mime_type: Some("text/plain".to_string()),
+            },
+        ],
+        is_error: false,
+        structured_content: None,
+    };
+    let link_text = links.text_content();
+    assert!(
+        link_text.contains("[resource_link: Q4 Report (file:///docs/report.md)] (text/markdown): Quarterly summary"),
+        "got: {link_text}"
+    );
+    assert!(
+        link_text.contains("[resource_link: https://example.com/data.json]: Raw payload"),
+        "got: {link_text}"
+    );
+    assert!(
+        link_text.contains("[resource_link: Plain (file:///plain.txt)] (text/plain)"),
+        "got: {link_text}"
+    );
+}
+
+#[test]
+fn config_timeout_secs_parsing_validation_and_client_timeout_separation() {
+    assert_eq!(DEFAULT_TIMEOUT, Duration::from_secs(30));
+    assert_eq!(DEFAULT_TOOL_CALL_TIMEOUT, Duration::from_secs(120));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mcp.json");
+    std::fs::write(
+        &path,
+        r#"{
+          "mcpServers": {
+            "default_srv": {
+              "url": "https://default.example.com/mcp"
+            },
+            "slow_srv": {
+              "url": "https://slow.example.com/mcp",
+              "timeout_secs": 300
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+
+    let parsed = load_config_file(&path).unwrap();
+    let default_cfg = &parsed.mcp_servers["default_srv"];
+    assert_eq!(default_cfg.timeout_secs, None);
+    assert_eq!(
+        default_cfg.tool_call_timeout_or(DEFAULT_TOOL_CALL_TIMEOUT),
+        Duration::from_secs(120)
+    );
+
+    let slow_cfg = &parsed.mcp_servers["slow_srv"];
+    assert_eq!(slow_cfg.timeout_secs, Some(300));
+    assert_eq!(
+        slow_cfg.tool_call_timeout_or(DEFAULT_TOOL_CALL_TIMEOUT),
+        Duration::from_secs(300)
+    );
+
+    let resaved = dir.path().join("resaved.json");
+    save_config_file(&resaved, &parsed).unwrap();
+    let raw: Value = serde_json::from_str(&std::fs::read_to_string(&resaved).unwrap()).unwrap();
+    assert!(raw["mcpServers"]["default_srv"]
+        .get("timeout_secs")
+        .is_none());
+    assert_eq!(raw["mcpServers"]["slow_srv"]["timeout_secs"], json!(300));
+
+    let zero_path = dir.path().join("zero-timeout.json");
+    std::fs::write(
+        &zero_path,
+        r#"{
+          "mcpServers": {
+            "bad": {
+              "url": "https://example.com/mcp",
+              "timeout_secs": 0
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    let zero_err = load_config_file(&zero_path).unwrap_err();
+    assert!(matches!(zero_err, McpConfigError::InvalidServer { .. }));
+
+    struct RecordingTimeoutTransport {
+        seen: Arc<Mutex<Vec<(String, Duration)>>>,
+    }
+    impl McpTransport for RecordingTimeoutTransport {
+        fn send_request(
+            &self,
+            _request_id: u64,
+            method: &str,
+            _params: Option<Value>,
+            timeout: Duration,
+        ) -> Result<Value, McpError> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((method.to_string(), timeout));
+            match method {
+                "initialize" => Ok(json!({
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {}
+                })),
+                "tools/list" => Ok(json!({ "tools": [] })),
+                "tools/call" => Ok(json!({
+                    "content": [{ "type": "text", "text": "ok" }],
+                    "isError": false
+                })),
+                other => Err(McpError::Protocol(format!("unexpected method {other}"))),
+            }
+        }
+
+        fn send_notification(
+            &self,
+            _method: &str,
+            _params: Option<Value>,
+            _timeout: Duration,
+        ) -> Result<(), McpError> {
+            Ok(())
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut client = McpClient::new(RecordingTimeoutTransport {
+        seen: Arc::clone(&seen),
+    });
+    assert_eq!(client.timeout(), Duration::from_secs(30));
+    assert_eq!(client.tool_call_timeout(), Duration::from_secs(120));
+
+    client.initialize().unwrap();
+    client.list_tools().unwrap();
+    client.call_tool("long_op", json!({})).unwrap();
+    client.set_tool_call_timeout(Duration::from_secs(240));
+    client.call_tool("very_long_op", json!({})).unwrap();
+
+    let recorded = seen.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![
+            ("initialize".to_string(), Duration::from_secs(30)),
+            ("tools/list".to_string(), Duration::from_secs(30)),
+            ("tools/call".to_string(), Duration::from_secs(120)),
+            ("tools/call".to_string(), Duration::from_secs(240)),
+        ]
+    );
+
+    let (url, _recorded_http, handle) = spawn_mock_http_server(4, |req| {
+        let payload: Value = serde_json::from_str(&req.body).unwrap();
+        let method = payload.get("method").and_then(Value::as_str).unwrap();
+        let id = payload.get("id").cloned();
+        match method {
+            "initialize" => MockHttpResponse {
+                status: 200,
+                reason: "OK",
+                headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+                body: json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {"tools": {}}
+                    }
+                })
+                .to_string(),
+            },
+            "notifications/initialized" => MockHttpResponse {
+                status: 202,
+                reason: "Accepted",
+                headers: vec![],
+                body: String::new(),
+            },
+            "tools/list" => MockHttpResponse {
+                status: 200,
+                reason: "OK",
+                headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+                body: json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "tools": [{
+                            "name": "slow_but_valid",
+                            "description": "Sleeps longer than handshake timeout",
+                            "inputSchema": {"type": "object", "properties": {}},
+                            "annotations": {"readOnlyHint": true}
+                        }]
+                    }
+                })
+                .to_string(),
+            },
+            "tools/call" => {
+                thread::sleep(Duration::from_millis(350));
+                MockHttpResponse {
+                    status: 200,
+                    reason: "OK",
+                    headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+                    body: json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [],
+                            "structuredContent": { "completed": true },
+                            "isError": false
+                        }
+                    })
+                    .to_string(),
+                }
+            }
+            other => panic!("unexpected method {other}"),
+        }
+    });
+
+    let mgr_cfg_path = dir.path().join("mgr-mcp.json");
+    let mut http_cfg = ServerConfig::http(&url, BTreeMap::new(), ApprovalPolicy::ReadOnly);
+    http_cfg.timeout_secs = Some(2);
+    add_user_server(&mgr_cfg_path, "timed", http_cfg, false).unwrap();
+
+    let manager = blyte_cli::mcp::McpManager::new(
+        mgr_cfg_path,
+        None,
+        dir.path().join("trust.json"),
+        dir.path().join("auth.json"),
+    )
+    .unwrap()
+    .with_timeouts(Duration::from_millis(200), Duration::from_secs(2));
+
+    let snap = manager.connect_server("timed").unwrap();
+    assert_eq!(snap.status, blyte_cli::mcp::ServerStatus::Connected);
+
+    let outcome = manager
+        .execute_exposed_tool("mcp__timed__slow_but_valid", &json!({}), dir.path(), None)
+        .unwrap();
+    assert!(
+        !outcome.is_error,
+        "expected success, got: {}",
+        outcome.content
+    );
+    assert!(
+        outcome.content.contains("\"completed\": true"),
+        "expected structured_content rendered, got: {}",
+        outcome.content
+    );
+    handle.join().unwrap();
 }

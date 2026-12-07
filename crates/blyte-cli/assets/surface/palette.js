@@ -243,6 +243,22 @@
         hint: healthHint,
         run: () => checkProviderHealth(true, { notifyHealthy: true })
       });
+      const notifOn = typeof isDesktopNotificationsEnabled === "function" && isDesktopNotificationsEnabled();
+      const notifAvailable = typeof isNotificationApiAvailable === "function" ? isNotificationApiAvailable() : false;
+      items.push({
+        id: "action-toggle-desktop-notifications",
+        group: "Session Actions",
+        title: notifOn ? "Mute desktop notifications" : "Enable desktop notifications",
+        shortcut: "",
+        keywords: "desktop notifications bell mute unmute alerts attention away",
+        disabled: false,
+        hint: !notifAvailable ? "Unavailable" : (notifOn ? "On" : "Off"),
+        run: () => {
+          if (typeof toggleDesktopNotifications === "function") {
+            toggleDesktopNotifications();
+          }
+        }
+      });
       items.push({
         id: "action-welcome-tour",
         group: "Session Actions",

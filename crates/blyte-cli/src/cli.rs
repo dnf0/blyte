@@ -391,7 +391,7 @@ pub struct DispatchArgs {
     #[arg(long = "max-cost")]
     pub max_cost_usd: Option<f64>,
 
-    /// Approximate token budget for the verbatim tail before folding (default 200000, clamped to half the model context window)
+    /// Approximate token budget for the verbatim tail before folding (default 200000, clamped to three quarters of the model context window)
     #[arg(long)]
     pub fold_budget: Option<usize>,
 
@@ -689,7 +689,7 @@ pub struct Cli {
     pub unlimited_turns: bool,
 
     /// Maximum verification gate attempts before failing
-    #[arg(long, default_value = "5")]
+    #[arg(long, default_value = "10")]
     pub max_gates: usize,
 
     /// Enable automatic rollback to baseline git commit if gate fails (disable with --rollback=false)
@@ -720,7 +720,7 @@ pub struct Cli {
     #[arg(long)]
     pub report: Option<PathBuf>,
 
-    /// Approximate token budget for the verbatim tail before folding (folded context; default 200000, clamped to half the model context window)
+    /// Approximate token budget for the verbatim tail before folding (folded context; default 200000, clamped to three quarters of the model context window)
     #[arg(long)]
     pub fold_budget: Option<usize>,
 

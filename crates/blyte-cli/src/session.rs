@@ -13,8 +13,8 @@ use crate::surface_registry::SurfaceState;
 
 const SEEN_GRACE_WINDOW: Duration = Duration::from_secs(2);
 pub const SHELL_TIMEOUT: Duration = Duration::from_secs(300);
-pub const SHELL_MAX_OUTPUT_BYTES: usize = 64 * 1024;
-pub const SHELL_CONTEXT_MAX_OUTPUT_BYTES: usize = 16 * 1024;
+pub const SHELL_MAX_OUTPUT_BYTES: usize = 128 * 1024;
+pub const SHELL_CONTEXT_MAX_OUTPUT_BYTES: usize = 48 * 1024;
 
 pub const RESTART_NOTICE_TEXT: &str =
     "blyte restarted: the entries above are from before; the model does not remember them";
@@ -1557,7 +1557,7 @@ pub fn build_redacted_shell_context(
 ) -> Result<String, String> {
     let redactor = blyte_agent::redact::Redactor::for_root(root)?;
     let (bounded_output, context_truncated) =
-        truncate_utf8_bytes(output, SHELL_CONTEXT_MAX_OUTPUT_BYTES);
+        truncate_head_tail_utf8(output, SHELL_CONTEXT_MAX_OUTPUT_BYTES);
     let mut raw =
         format!("[User ran shell command in repository root]\n$ {command}\nexit code: {exit_code}");
     if timed_out {
@@ -1565,7 +1565,7 @@ pub fn build_redacted_shell_context(
     }
     if !bounded_output.is_empty() {
         raw.push_str("\noutput:\n");
-        raw.push_str(bounded_output);
+        raw.push_str(&bounded_output);
     }
     if truncated || context_truncated {
         raw.push_str("\n[output truncated]");
@@ -1711,15 +1711,92 @@ pub fn replay_conversation_from_entries(entries: &[Entry]) -> Vec<blyte_provider
     messages
 }
 
-fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> (&str, bool) {
+fn format_head_tail_elided(head: &str, tail: &str, elided_bytes: usize) -> String {
+    let mut out = String::with_capacity(head.len() + tail.len() + 48);
+    out.push_str(head);
+    if !head.is_empty() && !head.ends_with('\n') {
+        out.push('\n');
+    }
+    let _ = std::fmt::Write::write_fmt(
+        &mut out,
+        format_args!("[... {elided_bytes} bytes elided ...]"),
+    );
+    if !tail.is_empty() {
+        if !tail.starts_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(tail);
+    }
+    out
+}
+
+fn truncate_head_tail_utf8(text: &str, max_bytes: usize) -> (std::borrow::Cow<'_, str>, bool) {
     if text.len() <= max_bytes {
-        return (text, false);
+        return (std::borrow::Cow::Borrowed(text), false);
     }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
+    let head_budget = max_bytes / 3;
+    let tail_budget = max_bytes - head_budget;
+
+    let mut head_end = head_budget.min(text.len());
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
     }
-    (&text[..end], true)
+
+    let mut tail_start = text.len().saturating_sub(tail_budget);
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if tail_start < head_end {
+        tail_start = head_end;
+    }
+
+    let elided = tail_start - head_end;
+    let combined = format_head_tail_elided(&text[..head_end], &text[tail_start..], elided);
+    (std::borrow::Cow::Owned(combined), true)
+}
+
+fn utf8_char_width(lead: u8) -> usize {
+    if lead < 0x80 {
+        1
+    } else if (lead & 0xE0) == 0xC0 {
+        2
+    } else if (lead & 0xF0) == 0xE0 {
+        3
+    } else if (lead & 0xF8) == 0xF0 {
+        4
+    } else {
+        1
+    }
+}
+
+fn trim_trailing_incomplete_utf8(bytes: &[u8]) -> (&[u8], usize) {
+    let len = bytes.len();
+    if len == 0 {
+        return (bytes, 0);
+    }
+    let mut start = len - 1;
+    let min_start = len.saturating_sub(4);
+    while start > min_start && (bytes[start] & 0xC0) == 0x80 {
+        start -= 1;
+    }
+    let lead = bytes[start];
+    if (lead & 0xC0) == 0x80 {
+        return (bytes, 0);
+    }
+    let width = utf8_char_width(lead);
+    if len - start < width {
+        (&bytes[..start], len - start)
+    } else {
+        (bytes, 0)
+    }
+}
+
+fn trim_leading_utf8_continuations(bytes: &[u8]) -> (&[u8], usize) {
+    let mut skip = 0;
+    while skip < bytes.len() && skip < 3 && (bytes[skip] & 0xC0) == 0x80 {
+        skip += 1;
+    }
+    (&bytes[skip..], skip)
 }
 
 struct PendingShellRequest {
@@ -4044,34 +4121,95 @@ struct DirectShellOutput {
 }
 
 struct BoundedBuffer {
-    bytes: Vec<u8>,
-    max_bytes: usize,
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    head_cap: usize,
+    tail_cap: usize,
+    elided_bytes: usize,
     truncated: bool,
 }
 
 impl BoundedBuffer {
     fn new(max_bytes: usize) -> Self {
+        let head_cap = max_bytes / 3;
+        let tail_cap = max_bytes - head_cap;
         Self {
-            bytes: Vec::new(),
-            max_bytes,
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            head_cap,
+            tail_cap,
+            elided_bytes: 0,
             truncated: false,
         }
     }
 
     fn push(&mut self, chunk: &[u8]) {
-        if self.bytes.len() >= self.max_bytes {
-            if !chunk.is_empty() {
-                self.truncated = true;
-            }
+        if chunk.is_empty() {
             return;
         }
-        let remaining = self.max_bytes - self.bytes.len();
-        if chunk.len() <= remaining {
-            self.bytes.extend_from_slice(chunk);
-        } else {
-            self.bytes.extend_from_slice(&chunk[..remaining]);
-            self.truncated = true;
+        let mut rest = chunk;
+        if self.head.len() < self.head_cap {
+            let take = (self.head_cap - self.head.len()).min(rest.len());
+            self.head.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
         }
+        if rest.is_empty() {
+            return;
+        }
+        if self.tail_cap == 0 {
+            self.elided_bytes = self.elided_bytes.saturating_add(rest.len());
+            self.truncated = true;
+            return;
+        }
+        if rest.len() >= self.tail_cap {
+            let dropped = self.tail.len().saturating_add(rest.len() - self.tail_cap);
+            if dropped > 0 {
+                self.elided_bytes = self.elided_bytes.saturating_add(dropped);
+                self.truncated = true;
+            }
+            self.tail.clear();
+            self.tail.extend(&rest[rest.len() - self.tail_cap..]);
+        } else {
+            let overflow = (self.tail.len() + rest.len()).saturating_sub(self.tail_cap);
+            if overflow > 0 {
+                self.tail.drain(..overflow);
+                self.elided_bytes = self.elided_bytes.saturating_add(overflow);
+                self.truncated = true;
+            }
+            self.tail.extend(rest);
+        }
+    }
+
+    fn take_output_lossy(&mut self) -> (String, bool) {
+        let head = std::mem::take(&mut self.head);
+        let tail_deque = std::mem::take(&mut self.tail);
+        let truncated = self.truncated;
+        let elided = self.elided_bytes;
+        self.truncated = false;
+        self.elided_bytes = 0;
+
+        if !truncated {
+            let mut combined = head;
+            combined.reserve(tail_deque.len());
+            let (s1, s2) = tail_deque.as_slices();
+            combined.extend_from_slice(s1);
+            combined.extend_from_slice(s2);
+            return (String::from_utf8_lossy(&combined).into_owned(), false);
+        }
+
+        let (head_slice, head_trimmed) = trim_trailing_incomplete_utf8(&head);
+        let tail_vec: Vec<u8> = tail_deque.into_iter().collect();
+        let (tail_slice, tail_trimmed) = trim_leading_utf8_continuations(&tail_vec);
+        let total_elided = elided
+            .saturating_add(head_trimmed)
+            .saturating_add(tail_trimmed);
+
+        let head_str = String::from_utf8_lossy(head_slice);
+        let tail_str = String::from_utf8_lossy(tail_slice);
+        (
+            format_head_tail_elided(&head_str, &tail_str, total_elided),
+            true,
+        )
     }
 }
 
@@ -4221,11 +4359,10 @@ fn execute_direct_shell_command(
     }
 
     let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-    let (bytes, truncated) = {
+    let (mut output, truncated) = {
         let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
-        (std::mem::take(&mut guard.bytes), guard.truncated)
+        guard.take_output_lossy()
     };
-    let mut output = String::from_utf8_lossy(&bytes).into_owned();
     if cancelled {
         if output.is_empty() || output.ends_with('\n') {
             output.push_str("[cancelled]");
@@ -4692,5 +4829,71 @@ mod tests {
                 "{label} returned unexpected error: {err}"
             );
         }
+    }
+
+    #[test]
+    fn bounded_buffer_preserves_full_output_up_to_cap_and_head_plus_tail_when_exceeded() {
+        let mut under = BoundedBuffer::new(32);
+        under.push(b"hello ");
+        under.push("world 🌍!".as_bytes());
+        let (out, truncated) = under.take_output_lossy();
+        assert!(!truncated);
+        assert_eq!(out, "hello world 🌍!");
+
+        let exact_payload = "0123456789abcdef";
+        let mut exact = BoundedBuffer::new(exact_payload.len());
+        for b in exact_payload.as_bytes().chunks(3) {
+            exact.push(b);
+        }
+        let (exact_out, exact_trunc) = exact.take_output_lossy();
+        assert!(!exact_trunc);
+        assert_eq!(exact_out, exact_payload);
+
+        let mut over = BoundedBuffer::new(90);
+        over.push(b"START_HEADER_LINE\n");
+        for i in 0..50 {
+            over.push(format!("middle filler line {i:03}\n").as_bytes());
+        }
+        over.push(b"error[E0308]: mismatched types\nFINAL_TEST_FAILURE\n");
+        let (over_out, over_trunc) = over.take_output_lossy();
+        assert!(over_trunc);
+        assert!(
+            over_out.starts_with("START_HEADER_LINE\n"),
+            "head was lost: {over_out}"
+        );
+        assert!(
+            over_out.contains("bytes elided ...]"),
+            "missing elision marker: {over_out}"
+        );
+        assert!(
+            over_out.contains("error[E0308]: mismatched types\nFINAL_TEST_FAILURE\n"),
+            "tail failure was lost: {over_out}"
+        );
+
+        let mut utf8_split = BoundedBuffer::new(15);
+        utf8_split.push("ééééééééééTAIL".as_bytes());
+        let (utf8_out, utf8_trunc) = utf8_split.take_output_lossy();
+        assert!(utf8_trunc);
+        assert!(utf8_out.contains("bytes elided ...]"));
+        assert!(utf8_out.ends_with("TAIL"));
+        assert!(!utf8_out.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn truncate_head_tail_utf8_preserves_head_and_tail_around_elision_marker() {
+        let small = "short output";
+        let (out, truncated) = truncate_head_tail_utf8(small, 64);
+        assert!(!truncated);
+        assert_eq!(out, small);
+
+        let large = format!("HEAD_START\n{}\nTAIL_COMPILER_ERROR: boom", "x".repeat(400));
+        let (out, truncated) = truncate_head_tail_utf8(&large, 120);
+        assert!(truncated);
+        assert!(out.starts_with("HEAD_START\n"), "got: {out}");
+        assert!(out.contains("bytes elided ...]"), "got: {out}");
+        assert!(
+            out.ends_with("TAIL_COMPILER_ERROR: boom"),
+            "tail was discarded: {out}"
+        );
     }
 }

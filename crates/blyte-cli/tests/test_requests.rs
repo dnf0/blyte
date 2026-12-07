@@ -1276,10 +1276,10 @@ fn error_request_does_not_rerun_and_persists_error_state_after_restart() {
 
     let base2 = fast_import_commit(
         root,
-        "main",
-        Some(&base1),
-        &[("extra.txt", "second base\n")],
-        "second base commit",
+        "orphan-base",
+        None,
+        &[("extra.txt", "unrelated root\n")],
+        "unrelated root commit",
     );
 
     create_run_branch(root, "EB1", &base1, "b1.txt", "1\n", "feat: from base1");
@@ -1306,7 +1306,7 @@ fn error_request_does_not_rerun_and_persists_error_state_after_restart() {
         .error
         .as_deref()
         .unwrap()
-        .contains("different base commits"));
+        .contains("unrelated git histories"));
 
     assert!(!maybe_combine(&surface, "req-diffbase").unwrap());
     assert_session_idle(&surface.session);
@@ -1328,7 +1328,7 @@ fn error_request_does_not_rerun_and_persists_error_state_after_restart() {
     assert!(item["error"]
         .as_str()
         .unwrap()
-        .contains("different base commits"));
+        .contains("unrelated git histories"));
 }
 
 #[test]
@@ -3894,7 +3894,7 @@ fn publish_on_demand_combine_surfaces_conflict_check_failed_and_error_cleanly() 
     let other_base = fast_import_commit(
         root,
         "other-base",
-        Some(&base),
+        None,
         &[("other-base.txt", "other\n")],
         "chore: other base",
     );

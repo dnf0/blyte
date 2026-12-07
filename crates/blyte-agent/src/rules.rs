@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 pub const RULE_FILE: &str = "AGENTS.md";
 
 /// Rules longer than this are cut, with a note, so one large file cannot crowd out the task.
-pub const MAX_RULES_CHARS: usize = 12_000;
+pub const MAX_RULES_CHARS: usize = 48_000;
 
 const SKILL_BLOCKS: [(&str, &str); 2] = [
     ("<!-- blyte:default -->", "<!-- /blyte:default -->"),

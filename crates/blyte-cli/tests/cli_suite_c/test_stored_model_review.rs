@@ -515,16 +515,24 @@ fn model_review_retries_transient_transport_and_503_errors_and_succeeds() {
 }
 
 #[test]
-fn model_review_returns_final_error_after_exhausting_three_transient_attempts() {
+fn model_review_returns_final_error_after_exhausting_four_transient_attempts() {
     let r = init_repo();
-    let zero_backoffs = [std::time::Duration::ZERO, std::time::Duration::ZERO];
+    let zero_backoffs = [
+        std::time::Duration::ZERO,
+        std::time::Duration::ZERO,
+        std::time::Duration::ZERO,
+    ];
     let (base, wt) = setup_review_worktree(r.path(), "RETRY_EXHAUST");
     let prov = SequenceReviewProvider::new(
         "gemini/gemini-3.8-flash",
         vec![
             Err(blyte_provider::ProviderError::Api {
-                status: 502,
-                body: "bad gateway".into(),
+                status: 429,
+                body: "rate limited".into(),
+            }),
+            Err(blyte_provider::ProviderError::Api {
+                status: 500,
+                body: "internal error".into(),
             }),
             Err(blyte_provider::ProviderError::Transport(
                 "connection reset by peer (os error 54)".into(),
@@ -543,7 +551,7 @@ fn model_review_returns_final_error_after_exhausting_three_transient_attempts() 
         &prov,
         &zero_backoffs,
     );
-    assert_eq!(prov.calls(), 3);
+    assert_eq!(prov.calls(), 4);
     assert_eq!(res.status, "failed");
     let err = res.error.as_deref().unwrap_or("");
     assert!(err.contains("504"), "err={err}");
@@ -555,6 +563,65 @@ fn model_review_returns_final_error_after_exhausting_three_transient_attempts() 
         stored["error"].as_str().unwrap_or("").contains("504"),
         "stored={stored}"
     );
+}
+
+#[test]
+fn model_review_retries_429_500_and_length_truncation() {
+    let r = init_repo();
+    let zero_backoffs = [
+        std::time::Duration::ZERO,
+        std::time::Duration::ZERO,
+        std::time::Duration::ZERO,
+    ];
+    let valid_reply = serde_json::json!({"concerns": []}).to_string();
+
+    let (base1, wt1) = setup_review_worktree(r.path(), "RETRY_429_500");
+    let prov1 = SequenceReviewProvider::new(
+        "openai/gpt-5.5",
+        vec![
+            Err(blyte_provider::ProviderError::Api {
+                status: 429,
+                body: "rate limited".into(),
+            }),
+            Err(blyte_provider::ProviderError::Api {
+                status: 500,
+                body: "server error".into(),
+            }),
+            Ok(ok_review_response(&valid_reply)),
+        ],
+    );
+    let res1 = blyte_cli::model_review::run_with_provider_and_backoffs(
+        r.path(),
+        "RETRY_429_500",
+        &base1,
+        &wt1,
+        &prov1,
+        &zero_backoffs,
+    );
+    assert_eq!(prov1.calls(), 3);
+    assert_eq!(res1.status, "ok", "res1={res1:?}");
+
+    let (base2, wt2) = setup_review_worktree(r.path(), "RETRY_LENGTH");
+    let truncated = blyte_provider::Response {
+        text: "{\"concerns\":[".to_string(),
+        tool_calls: Vec::new(),
+        usage: blyte_provider::Usage::default(),
+        finish_reason: Some("length".to_string()),
+    };
+    let prov2 = SequenceReviewProvider::new(
+        "openai/gpt-5.5",
+        vec![Ok(truncated), Ok(ok_review_response(&valid_reply))],
+    );
+    let res2 = blyte_cli::model_review::run_with_provider_and_backoffs(
+        r.path(),
+        "RETRY_LENGTH",
+        &base2,
+        &wt2,
+        &prov2,
+        &zero_backoffs,
+    );
+    assert_eq!(prov2.calls(), 2);
+    assert_eq!(res2.status, "ok", "res2={res2:?}");
 }
 
 #[test]

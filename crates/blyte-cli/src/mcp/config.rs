@@ -271,6 +271,8 @@ pub struct ServerConfig {
     pub approval: ApprovalPolicy,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tool_approvals: BTreeMap<String, ToolApprovalMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 impl ServerConfig {
@@ -292,6 +294,7 @@ impl ServerConfig {
             enabled: true,
             approval,
             tool_approvals: BTreeMap::new(),
+            timeout_secs: None,
         }
     }
 
@@ -312,7 +315,15 @@ impl ServerConfig {
             enabled: true,
             approval,
             tool_approvals: BTreeMap::new(),
+            timeout_secs: None,
         }
+    }
+
+    /// Returns the configured per-server `tools/call` timeout, falling back to `default`.
+    pub fn tool_call_timeout_or(&self, default: std::time::Duration) -> std::time::Duration {
+        self.timeout_secs
+            .map(std::time::Duration::from_secs)
+            .unwrap_or(default)
     }
 
     /// Infers and validates the transport kind for this server entry.
@@ -395,6 +406,13 @@ impl ServerConfig {
             return Err(McpConfigError::InvalidServer {
                 name: server_name.to_string(),
                 reason: "stdio server cannot specify 'oauth'".to_string(),
+            });
+        }
+
+        if self.timeout_secs == Some(0) {
+            return Err(McpConfigError::InvalidServer {
+                name: server_name.to_string(),
+                reason: "timeout_secs must be greater than 0".to_string(),
             });
         }
 

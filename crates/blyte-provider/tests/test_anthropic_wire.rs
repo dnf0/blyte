@@ -49,7 +49,53 @@ fn system_instruction_is_placed_in_top_level_system_field() {
         "system prompt must not be included in messages"
     );
     assert_eq!(b["model"], "claude-3-7-sonnet-latest");
-    assert_eq!(b["max_tokens"], 8192);
+    assert_eq!(b["max_tokens"], 64_000);
+}
+
+#[test]
+fn default_max_tokens_scales_by_claude_model_family() {
+    let req = Request {
+        messages: vec![Message::User("hi".into())],
+        ..Default::default()
+    };
+
+    for model in [
+        "claude-opus-4-6",
+        "claude-opus-4-5",
+        "claude-sonnet-4-6",
+        "claude-sonnet-4-5",
+        "claude-haiku-4-5",
+        "claude-3-7-sonnet-latest",
+        "claude-3-7-sonnet-20250219",
+    ] {
+        let b = Anthropic::new("test-key").with_model(model).body(&req);
+        assert_eq!(
+            b["max_tokens"], 64_000,
+            "expected 64000 default max_tokens for {model}"
+        );
+    }
+
+    for model in [
+        "claude-3-5-sonnet-latest",
+        "claude-3-5-haiku-latest",
+        "claude-3-opus-20240229",
+    ] {
+        let b = Anthropic::new("test-key").with_model(model).body(&req);
+        assert_eq!(
+            b["max_tokens"], 16_384,
+            "expected 16384 default max_tokens for {model}"
+        );
+    }
+
+    let explicit = Request {
+        max_output_tokens: Some(4096),
+        messages: vec![Message::User("hi".into())],
+        ..Default::default()
+    };
+    let b = Anthropic::new("test-key")
+        .with_model("claude-opus-4-6")
+        .body(&explicit);
+    assert_eq!(b["max_tokens"], 4096);
 }
 
 #[test]

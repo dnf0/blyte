@@ -8,7 +8,7 @@ use blyte_agent::shell::LocalShell;
 use blyte_agent::tools::{
     blyte_command_timeout, blyte_started_by, blyte_surface, execute, set_background_startup_wait,
     set_blyte_request, set_blyte_started_by, set_blyte_surface, set_blyte_tool, specs,
-    BLYTE_TOOL_COMMANDS, COMMAND_TIMEOUT, EDIT_FINISH_TIMEOUT, OUTPUT_LINE_BUDGET,
+    BLYTE_TOOL_COMMANDS, COMMAND_TIMEOUT, EDIT_FINISH_TIMEOUT, READ_LINE_BUDGET,
 };
 use serde_json::json;
 
@@ -858,7 +858,7 @@ fn background_dispatch_truncates_previous_output_and_bounds_large_early_failure(
     let out_file = wt_dir.join("BD5.dispatch.out");
     std::fs::write(&out_file, "stale previous output\n").unwrap();
 
-    let total_lines = OUTPUT_LINE_BUDGET + 200;
+    let total_lines = READ_LINE_BUDGET + 200;
     let g = BlyteToolGuard::acquire_script(&format!(
         "i=1\nwhile [ \"$i\" -le {total_lines} ]; do printf 'line %d\\n' \"$i\" >&2; i=$((i + 1)); done\nexit 4\n"
     ));

@@ -1610,8 +1610,8 @@ fn a_failed_review_is_recorded_not_passed() {
     let root = repo.path();
 
     let server = MockReviewServer::start(MockReviewReply::HttpError(
-        500,
-        r#"{"error":{"message":"review backend down"}}"#.to_string(),
+        400,
+        r#"{"error":{"message":"review backend error"}}"#.to_string(),
     ));
 
     let start_out = run_blyte_with_review(

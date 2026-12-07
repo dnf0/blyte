@@ -2686,6 +2686,13 @@
           });
           insertEntryHtml(threadEl, entry.seq, renderEntry(entry));
           sawPendingApproval = true;
+          if (!isReplay && typeof notifyCurrentSurfaceAttention === "function") {
+            notifyCurrentSurfaceAttention(
+              "approval:" + entry.id,
+              currentSurfaceDisplayName() + " needs approval",
+              entry.command || entry.reason || "Approval requested"
+            );
+          }
           updateWorkingState();
           continue;
         }
@@ -2802,6 +2809,13 @@
             clearStreamingDraft();
           }
           finalizeReply(threadEl, activeReply);
+          if (!isReplay && typeof notifyCurrentSurfaceAttention === "function") {
+            notifyCurrentSurfaceAttention(
+              "error:" + (hasValidSeq ? String(entry.seq) : entry.message),
+              currentSurfaceDisplayName() + " error",
+              entry.message
+            );
+          }
           if (!isReplay && isLikelyAuthErrorText(entry.message)) {
             checkProviderHealth(true);
           }
@@ -2826,6 +2840,7 @@
               waitingReplyUnseen = false;
             }
           } else {
+            const wasBusyBeforeIdle = sessionBusy;
             sessionBusy = false;
             if (!isReplay) {
               if (isPageVisible()) {
@@ -2833,6 +2848,13 @@
                 reportSessionSeen();
               } else {
                 waitingReplyUnseen = true;
+              }
+              if (wasBusyBeforeIdle && typeof notifyCurrentSurfaceAttention === "function") {
+                notifyCurrentSurfaceAttention(
+                  "turn:" + (hasValidSeq ? String(entry.seq) : "idle"),
+                  currentSurfaceDisplayName() + " finished turn",
+                  "Turn completed"
+                );
               }
             }
           }

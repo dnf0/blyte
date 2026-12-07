@@ -12,6 +12,7 @@ use blyte_cli::repl::ReplConfig;
 use blyte_cli::serve::{generate_token, route, OpenCodes, Surface, MESSAGE_HEADER, TOKEN_HEADER};
 use blyte_cli::session::{
     build_redacted_shell_context, AgentRunner, EntryBody, PromptRunner, Session,
+    SHELL_CONTEXT_MAX_OUTPUT_BYTES, SHELL_MAX_OUTPUT_BYTES,
 };
 use blyte_cli::surface_registry::SurfaceState;
 use blyte_cli::terminal_front::render_entry;
@@ -931,4 +932,67 @@ fn session_shell_followup_turn_is_interruptible_and_stoppable() {
     }
     assert!(!surface.session.info().busy);
     assert_eq!(cancelled.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn shell_output_and_context_preserve_head_and_tail_when_exceeding_raised_caps() {
+    assert_eq!(SHELL_MAX_OUTPUT_BYTES, 128 * 1024);
+    assert_eq!(SHELL_CONTEXT_MAX_OUTPUT_BYTES, 48 * 1024);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let medium = format!("MEDIUM_HEAD\n{}\nMEDIUM_TAIL", "m".repeat(32 * 1024));
+    let medium_ctx =
+        build_redacted_shell_context(&root, "cargo test", 0, &medium, false, false, None, None)
+            .unwrap();
+    assert!(medium_ctx.contains("MEDIUM_HEAD"));
+    assert!(medium_ctx.contains("MEDIUM_TAIL"));
+    assert!(!medium_ctx.contains("bytes elided"));
+
+    let huge = format!(
+        "BUILD_START_LINE\n{}\nerror[E0425]: cannot find value `missing` in this scope\n",
+        "compiling crate...\n".repeat(4000)
+    );
+    assert!(huge.len() > SHELL_CONTEXT_MAX_OUTPUT_BYTES);
+    let huge_ctx =
+        build_redacted_shell_context(&root, "cargo build", 101, &huge, false, false, None, None)
+            .unwrap();
+    assert!(huge_ctx.contains("BUILD_START_LINE"));
+    assert!(huge_ctx.contains("bytes elided ...]"));
+    assert!(
+        huge_ctx.contains("error[E0425]: cannot find value `missing` in this scope"),
+        "compiler error at tail must be preserved in shell context"
+    );
+
+    let (runner, _, _) = CountingRunner::new();
+    let session = Session::start(Box::new(runner), "gemini-4-neon".to_string());
+    let mcp = Arc::new(McpManager::empty_in(&root));
+    let surface = make_surface(root, session, mcp);
+
+    let cmd = "python3 -c 'print(\"SHELL_HEAD_MARKER\"); print(\"x\" * 180000); print(\"SHELL_TAIL_FAILURE\")'";
+    let resp = route(
+        &surface,
+        &req(
+            "POST",
+            "/api/shell",
+            Some(&surface.token),
+            Some(json!({ "command": cmd, "wake_model": false })),
+        ),
+        1_700_000_070,
+    );
+    assert_eq!(resp.status, 200);
+    let body = parse_json(&resp);
+    assert_eq!(body["truncated"], true);
+    let out = body["output"].as_str().unwrap();
+    assert!(
+        out.contains("SHELL_HEAD_MARKER"),
+        "head missing from output"
+    );
+    assert!(out.contains("bytes elided ...]"), "elision marker missing");
+    assert!(
+        out.contains("SHELL_TAIL_FAILURE"),
+        "tail missing from truncated !shell output"
+    );
 }

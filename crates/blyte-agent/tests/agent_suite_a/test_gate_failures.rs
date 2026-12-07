@@ -207,7 +207,7 @@ fn the_hint_survives_the_base_check_tail() {
 }
 
 fn dropped_middle_gate() -> &'static str {
-    "i=1; while [ $i -le 300 ]; do echo \"before $i\"; i=$((i + 1)); done; echo \"test middle ... FAILED\"; i=1; while [ $i -le 300 ]; do echo \"after $i\"; i=$((i + 1)); done; exit 1"
+    "i=1; while [ $i -le 1500 ]; do echo \"before $i\"; i=$((i + 1)); done; echo \"test middle ... FAILED\"; i=1; while [ $i -le 1000 ]; do echo \"after $i\"; i=$((i + 1)); done; exit 1"
 }
 
 #[test]

@@ -1210,6 +1210,9 @@
         }
         renderAll(false);
         updateWorkingState();
+        if (typeof checkCurrentSurfaceRunsAttention === "function") {
+          checkCurrentSurfaceRunsAttention(liveRuns.runs);
+        }
       } finally {
         runsFetchInFlight = false;
         if (runsRefetchNeeded && !pollingStopped) {
@@ -1254,6 +1257,9 @@
         requestsError = "";
         liveRequests = data;
         renderRequestsPanel(false);
+        if (typeof checkCurrentSurfaceRequestsAttention === "function") {
+          checkCurrentSurfaceRequestsAttention(liveRequests);
+        }
       } finally {
         requestsFetchInFlight = false;
         if (requestsRefetchNeeded && !pollingStopped) {

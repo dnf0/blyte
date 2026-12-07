@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use blyte_agent::context::Conversational;
 use blyte_agent::fs::LocalFs;
-use blyte_agent::run::{is_transient, retry_delay, Budget, Outcome, Runner};
+use blyte_agent::run::{is_transient, retry_delay, retry_delay_with_seed, Budget, Outcome, Runner};
 use blyte_agent::shell::{Output, Shell};
 use blyte_agent::state::State;
 use blyte_provider::{Provider, ProviderError, Request, Response};
@@ -136,7 +136,7 @@ fn api(status: u16) -> ProviderError {
 
 #[test]
 fn transient_errors_are_recognised() {
-    for s in [429, 500, 502, 503, 504] {
+    for s in [408, 429, 500, 502, 503, 504, 529] {
         assert!(is_transient(&api(s)), "{s}");
     }
     for s in [400, 401, 403, 404] {
@@ -144,6 +144,11 @@ fn transient_errors_are_recognised() {
     }
     assert!(is_transient(&ProviderError::Transport("reset".into())));
     assert!(is_transient(&ProviderError::NoAnswer {
+        block_reason: None,
+        block_reason_message: None,
+        usage: Default::default(),
+    }));
+    assert!(!is_transient(&ProviderError::NoAnswer {
         block_reason: Some("SAFETY".into()),
         block_reason_message: None,
         usage: Default::default(),
@@ -153,10 +158,32 @@ fn transient_errors_are_recognised() {
 }
 
 #[test]
-fn the_backoff_doubles_to_a_one_minute_ceiling() {
+fn the_backoff_doubles_to_a_one_minute_ceiling_with_jitter() {
     let _g = RetryDelayGuard::set(None);
-    let secs: Vec<u64> = (1..=7).map(|a| retry_delay(a).as_secs()).collect();
-    assert_eq!(secs, vec![2, 4, 8, 16, 32, 60, 60]);
+    let expected_base_ms = [2_000u128, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000];
+    for (idx, &base) in expected_base_ms.iter().enumerate() {
+        let attempt = (idx + 1) as u32;
+        let actual = retry_delay(attempt).as_millis();
+        let lo = base * 85 / 100;
+        let hi = base * 115 / 100;
+        assert!(
+            (lo..=hi).contains(&actual),
+            "attempt {attempt}: {actual}ms outside [{lo}, {hi}]"
+        );
+    }
+    let spread: std::collections::HashSet<u128> = (1..=32u64)
+        .map(|seed| retry_delay_with_seed(3, seed).as_millis())
+        .collect();
+    assert!(
+        spread.len() > 8,
+        "expected distinct jittered delays across seeds, got {spread:?}"
+    );
+    for ms in spread {
+        assert!(
+            (6_800..=9_200).contains(&ms),
+            "jittered delay {ms}ms out of bounds"
+        );
+    }
 }
 
 #[test]
@@ -206,10 +233,10 @@ fn no_wait_outlasts_the_deadline() {
     );
 }
 
-fn no_answer(input: u64) -> ProviderError {
+fn no_answer(input: u64, block_reason: Option<&str>) -> ProviderError {
     ProviderError::NoAnswer {
-        block_reason: Some("SAFETY".into()),
-        block_reason_message: Some("The prompt is blocked due to safety".into()),
+        block_reason: block_reason.map(str::to_string),
+        block_reason_message: block_reason.map(|_| "The prompt is blocked due to safety".into()),
         usage: blyte_provider::Usage {
             input,
             ..Default::default()
@@ -218,23 +245,45 @@ fn no_answer(input: u64) -> ProviderError {
 }
 
 #[test]
-fn no_answer_is_retried_once_and_recovers() {
+fn no_answer_without_block_reason_is_retried_up_to_twice_and_recovers() {
     let _g = RetryDelayGuard::set(Some("1"));
     let d = tempfile::tempdir().unwrap();
-    let p = Flaky::new(vec![no_answer(300)]);
+    let p = Flaky::new(vec![no_answer(300, None), no_answer(400, None)]);
     let mut st = State::new("g", "true");
     let (outcome, report) = runner(&p, d.path(), None).run(&mut st);
     assert_eq!(outcome, Outcome::Verified);
-    assert_eq!(report.provider_retries, 1);
-    assert_eq!(*p.calls.lock().unwrap(), 2);
-    assert_eq!(report.usage.input, 300);
+    assert_eq!(report.provider_retries, 2);
+    assert_eq!(*p.calls.lock().unwrap(), 3);
+    assert_eq!(report.usage.input, 700);
 }
 
 #[test]
-fn no_answer_fails_after_one_retry() {
+fn no_answer_without_block_reason_fails_after_two_retries() {
     let _g = RetryDelayGuard::set(Some("1"));
     let d = tempfile::tempdir().unwrap();
-    let p = Flaky::new(vec![no_answer(300), no_answer(400), no_answer(500)]);
+    let p = Flaky::new(vec![
+        no_answer(300, None),
+        no_answer(400, None),
+        no_answer(500, None),
+    ]);
+    let mut st = State::new("g", "true");
+    let (outcome, report) = runner(&p, d.path(), None).run(&mut st);
+    match outcome {
+        Outcome::Error(e) => {
+            assert!(e.contains("no answer"), "{e}");
+        }
+        other => panic!("expected an error, got {other:?}"),
+    }
+    assert_eq!(report.provider_retries, 2);
+    assert_eq!(*p.calls.lock().unwrap(), 3);
+    assert_eq!(report.usage.input, 1200);
+}
+
+#[test]
+fn safety_blocked_no_answer_fails_at_once_without_retrying() {
+    let _g = RetryDelayGuard::set(Some("1"));
+    let d = tempfile::tempdir().unwrap();
+    let p = Flaky::new(vec![no_answer(300, Some("SAFETY"))]);
     let mut st = State::new("g", "true");
     let (outcome, report) = runner(&p, d.path(), None).run(&mut st);
     match outcome {
@@ -244,7 +293,7 @@ fn no_answer_fails_after_one_retry() {
         }
         other => panic!("expected an error, got {other:?}"),
     }
-    assert_eq!(report.provider_retries, 1);
-    assert_eq!(*p.calls.lock().unwrap(), 2);
-    assert_eq!(report.usage.input, 700);
+    assert_eq!(report.provider_retries, 0);
+    assert_eq!(*p.calls.lock().unwrap(), 1);
+    assert_eq!(report.usage.input, 300);
 }

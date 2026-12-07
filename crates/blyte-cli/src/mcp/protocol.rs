@@ -280,7 +280,7 @@ pub struct ToolCallResult {
 }
 
 impl ToolCallResult {
-    /// Renders a plain-text representation of the returned content blocks.
+    /// Renders a plain-text representation of the returned content blocks and structured content.
     pub fn text_content(&self) -> String {
         let mut parts = Vec::new();
         for block in &self.content {
@@ -299,14 +299,41 @@ impl ToolCallResult {
                         parts.push(format!("[resource: {}]", resource.uri));
                     }
                 }
-                ContentBlock::ResourceLink { uri, name, .. } => {
-                    if let Some(name) = name {
-                        parts.push(format!("[resource_link: {name} ({uri})]"));
-                    } else {
-                        parts.push(format!("[resource_link: {uri}]"));
+                ContentBlock::ResourceLink {
+                    uri,
+                    name,
+                    description,
+                    mime_type,
+                } => {
+                    let mut entry = match name {
+                        Some(name) => format!("[resource_link: {name} ({uri})]"),
+                        None => format!("[resource_link: {uri}]"),
+                    };
+                    if let Some(mime) = mime_type.as_deref().filter(|s| !s.is_empty()) {
+                        entry.push_str(&format!(" ({mime})"));
                     }
+                    if let Some(desc) = description.as_deref().filter(|s| !s.is_empty()) {
+                        entry.push_str(&format!(": {desc}"));
+                    }
+                    parts.push(entry);
                 }
                 ContentBlock::Other(v) => parts.push(v.to_string()),
+            }
+        }
+        if let Some(val) = &self.structured_content {
+            let pretty = serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string());
+            if parts.iter().all(|p| p.trim().is_empty()) {
+                return pretty;
+            }
+            let compact = val.to_string();
+            let already_present = parts.iter().any(|p| {
+                let trimmed = p.trim();
+                trimmed == pretty
+                    || trimmed == compact
+                    || serde_json::from_str::<Value>(trimmed).ok().as_ref() == Some(val)
+            });
+            if !already_present {
+                parts.push(pretty);
             }
         }
         parts.join("\n")

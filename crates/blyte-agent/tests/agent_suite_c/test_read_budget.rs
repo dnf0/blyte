@@ -69,16 +69,29 @@ fn the_character_cap_still_holds_for_reads() {
 }
 
 #[test]
-fn command_output_keeps_the_smaller_budget() {
+fn command_output_preserves_compact_output_and_distils_large_output() {
     let d = tempfile::tempdir().unwrap();
-    let o = execute(
+    let compact = execute(
         d.path(),
         &LocalShell,
         &LocalFs,
         "bash",
-        &json!({"command": "seq 1 1000"}),
+        &json!({"command": "seq 1 500"}),
     );
-    assert!(o.content.contains("elided by blyte"));
-    assert!(o.content.lines().count() < OUTPUT_LINE_BUDGET + 20);
+    assert!(
+        !compact.content.contains("elided by blyte"),
+        "500 short lines under 60 KB must not be elided"
+    );
+    assert!(compact.content.contains("\n250\n"));
+
+    let large = execute(
+        d.path(),
+        &LocalShell,
+        &LocalFs,
+        "bash",
+        &json!({"command": "python3 -c 'for i in range(1, 1001): print(f\"{i:04d} \" + \"x\" * 80)'"}),
+    );
+    assert!(large.content.contains("elided by blyte"));
+    assert!(large.content.lines().count() < OUTPUT_LINE_BUDGET + 20);
     const { assert!(READ_LINE_BUDGET > OUTPUT_LINE_BUDGET) };
 }

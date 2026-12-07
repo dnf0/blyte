@@ -11,7 +11,7 @@ fn test_parse_no_args_launches_interactive() {
     assert_eq!(cli.prompt, None);
     assert_eq!(cli.context, "folded");
     assert_eq!(cli.max_turns, 25);
-    assert_eq!(cli.max_gates, 5);
+    assert_eq!(cli.max_gates, 10);
     assert!(cli.rollback);
     assert_eq!(cli.model, None);
     assert_eq!(cli.container, None);

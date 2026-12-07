@@ -739,6 +739,7 @@
       bindYoloToggleEvents();
       bindIntegrationsEvents();
       bindCommandPaletteEvents();
+      bindNotificationEvents();
       bindWelcomeTourEvents();
     }
 
