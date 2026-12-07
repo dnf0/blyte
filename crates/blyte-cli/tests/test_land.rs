@@ -1517,3 +1517,314 @@ fn gate_clippy_rejects_package_scoped_flags() {
         "cargo fmt --all --check\ncargo clippy --all-targets -- -D warnings"
     ));
 }
+
+#[test]
+fn parse_land_check_timeout_defaults_parses_and_rejects_invalid_values() {
+    use std::time::Duration;
+
+    assert_eq!(
+        blyte_cli::land::parse_land_check_timeout(None).unwrap(),
+        Duration::from_secs(blyte_cli::land::DEFAULT_LAND_CHECK_TIMEOUT_SECS)
+    );
+    assert_eq!(
+        blyte_cli::land::parse_land_check_timeout(Some("   ")).unwrap(),
+        Duration::from_secs(blyte_cli::land::DEFAULT_LAND_CHECK_TIMEOUT_SECS)
+    );
+    assert_eq!(
+        blyte_cli::land::parse_land_check_timeout(Some("45")).unwrap(),
+        Duration::from_secs(45)
+    );
+    assert!(blyte_cli::land::parse_land_check_timeout(Some("0")).is_err());
+    assert!(blyte_cli::land::parse_land_check_timeout(Some("-5")).is_err());
+    assert!(blyte_cli::land::parse_land_check_timeout(Some("not-a-number")).is_err());
+}
+
+#[test]
+fn run_land_check_runs_dispatch_setup_and_exports_dispatch_env() {
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+    std::fs::write(
+        work.join("blyte.toml"),
+        r#"[dispatch]
+setup = "echo \"setup_ok|$BLYTE_MAIN_CHECKOUT|$CUSTOM_LAND_VAR\" > setup_marker.txt"
+
+[dispatch.env]
+CUSTOM_LAND_VAR = "from-dispatch-env"
+CARGO_BUILD_JOBS = "2"
+RUSTC_WRAPPER = "custom-wrapper-from-dispatch"
+"#,
+    )
+    .unwrap();
+    git(&work, &["add", "-f", "blyte.toml"]);
+    git(&work, &["commit", "--no-gpg-sign", "-m", "chore: config"]);
+    let commit1 = git(&work, &["rev-parse", "HEAD"]);
+
+    let report1 = run_land_check(
+        &work,
+        "cat setup_marker.txt; echo \"check_env=$CUSTOM_LAND_VAR|jobs=$CARGO_BUILD_JOBS|wrapper=$RUSTC_WRAPPER\"",
+        301,
+        &commit1,
+    )
+    .unwrap();
+    assert!(report1.passed, "expected pass, got: {report1:?}");
+    let expected_setup_line = format!("setup_ok|{}|from-dispatch-env", work.display());
+    assert!(
+        report1.output_tail.contains(&expected_setup_line),
+        "expected setup marker line {expected_setup_line:?}, got: {}",
+        report1.output_tail
+    );
+    assert!(
+        report1
+            .output_tail
+            .contains("check_env=from-dispatch-env|jobs=2|wrapper=custom-wrapper-from-dispatch"),
+        "expected exported [dispatch].env values, got: {}",
+        report1.output_tail
+    );
+    assert!(
+        blyte_cli::land::land_check_setup_log_path(&work, 301).is_file(),
+        "expected setup log to be written"
+    );
+
+    std::fs::write(work.join("second.txt"), "second\n").unwrap();
+    git(&work, &["add", "second.txt"]);
+    git(&work, &["commit", "--no-gpg-sign", "-m", "feat: second"]);
+    let commit2 = git(&work, &["rev-parse", "HEAD"]);
+
+    let report2 = run_land_check(
+        &work,
+        "cat setup_marker.txt; echo \"check_env=$CUSTOM_LAND_VAR\"",
+        302,
+        &commit2,
+    )
+    .unwrap();
+    assert!(
+        report2.passed,
+        "expected reused worktree pass, got: {report2:?}"
+    );
+    assert!(
+        report2.output_tail.contains(&expected_setup_line),
+        "expected setup to re-establish marker in reused worktree, got: {}",
+        report2.output_tail
+    );
+
+    std::fs::write(
+        work.join("blyte.toml"),
+        "[dispatch]\nsetup = \"echo broken-setup >&2; exit 7\"\n",
+    )
+    .unwrap();
+    git(&work, &["add", "-f", "blyte.toml"]);
+    git(
+        &work,
+        &["commit", "--no-gpg-sign", "-m", "chore: bad setup"],
+    );
+    let bad_commit = git(&work, &["rev-parse", "HEAD"]);
+
+    let lock_path = blyte_cli::land::land_check_lock_path(&work);
+    let _held = blyte_cli::clean::try_acquire_worktree_lock(&lock_path)
+        .unwrap()
+        .expect("should acquire land-check lock");
+    let ephemeral_wt = land_worktree_path(&work, 303);
+    let setup_err = run_land_check(&work, "true", 303, &bad_commit).unwrap_err();
+    assert!(
+        setup_err.contains("setup failed") && setup_err.contains("broken-setup"),
+        "expected setup failure message, got: {setup_err}"
+    );
+    assert!(
+        !ephemeral_wt.exists(),
+        "ephemeral worktree must be removed when setup fails"
+    );
+}
+
+#[test]
+fn run_land_check_streams_to_log_with_bounded_tail() {
+    use std::time::{Duration, Instant};
+
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+    let commit = git(&work, &["rev-parse", "HEAD"]);
+    let release_file = work.join(".wt/release-stream-check");
+    std::fs::create_dir_all(work.join(".wt")).unwrap();
+    let log_path = blyte_cli::land::land_check_log_path(&work, 304);
+
+    let cmd = format!(
+        "python3 -u -c 'import os, sys, time\nsys.stdout.write(\"STREAM_LIVE_MARKER\\n\")\nsys.stdout.flush()\ndeadline = time.time() + 30\nwhile not os.path.exists({:?}) and time.time() < deadline:\n    time.sleep(0.02)\nsys.stdout.write(\"x\" * 100000 + \"\\nFINAL_BOUNDED_MARKER\\n\")\nsys.stdout.flush()'",
+        release_file.to_string_lossy()
+    );
+
+    let work_clone = work.clone();
+    let commit_clone = commit.clone();
+    let handle = std::thread::spawn(move || run_land_check(&work_clone, &cmd, 304, &commit_clone));
+
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let mut saw_live_before_exit = false;
+    while Instant::now() < deadline {
+        if let Ok(contents) = std::fs::read_to_string(&log_path) {
+            if contents.contains("STREAM_LIVE_MARKER") {
+                saw_live_before_exit = !handle.is_finished();
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::write(&release_file, "go\n").unwrap();
+    let report = handle.join().unwrap().unwrap();
+
+    assert!(
+        saw_live_before_exit,
+        "expected STREAM_LIVE_MARKER to be streamed to {} before check exited",
+        log_path.display()
+    );
+    assert!(report.passed);
+    assert!(
+        report.output_tail.len() <= CHECK_OUTPUT_TAIL_BYTES,
+        "tail must be bounded to {CHECK_OUTPUT_TAIL_BYTES} bytes, got {}",
+        report.output_tail.len()
+    );
+    assert!(!report.output_tail.contains("STREAM_LIVE_MARKER"));
+    assert!(report.output_tail.contains("FINAL_BOUNDED_MARKER"));
+
+    let full_log = std::fs::read_to_string(&report.output_log).unwrap();
+    assert!(full_log.len() > 100_000);
+    assert!(full_log.contains("STREAM_LIVE_MARKER"));
+    assert!(full_log.contains("FINAL_BOUNDED_MARKER"));
+}
+
+#[test]
+fn run_land_check_kills_hung_process_group_on_timeout_and_releases_lock() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+    let commit = git(&work, &["rev-parse", "HEAD"]);
+    let pid_file = work.join(".wt/hung-grandchild.pid");
+    std::fs::create_dir_all(work.join(".wt")).unwrap();
+
+    let cmd = format!(
+        "echo HUNG_CHECK_OUTPUT_LINE; sleep 60 & echo $! > '{}'; wait",
+        pid_file.display()
+    );
+    let started = Instant::now();
+    let err = blyte_cli::land::run_land_check_with_timeout(
+        &work,
+        &cmd,
+        305,
+        &commit,
+        Duration::from_millis(300),
+    )
+    .unwrap_err();
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "timed-out land check should not wait for 60s child sleep, took {elapsed:?}"
+    );
+    assert!(
+        err.contains("timed out"),
+        "expected timeout error, got: {err}"
+    );
+    assert!(
+        err.contains(blyte_cli::land::LAND_CHECK_TIMEOUT_ENV),
+        "expected error to mention {}, got: {err}",
+        blyte_cli::land::LAND_CHECK_TIMEOUT_ENV
+    );
+    assert!(
+        err.contains("HUNG_CHECK_OUTPUT_LINE"),
+        "expected streamed tail in timeout error, got: {err}"
+    );
+    assert!(
+        blyte_cli::clean::try_acquire_worktree_lock(&blyte_cli::land::land_check_lock_path(&work))
+            .unwrap()
+            .is_some(),
+        "reusable land-check lock must be released after timeout"
+    );
+
+    let pid_text = std::fs::read_to_string(&pid_file).expect("grandchild pid file should exist");
+    let pid: i32 = pid_text.trim().parse().expect("valid grandchild pid");
+    let still_alive = Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    assert!(
+        !still_alive,
+        "grandchild process {pid} must be terminated when process group times out"
+    );
+
+    let lock_path = blyte_cli::land::land_check_lock_path(&work);
+    let _held = blyte_cli::clean::try_acquire_worktree_lock(&lock_path)
+        .unwrap()
+        .expect("should acquire land-check lock");
+    let ephemeral_wt = land_worktree_path(&work, 306);
+    let eph_err = blyte_cli::land::run_land_check_with_timeout(
+        &work,
+        "sleep 60",
+        306,
+        &commit,
+        Duration::from_millis(200),
+    )
+    .unwrap_err();
+    assert!(
+        eph_err.contains("timed out"),
+        "expected ephemeral timeout error, got: {eph_err}"
+    );
+    assert!(
+        !ephemeral_wt.exists(),
+        "ephemeral worktree must be removed after timeout"
+    );
+}
+
+#[test]
+fn run_land_check_errors_when_main_checkout_cannot_be_resolved() {
+    let (tmp, bare, _work) = setup_repo_with_bare_origin("main");
+    let bare_wt = tmp.path().join("bare-linked-wt");
+    git(
+        &bare,
+        &["worktree", "add", bare_wt.to_str().unwrap(), "main"],
+    );
+    git(&bare_wt, &["config", "user.email", "test@example.com"]);
+    git(&bare_wt, &["config", "user.name", "Test User"]);
+    std::fs::write(
+        bare_wt.join("blyte.toml"),
+        "[dispatch]\nsetup = \"touch setup_should_not_run.txt\"\n",
+    )
+    .unwrap();
+    git(&bare_wt, &["add", "-f", "blyte.toml"]);
+    git(
+        &bare_wt,
+        &["commit", "--no-gpg-sign", "-m", "chore: config"],
+    );
+    let commit = git(&bare_wt, &["rev-parse", "HEAD"]);
+
+    let err = run_land_check(&bare_wt, "touch check_should_not_run.txt", 307, &commit)
+        .expect_err("linked worktree of bare repo must fail run_land_check");
+    assert!(
+        err.contains("cannot resolve main checkout") && err.contains("has no main checkout"),
+        "expected missing main checkout error, got: {err}"
+    );
+    let reusable_wt = bare_wt.join(".wt/land-check");
+    assert!(
+        !reusable_wt.join("setup_should_not_run.txt").exists(),
+        "setup must not run when main checkout cannot be resolved"
+    );
+    assert!(
+        !reusable_wt.join("check_should_not_run.txt").exists(),
+        "check command must not run when main checkout cannot be resolved"
+    );
+
+    let lock_path = blyte_cli::land::land_check_lock_path(&bare_wt);
+    let _held = blyte_cli::clean::try_acquire_worktree_lock(&lock_path)
+        .unwrap()
+        .expect("reusable land-check lock must be released after main checkout error");
+    let ephemeral_wt = land_worktree_path(&bare_wt, 308);
+    let eph_err = run_land_check(&bare_wt, "touch check_should_not_run.txt", 308, &commit)
+        .expect_err("ephemeral land check on bare-repo worktree must fail");
+    assert!(
+        eph_err.contains("cannot resolve main checkout")
+            && eph_err.contains("has no main checkout"),
+        "expected missing main checkout error for ephemeral worktree, got: {eph_err}"
+    );
+    assert!(
+        !ephemeral_wt.exists(),
+        "ephemeral worktree must be removed when main checkout resolution fails"
+    );
+}

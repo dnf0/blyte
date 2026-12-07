@@ -138,6 +138,7 @@ fn calls(name: &str, args: serde_json::Value) -> Response {
         usage: Usage {
             input: 100,
             cached: 0,
+            cache_write: 0,
             output: 10,
             thinking: 0,
         },

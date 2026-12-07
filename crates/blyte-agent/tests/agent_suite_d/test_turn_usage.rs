@@ -52,6 +52,7 @@ fn usage(n: u64) -> Usage {
     Usage {
         input: 100 * n,
         cached: 10 * n,
+        cache_write: 0,
         output: 5,
         thinking: 1,
     }

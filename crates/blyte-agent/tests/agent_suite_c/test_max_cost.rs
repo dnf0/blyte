@@ -61,6 +61,7 @@ impl Provider for Spender {
             usage: Usage {
                 input: 100_000,
                 cached: 0,
+                cache_write: 0,
                 output: 10_000,
                 thinking: 0,
             },

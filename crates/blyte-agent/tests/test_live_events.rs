@@ -331,6 +331,7 @@ impl Provider for DelayedStreamProvider {
                 output: 20,
                 thinking: 5,
                 cached: 0,
+                cache_write: 0,
             },
             finish_reason: Some("STOP".into()),
         })

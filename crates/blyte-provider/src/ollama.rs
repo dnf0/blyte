@@ -13,12 +13,14 @@
 
 use std::io::BufRead;
 use std::ops::ControlFlow;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::{
-    Message, ModelInfo, Provider, ProviderError, Request, Response, ToolCall, Usage, UserPart,
+    Message, ModelInfo, Provider, ProviderError, Request, Response, StreamTiming,
+    StreamTimingTracker, ToolCall, Usage, UserPart,
 };
 
 /// Default model identifier when `BLYTE_MODEL` is not specified in the environment.
@@ -50,7 +52,6 @@ fn parse_model(raw: &str) -> (String, bool) {
 }
 
 /// Ollama Cloud and local/remote endpoint provider adapter.
-#[derive(Clone)]
 pub struct Ollama {
     api_key: Option<String>,
     api_root: String,
@@ -58,6 +59,21 @@ pub struct Ollama {
     think: bool,
     idle_timeout: Option<Duration>,
     stream_cap: Option<Duration>,
+    last_timing: Mutex<Option<StreamTiming>>,
+}
+
+impl Clone for Ollama {
+    fn clone(&self) -> Self {
+        Self {
+            api_key: self.api_key.clone(),
+            api_root: self.api_root.clone(),
+            model: self.model.clone(),
+            think: self.think,
+            idle_timeout: self.idle_timeout,
+            stream_cap: self.stream_cap,
+            last_timing: Mutex::new(None),
+        }
+    }
 }
 
 impl Ollama {
@@ -128,6 +144,7 @@ impl Ollama {
             think,
             idle_timeout: None,
             stream_cap: None,
+            last_timing: Mutex::new(None),
         }
     }
 
@@ -348,7 +365,17 @@ impl Ollama {
         reader: R,
         on_text: &mut dyn FnMut(&str),
     ) -> Result<Response, ProviderError> {
-        parse_ollama_ndjson_reader(reader, on_text, None, None, Instant::now(), Duration::ZERO)
+        let started = Instant::now();
+        let mut tracker = StreamTimingTracker::new(started);
+        parse_ollama_ndjson_reader(
+            reader,
+            on_text,
+            None,
+            None,
+            started,
+            Duration::ZERO,
+            &mut tracker,
+        )
     }
 
     /// Parses an Ollama `POST /chat` response JSON payload into a normalised [`Response`].
@@ -429,13 +456,13 @@ impl Ollama {
             .and_then(|r| r.as_str())
             .map(String::from);
 
-        // Usage statistics from prompt_eval_count and eval_count.
         let usage = Usage {
             input: v
                 .get("prompt_eval_count")
                 .and_then(|x| x.as_u64())
                 .unwrap_or(0),
             cached: 0,
+            cache_write: 0,
             output: v.get("eval_count").and_then(|x| x.as_u64()).unwrap_or(0),
             thinking: 0,
         };
@@ -580,6 +607,7 @@ impl OllamaStreamState {
         &mut self,
         line: &str,
         on_text: &mut dyn FnMut(&str),
+        tracker: &mut StreamTimingTracker,
     ) -> Result<ControlFlow<()>, ProviderError> {
         let v: Value = serde_json::from_str(line).map_err(|e| {
             ProviderError::Parse(format!("failed to parse Ollama NDJSON chunk: {e}"))
@@ -595,10 +623,15 @@ impl OllamaStreamState {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
+                tracker.record_output();
                 self.text.push_str(content);
                 on_text(content);
             }
+            let prev_tools = self.tool_calls.len();
             parse_ollama_tool_calls(message, &mut self.tool_calls)?;
+            if self.tool_calls.len() > prev_tools {
+                tracker.record_output();
+            }
         }
 
         if let Some(n) = v.get("prompt_eval_count").and_then(Value::as_u64) {
@@ -688,6 +721,7 @@ fn parse_ollama_ndjson_reader<R: BufRead>(
     req_timeout: Option<Duration>,
     started: Instant,
     cap: Duration,
+    tracker: &mut StreamTimingTracker,
 ) -> Result<Response, ProviderError> {
     let mut state = OllamaStreamState::default();
     let mut line = String::new();
@@ -714,8 +748,9 @@ fn parse_ollama_ndjson_reader<R: BufRead>(
             continue;
         }
 
+        tracker.record_data();
         if matches!(
-            state.handle_chunk(trimmed, on_text)?,
+            state.handle_chunk(trimmed, on_text, tracker)?,
             ControlFlow::Break(())
         ) {
             break;
@@ -730,6 +765,7 @@ impl Provider for Ollama {
     ///
     /// Attaches Bearer authentication header when `api_key` is present.
     fn complete(&self, req: &Request) -> Result<Response, ProviderError> {
+        *self.last_timing.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let url = format!("{}/chat", self.api_root);
         let agent = crate::http_client();
         let started = Instant::now();
@@ -766,6 +802,7 @@ impl Provider for Ollama {
         req: &Request,
         on_text: &mut dyn FnMut(&str),
     ) -> Result<Response, ProviderError> {
+        *self.last_timing.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let url = format!("{}/chat", self.api_root);
         let idle = self
             .idle_timeout
@@ -778,6 +815,7 @@ impl Provider for Ollama {
             None => crate::streaming_http_client().clone(),
         };
         let started = Instant::now();
+        let mut tracker = StreamTimingTracker::new(started);
         let cap = req.timeout.map_or(stream_cap, |t| stream_cap.min(t));
         let deadline = started.checked_add(cap);
 
@@ -795,36 +833,67 @@ impl Provider for Ollama {
 
         let resp = req_builder.send_json(self.streaming_body(req));
 
-        match resp {
+        let result = match resp {
             Ok(r) => {
                 let content_type = r.content_type().to_ascii_lowercase();
                 if content_type == "application/json" || content_type.ends_with("+json") {
-                    let v: Value = r
-                        .into_json()
-                        .map_err(|e| crate::body_read_error(e, req.timeout, started))?;
-                    let parsed = Self::parse(&v)?;
-                    if !parsed.text.is_empty() {
-                        on_text(&parsed.text);
+                    match r
+                        .into_json::<Value>()
+                        .map_err(|e| crate::body_read_error(e, req.timeout, started))
+                    {
+                        Ok(v) => {
+                            tracker.record_data();
+                            match Self::parse(&v) {
+                                Ok(parsed) => {
+                                    if !parsed.text.is_empty() || !parsed.tool_calls.is_empty() {
+                                        tracker.record_output();
+                                    }
+                                    if !parsed.text.is_empty() {
+                                        on_text(&parsed.text);
+                                    }
+                                    Ok(parsed)
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                        Err(e) => Err(e),
                     }
-                    Ok(parsed)
                 } else {
                     let reader = std::io::BufReader::new(r.into_reader());
-                    parse_ollama_ndjson_reader(reader, on_text, deadline, req.timeout, started, cap)
+                    parse_ollama_ndjson_reader(
+                        reader,
+                        on_text,
+                        deadline,
+                        req.timeout,
+                        started,
+                        cap,
+                        &mut tracker,
+                    )
                 }
             }
             Err(ureq::Error::Status(status, r)) => {
                 let retry_after = crate::extract_retry_after(&r);
-                let body = r
+                match r
                     .into_string()
-                    .map_err(|e| error_body_read_error(status, e, req.timeout, started))?;
-                Err(crate::api_error_with_retry_after(status, body, retry_after))
+                    .map_err(|e| error_body_read_error(status, e, req.timeout, started))
+                {
+                    Ok(body) => Err(crate::api_error_with_retry_after(status, body, retry_after)),
+                    Err(e) => Err(e),
+                }
             }
             Err(e) => Err(crate::with_request_timeout_message(
                 ProviderError::Transport(e.to_string()),
                 req.timeout,
                 started,
             )),
-        }
+        };
+
+        *self.last_timing.lock().unwrap_or_else(|e| e.into_inner()) = Some(tracker.finish());
+        result
+    }
+
+    fn last_stream_timing(&self) -> Option<StreamTiming> {
+        *self.last_timing.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Returns the provider telemetry identifier (e.g. `ollama/qwen2.5-coder:32b`).

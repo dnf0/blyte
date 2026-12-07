@@ -9,17 +9,20 @@
 //! - The next user turn responds via `{"type": "tool_result", "tool_use_id": "...", "content": "...", "is_error": bool}`.
 //! - The system prompt is passed as a top-level string field `"system"`, outside the `messages` array.
 //! - Prompt caching marks cache breakpoints on the last tool and the newest message block; cache
-//!   writes count as input tokens, and cache reads are tracked via `cache_read_input_tokens`.
+//!   writes are tracked via `cache_creation_input_tokens` (`Usage.cache_write`), and cache reads
+//!   are tracked via `cache_read_input_tokens` (`Usage.cached`).
 
 use std::collections::BTreeMap;
 use std::io::BufRead;
 use std::ops::ControlFlow;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::{
-    Message, ModelInfo, Provider, ProviderError, Request, Response, ToolCall, Usage, UserPart,
+    Message, ModelInfo, Provider, ProviderError, Request, Response, StreamTiming,
+    StreamTimingTracker, ToolCall, Usage, UserPart,
 };
 
 /// Default model identifier when `BLYTE_MODEL` is not specified in the environment.
@@ -60,13 +63,26 @@ pub fn default_max_tokens_for_model(model: &str) -> u32 {
 }
 
 /// Anthropic Claude model provider adapter.
-#[derive(Clone)]
 pub struct Anthropic {
     api_key: String,
     api_root: String,
     model: String,
     idle_timeout: Option<Duration>,
     stream_cap: Option<Duration>,
+    last_timing: Mutex<Option<StreamTiming>>,
+}
+
+impl Clone for Anthropic {
+    fn clone(&self) -> Self {
+        Self {
+            api_key: self.api_key.clone(),
+            api_root: self.api_root.clone(),
+            model: self.model.clone(),
+            idle_timeout: self.idle_timeout,
+            stream_cap: self.stream_cap,
+            last_timing: Mutex::new(None),
+        }
+    }
 }
 
 impl Anthropic {
@@ -84,6 +100,7 @@ impl Anthropic {
             model: DEFAULT_MODEL.into(),
             idle_timeout: None,
             stream_cap: None,
+            last_timing: Mutex::new(None),
         }
     }
 
@@ -106,6 +123,7 @@ impl Anthropic {
             model: std::env::var("BLYTE_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into()),
             idle_timeout: None,
             stream_cap: None,
+            last_timing: Mutex::new(None),
         })
     }
 
@@ -304,7 +322,17 @@ impl Anthropic {
         reader: R,
         on_text: &mut dyn FnMut(&str),
     ) -> Result<Response, ProviderError> {
-        parse_anthropic_sse_reader(reader, on_text, None, None, Instant::now(), Duration::ZERO)
+        let started = Instant::now();
+        let mut tracker = StreamTimingTracker::new(started);
+        parse_anthropic_sse_reader(
+            reader,
+            on_text,
+            None,
+            None,
+            started,
+            Duration::ZERO,
+            &mut tracker,
+        )
     }
 
     /// Parses an Anthropic Messages API response JSON payload into a normalised [`Response`].
@@ -363,17 +391,15 @@ impl Anthropic {
             }
         }
 
-        // Account for token usage. In Anthropic's Messages API, input_tokens captures fresh
-        // tokens and cache_creation_input_tokens captures cache writes; both count as input.
-        // cache_read_input_tokens captures prompt cache reads.
         if let Some(u) = v.get("usage") {
             let n = |k: &str| u.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
             let input_tokens = n("input_tokens");
             let cache_creation = n("cache_creation_input_tokens");
             let cache_read = n("cache_read_input_tokens");
             out.usage = Usage {
-                input: input_tokens + cache_creation,
+                input: input_tokens,
                 cached: cache_read,
+                cache_write: cache_creation,
                 output: n("output_tokens"),
                 thinking: 0,
             };
@@ -499,6 +525,7 @@ impl AnthropicStreamState {
         event_name: Option<&str>,
         data: &str,
         on_text: &mut dyn FnMut(&str),
+        tracker: &mut StreamTimingTracker,
     ) -> Result<ControlFlow<()>, ProviderError> {
         if data.trim().is_empty() {
             if event_name == Some("error") {
@@ -567,6 +594,7 @@ impl AnthropicStreamState {
                         Some("text") => {
                             if let Some(text) = block.get("text").and_then(Value::as_str) {
                                 if !text.is_empty() {
+                                    tracker.record_output();
                                     self.text.push_str(text);
                                     on_text(text);
                                 }
@@ -596,6 +624,7 @@ impl AnthropicStreamState {
                                 })?
                                 .to_string();
                             let initial_input = block.get("input").cloned();
+                            tracker.record_output();
                             self.pending_tools.insert(
                                 idx,
                                 PendingToolUse {
@@ -617,6 +646,7 @@ impl AnthropicStreamState {
                         Some("text_delta") => {
                             if let Some(chunk) = delta.get("text").and_then(Value::as_str) {
                                 if !chunk.is_empty() {
+                                    tracker.record_output();
                                     self.text.push_str(chunk);
                                     on_text(chunk);
                                 }
@@ -635,6 +665,7 @@ impl AnthropicStreamState {
                                         "input_json_delta for unknown content block index {idx}"
                                     )));
                                 };
+                                tracker.record_output();
                                 tool.input_json.push_str(partial);
                             }
                         }
@@ -707,8 +738,9 @@ impl AnthropicStreamState {
             text: self.text,
             tool_calls,
             usage: Usage {
-                input: self.input_tokens + self.cache_creation_input_tokens,
+                input: self.input_tokens,
                 cached: self.cache_read_input_tokens,
+                cache_write: self.cache_creation_input_tokens,
                 output: self.output_tokens,
                 thinking: 0,
             },
@@ -784,6 +816,7 @@ fn parse_anthropic_sse_reader<R: BufRead>(
     req_timeout: Option<Duration>,
     started: Instant,
     cap: Duration,
+    tracker: &mut StreamTimingTracker,
 ) -> Result<Response, ProviderError> {
     let mut state = AnthropicStreamState::default();
     let mut event_name: Option<String> = None;
@@ -807,7 +840,7 @@ fn parse_anthropic_sse_reader<R: BufRead>(
         if n == 0 {
             if !data_lines.is_empty() || event_name.is_some() {
                 let data = data_lines.join("\n");
-                let _ = state.handle_event(event_name.as_deref(), &data, on_text)?;
+                let _ = state.handle_event(event_name.as_deref(), &data, on_text, tracker)?;
             }
             break;
         }
@@ -819,7 +852,7 @@ fn parse_anthropic_sse_reader<R: BufRead>(
                 let ev = event_name.take();
                 data_lines.clear();
                 if matches!(
-                    state.handle_event(ev.as_deref(), &data, on_text)?,
+                    state.handle_event(ev.as_deref(), &data, on_text, tracker)?,
                     ControlFlow::Break(())
                 ) {
                     break;
@@ -835,6 +868,7 @@ fn parse_anthropic_sse_reader<R: BufRead>(
         if let Some(rest) = trimmed.strip_prefix("event:") {
             event_name = Some(rest.trim().to_string());
         } else if let Some(rest) = trimmed.strip_prefix("data:") {
+            tracker.record_data();
             let payload = rest.strip_prefix(' ').unwrap_or(rest);
             data_lines.push(payload.to_string());
         } else if state.non_sse_body.len() < 4096 {
@@ -848,6 +882,7 @@ fn parse_anthropic_sse_reader<R: BufRead>(
 
 impl Provider for Anthropic {
     fn complete(&self, req: &Request) -> Result<Response, ProviderError> {
+        *self.last_timing.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let url = format!("{}/messages", self.api_root);
         let agent = crate::http_client();
         let started = Instant::now();
@@ -882,6 +917,7 @@ impl Provider for Anthropic {
         req: &Request,
         on_text: &mut dyn FnMut(&str),
     ) -> Result<Response, ProviderError> {
+        *self.last_timing.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let url = format!("{}/messages", self.api_root);
         let idle = self
             .idle_timeout
@@ -894,6 +930,7 @@ impl Provider for Anthropic {
             None => crate::streaming_http_client().clone(),
         };
         let started = Instant::now();
+        let mut tracker = StreamTimingTracker::new(started);
         let cap = req.timeout.map_or(stream_cap, |t| stream_cap.min(t));
         let deadline = started.checked_add(cap);
 
@@ -910,44 +947,77 @@ impl Provider for Anthropic {
 
         let resp = req_builder.send_json(self.streaming_body(req));
 
-        match resp {
+        let result = match resp {
             Ok(r) => {
                 let content_type = r.content_type().to_ascii_lowercase();
                 if content_type == "application/json" || content_type.ends_with("+json") {
-                    let v: Value = r
-                        .into_json()
-                        .map_err(|e| crate::body_read_error(e, req.timeout, started))?;
-                    if v.get("type").and_then(Value::as_str) == Some("error")
-                        || v.get("error").is_some_and(|e| !e.is_null())
+                    match r
+                        .into_json::<Value>()
+                        .map_err(|e| crate::body_read_error(e, req.timeout, started))
                     {
-                        return Err(ProviderError::Api {
-                            status: anthropic_error_status(&v),
-                            body: v.to_string(),
-                        });
+                        Ok(v) => {
+                            tracker.record_data();
+                            if v.get("type").and_then(Value::as_str) == Some("error")
+                                || v.get("error").is_some_and(|e| !e.is_null())
+                            {
+                                Err(ProviderError::Api {
+                                    status: anthropic_error_status(&v),
+                                    body: v.to_string(),
+                                })
+                            } else {
+                                match Self::parse(&v) {
+                                    Ok(parsed) => {
+                                        if !parsed.text.is_empty() || !parsed.tool_calls.is_empty()
+                                        {
+                                            tracker.record_output();
+                                        }
+                                        if !parsed.text.is_empty() {
+                                            on_text(&parsed.text);
+                                        }
+                                        Ok(parsed)
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            }
+                        }
+                        Err(e) => Err(e),
                     }
-                    let parsed = Self::parse(&v)?;
-                    if !parsed.text.is_empty() {
-                        on_text(&parsed.text);
-                    }
-                    Ok(parsed)
                 } else {
                     let reader = std::io::BufReader::new(r.into_reader());
-                    parse_anthropic_sse_reader(reader, on_text, deadline, req.timeout, started, cap)
+                    parse_anthropic_sse_reader(
+                        reader,
+                        on_text,
+                        deadline,
+                        req.timeout,
+                        started,
+                        cap,
+                        &mut tracker,
+                    )
                 }
             }
             Err(ureq::Error::Status(status, r)) => {
                 let retry_after = crate::extract_retry_after(&r);
-                let body = r
+                match r
                     .into_string()
-                    .map_err(|e| error_body_read_error(status, e, req.timeout, started))?;
-                Err(crate::api_error_with_retry_after(status, body, retry_after))
+                    .map_err(|e| error_body_read_error(status, e, req.timeout, started))
+                {
+                    Ok(body) => Err(crate::api_error_with_retry_after(status, body, retry_after)),
+                    Err(e) => Err(e),
+                }
             }
             Err(e) => Err(crate::with_request_timeout_message(
                 ProviderError::Transport(e.to_string()),
                 req.timeout,
                 started,
             )),
-        }
+        };
+
+        *self.last_timing.lock().unwrap_or_else(|e| e.into_inner()) = Some(tracker.finish());
+        result
+    }
+
+    fn last_stream_timing(&self) -> Option<StreamTiming> {
+        *self.last_timing.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn model_id(&self) -> String {

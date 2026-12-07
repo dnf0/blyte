@@ -433,6 +433,7 @@ mod tests {
             usage: blyte_provider::Usage {
                 input: 15_000,
                 cached: 230_000,
+                cache_write: 0,
                 output: 500,
                 thinking: 200,
             },

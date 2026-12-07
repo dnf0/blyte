@@ -4,7 +4,9 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use blyte_cli::auth_checks::{run_custom_auth_check, run_custom_auth_login};
+use blyte_cli::auth_checks::{
+    run_custom_auth_check, run_custom_auth_login, run_custom_auth_login_streaming,
+};
 use blyte_cli::config::{
     load, load_auth_checks_with_user_path, load_user_auth_checks_from, user_auth_checks_path_from,
     CustomAuthCheckConfig, DEFAULT_CUSTOM_AUTH_CHECK_TIMEOUT_SECS,
@@ -484,5 +486,181 @@ fn test_auth_checks_redactor_failure_fails_loudly_without_leaking_output() {
     assert!(
         !login_err.contains("RAW_UNREDACTED_LOGIN_SECRET_987654321"),
         "unredacted login output must not leak when redactor fails, got: {login_err}"
+    );
+
+    let timeout_secret_cfg = CustomAuthCheckConfig {
+        name: "RedactorFailTimeout".to_string(),
+        check: "true".to_string(),
+        login: "echo 'RAW_UNREDACTED_TIMEOUT_SECRET_987654321'; sleep 30".to_string(),
+        timeout_secs: Some(5),
+    };
+    let leaked_live = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let leaked_live_cb = std::sync::Arc::clone(&leaked_live);
+    let timeout_err = run_custom_auth_login_streaming(
+        &timeout_secret_cfg,
+        tmp.path(),
+        Duration::from_millis(250),
+        move |line| {
+            leaked_live_cb.lock().unwrap().push(line.to_string());
+        },
+    )
+    .unwrap_err();
+    assert!(
+        leaked_live.lock().unwrap().is_empty(),
+        "live callback must not receive unredacted lines when redactor fails"
+    );
+    assert!(
+        timeout_err.contains("timed out")
+            && timeout_err.contains("failed to initialize secret redactor"),
+        "expected redactor error in timeout message, got: {timeout_err}"
+    );
+    assert!(
+        !timeout_err.contains("RAW_UNREDACTED_TIMEOUT_SECRET_987654321"),
+        "unredacted timeout output must not leak when redactor fails, got: {timeout_err}"
+    );
+}
+
+#[test]
+fn test_auth_checks_login_streams_redacted_lines_live_before_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let release_file = tmp.path().join("release.flag");
+    let fake_gh_token = format!("ghp_{}", "a".repeat(36));
+
+    let cfg = CustomAuthCheckConfig {
+        name: "AWS SSO".to_string(),
+        check: "true".to_string(),
+        login: format!(
+            "echo 'Open https://device.sso.example.com/login'; \
+             echo 'Code: ABCD-EFGH Bearer supersecret999 {fake_gh_token}'; \
+             echo 'Waiting for browser confirmation' >&2; \
+             while [ ! -f '{}' ]; do sleep 0.02; done",
+            release_file.display()
+        ),
+        timeout_secs: None,
+    };
+
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let cwd = tmp.path().to_path_buf();
+    let handle = std::thread::spawn(move || {
+        run_custom_auth_login_streaming(&cfg, &cwd, Duration::from_secs(10), move |line| {
+            let _ = tx.send(line.to_string());
+        })
+    });
+
+    let mut received = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(line) => {
+                received.push(line);
+                let joined = received.join("\n");
+                if joined.contains("https://device.sso.example.com/login")
+                    && joined.contains("ABCD-EFGH")
+                    && joined.contains("Waiting for browser confirmation")
+                {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    assert!(
+        !handle.is_finished(),
+        "login command should still be running when live lines arrive"
+    );
+    let live_joined = received.join("\n");
+    assert!(
+        live_joined.contains("https://device.sso.example.com/login"),
+        "expected device URL in live output, got: {live_joined}"
+    );
+    assert!(
+        live_joined.contains("ABCD-EFGH"),
+        "expected device code in live output, got: {live_joined}"
+    );
+    assert!(
+        live_joined.contains("Waiting for browser confirmation"),
+        "expected stderr line in live output, got: {live_joined}"
+    );
+    assert!(
+        !live_joined.contains("supersecret999"),
+        "Bearer token must be redacted in live output, got: {live_joined}"
+    );
+    assert!(
+        !live_joined.contains(&fake_gh_token),
+        "GitHub token must be redacted in live output, got: {live_joined}"
+    );
+
+    std::fs::write(&release_file, "done\n").unwrap();
+    handle
+        .join()
+        .unwrap()
+        .expect("login command should succeed after release");
+}
+
+#[test]
+fn test_auth_checks_login_timeout_includes_redacted_tail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake_gh_token = format!("ghp_{}", "b".repeat(36));
+    let long_prefix = "p".repeat(500);
+
+    let cfg = CustomAuthCheckConfig {
+        name: "DeviceCodeSSO".to_string(),
+        check: "true".to_string(),
+        login: format!(
+            "echo '{long_prefix}'; \
+             echo 'Open https://device.sso.example.com/verify code WXYZ-5678'; \
+             echo 'token Bearer timeoutsecret123 {fake_gh_token}' >&2; \
+             sleep 30"
+        ),
+        timeout_secs: None,
+    };
+
+    let started = Instant::now();
+    let err = run_custom_auth_login(&cfg, tmp.path(), Duration::from_millis(350)).unwrap_err();
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "timeout should terminate child quickly, took {elapsed:?}"
+    );
+    assert!(err.contains("timed out"), "expected timeout error: {err}");
+    assert!(
+        err.contains("https://device.sso.example.com/verify"),
+        "expected device URL in timeout tail, got: {err}"
+    );
+    assert!(
+        err.contains("WXYZ-5678"),
+        "expected device code in timeout tail, got: {err}"
+    );
+    assert!(
+        !err.contains("timeoutsecret123"),
+        "Bearer secret must be redacted in timeout tail, got: {err}"
+    );
+    assert!(
+        !err.contains(&fake_gh_token),
+        "GitHub token must be redacted in timeout tail, got: {err}"
+    );
+}
+
+#[test]
+fn test_auth_checks_login_timeout_surfaces_reader_thread_panic() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = CustomAuthCheckConfig {
+        name: "PanickingStream".to_string(),
+        check: "true".to_string(),
+        login: "echo 'trigger stdout line'; sleep 30".to_string(),
+        timeout_secs: None,
+    };
+
+    let err =
+        run_custom_auth_login_streaming(&cfg, tmp.path(), Duration::from_millis(500), |_line| {
+            panic!("boom in live callback");
+        })
+        .unwrap_err();
+    assert!(
+        err.contains("output error") && err.contains("stdout") && err.contains("panicked"),
+        "expected reader thread panic to be surfaced on timeout, got: {err}"
     );
 }

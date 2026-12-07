@@ -18,6 +18,15 @@ pub struct FolderLock {
 }
 
 #[cfg(unix)]
+impl Drop for FolderLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+
+        let _ = unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+#[cfg(unix)]
 fn read_holder(file: &mut std::fs::File) -> Result<Holder, String> {
     use std::io::{Read, Seek, SeekFrom};
 

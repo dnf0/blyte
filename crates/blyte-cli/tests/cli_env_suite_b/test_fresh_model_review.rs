@@ -777,6 +777,7 @@ fn make_response(
         usage: blyte_provider::Usage {
             input,
             cached: 0,
+            cache_write: 0,
             output,
             thinking: 0,
         },
@@ -1182,11 +1183,13 @@ fn cutoff_review_retries_once_and_sums_cost() {
     let expected_cost = pricing.cost(&blyte_provider::Usage {
         input: 100_000,
         cached: 0,
+        cache_write: 0,
         output: 100_000,
         thinking: 0,
     }) + pricing.cost(&blyte_provider::Usage {
         input: 100_000,
         cached: 0,
+        cache_write: 0,
         output: 50_000,
         thinking: 0,
     });
@@ -1301,6 +1304,7 @@ fn a_review_writes_its_cost_to_the_ledger() {
     let expected_cost = pricing.cost(&blyte_provider::Usage {
         input: 200_000,
         cached: 0,
+        cache_write: 0,
         output: 40_000,
         thinking: 0,
     });

@@ -301,6 +301,7 @@ mod tests {
                 usage: Usage {
                     input: 10,
                     cached: 0,
+                    cache_write: 0,
                     output: 5,
                     thinking: 0,
                 },
@@ -375,6 +376,7 @@ mod tests {
                 usage: Usage {
                     input: 100,
                     cached: 20,
+                    cache_write: 0,
                     output: 10,
                     thinking: 5,
                 },
@@ -385,6 +387,7 @@ mod tests {
                 usage: Usage {
                     input: 100,
                     cached: 80,
+                    cache_write: 0,
                     output: 30,
                     thinking: 10,
                 },
@@ -408,6 +411,7 @@ mod tests {
             Usage {
                 input: 200,
                 cached: 100,
+                cache_write: 0,
                 output: 40,
                 thinking: 15,
             }
@@ -422,6 +426,7 @@ mod tests {
                 usage: Usage {
                     input: 50,
                     cached: 0,
+                    cache_write: 0,
                     output: 5,
                     thinking: 0,
                 },
@@ -433,6 +438,7 @@ mod tests {
                 usage: Usage {
                     input: 50,
                     cached: 10,
+                    cache_write: 0,
                     output: 0,
                     thinking: 3,
                 },
@@ -454,6 +460,7 @@ mod tests {
             Usage {
                 input: 100,
                 cached: 10,
+                cache_write: 0,
                 output: 5,
                 thinking: 3,
             }

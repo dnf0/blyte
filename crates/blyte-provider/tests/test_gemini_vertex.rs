@@ -130,6 +130,7 @@ fn test_vertex_pricing() {
     let usage = Usage {
         input: 1_000_000,
         cached: 1_000_000,
+        cache_write: 0,
         output: 1_000_000,
         thinking: 500_000,
     };

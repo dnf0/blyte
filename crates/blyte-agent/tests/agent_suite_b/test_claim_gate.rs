@@ -68,6 +68,7 @@ fn checker_reply(verdict: &str, reason: &str) -> Response {
         usage: Usage {
             input: 10,
             cached: 2,
+            cache_write: 0,
             output: 5,
             thinking: 1,
         },

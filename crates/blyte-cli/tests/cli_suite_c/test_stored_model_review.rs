@@ -440,6 +440,7 @@ fn ok_review_response(text: &str) -> blyte_provider::Response {
         usage: blyte_provider::Usage {
             input: 1000,
             cached: 0,
+            cache_write: 0,
             output: 200,
             thinking: 0,
         },

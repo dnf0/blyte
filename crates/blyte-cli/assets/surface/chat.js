@@ -2082,12 +2082,28 @@
       return threadEl.scrollHeight - threadEl.scrollTop - threadEl.clientHeight < 40;
     }
 
+    const STREAMING_DRAFT_RENDER_INTERVAL_MS = 100;
+    let streamingDraftThrottleTimer = null;
+    let streamingDraftLastMarkdownAt = 0;
+    let streamingDraftRenderedText = null;
+    let streamingDraftRenderedStatus = null;
+    let streamingDraftFrameAllowThrottle = false;
+
+    function cancelStreamingDraftThrottleTimer() {
+      if (streamingDraftThrottleTimer !== null) {
+        clearTimeout(streamingDraftThrottleTimer);
+        streamingDraftThrottleTimer = null;
+      }
+    }
+
     function cancelStreamingDraftFrame() {
+      cancelStreamingDraftThrottleTimer();
       if (streamingDraftFrameId !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(streamingDraftFrameId);
       }
       streamingDraftFrameId = null;
       streamingDraftPendingRender = false;
+      streamingDraftFrameAllowThrottle = false;
     }
 
     function removeStreamingDraftBubble() {
@@ -2098,6 +2114,8 @@
         detachNodeFromParent(streamingDraftEl, threadEl);
         streamingDraftEl = null;
       }
+      streamingDraftRenderedText = null;
+      streamingDraftRenderedStatus = null;
       if (threadEl && typeof threadEl.querySelectorAll === "function") {
         for (const el of threadEl.querySelectorAll('[data-streaming-draft="1"]')) {
           detachNodeFromParent(el, threadEl);
@@ -2114,15 +2132,20 @@
 
     function clearStreamingDraft() {
       state.streamingDraft = null;
+      streamingDraftLastMarkdownAt = 0;
       cancelStreamingDraftFrame();
       removeStreamingDraftBubble();
     }
 
-    function renderStreamingDraftInnerHtml(draft) {
-      const bodyHtml = draft.text ? renderReportMarkdown(draft.text) : "";
-      const statusText = draft.activeTool
+    function formatStreamingDraftStatus(draft) {
+      return draft && draft.activeTool
         ? "Running " + draft.activeTool + "\u2026"
         : "Streaming\u2026";
+    }
+
+    function renderStreamingDraftInnerHtml(draft) {
+      const bodyHtml = draft.text ? renderReportMarkdown(draft.text) : "";
+      const statusText = formatStreamingDraftStatus(draft);
       return (
         '<div class="turn-body report-body streaming-draft-body">' + bodyHtml + '</div>' +
         '<div class="streaming-draft-meta">' +
@@ -2160,8 +2183,47 @@
       return el;
     }
 
-    function renderStreamingDraftNow() {
+    function scheduleStreamingDraftFrameNow(allowThrottleBody) {
+      if (streamingDraftPendingRender) {
+        if (!allowThrottleBody) {
+          streamingDraftFrameAllowThrottle = false;
+        }
+        return;
+      }
+      streamingDraftPendingRender = true;
+      streamingDraftFrameAllowThrottle = Boolean(allowThrottleBody);
+      const runFrame = () => {
+        const allowThrottle = streamingDraftFrameAllowThrottle;
+        streamingDraftFrameId = null;
+        streamingDraftPendingRender = false;
+        streamingDraftFrameAllowThrottle = false;
+        renderStreamingDraftNow({ allowThrottleBody: allowThrottle });
+      };
+      if (typeof requestAnimationFrame === "function") {
+        streamingDraftFrameId = requestAnimationFrame(runFrame);
+      } else {
+        Promise.resolve().then(() => {
+          if (!streamingDraftPendingRender) return;
+          runFrame();
+        });
+      }
+    }
+
+    function scheduleStreamingDraftTrailing(waitMs) {
+      if (streamingDraftThrottleTimer !== null) return;
+      if (typeof setTimeout !== "function") {
+        scheduleStreamingDraftFrameNow(false);
+        return;
+      }
+      streamingDraftThrottleTimer = setTimeout(() => {
+        streamingDraftThrottleTimer = null;
+        scheduleStreamingDraftFrameNow(false);
+      }, Math.max(1, waitMs));
+    }
+
+    function renderStreamingDraftNow(options) {
       if (typeof document === "undefined") return;
+      const allowThrottleBody = Boolean(options && options.allowThrottleBody);
       const draft = state.streamingDraft;
       const hasVisibleContent = Boolean(
         draft &&
@@ -2191,7 +2253,62 @@
           el.removeAttribute("data-turn-id");
         }
       }
-      el.innerHTML = renderStreamingDraftInnerHtml(draft);
+      const draftText = typeof draft.text === "string" ? draft.text : "";
+      const statusText = formatStreamingDraftStatus(draft);
+      const bodyEl = typeof el.querySelector === "function"
+        ? el.querySelector(".streaming-draft-body")
+        : null;
+      const statusEl = typeof el.querySelector === "function"
+        ? el.querySelector(".streaming-draft-status")
+        : null;
+      const now = Date.now();
+      const textChanged = draftText !== streamingDraftRenderedText;
+      const statusChanged = statusText !== streamingDraftRenderedStatus;
+      if (bodyEl && statusEl) {
+        if (textChanged) {
+          const elapsed = streamingDraftLastMarkdownAt > 0
+            ? now - streamingDraftLastMarkdownAt
+            : STREAMING_DRAFT_RENDER_INTERVAL_MS;
+          if (
+            allowThrottleBody &&
+            elapsed < STREAMING_DRAFT_RENDER_INTERVAL_MS &&
+            typeof setTimeout === "function"
+          ) {
+            scheduleStreamingDraftTrailing(STREAMING_DRAFT_RENDER_INTERVAL_MS - elapsed);
+          } else {
+            bodyEl.innerHTML = draftText ? renderReportMarkdown(draftText) : "";
+            streamingDraftRenderedText = draftText;
+            if (draftText.length > 0) {
+              streamingDraftLastMarkdownAt = now;
+            }
+          }
+        }
+        if (statusChanged) {
+          statusEl.textContent = statusText;
+          streamingDraftRenderedStatus = statusText;
+        }
+      } else if (textChanged || statusChanged || streamingDraftRenderedText === null) {
+        const elapsed = streamingDraftLastMarkdownAt > 0
+          ? now - streamingDraftLastMarkdownAt
+          : STREAMING_DRAFT_RENDER_INTERVAL_MS;
+        if (
+          allowThrottleBody &&
+          textChanged &&
+          !statusChanged &&
+          streamingDraftRenderedText !== null &&
+          elapsed < STREAMING_DRAFT_RENDER_INTERVAL_MS &&
+          typeof setTimeout === "function"
+        ) {
+          scheduleStreamingDraftTrailing(STREAMING_DRAFT_RENDER_INTERVAL_MS - elapsed);
+        } else {
+          el.innerHTML = renderStreamingDraftInnerHtml(draft);
+          streamingDraftRenderedText = draftText;
+          streamingDraftRenderedStatus = statusText;
+          if (textChanged && draftText.length > 0) {
+            streamingDraftLastMarkdownAt = now;
+          }
+        }
+      }
       const children = threadEl.children;
       const isLast = Boolean(children && children.length > 0 && children[children.length - 1] === el);
       if (!isLast && typeof threadEl.appendChild === "function") {
@@ -2205,22 +2322,38 @@
       }
     }
 
-    function scheduleStreamingDraftRender() {
-      if (streamingDraftPendingRender) return;
-      streamingDraftPendingRender = true;
-      if (typeof requestAnimationFrame === "function") {
-        streamingDraftFrameId = requestAnimationFrame(() => {
-          streamingDraftFrameId = null;
-          streamingDraftPendingRender = false;
-          renderStreamingDraftNow();
-        });
-      } else {
-        Promise.resolve().then(() => {
-          if (!streamingDraftPendingRender) return;
-          streamingDraftPendingRender = false;
-          renderStreamingDraftNow();
-        });
+    function scheduleStreamingDraftRender(options) {
+      const immediate = Boolean(options && options.immediate);
+      const draft = state.streamingDraft;
+      if (!draft) {
+        scheduleStreamingDraftFrameNow(false);
+        return;
       }
+      const draftText = typeof draft.text === "string" ? draft.text : "";
+      const statusText = formatStreamingDraftStatus(draft);
+      const textChanged = draftText !== streamingDraftRenderedText;
+      const statusChanged = statusText !== streamingDraftRenderedStatus;
+      const isInitialOrFirstText =
+        !streamingDraftEl ||
+        streamingDraftRenderedText === null ||
+        (streamingDraftRenderedText === "" && draftText.length > 0);
+      if (immediate || isInitialOrFirstText || !textChanged) {
+        scheduleStreamingDraftFrameNow(!isInitialOrFirstText && textChanged);
+        return;
+      }
+      const now = Date.now();
+      const elapsed = streamingDraftLastMarkdownAt > 0
+        ? now - streamingDraftLastMarkdownAt
+        : STREAMING_DRAFT_RENDER_INTERVAL_MS;
+      if (elapsed >= STREAMING_DRAFT_RENDER_INTERVAL_MS || typeof setTimeout !== "function") {
+        cancelStreamingDraftThrottleTimer();
+        scheduleStreamingDraftFrameNow(false);
+        return;
+      }
+      if (statusChanged) {
+        scheduleStreamingDraftFrameNow(true);
+      }
+      scheduleStreamingDraftTrailing(STREAMING_DRAFT_RENDER_INTERVAL_MS - elapsed);
     }
 
     function syncStreamingDraftFromSession(rawDraft) {
@@ -2241,6 +2374,7 @@
           text: rawDraft.text,
           activeTool,
         };
+        streamingDraftLastMarkdownAt = 0;
         cancelStreamingDraftFrame();
         renderStreamingDraftNow();
       } else if (rawDraft === null) {
@@ -2602,6 +2736,7 @@
         text: "",
         activeTool: null,
       };
+      streamingDraftLastMarkdownAt = 0;
       cancelStreamingDraftFrame();
       removeStreamingDraftBubble();
     }
@@ -2620,6 +2755,7 @@
           text: "",
           activeTool: null,
         };
+        streamingDraftLastMarkdownAt = 0;
       } else if (turnId !== null && state.streamingDraft.turnId === null) {
         state.streamingDraft.turnId = turnId;
       }
@@ -2649,13 +2785,14 @@
           text: "",
           activeTool: tool,
         };
+        streamingDraftLastMarkdownAt = 0;
       } else {
         if (turnId !== null && state.streamingDraft.turnId === null) {
           state.streamingDraft.turnId = turnId;
         }
         state.streamingDraft.activeTool = tool;
       }
-      scheduleStreamingDraftRender();
+      scheduleStreamingDraftRender({ immediate: true });
     }
 
     async function fetchSessionEventsOnce() {
@@ -2994,11 +3131,32 @@
           insertActivityEntryHtml(activityEl, entry.seq, renderTurnActivityLabel(entry), reply);
           sawActivityEntry = true;
           if (entry.text.trim().length > 0) {
+            let preservedActiveTool = false;
             if (!isReplay && state.streamingDraft) {
-              clearStreamingDraft();
+              const entryTurnId = typeof entry.turn_id === "number" && Number.isFinite(entry.turn_id)
+                ? entry.turn_id
+                : null;
+              const sameTurnId =
+                entryTurnId === null ||
+                state.streamingDraft.turnId === null ||
+                state.streamingDraft.turnId === entryTurnId;
+              const hasActiveTool =
+                typeof state.streamingDraft.activeTool === "string" &&
+                state.streamingDraft.activeTool.length > 0;
+              if (sameTurnId && hasActiveTool) {
+                state.streamingDraft.text = "";
+                streamingDraftLastMarkdownAt = 0;
+                preservedActiveTool = true;
+              } else {
+                clearStreamingDraft();
+              }
             }
             if (reply.firstTurnSeq === null) reply.firstTurnSeq = entry.seq;
             insertEntryHtml(threadEl, entry.seq, renderTurn(entry));
+            if (preservedActiveTool) {
+              cancelStreamingDraftFrame();
+              renderStreamingDraftNow();
+            }
           }
           continue;
         }

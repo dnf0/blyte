@@ -11,16 +11,18 @@
 
 use serde_json::{json, Value};
 use std::path::Path;
+use std::sync::Mutex;
 
 use crate::{
-    Message, ModelInfo, Provider, ProviderError, Request, Response, ToolCall, Usage, UserPart,
+    Message, ModelInfo, Provider, ProviderError, Request, Response, StreamTiming,
+    StreamTimingTracker, ToolCall, Usage, UserPart,
 };
 
 const DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 const DEFAULT_HELPER_TIMEOUT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// ChatGPT-login provider adapter reusing Codex CLI authentication.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ChatGpt {
     access_token: String,
     account_id: String,
@@ -28,6 +30,21 @@ pub struct ChatGpt {
     model: String,
     idle_timeout: Option<std::time::Duration>,
     stream_cap: Option<std::time::Duration>,
+    last_timing: Mutex<Option<StreamTiming>>,
+}
+
+impl Clone for ChatGpt {
+    fn clone(&self) -> Self {
+        Self {
+            access_token: self.access_token.clone(),
+            account_id: self.account_id.clone(),
+            base_url: self.base_url.clone(),
+            model: self.model.clone(),
+            idle_timeout: self.idle_timeout,
+            stream_cap: self.stream_cap,
+            last_timing: Mutex::new(None),
+        }
+    }
 }
 
 impl ChatGpt {
@@ -111,6 +128,7 @@ impl ChatGpt {
             model: "gpt-5.5".to_string(),
             idle_timeout: None,
             stream_cap: None,
+            last_timing: Mutex::new(None),
         })
     }
 
@@ -309,7 +327,18 @@ impl ChatGpt {
         idle: std::time::Duration,
         cap: std::time::Duration,
         deadline: std::time::Instant,
+        on_text: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<Response, ProviderError> {
+        Self::parse_sse_reader_inner(reader, idle, cap, deadline, on_text, None)
+    }
+
+    fn parse_sse_reader_inner<R: std::io::Read>(
+        reader: R,
+        idle: std::time::Duration,
+        cap: std::time::Duration,
+        deadline: std::time::Instant,
         mut on_text: Option<&mut dyn FnMut(&str)>,
+        mut tracker: Option<&mut StreamTimingTracker>,
     ) -> Result<Response, ProviderError> {
         use std::io::BufRead;
 
@@ -368,12 +397,25 @@ impl ChatGpt {
             }
 
             if let Some(rest) = trimmed.strip_prefix("data:") {
+                if let Some(t) = tracker.as_deref_mut() {
+                    t.record_data();
+                }
                 let data = rest.trim();
                 if data == "[DONE]" || data.is_empty() {
                     continue;
                 }
 
                 if !should_parse_sse_event(current_event.as_deref(), on_text.is_some()) {
+                    if matches!(
+                        current_event.as_deref(),
+                        Some(
+                            "response.output_text.delta" | "response.function_call_arguments.delta"
+                        )
+                    ) {
+                        if let Some(t) = tracker.as_deref_mut() {
+                            t.record_output();
+                        }
+                    }
                     continue;
                 }
 
@@ -426,9 +468,19 @@ impl ChatGpt {
                         .and_then(|d| d.as_str())
                         .filter(|s| !s.is_empty())
                     {
+                        if let Some(t) = tracker.as_deref_mut() {
+                            t.record_output();
+                        }
                         if let Some(cb) = on_text.as_deref_mut() {
                             cb(delta);
                         }
+                    }
+                    continue;
+                }
+
+                if event_type == "response.function_call_arguments.delta" {
+                    if let Some(t) = tracker.as_deref_mut() {
+                        t.record_output();
                     }
                     continue;
                 }
@@ -438,6 +490,9 @@ impl ChatGpt {
                         let item_type = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
                         match item_type {
                             "function_call" => {
+                                if let Some(t) = tracker.as_deref_mut() {
+                                    t.record_output();
+                                }
                                 let id = item
                                     .get("call_id")
                                     .and_then(|id| id.as_str())
@@ -468,6 +523,11 @@ impl ChatGpt {
                                 {
                                     for part in content {
                                         if let Some(t) = part.get("text").and_then(|x| x.as_str()) {
+                                            if !t.is_empty() {
+                                                if let Some(tr) = tracker.as_deref_mut() {
+                                                    tr.record_output();
+                                                }
+                                            }
                                             response_text.push_str(t);
                                         }
                                     }
@@ -521,6 +581,7 @@ impl ChatGpt {
                             usage = Usage {
                                 input,
                                 cached,
+                                cache_write: 0,
                                 output,
                                 thinking,
                             };
@@ -784,6 +845,7 @@ impl ChatGpt {
         req: &Request,
         on_text: Option<&mut dyn FnMut(&str)>,
     ) -> Result<Response, ProviderError> {
+        *self.last_timing.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let url = format!("{}/responses", self.base_url);
         let agent = crate::streaming_http_client().clone();
         let base_idle = self
@@ -795,7 +857,15 @@ impl ChatGpt {
         let idle = req.timeout.map_or(base_idle, |t| base_idle.min(t));
         let cap = req.timeout.map_or(base_cap, |t| base_cap.min(t));
         let started = std::time::Instant::now();
-        let deadline = compute_deadline(started, cap)?;
+        let mut tracker = StreamTimingTracker::new(started);
+        let deadline = match compute_deadline(started, cap) {
+            Ok(d) => d,
+            Err(e) => {
+                *self.last_timing.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(tracker.finish());
+                return Err(e);
+            }
+        };
         let user_agent = format!("blyte/{}", env!("CARGO_PKG_VERSION"));
         let body = self.body(req);
         let auth_header = format!("Bearer {}", self.access_token);
@@ -803,6 +873,7 @@ impl ChatGpt {
 
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
+            *self.last_timing.lock().unwrap_or_else(|e| e.into_inner()) = Some(tracker.finish());
             return Err(crate::with_request_timeout_message(
                 ProviderError::Transport(format!("timed out: stream exceeded {cap:?}")),
                 req.timeout,
@@ -880,7 +951,14 @@ impl ChatGpt {
                     deadline,
                     eof: false,
                 };
-                Self::parse_sse_reader_with_text(reader, idle, cap, deadline, on_text)
+                Self::parse_sse_reader_inner(
+                    reader,
+                    idle,
+                    cap,
+                    deadline,
+                    on_text,
+                    Some(&mut tracker),
+                )
             }
             Ok(SseStreamEvent::ApiError {
                 status,
@@ -908,6 +986,7 @@ impl ChatGpt {
             )),
         };
 
+        *self.last_timing.lock().unwrap_or_else(|e| e.into_inner()) = Some(tracker.finish());
         result.map_err(|e| crate::with_request_timeout_message(e, req.timeout, started))
     }
 }
@@ -924,6 +1003,10 @@ impl Provider for ChatGpt {
         on_text: &mut dyn FnMut(&str),
     ) -> Result<Response, ProviderError> {
         self.complete_inner(req, Some(on_text))
+    }
+
+    fn last_stream_timing(&self) -> Option<StreamTiming> {
+        *self.last_timing.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Returns the provider telemetry identifier (e.g. `chatgpt/gpt-5.5`).

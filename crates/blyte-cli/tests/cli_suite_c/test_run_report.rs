@@ -81,6 +81,7 @@ fn a_completed_run_maps_every_field() {
         usage: Usage {
             input: 100,
             cached: 50,
+            cache_write: 0,
             output: 20,
             thinking: 5,
         },
@@ -138,6 +139,7 @@ fn a_finished_run_maps_outcome_finished() {
         usage: Usage {
             input: 100,
             cached: 50,
+            cache_write: 0,
             output: 20,
             thinking: 0,
         },

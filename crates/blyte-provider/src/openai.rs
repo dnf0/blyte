@@ -15,16 +15,18 @@
 use std::collections::BTreeMap;
 use std::io::BufRead;
 use std::ops::ControlFlow;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::{
-    Message, ModelInfo, Provider, ProviderError, Request, Response, ToolCall, Usage, UserPart,
+    Message, ModelInfo, Provider, ProviderError, Request, Response, StreamTiming,
+    StreamTimingTracker, ToolCall, Usage, UserPart,
 };
 
 /// OpenAI-compatible provider adapter.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct OpenAi {
     prefix: String,
     api_key: Option<String>,
@@ -32,6 +34,21 @@ pub struct OpenAi {
     model: String,
     idle_timeout: Option<Duration>,
     stream_cap: Option<Duration>,
+    last_timing: Mutex<Option<StreamTiming>>,
+}
+
+impl Clone for OpenAi {
+    fn clone(&self) -> Self {
+        Self {
+            prefix: self.prefix.clone(),
+            api_key: self.api_key.clone(),
+            base_url: self.base_url.clone(),
+            model: self.model.clone(),
+            idle_timeout: self.idle_timeout,
+            stream_cap: self.stream_cap,
+            last_timing: Mutex::new(None),
+        }
+    }
 }
 
 impl OpenAi {
@@ -44,6 +61,7 @@ impl OpenAi {
             model: "gpt-5.5".to_string(),
             idle_timeout: None,
             stream_cap: None,
+            last_timing: Mutex::new(None),
         }
     }
 
@@ -89,6 +107,7 @@ impl OpenAi {
             model,
             idle_timeout: None,
             stream_cap: None,
+            last_timing: Mutex::new(None),
         })
     }
 
@@ -123,6 +142,7 @@ impl OpenAi {
             model,
             idle_timeout: None,
             stream_cap: None,
+            last_timing: Mutex::new(None),
         })
     }
 
@@ -336,7 +356,17 @@ impl OpenAi {
         reader: R,
         on_text: &mut dyn FnMut(&str),
     ) -> Result<Response, ProviderError> {
-        parse_openai_sse_reader(reader, on_text, None, None, Instant::now(), Duration::ZERO)
+        let started = Instant::now();
+        let mut tracker = StreamTimingTracker::new(started);
+        parse_openai_sse_reader(
+            reader,
+            on_text,
+            None,
+            None,
+            started,
+            Duration::ZERO,
+            &mut tracker,
+        )
     }
 
     /// Parses an OpenAI Chat Completions response JSON payload into a normalised [`Response`].
@@ -573,6 +603,7 @@ fn parse_usage(u: &Value) -> Usage {
     Usage {
         input,
         cached,
+        cache_write: 0,
         output,
         thinking,
     }
@@ -633,6 +664,7 @@ impl OpenAiStreamState {
         &mut self,
         payload: &str,
         on_text: &mut dyn FnMut(&str),
+        tracker: &mut StreamTimingTracker,
     ) -> Result<ControlFlow<()>, ProviderError> {
         let data = payload.trim();
         if data.is_empty() {
@@ -682,12 +714,16 @@ impl OpenAiStreamState {
             if let Some(delta) = choice.get("delta") {
                 if let Some(content) = delta.get("content").and_then(Value::as_str) {
                     if !content.is_empty() {
+                        tracker.record_output();
                         self.text.push_str(content);
                         on_text(content);
                     }
                 }
 
                 if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                    if !calls.is_empty() {
+                        tracker.record_output();
+                    }
                     for tc in calls {
                         let Some(idx) = tc
                             .get("index")
@@ -851,6 +887,7 @@ fn parse_openai_sse_reader<R: BufRead>(
     req_timeout: Option<Duration>,
     started: Instant,
     cap: Duration,
+    tracker: &mut StreamTimingTracker,
 ) -> Result<Response, ProviderError> {
     let mut state = OpenAiStreamState::default();
     let mut data_lines: Vec<String> = Vec::new();
@@ -873,7 +910,7 @@ fn parse_openai_sse_reader<R: BufRead>(
         if n == 0 {
             if !data_lines.is_empty() {
                 let data = data_lines.join("\n");
-                let _ = state.handle_payload(&data, on_text)?;
+                let _ = state.handle_payload(&data, on_text, tracker)?;
             }
             break;
         }
@@ -884,7 +921,7 @@ fn parse_openai_sse_reader<R: BufRead>(
                 let data = data_lines.join("\n");
                 data_lines.clear();
                 if matches!(
-                    state.handle_payload(&data, on_text)?,
+                    state.handle_payload(&data, on_text, tracker)?,
                     ControlFlow::Break(())
                 ) {
                     break;
@@ -902,13 +939,14 @@ fn parse_openai_sse_reader<R: BufRead>(
         }
 
         if let Some(rest) = trimmed.strip_prefix("data:") {
+            tracker.record_data();
             let payload = rest.strip_prefix(' ').unwrap_or(rest);
             if !data_lines.is_empty() {
                 let pending = data_lines.join("\n");
                 if is_complete_sse_payload(&pending) {
                     data_lines.clear();
                     if matches!(
-                        state.handle_payload(&pending, on_text)?,
+                        state.handle_payload(&pending, on_text, tracker)?,
                         ControlFlow::Break(())
                     ) {
                         break;
@@ -928,6 +966,7 @@ fn parse_openai_sse_reader<R: BufRead>(
 impl Provider for OpenAi {
     /// Executes a synchronous completion request to `{base}/chat/completions`.
     fn complete(&self, req: &Request) -> Result<Response, ProviderError> {
+        *self.last_timing.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let url = format!("{}/chat/completions", self.base_url);
         let agent = crate::http_client();
         let started = Instant::now();
@@ -964,6 +1003,7 @@ impl Provider for OpenAi {
         req: &Request,
         on_text: &mut dyn FnMut(&str),
     ) -> Result<Response, ProviderError> {
+        *self.last_timing.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let url = format!("{}/chat/completions", self.base_url);
         let idle = self
             .idle_timeout
@@ -976,6 +1016,7 @@ impl Provider for OpenAi {
             None => crate::streaming_http_client().clone(),
         };
         let started = Instant::now();
+        let mut tracker = StreamTimingTracker::new(started);
         let cap = req.timeout.map_or(stream_cap, |t| stream_cap.min(t));
         let deadline = started.checked_add(cap);
 
@@ -993,42 +1034,75 @@ impl Provider for OpenAi {
 
         let resp = req_builder.send_json(self.streaming_body(req));
 
-        match resp {
+        let result = match resp {
             Ok(r) => {
                 let content_type = r.content_type().to_ascii_lowercase();
                 if content_type == "application/json" || content_type.ends_with("+json") {
-                    let v: Value = r
-                        .into_json()
-                        .map_err(|e| crate::body_read_error(e, req.timeout, started))?;
-                    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
-                        return Err(ProviderError::Api {
-                            status: openai_error_status(err),
-                            body: v.to_string(),
-                        });
+                    match r
+                        .into_json::<Value>()
+                        .map_err(|e| crate::body_read_error(e, req.timeout, started))
+                    {
+                        Ok(v) => {
+                            tracker.record_data();
+                            if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                                Err(ProviderError::Api {
+                                    status: openai_error_status(err),
+                                    body: v.to_string(),
+                                })
+                            } else {
+                                match Self::parse(&v) {
+                                    Ok(parsed) => {
+                                        if !parsed.text.is_empty() || !parsed.tool_calls.is_empty()
+                                        {
+                                            tracker.record_output();
+                                        }
+                                        if !parsed.text.is_empty() {
+                                            on_text(&parsed.text);
+                                        }
+                                        Ok(parsed)
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            }
+                        }
+                        Err(e) => Err(e),
                     }
-                    let parsed = Self::parse(&v)?;
-                    if !parsed.text.is_empty() {
-                        on_text(&parsed.text);
-                    }
-                    Ok(parsed)
                 } else {
                     let reader = std::io::BufReader::new(r.into_reader());
-                    parse_openai_sse_reader(reader, on_text, deadline, req.timeout, started, cap)
+                    parse_openai_sse_reader(
+                        reader,
+                        on_text,
+                        deadline,
+                        req.timeout,
+                        started,
+                        cap,
+                        &mut tracker,
+                    )
                 }
             }
             Err(ureq::Error::Status(status, r)) => {
                 let retry_after = crate::extract_retry_after(&r);
-                let body = r
+                match r
                     .into_string()
-                    .map_err(|e| error_body_read_error(status, e, req.timeout, started))?;
-                Err(crate::api_error_with_retry_after(status, body, retry_after))
+                    .map_err(|e| error_body_read_error(status, e, req.timeout, started))
+                {
+                    Ok(body) => Err(crate::api_error_with_retry_after(status, body, retry_after)),
+                    Err(e) => Err(e),
+                }
             }
             Err(e) => Err(crate::with_request_timeout_message(
                 ProviderError::Transport(e.to_string()),
                 req.timeout,
                 started,
             )),
-        }
+        };
+
+        *self.last_timing.lock().unwrap_or_else(|e| e.into_inner()) = Some(tracker.finish());
+        result
+    }
+
+    fn last_stream_timing(&self) -> Option<StreamTiming> {
+        *self.last_timing.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Returns the provider telemetry identifier (e.g. `openai/gpt-5.5` or `openrouter/...`).

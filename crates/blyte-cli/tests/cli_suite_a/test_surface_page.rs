@@ -11969,6 +11969,12 @@ const assert = require("assert");
 
     threadEl.scrollTop = 20;
     es.emit("text_delta", { turn_id: 7, delta: "!" });
+    for (const timer of scheduledTimeouts) {
+      if (!timer.cleared) {
+        timer.cleared = true;
+        timer.fn();
+      }
+    }
     flushRaf();
     assert.strictEqual(state.streamingDraft.text, "Hello **world**!");
     assert.ok(draftBubbles[0].innerHTML.includes("<strong>world</strong>!"), draftBubbles[0].innerHTML);
@@ -12006,11 +12012,13 @@ const assert = require("assert");
     assert.strictEqual(assistantBubbles[0].getAttribute("data-seq"), "1");
     assert.ok(assistantBubbles[0].innerHTML.includes("<strong>world</strong>!"), assistantBubbles[0].innerHTML);
 
+    const timeoutsBeforeError = scheduledTimeouts.length;
     es.emit("error");
     assert.strictEqual(es.closed, true, "errored EventSource must be closed");
-    assert.strictEqual(scheduledTimeouts.length, 1, "transient disconnect must schedule reconnect");
-    assert.strictEqual(scheduledTimeouts[0].delay, 500);
-    scheduledTimeouts[0].fn();
+    const reconnectTimers = scheduledTimeouts.slice(timeoutsBeforeError);
+    assert.strictEqual(reconnectTimers.length, 1, "transient disconnect must schedule reconnect");
+    assert.strictEqual(reconnectTimers[0].delay, 500);
+    reconnectTimers[0].fn();
     assert.strictEqual(createdSources.length, 2, "reconnect timer must open a fresh EventSource");
 
     global.window.dispatch("beforeunload");
@@ -19911,6 +19919,525 @@ renderStreamingDraftNow();
 assert.strictEqual(state.streamingDraft.activeTool, null, "text_delta must clear activeTool");
 assert.ok(bubble.innerHTML.includes("Streaming\u2026"), bubble.innerHTML);
 assert.ok(bubble.innerHTML.includes("Inspecting now."), bubble.innerHTML);
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn narrow_viewport_locks_shell_clamps_popovers_and_toggles_panes() {
+    let html = load_surface_html();
+
+    for needle in [
+        "id=\"narrow-pane-bar\"",
+        "id=\"narrow-pane-chat\"",
+        "id=\"narrow-pane-map\"",
+        "data-narrow-pane=\"chat\"",
+        "height: 100dvh;",
+        "width: min(280px, calc(100vw - 24px));",
+        "min-width: min(320px, calc(100vw - 24px));",
+        "max-width: min(460px, calc(100vw - 24px));",
+        "width: min(520px, calc(100vw - 24px));",
+    ] {
+        assert!(
+            html.contains(needle),
+            "surface HTML/CSS must contain {needle}"
+        );
+    }
+
+    let media_idx = html
+        .find("@media (max-width: 900px)")
+        .expect("surface CSS must contain @media (max-width: 900px)");
+    let media_block = &html[media_idx..media_idx + 500];
+    assert!(
+        media_block.contains("height: 100dvh;") && media_block.contains("overflow: hidden;"),
+        "narrow viewport media query must keep .shell viewport-locked: {media_block}"
+    );
+    assert!(
+        !media_block.contains("height: auto;") && !media_block.contains("overflow: visible;"),
+        "narrow viewport media query must not unlock .shell scrolling: {media_block}"
+    );
+
+    let harness = r##"
+const assert = require("assert");
+
+function makeEl(id, tag) {
+  const attrs = new Map();
+  const classes = new Set();
+  const listeners = new Map();
+  const el = {
+    id: id || "",
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    innerHTML: "",
+    textContent: "",
+    hidden: false,
+    disabled: false,
+    value: "",
+    scrollTop: 0,
+    scrollHeight: 200,
+    clientHeight: 200,
+    dataset: {},
+    style: {},
+    children: [],
+    classList: {
+      add(c) { classes.add(c); el.className = Array.from(classes).join(" "); },
+      remove(c) { classes.delete(c); el.className = Array.from(classes).join(" "); },
+      toggle(c, force) {
+        const on = force === undefined ? !classes.has(c) : Boolean(force);
+        if (on) classes.add(c); else classes.delete(c);
+        el.className = Array.from(classes).join(" ");
+        return on;
+      },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    removeAttribute(k) { attrs.delete(k); },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    dispatch(type, evt) {
+      for (const fn of listeners.get(type) || []) {
+        fn(evt || { target: el, preventDefault() {}, stopPropagation() {} });
+      }
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+    focus() {},
+  };
+  return el;
+}
+
+const els = Object.create(null);
+function getEl(id) {
+  if (!els[id]) els[id] = makeEl(id, "div");
+  return els[id];
+}
+
+const workspaceEl = makeEl("", "div");
+workspaceEl.classList.add("workspace");
+
+global.window = {
+  addEventListener() {},
+  location: { hash: "", pathname: "/", search: "" },
+};
+global.document = {
+  title: "",
+  visibilityState: "visible",
+  getElementById(id) { return getEl(id); },
+  querySelector(sel) {
+    if (sel === ".workspace") return workspaceEl;
+    return null;
+  },
+  querySelectorAll() { return []; },
+  createElement(tag) { return makeEl("", tag); },
+  addEventListener() {},
+};
+
+bindEvents();
+
+const chatBtn = getEl("narrow-pane-chat");
+const mapBtn = getEl("narrow-pane-map");
+
+assert.strictEqual(workspaceEl.getAttribute("data-narrow-pane"), "chat");
+assert.strictEqual(chatBtn.classList.contains("active"), true);
+assert.strictEqual(chatBtn.getAttribute("aria-selected"), "true");
+assert.strictEqual(mapBtn.classList.contains("active"), false);
+assert.strictEqual(mapBtn.getAttribute("aria-selected"), "false");
+
+mapBtn.dispatch("click");
+assert.strictEqual(workspaceEl.getAttribute("data-narrow-pane"), "map");
+assert.strictEqual(chatBtn.classList.contains("active"), false);
+assert.strictEqual(chatBtn.getAttribute("aria-selected"), "false");
+assert.strictEqual(mapBtn.classList.contains("active"), true);
+assert.strictEqual(mapBtn.getAttribute("aria-selected"), "true");
+
+chatBtn.dispatch("click");
+assert.strictEqual(workspaceEl.getAttribute("data-narrow-pane"), "chat");
+assert.strictEqual(chatBtn.classList.contains("active"), true);
+assert.strictEqual(chatBtn.getAttribute("aria-selected"), "true");
+assert.strictEqual(mapBtn.classList.contains("active"), false);
+assert.strictEqual(mapBtn.getAttribute("aria-selected"), "false");
+
+getEl("running-pill").dispatch("click");
+assert.strictEqual(workspaceEl.getAttribute("data-narrow-pane"), "map");
+assert.strictEqual(mapBtn.getAttribute("aria-selected"), "true");
+
+getEl("review-pill").dispatch("click");
+assert.strictEqual(workspaceEl.getAttribute("data-narrow-pane"), "chat");
+assert.strictEqual(chatBtn.getAttribute("aria-selected"), "true");
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn streaming_draft_separates_body_and_status_throttles_markdown_and_preserves_active_tool_across_turn_commit(
+) {
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  function makeTrackedDraftNode(tag, initialHtml) {
+    const attrs = new Map();
+    const classes = new Set();
+    let rawHtml = typeof initialHtml === "string" ? initialHtml : "";
+    const seqMatch = rawHtml.match(/data-seq="([^"]+)"/);
+    if (seqMatch) attrs.set("data-seq", seqMatch[1]);
+    const classMatch = rawHtml.match(/class="([^"]+)"/);
+    if (classMatch) {
+      for (const c of classMatch[1].split(/\s+/).filter(Boolean)) classes.add(c);
+    }
+
+    let bodyNode = null;
+    let statusNode = null;
+
+    function createSubNode(initialInner, initialText) {
+      let subHtml = initialInner;
+      let subText = initialText;
+      return {
+        innerHTMLSetCount: 0,
+        textContentSetCount: 0,
+        get innerHTML() { return subHtml; },
+        set innerHTML(v) {
+          this.innerHTMLSetCount += 1;
+          subHtml = String(v);
+        },
+        get textContent() { return subText; },
+        set textContent(v) {
+          this.textContentSetCount += 1;
+          subText = String(v);
+        },
+      };
+    }
+
+    const node = {
+      tagName: String(tag || "div").toUpperCase(),
+      className: classMatch ? classMatch[1] : "",
+      innerHTMLSetCount: 0,
+      textContent: "",
+      hidden: false,
+      disabled: false,
+      value: "",
+      parentNode: null,
+      children: [],
+      scrollHeight: 400,
+      scrollTop: 200,
+      clientHeight: 200,
+      style: {},
+      dataset: {},
+      classList: {
+        add(c) { classes.add(c); node.className = Array.from(classes).join(" "); },
+        remove(c) { classes.delete(c); node.className = Array.from(classes).join(" "); },
+        toggle(c, force) {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) classes.add(c); else classes.delete(c);
+          node.className = Array.from(classes).join(" ");
+          return on;
+        },
+        contains(c) { return classes.has(c); },
+      },
+      get innerHTML() { return rawHtml; },
+      set innerHTML(v) {
+        node.innerHTMLSetCount += 1;
+        rawHtml = String(v);
+        if (rawHtml.includes("streaming-draft-body") && rawHtml.includes("streaming-draft-status")) {
+          const bodyMatch = rawHtml.match(/<div class="turn-body report-body streaming-draft-body">([\s\S]*?)<\/div>/);
+          const statusMatch = rawHtml.match(/<span class="streaming-draft-status">([\s\S]*?)<\/span>/);
+          bodyNode = createSubNode(bodyMatch ? bodyMatch[1] : "", "");
+          statusNode = createSubNode("", statusMatch ? statusMatch[1] : "");
+        } else {
+          bodyNode = null;
+          statusNode = null;
+        }
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(child) {
+        if (child.parentNode && child.parentNode !== node) child.remove();
+        const existingIdx = node.children.indexOf(child);
+        if (existingIdx !== -1) node.children.splice(existingIdx, 1);
+        child.parentNode = node;
+        node.children.push(child);
+        return child;
+      },
+      insertBefore(child, ref) {
+        if (child.parentNode && child.parentNode !== node) child.remove();
+        const existingIdx = node.children.indexOf(child);
+        if (existingIdx !== -1) node.children.splice(existingIdx, 1);
+        child.parentNode = node;
+        const idx = node.children.indexOf(ref);
+        if (idx === -1) node.children.push(child);
+        else node.children.splice(idx, 0, child);
+        return child;
+      },
+      removeChild(child) {
+        const idx = node.children.indexOf(child);
+        if (idx !== -1) node.children.splice(idx, 1);
+        if (child.parentNode === node) child.parentNode = null;
+        return child;
+      },
+      remove() {
+        if (node.parentNode) node.parentNode.removeChild(node);
+      },
+      querySelector(sel) {
+        if (sel === ".streaming-draft-body") return bodyNode;
+        if (sel === ".streaming-draft-status") return statusNode;
+        if (sel === '[data-streaming-draft="1"]') {
+          return node.children.find(c => c.getAttribute("data-streaming-draft") === "1") || null;
+        }
+        if (sel === ".thread-empty") {
+          return node.children.find(c => c.className.includes("thread-empty")) || null;
+        }
+        const seqM = sel.match(/^\[data-seq="([^"]+)"\]$/);
+        if (seqM) {
+          return node.children.find(c => c.getAttribute("data-seq") === seqM[1]) || null;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === '[data-streaming-draft="1"]') {
+          return node.children.filter(c => c.getAttribute("data-streaming-draft") === "1");
+        }
+        return [];
+      },
+    };
+    return node;
+  }
+
+  const els = Object.create(null);
+  function getEl(id) {
+    if (!els[id]) {
+      els[id] = makeTrackedDraftNode("div");
+      els[id].id = id;
+    }
+    return els[id];
+  }
+
+  global.window = { addEventListener() {}, location: { hash: "", pathname: "/", search: "" } };
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    createElement(tag) {
+      if (tag === "template") {
+        let raw = "";
+        return {
+          set innerHTML(v) { raw = String(v); },
+          get innerHTML() { return raw; },
+          get content() {
+            return { firstElementChild: makeTrackedDraftNode("div", raw) };
+          },
+        };
+      }
+      return makeTrackedDraftNode(tag);
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+
+  let fakeNow = 5000;
+  const origDateNow = Date.now;
+  Date.now = () => fakeNow;
+
+  const timers = [];
+  const origSetTimeout = global.setTimeout;
+  const origClearTimeout = global.clearTimeout;
+  global.setTimeout = (fn, delay) => {
+    const entry = { id: timers.length + 1, fn, delay, cleared: false };
+    timers.push(entry);
+    return entry.id;
+  };
+  global.clearTimeout = (id) => {
+    const entry = timers.find(t => t.id === id);
+    if (entry) entry.cleared = true;
+  };
+
+  const rafs = [];
+  global.requestAnimationFrame = (fn) => {
+    rafs.push(fn);
+    return rafs.length;
+  };
+  global.cancelAnimationFrame = () => {};
+  function flushRaf() {
+    while (rafs.length > 0) {
+      const fn = rafs.shift();
+      fn();
+    }
+  }
+
+  try {
+    const threadEl = getEl("conversation-thread");
+
+    handleStreamTurnStart({ turn_id: 7 });
+    handleStreamTextDelta({ turn_id: 7, delta: "Checking ", text: "Checking " });
+    assert.strictEqual(rafs.length, 1, "first text_delta schedules immediate rAF");
+    flushRaf();
+
+    const bubble = threadEl.querySelector('[data-streaming-draft="1"]');
+    assert.ok(bubble, "streaming draft bubble must exist");
+    assert.strictEqual(bubble.innerHTMLSetCount, 1, "outer bubble innerHTML set once on initial mount");
+    const bodyEl = bubble.querySelector(".streaming-draft-body");
+    const statusEl = bubble.querySelector(".streaming-draft-status");
+    assert.ok(bodyEl && statusEl, "body and status sub-elements must exist");
+    assert.ok(bodyEl.innerHTML.includes("Checking"), bodyEl.innerHTML);
+    assert.strictEqual(statusEl.textContent, "Streaming\u2026");
+
+    fakeNow += 15;
+    handleStreamTextDelta({ turn_id: 7, delta: "**one** ", text: "Checking **one** " });
+    fakeNow += 20;
+    handleStreamTextDelta({ turn_id: 7, delta: "**two**", text: "Checking **one** **two**" });
+    assert.strictEqual(rafs.length, 0, "rapid deltas inside 100ms window must wait for trailing throttle timer");
+    const activeTimers = timers.filter(t => !t.cleared);
+    assert.strictEqual(activeTimers.length, 1, "rapid deltas must coalesce into one trailing timer");
+    assert.ok(
+      activeTimers[0].delay >= 80 && activeTimers[0].delay <= 100,
+      "trailing timer delay must target ~100ms window: " + activeTimers[0].delay
+    );
+    assert.strictEqual(bodyEl.innerHTMLSetCount, 0, "body must not re-parse before throttle window elapses");
+
+    fakeNow += activeTimers[0].delay;
+    activeTimers[0].cleared = true;
+    activeTimers[0].fn();
+    flushRaf();
+    assert.strictEqual(bubble.innerHTMLSetCount, 1, "trailing text render must not rebuild outer bubble");
+    assert.strictEqual(bodyEl.innerHTMLSetCount, 1, "trailing render updates .streaming-draft-body once");
+    assert.ok(bodyEl.innerHTML.includes("<strong>one</strong>"), bodyEl.innerHTML);
+    assert.ok(bodyEl.innerHTML.includes("<strong>two</strong>"), bodyEl.innerHTML);
+    assert.strictEqual(statusEl.textContentSetCount, 0, "unchanged status must not be rewritten");
+
+    fakeNow += 10;
+    handleStreamToolStart({ turn_id: 7, tool: "bash" });
+    assert.strictEqual(rafs.length, 1, "tool_start must schedule immediate status update");
+    flushRaf();
+    assert.strictEqual(bubble.innerHTMLSetCount, 1, "tool_start must not rebuild outer bubble");
+    assert.strictEqual(
+      bodyEl.innerHTMLSetCount,
+      1,
+      "tool_start with unchanged draft.text must skip replacing .streaming-draft-body"
+    );
+    assert.strictEqual(statusEl.textContentSetCount, 1, "tool_start must update .streaming-draft-status");
+    assert.strictEqual(statusEl.textContent, "Running bash\u2026");
+
+    applyLogEntries([
+      {
+        seq: 1,
+        ts: 1700000100,
+        kind: "turn",
+        n: 1,
+        turn_id: 7,
+        text: "Checking **one** **two**",
+        input_tokens: 100,
+        output_tokens: 20,
+        cost_usd: 0.01,
+      },
+    ], { isReplay: false });
+
+    assert.deepStrictEqual(
+      state.streamingDraft,
+      { turnId: 7, text: "", activeTool: "bash" },
+      "mid-loop turn commit for same turnId must preserve activeTool and clear only text"
+    );
+    assert.strictEqual(
+      threadEl.querySelectorAll('[data-streaming-draft="1"]').length,
+      1,
+      "streaming draft bubble must stay mounted with Running tool status"
+    );
+    assert.strictEqual(
+      threadEl.children[threadEl.children.length - 1],
+      bubble,
+      "streaming draft bubble must remain last after committed Turn 1"
+    );
+    assert.strictEqual(bubble.innerHTMLSetCount, 1, "mid-loop turn commit must not tear down outer bubble");
+    assert.strictEqual(bodyEl.innerHTML, "", "committed Turn 1 text must be cleared from draft body");
+    assert.strictEqual(statusEl.textContent, "Running bash\u2026", "Running tool status must survive Turn 1 commit");
+
+    fakeNow += 5;
+    handleStreamTextDelta({ turn_id: 7, delta: "Done.", text: "Done." });
+    assert.strictEqual(rafs.length, 1, "first text delta of Turn 2 must render immediately");
+    flushRaf();
+    assert.strictEqual(state.streamingDraft.activeTool, null);
+    assert.ok(bodyEl.innerHTML.includes("Done."), bodyEl.innerHTML);
+    assert.strictEqual(statusEl.textContent, "Streaming\u2026");
+
+    applyLogEntries([
+      {
+        seq: 2,
+        ts: 1700000110,
+        kind: "turn",
+        n: 2,
+        turn_id: 7,
+        text: "Done.",
+        input_tokens: 120,
+        output_tokens: 10,
+        cost_usd: 0.01,
+      },
+    ], { isReplay: false });
+
+    assert.strictEqual(
+      state.streamingDraft,
+      null,
+      "turn commit with no activeTool must clear streamingDraft completely"
+    );
+    assert.strictEqual(threadEl.querySelectorAll('[data-streaming-draft="1"]').length, 0);
+
+    handleStreamTurnStart({ turn_id: 8 });
+    handleStreamTextDelta({ turn_id: 8, delta: "Inspecting", text: "Inspecting" });
+    flushRaf();
+    handleStreamToolStart({ turn_id: 8, tool: "read" });
+    flushRaf();
+
+    applyLogEntries([
+      {
+        seq: 3,
+        ts: 1700000120,
+        kind: "turn",
+        n: 1,
+        text: "Inspecting",
+        input_tokens: 80,
+        output_tokens: 10,
+        cost_usd: 0.01,
+      },
+    ], { isReplay: false });
+    assert.deepStrictEqual(
+      state.streamingDraft,
+      { turnId: 8, text: "", activeTool: "read" },
+      "turn commit without explicit turn_id must also preserve activeTool"
+    );
+
+    applyLogEntries([
+      {
+        seq: 4,
+        ts: 1700000130,
+        kind: "turn",
+        n: 2,
+        turn_id: 99,
+        text: "Other turn",
+        input_tokens: 80,
+        output_tokens: 10,
+        cost_usd: 0.01,
+      },
+    ], { isReplay: false });
+    assert.strictEqual(
+      state.streamingDraft,
+      null,
+      "turn commit for a different turn_id must clear streamingDraft"
+    );
+  } finally {
+    Date.now = origDateNow;
+    global.setTimeout = origSetTimeout;
+    global.clearTimeout = origClearTimeout;
+    delete global.requestAnimationFrame;
+    delete global.cancelAnimationFrame;
+  }
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
 "##;
     run_surface_script(harness);
 }

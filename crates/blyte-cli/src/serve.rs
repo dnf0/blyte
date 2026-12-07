@@ -125,6 +125,7 @@ pub struct ProviderHealthPayload {
     pub can_reauth: bool,
     pub reauth_in_progress: bool,
     pub reauth_error: Option<String>,
+    pub reauth_output: Option<String>,
     pub providers: Vec<ProviderHealthEntry>,
 }
 
@@ -139,6 +140,7 @@ impl ProviderHealthPayload {
             "can_reauth": self.can_reauth,
             "reauth_in_progress": self.reauth_in_progress,
             "reauth_error": self.reauth_error,
+            "reauth_output": self.reauth_output,
             "providers": self.providers,
         })
     }
@@ -153,10 +155,14 @@ struct CachedProviderHealth {
     payload: ProviderHealthPayload,
 }
 
+const MAX_REAUTH_OUTPUT_LINES: usize = 20;
+const MAX_REAUTH_OUTPUT_BYTES: usize = 2048;
+
 #[derive(Clone, Debug, Default)]
 struct ProviderReauthState {
     in_progress: bool,
     last_error: Option<String>,
+    output_lines: VecDeque<String>,
 }
 
 const SURFACE_INDEX_SHELL: &str = include_str!("../assets/surface/index.html");
@@ -3711,12 +3717,53 @@ fn custom_auth_entry_from_result(
     }
 }
 
-fn current_reauth_snapshot(surface: &Surface) -> Result<(bool, Option<String>), String> {
+fn push_reauth_output_line(lines: &mut VecDeque<String>, line: &str) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let bounded = if trimmed.len() > MAX_REAUTH_OUTPUT_BYTES {
+        let mut end = MAX_REAUTH_OUTPUT_BYTES;
+        while !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        trimmed[..end].to_string()
+    } else {
+        trimmed.to_string()
+    };
+    lines.push_back(bounded);
+    while lines.len() > MAX_REAUTH_OUTPUT_LINES {
+        lines.pop_front();
+    }
+    let mut total_bytes: usize = lines.iter().map(|s| s.len() + 1).sum();
+    while total_bytes > MAX_REAUTH_OUTPUT_BYTES && lines.len() > 1 {
+        if let Some(removed) = lines.pop_front() {
+            total_bytes = total_bytes.saturating_sub(removed.len() + 1);
+        }
+    }
+}
+
+fn current_reauth_snapshot(
+    surface: &Surface,
+) -> Result<(bool, Option<String>, Option<String>), String> {
     surface
         .open_codes
         .provider_reauth_state
         .lock()
-        .map(|s| (s.in_progress, s.last_error.clone()))
+        .map(|s| {
+            let output = if s.in_progress && !s.output_lines.is_empty() {
+                Some(
+                    s.output_lines
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                )
+            } else {
+                None
+            };
+            (s.in_progress, s.last_error.clone(), output)
+        })
         .map_err(|e| format!("provider_reauth_state lock poisoned: {e}"))
 }
 
@@ -3737,10 +3784,12 @@ fn evaluate_provider_health(
                     && now >= cached.checked_at
                     && now - cached.checked_at < PROVIDER_HEALTH_CACHE_TTL_SECS
                 {
-                    let (reauth_in_progress, reauth_error) = current_reauth_snapshot(surface)?;
+                    let (reauth_in_progress, reauth_error, reauth_output) =
+                        current_reauth_snapshot(surface)?;
                     let mut payload = cached.payload.clone();
                     payload.reauth_in_progress = reauth_in_progress;
                     payload.reauth_error = reauth_error;
+                    payload.reauth_output = reauth_output;
                     return Ok(payload);
                 }
             }
@@ -3811,7 +3860,7 @@ fn evaluate_provider_health(
             }
         }
     }
-    let (reauth_in_progress, reauth_error) = current_reauth_snapshot(surface)?;
+    let (reauth_in_progress, reauth_error, reauth_output) = current_reauth_snapshot(surface)?;
     let payload = ProviderHealthPayload {
         status: primary.status,
         provider: primary.provider,
@@ -3821,6 +3870,7 @@ fn evaluate_provider_health(
         can_reauth: primary.can_reauth,
         reauth_in_progress,
         reauth_error,
+        reauth_output,
         providers: entries,
     };
     if let Ok(mut guard) = surface.open_codes.provider_health_cache.lock() {
@@ -4065,6 +4115,7 @@ fn handle_post_provider_reauth(surface: &Surface, req: &Request, now: u64) -> Re
         }
         state.in_progress = true;
         state.last_error = None;
+        state.output_lines.clear();
     }
 
     let reauth_state = Arc::clone(&surface.open_codes.provider_reauth_state);
@@ -4099,11 +4150,28 @@ fn handle_post_provider_reauth(surface: &Surface, req: &Request, now: u64) -> Re
                     Some(runner) => {
                         runner(&cfg, &root, crate::auth_checks::DEFAULT_AUTH_LOGIN_TIMEOUT)
                     }
-                    None => crate::auth_checks::run_custom_auth_login(
-                        &cfg,
-                        &root,
-                        crate::auth_checks::DEFAULT_AUTH_LOGIN_TIMEOUT,
-                    ),
+                    None => {
+                        let reauth_state_cb = Arc::clone(&reauth_state);
+                        let mcp_cb = Arc::clone(&mcp);
+                        let root_cb = root.clone();
+                        let token_cb = token.clone();
+                        let cred_cb = message_credential.clone();
+                        crate::auth_checks::run_custom_auth_login_streaming(
+                            &cfg,
+                            &root,
+                            crate::auth_checks::DEFAULT_AUTH_LOGIN_TIMEOUT,
+                            move |line| {
+                                let safe = redact_provider_health_text_parts(
+                                    &mcp_cb, &root_cb, &token_cb, &cred_cb, line,
+                                );
+                                if let Ok(mut state) = reauth_state_cb.lock() {
+                                    if state.in_progress {
+                                        push_reauth_output_line(&mut state.output_lines, &safe);
+                                    }
+                                }
+                            },
+                        )
+                    }
                 },
             }));
             let outcome = match result {
@@ -4126,6 +4194,7 @@ fn handle_post_provider_reauth(surface: &Surface, req: &Request, now: u64) -> Re
             if let Ok(mut state) = reauth_state.lock() {
                 state.in_progress = false;
                 state.last_error = redacted_err;
+                state.output_lines.clear();
             }
         });
 
@@ -4133,6 +4202,7 @@ fn handle_post_provider_reauth(surface: &Surface, req: &Request, now: u64) -> Re
         if let Ok(mut state) = surface.open_codes.provider_reauth_state.lock() {
             state.in_progress = false;
             state.last_error = Some(format!("failed to start re-authentication thread: {err}"));
+            state.output_lines.clear();
         }
         return json_error(500, "failed to start provider re-authentication");
     }
