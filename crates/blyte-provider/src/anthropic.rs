@@ -60,6 +60,7 @@ pub fn default_max_tokens_for_model(model: &str) -> u32 {
 }
 
 /// Anthropic Claude model provider adapter.
+#[derive(Clone)]
 pub struct Anthropic {
     api_key: String,
     api_root: String,
@@ -958,5 +959,9 @@ impl Provider for Anthropic {
             Err(ureq::Error::Status(status, r)) => Err(crate::api_error_from_response(status, r)),
             Err(e) => Err(ProviderError::Transport(e.to_string())),
         }
+    }
+
+    fn clone_handle(&self) -> Option<std::sync::Arc<dyn Provider + Send + Sync>> {
+        Some(std::sync::Arc::new(self.clone()))
     }
 }

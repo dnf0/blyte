@@ -826,6 +826,10 @@ impl Provider for ChatGpt {
             input_token_limit: None,
         }])
     }
+
+    fn clone_handle(&self) -> Option<std::sync::Arc<dyn Provider + Send + Sync>> {
+        Some(std::sync::Arc::new(self.clone()))
+    }
 }
 
 /// Decodes an unpadded or padded base64url string.

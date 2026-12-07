@@ -542,10 +542,131 @@ pub fn read_unless_protected(fs: &dyn Fs, path: &Path) -> Result<String, String>
     fs.read(path)
 }
 
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+fn is_cancelled(cancel: Option<&std::sync::atomic::AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+}
+
+enum ProviderCallOutcome {
+    Completed {
+        result: Result<blyte_provider::Response, ProviderError>,
+        timing: Option<StreamTiming>,
+    },
+    Cancelled,
+}
+
+enum StreamWorkerMessage {
+    Chunk(String),
+    Done {
+        result: Result<blyte_provider::Response, ProviderError>,
+        timing: Option<StreamTiming>,
+    },
+}
+
 impl<'a> Runner<'a> {
     fn emit(&self, e: Event<'_>) {
         if let Some(f) = self.on_event {
             f(e)
+        }
+    }
+
+    fn call_provider_streaming(
+        &self,
+        req: &Request,
+        turn: u32,
+        stream_redactor: &mut crate::redact::StreamingRedactor<'_>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> ProviderCallOutcome {
+        if is_cancelled(cancel) {
+            return ProviderCallOutcome::Cancelled;
+        }
+        if cancel.is_some() {
+            if let Some(handle) = self.provider.clone_handle() {
+                let (tx, rx) = std::sync::mpsc::channel::<StreamWorkerMessage>();
+                let worker_req = req.clone();
+                if std::thread::Builder::new()
+                    .name("blyte-provider-call".to_string())
+                    .spawn(move || {
+                        let mut receiver_closed = false;
+                        let result = handle.complete_streaming(&worker_req, &mut |chunk| {
+                            if receiver_closed {
+                                return;
+                            }
+                            if tx
+                                .send(StreamWorkerMessage::Chunk(chunk.to_string()))
+                                .is_err()
+                            {
+                                receiver_closed = true;
+                            }
+                        });
+                        if !receiver_closed {
+                            let timing = handle.last_stream_timing();
+                            let _ = tx.send(StreamWorkerMessage::Done { result, timing });
+                        }
+                    })
+                    .is_ok()
+                {
+                    loop {
+                        if is_cancelled(cancel) {
+                            return ProviderCallOutcome::Cancelled;
+                        }
+                        match rx.recv_timeout(CANCEL_POLL_INTERVAL) {
+                            Ok(StreamWorkerMessage::Chunk(chunk)) => {
+                                if is_cancelled(cancel) {
+                                    return ProviderCallOutcome::Cancelled;
+                                }
+                                if let Some((delta, text)) = stream_redactor.push(&chunk) {
+                                    self.emit(Event::TextDelta {
+                                        turn,
+                                        delta: &delta,
+                                        text: &text,
+                                    });
+                                }
+                            }
+                            Ok(StreamWorkerMessage::Done { result, timing }) => {
+                                if is_cancelled(cancel) {
+                                    return ProviderCallOutcome::Cancelled;
+                                }
+                                return ProviderCallOutcome::Completed { result, timing };
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                if is_cancelled(cancel) {
+                                    return ProviderCallOutcome::Cancelled;
+                                }
+                                return ProviderCallOutcome::Completed {
+                                    result: Err(ProviderError::Transport(
+                                        "provider streaming worker exited without a response"
+                                            .to_string(),
+                                    )),
+                                    timing: None,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let result = self.provider.complete_streaming(req, &mut |chunk| {
+            if is_cancelled(cancel) {
+                return;
+            }
+            if let Some((delta, text)) = stream_redactor.push(chunk) {
+                self.emit(Event::TextDelta {
+                    turn,
+                    delta: &delta,
+                    text: &text,
+                });
+            }
+        });
+        if is_cancelled(cancel) {
+            return ProviderCallOutcome::Cancelled;
+        }
+        ProviderCallOutcome::Completed {
+            result,
+            timing: self.provider.last_stream_timing(),
         }
     }
 }
@@ -1232,6 +1353,7 @@ impl<'a> Runner<'a> {
         }
         if self.research
             && outcome != Outcome::Verified
+            && !is_cancelled(cancel)
             && self
                 .fs
                 .read(&self.root.join("report.md"))
@@ -1317,6 +1439,10 @@ impl<'a> Runner<'a> {
         let mut wrap_up_report: Option<String> = None;
         let mut prev_fold_count: usize = 0;
         let mut consecutive_truncations: u32 = 0;
+
+        if is_cancelled(cancel) {
+            return (Outcome::Finished, report);
+        }
 
         if matches!(self.base_check, BaseCheck::BeforeFirstTurn)
             && !gate_steps(&state.brief.verification_cmd).is_empty()
@@ -1613,8 +1739,8 @@ impl<'a> Runner<'a> {
             let turn_call_start = std::time::Instant::now();
             let mut attempt = 0;
             let mut failed_attempts: Vec<FailedAttempt> = Vec::new();
-            let (resp, call_start) = loop {
-                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            let (resp, call_start, call_timing) = loop {
+                if is_cancelled(cancel) {
                     return (Outcome::Finished, report);
                 }
                 if let Some(d) = deadline {
@@ -1626,32 +1752,32 @@ impl<'a> Runner<'a> {
                 }
                 let call_start = std::time::Instant::now();
                 let mut stream_redactor = crate::redact::StreamingRedactor::new(redactor);
-                let result = self.provider.complete_streaming(&req, &mut |chunk| {
-                    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
-                        return;
-                    }
-                    if let Some((delta, text)) = stream_redactor.push(chunk) {
-                        self.emit(Event::TextDelta {
-                            turn,
-                            delta: &delta,
-                            text: &text,
-                        });
-                    }
-                });
+                let (result, attempt_timing) =
+                    match self.call_provider_streaming(&req, turn, &mut stream_redactor, cancel) {
+                        ProviderCallOutcome::Cancelled => return (Outcome::Finished, report),
+                        ProviderCallOutcome::Completed { result, timing } => (result, timing),
+                    };
                 match result {
                     Ok(r) => {
-                        if !cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
-                            if let Some((delta, text)) = stream_redactor.finish() {
-                                self.emit(Event::TextDelta {
-                                    turn,
-                                    delta: &delta,
-                                    text: &text,
-                                });
-                            }
+                        if is_cancelled(cancel) {
+                            return (Outcome::Finished, report);
                         }
-                        break (r, call_start);
+                        if let Some((delta, text)) = stream_redactor.finish() {
+                            self.emit(Event::TextDelta {
+                                turn,
+                                delta: &delta,
+                                text: &text,
+                            });
+                        }
+                        if is_cancelled(cancel) {
+                            return (Outcome::Finished, report);
+                        }
+                        break (r, call_start, attempt_timing);
                     }
                     Err(e) => {
+                        if is_cancelled(cancel) {
+                            return (Outcome::Finished, report);
+                        }
                         let (u_in, u_cached, u_out, u_think) = match &e {
                             ProviderError::NoAnswer { usage, .. } => {
                                 report.usage.input += usage.input;
@@ -1663,7 +1789,7 @@ impl<'a> Runner<'a> {
                             _ => (0, 0, 0, 0),
                         };
                         let push_deadline_turn = |report: &mut RunReport| {
-                            let timing = self.provider.last_stream_timing().unwrap_or_default();
+                            let timing = attempt_timing.unwrap_or_default();
                             report.turn_usage.push(TurnUsage {
                                 turn,
                                 input: u_in,
@@ -1703,7 +1829,7 @@ impl<'a> Runner<'a> {
                                 return (Outcome::BudgetExhausted, report);
                             }
                             report.provider_retries += 1;
-                            let timing = self.provider.last_stream_timing().unwrap_or_default();
+                            let timing = attempt_timing.unwrap_or_default();
                             failed_attempts.push(FailedAttempt {
                                 elapsed_ms: call_start.elapsed().as_millis() as u64,
                                 timed_out: e.is_timeout(),
@@ -1733,9 +1859,12 @@ impl<'a> Runner<'a> {
                                     if flag.load(std::sync::atomic::Ordering::Acquire) {
                                         return (Outcome::Finished, report);
                                     }
-                                    let step = remaining.min(Duration::from_millis(50));
+                                    let step = remaining.min(CANCEL_POLL_INTERVAL);
                                     sleep(step);
                                     remaining = remaining.saturating_sub(step);
+                                }
+                                if flag.load(std::sync::atomic::Ordering::Acquire) {
+                                    return (Outcome::Finished, report);
                                 }
                             } else {
                                 sleep(wait);
@@ -1751,7 +1880,7 @@ impl<'a> Runner<'a> {
                 }
             };
             let model_ms = now().saturating_duration_since(model_start).as_millis() as u64;
-            let timing: StreamTiming = self.provider.last_stream_timing().unwrap_or_default();
+            let timing: StreamTiming = call_timing.unwrap_or_default();
             report.usage.input += resp.usage.input;
             report.usage.cached += resp.usage.cached;
             report.usage.output += resp.usage.output;
@@ -1845,6 +1974,9 @@ impl<'a> Runner<'a> {
                 report.final_message = Some(trimmed.to_string());
                 push_redacted(history, redactor, Message::Assistant(resp.text.clone()));
             }
+            if is_cancelled(cancel) {
+                return (Outcome::Finished, report);
+            }
 
             // --- the model is still working -------------------------------------------------
             if !resp.tool_calls.is_empty() {
@@ -1866,7 +1998,7 @@ impl<'a> Runner<'a> {
                         },
                     );
                 }
-                if !self.research && fp_dirty {
+                if !self.research && fp_dirty && !is_cancelled(cancel) {
                     let current_fp = self.fingerprint();
                     fp_dirty = false;
                     if current_fp != start_fp {
@@ -2198,14 +2330,17 @@ impl<'a> Runner<'a> {
                         }
                     }
                 }
-                if !interrupted_during_tools && read_loop_turn == Some(turn) {
+                if !interrupted_during_tools
+                    && !is_cancelled(cancel)
+                    && read_loop_turn == Some(turn)
+                {
                     history.push(Message::User(
                         "[blyte] Stop reading; write report.md now from what you have found, mark what you could not confirm as open questions, then stop calling tools.".to_string(),
                     ));
                 }
                 report.turn_usage.last_mut().unwrap().tools_ms =
                     now().saturating_duration_since(tools_start).as_millis() as u64;
-                if interrupted_during_tools {
+                if interrupted_during_tools || is_cancelled(cancel) {
                     return (Outcome::Finished, report);
                 }
                 continue;
