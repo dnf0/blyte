@@ -626,3 +626,58 @@ fn research_at_30_repeats_exhausts_budget_after_3_grace_turns() {
     let requests = provider.requests.lock().unwrap();
     assert_eq!(requests.len(), 34);
 }
+
+#[test]
+fn folding_resets_read_loop_counters() {
+    let d = tempfile::tempdir().unwrap();
+    let payload = "alpha beta gamma delta\n".repeat(40);
+    std::fs::write(d.path().join("target.txt"), &payload).unwrap();
+    for i in 0..4 {
+        std::fs::write(d.path().join(format!("filler_{i}.txt")), "x".repeat(400)).unwrap();
+    }
+
+    let mut replies = Vec::new();
+    let mut call_id = 0usize;
+    for cycle in 0..8 {
+        call_id += 1;
+        replies.push(read_response(call_id, "target.txt"));
+        for i in 0..4 {
+            call_id += 1;
+            replies.push(read_response(
+                call_id,
+                &format!("filler_{}.txt", (i + cycle) % 4),
+            ));
+        }
+    }
+    replies.push(Response {
+        text: "done".into(),
+        finish_reason: Some("STOP".into()),
+        ..Default::default()
+    });
+
+    let provider = ScriptedProvider::new(replies);
+    let context = blyte_agent::context::Folded { budget_tokens: 700 };
+    let runner = Runner {
+        provider: &provider,
+        shell: &StubShell,
+        fs: &LocalFs,
+        context: &context,
+        root: d.path().to_path_buf(),
+        budget: Budget {
+            max_turns: 60,
+            max_gate_attempts: 1,
+            max_duration: None,
+        },
+        rollback: false,
+        on_event: None,
+        research: false,
+        claim_check: false,
+        base_check: blyte_agent::run::BaseCheck::None,
+    };
+
+    let mut state = State::new("goal", "");
+    let (outcome, report) = runner.run(&mut state);
+    assert_eq!(outcome, Outcome::Verified);
+    assert!(!report.read_loop);
+    assert!(!report.fold_thrash);
+}

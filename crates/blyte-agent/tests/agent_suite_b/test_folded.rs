@@ -177,7 +177,7 @@ fn recent_calls_keep_their_thought_signatures() {
 }
 
 #[test]
-fn resolve_fold_budget_clamps_default_to_half_context_window() {
+fn resolve_fold_budget_clamps_default_to_three_quarters_context_window() {
     use blyte_agent::context::{resolve_fold_budget, DEFAULT_FOLD_BUDGET};
 
     assert_eq!(
@@ -186,11 +186,11 @@ fn resolve_fold_budget_clamps_default_to_half_context_window() {
     );
     assert_eq!(
         resolve_fold_budget(None, DEFAULT_FOLD_BUDGET, Some(200_000)),
-        100_000
+        150_000
     );
     assert_eq!(
         resolve_fold_budget(None, DEFAULT_FOLD_BUDGET, Some(128_000)),
-        64_000
+        96_000
     );
     assert_eq!(
         resolve_fold_budget(None, DEFAULT_FOLD_BUDGET, None),
@@ -203,6 +203,62 @@ fn resolve_fold_budget_clamps_default_to_half_context_window() {
     assert_eq!(
         resolve_fold_budget(Some(12_000), DEFAULT_FOLD_BUDGET, Some(1_048_576)),
         12_000
+    );
+}
+
+#[test]
+fn digest_preserves_multiline_user_and_assistant_content() {
+    let multiline_user = "Follow these requirements:\n1. Keep API backwards compatible\n\n\n\n2. Update tests\n3. Verify clippy";
+    let multiline_assistant = "Plan:\n- Inspect parser\n- Fix edge case\n- Run tests";
+    let long_user = format!("Header\n{}", "u".repeat(1_800));
+    let long_assistant = format!("Summary\n{}", "a".repeat(600));
+    let parts_user = Message::UserParts(vec![
+        UserPart::Text("Line one\n\n\nLine two".into()),
+        UserPart::Image {
+            mime_type: "image/png".into(),
+            data: std::sync::Arc::from("PAYLOAD"),
+        },
+    ]);
+
+    let d = blyte_agent::context::digest(
+        &[
+            Message::User(multiline_user.into()),
+            Message::Assistant(multiline_assistant.into()),
+            parts_user,
+            Message::User(long_user),
+            Message::Assistant(long_assistant),
+        ],
+        2,
+        6,
+    );
+    let Message::User(text) = d else {
+        panic!("expected User digest message");
+    };
+    assert!(
+        text.contains("Follow these requirements:\n1. Keep API backwards compatible\n\n2. Update tests\n3. Verify clippy"),
+        "expected multi-line user text with collapsed blank lines, got:\n{text}"
+    );
+    assert!(
+        text.contains("you said: Plan:\n- Inspect parser\n- Fix edge case\n- Run tests"),
+        "expected multi-line assistant text, got:\n{text}"
+    );
+    assert!(
+        text.contains("Line one\n\nLine two [image image/png]"),
+        "expected multi-line UserParts text preserved, got:\n{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "Header\n{}...",
+            "u".repeat(1_500 - "Header\n".len())
+        )),
+        "expected user text capped at 1500 chars"
+    );
+    assert!(
+        text.contains(&format!(
+            "Summary\n{}...",
+            "a".repeat(400 - "Summary\n".len())
+        )),
+        "expected assistant text capped at 400 chars"
     );
 }
 

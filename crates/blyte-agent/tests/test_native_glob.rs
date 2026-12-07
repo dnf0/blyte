@@ -218,3 +218,44 @@ fn path_searches_under_a_read_root_and_rejects_paths_outside() {
     );
     set_read_roots(vec![]);
 }
+
+#[test]
+fn glob_reports_cap_and_total_when_truncated() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(r)
+        .status()
+        .unwrap();
+    let total = blyte_agent::tools::MAX_MATCHES + 25;
+    for i in 0..total {
+        std::fs::write(r.join(format!("f_{i:04}.txt")), "x").unwrap();
+    }
+
+    let local = execute(r, &NoShell, &LocalFs, "glob", &json!({"pattern": "*.txt"}));
+    assert!(!local.is_error, "{}", local.content);
+    let expected_notice = format!(
+        "[capped at {} of {total} matches;",
+        blyte_agent::tools::MAX_MATCHES
+    );
+    assert!(
+        local.content.contains(&expected_notice),
+        "expected glob cap notice, got tail: {}",
+        &local.content[local.content.len().saturating_sub(200)..]
+    );
+
+    let container = execute(
+        r,
+        &LocalShell,
+        &NotLocal,
+        "glob",
+        &json!({"pattern": "*.txt"}),
+    );
+    assert!(!container.is_error, "{}", container.content);
+    assert!(
+        container.content.contains(&expected_notice),
+        "expected container glob cap notice, got tail: {}",
+        &container.content[container.content.len().saturating_sub(200)..]
+    );
+}

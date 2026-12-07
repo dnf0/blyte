@@ -616,11 +616,11 @@ pub const READ_LINE_BUDGET: usize = 2_000;
 
 /// Most matches a single search returns. The count of what was cut is always reported, so a
 /// truncated search reads as truncated rather than as a complete answer with few hits.
-pub const MAX_MATCHES: usize = 200;
+pub const MAX_MATCHES: usize = 500;
 
 /// Target excerpt budget for `grep` matches inside long lines. Minified code puts megabytes on one
 /// line; centering around each match keeps hits readable without flooding output.
-pub const MAX_LINE_CHARS: usize = 500;
+pub const MAX_LINE_CHARS: usize = 1_500;
 
 /// Retained for public API compatibility with `bound_output_with`; tool output is bounded by
 /// `OUTPUT_LINE_BUDGET` / `READ_LINE_BUDGET` and `MAX_OUTPUT_CHARS` rather than per-line clipping.
@@ -630,6 +630,8 @@ pub const READ_LINE_CHARS: usize = 2_000;
 /// The final guarantee that one result cannot swamp the context.
 pub const MAX_OUTPUT_CHARS: usize = 60_000;
 
+const SMALL_OUTPUT_LINE_CEILING: usize = 2_000;
+
 /// `bound_output_lines` with an ignored per-line length argument, kept for API compatibility.
 pub fn bound_output_with(text: &str, line_budget: usize, _line_chars: usize) -> String {
     bound_output_lines(text, line_budget)
@@ -637,7 +639,17 @@ pub fn bound_output_with(text: &str, line_budget: usize, _line_chars: usize) -> 
 
 /// `bound_output` with a caller-chosen line budget (`read` uses `READ_LINE_BUDGET`).
 pub fn bound_output_lines(text: &str, line_budget: usize) -> String {
-    let distilled = distil(text, line_budget);
+    let char_count = text.chars().count();
+    let distilled = if char_count <= MAX_OUTPUT_CHARS {
+        let effective = line_budget.max(SMALL_OUTPUT_LINE_CEILING);
+        if text.lines().count() > effective {
+            distil(text, effective)
+        } else {
+            return text.to_string();
+        }
+    } else {
+        distil(text, line_budget)
+    };
     let total = distilled.chars().count();
     if total <= MAX_OUTPUT_CHARS {
         return distilled;
@@ -741,7 +753,7 @@ pub fn excerpt_around(text: &str, start: usize, end: usize, max: usize) -> Strin
 }
 
 /// Most matches `excerpt_matches` shows from one line.
-const MAX_EXCERPTS_PER_LINE: usize = 5;
+const MAX_EXCERPTS_PER_LINE: usize = 10;
 
 /// An excerpt of a long `text` showing every match in `found` (byte ranges, in order; at most
 /// `MAX_EXCERPTS_PER_LINE`) with some context each, within about `max` characters. One match is
@@ -1264,12 +1276,13 @@ fn bash_description() -> String {
          Commands run to completion (up to {}s). \
          A background job started with its output redirected keeps running after the command \
          returns, and nothing reports when it exits. \
-         Output over {} lines is elided in the middle. \
+         Output over {} characters or {} lines is elided in the middle. \
          To find files or search file contents use the `glob` and `grep` tools, not \
          `find`, `grep -r` or `rg` in the shell; they respect .gitignore, are capped \
          and cannot hang.",
         COMMAND_TIMEOUT.as_secs(),
-        OUTPUT_LINE_BUDGET
+        MAX_OUTPUT_CHARS,
+        SMALL_OUTPUT_LINE_CEILING
     )
 }
 
@@ -1341,10 +1354,12 @@ pub fn specs_for_tool_mode(mode: ToolMode) -> Result<Vec<ToolSpec>, String> {
         },
         ToolSpec {
             name: "glob".into(),
-            description: "Find files by glob pattern, e.g. `src/**/*.rs`. Respects .gitignore; \
-                          `.git` is skipped. Fast, and the right \
-                          first move when you do not know where something lives."
-                .into(),
+            description: format!(
+                "Find files by glob pattern, e.g. `src/**/*.rs`. Respects .gitignore; \
+                 `.git` is skipped. Fast, and the right \
+                 first move when you do not know where something lives. \
+                 Capped at {MAX_MATCHES} matches, and the total is always reported."
+            ),
             parameters: json!({"type":"object","properties":{
                 "pattern":{"type":"string","description":"glob, relative to path (or the workspace)"},
                 "path":{"type":"string","description":"directory to search under; defaults to the workspace; may be an absolute path under a read root"}},
@@ -1811,7 +1826,8 @@ fn execute_unbounded(
                 };
                 match shell.exec_host(&command, root, command_timeout) {
                     Ok(o) => {
-                        let body = distil(o.merged().trim_end(), OUTPUT_LINE_BUDGET);
+                        let merged = o.merged();
+                        let body = merged.trim_end();
                         ToolOutcome {
                             content: format!("{banner}\nexit {}\n{body}", o.exit_code),
                             is_error: o.exit_code != 0,
@@ -1822,7 +1838,8 @@ fn execute_unbounded(
             } else {
                 match shell.exec_user(&command, root, command_timeout) {
                     Ok(o) => {
-                        let body = distil(o.merged().trim_end(), OUTPUT_LINE_BUDGET);
+                        let merged = o.merged();
+                        let body = merged.trim_end();
                         ToolOutcome {
                             content: format!("exit {}\n{body}", o.exit_code),
                             is_error: o.exit_code != 0,
@@ -1853,7 +1870,12 @@ fn execute_unbounded(
             } else {
                 None
             };
-            let outcome = |hits: Vec<String>, skipped: usize| {
+            let outcome = |mut hits: Vec<String>, total_hits: Option<usize>, skipped: usize| {
+                let capped =
+                    total_hits.is_some_and(|t| t > MAX_MATCHES) || hits.len() > MAX_MATCHES;
+                if hits.len() > MAX_MATCHES {
+                    hits.truncate(MAX_MATCHES);
+                }
                 let text = if hits.is_empty() {
                     format!("no files match {pattern}")
                 } else {
@@ -1865,7 +1887,19 @@ fn execute_unbounded(
                             .map(|h| base.join(h).to_string_lossy().into_owned())
                             .collect()
                     };
-                    format!("{} file(s):\n{}", shown.len(), shown.join("\n"))
+                    if capped {
+                        let notice = match total_hits {
+                            Some(total) => format!(
+                                "[capped at {MAX_MATCHES} of {total} matches; narrow the pattern or pass `path` to see the rest]"
+                            ),
+                            None => format!(
+                                "[capped at {MAX_MATCHES} matches; narrow the pattern or pass `path` to see the rest]"
+                            ),
+                        };
+                        format!("{}\n\n{notice}", shown.join("\n"))
+                    } else {
+                        format!("{} file(s):\n{}", shown.len(), shown.join("\n"))
+                    }
                 };
                 ToolOutcome::ok(append_skipped_line(text, skipped))
             };
@@ -1876,7 +1910,7 @@ fn execute_unbounded(
                     MAX_MATCHES,
                     Arc::clone(protected),
                 ) {
-                    Ok(Some(res)) => return outcome(res.hits, res.skipped),
+                    Ok(Some(res)) => return outcome(res.hits, Some(res.total_hits), res.skipped),
                     Ok(None) => {}
                     Err(e) => return ToolOutcome::err(e),
                 }
@@ -1888,9 +1922,10 @@ fn execute_unbounded(
                 command_timeout,
             ) {
                 if o.exit_code == 0 && !o.stdout.starts_with("__BLYTE_NO_GIT__") {
-                    if let Some(hits) = crate::search::glob_filter(&o.stdout, &pattern, MAX_MATCHES)
+                    if let Some(res) =
+                        crate::search::glob_filter_with_total(&o.stdout, &pattern, MAX_MATCHES)
                     {
-                        return outcome(hits, 0);
+                        return outcome(res.hits, Some(res.total_hits), 0);
                     }
                 }
             }
@@ -1903,7 +1938,8 @@ fn execute_unbounded(
                  else \
                      shopt -s nullglob dotglob 2>/dev/null; \
                      printf '%s\\n' {pattern}; \
-                 fi | head -n {MAX_MATCHES}"
+                 fi | head -n {}",
+                MAX_MATCHES + 1
             );
             match shell.exec(&cmd, &dir, command_timeout) {
                 Ok(o) => {
@@ -1924,9 +1960,9 @@ fn execute_unbounded(
                                 Err(e) => return ToolOutcome::err(e),
                             }
                         }
-                        outcome(hits, skipped)
+                        outcome(hits, None, skipped)
                     } else {
-                        outcome(raw_hits, 0)
+                        outcome(raw_hits, None, 0)
                     }
                 }
                 Err(e) => ToolOutcome::err(format!("glob failed: {e}")),
@@ -1962,45 +1998,49 @@ fn execute_unbounded(
                 None
             };
             let glob_str = s("glob");
-            let (lines, skipped): (Vec<String>, usize) = if let Some(protected) = local_protected {
-                match crate::search::grep_lines_checked_with(
-                    root,
-                    &sub,
-                    &pattern,
-                    &glob_str,
-                    MAX_MATCHES + 1,
-                    protected,
-                ) {
-                    Ok(res) => (res.hits, res.skipped),
-                    Err(e) => return ToolOutcome::err(format!("grep failed: {e}")),
-                }
-            } else {
-                let cmd = format!(
-                    "if command -v rg >/dev/null 2>&1; then {}; else {}; fi",
-                    grep_command(true, &pattern, &sub, &glob_str),
-                    grep_command(false, &pattern, &sub, &glob_str)
-                );
-                match shell.exec(&cmd, root, command_timeout) {
-                    Ok(o) => (
-                        o.stdout
-                            .lines()
-                            .filter(|l| !l.trim().is_empty())
-                            .map(String::from)
-                            .collect(),
-                        0,
-                    ),
-                    Err(e) => return ToolOutcome::err(format!("grep failed: {e}")),
-                }
-            };
+            let (lines, total_hits, skipped): (Vec<String>, Option<usize>, usize) =
+                if let Some(protected) = local_protected {
+                    match crate::search::grep_lines_checked_with(
+                        root,
+                        &sub,
+                        &pattern,
+                        &glob_str,
+                        MAX_MATCHES,
+                        protected,
+                    ) {
+                        Ok(res) => (res.hits, Some(res.total_hits), res.skipped),
+                        Err(e) => return ToolOutcome::err(format!("grep failed: {e}")),
+                    }
+                } else {
+                    let cmd = format!(
+                        "if command -v rg >/dev/null 2>&1; then {}; else {}; fi",
+                        grep_command(true, &pattern, &sub, &glob_str),
+                        grep_command(false, &pattern, &sub, &glob_str)
+                    );
+                    match shell.exec(&cmd, root, command_timeout) {
+                        Ok(o) => (
+                            o.stdout
+                                .lines()
+                                .filter(|l| !l.trim().is_empty())
+                                .map(String::from)
+                                .collect(),
+                            None,
+                            0,
+                        ),
+                        Err(e) => return ToolOutcome::err(format!("grep failed: {e}")),
+                    }
+                };
             if lines.is_empty() {
                 return ToolOutcome::ok(append_skipped_line(
                     format!("no matches for {pattern}"),
                     skipped,
                 ));
             }
+            let capped = total_hits.is_some_and(|t| t > MAX_MATCHES) || lines.len() > MAX_MATCHES;
             let pattern_re = regex::Regex::new(&pattern).ok();
             let lines: Vec<String> = lines
                 .into_iter()
+                .take(MAX_MATCHES)
                 .map(|line| {
                     if line.chars().count() <= MAX_LINE_CHARS {
                         return line;
@@ -2018,13 +2058,17 @@ fn execute_unbounded(
                     }
                 })
                 .collect();
-            if lines.len() > MAX_MATCHES {
-                ToolOutcome::ok(append_skipped_line(
-                    format!(
-                        "{}\n\n[capped at {MAX_MATCHES} matches; narrow the pattern or pass `glob` \
-                         to see the rest]",
-                        lines[..MAX_MATCHES].join("\n")
+            if capped {
+                let notice = match total_hits {
+                    Some(total) => format!(
+                        "[capped at {MAX_MATCHES} of {total} matches; narrow the pattern or pass `glob` to see the rest]"
                     ),
+                    None => format!(
+                        "[capped at {MAX_MATCHES} matches; narrow the pattern or pass `glob` to see the rest]"
+                    ),
+                };
+                ToolOutcome::ok(append_skipped_line(
+                    format!("{}\n\n{notice}", lines.join("\n")),
                     skipped,
                 ))
             } else {

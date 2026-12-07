@@ -78,6 +78,24 @@ fn ordinary_output_is_untouched() {
 }
 
 #[test]
+fn five_hundred_line_output_under_char_cap_is_not_elided() {
+    let json_lines: String = (0..500)
+        .map(|i| format!(r#"  {{"item": {i}, "ok": true}},"#))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(json_lines.chars().count() < MAX_OUTPUT_CHARS);
+    assert_eq!(bound_output(&json_lines), json_lines);
+    assert_eq!(bound_output_with(&json_lines, 400, 500), json_lines);
+
+    let many_short_lines: String = (1..=2_500).map(|i| format!("line {i}\n")).collect();
+    assert!(many_short_lines.chars().count() < MAX_OUTPUT_CHARS);
+    let bounded = bound_output(&many_short_lines);
+    assert!(bounded.contains("lines elided by blyte"), "{bounded}");
+    assert!(bounded.contains("line 1\n"));
+    assert!(bounded.contains("line 2500"));
+}
+
+#[test]
 fn every_tool_result_is_bounded() {
     let d = tempfile::tempdir().unwrap();
     // One 2 MB line, as minified JavaScript produces.

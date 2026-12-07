@@ -74,7 +74,9 @@ impl Provider for ScriptedProvider {
     }
 }
 
-const HARNESS_NOTE: &str = "Your last reply hit the output token limit and was cut off, so none of it was used. Reply again more briefly: make one tool call at a time and keep edits small.";
+const TOOL_TRUNCATED_NOTE: &str = "Your last reply hit the output token limit before finishing its tool calls, so those calls were not run. Split large edits or replies into smaller steps.";
+const TEXT_TRUNCATED_NOTE: &str =
+    "Your last reply hit the output token limit. Continue from where you stopped.";
 
 #[test]
 fn max_tokens_reply_skips_tool_call_and_adds_harness_note() {
@@ -138,7 +140,7 @@ fn max_tokens_reply_skips_tool_call_and_adds_harness_note() {
         requests[1]
             .messages
             .iter()
-            .any(|m| matches!(m, Message::User(s) if s == HARNESS_NOTE)),
+            .any(|m| matches!(m, Message::User(s) if s == TOOL_TRUNCATED_NOTE)),
         "expected second request to contain harness note, got {:?}",
         requests[1].messages
     );
@@ -341,4 +343,162 @@ fn other_provider_truncation_reasons_and_normal_stops() {
         assert_eq!(outcome, Outcome::Verified, "normal: {normal}");
         assert_eq!(report.truncated_turns, 0, "normal: {normal}");
     }
+}
+
+#[test]
+fn text_only_truncated_reply_preserves_text_and_nudges_continue() {
+    let d = tempfile::tempdir().unwrap();
+    let provider = ScriptedProvider::new(vec![
+        Response {
+            text: "first half of detailed answer".into(),
+            finish_reason: Some("MAX_TOKENS".into()),
+            ..Default::default()
+        },
+        Response {
+            text: "second half of detailed answer".into(),
+            finish_reason: Some("STOP".into()),
+            ..Default::default()
+        },
+    ]);
+
+    let runner = Runner {
+        provider: &provider,
+        shell: &StubShell,
+        fs: &LocalFs,
+        context: &Conversational,
+        root: d.path().to_path_buf(),
+        budget: Budget {
+            max_turns: 5,
+            max_gate_attempts: 1,
+            max_duration: None,
+        },
+        rollback: false,
+        on_event: None,
+        research: false,
+        claim_check: false,
+        base_check: blyte_agent::run::BaseCheck::None,
+    };
+
+    let mut state = State::new("goal", "");
+    let (outcome, report) = runner.run(&mut state);
+
+    assert_eq!(outcome, Outcome::Verified);
+    assert_eq!(report.truncated_turns, 1);
+    assert_eq!(
+        report.final_message.as_deref(),
+        Some("second half of detailed answer")
+    );
+
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[1]
+            .messages
+            .iter()
+            .any(|m| matches!(m, Message::Assistant(s) if s == "first half of detailed answer")),
+        "expected partial assistant text to be preserved in history, got {:?}",
+        requests[1].messages
+    );
+    assert!(
+        requests[1]
+            .messages
+            .iter()
+            .any(|m| matches!(m, Message::User(s) if s == TEXT_TRUNCATED_NOTE)),
+        "expected continue nudge in history, got {:?}",
+        requests[1].messages
+    );
+}
+
+#[test]
+fn consecutive_truncations_stop_with_error_and_normal_turn_resets_counter() {
+    let d = tempfile::tempdir().unwrap();
+    let stuck_replies = (0..6)
+        .map(|i| Response {
+            text: format!("cut {i}"),
+            finish_reason: Some("MAX_TOKENS".into()),
+            ..Default::default()
+        })
+        .collect();
+    let stuck_provider = ScriptedProvider::new(stuck_replies);
+    let stuck_runner = Runner {
+        provider: &stuck_provider,
+        shell: &StubShell,
+        fs: &LocalFs,
+        context: &Conversational,
+        root: d.path().to_path_buf(),
+        budget: Budget {
+            max_turns: 10,
+            max_gate_attempts: 1,
+            max_duration: None,
+        },
+        rollback: false,
+        on_event: None,
+        research: false,
+        claim_check: false,
+        base_check: blyte_agent::run::BaseCheck::None,
+    };
+    let mut state = State::new("goal", "");
+    let (outcome, report) = stuck_runner.run(&mut state);
+    match outcome {
+        Outcome::Error(msg) => assert!(msg.contains("consecutive"), "{msg}"),
+        other => panic!("expected error after consecutive truncations, got {other:?}"),
+    }
+    assert_eq!(
+        report.truncated_turns,
+        blyte_agent::run::MAX_CONSECUTIVE_TRUNCATIONS
+    );
+
+    let mut mixed_replies = Vec::new();
+    for i in 0..3 {
+        mixed_replies.push(Response {
+            text: format!("part a {i}"),
+            finish_reason: Some("MAX_TOKENS".into()),
+            ..Default::default()
+        });
+    }
+    mixed_replies.push(Response {
+        text: "reading".into(),
+        tool_calls: vec![ToolCall {
+            id: "c1".into(),
+            name: "write".into(),
+            arguments: json!({"path": "ok.txt", "content": "hi"}),
+            signature: None,
+        }],
+        finish_reason: Some("STOP".into()),
+        ..Default::default()
+    });
+    for i in 0..3 {
+        mixed_replies.push(Response {
+            text: format!("part b {i}"),
+            finish_reason: Some("MAX_TOKENS".into()),
+            ..Default::default()
+        });
+    }
+    mixed_replies.push(Response {
+        text: "all done".into(),
+        finish_reason: Some("STOP".into()),
+        ..Default::default()
+    });
+    let mixed_provider = ScriptedProvider::new(mixed_replies);
+    let mixed_runner = Runner {
+        provider: &mixed_provider,
+        shell: &StubShell,
+        fs: &LocalFs,
+        context: &Conversational,
+        root: d.path().to_path_buf(),
+        budget: Budget {
+            max_turns: 12,
+            max_gate_attempts: 1,
+            max_duration: None,
+        },
+        rollback: false,
+        on_event: None,
+        research: false,
+        claim_check: false,
+        base_check: blyte_agent::run::BaseCheck::None,
+    };
+    let mut state2 = State::new("goal", "");
+    let (outcome2, report2) = mixed_runner.run(&mut state2);
+    assert_eq!(outcome2, Outcome::Verified);
+    assert_eq!(report2.truncated_turns, 6);
 }
