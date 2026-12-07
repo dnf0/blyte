@@ -998,18 +998,38 @@
       const url = force ? "/api/health/provider?force=1" : "/api/health/provider";
       const headers = {};
       headers[TOKEN_HEADER] = surfaceToken;
+      const reportCheckError = (errMsg) => {
+        if (!force) return;
+        if (providerHealthState && providerHealthState.status !== "healthy") {
+          providerHealthState = Object.assign({}, providerHealthState, {
+            reauth_error: errMsg
+          });
+        }
+        if (typeof showStatusToast === "function") {
+          showStatusToast(errMsg);
+        }
+      };
       try {
         const res = await fetch(url, { headers });
-        if (res.status === 403 || !res.ok) {
+        if (res.status === 403) {
+          clearSurfaceToken();
+          reportCheckError("Provider health check failed: missing or invalid surface token");
+          return providerHealthState;
+        }
+        if (!res.ok) {
+          const errMsg = await parseErrorPayload(res, url);
+          reportCheckError(errMsg);
           return providerHealthState;
         }
         let data;
         try {
           data = await res.json();
-        } catch (_err) {
+        } catch (err) {
+          reportCheckError(url + " returned invalid JSON: " + (err && err.message ? err.message : String(err)));
           return providerHealthState;
         }
         if (!isPlainObject(data) || typeof data.status !== "string") {
+          reportCheckError(url + " returned an unexpected response");
           return providerHealthState;
         }
         providerHealthState = {
@@ -1034,7 +1054,8 @@
           showStatusToast("Provider auth healthy (" + providerLabel + ")");
         }
         return providerHealthState;
-      } catch (_err) {
+      } catch (err) {
+        reportCheckError("Provider health check failed: " + (err && err.message ? err.message : String(err)));
         return providerHealthState;
       } finally {
         providerHealthInFlight = false;

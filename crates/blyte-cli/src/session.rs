@@ -1050,6 +1050,7 @@ pub struct ShellCommandRecord<'a> {
 pub struct StreamingDraft {
     pub turn_id: u64,
     pub text: String,
+    pub active_tool: Option<String>,
     pub seq: u64,
     pub active: bool,
 }
@@ -1139,6 +1140,7 @@ impl StreamHub {
             draft: StreamingDraft {
                 turn_id: 0,
                 text: String::new(),
+                active_tool: None,
                 seq: 0,
                 active: false,
             },
@@ -1151,8 +1153,8 @@ impl StreamHub {
     fn broadcast(&mut self, event: StreamEvent) {
         self.subscribers
             .retain(|(_, tx)| match tx.try_send(event.clone()) {
-                Ok(()) | Err(TrySendError::Full(_)) => true,
-                Err(TrySendError::Disconnected(_)) => false,
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
             });
     }
 }
@@ -2579,6 +2581,7 @@ impl Shared {
         hub.draft = StreamingDraft {
             turn_id,
             text: String::new(),
+            active_tool: None,
             seq: 0,
             active: true,
         };
@@ -2592,6 +2595,7 @@ impl Shared {
             return Ok(());
         }
         hub.draft.text = text.clone();
+        hub.draft.active_tool = None;
         hub.draft.seq += 1;
         hub.broadcast(StreamEvent::TextDelta {
             turn_id,
@@ -2605,6 +2609,7 @@ impl Shared {
         let mut hub = self.lock_stream_hub()?;
         if hub.draft.active && hub.draft.turn_id == turn_id {
             hub.draft.text.clear();
+            hub.draft.active_tool = None;
         }
         Ok(())
     }
@@ -2614,6 +2619,7 @@ impl Shared {
         if !hub.draft.active || hub.draft.turn_id != turn_id {
             return Ok(());
         }
+        hub.draft.active_tool = Some(tool.clone());
         hub.broadcast(StreamEvent::ToolStart { turn_id, tool });
         Ok(())
     }
@@ -2625,6 +2631,7 @@ impl Shared {
         }
         hub.draft.active = false;
         hub.draft.text.clear();
+        hub.draft.active_tool = None;
         hub.broadcast(StreamEvent::TurnEnd { turn_id });
         Ok(())
     }
@@ -2637,6 +2644,7 @@ impl Shared {
         let turn_id = hub.draft.turn_id;
         hub.draft.active = false;
         hub.draft.text.clear();
+        hub.draft.active_tool = None;
         hub.broadcast(StreamEvent::TurnEnd { turn_id });
         Ok(())
     }
@@ -2687,6 +2695,7 @@ impl Shared {
             let turn_id = hub.draft.turn_id;
             hub.draft.active = false;
             hub.draft.text.clear();
+            hub.draft.active_tool = None;
             hub.broadcast(StreamEvent::TurnEnd { turn_id });
         }
         if let Some(shell) = hub.shell.take() {
@@ -2793,6 +2802,9 @@ fn finish_stream_redactor(
     let mut sr = lock_stream_redactor(redactor)?;
     Ok(sr.finish())
 }
+
+/// Error message returned when a message submission is rejected during a surface reload.
+pub const RELOAD_IN_PROGRESS_ERR: &str = "cannot send a message while reload is in progress";
 
 impl Session {
     pub fn discovered_models_cached<F>(&self, discover: F) -> Result<CachedModelsDiscovery, String>
@@ -3082,6 +3094,9 @@ impl Session {
         let metas = file_attachments.iter().map(|a| a.meta.clone()).collect();
         let (seq, denied, sync_needed) = {
             let mut state = self.guard.shared.lock_state();
+            if state.reloading {
+                return Err(RELOAD_IN_PROGRESS_ERR.to_string());
+            }
             let queued = state.busy || !state.queue.is_empty();
             let seq = state.push_entry(EntryBody::UserMessage {
                 text: text.to_string(),
@@ -3133,6 +3148,9 @@ impl Session {
         }
         let full_prompt = peer_prompt(from_name, from_repository, text);
         let mut state = self.guard.shared.lock_state();
+        if state.reloading {
+            return Err(RELOAD_IN_PROGRESS_ERR.to_string());
+        }
         let held = state.effective_peer_count() >= MAX_PEER_TURNS;
         let queued = state.busy || !state.queue.is_empty();
         state.push_entry(EntryBody::PeerMessage {
@@ -4075,8 +4093,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
             cost_usd: Some(0.0),
             first_output: None,
         });
-        let (outcome, redactor_finish_result, stream_end_result) = match shared.stream_start_turn()
-        {
+        let (started_turn_id, outcome, redactor_finish_result) = match shared.stream_start_turn() {
             Ok(turn_id) => {
                 let fallback_redactor = blyte_agent::redact::Redactor::from_pairs(Vec::new());
                 let stream_redactor = Mutex::new(blyte_agent::redact::StreamingRedactor::new(
@@ -4179,10 +4196,9 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                     Ok(None) => Ok(()),
                     Err(err) => Err(err),
                 };
-                let stream_end_result = shared.stream_end_turn(turn_id);
-                (outcome, redactor_finish_result, stream_end_result)
+                (Some(turn_id), outcome, redactor_finish_result)
             }
-            Err(err) => (Ok(Err(err)), Ok(()), Ok(())),
+            Err(err) => (None, Ok(Err(err)), Ok(())),
         };
 
         let totals_result =
@@ -4223,9 +4239,6 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
             if let Err(message) = redactor_finish_result {
                 state.push_entry(EntryBody::Error { message });
             }
-            if let Err(message) = stream_end_result {
-                state.push_entry(EntryBody::Error { message });
-            }
             let (turns, cost_usd, first_output) = match totals_result {
                 Ok(values) => values,
                 Err(message) => {
@@ -4246,6 +4259,15 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
             state.busy = !state.pending_shells.is_empty();
         }
         shared.log_cv.notify_all();
+        if let Some(turn_id) = started_turn_id {
+            if let Err(message) = shared.stream_end_turn(turn_id) {
+                {
+                    let mut state = shared.lock_state();
+                    state.push_entry(EntryBody::Error { message });
+                }
+                shared.log_cv.notify_all();
+            }
+        }
     }
 }
 
@@ -5407,5 +5429,193 @@ mod tests {
             eof_err.contains("live shell chunk queue") && eof_err.contains("poisoned"),
             "unexpected eof queue error: {eof_err}"
         );
+    }
+
+    #[test]
+    fn stream_hub_disconnects_full_subscriber_instead_of_dropping_frames() {
+        let mut hub = StreamHub::new();
+        let (tx, rx) = mpsc::sync_channel(STREAM_SUBSCRIBER_CAPACITY);
+        hub.subscribers.push((1, tx));
+
+        for i in 0..(STREAM_SUBSCRIBER_CAPACITY + 2) {
+            hub.broadcast(StreamEvent::TextDelta {
+                turn_id: 1,
+                delta: format!("{i}"),
+                text: format!("{i}"),
+            });
+        }
+
+        assert!(
+            hub.subscribers.is_empty(),
+            "full subscriber must be disconnected and removed from hub"
+        );
+        let mut drained = 0usize;
+        while rx.try_recv().is_ok() {
+            drained += 1;
+        }
+        assert_eq!(drained, STREAM_SUBSCRIBER_CAPACITY);
+        assert!(
+            matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)),
+            "dropped full subscriber receiver must observe Disconnected"
+        );
+    }
+
+    #[test]
+    fn worker_loop_defers_turn_end_until_after_idle_error_and_busy_false() {
+        struct StreamOutcomeRunner {
+            fail_next: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl PromptRunner for StreamOutcomeRunner {
+            fn run(
+                &mut self,
+                _prompt: &str,
+                _model: &str,
+                _emit: &(dyn Fn(EntryBody) + Sync),
+            ) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn run_with_stream(
+                &mut self,
+                prompt: &str,
+                _model: &str,
+                emit: &(dyn Fn(EntryBody) + Sync),
+                _on_first_output: &(dyn Fn(Instant) + Sync),
+                on_text_delta: &(dyn Fn(&str, &str) + Sync),
+            ) -> Result<(), String> {
+                on_text_delta("hello", "hello");
+                if self.fail_next.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(format!("boom: {prompt}"));
+                }
+                emit(EntryBody::Turn {
+                    n: 1,
+                    text: "hello".to_string(),
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cost_usd: None,
+                    cached_tokens: None,
+                    thinking_tokens: None,
+                    first_event_ms: None,
+                    first_output_ms: None,
+                    total_ms: None,
+                    retries: None,
+                    retry_wait_ms: None,
+                });
+                Ok(())
+            }
+        }
+
+        let fail_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let session = Session::start(
+            Box::new(StreamOutcomeRunner {
+                fail_next: Arc::clone(&fail_next),
+            }),
+            "test-model".to_string(),
+        );
+        let (_, sub) = session.subscribe_stream_snapshot().unwrap();
+
+        session.submit("first", Vec::new()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline, "timed out waiting for TurnEnd");
+            if matches!(
+                sub.recv_timeout(Duration::from_millis(50)),
+                Ok(StreamEvent::TurnEnd { .. })
+            ) {
+                break;
+            }
+        }
+        assert!(
+            !session.info().busy,
+            "session.busy must already be false when TurnEnd is broadcast"
+        );
+        let entries_ok = session.entries_after(0, Duration::ZERO);
+        assert!(
+            matches!(
+                entries_ok.last().map(|e| &e.body),
+                Some(EntryBody::Idle { .. })
+            ),
+            "Idle entry must already be present when TurnEnd arrives: {entries_ok:?}"
+        );
+
+        let last_seq = entries_ok.last().unwrap().seq;
+        fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
+        session.submit("second", Vec::new()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for error TurnEnd"
+            );
+            if matches!(
+                sub.recv_timeout(Duration::from_millis(50)),
+                Ok(StreamEvent::TurnEnd { .. })
+            ) {
+                break;
+            }
+        }
+        assert!(!session.info().busy);
+        let entries_err = session.entries_after(last_seq, Duration::ZERO);
+        assert!(
+            entries_err
+                .iter()
+                .any(|e| matches!(&e.body, EntryBody::Error { message } if message.contains("boom: second"))),
+            "Error entry must already be present when TurnEnd arrives: {entries_err:?}"
+        );
+        assert!(
+            matches!(
+                entries_err.last().map(|e| &e.body),
+                Some(EntryBody::Idle { .. })
+            ),
+            "Idle entry must already be present after Error when TurnEnd arrives: {entries_err:?}"
+        );
+    }
+
+    #[test]
+    fn streaming_draft_tracks_active_tool_across_tool_delta_reset_and_end() {
+        let shared = Shared::new("test-model".to_string(), None);
+        let turn_id = shared.stream_start_turn().unwrap();
+        assert_eq!(shared.lock_stream_hub().unwrap().draft.active_tool, None);
+
+        shared
+            .stream_tool_start(turn_id, "bash".to_string())
+            .unwrap();
+        assert_eq!(
+            shared
+                .lock_stream_hub()
+                .unwrap()
+                .draft
+                .active_tool
+                .as_deref(),
+            Some("bash")
+        );
+
+        shared
+            .stream_text_delta(turn_id, "hi".to_string(), "hi".to_string())
+            .unwrap();
+        assert_eq!(shared.lock_stream_hub().unwrap().draft.active_tool, None);
+
+        shared
+            .stream_tool_start(turn_id, "read".to_string())
+            .unwrap();
+        assert_eq!(
+            shared
+                .lock_stream_hub()
+                .unwrap()
+                .draft
+                .active_tool
+                .as_deref(),
+            Some("read")
+        );
+
+        shared.stream_reset_draft_text(turn_id).unwrap();
+        assert_eq!(shared.lock_stream_hub().unwrap().draft.active_tool, None);
+
+        shared
+            .stream_tool_start(turn_id, "grep".to_string())
+            .unwrap();
+        shared.stream_end_turn(turn_id).unwrap();
+        assert_eq!(shared.lock_stream_hub().unwrap().draft.active_tool, None);
     }
 }

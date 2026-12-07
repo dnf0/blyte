@@ -1338,6 +1338,7 @@ fn session_response(surface: &Surface) -> Response {
             serde_json::json!({
                 "turn_id": draft.turn_id,
                 "text": draft.text,
+                "active_tool": draft.active_tool,
             })
         }),
         Err(err) => return json_error(500, err),
@@ -1449,6 +1450,19 @@ fn format_snapshot_frames(snapshot: &StreamSnapshot) -> Result<String, String> {
                     "turn_id": draft.turn_id,
                     "delta": draft.text,
                     "text": draft.text,
+                }),
+            )?);
+        }
+        if let Some(tool) = draft
+            .active_tool
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+        {
+            out.push_str(&format_sse_frame(
+                "tool_start",
+                &serde_json::json!({
+                    "turn_id": draft.turn_id,
+                    "tool": tool,
                 }),
             )?);
         }
@@ -1629,7 +1643,11 @@ struct PostMessageOptions {
     interrupt: bool,
 }
 
-fn handle_post_message(surface: &Surface, req: &Request) -> Response {
+fn handle_post_message(
+    surface: &Surface,
+    req: &Request,
+    reload_trigger: Option<&ReloadTrigger>,
+) -> Response {
     let obj = match parse_json_object(&req.body) {
         Ok(o) => o,
         Err(resp) => return resp,
@@ -1735,6 +1753,12 @@ fn handle_post_message(surface: &Surface, req: &Request) -> Response {
         }
     }
 
+    if reload_trigger.is_some_and(|t| t.requested.load(Ordering::SeqCst))
+        || surface.session.is_reloading()
+    {
+        return json_error(409, crate::session::RELOAD_IN_PROGRESS_ERR);
+    }
+
     match surface.session.submit_with_attachments_and_interrupt(
         &text,
         report_attachments,
@@ -1743,6 +1767,7 @@ fn handle_post_message(surface: &Surface, req: &Request) -> Response {
         interrupt,
     ) {
         Ok(seq) => Response::json(200, &serde_json::json!({ "seq": seq })),
+        Err(e) if e == crate::session::RELOAD_IN_PROGRESS_ERR => json_error(409, e),
         Err(e) => json_error(400, e),
     }
 }
@@ -1790,7 +1815,11 @@ fn handle_get_attachment(surface: &Surface, id: &str) -> Response {
     }
 }
 
-fn handle_post_peer_message(surface: &Surface, req: &Request) -> Response {
+fn handle_post_peer_message(
+    surface: &Surface,
+    req: &Request,
+    reload_trigger: Option<&ReloadTrigger>,
+) -> Response {
     let obj = match parse_json_object(&req.body) {
         Ok(o) => o,
         Err(resp) => return resp,
@@ -1841,6 +1870,12 @@ fn handle_post_peer_message(surface: &Surface, req: &Request) -> Response {
         );
     }
 
+    if reload_trigger.is_some_and(|t| t.requested.load(Ordering::SeqCst))
+        || surface.session.is_reloading()
+    {
+        return json_error(409, crate::session::RELOAD_IN_PROGRESS_ERR);
+    }
+
     match surface
         .session
         .submit_peer(&from_name, &from_repository, &text)
@@ -1849,6 +1884,7 @@ fn handle_post_peer_message(surface: &Surface, req: &Request) -> Response {
             Response::json(200, &serde_json::json!({ "status": "delivered" }))
         }
         Ok(PeerDelivery::Held) => Response::json(200, &serde_json::json!({ "status": "held" })),
+        Err(e) if e == crate::session::RELOAD_IN_PROGRESS_ERR => json_error(409, e),
         Err(e) => json_error(400, e),
     }
 }
@@ -4237,7 +4273,7 @@ fn route_inner(
         if !has_valid_message_credential(surface, req) {
             return json_error(403, "missing or invalid message credential");
         }
-        return handle_post_peer_message(surface, req);
+        return handle_post_peer_message(surface, req, reload_trigger);
     }
 
     let is_health_get = req.path == "/api/health" && req.method == "GET";
@@ -4391,7 +4427,7 @@ fn route_inner(
             if req.method != "POST" {
                 return method_not_allowed(req);
             }
-            handle_post_message(surface, req)
+            handle_post_message(surface, req, reload_trigger)
         }
         "/api/session/attachments" => {
             if req.method != "POST" {

@@ -8251,3 +8251,213 @@ fn session_cancel_endpoint_auth_idle_turn_and_shell() {
     assert_eq!(health_resp.status, 200);
     assert_eq!(calls.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn post_messages_and_peer_messages_return_409_during_reload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let (surface, calls) = make_surface(root, Vec::new());
+
+    surface.session.try_begin_reload().unwrap();
+
+    let msg_resp = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/session/messages",
+            &serde_json::json!({ "text": "hello during reload" }),
+        ),
+        1_700_000_200,
+    );
+    assert_eq!(msg_resp.status, 409);
+    assert!(parse_json(&msg_resp)["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("reload"));
+
+    let peer_req = Request {
+        method: "POST".to_string(),
+        path: "/api/peer/messages".to_string(),
+        query: Vec::new(),
+        headers: vec![
+            (
+                MESSAGE_HEADER.to_ascii_lowercase(),
+                surface.message_credential.clone(),
+            ),
+            ("content-type".to_string(), "application/json".to_string()),
+        ],
+        body: serde_json::to_vec(&serde_json::json!({
+            "from_name": "other-surface",
+            "from_repository": "other-repo",
+            "text": "peer hello during reload"
+        }))
+        .unwrap(),
+    };
+    let peer_resp = route(&surface, &peer_req, 1_700_000_201);
+    assert_eq!(peer_resp.status, 409);
+    assert!(parse_json(&peer_resp)["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("reload"));
+
+    assert_eq!(surface.session.info().queued, 0);
+    assert_eq!(calls.lock().unwrap().len(), 0);
+}
+
+#[test]
+fn session_stream_snapshot_and_session_endpoint_include_active_tool() {
+    struct ToolSnapshotRunner {
+        tool_started_tx: std::sync::mpsc::Sender<()>,
+        after_tool_rx: std::sync::mpsc::Receiver<()>,
+        after_delta_tx: std::sync::mpsc::Sender<()>,
+        finish_rx: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl PromptRunner for ToolSnapshotRunner {
+        fn run(
+            &mut self,
+            _prompt: &str,
+            _model: &str,
+            _emit: &(dyn Fn(EntryBody) + Sync),
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn run_with_stream(
+            &mut self,
+            _prompt: &str,
+            _model: &str,
+            emit: &(dyn Fn(EntryBody) + Sync),
+            _on_first_output: &(dyn Fn(Instant) + Sync),
+            on_text_delta: &(dyn Fn(&str, &str) + Sync),
+        ) -> Result<(), String> {
+            on_text_delta("Checking ", "Checking ");
+            emit(EntryBody::ToolStarted {
+                name: "bash".to_string(),
+                input: "cargo test".to_string(),
+            });
+            let _ = self.tool_started_tx.send(());
+            let _ = self.after_tool_rx.recv_timeout(WAIT);
+            on_text_delta("done.", "Checking done.");
+            let _ = self.after_delta_tx.send(());
+            let _ = self.finish_rx.recv_timeout(WAIT);
+            emit(EntryBody::Turn {
+                n: 1,
+                text: "Checking done.".to_string(),
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: None,
+                cached_tokens: None,
+                thinking_tokens: None,
+                first_event_ms: None,
+                first_output_ms: None,
+                total_ms: None,
+                retries: None,
+                retry_wait_ms: None,
+            });
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let (tool_tx, tool_rx) = std::sync::mpsc::channel();
+    let (after_tool_tx, after_tool_rx) = std::sync::mpsc::channel();
+    let (after_delta_tx, after_delta_rx) = std::sync::mpsc::channel();
+    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+
+    let session = Session::start(
+        Box::new(ToolSnapshotRunner {
+            tool_started_tx: tool_tx,
+            after_tool_rx,
+            after_delta_tx,
+            finish_rx,
+        }),
+        "gemini-4-neon".to_string(),
+    );
+    let surface = Surface {
+        surface_id: "s00000000000000dd".to_string(),
+        surface_name: "repo".to_string(),
+        root: root.clone(),
+        repo: "repo".to_string(),
+        session,
+        session_id: "sess-test-tool-snap".to_string(),
+        started_at: 1_700_000_000,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
+        days: 14,
+        token: generate_token().unwrap(),
+        message_credential: generate_token().unwrap(),
+        open_codes: blyte_cli::serve::OpenCodes::new(),
+        requests: Arc::new(blyte_cli::requests::RequestsState::new()),
+        publisher: Arc::new(blyte_cli::requests::RealPublisher),
+        mcp: Arc::new(blyte_cli::mcp::McpManager::empty_in(&root)),
+        reconcile_lock: Mutex::new(()),
+        reconcile_requested: AtomicBool::new(false),
+    };
+    surface.set_custom_auth_checks_user_path(None);
+
+    let msg_resp = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/session/messages",
+            &serde_json::json!({ "text": "run check" }),
+        ),
+        1_700_000_300,
+    );
+    assert_eq!(msg_resp.status, 200);
+    tool_rx.recv_timeout(WAIT).unwrap();
+
+    let sess_resp = route(
+        &surface,
+        &get(&surface, "/api/session", vec![]),
+        1_700_000_301,
+    );
+    assert_eq!(sess_resp.status, 200);
+    let sess_json = parse_json(&sess_resp);
+    assert_eq!(sess_json["streaming_draft"]["text"], "Checking ");
+    assert_eq!(sess_json["streaming_draft"]["active_tool"], "bash");
+
+    let stream_resp = route(
+        &surface,
+        &get(&surface, "/api/session/stream", vec![]),
+        1_700_000_302,
+    );
+    assert_eq!(stream_resp.status, 200);
+    let sse_body = String::from_utf8(stream_resp.body).unwrap();
+    assert!(sse_body.contains("event: turn_start\n"), "{sse_body}");
+    assert!(sse_body.contains("event: text_delta\n"), "{sse_body}");
+    assert!(
+        sse_body.contains("event: tool_start\n") && sse_body.contains("\"tool\":\"bash\""),
+        "SSE snapshot must include active tool_start frame: {sse_body}"
+    );
+
+    let _ = after_tool_tx.send(());
+    after_delta_rx.recv_timeout(WAIT).unwrap();
+
+    let sess_after_delta = route(
+        &surface,
+        &get(&surface, "/api/session", vec![]),
+        1_700_000_303,
+    );
+    assert_eq!(sess_after_delta.status, 200);
+    let sess_after_json = parse_json(&sess_after_delta);
+    assert_eq!(sess_after_json["streaming_draft"]["text"], "Checking done.");
+    assert!(sess_after_json["streaming_draft"]["active_tool"].is_null());
+
+    let stream_after_delta = route(
+        &surface,
+        &get(&surface, "/api/session/stream", vec![]),
+        1_700_000_304,
+    );
+    let sse_after = String::from_utf8(stream_after_delta.body).unwrap();
+    assert!(
+        !sse_after.contains("event: tool_start\n"),
+        "tool_start must be cleared after text_delta: {sse_after}"
+    );
+
+    let _ = finish_tx.send(());
+}

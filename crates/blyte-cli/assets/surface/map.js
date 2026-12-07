@@ -521,14 +521,54 @@
       };
     }
 
+    function invalidateMapState() {
+      mapLoadSeq += 1;
+      mapState = null;
+      lastSystemSig = "";
+      lastDataSig = "";
+      lastMetaSig = "";
+    }
+
+    function refreshMap() {
+      invalidateMapState();
+      ensureMapLoaded();
+    }
+
+    function renderMapErrorHtml(message) {
+      return (
+        '<div class="map-error">' +
+          '<span class="map-error-text">' + escapeHtml(message) + '</span>' +
+          '<button type="button" class="btn btn-ghost map-retry-btn" data-map-retry="1">Retry</button>' +
+        '</div>'
+      );
+    }
+
     function ensureMapLoaded() {
       if (mapState !== null) return;
+      const reqSeq = ++mapLoadSeq;
       mapState = { status: "loading" };
       renderAll(true);
       (async () => {
-        const response = await fetchWithRetry("/api/map");
+        let response;
+        try {
+          response = await fetchWithRetry("/api/map");
+        } catch (err) {
+          if (reqSeq !== mapLoadSeq) return;
+          if (pollingStopped) {
+            mapState = null;
+            return;
+          }
+          mapState = {
+            status: "error",
+            error: "/api/map failed: " + (err && err.message ? err.message : String(err))
+          };
+          renderAll(true);
+          return;
+        }
+        if (reqSeq !== mapLoadSeq) return;
         if (!response.ok) {
           const errMsg = await parseErrorPayload(response, "/api/map");
+          if (reqSeq !== mapLoadSeq) return;
           mapState = { status: "error", error: errMsg };
           renderAll(true);
           return;
@@ -537,6 +577,7 @@
         try {
           data = await response.json();
         } catch (err) {
+          if (reqSeq !== mapLoadSeq) return;
           mapState = {
             status: "error",
             error: "/api/map returned invalid JSON: " + (err && err.message ? err.message : String(err))
@@ -544,6 +585,7 @@
           renderAll(true);
           return;
         }
+        if (reqSeq !== mapLoadSeq) return;
         if (!isPlainObject(data) || !Array.isArray(data.groups) || !Array.isArray(data.units) ||
             !Array.isArray(data.edges) || !Array.isArray(data.structures) ||
             !Array.isArray(data.unparsed) || !Array.isArray(data.unresolved)) {
@@ -591,6 +633,15 @@
         document.getElementById("map").hidden = mapTab !== "runs";
         document.getElementById("map-system").hidden = mapTab !== "system";
         document.getElementById("map-data").hidden = mapTab !== "data";
+      }
+
+      const refreshBtn = document.getElementById("map-refresh");
+      if (refreshBtn) {
+        const showRefresh = !overlayOpen && (mapTab === "system" || mapTab === "data");
+        refreshBtn.hidden = !showRefresh;
+        const isLoading = Boolean(mapState && mapState.status === "loading");
+        refreshBtn.disabled = isLoading;
+        refreshBtn.textContent = isLoading ? "Refreshing\u2026" : "Refresh";
       }
 
       const wideBtn = document.getElementById("map-wide");
@@ -1137,7 +1188,7 @@
       if (entry.status === "error") {
         renderMapMeta(null, null, force);
         renderMapDetail(null);
-        sysEl.innerHTML = '<div class="map-error">' + escapeHtml(entry.error) + '</div>';
+        sysEl.innerHTML = renderMapErrorHtml(entry.error);
         lastSystemSig = "error:" + entry.error;
         return;
       }
@@ -1289,7 +1340,7 @@
         headEl.hidden = true;
         renderMapMeta(null, null, force);
         renderMapDetail(null);
-        bodyEl.innerHTML = '<div class="map-error">' + escapeHtml(entry.error) + '</div>';
+        bodyEl.innerHTML = renderMapErrorHtml(entry.error);
         lastDataSig = "error:" + entry.error;
         return;
       }
