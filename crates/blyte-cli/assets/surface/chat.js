@@ -890,6 +890,7 @@
           await refreshSessionState();
         }
         renderContextRing();
+        mergePersistedShellHistoryIntoComposer();
       } catch (err) {
         contextResetError = "Failed to reset context: " + (err && err.message ? err.message : String(err));
       } finally {
@@ -2815,6 +2816,9 @@
 
     function applyLogEntries(entries, options) {
       const isReplay = Boolean(options && options.isReplay);
+      if (isReplay) {
+        mergePersistedShellHistoryIntoComposer();
+      }
       const wasBusyBeforeReplay = isReplay && sessionBusy;
       const threadEl = document.getElementById("conversation-thread");
       const activityEl = document.getElementById("activity");
@@ -3003,6 +3007,7 @@
           }
           renderContextRing();
           renderContextPopover();
+          mergePersistedShellHistoryIntoComposer();
         }
         if (isPlainObject(entry) && entry.kind === "shell_command") {
           if (!isReplay && state.streamingShell) {
@@ -3080,7 +3085,7 @@
           if (!(hasValidSeq && composerHistorySeqs.has(entry.seq))) {
             const cmd = entry.command.trim();
             if (cmd.length > 0) {
-              pushComposerHistory("! " + cmd);
+              pushComposerHistory((entry.quiet ? "!! " : "! ") + cmd);
             }
             if (hasValidSeq) composerHistorySeqs.add(entry.seq);
           }
@@ -3383,6 +3388,7 @@
     }
 
     function bindChatSearchEvents() {
+      mergePersistedShellHistoryIntoComposer();
       if (typeof document === "undefined") return;
       const input = document.getElementById("chat-search-input");
       if (input && typeof input.addEventListener === "function") {
@@ -3883,6 +3889,21 @@
     function pushComposerHistory(text) {
       if (typeof text !== "string") return;
       if (text.trim().length === 0) return;
+      if (composerHistorySeedLength > composerHistory.length) {
+        composerHistorySeedLength = composerHistory.length;
+      }
+      if (composerHistorySeedLength > 0) {
+        const seedIdx = composerHistory.indexOf(text);
+        if (seedIdx !== -1 && seedIdx < composerHistorySeedLength) {
+          composerHistory.splice(seedIdx, 1);
+          composerHistorySeedLength -= 1;
+          if (composerHistoryIndex > seedIdx) {
+            composerHistoryIndex -= 1;
+          } else if (composerHistoryIndex === seedIdx) {
+            composerHistoryIndex = -1;
+          }
+        }
+      }
       if (composerHistory.length > 0 && composerHistory[composerHistory.length - 1] === text) {
         return;
       }
@@ -3935,6 +3956,9 @@
       if (start !== end) return;
 
       if (e.key === "ArrowUp") {
+        if (composerHistory.length === 0) {
+          mergePersistedShellHistoryIntoComposer();
+        }
         if (composerHistory.length === 0) return;
         if (value.slice(0, start).indexOf("\n") !== -1) return;
         e.preventDefault();
@@ -4430,6 +4454,7 @@
             removePendingShellCard();
             insertQueuedShellCard(command, quiet);
             pushComposerHistory(historyText);
+            recordShellHistoryCommand(historyText);
             resetComposerHistoryNavigation(true);
             setComposerError("");
             return;
@@ -4440,6 +4465,7 @@
           }
           composerHistorySeqs.add(data.seq);
           pushComposerHistory(historyText);
+          recordShellHistoryCommand(historyText);
           resetComposerHistoryNavigation(true);
           setComposerError("");
         } finally {

@@ -18237,3 +18237,600 @@ global.fetch = async (url) => {
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn shell_history_persists_deduplicates_caps_at_50_and_survives_reinit() {
+    let harness = r##"
+const assert = require("node:assert");
+
+(async () => {
+  const storage = new Map();
+  let throwStorage = false;
+  global.localStorage = {
+    getItem(k) {
+      if (throwStorage) throw new Error("storage blocked");
+      return storage.has(k) ? storage.get(k) : null;
+    },
+    setItem(k, v) {
+      if (throwStorage) throw new Error("storage blocked");
+      storage.set(k, String(v));
+    },
+    removeItem(k) {
+      if (throwStorage) throw new Error("storage blocked");
+      storage.delete(k);
+    },
+  };
+
+  function makeNode(id, tag) {
+    const classes = new Set();
+    const listeners = new Map();
+    const children = [];
+    const node = {
+      id,
+      tagName: tag || "DIV",
+      value: "",
+      textContent: "",
+      innerHTML: "",
+      hidden: id === "composer-shell-indicator" || id === "composer-error",
+      disabled: false,
+      scrollHeight: 60,
+      scrollTop: 0,
+      clientHeight: 600,
+      selectionStart: 0,
+      selectionEnd: 0,
+      focusCount: 0,
+      style: { height: "", overflowY: "" },
+      children,
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, force) {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+      },
+      setSelectionRange(start, end) {
+        this.selectionStart = start;
+        this.selectionEnd = end;
+      },
+      appendChild(child) { children.push(child); return child; },
+      insertBefore(child, ref) {
+        const idx = children.indexOf(ref);
+        if (idx === -1) children.push(child); else children.splice(idx, 0, child);
+        return child;
+      },
+      setAttribute() {},
+      getAttribute() { return null; },
+      hasAttribute() { return false; },
+      removeAttribute() {},
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      async trigger(type, evt) {
+        let prevented = false;
+        const event = Object.assign({
+          preventDefault() { prevented = true; },
+          stopPropagation() {},
+          target: this,
+        }, evt || {});
+        for (const fn of listeners.get(type) || []) {
+          await fn(event);
+        }
+        await new Promise(r => setTimeout(r, 0));
+        return { prevented };
+      },
+      focus() { this.focusCount += 1; },
+      querySelector(sel) {
+        if (sel === ".composer-shell-badge") return this._badgeEl || null;
+        if (sel === ".composer-shell-note") return this._noteEl || null;
+        return null;
+      },
+      querySelectorAll() { return []; },
+    };
+    return node;
+  }
+
+  const elements = Object.create(null);
+  function getEl(id) {
+    if (!elements[id]) {
+      const tag = id === "conversation-input"
+        ? "TEXTAREA"
+        : id === "conversation-form"
+          ? "FORM"
+          : id === "conversation-send"
+            ? "BUTTON"
+            : "DIV";
+      elements[id] = makeNode(id, tag);
+    }
+    return elements[id];
+  }
+
+  const badgeEl = makeNode("shell-badge", "SPAN");
+  const noteEl = makeNode("shell-note", "SPAN");
+  const indicator = getEl("composer-shell-indicator");
+  indicator._badgeEl = badgeEl;
+  indicator._noteEl = noteEl;
+
+  global.window = {
+    innerHeight: 1000,
+    localStorage: global.localStorage,
+    addEventListener() {},
+  };
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    createElement(tag) {
+      const child = {
+        dataset: {},
+        getAttribute() { return null; },
+        hasAttribute() { return false; },
+        querySelector() { return null; },
+        querySelectorAll() { return []; },
+        remove() {},
+      };
+      return {
+        tagName: String(tag || "DIV").toUpperCase(),
+        innerHTML: "",
+        content: { firstElementChild: child },
+        firstElementChild: child,
+      };
+    },
+    addEventListener() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+
+  let nextSeq = 1;
+  let nextShellStatus = 200;
+  global.fetch = async (url) => {
+    const s = String(url);
+    if (s === "/api/shell") {
+      if (nextShellStatus === 202) {
+        return {
+          ok: true,
+          status: 202,
+          async json() { return { queued: true }; },
+        };
+      }
+      const seq = nextSeq++;
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { seq }; },
+      };
+    }
+    if (s === "/api/session/messages") {
+      const seq = nextSeq++;
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { seq }; },
+      };
+    }
+    if (s === "/api/session/clear") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            session_id: "sess-1",
+            repo: "blyte",
+            model: "claude",
+            started_at: 1700000000,
+            effort: null,
+            effort_supported: false,
+            busy: false,
+            queued: 0,
+            last_seq: nextSeq,
+          };
+        },
+      };
+    }
+    throw new Error("unexpected fetch: " + s);
+  };
+
+  bindEvents();
+  surfaceToken = "tok-shell-hist";
+  sessionBusy = false;
+
+  const input = getEl("conversation-input");
+  const form = getEl("conversation-form");
+
+  input.value = "! git status";
+  await submitMessage();
+  input.value = "!! cargo check";
+  await submitMessage();
+  input.value = "!   ";
+  await submitMessage();
+  input.value = "!!   ";
+  await submitMessage();
+  input.value = "ordinary chat message";
+  await submitMessage();
+
+  assert.deepStrictEqual(
+    JSON.parse(storage.get("blyte.shellHistory")),
+    ["!! cargo check", "! git status"],
+    "shell history must persist most-recent-first and ignore empty or non-shell entries"
+  );
+
+  input.value = "!   git status  ";
+  await submitMessage();
+  assert.deepStrictEqual(
+    JSON.parse(storage.get("blyte.shellHistory")),
+    ["! git status", "!! cargo check"],
+    "re-running a command must deduplicate and move it to the top"
+  );
+
+  const codeRunBtn = {
+    closest(sel) {
+      if (sel === "[data-run-code]") return this;
+      if (sel === ".code-block") return { querySelector: () => ({ textContent: "!! cargo clippy --all-targets\n" }) };
+      return null;
+    },
+  };
+  assert.strictEqual(handleCodeBlockClick({ target: codeRunBtn }), true);
+  assert.strictEqual(input.value, "!! cargo clippy --all-targets");
+  await submitMessage();
+  assert.deepStrictEqual(
+    JSON.parse(storage.get("blyte.shellHistory")),
+    ["!! cargo clippy --all-targets", "! git status", "!! cargo check"],
+    "code-block Run ! submission must record into blyte.shellHistory"
+  );
+
+  sessionBusy = true;
+  nextShellStatus = 202;
+  input.value = "! pwd";
+  await submitMessage();
+  sessionBusy = false;
+  nextShellStatus = 200;
+  assert.strictEqual(
+    JSON.parse(storage.get("blyte.shellHistory"))[0],
+    "! pwd",
+    "queued shell submission must also persist into blyte.shellHistory"
+  );
+
+  for (let i = 1; i <= 55; i++) {
+    input.value = "! cmd " + i;
+    await submitMessage();
+  }
+  const capped = JSON.parse(storage.get("blyte.shellHistory"));
+  assert.strictEqual(capped.length, 50, "blyte.shellHistory must be capped at 50 entries");
+  assert.strictEqual(capped[0], "! cmd 55");
+  assert.strictEqual(capped[49], "! cmd 6");
+  assert.ok(!capped.includes("! cmd 5"), "oldest entries beyond 50 must be evicted");
+
+  storage.set("blyte.shellHistory", JSON.stringify(["!! cargo check", "! git status"]));
+  composerHistory.length = 0;
+  composerHistorySeqs.clear();
+  composerHistoryIndex = -1;
+  composerHistoryDraft = "";
+  composerHistorySeedLength = 0;
+  shellHistoryMemory = [];
+  hasAppliedInitialSession = false;
+
+  applySessionState({
+    session_id: "sess-reinit",
+    repo: "blyte",
+    model: "claude",
+    started_at: 1700000000,
+    effort: null,
+    effort_supported: false,
+    busy: false,
+    queued: 0,
+    last_seq: 0,
+  }, true);
+
+  input.value = "";
+  input.setSelectionRange(0, 0);
+  await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(input.value, "!! cargo check", "ArrowUp after re-init must recall most recent persisted shell command");
+  assert.strictEqual(form.classList.contains("shell-mode"), true);
+  assert.strictEqual(form.classList.contains("shell-quiet"), true);
+
+  await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(input.value, "! git status", "second ArrowUp must recall older persisted shell command");
+  assert.strictEqual(form.classList.contains("shell-mode"), true);
+  assert.strictEqual(form.classList.contains("shell-quiet"), false);
+
+  await input.trigger("keydown", { key: "ArrowDown" });
+  assert.strictEqual(input.value, "!! cargo check");
+  await input.trigger("keydown", { key: "ArrowDown" });
+  assert.strictEqual(input.value, "");
+
+  const ts = "2026-01-01T00:00:00Z";
+  applyLogEntries([
+    { seq: 200, ts, kind: "user_message", text: "from transcript", reports: [], queued: false },
+    { seq: 201, ts, kind: "shell_command", command: "git status", exit_code: 0, output: "ok", duration_ms: 5, truncated: false, timed_out: false },
+    { seq: 202, ts, kind: "user_message", text: "latest prompt", reports: [], queued: false },
+  ], { isReplay: true });
+
+  input.value = "";
+  input.setSelectionRange(0, 0);
+  await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(input.value, "latest prompt");
+  await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(input.value, "! git status");
+  await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(input.value, "from transcript");
+  await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(input.value, "!! cargo check", "persisted shell history must remain reachable behind transcript history without duplicating ! git status");
+  await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(input.value, "!! cargo check", "duplicate seeded ! git status must not appear twice");
+
+  await resetSessionContext();
+  composerHistory.length = 0;
+  composerHistorySeedLength = 0;
+  composerHistoryIndex = -1;
+  applyLogEntries([
+    { seq: 203, ts, kind: "context_reset" },
+  ], { isReplay: false });
+
+  input.value = "";
+  input.setSelectionRange(0, 0);
+  await input.trigger("keydown", { key: "ArrowUp" });
+  assert.strictEqual(input.value, "!! cargo check", "persisted shell history must still work after Reset context");
+
+  throwStorage = true;
+  recordShellHistoryCommand("! echo fallback");
+  assert.strictEqual(readPersistedShellHistory()[0], "! echo fallback", "restricted localStorage must fall back gracefully without throwing");
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn command_palette_recent_shell_lists_filters_and_populates_composer_without_executing() {
+    let harness = r##"
+const assert = require("node:assert");
+
+(async () => {
+  const storage = new Map();
+  storage.set(
+    "blyte.shellHistory",
+    JSON.stringify([
+      "! git status",
+      "!! cargo check",
+      "! echo <script>alert(1)</script>",
+      "! git diff --stat",
+      "!! rg TODO crates/",
+      "! cargo fmt --all --check",
+      "! ls -la",
+      "! git log -n 5",
+      "! should-not-appear-9",
+      "! should-not-appear-10",
+    ])
+  );
+  global.localStorage = {
+    getItem(k) { return storage.has(k) ? storage.get(k) : null; },
+    setItem(k, v) { storage.set(k, String(v)); },
+    removeItem(k) { storage.delete(k); },
+  };
+
+  function makeEl(id, tag) {
+    const classes = new Set();
+    const attrs = {};
+    const listeners = {};
+    const el = {
+      id,
+      tagName: tag || "DIV",
+      hidden: id === "palette-backdrop" || id === "command-palette" || id === "composer-shell-indicator" || id === "composer-error",
+      value: "",
+      textContent: "",
+      innerHTML: "",
+      disabled: false,
+      scrollHeight: 60,
+      selectionStart: 0,
+      selectionEnd: 0,
+      focusCount: 0,
+      style: { height: "", overflowY: "" },
+      dataset: {},
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, force) {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+      },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+      removeAttribute(k) { delete attrs[k]; },
+      setSelectionRange(start, end) {
+        this.selectionStart = start;
+        this.selectionEnd = end;
+      },
+      addEventListener(type, fn) {
+        if (!listeners[type]) listeners[type] = [];
+        listeners[type].push(fn);
+      },
+      dispatch(type, evt) {
+        for (const fn of listeners[type] || []) {
+          fn(evt || { target: el, preventDefault() {}, stopPropagation() {} });
+        }
+      },
+      focus() {
+        el.focusCount += 1;
+        global.document.activeElement = el;
+      },
+      querySelector(sel) {
+        if (sel === ".composer-shell-badge") return el._badgeEl || null;
+        if (sel === ".composer-shell-note") return el._noteEl || null;
+        return null;
+      },
+      querySelectorAll() { return []; },
+      scrollIntoView() {},
+    };
+    return el;
+  }
+
+  const elements = {};
+  function getEl(id, tag) {
+    if (!elements[id]) {
+      const resolvedTag = tag || (
+        id === "conversation-input"
+          ? "TEXTAREA"
+          : id === "palette-input"
+            ? "INPUT"
+            : id === "conversation-form"
+              ? "FORM"
+              : id === "conversation-send"
+                ? "BUTTON"
+                : "DIV"
+      );
+      elements[id] = makeEl(id, resolvedTag);
+    }
+    return elements[id];
+  }
+
+  const badgeEl = makeEl("shell-badge", "SPAN");
+  const noteEl = makeEl("shell-note", "SPAN");
+  const indicator = getEl("composer-shell-indicator");
+  indicator._badgeEl = badgeEl;
+  indicator._noteEl = noteEl;
+
+  const docListeners = {};
+  global.document = {
+    activeElement: null,
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    addEventListener(type, fn) {
+      if (!docListeners[type]) docListeners[type] = [];
+      docListeners[type].push(fn);
+    },
+    dispatch(type, evt) {
+      for (const fn of docListeners[type] || []) {
+        fn(evt);
+      }
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+  Object.defineProperty(global, "navigator", {
+    configurable: true,
+    value: { platform: "MacIntel", userAgent: "MacIntel" },
+  });
+  global.window = {
+    innerHeight: 1000,
+    localStorage: global.localStorage,
+    location: { href: "http://127.0.0.1:8080/", pathname: "/", search: "", hash: "" },
+    history: { replaceState() {} },
+    addEventListener() {},
+  };
+
+  let shellFetchCount = 0;
+  global.fetch = async (url) => {
+    const s = String(url);
+    if (s === "/api/shell") {
+      shellFetchCount += 1;
+      return { ok: true, status: 200, async json() { return { seq: 1 }; } };
+    }
+    if (s === "/api/surfaces") {
+      return { ok: true, status: 200, async json() { return { surfaces: [], stopped: [], folders: [] }; } };
+    }
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+
+  surfaceToken = "tok-palette-shell";
+  cachedSurfacesUpdatedAt = Date.now();
+  bindEvents();
+
+  const composer = getEl("conversation-input");
+  const form = getEl("conversation-form");
+  const sendBtn = getEl("conversation-send");
+  const paletteInput = getEl("palette-input");
+  const paletteList = getEl("palette-list");
+
+  global.document.dispatch("keydown", {
+    key: "k",
+    metaKey: true,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    target: composer,
+    preventDefault() {},
+  });
+  assert.strictEqual(commandPaletteOpen, true);
+
+  const recentItems = commandPaletteItems.filter(i => i.group === "Recent shell");
+  assert.strictEqual(recentItems.length, 8, "Recent shell section must show at most 8 commands");
+  assert.strictEqual(recentItems[0].title, "! git status");
+  assert.strictEqual(recentItems[1].title, "!! cargo check");
+  assert.ok(!recentItems.some(i => i.title.includes("should-not-appear-9")), "entries beyond 8 must be omitted from palette");
+
+  assert.ok(paletteList.innerHTML.includes("Recent shell"), "palette HTML must render Recent shell group header");
+  assert.ok(
+    paletteList.innerHTML.includes("&lt;script&gt;alert(1)&lt;/script&gt;") &&
+      !paletteList.innerHTML.includes("<script>alert(1)</script>"),
+    "shell command text in palette must be HTML-escaped"
+  );
+
+  paletteInput.value = "cargo check";
+  paletteInput.dispatch("input");
+  assert.strictEqual(commandPaletteItems[0].group, "Recent shell");
+  assert.strictEqual(commandPaletteItems[0].title, "!! cargo check");
+
+  paletteInput.value = "!! cargo check";
+  paletteInput.dispatch("input");
+  assert.strictEqual(commandPaletteItems.length, 1, "query must filter Recent shell commands");
+  assert.strictEqual(commandPaletteItems[0].group, "Recent shell");
+  assert.strictEqual(commandPaletteItems[0].title, "!! cargo check");
+
+  const focusBeforeQuiet = composer.focusCount;
+  global.document.dispatch("keydown", { key: "Enter", preventDefault() {} });
+  assert.strictEqual(commandPaletteOpen, false, "selecting a recent shell command must close the palette");
+  assert.strictEqual(getEl("palette-backdrop").hidden, true);
+  assert.strictEqual(composer.value, "!! cargo check", "selecting a recent shell command must populate composer");
+  assert.strictEqual(form.classList.contains("shell-mode"), true, "composer must enter shell mode");
+  assert.strictEqual(form.classList.contains("shell-quiet"), true, "quiet command must toggle quiet shell mode");
+  assert.strictEqual(indicator.hidden, false);
+  assert.strictEqual(badgeEl.textContent, "Shell (quiet)");
+  assert.strictEqual(sendBtn.textContent, "Run");
+  assert.strictEqual(composer.focusCount, focusBeforeQuiet + 1, "composer must be focused after palette selection");
+  assert.strictEqual(composer.selectionStart, "!! cargo check".length);
+  assert.strictEqual(composer.selectionEnd, "!! cargo check".length);
+  assert.strictEqual(shellFetchCount, 0, "selecting a recent shell command must NEVER auto-execute /api/shell");
+
+  mode = "review";
+  openCommandPalette();
+  paletteInput.value = "git status";
+  paletteInput.dispatch("input");
+  assert.strictEqual(commandPaletteItems.length, 1);
+  assert.strictEqual(commandPaletteItems[0].title, "! git status");
+
+  const focusBeforeNormal = composer.focusCount;
+  executeCommandPaletteItem(0);
+  assert.strictEqual(mode, "design", "selecting a recent shell command from another mode must switch to design");
+  assert.strictEqual(commandPaletteOpen, false);
+  assert.strictEqual(composer.value, "! git status");
+  assert.strictEqual(form.classList.contains("shell-mode"), true);
+  assert.strictEqual(form.classList.contains("shell-quiet"), false);
+  assert.strictEqual(badgeEl.textContent, "$ shell");
+  assert.strictEqual(composer.focusCount, focusBeforeNormal + 1);
+  assert.strictEqual(shellFetchCount, 0, "still must never auto-execute /api/shell");
+
+  storage.delete("blyte.shellHistory");
+  shellHistoryMemory = [];
+  composerHistory.length = 0;
+  composerHistorySeedLength = 0;
+  pushComposerHistory("! uname -a");
+  openCommandPalette();
+  const sessionRecent = commandPaletteItems.filter(i => i.group === "Recent shell");
+  assert.strictEqual(sessionRecent.length, 1, "Recent shell must include session history even when localStorage is empty");
+  assert.strictEqual(sessionRecent[0].title, "! uname -a");
+  closeCommandPalette(false);
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
