@@ -119,16 +119,20 @@ Pass `--project` for a repo-local install, `--model <id>` to set the default imp
 
 ## Benchmarks
 
-4-way paired evaluation on `blyte-eval`'s `--core` corpus (`n=9` SWE repositories, 36/36 paired runs, identical model `gemini-4-neon-high`, task-declared timeouts, `--no-lease-extensions`, 0 skips/timeouts/cost caps):
+54/54 paired evaluation and fold-budget ablation on `blyte-eval`'s `--core` corpus (`n=9` SWE repositories, identical model `gemini-4-neon-high`, task-declared timeouts, `--no-lease-extensions`, 0 skips/timeouts/cost caps):
 
-| Harness | Pass rate | Total cost (per pass) | Total wall time (median) | Cached tokens | Output + thinking |
-|---|---:|---:|---:|---:|---:|
-| **`blyte` (`v0.112.0`, folded)** | **7 / 9 (77.8%)** | **$26.69 ($3.81)** | **177.6 m (1266 s)** | **30.3 M** | **690 k** |
-| `pi` (`1.8.0`) | 7 / 9 (77.8%) | $28.56 ($4.08) | 189.0 m (1300 s) | 62.2 M | 783 k |
-| `agy` (`1.5.25`) | 7 / 9 (77.8%) | $29.53 ($4.22) | 232.2 m (1404 s) | 59.5 M | 788 k |
-| `dsh` (`0.2.2-rc.5`) | 7 / 9 (77.8%) | $31.03 ($4.43) | 188.8 m (1347 s) | 69.9 M | 822 k |
+| Harness | Pass rate | Total cost (per pass) | Wall time (median) | Turns (cache busts) | Fresh / cached in | Out + think |
+|---|---:|---:|---:|---:|---:|---:|
+| **`blyte` `200k` (`v0.120.1`, default)** | **7 / 9 (77.8%)** | **$26.11 ($3.73)** | **170.4 m (1133 s)** | **390 (0)** | **2.36 M / 55.0 M** | **718 k** |
+| `blyte` `48k` (`v0.112.0`) | 7 / 9 (77.8%) | $26.69 ($3.81) | 177.6 m (1266 s) | 558 (33) | 3.93 M / 30.3 M | 690 k |
+| `blyte` `100k` (`v0.120.1`) | 6 / 9 (66.7%) | $26.49 ($4.42) | 172.0 m (1189 s) | 424 (10) | 3.15 M / 42.1 M | 715 k |
+| `pi` (`1.8.0`) | 7 / 9 (77.8%) | $28.56 ($4.08) | 189.0 m (1300 s) | — | 2.49 M / 62.2 M | 783 k |
+| `agy` (`1.5.25`) | 7 / 9 (77.8%) | $29.53 ($4.22) | 232.2 m (1404 s) | — | 2.93 M / 59.5 M | 788 k |
+| `dsh` (`0.2.2-rc.5`) | 7 / 9 (77.8%) | $31.03 ($4.43) | 188.8 m (1347 s) | — | 2.74 M / 69.9 M | 822 k |
 
-All four passed the same 7 tasks and missed the same 2 (`katex`, `meriyah`); `blyte` ranked #1 on cost (6.5–14.0% cheaper), speed (6–23.5% faster), cached context (2.0×–2.3× less), and output+thinking tokens (12–16% fewer). See [docs/benchmarks.md](docs/benchmarks.md) for setup details, caveats (`n=9` corpus), and the capability comparison.
+- **Why `200k` is now the default** (clamped to `context_window / 2` for smaller-context models): on Gemini 4 Neon (20× uncached-to-cached input ratio: `$3.00` vs `$0.15`/M), folding at `48k` caused 33 prefix-cache busts and 43% more turns (`558` vs `390`; e.g., `python-statemachine` dropped from `107` turns / `$4.54` to `46` turns / `$3.50`).
+- **Standing vs. peers:** at `200k`, `blyte` had 0 cache busts while beating `pi`, `agy`, and `dsh` on every axis — **8.6%–15.9% cheaper**, **10%–27% faster**, and **9%–13% fewer output+thinking tokens**.
+- **Caveats:** `n=9` `--core` corpus (`results/core_neon_5way_20261206.jsonl` + `.md`); `48k` ran on `v0.112.0` while `100k`/`200k` ran on `v0.120.1`. See [docs/benchmarks.md](docs/benchmarks.md) for full methodology and the capability comparison.
 
 ## Documentation
 
