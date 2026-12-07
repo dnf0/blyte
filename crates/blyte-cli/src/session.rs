@@ -4399,6 +4399,21 @@ impl LiveShellChunkQueue {
     }
 }
 
+fn lock_live_shell_chunk_queue(
+    queue: &Mutex<LiveShellChunkQueue>,
+) -> Result<MutexGuard<'_, LiveShellChunkQueue>, String> {
+    queue
+        .lock()
+        .map_err(|_| "live shell chunk queue mutex is poisoned".to_string())
+}
+
+fn lock_shell_output_buffer(
+    sink: &Mutex<BoundedBuffer>,
+) -> Result<MutexGuard<'_, BoundedBuffer>, String> {
+    sink.lock()
+        .map_err(|_| "shell output buffer mutex is poisoned".to_string())
+}
+
 struct ShellLiveStream<'a> {
     shared: &'a Shared,
     shell_id: u64,
@@ -4454,30 +4469,29 @@ impl<'a> ShellLiveStream<'a> {
         }
     }
 
-    fn flush_if_due(&mut self, queue: &Mutex<LiveShellChunkQueue>) {
-        let should_flush = {
-            let q = queue.lock().unwrap_or_else(|e| e.into_inner());
-            if q.pending.is_empty() {
-                false
-            } else {
-                q.pending.len() >= SHELL_STREAM_FLUSH_BYTES
+    fn flush_if_due(&mut self, queue: &Mutex<LiveShellChunkQueue>) -> Result<(), String> {
+        let chunk = {
+            let mut q = lock_live_shell_chunk_queue(queue)?;
+            let should_flush = !q.pending.is_empty()
+                && (q.pending.len() >= SHELL_STREAM_FLUSH_BYTES
                     || self
                         .last_flush
-                        .is_none_or(|t| t.elapsed() >= SHELL_STREAM_COALESCE_INTERVAL)
+                        .is_none_or(|t| t.elapsed() >= SHELL_STREAM_COALESCE_INTERVAL));
+            if should_flush {
+                Some(q.take_pending().0)
+            } else {
+                None
             }
         };
-        if should_flush {
-            let (chunk, _) = {
-                let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-                q.take_pending()
-            };
+        if let Some(chunk) = chunk {
             self.flush_chunk(&chunk);
         }
+        Ok(())
     }
 
-    fn finish(&mut self, queue: &Mutex<LiveShellChunkQueue>) {
+    fn finish(&mut self, queue: &Mutex<LiveShellChunkQueue>) -> Result<(), String> {
         let (chunk, capped) = {
-            let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+            let mut q = lock_live_shell_chunk_queue(queue)?;
             q.take_pending()
         };
         if !chunk.is_empty() {
@@ -4488,6 +4502,24 @@ impl<'a> ShellLiveStream<'a> {
                 self.emit_delta(safe_delta);
             }
         }
+        Ok(())
+    }
+
+    fn wait_for_chunk(
+        &self,
+        pair: &(Mutex<LiveShellChunkQueue>, Condvar),
+        fallback: Duration,
+    ) -> Result<(), String> {
+        let (lock, cv) = pair;
+        let guard = lock_live_shell_chunk_queue(lock)?;
+        let cap = self.next_wait_cap_locked(&guard, fallback);
+        if !cap.is_zero() {
+            let (guard, _) = cv
+                .wait_timeout(guard, cap)
+                .map_err(|_| "live shell chunk queue mutex is poisoned".to_string())?;
+            drop(guard);
+        }
+        Ok(())
     }
 
     fn next_wait_cap_locked(&self, q: &LiveShellChunkQueue, fallback: Duration) -> Duration {
@@ -4510,7 +4542,7 @@ fn spawn_pipe_drainer<R: Read + Send + 'static>(
     mut reader: R,
     sink: Arc<Mutex<BoundedBuffer>>,
     live: Option<Arc<(Mutex<LiveShellChunkQueue>, Condvar)>>,
-) -> std::thread::JoinHandle<()> {
+) -> std::thread::JoinHandle<Result<(), String>> {
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         let mut pending_utf8 = Vec::new();
@@ -4522,7 +4554,7 @@ fn spawn_pipe_drainer<R: Read + Send + 'static>(
                             let text = String::from_utf8_lossy(&pending_utf8);
                             let (lock, cv) = &**live_pair;
                             let notify = {
-                                let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut q = lock_live_shell_chunk_queue(lock)?;
                                 q.push_str(&text)
                             };
                             if notify {
@@ -4531,11 +4563,11 @@ fn spawn_pipe_drainer<R: Read + Send + 'static>(
                         }
                         pending_utf8.clear();
                     }
-                    break;
+                    return Ok(());
                 }
                 Ok(n) => {
                     {
-                        let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut guard = lock_shell_output_buffer(&sink)?;
                         guard.push(&buf[..n]);
                     }
                     if let Some(ref live_pair) = live {
@@ -4549,7 +4581,7 @@ fn spawn_pipe_drainer<R: Read + Send + 'static>(
                         let notify = if !complete.is_empty() {
                             let text = String::from_utf8_lossy(complete);
                             let (lock, _) = &**live_pair;
-                            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut q = lock_live_shell_chunk_queue(lock)?;
                             q.push_str(&text)
                         } else {
                             false
@@ -4566,10 +4598,20 @@ fn spawn_pipe_drainer<R: Read + Send + 'static>(
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(_) => return Ok(()),
             }
         }
     })
+}
+
+fn join_pipe_drainer(handle: std::thread::JoinHandle<Result<(), String>>) -> Result<(), String> {
+    match handle.join() {
+        Ok(res) => res,
+        Err(payload) => Err(format!(
+            "shell output drainer thread panicked: {}",
+            panic_message(payload)
+        )),
+    }
 }
 
 #[cfg(unix)]
@@ -4656,9 +4698,16 @@ fn execute_direct_shell_command(
     let mut poll = Duration::from_millis(5);
     let mut timed_out = false;
     let mut cancelled = false;
+    let mut loop_err: Option<String> = None;
     let exit_code = loop {
         if let (Some(ref mut ls), Some(ref pair)) = (&mut live_stream, &live_queue) {
-            ls.flush_if_due(&pair.0);
+            if let Err(err) = ls.flush_if_due(&pair.0) {
+                kill_process_group(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                loop_err = Some(err);
+                break 1;
+            }
         }
         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
             cancelled = true;
@@ -4681,11 +4730,12 @@ fn execute_direct_shell_command(
                 let remaining = deadline.saturating_duration_since(now);
                 let wait_for = poll.min(remaining);
                 if let (Some(ref ls), Some(ref pair)) = (&live_stream, &live_queue) {
-                    let (lock, cv) = &**pair;
-                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let cap = ls.next_wait_cap_locked(&guard, wait_for);
-                    if !cap.is_zero() {
-                        let _ = cv.wait_timeout(guard, cap);
+                    if let Err(err) = ls.wait_for_chunk(pair, wait_for) {
+                        kill_process_group(pid);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        loop_err = Some(err);
+                        break 1;
                     }
                 } else {
                     std::thread::sleep(wait_for);
@@ -4696,29 +4746,25 @@ fn execute_direct_shell_command(
                 kill_process_group(pid);
                 let _ = child.kill();
                 let _ = child.wait();
-                if let Some(h) = out_handle {
-                    let _ = h.join();
-                }
-                if let Some(h) = err_handle {
-                    let _ = h.join();
-                }
-                if let (Some(ref mut ls), Some(ref pair)) = (&mut live_stream, &live_queue) {
-                    ls.finish(&pair.0);
-                }
-                return Err(format!("failed waiting on shell command: {e}"));
+                loop_err = Some(format!("failed waiting on shell command: {e}"));
+                break 1;
             }
         }
     };
 
-    if let Some(h) = out_handle {
-        let _ = h.join();
+    let out_res = out_handle.map(join_pipe_drainer).transpose();
+    let err_res = err_handle.map(join_pipe_drainer).transpose();
+    let finish_res = if let (Some(ref mut ls), Some(ref pair)) = (&mut live_stream, &live_queue) {
+        ls.finish(&pair.0)
+    } else {
+        Ok(())
+    };
+    if let Some(err) = loop_err {
+        return Err(err);
     }
-    if let Some(h) = err_handle {
-        let _ = h.join();
-    }
-    if let (Some(ref mut ls), Some(ref pair)) = (&mut live_stream, &live_queue) {
-        ls.finish(&pair.0);
-    }
+    out_res?;
+    err_res?;
+    finish_res?;
 
     let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     let (mut output, truncated) = {
@@ -5275,6 +5321,91 @@ mod tests {
         assert!(
             out.ends_with("TAIL_COMPILER_ERROR: boom"),
             "tail was discarded: {out}"
+        );
+    }
+
+    fn poison_live_shell_chunk_queue(queue: &Arc<(Mutex<LiveShellChunkQueue>, Condvar)>) {
+        let poisoned = Arc::clone(queue);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.0.lock().unwrap();
+            panic!("intentional live shell chunk queue poison");
+        })
+        .join();
+    }
+
+    #[test]
+    fn shell_live_stream_methods_fail_when_chunk_queue_mutex_is_poisoned() {
+        let shared = Shared::new("test-model".to_string(), None);
+        let redactor = blyte_agent::redact::Redactor::from_pairs(Vec::new());
+        let mut live = ShellLiveStream::new(&shared, 1, Path::new("."), &redactor, None);
+        let pair = Arc::new((Mutex::new(LiveShellChunkQueue::new()), Condvar::new()));
+        poison_live_shell_chunk_queue(&pair);
+
+        for (label, err) in [
+            (
+                "lock_live_shell_chunk_queue",
+                lock_live_shell_chunk_queue(&pair.0).err().unwrap(),
+            ),
+            ("flush_if_due", live.flush_if_due(&pair.0).unwrap_err()),
+            ("finish", live.finish(&pair.0).unwrap_err()),
+            (
+                "wait_for_chunk",
+                live.wait_for_chunk(&pair, Duration::from_millis(5))
+                    .unwrap_err(),
+            ),
+        ] {
+            assert!(
+                err.contains("live shell chunk queue") && err.contains("poisoned"),
+                "{label} returned unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn pipe_drainer_fails_when_output_buffer_or_chunk_queue_mutex_is_poisoned() {
+        let poisoned_sink = Arc::new(Mutex::new(BoundedBuffer::new(64)));
+        {
+            let sink_clone = Arc::clone(&poisoned_sink);
+            let _ = std::thread::spawn(move || {
+                let _guard = sink_clone.lock().unwrap();
+                panic!("intentional shell output buffer poison");
+            })
+            .join();
+        }
+        let sink_err = join_pipe_drainer(spawn_pipe_drainer(
+            std::io::Cursor::new(b"hello".to_vec()),
+            poisoned_sink,
+            None,
+        ))
+        .unwrap_err();
+        assert!(
+            sink_err.contains("shell output buffer") && sink_err.contains("poisoned"),
+            "unexpected sink error: {sink_err}"
+        );
+
+        let poisoned_queue = Arc::new((Mutex::new(LiveShellChunkQueue::new()), Condvar::new()));
+        poison_live_shell_chunk_queue(&poisoned_queue);
+
+        let chunk_err = join_pipe_drainer(spawn_pipe_drainer(
+            std::io::Cursor::new(b"hello".to_vec()),
+            Arc::new(Mutex::new(BoundedBuffer::new(64))),
+            Some(Arc::clone(&poisoned_queue)),
+        ))
+        .unwrap_err();
+        assert!(
+            chunk_err.contains("live shell chunk queue") && chunk_err.contains("poisoned"),
+            "unexpected chunk queue error: {chunk_err}"
+        );
+
+        let eof_err = join_pipe_drainer(spawn_pipe_drainer(
+            std::io::Cursor::new(vec![0xF0, 0x9F]),
+            Arc::new(Mutex::new(BoundedBuffer::new(64))),
+            Some(poisoned_queue),
+        ))
+        .unwrap_err();
+        assert!(
+            eof_err.contains("live shell chunk queue") && eof_err.contains("poisoned"),
+            "unexpected eof queue error: {eof_err}"
         );
     }
 }
