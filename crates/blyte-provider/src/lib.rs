@@ -659,34 +659,139 @@ pub struct StreamTiming {
     pub data_events: u32,
 }
 
+/// Converts a duration to whole milliseconds, saturating at `u64::MAX` for durations exceeding
+/// `u64::MAX` milliseconds (~584.9 million years).
+fn duration_ms(d: std::time::Duration) -> u64 {
+    let millis = d.as_millis();
+    if millis > u128::from(u64::MAX) {
+        u64::MAX
+    } else {
+        millis as u64
+    }
+}
+
+/// Tracks timing milestones during a streamed model call and finalizes a [`StreamTiming`].
+#[derive(Debug, Clone)]
+pub struct StreamTimingTracker {
+    started: std::time::Instant,
+    last_data: std::time::Instant,
+    first_data_ms: Option<u64>,
+    first_output_ms: Option<u64>,
+    max_gap_ms: u64,
+    data_events: u32,
+}
+
+impl StreamTimingTracker {
+    /// Starts tracking a stream beginning at `started`.
+    pub fn new(started: std::time::Instant) -> Self {
+        Self {
+            started,
+            last_data: started,
+            first_data_ms: None,
+            first_output_ms: None,
+            max_gap_ms: 0,
+            data_events: 0,
+        }
+    }
+
+    /// Records the arrival of one stream data event at the current instant.
+    pub fn record_data(&mut self) {
+        self.record_data_at(std::time::Instant::now());
+    }
+
+    /// Records the arrival of one stream data event at `now`.
+    pub fn record_data_at(&mut self, now: std::time::Instant) {
+        let since_start = duration_ms(now.saturating_duration_since(self.started));
+        let gap = duration_ms(now.saturating_duration_since(self.last_data));
+        self.first_data_ms = self.first_data_ms.or(Some(since_start));
+        self.max_gap_ms = self.max_gap_ms.max(gap);
+        self.data_events = self.data_events.saturating_add(1);
+        self.last_data = now;
+    }
+
+    /// Records the arrival of non-thought output (assistant text or tool call) at the current instant.
+    pub fn record_output(&mut self) {
+        self.record_output_at(std::time::Instant::now());
+    }
+
+    /// Records the arrival of non-thought output (assistant text or tool call) at `now`.
+    pub fn record_output_at(&mut self, now: std::time::Instant) {
+        if self.first_output_ms.is_none() {
+            self.first_output_ms = Some(duration_ms(now.saturating_duration_since(self.started)));
+        }
+    }
+
+    /// Finalizes the timing snapshot at the current instant, accounting for any trailing silence.
+    pub fn finish(self) -> StreamTiming {
+        self.finish_at(std::time::Instant::now())
+    }
+
+    /// Finalizes the timing snapshot at `now`, accounting for any trailing silence.
+    pub fn finish_at(self, now: std::time::Instant) -> StreamTiming {
+        let trailing = duration_ms(now.saturating_duration_since(self.last_data));
+        StreamTiming {
+            first_data_ms: self.first_data_ms,
+            first_output_ms: self.first_output_ms,
+            max_gap_ms: self.max_gap_ms.max(trailing),
+            data_events: self.data_events,
+        }
+    }
+}
+
 /// Token accounting, normalised.
 ///
-/// `cached` is reported separately rather than folded into `input` because the distinction is
-/// the entire economics of a long run: EXP-081 recorded a single turn at 1,384,188 input tokens
-/// against 15,327,627 cached. A harness that cannot see both numbers cannot tell an expensive
-/// turn from a well-cached one.
+/// `cached` and `cache_write` are reported separately rather than folded into `input` because the
+/// distinction is the entire economics of a long run: EXP-081 recorded a single turn at 1,384,188
+/// input tokens against 15,327,627 cached. A harness that cannot see both numbers cannot tell an
+/// expensive turn from a well-cached one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub input: u64,
     pub cached: u64,
+    #[serde(default)]
+    pub cache_write: u64,
     pub output: u64,
     pub thinking: u64,
 }
 
-/// List prices in USD per million tokens: fresh input, cached input, and output. Thinking is
-/// billed as output.
+/// List prices in USD per million tokens: fresh input, cached input, optional cache write
+/// (defaults to `1.25 * input` when `None`), and output. Thinking is billed as output.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pricing {
     pub input: f64,
     pub cached: f64,
+    pub cache_write: Option<f64>,
     pub output: f64,
 }
 
 impl Pricing {
-    /// What `u` costs. `Usage.input` is fresh input only; cached input is counted separately.
+    /// Constructs a [`Pricing`] with default cache-write pricing (`1.25 * input`).
+    pub const fn new(input: f64, cached: f64, output: f64) -> Self {
+        Self {
+            input,
+            cached,
+            cache_write: None,
+            output,
+        }
+    }
+
+    /// Overrides the cache-write price in USD per million tokens.
+    pub const fn with_cache_write(mut self, rate: f64) -> Self {
+        self.cache_write = Some(rate);
+        self
+    }
+
+    /// Effective cache-write price in USD per million tokens (`cache_write`, or `1.25 * input`).
+    pub fn cache_write_rate(&self) -> f64 {
+        self.cache_write.unwrap_or(self.input * 1.25)
+    }
+
+    /// What `u` costs in USD. `Usage.input` is fresh input only; cached reads and cache writes
+    /// are counted separately, and thinking tokens are billed at the output rate.
     pub fn cost(&self, u: &Usage) -> f64 {
         (u.input as f64 * self.input
             + u.cached as f64 * self.cached
+            + u.cache_write as f64 * self.cache_write_rate()
             + (u.output + u.thinking) as f64 * self.output)
             / 1e6
     }
@@ -716,47 +821,108 @@ fn today_utc() -> (u32, u32, u32) {
 }
 
 pub fn pricing_on(model_id: &str, date: (u32, u32, u32)) -> Option<Pricing> {
-    if model_id.contains("gemini-3.8-flash") {
-        return Some(Pricing {
-            input: 0.75,
-            cached: 0.075,
-            output: 3.75,
-        });
+    let trimmed = model_id.trim();
+    let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let lower = base.to_ascii_lowercase();
+
+    if lower.starts_with("gemini-3.8-flash") {
+        return Some(Pricing::new(0.75, 0.075, 3.75));
     }
-    if model_id.contains("gemini-4-hydrogen") {
-        return Some(Pricing {
-            input: 1.50,
-            cached: 0.075,
-            output: 7.50,
-        });
+    if lower.starts_with("gemini-4-hydrogen") {
+        return Some(Pricing::new(1.50, 0.075, 7.50));
     }
-    if model_id.contains("gemini-4-neon") {
-        return Some(Pricing {
-            input: 3.00,
-            cached: 0.15,
-            output: 15.00,
-        });
+    if lower.starts_with("gemini-4-neon") {
+        return Some(Pricing::new(3.00, 0.15, 15.00));
     }
-    if model_id.contains("gemini-4-argon") || model_id.contains("gemini-4-carbon") {
+    if lower.starts_with("gemini-4-argon") || lower.starts_with("gemini-4-carbon") {
         if date <= (2026, 11, 30) {
-            return Some(Pricing {
-                input: 2.00,
-                cached: 0.10,
-                output: 10.00,
-            });
+            return Some(Pricing::new(2.00, 0.10, 10.00));
         } else {
-            return Some(Pricing {
-                input: 4.00,
-                cached: 0.20,
-                output: 20.00,
-            });
+            return Some(Pricing::new(4.00, 0.20, 20.00));
         }
     }
+    if lower.starts_with("gemini-2.5-pro") {
+        return Some(Pricing::new(1.25, 0.125, 10.00));
+    }
+    if lower.starts_with("gemini-2.5-flash-lite") {
+        return Some(Pricing::new(0.10, 0.01, 0.40));
+    }
+    if lower.starts_with("gemini-2.5-flash") {
+        return Some(Pricing::new(0.30, 0.03, 2.50));
+    }
+
+    if lower.starts_with("claude-opus-4-5")
+        || lower.starts_with("claude-opus-4.5")
+        || lower.starts_with("claude-opus-4-6")
+        || lower.starts_with("claude-opus-4.6")
+    {
+        return Some(Pricing::new(5.00, 0.50, 25.00).with_cache_write(6.25));
+    }
+    if lower.starts_with("claude-opus-4") {
+        return Some(Pricing::new(15.00, 1.50, 75.00).with_cache_write(18.75));
+    }
+    if lower.starts_with("claude-sonnet-4")
+        || lower.starts_with("claude-3-7-sonnet")
+        || lower.starts_with("claude-3.7-sonnet")
+        || lower.starts_with("claude-3-5-sonnet")
+        || lower.starts_with("claude-3.5-sonnet")
+    {
+        return Some(Pricing::new(3.00, 0.30, 15.00).with_cache_write(3.75));
+    }
+    if lower.starts_with("claude-haiku-4") {
+        return Some(Pricing::new(1.00, 0.10, 5.00).with_cache_write(1.25));
+    }
+    if lower.starts_with("claude-3-5-haiku") || lower.starts_with("claude-3.5-haiku") {
+        return Some(Pricing::new(0.80, 0.08, 4.00).with_cache_write(1.00));
+    }
+
+    if lower.starts_with("gpt-5") {
+        if lower.contains("-nano") {
+            return Some(Pricing::new(0.05, 0.005, 0.40));
+        }
+        if lower.contains("-mini") {
+            return Some(Pricing::new(0.25, 0.025, 2.00));
+        }
+        return Some(Pricing::new(1.25, 0.125, 10.00));
+    }
+    if lower.starts_with("gpt-4.1-nano") {
+        return Some(Pricing::new(0.10, 0.025, 0.40));
+    }
+    if lower.starts_with("gpt-4.1-mini") {
+        return Some(Pricing::new(0.40, 0.10, 1.60));
+    }
+    if lower.starts_with("gpt-4.1") {
+        return Some(Pricing::new(2.00, 0.50, 8.00));
+    }
+    if lower.starts_with("gpt-4o-mini") {
+        return Some(Pricing::new(0.15, 0.075, 0.60));
+    }
+    if lower.starts_with("gpt-4o") {
+        return Some(Pricing::new(2.50, 1.25, 10.00));
+    }
+    if lower.starts_with("o3-mini") {
+        return Some(Pricing::new(1.10, 0.55, 4.40));
+    }
+    if lower.starts_with("o3-pro") {
+        return Some(Pricing::new(20.00, 20.00, 80.00));
+    }
+    if lower == "o3" || lower.starts_with("o3-") {
+        return Some(Pricing::new(2.00, 0.50, 8.00));
+    }
+    if lower.starts_with("o4-mini") {
+        return Some(Pricing::new(1.10, 0.275, 4.40));
+    }
+
     None
 }
 
 pub fn pricing(model_id: &str) -> Option<Pricing> {
     pricing_on(model_id, today_utc())
+}
+
+/// Returns the estimated USD cost of `u` for `model_id`, or `None` if `model_id` has no known pricing.
+pub fn cost_usd(model_id: &str, u: &Usage) -> Option<f64> {
+    pricing(model_id).map(|p| p.cost(u))
 }
 
 /// Returns a fallback context window size in tokens for a model when provider discovery
@@ -816,16 +982,8 @@ mod tests {
 
     #[test]
     fn test_pricing_gemini_4_argon() {
-        let intro = Pricing {
-            input: 2.00,
-            cached: 0.10,
-            output: 10.00,
-        };
-        let post_intro = Pricing {
-            input: 4.00,
-            cached: 0.20,
-            output: 20.00,
-        };
+        let intro = Pricing::new(2.00, 0.10, 10.00);
+        let post_intro = Pricing::new(4.00, 0.20, 20.00);
         let expected = if today_utc() <= (2026, 11, 30) {
             intro
         } else {
@@ -841,16 +999,8 @@ mod tests {
 
     #[test]
     fn test_pricing_on_gemini_4_argon_cutoff() {
-        let intro = Pricing {
-            input: 2.00,
-            cached: 0.10,
-            output: 10.00,
-        };
-        let post_intro = Pricing {
-            input: 4.00,
-            cached: 0.20,
-            output: 20.00,
-        };
+        let intro = Pricing::new(2.00, 0.10, 10.00);
+        let post_intro = Pricing::new(4.00, 0.20, 20.00);
 
         for model in ["gemini-4-argon", "vertex/gemini-4-argon"] {
             assert_eq!(pricing_on(model, (2026, 10, 1)), Some(intro));
@@ -862,15 +1012,209 @@ mod tests {
 
     #[test]
     fn test_pricing_on_other_models_unchanged() {
-        let flash = Pricing {
-            input: 0.75,
-            cached: 0.075,
-            output: 3.75,
-        };
+        let flash = Pricing::new(0.75, 0.075, 3.75);
         assert_eq!(pricing_on("gemini-3.8-flash", (2026, 11, 30)), Some(flash));
         assert_eq!(pricing_on("gemini-3.8-flash", (2026, 12, 1)), Some(flash));
         assert_eq!(pricing_on("unknown-model", (2026, 11, 30)), None);
         assert_eq!(pricing_on("unknown-model", (2026, 12, 1)), None);
+    }
+
+    #[test]
+    fn test_stream_timing_tracker_records_milestones_and_gaps() {
+        let t0 = std::time::Instant::now();
+        let mut tracker = StreamTimingTracker::new(t0);
+        tracker.record_data_at(t0 + std::time::Duration::from_millis(40));
+        tracker.record_data_at(t0 + std::time::Duration::from_millis(90));
+        tracker.record_output_at(t0 + std::time::Duration::from_millis(90));
+        tracker.record_output_at(t0 + std::time::Duration::from_millis(120));
+        tracker.record_data_at(t0 + std::time::Duration::from_millis(240));
+        let timing = tracker.finish_at(t0 + std::time::Duration::from_millis(260));
+        assert_eq!(timing.first_data_ms, Some(40));
+        assert_eq!(timing.first_output_ms, Some(90));
+        assert_eq!(timing.max_gap_ms, 150);
+        assert_eq!(timing.data_events, 3);
+
+        let empty =
+            StreamTimingTracker::new(t0).finish_at(t0 + std::time::Duration::from_millis(75));
+        assert_eq!(empty.first_data_ms, None);
+        assert_eq!(empty.first_output_ms, None);
+        assert_eq!(empty.max_gap_ms, 75);
+        assert_eq!(empty.data_events, 0);
+    }
+
+    #[test]
+    fn test_duration_ms_saturates_at_u64_max() {
+        assert_eq!(duration_ms(std::time::Duration::from_millis(0)), 0);
+        assert_eq!(
+            duration_ms(std::time::Duration::from_millis(12_345)),
+            12_345
+        );
+        assert_eq!(
+            duration_ms(std::time::Duration::from_millis(u64::MAX)),
+            u64::MAX
+        );
+        assert_eq!(duration_ms(std::time::Duration::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn test_usage_cache_write_serde_backward_compatibility() {
+        let legacy_json = r#"{"input":1200,"cached":400,"output":80,"thinking":15}"#;
+        let parsed: Usage = serde_json::from_str(legacy_json).expect("legacy Usage JSON parses");
+        assert_eq!(
+            parsed,
+            Usage {
+                input: 1200,
+                cached: 400,
+                cache_write: 0,
+                output: 80,
+                thinking: 15,
+            }
+        );
+
+        let with_cache_write = Usage {
+            input: 50,
+            cached: 12_000,
+            cache_write: 3_000,
+            output: 20,
+            thinking: 0,
+        };
+        let encoded = serde_json::to_string(&with_cache_write).expect("Usage serializes");
+        let round_trip: Usage = serde_json::from_str(&encoded).expect("Usage deserializes");
+        assert_eq!(round_trip, with_cache_write);
+        assert_eq!(Usage::default().cache_write, 0);
+    }
+
+    #[test]
+    fn test_pricing_cache_write_default_and_override_cost() {
+        let u = Usage {
+            input: 1_000_000,
+            cached: 1_000_000,
+            cache_write: 1_000_000,
+            output: 100_000,
+            thinking: 100_000,
+        };
+
+        let default_rate = Pricing::new(2.00, 0.20, 10.00);
+        assert!((default_rate.cache_write_rate() - 2.50).abs() < 1e-12);
+        let expected_default = 2.00 + 0.20 + 2.50 + 2.00;
+        assert!((default_rate.cost(&u) - expected_default).abs() < 1e-12);
+
+        let custom_rate = default_rate.with_cache_write(4.00);
+        assert!((custom_rate.cache_write_rate() - 4.00).abs() < 1e-12);
+        let expected_custom = 2.00 + 0.20 + 4.00 + 2.00;
+        assert!((custom_rate.cost(&u) - expected_custom).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_pricing_on_and_cost_usd_claude_openai_and_gemini() {
+        let d = (2026, 11, 19);
+
+        let sonnet4 = pricing_on("anthropic/claude-sonnet-4-6", d).expect("claude-sonnet-4-6");
+        assert_eq!(
+            sonnet4,
+            Pricing::new(3.00, 0.30, 15.00).with_cache_write(3.75)
+        );
+        assert_eq!(pricing_on("claude-sonnet-4-20250514", d), Some(sonnet4));
+        assert_eq!(
+            pricing_on("openrouter/anthropic/claude-3-7-sonnet-latest", d),
+            Some(sonnet4)
+        );
+
+        let opus46 = pricing_on("anthropic/claude-opus-4-6", d).expect("claude-opus-4-6");
+        assert_eq!(
+            opus46,
+            Pricing::new(5.00, 0.50, 25.00).with_cache_write(6.25)
+        );
+        let opus4 = pricing_on("claude-opus-4-20250514", d).expect("claude-opus-4");
+        assert_eq!(
+            opus4,
+            Pricing::new(15.00, 1.50, 75.00).with_cache_write(18.75)
+        );
+        let haiku4 = pricing_on("claude-haiku-4-5", d).expect("claude-haiku-4-5");
+        assert_eq!(
+            haiku4,
+            Pricing::new(1.00, 0.10, 5.00).with_cache_write(1.25)
+        );
+
+        let claude_usage = Usage {
+            input: 100_000,
+            cached: 1_000_000,
+            cache_write: 200_000,
+            output: 50_000,
+            thinking: 0,
+        };
+        let expected_sonnet_cost =
+            (100_000.0 * 3.00 + 1_000_000.0 * 0.30 + 200_000.0 * 3.75 + 50_000.0 * 15.00) / 1e6;
+        let got_sonnet_cost =
+            cost_usd("anthropic/claude-sonnet-4-5", &claude_usage).expect("sonnet cost");
+        assert!((got_sonnet_cost - expected_sonnet_cost).abs() < 1e-12);
+
+        let gpt5 = pricing_on("openai/gpt-5.5", d).expect("gpt-5.5");
+        assert_eq!(gpt5, Pricing::new(1.25, 0.125, 10.00));
+        assert_eq!(pricing_on("chatgpt/gpt-5.4", d), Some(gpt5));
+        assert_eq!(
+            pricing_on("openai/gpt-5-mini", d),
+            Some(Pricing::new(0.25, 0.025, 2.00))
+        );
+        assert_eq!(
+            pricing_on("gpt-5-nano", d),
+            Some(Pricing::new(0.05, 0.005, 0.40))
+        );
+        assert_eq!(
+            pricing_on("openai/gpt-4.1", d),
+            Some(Pricing::new(2.00, 0.50, 8.00))
+        );
+        assert_eq!(
+            pricing_on("gpt-4.1-mini", d),
+            Some(Pricing::new(0.40, 0.10, 1.60))
+        );
+        assert_eq!(
+            pricing_on("gpt-4o", d),
+            Some(Pricing::new(2.50, 1.25, 10.00))
+        );
+        assert_eq!(
+            pricing_on("gpt-4o-mini", d),
+            Some(Pricing::new(0.15, 0.075, 0.60))
+        );
+        assert_eq!(
+            pricing_on("openai/o3", d),
+            Some(Pricing::new(2.00, 0.50, 8.00))
+        );
+        assert_eq!(
+            pricing_on("openai/o3-mini", d),
+            Some(Pricing::new(1.10, 0.55, 4.40))
+        );
+        assert_eq!(
+            pricing_on("openai/o4-mini-2025-04-16", d),
+            Some(Pricing::new(1.10, 0.275, 4.40))
+        );
+
+        let openai_usage = Usage {
+            input: 400_000,
+            cached: 600_000,
+            cache_write: 0,
+            output: 100_000,
+            thinking: 50_000,
+        };
+        let expected_gpt5 = (400_000.0 * 1.25 + 600_000.0 * 0.125 + 150_000.0 * 10.00) / 1e6;
+        assert!(
+            (cost_usd("openai/gpt-5.5", &openai_usage).expect("gpt-5 cost") - expected_gpt5).abs()
+                < 1e-12
+        );
+
+        assert_eq!(
+            pricing_on("vertex/gemini-2.5-pro-high", d),
+            Some(Pricing::new(1.25, 0.125, 10.00))
+        );
+        assert_eq!(
+            pricing_on("gemini/gemini-2.5-flash", d),
+            Some(Pricing::new(0.30, 0.03, 2.50))
+        );
+        assert_eq!(
+            pricing_on("gemini-2.5-flash-lite", d),
+            Some(Pricing::new(0.10, 0.01, 0.40))
+        );
+        assert_eq!(cost_usd("ollama/qwen2.5-coder:32b", &openai_usage), None);
     }
 
     #[test]

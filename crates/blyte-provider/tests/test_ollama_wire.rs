@@ -167,6 +167,7 @@ fn parses_text_response_and_usage() {
         Usage {
             input: 42,
             cached: 0,
+            cache_write: 0,
             output: 18,
             thinking: 0,
         }
@@ -420,6 +421,7 @@ fn parse_ndjson_reader_handles_content_thinking_tool_calls_usage_and_errors() {
         Usage {
             input: 77,
             cached: 0,
+            cache_write: 0,
             output: 23,
             thinking: 0,
         }

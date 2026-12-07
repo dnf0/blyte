@@ -894,6 +894,9 @@ fn usage_remainder(
         blyte_provider::Usage {
             input: total_usage.input - written_usage.input,
             cached: total_usage.cached - written_usage.cached,
+            cache_write: total_usage
+                .cache_write
+                .saturating_sub(written_usage.cache_write),
             output: total_usage.output - written_usage.output,
             thinking: total_usage.thinking - written_usage.thinking,
         },
@@ -1216,6 +1219,7 @@ mod tests {
         let total = blyte_provider::Usage {
             input: 600,
             cached: 150,
+            cache_write: 0,
             output: 90,
             thinking: 75,
         };
@@ -1225,6 +1229,7 @@ mod tests {
         let written = blyte_provider::Usage {
             input: 500,
             cached: 100,
+            cache_write: 0,
             output: 80,
             thinking: 50,
         };
@@ -1236,6 +1241,7 @@ mod tests {
                 blyte_provider::Usage {
                     input: 100,
                     cached: 50,
+                    cache_write: 0,
                     output: 10,
                     thinking: 25,
                 }
@@ -1248,12 +1254,14 @@ mod tests {
         let total = blyte_provider::Usage {
             input: 100,
             cached: 20,
+            cache_write: 0,
             output: 30,
             thinking: 10,
         };
         let written = blyte_provider::Usage {
             input: 120,
             cached: 20,
+            cache_write: 0,
             output: 35,
             thinking: 10,
         };
@@ -1325,6 +1333,7 @@ mod tests {
             usage: blyte_provider::Usage {
                 input: 1000,
                 cached: 0,
+                cache_write: 0,
                 output: 500,
                 thinking: 0,
             },

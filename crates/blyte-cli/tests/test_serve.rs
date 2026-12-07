@@ -6821,6 +6821,135 @@ login = "aws-sso login -S default"
 }
 
 #[test]
+fn provider_health_streams_live_redacted_reauth_output_during_custom_login() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("custom-auth-live-output-repo");
+    init_repo_with_commit(&repo);
+    let release_file = d.path().join("release-custom-login.flag");
+    let fake_gh_token = format!("ghp_{}", "c".repeat(36));
+
+    let (surface, _) = make_surface(repo.clone(), Vec::new());
+    surface.set_custom_auth_checks_user_path(None);
+    surface.set_provider_health_checker(Arc::new(|_| {
+        blyte_provider::health::ProviderHealthStatus::Healthy
+    }));
+
+    let login_cmd = format!(
+        "echo 'Open https://device.sso.example.com/start'; \
+         echo 'Enter code: DEV-9988 Bearer live_secret_42 {fake_gh_token} {}'; \
+         while [ ! -f '{}' ]; do sleep 0.02; done",
+        surface.token,
+        release_file.display()
+    );
+    write_file(
+        &repo.join("blyte.toml"),
+        &format!(
+            "[[surface.auth_checks]]\nname = \"AWS SSO\"\ncheck = \"exit 1\"\nlogin = {login_cmd:?}\n"
+        ),
+    );
+
+    let aws_healthy = Arc::new(AtomicBool::new(false));
+    let aws_healthy_cb = Arc::clone(&aws_healthy);
+    surface.set_custom_auth_checker(Arc::new(move |cfg, _cwd| {
+        let login_command = cfg.login.trim().to_string();
+        let can_reauth = !login_command.is_empty();
+        blyte_cli::auth_checks::CustomAuthCheckResult {
+            name: cfg.name.clone(),
+            healthy: aws_healthy_cb.load(Ordering::SeqCst),
+            message: if aws_healthy_cb.load(Ordering::SeqCst) {
+                String::new()
+            } else {
+                "SSO session expired".to_string()
+            },
+            login_command,
+            can_reauth,
+        }
+    }));
+
+    let t0 = now_secs();
+    let initial = route(&surface, &get(&surface, "/api/health/provider", vec![]), t0);
+    assert_eq!(initial.status, 200);
+    assert!(parse_json(&initial)["reauth_output"].is_null());
+
+    let start_resp = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/health/provider/reauth",
+            &serde_json::json!({ "provider": "AWS SSO" }),
+        ),
+        t0 + 1,
+    );
+    assert_eq!(start_resp.status, 202);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut observed_output = String::new();
+    while Instant::now() < deadline {
+        let poll = route(
+            &surface,
+            &get(&surface, "/api/health/provider", vec![]),
+            t0 + 2,
+        );
+        let body = parse_json(&poll);
+        if body["reauth_in_progress"] == true {
+            if let Some(out) = body["reauth_output"].as_str() {
+                if out.contains("https://device.sso.example.com/start") && out.contains("DEV-9988")
+                {
+                    observed_output = out.to_string();
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    assert!(
+        observed_output.contains("https://device.sso.example.com/start"),
+        "expected device URL in live reauth_output, got: {observed_output:?}"
+    );
+    assert!(
+        observed_output.contains("DEV-9988"),
+        "expected user code in live reauth_output, got: {observed_output:?}"
+    );
+    assert!(
+        !observed_output.contains("live_secret_42"),
+        "Bearer token must be redacted in reauth_output, got: {observed_output:?}"
+    );
+    assert!(
+        !observed_output.contains(&fake_gh_token),
+        "GitHub token must be redacted in reauth_output, got: {observed_output:?}"
+    );
+    assert!(
+        !observed_output.contains(&surface.token),
+        "surface token must be redacted in reauth_output, got: {observed_output:?}"
+    );
+
+    aws_healthy.store(true, Ordering::SeqCst);
+    std::fs::write(&release_file, "ok\n").unwrap();
+
+    let finish_deadline = Instant::now() + Duration::from_secs(5);
+    let mut final_body = serde_json::Value::Null;
+    while Instant::now() < finish_deadline {
+        let poll = route(
+            &surface,
+            &get(&surface, "/api/health/provider", vec![]),
+            t0 + 3,
+        );
+        final_body = parse_json(&poll);
+        if final_body["reauth_in_progress"] == false {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(final_body["reauth_in_progress"], false);
+    assert!(final_body["reauth_error"].is_null());
+    assert!(
+        final_body["reauth_output"].is_null(),
+        "reauth_output must clear after reauth finishes, got: {final_body}"
+    );
+}
+
+#[test]
 fn run_log_endpoint_auth_ownership_traversal_ansi_redaction_utf8_and_in_place() {
     let d = tempfile::tempdir().unwrap();
     let repo = d.path().join("run-log-repo");

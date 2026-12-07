@@ -160,6 +160,7 @@ fn gate_deadline_records_budget_exhausted_and_progress() {
         .cost(&blyte_provider::Usage {
             input: 10,
             cached: 0,
+            cache_write: 0,
             output: 2,
             thinking: 0,
         });

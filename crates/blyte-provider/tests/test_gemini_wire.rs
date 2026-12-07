@@ -183,6 +183,7 @@ fn cached_tokens_are_subtracted_from_input_not_double_counted() {
         Usage {
             input: 1_000,
             cached: 9_000,
+            cache_write: 0,
             output: 50,
             thinking: 20
         }
@@ -218,6 +219,7 @@ fn a_candidateless_response_is_an_error_not_a_silent_empty() {
             usage: Usage {
                 input: 400,
                 cached: 100,
+                cache_write: 0,
                 output: 0,
                 thinking: 0,
             },

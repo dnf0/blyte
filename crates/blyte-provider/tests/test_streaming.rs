@@ -260,8 +260,9 @@ fn anthropic_streaming_live_text_deltas_headers_usage_and_cache_control() {
     assert_eq!(
         resp.usage,
         Usage {
-            input: 1500,
+            input: 1200,
             cached: 400,
+            cache_write: 300,
             output: 80,
             thinking: 0,
         }
@@ -486,6 +487,7 @@ fn openai_streaming_live_text_deltas_and_usage() {
         Usage {
             input: 400,
             cached: 600,
+            cache_write: 0,
             output: 250,
             thinking: 50,
         }
@@ -546,6 +548,7 @@ fn openrouter_streaming_keepalive_cache_control_and_usage() {
         Usage {
             input: 80,
             cached: 120,
+            cache_write: 0,
             output: 25,
             thinking: 0,
         }
@@ -974,6 +977,7 @@ fn ollama_streaming_live_ndjson_thinking_tool_calls_usage_and_num_predict() {
         Usage {
             input: 91,
             cached: 0,
+            cache_write: 0,
             output: 19,
             thinking: 0,
         }

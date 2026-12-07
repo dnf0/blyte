@@ -136,7 +136,7 @@ fn an_empty_conversation_still_marks_the_tools() {
 }
 
 #[test]
-fn cache_writes_count_as_input() {
+fn cache_writes_populate_cache_write_field() {
     let r = Anthropic::parse(&json!({
         "content": [{"type": "text", "text": "ok"}],
         "stop_reason": "end_turn",
@@ -145,9 +145,10 @@ fn cache_writes_count_as_input() {
     }))
     .unwrap();
     assert_eq!(
-        r.usage.input, 3050,
-        "fresh input includes the tokens written to the cache"
+        r.usage.input, 50,
+        "fresh input excludes tokens written to the cache"
     );
+    assert_eq!(r.usage.cache_write, 3000);
     assert_eq!(r.usage.cached, 12000);
     assert_eq!(r.usage.output, 20);
 }

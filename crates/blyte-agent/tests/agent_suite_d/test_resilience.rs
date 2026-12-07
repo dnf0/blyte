@@ -56,6 +56,7 @@ fn gemini_flash_is_priced_with_thinking_billed_as_output() {
     let u = Usage {
         input: 1_000_000,
         cached: 1_000_000,
+        cache_write: 0,
         output: 100_000,
         thinking: 100_000,
     };

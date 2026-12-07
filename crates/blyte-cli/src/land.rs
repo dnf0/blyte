@@ -1,8 +1,10 @@
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use blyte_agent::approval::{Approval, Approver, LandDetails};
 
@@ -34,6 +36,11 @@ pub struct CheckReport {
 }
 
 pub const CHECK_OUTPUT_TAIL_BYTES: usize = 4000;
+const CHECK_OUTPUT_TAIL_BUFFER_BYTES: usize = 64 * 1024;
+/// Environment variable overriding the `run_land_check` timeout in seconds.
+pub const LAND_CHECK_TIMEOUT_ENV: &str = "BLYTE_LAND_CHECK_TIMEOUT_SECS";
+/// Default timeout for `run_land_check` in seconds (20 minutes).
+pub const DEFAULT_LAND_CHECK_TIMEOUT_SECS: u64 = 1200;
 pub const LAND_TREE_VERIFIED_ENV: &str = "BLYTE_LAND_TREE_VERIFIED";
 pub const WORKSPACE_PASSED_KEY: &str = "workspace";
 /// Built-in default `[surface] land_check` command when `<repo_root>/scripts/land.sh` exists.
@@ -419,6 +426,36 @@ pub fn land_check_log_path(root: &Path, number: u64) -> PathBuf {
     root.join(".wt").join(format!("land-{number}.check.log"))
 }
 
+/// Returns the setup log path written when `[dispatch].setup` runs for a landing check.
+pub fn land_check_setup_log_path(root: &Path, number: u64) -> PathBuf {
+    root.join(".wt").join(format!("land-{number}.setup.log"))
+}
+
+/// Parses the `BLYTE_LAND_CHECK_TIMEOUT_SECS` value into a [`Duration`].
+pub fn parse_land_check_timeout(raw: Option<&str>) -> Result<Duration, String> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(Duration::from_secs(DEFAULT_LAND_CHECK_TIMEOUT_SECS)),
+        Some(value) => match value.parse::<u64>() {
+            Ok(secs) if secs > 0 => Ok(Duration::from_secs(secs)),
+            _ => Err(format!(
+                "invalid {LAND_CHECK_TIMEOUT_ENV} value {value:?}: expected a positive integer number of seconds"
+            )),
+        },
+    }
+}
+
+fn resolve_land_check_timeout() -> Result<Duration, String> {
+    match std::env::var(LAND_CHECK_TIMEOUT_ENV) {
+        Ok(val) => parse_land_check_timeout(Some(&val)),
+        Err(std::env::VarError::NotPresent) => {
+            Ok(Duration::from_secs(DEFAULT_LAND_CHECK_TIMEOUT_SECS))
+        }
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!(
+            "invalid {LAND_CHECK_TIMEOUT_ENV} value: expected valid UTF-8 positive integer seconds"
+        )),
+    }
+}
+
 pub fn expand_check_command(command: &str, number: u64) -> String {
     command.replace("{pr}", &number.to_string())
 }
@@ -527,7 +564,22 @@ pub fn run_land_check(
     number: u64,
     commit: &str,
 ) -> Result<CheckReport, String> {
+    let timeout = resolve_land_check_timeout()?;
+    run_land_check_with_timeout(root, command, number, commit, timeout)
+}
+
+/// Runs the landing check command for `commit` with an explicit process-group `timeout`.
+pub fn run_land_check_with_timeout(
+    root: &Path,
+    command: &str,
+    number: u64,
+    commit: &str,
+    timeout: Duration,
+) -> Result<CheckReport, String> {
     verify_commit_exists(root, commit)?;
+    let dispatch_cfg = crate::config::load_with_fallback(root)?
+        .map(|(cfg, _)| cfg.dispatch)
+        .unwrap_or_default();
 
     let lock_path = land_check_lock_path(root);
     let reusable_lock = crate::clean::try_acquire_worktree_lock(&lock_path)?;
@@ -550,17 +602,50 @@ pub fn run_land_check(
         (rel, path, true)
     };
 
-    let expanded = expand_check_command(command, number);
-    let output_log = land_check_log_path(root, number);
-    let tree_verified = tree_verified_for_land(root, commit);
-    let check_res = execute_check(&wt_path, &expanded, output_log, tree_verified);
-    let check_res = match check_res {
-        Ok(report) if report.passed => match record_land_passed(root, commit) {
-            Ok(()) => Ok(report),
-            Err(err) => Err(err),
-        },
-        other => other,
+    let check_res = match resolve_main_checkout(&wt_path) {
+        Err(err) => Err(err),
+        Ok(main_checkout) => {
+            let setup_res = match dispatch_cfg.setup.as_deref() {
+                Some(setup_cmd) if !setup_cmd.trim().is_empty() => {
+                    let setup_log_path = land_check_setup_log_path(root, number);
+                    crate::setup::run_setup(
+                        setup_cmd,
+                        &wt_path,
+                        &main_checkout,
+                        &dispatch_cfg.env,
+                        &setup_log_path,
+                        crate::setup::SETUP_TIMEOUT,
+                    )
+                }
+                _ => Ok(()),
+            };
+            match setup_res {
+                Err(err) => Err(err),
+                Ok(()) => {
+                    let expanded = expand_check_command(command, number);
+                    let output_log = land_check_log_path(root, number);
+                    let tree_verified = tree_verified_for_land(root, commit);
+                    let res = execute_check(
+                        &wt_path,
+                        &main_checkout,
+                        &expanded,
+                        output_log,
+                        tree_verified,
+                        &dispatch_cfg.env,
+                        timeout,
+                    );
+                    match res {
+                        Ok(report) if report.passed => match record_land_passed(root, commit) {
+                            Ok(()) => Ok(report),
+                            Err(err) => Err(err),
+                        },
+                        other => other,
+                    }
+                }
+            }
+        }
     };
+
     if ephemeral {
         let remove_res = remove_land_worktree(root, &wt_rel, &wt_path);
         match (check_res, remove_res) {
@@ -575,11 +660,91 @@ pub fn run_land_check(
     }
 }
 
+#[cfg(unix)]
+fn kill_process_group_signal(pid: u32, signal: libc::c_int) {
+    if let Ok(pgid) = libc::pid_t::try_from(pid) {
+        if pgid > 0 {
+            // SAFETY: `pid` is the leader of the child process group created via `process_group(0)`.
+            unsafe {
+                libc::killpg(pgid, signal);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group_signal(_pid: u32, _signal: i32) {}
+
+fn terminate_process_group(child: &mut std::process::Child, pid: u32) {
+    #[cfg(unix)]
+    {
+        kill_process_group_signal(pid, libc::SIGTERM);
+        let grace_deadline = Instant::now() + Duration::from_millis(200);
+        let mut reaped = false;
+        while Instant::now() < grace_deadline {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    reaped = true;
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+        kill_process_group_signal(pid, libc::SIGKILL);
+        if !reaped {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn push_bounded_tail(tail: &mut VecDeque<u8>, chunk: &[u8], max_bytes: usize) {
+    if max_bytes == 0 || chunk.is_empty() {
+        return;
+    }
+    if chunk.len() >= max_bytes {
+        tail.clear();
+        tail.extend(&chunk[chunk.len() - max_bytes..]);
+        return;
+    }
+    let overflow = (tail.len() + chunk.len()).saturating_sub(max_bytes);
+    if overflow > 0 {
+        tail.drain(..overflow);
+    }
+    tail.extend(chunk);
+}
+
+struct StreamedOutput {
+    tail: VecDeque<u8>,
+    read_err: Option<std::io::Error>,
+    write_err: Option<std::io::Error>,
+}
+
+fn format_timeout(duration: Duration) -> String {
+    if duration.as_secs() > 0 && duration.subsec_millis() == 0 {
+        format!("{}s", duration.as_secs())
+    } else if duration.as_secs() > 0 {
+        format!("{:.1}s", duration.as_secs_f64())
+    } else {
+        format!("{}ms", duration.as_millis())
+    }
+}
+
 fn execute_check(
     wt_path: &Path,
+    main_checkout: &Path,
     expanded: &str,
     output_log: PathBuf,
     tree_verified: bool,
+    dispatch_env: &BTreeMap<String, String>,
+    timeout: Duration,
 ) -> Result<CheckReport, String> {
     blyte_agent::gate_slots::enable();
     let _slot_guard = if blyte_agent::gate_slots::nested() {
@@ -590,11 +755,26 @@ fn execute_check(
         let (guard, _waited) = blyte_agent::gate_slots::acquire(
             max_slots,
             &blyte_agent::gate_slots::slot_dir(),
-            std::time::Duration::from_millis(200),
+            Duration::from_millis(200),
         )
         .map_err(|e| format!("could not acquire a gate slot for the land check: {e}"))?;
         Some(guard)
     };
+
+    if let Some(parent) = output_log.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "could not write the land check output to {}: {e}",
+                output_log.display()
+            )
+        })?;
+    }
+    let mut log_file = std::fs::File::create(&output_log).map_err(|e| {
+        format!(
+            "could not write the land check output to {}: {e}",
+            output_log.display()
+        )
+    })?;
 
     let (mut reader, writer) =
         std::io::pipe().map_err(|e| format!("could not run the land check: {e}"))?;
@@ -610,20 +790,23 @@ fn execute_check(
         .stdin(Stdio::null())
         .stdout(Stdio::from(writer))
         .stderr(Stdio::from(writer_err));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     blyte_agent::shell::scrub_harness(&mut command);
     if let Some(no_sccache) = std::env::var_os("BLYTE_NO_SCCACHE").filter(|v| !v.is_empty()) {
         command.env("BLYTE_NO_SCCACHE", no_sccache);
     }
-    let main_checkout = match crate::config::main_checkout(wt_path) {
-        Some(main) => main,
-        None => wt_path.to_path_buf(),
-    };
-    let empty_env = std::collections::BTreeMap::new();
+    for (k, v) in dispatch_env {
+        command.env(k, v);
+    }
     let sccache_cfg = crate::dispatch::apply_build_politeness_and_sccache(
         &mut command,
-        &main_checkout,
+        main_checkout,
         wt_path,
-        &empty_env,
+        dispatch_env,
         true,
     );
     command.env(blyte_agent::gate_slots::IN_GATE_ENV, "1");
@@ -632,40 +815,122 @@ fn execute_check(
     } else {
         command.env_remove(LAND_TREE_VERIFIED_ENV);
     }
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("could not run the land check: {e}"))?;
-    drop(command);
 
-    let mut output_bytes = Vec::new();
-    let read_res = reader.read_to_end(&mut output_bytes);
-    let wait_res = child
-        .wait()
-        .map_err(|e| format!("could not run the land check: {e}"));
+    let spawn_res = command.spawn();
+    drop(command);
+    let mut child = match spawn_res {
+        Ok(child) => child,
+        Err(e) => {
+            if let Some(ref sccache) = sccache_cfg {
+                crate::dispatch::stop_sccache_server(sccache);
+            }
+            return Err(format!("could not run the land check: {e}"));
+        }
+    };
+    let pid = child.id();
+
+    let reader_handle = std::thread::spawn(move || {
+        let mut tail = VecDeque::with_capacity(CHECK_OUTPUT_TAIL_BUFFER_BYTES.min(8192));
+        let mut buf = [0u8; 8192];
+        let mut read_err = None;
+        let mut write_err = None;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let chunk = &buf[..n];
+                    push_bounded_tail(&mut tail, chunk, CHECK_OUTPUT_TAIL_BUFFER_BYTES);
+                    if write_err.is_none() {
+                        if let Err(err) = log_file.write_all(chunk) {
+                            write_err = Some(err);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    read_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if write_err.is_none() {
+            if let Err(err) = log_file.flush() {
+                write_err = Some(err);
+            }
+        }
+        StreamedOutput {
+            tail,
+            read_err,
+            write_err,
+        }
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut poll = Duration::from_millis(5);
+    let mut timed_out = false;
+    let wait_res = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    timed_out = true;
+                    terminate_process_group(&mut child, pid);
+                    break Err(String::new());
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(poll.min(remaining));
+                poll = (poll * 2).min(Duration::from_millis(50));
+            }
+            Err(e) => {
+                terminate_process_group(&mut child, pid);
+                break Err(format!("could not run the land check: {e}"));
+            }
+        }
+    };
+
+    let mut streamed = match reader_handle.join() {
+        Ok(output) => output,
+        Err(_) => {
+            if let Some(ref sccache) = sccache_cfg {
+                crate::dispatch::stop_sccache_server(sccache);
+            }
+            return Err("could not run the land check: output reader thread panicked".to_string());
+        }
+    };
+
     if let Some(ref sccache) = sccache_cfg {
         crate::dispatch::stop_sccache_server(sccache);
     }
-    let status = wait_res?;
-    read_res.map_err(|e| format!("could not run the land check: {e}"))?;
 
-    if let Some(parent) = output_log.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "could not write the land check output to {}: {e}",
-                output_log.display()
-            )
-        })?;
-    }
-    std::fs::write(&output_log, &output_bytes).map_err(|e| {
-        format!(
-            "could not write the land check output to {}: {e}",
+    let output_tail = tail_utf8(streamed.tail.make_contiguous(), CHECK_OUTPUT_TAIL_BYTES);
+
+    if timed_out {
+        let mut msg = format!(
+            "the landing check timed out after {} (set {LAND_CHECK_TIMEOUT_ENV} to adjust): {expanded}\nfull output: {}",
+            format_timeout(timeout),
             output_log.display()
-        )
-    })?;
+        );
+        if !output_tail.is_empty() {
+            msg.push('\n');
+            msg.push_str(&output_tail);
+        }
+        return Err(msg);
+    }
+
+    let status = wait_res?;
+    if let Some(err) = streamed.read_err {
+        return Err(format!("could not run the land check: {err}"));
+    }
+    if let Some(err) = streamed.write_err {
+        return Err(format!(
+            "could not write the land check output to {}: {err}",
+            output_log.display()
+        ));
+    }
 
     let exit_code = status.code();
     let passed = exit_code == Some(0);
-    let output_tail = tail_utf8(&output_bytes, CHECK_OUTPUT_TAIL_BYTES);
     Ok(CheckReport {
         passed,
         exit_code,

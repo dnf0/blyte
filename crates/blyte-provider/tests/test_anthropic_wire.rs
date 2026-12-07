@@ -234,6 +234,7 @@ fn parses_text_and_tool_use_response() {
         Usage {
             input: 1200,
             cached: 400,
+            cache_write: 0,
             output: 80,
             thinking: 0,
         }

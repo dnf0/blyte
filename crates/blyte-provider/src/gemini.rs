@@ -1446,11 +1446,9 @@ impl Gemini {
         let usage = if let Some(u) = v.get("usageMetadata") {
             let n = |k: &str| u.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
             Usage {
-                // promptTokenCount INCLUDES cached tokens, so subtract to get what was actually
-                // fresh. Reporting the raw figure would overstate the cost of a well-cached
-                // turn, which is the number this harness exists to reduce.
                 input: n("promptTokenCount").saturating_sub(n("cachedContentTokenCount")),
                 cached: n("cachedContentTokenCount"),
+                cache_write: 0,
                 output: n("candidatesTokenCount"),
                 thinking: n("thoughtsTokenCount"),
             }

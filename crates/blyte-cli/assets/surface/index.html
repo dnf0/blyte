@@ -227,7 +227,12 @@
       </div>
     </aside>
 
-    <div class="workspace">
+    <div id="narrow-pane-bar" class="narrow-pane-bar" role="tablist" aria-label="Workspace pane">
+      <button type="button" id="narrow-pane-chat" class="narrow-pane-btn active" data-narrow-pane="chat" role="tab" aria-selected="true">Chat</button>
+      <button type="button" id="narrow-pane-map" class="narrow-pane-btn" data-narrow-pane="map" role="tab" aria-selected="false">Runs / Map</button>
+    </div>
+
+    <div class="workspace" data-narrow-pane="chat">
       <section class="pane-left" aria-label="Work surface">
         <div class="pane-head">
           <div id="mode" role="tablist" aria-label="Mode">

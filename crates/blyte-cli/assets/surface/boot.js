@@ -1,4 +1,71 @@
+    let narrowPane = "chat";
+
+    function renderNarrowPaneChrome() {
+      if (typeof document === "undefined") return;
+      const ws = typeof document.querySelector === "function"
+        ? document.querySelector(".workspace")
+        : null;
+      if (ws && typeof ws.setAttribute === "function") {
+        ws.setAttribute("data-narrow-pane", narrowPane);
+      }
+      const chatBtn = document.getElementById("narrow-pane-chat");
+      if (chatBtn) {
+        const isChat = narrowPane === "chat";
+        if (chatBtn.classList && typeof chatBtn.classList.toggle === "function") {
+          chatBtn.classList.toggle("active", isChat);
+        }
+        if (typeof chatBtn.setAttribute === "function") {
+          chatBtn.setAttribute("aria-selected", isChat ? "true" : "false");
+        }
+      }
+      const mapBtn = document.getElementById("narrow-pane-map");
+      if (mapBtn) {
+        const isMap = narrowPane === "map";
+        if (mapBtn.classList && typeof mapBtn.classList.toggle === "function") {
+          mapBtn.classList.toggle("active", isMap);
+        }
+        if (typeof mapBtn.setAttribute === "function") {
+          mapBtn.setAttribute("aria-selected", isMap ? "true" : "false");
+        }
+      }
+    }
+
+    function setNarrowPane(nextPane) {
+      const normalized = nextPane === "map" ? "map" : "chat";
+      if (narrowPane === normalized) {
+        renderNarrowPaneChrome();
+        return;
+      }
+      narrowPane = normalized;
+      renderNarrowPaneChrome();
+      if (
+        narrowPane === "map" &&
+        mapTab === "system" &&
+        mapState &&
+        mapState.status === "ok" &&
+        typeof requestAnimationFrame === "function"
+      ) {
+        requestAnimationFrame(() => drawSystemEdges(mapState.data));
+      }
+    }
+
     function bindEvents() {
+      const narrowChatBtn = document.getElementById("narrow-pane-chat");
+      if (narrowChatBtn) {
+        narrowChatBtn.addEventListener("click", () => {
+          setNarrowPane("chat");
+        });
+      }
+
+      const narrowMapBtn = document.getElementById("narrow-pane-map");
+      if (narrowMapBtn) {
+        narrowMapBtn.addEventListener("click", () => {
+          setNarrowPane("map");
+        });
+      }
+
+      renderNarrowPaneChrome();
+
       document.getElementById("mode-design").addEventListener("click", () => {
         switchMode("design", null);
       });
@@ -225,6 +292,7 @@
         const useBtn = e.target.closest("[data-report-use]");
         if (useBtn) {
           useReportInConversation(useBtn.dataset.reportUse);
+          setNarrowPane("chat");
           return;
         }
         const actionBtn = e.target.closest("[data-action][data-run-key]");
@@ -235,6 +303,7 @@
             postDecision(key, action, "", true);
           } else if (action === "hold") {
             closeReport();
+            setNarrowPane("chat");
             pendingNoteAction.set(key, "hold");
             noteErrors.delete(key);
             renderAll(true);
@@ -277,6 +346,7 @@
           if (filterBtn) {
             const group = filterBtn.dataset.runLogFilterGroup || "";
             focusedGroup = group || null;
+            setNarrowPane("chat");
             if (mode !== "review") {
               switchMode("review", group || null);
             } else {
@@ -289,6 +359,7 @@
             const runKey = openRunLogKey;
             const group = openRunLogGroup || "";
             closeRunLog(false);
+            setNarrowPane("chat");
             openRunInReview(runKey, group);
           }
         });
@@ -303,6 +374,7 @@
       const reviewPillEl = document.getElementById("review-pill");
       if (reviewPillEl) {
         reviewPillEl.addEventListener("click", () => {
+          setNarrowPane("chat");
           switchMode("review", null);
           const queueEl = document.getElementById("queue");
           if (queueEl) {
@@ -325,6 +397,7 @@
             closeReport();
           }
           setMapTab("runs");
+          setNarrowPane("map");
         });
       }
 
@@ -412,6 +485,7 @@
             throw new Error("map change review button is missing data-map-change-open-review-key");
           }
           const group = openReviewBtn.dataset.mapChangeOpenReviewGroup || "";
+          setNarrowPane("chat");
           openRunInReview(runKey, group);
           return;
         }
@@ -565,6 +639,7 @@
         const reportOpenBtn = e.target.closest("[data-report-open]");
         if (reportOpenBtn) {
           openReport(reportOpenBtn.dataset.reportOpen);
+          setNarrowPane("map");
           return;
         }
 
