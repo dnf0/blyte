@@ -1,9 +1,9 @@
-//! `read` keeps long lines whole up to READ_LINE_CHARS: a plan's 640-character contract line was
-//! clipped at 500 and the model never saw it. Command output keeps MAX_LINE_CHARS.
+//! Both `read` and command output keep long lines intact when total output fits under
+//! `MAX_OUTPUT_CHARS`, eliding head and tail only past `MAX_OUTPUT_CHARS`.
 
 use blyte_agent::fs::LocalFs;
 use blyte_agent::shell::LocalShell;
-use blyte_agent::tools::{execute, MAX_LINE_CHARS, READ_LINE_CHARS};
+use blyte_agent::tools::{execute, MAX_OUTPUT_CHARS};
 use serde_json::json;
 
 fn write(d: &tempfile::TempDir, name: &str, body: &str) {
@@ -26,13 +26,14 @@ fn read_keeps_a_long_line_whole() {
         o.content.contains(&line),
         "the whole 1,510-character line must come back"
     );
-    assert!(!o.content.contains("clipped by blyte"));
+    assert!(!o.content.contains("elided by blyte"));
 }
 
 #[test]
-fn read_still_clips_a_minified_line() {
+fn read_caps_a_minified_line_over_output_cap() {
     let d = tempfile::tempdir().unwrap();
-    write(&d, "app.min.js", &"y".repeat(50_000));
+    let body = format!("START{}END", "y".repeat(100_000));
+    write(&d, "app.min.js", &body);
     let o = execute(
         d.path(),
         &LocalShell,
@@ -40,18 +41,21 @@ fn read_still_clips_a_minified_line() {
         "read",
         &json!({"path": "app.min.js"}),
     );
-    assert!(o.content.contains("clipped by blyte"));
+    assert!(o.content.contains("chars elided by blyte"));
+    assert!(o.content.contains("START"), "head kept");
+    assert!(o.content.ends_with("END"), "tail kept");
     assert!(
-        o.content.chars().count() < READ_LINE_CHARS + 200,
+        o.content.chars().count() <= MAX_OUTPUT_CHARS + 200,
         "{}",
-        o.content.len()
+        o.content.chars().count()
     );
 }
 
 #[test]
-fn command_output_keeps_the_short_line_cap() {
+fn command_output_keeps_long_lines_under_output_cap() {
     let d = tempfile::tempdir().unwrap();
-    write(&d, "plan.md", &format!("{}\n", "z".repeat(1_500)));
+    let line = format!("head_{}_tail", "z".repeat(1_500));
+    write(&d, "plan.md", &format!("{line}\n"));
     let o = execute(
         d.path(),
         &LocalShell,
@@ -59,7 +63,9 @@ fn command_output_keeps_the_short_line_cap() {
         "bash",
         &json!({"command": "cat plan.md"}),
     );
-    assert!(o.content.contains("clipped by blyte"));
-    assert!(o.content.chars().count() < MAX_LINE_CHARS + 200);
-    const { assert!(READ_LINE_CHARS > MAX_LINE_CHARS) };
+    assert!(
+        o.content.contains(&line),
+        "long line under MAX_OUTPUT_CHARS must not be clipped"
+    );
+    assert!(!o.content.contains("elided by blyte"));
 }

@@ -94,7 +94,7 @@ sequenceDiagram
 
 | Tool | Scope | Implementation & bounds |
 |---|---|---|
-| `read` / `write` / `edit` | All runs | Via `Fs`; `read` capped at 2,000 lines & 2,000 chars/line; `edit` requires unique exact match |
+| `read` / `write` / `edit` | All runs | Via `Fs`; `read` capped at 2,000 lines & 60K chars; `edit` requires unique exact match |
 | `bash` | All runs | Persistent `bash -l` user session (`cd`/`export` carry over); 5 min timeout, 400-line head/tail; separate harness subshell runs gates/probes |
 | `grep` / `glob` | All runs | In-process ripgrep/ignore locally (container fallback `rg`/`grep`/`git ls-files`); 200 matches, 500-char line excerpts |
 | `blyte`, `surfaces`, `tell`, `publish`, `land` | Surface only | Host orchestration, inter-surface messaging, PR publishing, gated squash-merge landing |

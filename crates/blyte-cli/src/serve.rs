@@ -199,6 +199,7 @@ pub fn surface_page_html() -> &'static str {
 }
 const MAX_WAIT_MS: u64 = 25_000;
 const RECONCILE_POLL_WAIT: Duration = Duration::from_millis(50);
+const MCP_DISK_SYNC_INTERVAL: Duration = Duration::from_secs(5);
 const TOKEN_BYTES: usize = 32;
 const MAX_PEER_TEXT_BYTES: usize = 16_384;
 const MAX_PEER_REPO_CHARS: usize = 200;
@@ -2800,6 +2801,7 @@ fn mcp_server_response(surface: &Surface, snapshot: crate::mcp::McpServerSnapsho
 }
 
 fn handle_mcp_list_servers(surface: &Surface) -> Response {
+    let _ = surface.mcp.sync_from_disk_if_changed();
     let auth_store = match load_mcp_auth_store(surface) {
         Ok(store) => store,
         Err(resp) => return resp,
@@ -5143,13 +5145,16 @@ fn spawn_reconcile_timer(surface: Arc<Surface>) -> ReconcileTimerGuard {
     let handle = std::thread::spawn(move || {
         let mut after = surface.session.info().last_seq;
         let mut next_tick = Instant::now();
+        let mut next_mcp_sync = Instant::now() + MCP_DISK_SYNC_INTERVAL;
         let mut seen_errors: HashSet<String> = HashSet::new();
         while !thread_stop.load(Ordering::Acquire) {
+            let now = Instant::now();
             let wait = if surface.reconcile_requested.load(Ordering::Acquire) {
                 Duration::ZERO
             } else {
                 next_tick
-                    .saturating_duration_since(Instant::now())
+                    .saturating_duration_since(now)
+                    .min(next_mcp_sync.saturating_duration_since(now))
                     .min(RECONCILE_POLL_WAIT)
             };
             let entries = surface.session.entries_after(after, wait);
@@ -5181,6 +5186,10 @@ fn spawn_reconcile_timer(surface: Arc<Surface>) -> ReconcileTimerGuard {
                     }
                 }
                 next_tick = Instant::now() + RECONCILE_SAFETY_NET_INTERVAL;
+            }
+            if Instant::now() >= next_mcp_sync {
+                let _ = surface.mcp.sync_from_disk_if_changed();
+                next_mcp_sync = Instant::now() + MCP_DISK_SYNC_INTERVAL;
             }
         }
     });

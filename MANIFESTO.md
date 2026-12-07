@@ -58,8 +58,8 @@ Every feature — in the core or on the surface — still has to earn its place,
 
 When the prompt grows past a budget, the oldest turns fold into a one-line digest per tool call.
 No model summarises them, because summaries did not pay for themselves, and a tool for recovering
-elided content goes unused ([*An Empirical Study of Harness Design for Coding Agents*](https://arxiv.org/abs/2609.20804)). Tool output is cut by rule: 500 characters a line, 60K a
-result, head and tail kept. Rules are cheap, predictable and testable. Cleverness is none of those.
+elided content goes unused ([*An Empirical Study of Harness Design for Coding Agents*](https://arxiv.org/abs/2609.20804)). Tool output is cut by rule: 60K characters a result,
+head and tail kept. Rules are cheap, predictable and testable. Cleverness is none of those.
 
 ## 6. The harness's own time is overhead to eliminate
 

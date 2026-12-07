@@ -618,42 +618,26 @@ pub const READ_LINE_BUDGET: usize = 2_000;
 /// truncated search reads as truncated rather than as a complete answer with few hits.
 pub const MAX_MATCHES: usize = 200;
 
-/// Longest line kept whole. Minified code puts megabytes on one line, which a line budget alone
-/// never catches: a single grep over node_modules overflowed a 1,048,576-token request.
+/// Target excerpt budget for `grep` matches inside long lines. Minified code puts megabytes on one
+/// line; centering around each match keeps hits readable without flooding output.
 pub const MAX_LINE_CHARS: usize = 500;
 
-/// Longest line `read` keeps whole. Larger than `MAX_LINE_CHARS` because a file the model asked
-/// for is the point, not noise: a plan's 640-character contract line was clipped at 500 and the
-/// model spent three turns failing to see it. Minified files are still clipped, here and by
-/// `MAX_OUTPUT_CHARS`.
+/// Retained for public API compatibility with `bound_output_with`; tool output is bounded by
+/// `OUTPUT_LINE_BUDGET` / `READ_LINE_BUDGET` and `MAX_OUTPUT_CHARS` rather than per-line clipping.
 pub const READ_LINE_CHARS: usize = 2_000;
 
-/// Most characters a single tool result may carry (about 15K tokens), after line clipping and
-/// line distillation. The final guarantee that one result cannot swamp the context.
+/// Most characters a single tool result may carry (about 15K tokens), after line distillation.
+/// The final guarantee that one result cannot swamp the context.
 pub const MAX_OUTPUT_CHARS: usize = 60_000;
 
-/// `bound_output_lines` with a caller-chosen line length (`read` uses `READ_LINE_CHARS`).
-pub fn bound_output_with(text: &str, line_budget: usize, line_chars: usize) -> String {
-    let clipped: Vec<String> = text
-        .lines()
-        .map(|l| {
-            let n = l.chars().count();
-            if n > line_chars {
-                let head: String = l.chars().take(line_chars).collect();
-                format!(
-                    "{head} …[{} more chars clipped by blyte; the grep tool shows the text around a match]",
-                    n - line_chars
-                )
-            } else {
-                l.to_string()
-            }
-        })
-        .collect();
-    let mut joined = clipped.join("\n");
-    if text.ends_with('\n') {
-        joined.push('\n');
-    }
-    let distilled = distil(&joined, line_budget);
+/// `bound_output_lines` with an ignored per-line length argument, kept for API compatibility.
+pub fn bound_output_with(text: &str, line_budget: usize, _line_chars: usize) -> String {
+    bound_output_lines(text, line_budget)
+}
+
+/// `bound_output` with a caller-chosen line budget (`read` uses `READ_LINE_BUDGET`).
+pub fn bound_output_lines(text: &str, line_budget: usize) -> String {
+    let distilled = distil(text, line_budget);
     let total = distilled.chars().count();
     if total <= MAX_OUTPUT_CHARS {
         return distilled;
@@ -668,13 +652,8 @@ pub fn bound_output_with(text: &str, line_budget: usize, line_chars: usize) -> S
     )
 }
 
-/// `bound_output` with a caller-chosen line budget (`read` uses `READ_LINE_BUDGET`).
-pub fn bound_output_lines(text: &str, line_budget: usize) -> String {
-    bound_output_with(text, line_budget, MAX_LINE_CHARS)
-}
-
-/// Bound a tool's output by size: clip over-long lines, distil to `OUTPUT_LINE_BUDGET` lines,
-/// then cap the total, keeping head and tail. Ordinary output passes through unchanged.
+/// Bound a tool's output by size: distil to `OUTPUT_LINE_BUDGET` lines, then cap the total at
+/// `MAX_OUTPUT_CHARS`, keeping head and tail. Output within both limits passes through unchanged.
 pub fn bound_output(text: &str) -> String {
     bound_output_lines(text, OUTPUT_LINE_BUDGET)
 }
@@ -1667,9 +1646,7 @@ pub fn execute_with_timeout_for_mode_and_redactor(
     let mut outcome =
         execute_unbounded(root, shell, fs, name, args, ceiling.min(timeout), allow_mcp);
     outcome.content = if name == "read" {
-        bound_output_with(&outcome.content, READ_LINE_BUDGET, READ_LINE_CHARS)
-    } else if name == "grep" {
-        bound_output_with(&outcome.content, OUTPUT_LINE_BUDGET, READ_LINE_CHARS)
+        bound_output_lines(&outcome.content, READ_LINE_BUDGET)
     } else {
         bound_output_lines(&outcome.content, OUTPUT_LINE_BUDGET)
     };

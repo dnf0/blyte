@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -193,8 +193,12 @@ impl McpAuthStore {
         if let Some(cached) = auth_store_cache_get(path, &fp) {
             return Ok(cached);
         }
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
+        Self::load_uncached(path)
+    }
+
+    fn load_uncached(path: &Path) -> Result<Self, McpOAuthError> {
+        let mut file = match std::fs::File::open(path) {
+            Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 auth_store_cache_invalidate(path);
                 return Ok(Self::default());
@@ -206,6 +210,10 @@ impl McpAuthStore {
                 )));
             }
         };
+        let fp = file.metadata().ok().map(|m| auth_store_fingerprint(&m));
+        let mut text = String::new();
+        file.read_to_string(&mut text)
+            .map_err(|e| McpOAuthError::Io(format!("cannot read {}: {e}", path.display())))?;
         let store: Self = if text.trim().is_empty() {
             Self::default()
         } else {
@@ -213,11 +221,19 @@ impl McpAuthStore {
                 McpOAuthError::Config(format!("invalid MCP auth store {}: {e}", path.display()))
             })?
         };
-        auth_store_cache_put(path, fp, store.clone());
+        if let Some(fp) = fp {
+            auth_store_cache_put(path, fp, store.clone());
+        } else {
+            auth_store_cache_invalidate(path);
+        }
         Ok(store)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), McpOAuthError> {
+        with_auth_store_lock(path, || self.save_unlocked(path))
+    }
+
+    fn save_unlocked(&self, path: &Path) -> Result<(), McpOAuthError> {
         let (parent, file_name) = auth_store_path_parts(path)?;
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| {
@@ -255,10 +271,10 @@ impl McpAuthStore {
         F: FnOnce(&mut Self) -> Result<(bool, T), McpOAuthError>,
     {
         with_auth_store_lock(path, || {
-            let mut store = Self::load(path)?;
+            let mut store = Self::load_uncached(path)?;
             let (dirty, out) = f(&mut store)?;
             if dirty {
-                store.save(path)?;
+                store.save_unlocked(path)?;
             }
             Ok(out)
         })
@@ -315,9 +331,16 @@ fn auth_store_path_parts(path: &Path) -> Result<(&Path, &str), McpOAuthError> {
     Ok((parent, file_name))
 }
 
-fn auth_store_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+fn lock_path_mutex(lock_path: &Path) -> Result<Arc<Mutex<()>>, McpOAuthError> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let registry = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = registry
+        .lock()
+        .map_err(|_| McpOAuthError::Io("MCP auth store lock registry is poisoned".to_string()))?;
+    Ok(Arc::clone(
+        map.entry(lock_path.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    ))
 }
 
 #[cfg(unix)]
@@ -327,33 +350,32 @@ struct AuthStoreFileLock {
 
 #[cfg(unix)]
 impl AuthStoreFileLock {
-    fn acquire(path: &Path) -> Result<Self, McpOAuthError> {
+    fn acquire_lock_file(parent: &Path, lock_path: &Path) -> Result<Self, McpOAuthError> {
         use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
-        let (parent, file_name) = auth_store_path_parts(path)?;
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| {
                 McpOAuthError::Io(format!("cannot create {}: {e}", parent.display()))
             })?;
             set_dir_permissions_0700(parent)?;
         }
-        let lock_path = parent.join(format!(".{file_name}.lock"));
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
             .mode(0o600)
-            .open(&lock_path)
+            .open(lock_path)
             .map_err(|e| {
                 McpOAuthError::Io(format!(
                     "cannot open lock file {}: {e}",
                     lock_path.display()
                 ))
             })?;
-        set_file_permissions_0600(&lock_path)?;
+        set_file_permissions_0600(lock_path)?;
         let fd = file.as_raw_fd();
         loop {
+            // SAFETY: `fd` is a valid open file descriptor owned by `file`.
             let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
             if rc == 0 {
                 return Ok(Self { file });
@@ -374,22 +396,52 @@ impl AuthStoreFileLock {
 impl Drop for AuthStoreFileLock {
     fn drop(&mut self) {
         use std::os::unix::io::AsRawFd;
+        // SAFETY: `self.file` is an open file descriptor owned by this guard.
         let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
     }
+}
+
+fn with_lock_file<T, F>(parent: &Path, lock_path: &Path, f: F) -> Result<T, McpOAuthError>
+where
+    F: FnOnce() -> Result<T, McpOAuthError>,
+{
+    let mutex = lock_path_mutex(lock_path)?;
+    let _in_process = mutex
+        .lock()
+        .map_err(|_| McpOAuthError::Io("MCP auth store lock is poisoned".to_string()))?;
+    #[cfg(unix)]
+    let _file_lock = AuthStoreFileLock::acquire_lock_file(parent, lock_path)?;
+    #[cfg(not(unix))]
+    let _ = parent;
+    f()
 }
 
 fn with_auth_store_lock<T, F>(path: &Path, f: F) -> Result<T, McpOAuthError>
 where
     F: FnOnce() -> Result<T, McpOAuthError>,
 {
-    let _in_process = auth_store_mutex()
-        .lock()
-        .map_err(|_| McpOAuthError::Io("MCP auth store lock is poisoned".to_string()))?;
-    #[cfg(unix)]
-    let _file_lock = AuthStoreFileLock::acquire(path)?;
-    #[cfg(not(unix))]
-    let _ = auth_store_path_parts(path)?;
-    f()
+    let (parent, file_name) = auth_store_path_parts(path)?;
+    let lock_path = parent.join(format!(".{file_name}.lock"));
+    with_lock_file(parent, &lock_path, f)
+}
+
+fn with_server_refresh_lock<T, F>(
+    auth_store_path: &Path,
+    server_name: &str,
+    f: F,
+) -> Result<T, McpOAuthError>
+where
+    F: FnOnce() -> Result<T, McpOAuthError>,
+{
+    let (parent, file_name) = auth_store_path_parts(auth_store_path)?;
+    let digest = Sha256::digest(server_name.as_bytes());
+    let mut suffix = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(suffix, "{byte:02x}");
+    }
+    let lock_path = parent.join(format!(".{file_name}.refresh-{suffix}.lock"));
+    with_lock_file(parent, &lock_path, f)
 }
 
 #[cfg(unix)]
@@ -772,6 +824,27 @@ pub fn prepare_oauth_flow_with_config(
     })
 }
 
+/// Result of recovering or refreshing an OAuth access token for an MCP server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenRecovery {
+    pub auth: StoredServerAuth,
+    pub adopted_from_disk: bool,
+}
+
+fn is_fresh_adoptable_token(
+    entry: &StoredServerAuth,
+    failed_access_token: Option<&str>,
+    now_secs: u64,
+) -> bool {
+    let Some(disk_token) = entry.access_token.as_deref().filter(|t| !t.is_empty()) else {
+        return false;
+    };
+    if entry.is_expired_or_near_expiry(now_secs, DEFAULT_EXPIRY_MARGIN_SECS) {
+        return false;
+    }
+    failed_access_token != Some(disk_token)
+}
+
 pub fn refresh_access_token(
     auth_store_path: &Path,
     server_name: &str,
@@ -797,36 +870,89 @@ pub fn refresh_access_token_with_config(
     oauth_config: Option<&crate::mcp::config::ResolvedOAuthClientConfig>,
     http_timeout: Duration,
 ) -> Result<StoredServerAuth, McpOAuthError> {
-    let store = McpAuthStore::load(auth_store_path)?;
-    let existing = store
-        .get(server_name)
-        .filter(|entry| entry.server_url == server_url)
-        .cloned()
-        .ok_or_else(|| {
-            McpOAuthError::RefreshFailed(format!(
-                "no stored OAuth credentials for MCP server '{server_name}'"
-            ))
+    with_server_refresh_lock(auth_store_path, server_name, || {
+        let store = with_auth_store_lock(auth_store_path, || {
+            McpAuthStore::load_uncached(auth_store_path)
         })?;
-    refresh_access_token_from_entry(
-        auth_store_path,
-        server_name,
-        server_url,
-        existing,
-        www_authenticate,
-        oauth_config,
-        http_timeout,
-    )
+        let existing = store
+            .get(server_name)
+            .filter(|entry| entry.server_url == server_url)
+            .cloned()
+            .ok_or_else(|| {
+                McpOAuthError::RefreshFailed(format!(
+                    "no stored OAuth credentials for MCP server '{server_name}'"
+                ))
+            })?;
+        let recovery = refresh_access_token_from_entry(
+            auth_store_path,
+            server_name,
+            server_url,
+            existing,
+            None,
+            www_authenticate,
+            oauth_config,
+            http_timeout,
+        )?;
+        Ok(recovery.auth)
+    })
 }
 
+/// Recovers an OAuth token under an advisory per-server file lock.
+/// Re-reads `mcp-auth.json` from disk first and adopts an existing non-expired token if another
+/// surface already rotated or refreshed it; otherwise performs a serialized refresh-token exchange.
+pub fn refresh_or_adopt_access_token_with_config(
+    auth_store_path: &Path,
+    server_name: &str,
+    server_url: &str,
+    failed_access_token: Option<&str>,
+    www_authenticate: Option<&str>,
+    oauth_config: Option<&crate::mcp::config::ResolvedOAuthClientConfig>,
+    http_timeout: Duration,
+) -> Result<TokenRecovery, McpOAuthError> {
+    with_server_refresh_lock(auth_store_path, server_name, || {
+        let store = with_auth_store_lock(auth_store_path, || {
+            McpAuthStore::load_uncached(auth_store_path)
+        })?;
+        let existing = store
+            .get(server_name)
+            .filter(|entry| entry.server_url == server_url)
+            .cloned()
+            .ok_or_else(|| {
+                McpOAuthError::RefreshFailed(format!(
+                    "no stored OAuth credentials for MCP server '{server_name}'"
+                ))
+            })?;
+        let now = now_unix_secs()?;
+        if is_fresh_adoptable_token(&existing, failed_access_token, now) {
+            return Ok(TokenRecovery {
+                auth: existing,
+                adopted_from_disk: true,
+            });
+        }
+        refresh_access_token_from_entry(
+            auth_store_path,
+            server_name,
+            server_url,
+            existing,
+            failed_access_token,
+            www_authenticate,
+            oauth_config,
+            http_timeout,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn refresh_access_token_from_entry(
     auth_store_path: &Path,
     server_name: &str,
     server_url: &str,
     existing: StoredServerAuth,
+    failed_access_token: Option<&str>,
     www_authenticate: Option<&str>,
     oauth_config: Option<&crate::mcp::config::ResolvedOAuthClientConfig>,
     http_timeout: Duration,
-) -> Result<StoredServerAuth, McpOAuthError> {
+) -> Result<TokenRecovery, McpOAuthError> {
     let refresh_token = existing
         .refresh_token
         .clone()
@@ -836,6 +962,7 @@ fn refresh_access_token_from_entry(
                 "no refresh token stored for MCP server '{server_name}'"
             ))
         })?;
+    let prev_access_token = existing.access_token.clone();
 
     let agent = shared_http_agent();
     let token_endpoint = match existing.token_endpoint.clone() {
@@ -872,6 +999,7 @@ fn refresh_access_token_from_entry(
         .map_err(|e| McpOAuthError::RefreshFailed(e.to_string()))?;
 
     let now = now_unix_secs()?;
+    let used_refresh_token = refresh_token.clone();
     let updated = StoredServerAuth {
         server_url: existing.server_url,
         authorization_server: existing.authorization_server,
@@ -887,10 +1015,33 @@ fn refresh_access_token_from_entry(
     };
 
     McpAuthStore::modify(auth_store_path, |store| {
+        let Some(current) = store.get(server_name) else {
+            return Err(McpOAuthError::RefreshFailed(format!(
+                "OAuth credentials for MCP server '{server_name}' were removed during refresh"
+            )));
+        };
+        if current.server_url == server_url
+            && current.refresh_token.as_deref() != Some(used_refresh_token.as_str())
+            && current.access_token != prev_access_token
+            && is_fresh_adoptable_token(current, failed_access_token, now)
+        {
+            return Ok((
+                false,
+                TokenRecovery {
+                    auth: current.clone(),
+                    adopted_from_disk: true,
+                },
+            ));
+        }
         store.upsert(server_name, updated.clone());
-        Ok((true, ()))
-    })?;
-    Ok(updated)
+        Ok((
+            true,
+            TokenRecovery {
+                auth: updated,
+                adopted_from_disk: false,
+            },
+        ))
+    })
 }
 
 pub fn resolve_bearer_token_with_config(
@@ -937,18 +1088,45 @@ pub fn resolve_bearer_token_at_with_config(
         .as_deref()
         .is_some_and(|t| !t.is_empty())
     {
-        match refresh_access_token_from_entry(
-            auth_store_path,
-            server_name,
-            server_url,
-            entry.clone(),
-            None,
-            oauth_config,
-            http_timeout,
-        ) {
-            Ok(refreshed) => return Ok(refreshed.access_token),
-            Err(_) => return Ok(None),
-        }
+        return with_server_refresh_lock(auth_store_path, server_name, || {
+            let fresh_store = with_auth_store_lock(auth_store_path, || {
+                McpAuthStore::load_uncached(auth_store_path)
+            })?;
+            let Some(disk_entry) = fresh_store
+                .get(server_name)
+                .filter(|e| e.server_url == server_url)
+                .cloned()
+            else {
+                return Ok(None);
+            };
+            if let Some(ref token) = disk_entry.access_token {
+                if !token.is_empty()
+                    && !disk_entry.is_expired_or_near_expiry(now_secs, DEFAULT_EXPIRY_MARGIN_SECS)
+                {
+                    return Ok(Some(token.clone()));
+                }
+            }
+            if disk_entry
+                .refresh_token
+                .as_deref()
+                .is_none_or(str::is_empty)
+            {
+                return Ok(None);
+            }
+            match refresh_access_token_from_entry(
+                auth_store_path,
+                server_name,
+                server_url,
+                disk_entry,
+                None,
+                None,
+                oauth_config,
+                http_timeout,
+            ) {
+                Ok(refreshed) => Ok(refreshed.auth.access_token),
+                Err(_) => Ok(None),
+            }
+        });
     }
     Ok(None)
 }
