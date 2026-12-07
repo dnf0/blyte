@@ -381,7 +381,8 @@
     }
 
     function isQuietRunnableShellCode(rawCode) {
-      const lines = String(rawCode || "").replace(/\r\n?/g, "\n").split("\n");
+      if (typeof rawCode !== "string") return false;
+      const lines = rawCode.replace(/\r\n?/g, "\n").split("\n");
       for (const line of lines) {
         const trimmed = line.trim();
         if (!trimmed) continue;
