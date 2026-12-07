@@ -39,13 +39,9 @@ fn multibyte_text_is_never_split() {
 }
 
 #[test]
-fn the_clip_note_points_to_grep() {
+fn bound_output_preserves_long_lines_under_output_cap() {
     let long = "q".repeat(MAX_LINE_CHARS + 50);
-    let out = bound_output(&long);
-    assert!(
-        out.contains("clipped by blyte; the grep tool shows the text around a match"),
-        "{out}"
-    );
+    assert_eq!(bound_output(&long), long);
 }
 
 #[test]
