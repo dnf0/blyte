@@ -404,7 +404,7 @@ impl ChatGpt {
                         .or_else(|| v.get("error").filter(|e| !e.is_null()))
                         .unwrap_or(&v);
                     return Err(ProviderError::Api {
-                        status: chatgpt_error_status(err_obj, &v),
+                        status: chatgpt_error_status(err_obj, &v, data)?,
                         body: data.to_string(),
                     });
                 }
@@ -415,7 +415,7 @@ impl ChatGpt {
                 {
                     let err_obj = v.get("error").filter(|e| !e.is_null()).unwrap_or(&v);
                     return Err(ProviderError::Api {
-                        status: chatgpt_error_status(err_obj, &v),
+                        status: chatgpt_error_status(err_obj, &v, data)?,
                         body: data.to_string(),
                     });
                 }
@@ -637,10 +637,14 @@ fn extract_chatgpt_error_status(obj: &Value) -> Option<u16> {
     None
 }
 
-fn chatgpt_error_status(err: &Value, root: &Value) -> u16 {
+fn chatgpt_error_status(err: &Value, root: &Value, data: &str) -> Result<u16, ProviderError> {
     extract_chatgpt_error_status(err)
         .or_else(|| extract_chatgpt_error_status(root))
-        .unwrap_or(500)
+        .ok_or_else(|| {
+            ProviderError::Parse(format!(
+                "ChatGPT SSE error payload lacks a recognized status, code, or type: {data}"
+            ))
+        })
 }
 
 fn should_parse_sse_event(event_name: Option<&str>, want_text_deltas: bool) -> bool {

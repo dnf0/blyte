@@ -498,6 +498,30 @@ fn mid_stream_error_and_response_failed_classify_as_api_errors() {
 }
 
 #[test]
+fn mid_stream_error_without_recognized_status_code_or_type_fails_loudly() {
+    let cases = [
+        r#"data: {"type":"response.failed","response":{"error":{"message":"quota"}}}"#,
+        "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"something broke\"}}\n\n",
+        "event: error\ndata: {\"type\":\"error\",\"code\":\"mystery_failure\",\"message\":\"unknown\"}\n\n",
+    ];
+
+    for sse in cases {
+        let err = ChatGpt::parse_sse(sse).expect_err("unrecognized SSE error must fail");
+        match err {
+            ProviderError::Parse(msg) => {
+                assert!(
+                    msg.contains("status") && msg.contains("code") && msg.contains("type"),
+                    "error message must name missing status/code/type, got: {msg}"
+                );
+            }
+            other => panic!(
+                "expected ProviderError::Parse for SSE without recognized status/code/type ({sse}), got {other:?}"
+            ),
+        }
+    }
+}
+
+#[test]
 fn response_incomplete_records_finish_reason_and_usage() {
     let sse_with_status = [
         r#"event: response.output_item.done"#,
