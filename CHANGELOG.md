@@ -1,3 +1,9 @@
+## v0.125.0 (2026-12-07)
+
+### Feat
+
+- **publish,surface,docs**: clean up superseded PR worktrees, persist ! shell history in Cmd+K, and update roadmap (#663)
+
 ## v0.124.0 (2026-12-07)
 
 ### Feat
