@@ -398,7 +398,14 @@ fn run_open_posts_for_open_code_with_token_header_and_opens_open_url() {
     let mut out = Vec::new();
     let mut err = Vec::new();
 
-    let code = run_open(dir.path(), "alpha", &opener, &mut out, &mut err);
+    let code = run_open(
+        dir.path(),
+        dir.path(),
+        Some("alpha"),
+        &opener,
+        &mut out,
+        &mut err,
+    );
     assert_eq!(code, 0);
     let expected_url = format!("http://127.0.0.1:{}/#open=one-time-code-777", server.port);
     assert_eq!(*opened.borrow(), vec![expected_url]);
@@ -448,7 +455,14 @@ fn run_open_fails_with_surface_name_and_opens_nothing_when_server_returns_500() 
     let mut out = Vec::new();
     let mut err = Vec::new();
 
-    let code = run_open(dir.path(), "payments", &opener, &mut out, &mut err);
+    let code = run_open(
+        dir.path(),
+        dir.path(),
+        Some("payments"),
+        &opener,
+        &mut out,
+        &mut err,
+    );
     assert_eq!(code, 1);
     assert!(opened.borrow().is_empty());
     assert!(out.is_empty());
@@ -465,7 +479,14 @@ fn run_open_unknown_name_returns_1_without_calling_opener() {
     let mut out = Vec::new();
     let mut err = Vec::new();
 
-    let code = run_open(dir.path(), "ghost", &opener, &mut out, &mut err);
+    let code = run_open(
+        dir.path(),
+        dir.path(),
+        Some("ghost"),
+        &opener,
+        &mut out,
+        &mut err,
+    );
     assert_eq!(code, 1);
     assert!(opened.borrow().is_empty());
     assert!(out.is_empty());
@@ -499,7 +520,14 @@ fn run_open_missing_or_unusable_token_returns_1_without_calling_opener() {
 
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = run_open(dir.path(), "alpha", &opener, &mut out, &mut err);
+    let code = run_open(
+        dir.path(),
+        dir.path(),
+        Some("alpha"),
+        &opener,
+        &mut out,
+        &mut err,
+    );
     assert_eq!(code, 1);
     assert!(opened.borrow().is_empty());
     assert!(out.is_empty());
@@ -511,7 +539,14 @@ fn run_open_missing_or_unusable_token_returns_1_without_calling_opener() {
     std::fs::write(&token_path, "   \n  ").unwrap();
     let mut out2 = Vec::new();
     let mut err2 = Vec::new();
-    let code2 = run_open(dir.path(), "alpha", &opener, &mut out2, &mut err2);
+    let code2 = run_open(
+        dir.path(),
+        dir.path(),
+        Some("alpha"),
+        &opener,
+        &mut out2,
+        &mut err2,
+    );
     assert_eq!(code2, 1);
     assert!(opened.borrow().is_empty());
     let stderr2 = String::from_utf8(err2).unwrap();
@@ -520,7 +555,14 @@ fn run_open_missing_or_unusable_token_returns_1_without_calling_opener() {
     std::fs::write(&token_path, "line1\nline2\n").unwrap();
     let mut out3 = Vec::new();
     let mut err3 = Vec::new();
-    let code3 = run_open(dir.path(), "alpha", &opener, &mut out3, &mut err3);
+    let code3 = run_open(
+        dir.path(),
+        dir.path(),
+        Some("alpha"),
+        &opener,
+        &mut out3,
+        &mut err3,
+    );
     assert_eq!(code3, 1);
     assert!(opened.borrow().is_empty());
     let stderr3 = String::from_utf8(err3).unwrap();
@@ -702,7 +744,14 @@ fn run_open_works_for_valid_and_names_unreadable_when_unknown() {
     let opener = |url: &str| opened.borrow_mut().push(url.to_string());
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = run_open(dir.path(), "alpha", &opener, &mut out, &mut err);
+    let code = run_open(
+        dir.path(),
+        dir.path(),
+        Some("alpha"),
+        &opener,
+        &mut out,
+        &mut err,
+    );
     assert_eq!(code, 0);
     assert_eq!(opened.borrow().len(), 1);
     assert!(bad_path.exists());
@@ -711,7 +760,8 @@ fn run_open_works_for_valid_and_names_unreadable_when_unknown() {
     let mut err_missing = Vec::new();
     let code_missing = run_open(
         dir.path(),
-        "ghost",
+        dir.path(),
+        Some("ghost"),
         &opener,
         &mut out_missing,
         &mut err_missing,
@@ -799,4 +849,257 @@ fn starting_a_surface_skips_unreadable_record_and_prints_stderr_line() {
         "stderr={stderr_text}"
     );
     assert!(bad_path.exists());
+}
+
+#[test]
+fn run_open_without_name_defaults_to_current_folder_and_cli_parses_optional_name() {
+    use clap::Parser;
+    let parsed = blyte_cli::cli::Cli::try_parse_from(["blyte", "open"]).unwrap();
+    assert_eq!(
+        parsed.command,
+        Some(blyte_cli::cli::Command::Open {
+            name: None,
+            open_in: None,
+        })
+    );
+
+    let state = tempfile::tempdir().unwrap();
+    let _guard = EnvGuard::set_state_root(state.path());
+    let dir = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let folder_canon = std::fs::canonicalize(folder.path()).unwrap();
+
+    let server =
+        MockHealthServer::start_with_open_code("s00000000000000cc", Ok("folder-open-code".into()));
+    let entry = make_entry(
+        "s00000000000000cc",
+        "current-folder-surf",
+        folder_canon.to_str().unwrap(),
+        "main",
+        server.port,
+        100,
+        "idle",
+    );
+    write_entry(dir.path(), &entry).unwrap();
+
+    let token_path = surface_token_path_for_id(&entry.id).unwrap();
+    std::fs::create_dir_all(token_path.parent().unwrap()).unwrap();
+    std::fs::write(&token_path, "folder-token\n").unwrap();
+
+    let opened: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    let opener = |url: &str| opened.borrow_mut().push(url.to_string());
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_open(dir.path(), folder.path(), None, &opener, &mut out, &mut err);
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    assert_eq!(
+        *opened.borrow(),
+        vec![format!(
+            "http://127.0.0.1:{}/#open=folder-open-code",
+            server.port
+        )]
+    );
+}
+
+#[test]
+fn surface_flags_foreground_new_terminal_exit_2_with_subcommand_or_prompt() {
+    for args in [
+        &["--foreground", "surfaces"][..],
+        &["--new", "surfaces"][..],
+        &["--terminal", "surfaces"][..],
+        &["--foreground", "hello"][..],
+        &["--new", "hello"][..],
+        &["--terminal", "hello"][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_blyte"))
+            .args(args)
+            .env("BLYTE_NO_UPDATE_CHECK", "1")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {:?}, got {:?}, stderr: {}",
+            args,
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("cannot be used with a prompt or a subcommand"),
+            "unexpected stderr for {:?}: {stderr}",
+            args
+        );
+    }
+}
+
+#[test]
+fn reload_all_triggers_stale_surfaces_concurrently_before_polling() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Barrier,
+    };
+
+    let state = tempfile::tempdir().unwrap();
+    let _guard = EnvGuard::set_state_root(state.path());
+    let dir = tempfile::tempdir().unwrap();
+    let fake_bin = tempfile::tempdir().unwrap();
+    let stale_exe = fake_bin.path().join("blyte-old");
+    std::fs::write(&stale_exe, "v2-updated-binary").unwrap();
+
+    let barrier = Arc::new(Barrier::new(2));
+    let fresh_reload_hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let spawn_reload_mock = |surface_id: &'static str,
+                             old_boot: &'static str,
+                             new_boot: &'static str,
+                             reload_barrier: Option<Arc<Barrier>>,
+                             reload_hits: Arc<AtomicUsize>,
+                             stop: Arc<AtomicBool>| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let reloaded = Arc::new(AtomicBool::new(false));
+        let handle = std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first = req.lines().next().unwrap_or("");
+                        let body = if first.starts_with("GET /api/health") {
+                            format!(r#"{{"surface_id":"{surface_id}"}}"#)
+                        } else if first.starts_with("POST /api/reload") {
+                            reload_hits.fetch_add(1, Ordering::SeqCst);
+                            if let Some(ref b) = reload_barrier {
+                                b.wait();
+                            }
+                            reloaded.store(true, Ordering::SeqCst);
+                            r#"{"reloading":true}"#.to_string()
+                        } else if first.starts_with("GET /api/session") {
+                            let boot = if reloaded.load(Ordering::SeqCst) {
+                                new_boot
+                            } else {
+                                old_boot
+                            };
+                            format!(r#"{{"boot_id":"{boot}","version":"9.9.9"}}"#)
+                        } else {
+                            "{}".to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, handle)
+    };
+
+    let hits_a = Arc::new(AtomicUsize::new(0));
+    let hits_b = Arc::new(AtomicUsize::new(0));
+    let (port_a, h_a) = spawn_reload_mock(
+        "s00000000000001aa",
+        "boot-a-1",
+        "boot-a-2",
+        Some(Arc::clone(&barrier)),
+        Arc::clone(&hits_a),
+        Arc::clone(&stop),
+    );
+    let (port_b, h_b) = spawn_reload_mock(
+        "s00000000000001bb",
+        "boot-b-1",
+        "boot-b-2",
+        Some(Arc::clone(&barrier)),
+        Arc::clone(&hits_b),
+        Arc::clone(&stop),
+    );
+    let (port_fresh, h_fresh) = spawn_reload_mock(
+        "s00000000000001cc",
+        "boot-c-1",
+        "boot-c-2",
+        None,
+        Arc::clone(&fresh_reload_hits),
+        Arc::clone(&stop),
+    );
+
+    let stale_fp = blyte_cli::surface_version::BinaryFingerprint {
+        path: stale_exe.clone(),
+        size: 1,
+        modified_secs: 1,
+        modified_nanos: 0,
+        inode: None,
+    };
+    let mut entry_a = make_entry(
+        "s00000000000001aa",
+        "stale-a",
+        "/tmp/repo-a",
+        "main",
+        port_a,
+        100,
+        "idle",
+    );
+    entry_a.runtime = blyte_cli::surface_version::SurfaceRuntimeInfo {
+        version: "0.1.0".to_string(),
+        binary_fingerprint: stale_fp.clone(),
+        boot_id: "boot-a-1".to_string(),
+    };
+    let mut entry_b = make_entry(
+        "s00000000000001bb",
+        "stale-b",
+        "/tmp/repo-b",
+        "main",
+        port_b,
+        101,
+        "idle",
+    );
+    entry_b.runtime = blyte_cli::surface_version::SurfaceRuntimeInfo {
+        version: "0.1.0".to_string(),
+        binary_fingerprint: stale_fp,
+        boot_id: "boot-b-1".to_string(),
+    };
+    let entry_fresh = make_entry(
+        "s00000000000001cc",
+        "fresh-c",
+        "/tmp/repo-c",
+        "main",
+        port_fresh,
+        102,
+        "idle",
+    );
+
+    for e in [&entry_a, &entry_b, &entry_fresh] {
+        write_entry(dir.path(), e).unwrap();
+        let token_path = surface_token_path_for_id(&e.id).unwrap();
+        std::fs::create_dir_all(token_path.parent().unwrap()).unwrap();
+        std::fs::write(&token_path, "reload-tok\n").unwrap();
+    }
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = blyte_cli::reload::reload_all(dir.path(), dir.path(), &mut out, &mut err);
+    stop.store(true, Ordering::Relaxed);
+    h_a.join().unwrap();
+    h_b.join().unwrap();
+    h_fresh.join().unwrap();
+
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+    assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+    assert_eq!(fresh_reload_hits.load(Ordering::SeqCst), 0);
+    let stdout = String::from_utf8(out).unwrap();
+    assert!(stdout.contains("reloaded surface stale-a"), "{stdout}");
+    assert!(stdout.contains("reloaded surface stale-b"), "{stdout}");
 }

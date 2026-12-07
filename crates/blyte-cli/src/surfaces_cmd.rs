@@ -10,8 +10,8 @@ use crate::serve::TOKEN_HEADER;
 use crate::session::{Entry, EntryBody};
 use crate::surface_dir::{list_records_for_root, pid_exists, Liveness};
 use crate::surface_registry::{
-    find_by_name, first_line, read_entries, remove_entry, report_unreadable, RegistryEntries,
-    RegistryEntry, SurfaceState, UnreadableRecord,
+    first_line, read_entries, remove_entry, report_unreadable, RegistryEntries, RegistryEntry,
+    SurfaceState, UnreadableRecord,
 };
 
 const OPEN_CODE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -956,17 +956,22 @@ pub fn surfaces_payload(
 
 pub fn run_open(
     dir: &Path,
-    name: &str,
+    cwd: &Path,
+    name: Option<&str>,
     opener: &dyn Fn(&str),
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    let entry = match find_by_name(dir, name) {
-        Ok(entry) => entry,
+    let mut targets = match select_surface_targets(dir, cwd, name, false, err) {
+        Ok(targets) => targets,
         Err(e) => {
             let _ = writeln!(err, "blyte: {e}");
             return 1;
         }
+    };
+    let Some(entry) = targets.pop() else {
+        let _ = writeln!(err, "blyte: no running surface matched");
+        return 1;
     };
 
     let token = match read_surface_token(&entry) {
@@ -1257,27 +1262,91 @@ pub fn run_reload(
         return 0;
     }
 
+    reload_entries(targets, out, err)
+}
+
+/// Triggers reload on every entry in `targets` concurrently, then polls for all to come back.
+pub fn reload_entries(
+    targets: Vec<RegistryEntry>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    if targets.is_empty() {
+        return 0;
+    }
+
     let mut had_error = false;
+    let trigger_results: Vec<Result<(RegistryEntry, String), String>> = if targets.len() == 1 {
+        targets
+            .into_iter()
+            .map(|entry| {
+                let token = read_surface_token(&entry)?;
+                request_reload(&entry, &token)?;
+                Ok((entry, token))
+            })
+            .collect()
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = targets
+                .into_iter()
+                .map(|entry| {
+                    scope.spawn(move || {
+                        let token = read_surface_token(&entry)?;
+                        request_reload(&entry, &token)?;
+                        Ok((entry, token))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err("reload trigger thread panicked".to_string()))
+                })
+                .collect()
+        })
+    };
+
     let mut pending: Vec<(RegistryEntry, String)> = Vec::new();
-    for entry in targets {
-        let token = match read_surface_token(&entry) {
-            Ok(token) => token,
+    for res in trigger_results {
+        match res {
+            Ok(pair) => pending.push(pair),
             Err(e) => {
                 let _ = writeln!(err, "blyte: {e}");
                 had_error = true;
-                continue;
             }
-        };
-        if let Err(e) = request_reload(&entry, &token) {
-            let _ = writeln!(err, "blyte: {e}");
-            had_error = true;
-            continue;
         }
-        pending.push((entry, token));
     }
 
-    for (entry, token) in pending {
-        match wait_for_reloaded_surface(&entry, &token, RELOAD_WAIT_TIMEOUT) {
+    let wait_results = if pending.len() <= 1 {
+        pending
+            .into_iter()
+            .map(|(entry, token)| {
+                let res = wait_for_reloaded_surface(&entry, &token, RELOAD_WAIT_TIMEOUT);
+                (entry, res)
+            })
+            .collect::<Vec<_>>()
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = pending
+                .into_iter()
+                .map(|(entry, token)| {
+                    scope.spawn(move || {
+                        let res = wait_for_reloaded_surface(&entry, &token, RELOAD_WAIT_TIMEOUT);
+                        (entry, res)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect::<Vec<_>>()
+        })
+    };
+
+    for (entry, result) in wait_results {
+        match result {
             Ok((new_version, _new_boot_id)) => {
                 if !new_version.is_empty() && new_version != entry.runtime.version {
                     let _ = writeln!(

@@ -22,7 +22,12 @@ pub enum Readiness {
 }
 
 pub trait Publisher: Send + Sync {
-    fn push_branch(&self, root: &Path, branch: &str) -> Result<(), String>;
+    fn push_branch(
+        &self,
+        root: &Path,
+        branch: &str,
+        expected_remote_sha: Option<&str>,
+    ) -> Result<(), String>;
     fn open_pull_request(
         &self,
         root: &Path,
@@ -45,8 +50,13 @@ pub trait Publisher: Send + Sync {
 pub struct RealPublisher;
 
 impl Publisher for RealPublisher {
-    fn push_branch(&self, root: &Path, branch: &str) -> Result<(), String> {
-        crate::publish::push_branch(root, branch)
+    fn push_branch(
+        &self,
+        root: &Path,
+        branch: &str,
+        expected_remote_sha: Option<&str>,
+    ) -> Result<(), String> {
+        crate::publish::push_branch(root, branch, expected_remote_sha)
     }
 
     fn open_pull_request(
@@ -2964,7 +2974,16 @@ pub fn push_request(surface: &Surface, request: &str) -> Result<(), RequestActio
         )));
     }
 
-    match surface.publisher.push_branch(&surface.root, &record.branch) {
+    let expected_remote_sha = published
+        .pushed_commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match surface
+        .publisher
+        .push_branch(&surface.root, &record.branch, expected_remote_sha)
+    {
         Ok(()) => {
             let rev = format!("refs/heads/{}^{{commit}}", record.branch);
             let branch_commit =

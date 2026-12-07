@@ -161,7 +161,7 @@ pub fn installed_blyte_binary() -> String {
 }
 
 /// Gracefully reload all stale running surfaces in `dir`.
-pub fn reload_all(dir: &Path, cwd: &Path, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+pub fn reload_all(dir: &Path, _cwd: &Path, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let listing = match live_entries(dir) {
         Ok(listing) => listing,
         Err(e) => {
@@ -205,19 +205,8 @@ pub fn reload_all(dir: &Path, cwd: &Path, out: &mut dyn Write, err: &mut dyn Wri
         return if had_stale_error { 1 } else { 0 };
     }
 
-    if stale.len() == entries.len() && !had_stale_error {
-        return surfaces_cmd::run_reload(dir, cwd, None, true, out, err);
-    }
-
-    let mut had_error = had_stale_error;
-    for entry in stale {
-        let code = surfaces_cmd::run_reload(dir, cwd, Some(&entry.id), false, out, err);
-        if code != 0 {
-            had_error = true;
-        }
-    }
-
-    if had_error {
+    let code = surfaces_cmd::reload_entries(stale, out, err);
+    if had_stale_error || code != 0 {
         1
     } else {
         0

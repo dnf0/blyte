@@ -202,10 +202,69 @@ fn test_6_end_to_end_setup_failure_blocks_dispatch() {
     let setup_log = r.join(".wt/S1x.setup.log");
     assert!(setup_log.exists(), ".wt/S1x.setup.log must exist");
 
+    let start_record = r.join(".wt/S1x.start.json");
+    assert!(
+        start_record.exists(),
+        ".wt/S1x.start.json must remain intact on setup failure for status/plan/clean discovery"
+    );
+    assert!(
+        r.join(".wt/S1x").is_dir(),
+        ".wt/S1x worktree must remain intact for the recorded blocked run"
+    );
+
     let agent_log = r.join(".wt/S1x.log");
     assert!(
         !agent_log.exists(),
         ".wt/S1x.log must not exist (implementer never started)"
+    );
+}
+
+#[test]
+fn test_pre_spawn_failure_after_worktree_add_rolls_back_worktree_and_branch() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+
+    git(r, &["init", "-q"]);
+    std::fs::write(r.join("initial.txt"), "hello\n").unwrap();
+    git(r, &["add", "."]);
+    git(r, &["commit", "-qm", "initial", "--no-gpg-sign"]);
+
+    std::fs::write(r.join("blyte.toml"), "[dispatch]\ngate = \"true\"\n").unwrap();
+    std::fs::write(r.join("task.md"), "implement something\n").unwrap();
+    std::fs::create_dir_all(r.join(".wt/P1.task.md")).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_blyte"))
+        .args(["dispatch", "P1", "task.md"])
+        .current_dir(r)
+        .env("XDG_CONFIG_HOME", r.join(".xdg-config"))
+        .env_remove("BLYTE_CONFIG")
+        .env("BLYTE_USAGE_LOG", "off")
+        .env("BLYTE_NO_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected exit code 2, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !r.join(".wt/P1").exists(),
+        "pre-spawn failure must roll back .wt/P1 worktree"
+    );
+    assert!(
+        !r.join(".wt/P1.start.json").exists(),
+        "pre-spawn failure must remove .wt/P1.start.json"
+    );
+    let branch_check = Command::new("git")
+        .args(["rev-parse", "--verify", "refs/heads/wip/P1"])
+        .current_dir(r)
+        .output()
+        .unwrap();
+    assert!(
+        !branch_check.status.success(),
+        "pre-spawn failure must roll back wip/P1 branch"
     );
 }
 

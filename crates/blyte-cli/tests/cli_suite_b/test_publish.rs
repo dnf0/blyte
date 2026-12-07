@@ -378,9 +378,14 @@ impl StubGhPublisher {
 }
 
 impl Publisher for StubGhPublisher {
-    fn push_branch(&self, root: &Path, branch: &str) -> Result<(), String> {
+    fn push_branch(
+        &self,
+        root: &Path,
+        branch: &str,
+        expected_remote_sha: Option<&str>,
+    ) -> Result<(), String> {
         self.push_branches.lock().unwrap().push(branch.to_string());
-        push_branch(root, branch)
+        push_branch(root, branch, expected_remote_sha)
     }
 
     fn open_pull_request(
@@ -1132,5 +1137,115 @@ fn publish_with_supersedes_archives_even_when_pr_already_closed_and_respects_loc
             "unlock",
             work.join(".wt/RA_LOCKED").to_str().unwrap(),
         ],
+    );
+}
+
+#[test]
+fn republish_after_recombine_with_new_shas_uses_force_with_lease_and_refuses_external_move() {
+    let bin_tmp = tempfile::tempdir().unwrap();
+    let (_repo_tmp, work, base_sha) = setup_publish_surface_repo();
+    let pr_url = "https://github.com/example/repo/pull/612";
+    let edit_behavior = format!("printf '%s\\n' '{pr_url}'; exit 0");
+    let (fake_gh, _log_file) =
+        make_stub_gh_with_edit(bin_tmp.path(), pr_url, "exit 0", &edit_behavior);
+
+    write_verified_run(&work, "R1", "req-recomb", "surf-a", &base_sha);
+    let publisher = StubGhPublisher::new(fake_gh);
+    let surface = make_publish_surface(&work, "surf-a", publisher.clone());
+    assert!(maybe_combine(&surface, "req-recomb").unwrap());
+    surface.requests.wait_for_idle("req-recomb");
+
+    let tool = SurfacePublishTool::new(Arc::clone(&surface));
+    assert_eq!(
+        tool.publish("req-recomb", "feat(publish): first", "Body 1")
+            .unwrap(),
+        pr_url
+    );
+    let first_sha = run_git(&work, &["rev-parse", "blyte/req-recomb"]);
+
+    run_git(&work, &["checkout", "wip/R1"]);
+    std::fs::write(work.join("one.txt"), "rewritten\n").unwrap();
+    run_git(&work, &["add", "one.txt"]);
+    run_git(
+        &work,
+        &[
+            "commit",
+            "--amend",
+            "--no-gpg-sign",
+            "-m",
+            "feat: amended change",
+        ],
+    );
+    run_git(&work, &["checkout", "main"]);
+    let amended_wip = run_git(&work, &["rev-parse", "wip/R1"]);
+    assert_ne!(amended_wip, first_sha);
+
+    assert!(maybe_combine(&surface, "req-recomb").unwrap());
+    surface.requests.wait_for_idle("req-recomb");
+    let second_sha = run_git(&work, &["rev-parse", "blyte/req-recomb"]);
+    assert_ne!(second_sha, first_sha);
+
+    assert_eq!(
+        tool.publish("req-recomb", "feat(publish): second", "Body 2")
+            .unwrap(),
+        pr_url
+    );
+    assert_eq!(
+        run_git(&work, &["rev-parse", "origin/blyte/req-recomb"]),
+        second_sha
+    );
+
+    let external_clone = bin_tmp.path().join("external");
+    let bare = work.parent().unwrap().join("origin.git");
+    run_git(
+        bin_tmp.path(),
+        &[
+            "clone",
+            bare.to_str().unwrap(),
+            external_clone.to_str().unwrap(),
+        ],
+    );
+    run_git(
+        &external_clone,
+        &["config", "user.email", "ext@example.com"],
+    );
+    run_git(&external_clone, &["config", "user.name", "External"]);
+    run_git(&external_clone, &["checkout", "blyte/req-recomb"]);
+    std::fs::write(external_clone.join("ext.txt"), "external\n").unwrap();
+    run_git(&external_clone, &["add", "ext.txt"]);
+    run_git(
+        &external_clone,
+        &["commit", "--no-gpg-sign", "-m", "chore: external push"],
+    );
+    run_git(&external_clone, &["push", "origin", "blyte/req-recomb"]);
+    let external_sha = run_git(&external_clone, &["rev-parse", "HEAD"]);
+
+    run_git(&work, &["checkout", "wip/R1"]);
+    std::fs::write(work.join("one.txt"), "rewritten again\n").unwrap();
+    run_git(&work, &["add", "one.txt"]);
+    run_git(
+        &work,
+        &[
+            "commit",
+            "--amend",
+            "--no-gpg-sign",
+            "-m",
+            "feat: third change",
+        ],
+    );
+    run_git(&work, &["checkout", "main"]);
+    assert!(maybe_combine(&surface, "req-recomb").unwrap());
+    surface.requests.wait_for_idle("req-recomb");
+
+    let err = tool
+        .publish("req-recomb", "feat(publish): third", "Body 3")
+        .unwrap_err();
+    assert!(
+        err.contains("--force-with-lease"),
+        "expected force-with-lease refusal on externally moved remote, got: {err}"
+    );
+    assert_eq!(
+        run_git(&bare, &["rev-parse", "refs/heads/blyte/req-recomb"]),
+        external_sha
     );
 }

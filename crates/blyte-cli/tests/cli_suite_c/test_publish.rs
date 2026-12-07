@@ -220,7 +220,7 @@ fn push_branch_pushes_work_branch_to_local_bare_origin_and_sets_upstream() {
     let local_sha = main_template().local_feature_sha.clone();
     checkout_new_branch_at(&work, "feat/publish", &local_sha);
 
-    push_branch(&work, "feat/publish").unwrap();
+    push_branch(&work, "feat/publish", None).unwrap();
 
     let remote_sha = read_ref(&bare, "refs/heads/feat/publish");
     assert_eq!(remote_sha, local_sha);
@@ -242,9 +242,34 @@ fn push_branch_never_uses_force_on_diverged_remote() {
     write_ref(&bare, "refs/heads/feat/diverge", &pushed_sha);
     checkout_new_branch_at(&work, "feat/diverge", &diverged_sha);
 
-    let err = push_branch(&work, "feat/diverge").unwrap_err();
+    let err = push_branch(&work, "feat/diverge", None).unwrap_err();
     assert!(err.contains("git push"), "unexpected error: {err}");
     assert_eq!(read_ref(&bare, "refs/heads/feat/diverge"), pushed_sha);
+}
+
+#[test]
+fn push_branch_with_lease_allows_rewritten_history_when_remote_matches_and_refuses_external_move() {
+    let (_tmp, bare, work) = setup_repo_with_bare_origin("main");
+    let first_sha = main_template().remote_alt_sha.clone();
+    let rewritten_sha = main_template().local_feature_sha.clone();
+    write_ref(&bare, "refs/heads/feat/lease", &first_sha);
+    checkout_new_branch_at(&work, "feat/lease", &rewritten_sha);
+
+    push_branch(&work, "feat/lease", Some(&first_sha)).unwrap();
+    assert_eq!(read_ref(&bare, "refs/heads/feat/lease"), rewritten_sha);
+
+    checkout_new_branch_at(&work, "feat/lease-back", &first_sha);
+    write_ref(&work.join(".git"), "refs/heads/feat/lease", &first_sha);
+    let err = push_branch(&work, "feat/lease", Some(&first_sha)).unwrap_err();
+    assert!(
+        err.contains("--force-with-lease"),
+        "expected force-with-lease error, got: {err}"
+    );
+    assert_eq!(
+        read_ref(&bare, "refs/heads/feat/lease"),
+        rewritten_sha,
+        "remote branch must remain untouched when lease does not match"
+    );
 }
 
 #[test]
@@ -257,7 +282,7 @@ fn push_branch_refuses_default_branch_read_from_origin_head() {
         &main_template().local_feature_sha,
     );
 
-    let err = push_branch(&work, "trunk").unwrap_err();
+    let err = push_branch(&work, "trunk", None).unwrap_err();
     assert!(
         err.contains("default branch") && err.contains("trunk"),
         "unexpected error: {err}"
@@ -269,7 +294,7 @@ fn push_branch_refuses_default_branch_read_from_origin_head() {
 fn push_branch_errors_on_missing_branch() {
     let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
 
-    let err = push_branch(&work, "no-such-branch").unwrap_err();
+    let err = push_branch(&work, "no-such-branch", None).unwrap_err();
     assert!(
         err.contains("no-such-branch") && err.contains("does not exist"),
         "unexpected error: {err}"
@@ -286,7 +311,7 @@ fn push_branch_errors_on_missing_origin_remote() {
     std::fs::remove_dir_all(work.join(".git/refs/remotes/origin")).unwrap();
     checkout_new_branch_at_head(&work, "feat/local");
 
-    let err = push_branch(&work, "feat/local").unwrap_err();
+    let err = push_branch(&work, "feat/local", None).unwrap_err();
     assert!(err.contains("origin"), "unexpected error: {err}");
 }
 
@@ -297,11 +322,11 @@ fn push_branch_errors_on_unreadable_default_branch() {
     let origin_head = work.join(".git/refs/remotes/origin/HEAD");
     std::fs::remove_file(&origin_head).unwrap();
 
-    let err = push_branch(&work, "feat/no-head").unwrap_err();
+    let err = push_branch(&work, "feat/no-head", None).unwrap_err();
     assert!(err.contains("origin/HEAD"), "unexpected error: {err}");
 
     std::fs::write(&origin_head, format!("{}\n", main_template().head_sha)).unwrap();
-    let detached_err = push_branch(&work, "feat/no-head").unwrap_err();
+    let detached_err = push_branch(&work, "feat/no-head", None).unwrap_err();
     assert!(
         detached_err.contains("origin/HEAD"),
         "unexpected error: {detached_err}"

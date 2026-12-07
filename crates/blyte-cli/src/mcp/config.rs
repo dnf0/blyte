@@ -1,11 +1,12 @@
 //! MCP server configuration (`mcpServers` JSON), `${ENV_VAR}` expansion, and project trust tracking.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -956,21 +957,180 @@ pub fn load_config_file(path: &Path) -> Result<McpConfigFile, McpConfigError> {
 
 /// Writes `config` to `path` with mode `0600` on Unix, creating parent directories if needed.
 pub fn save_config_file(path: &Path, config: &McpConfigFile) -> Result<(), McpConfigError> {
+    let rendered = render_config_file(path, config)?;
+    write_restricted_file(path, rendered.as_bytes())
+}
+
+/// Atomically loads, modifies, and persists an `mcp.json` file while holding its advisory lock.
+pub fn modify_config_file<T, F>(path: &Path, f: F) -> Result<T, McpConfigError>
+where
+    F: FnOnce(&mut McpConfigFile) -> Result<(bool, T), McpConfigError>,
+{
+    with_config_file_lock(path, || {
+        let mut config = load_config_file(path)?;
+        let (dirty, out) = f(&mut config)?;
+        if dirty {
+            let rendered = render_config_file(path, &config)?;
+            write_restricted_file_unlocked(path, rendered.as_bytes())?;
+        }
+        Ok(out)
+    })
+}
+
+fn render_config_file(path: &Path, config: &McpConfigFile) -> Result<String, McpConfigError> {
     let mut rendered = serde_json::to_string_pretty(config).map_err(|e| McpConfigError::Parse {
         path: path.to_path_buf(),
         message: e.to_string(),
     })?;
     rendered.push('\n');
-    write_restricted_file(path, rendered.as_bytes())
+    Ok(rendered)
 }
 
-fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<(), McpConfigError> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+fn config_path_parts(path: &Path) -> Result<(&Path, &str), McpConfigError> {
+    let parent = path.parent().ok_or_else(|| McpConfigError::Io {
+        path: path.to_path_buf(),
+        source: std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "MCP config path has no parent directory",
+        ),
+    })?;
+    let file_name =
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| McpConfigError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "MCP config path has missing or non-UTF-8 file name",
+                ),
+            })?;
+    Ok((parent, file_name))
+}
+
+fn config_lock_mutex(lock_path: &Path) -> Result<Arc<Mutex<()>>, McpConfigError> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let registry = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = registry.lock().map_err(|_| McpConfigError::Io {
+        path: lock_path.to_path_buf(),
+        source: std::io::Error::other("MCP config file lock registry is poisoned"),
+    })?;
+    Ok(Arc::clone(
+        map.entry(lock_path.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    ))
+}
+
+#[cfg(unix)]
+struct ConfigFileLock {
+    file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl ConfigFileLock {
+    fn acquire(parent: &Path, lock_path: &Path) -> Result<Self, McpConfigError> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::io::AsRawFd;
+
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|source| McpConfigError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(lock_path)
+            .map_err(|source| McpConfigError::Io {
+                path: lock_path.to_path_buf(),
+                source,
+            })?;
+        std::fs::set_permissions(lock_path, std::fs::Permissions::from_mode(0o600)).map_err(
+            |source| McpConfigError::Io {
+                path: lock_path.to_path_buf(),
+                source,
+            },
+        )?;
+        let fd = file.as_raw_fd();
+        loop {
+            // SAFETY: `fd` is a valid open file descriptor owned by `file`.
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+            if rc == 0 {
+                return Ok(Self { file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(McpConfigError::Io {
+                path: lock_path.to_path_buf(),
+                source: err,
+            });
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ConfigFileLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `self.file` is an open file descriptor owned by this guard.
+        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+fn with_config_file_lock<T, F>(path: &Path, f: F) -> Result<T, McpConfigError>
+where
+    F: FnOnce() -> Result<T, McpConfigError>,
+{
+    let (parent, file_name) = config_path_parts(path)?;
+    if !parent.as_os_str().is_empty() {
         std::fs::create_dir_all(parent).map_err(|source| McpConfigError::Io {
             path: parent.to_path_buf(),
             source,
         })?;
     }
+    let lock_name = format!(".{file_name}.lock");
+    let lock_path = parent.join(&lock_name);
+    let key_parent = if parent.as_os_str().is_empty() {
+        std::env::current_dir().unwrap_or_else(|_| parent.to_path_buf())
+    } else {
+        std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf())
+    };
+    let mutex = config_lock_mutex(&key_parent.join(&lock_name))?;
+    let _in_process = mutex.lock().map_err(|_| McpConfigError::Io {
+        path: lock_path.clone(),
+        source: std::io::Error::other("MCP config file lock is poisoned"),
+    })?;
+    #[cfg(unix)]
+    let _file_lock = ConfigFileLock::acquire(parent, &lock_path)?;
+    f()
+}
+
+fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<(), McpConfigError> {
+    with_config_file_lock(path, || write_restricted_file_unlocked(path, bytes))
+}
+
+fn write_restricted_file_unlocked(path: &Path, bytes: &[u8]) -> Result<(), McpConfigError> {
+    let (parent, file_name) = config_path_parts(path)?;
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent).map_err(|source| McpConfigError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{nanos}.{seq}"));
 
     #[cfg(unix)]
     {
@@ -978,18 +1138,36 @@ fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<(), McpConfigError
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut file = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
-            .open(path)
+            .open(&tmp_path)
             .map_err(|source| McpConfigError::Io {
-                path: path.to_path_buf(),
+                path: tmp_path.clone(),
                 source,
             })?;
-        file.write_all(bytes).map_err(|source| McpConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        if let Err(source) = file.write_all(bytes).and_then(|()| file.flush()) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(McpConfigError::Io {
+                path: tmp_path,
+                source,
+            });
+        }
+        if let Err(source) =
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(McpConfigError::Io {
+                path: tmp_path,
+                source,
+            });
+        }
+        if let Err(source) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(McpConfigError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
             |source| McpConfigError::Io {
                 path: path.to_path_buf(),
@@ -999,10 +1177,20 @@ fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<(), McpConfigError
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(path, bytes).map_err(|source| McpConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        if let Err(source) = std::fs::write(&tmp_path, bytes) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(McpConfigError::Io {
+                path: tmp_path,
+                source,
+            });
+        }
+        if let Err(source) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(McpConfigError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
     }
 
     Ok(())
@@ -1036,13 +1224,34 @@ impl ProjectTrustStore {
 
     /// Saves the trust store to `path` with mode `0600` on Unix.
     pub fn save(&self, path: &Path) -> Result<(), McpConfigError> {
+        let rendered = self.render(path)?;
+        write_restricted_file(path, rendered.as_bytes())
+    }
+
+    /// Atomically loads, modifies, and persists the trust store while holding its advisory lock.
+    pub fn modify<T, F>(path: &Path, f: F) -> Result<T, McpConfigError>
+    where
+        F: FnOnce(&mut Self) -> Result<(bool, T), McpConfigError>,
+    {
+        with_config_file_lock(path, || {
+            let mut store = Self::load(path)?;
+            let (dirty, out) = f(&mut store)?;
+            if dirty {
+                let rendered = store.render(path)?;
+                write_restricted_file_unlocked(path, rendered.as_bytes())?;
+            }
+            Ok(out)
+        })
+    }
+
+    fn render(&self, path: &Path) -> Result<String, McpConfigError> {
         let mut rendered =
             serde_json::to_string_pretty(self).map_err(|e| McpConfigError::Parse {
                 path: path.to_path_buf(),
                 message: e.to_string(),
             })?;
         rendered.push('\n');
-        write_restricted_file(path, rendered.as_bytes())
+        Ok(rendered)
     }
 
     /// Checks whether `server_name` in `project_root` is explicitly trusted for its current config.
@@ -1168,21 +1377,23 @@ pub fn add_user_server(
 ) -> Result<(), McpConfigError> {
     validate_server_name(name)?;
     config.resolve_transport_kind(name)?;
-    let mut file = load_config_file(user_path)?;
-    if !replace && file.mcp_servers.contains_key(name) {
-        return Err(McpConfigError::DuplicateServer(name.to_string()));
-    }
-    file.mcp_servers.insert(name.to_string(), config);
-    save_config_file(user_path, &file)
+    modify_config_file(user_path, |file| {
+        if !replace && file.mcp_servers.contains_key(name) {
+            return Err(McpConfigError::DuplicateServer(name.to_string()));
+        }
+        file.mcp_servers.insert(name.to_string(), config);
+        Ok((true, ()))
+    })
 }
 
 /// Removes a server entry from `user_path`. Returns `ServerNotFound` if absent.
 pub fn remove_user_server(user_path: &Path, name: &str) -> Result<(), McpConfigError> {
-    let mut file = load_config_file(user_path)?;
-    if file.mcp_servers.remove(name).is_none() {
-        return Err(McpConfigError::ServerNotFound(name.to_string()));
-    }
-    save_config_file(user_path, &file)
+    modify_config_file(user_path, |file| {
+        if file.mcp_servers.remove(name).is_none() {
+            return Err(McpConfigError::ServerNotFound(name.to_string()));
+        }
+        Ok((true, ()))
+    })
 }
 
 /// Validates a server name for `blyte mcp add`.
@@ -1206,4 +1417,101 @@ pub fn validate_server_name(name: &str) -> Result<(), McpConfigError> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_add_user_server_preserves_all_entries_and_permissions() {
+        let td = tempfile::tempdir().unwrap();
+        let cfg_path = td.path().join("mcp.json");
+        let workers = 16usize;
+
+        std::thread::scope(|scope| {
+            for idx in 0..workers {
+                let path = cfg_path.clone();
+                scope.spawn(move || {
+                    let name = format!("srv-{idx:02}");
+                    let cfg = ServerConfig::http(
+                        format!("https://example.test/{idx}"),
+                        BTreeMap::new(),
+                        ApprovalPolicy::ReadOnly,
+                    );
+                    add_user_server(&path, &name, cfg, false).unwrap();
+                });
+            }
+        });
+
+        let loaded = load_config_file(&cfg_path).unwrap();
+        assert_eq!(loaded.mcp_servers.len(), workers);
+        for idx in 0..workers {
+            assert!(loaded.mcp_servers.contains_key(&format!("srv-{idx:02}")));
+        }
+
+        let leftover_tmps: Vec<_> = std::fs::read_dir(td.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "unexpected leftover temp files: {leftover_tmps:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn concurrent_project_trust_store_modify_preserves_all_entries_and_permissions() {
+        let td = tempfile::tempdir().unwrap();
+        let project_root = td.path().join("repo");
+        std::fs::create_dir_all(&project_root).unwrap();
+        let trust_path = td.path().join("mcp-trust.json");
+        let workers = 16usize;
+
+        std::thread::scope(|scope| {
+            for idx in 0..workers {
+                let tpath = trust_path.clone();
+                let proot = project_root.clone();
+                scope.spawn(move || {
+                    let name = format!("proj-srv-{idx:02}");
+                    let cfg = ServerConfig::http(
+                        format!("https://project.test/{idx}"),
+                        BTreeMap::new(),
+                        ApprovalPolicy::ReadOnly,
+                    );
+                    ProjectTrustStore::modify(&tpath, |store| {
+                        store.trust(&proot, &name, &cfg)?;
+                        Ok((true, ()))
+                    })
+                    .unwrap();
+                });
+            }
+        });
+
+        let loaded = ProjectTrustStore::load(&trust_path).unwrap();
+        for idx in 0..workers {
+            let name = format!("proj-srv-{idx:02}");
+            let cfg = ServerConfig::http(
+                format!("https://project.test/{idx}"),
+                BTreeMap::new(),
+                ApprovalPolicy::ReadOnly,
+            );
+            assert!(loaded.is_trusted(&project_root, &name, &cfg).unwrap());
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&trust_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
 }

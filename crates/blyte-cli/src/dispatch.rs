@@ -498,6 +498,41 @@ impl Drop for StartRecordGuard {
     }
 }
 
+struct PreSpawnWorktreeGuard {
+    root: PathBuf,
+    worktree_dir: PathBuf,
+    branch: Option<String>,
+    armed: bool,
+}
+
+impl Drop for PreSpawnWorktreeGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(ref branch) = self.branch {
+            let _ = Command::new("git")
+                .args(["worktree", "remove", "--force"])
+                .arg(&self.worktree_dir)
+                .current_dir(&self.root)
+                .output();
+            if self.worktree_dir.exists() {
+                let _ = std::fs::remove_dir_all(&self.worktree_dir);
+            }
+            let _ = Command::new("git")
+                .args(["worktree", "prune"])
+                .current_dir(&self.root)
+                .output();
+            let _ = Command::new("git")
+                .args(["branch", "-D", branch])
+                .current_dir(&self.root)
+                .output();
+        } else if self.worktree_dir.exists() {
+            let _ = std::fs::remove_dir_all(&self.worktree_dir);
+        }
+    }
+}
+
 pub fn wrap_task(task: &str) -> String {
     wrap_task_with_comments(task, true)
 }
@@ -2952,11 +2987,19 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
         crate::clean::spawn_background_clean(&root, Some(&args.id));
     }
 
+    let mut worktree_guard = PreSpawnWorktreeGuard {
+        root: root.clone(),
+        worktree_dir: worktree_dir.clone(),
+        branch: None,
+        armed: false,
+    };
+
     if args.research {
         if let Err(e) = create_research_scratch_dir(&worktree_dir) {
             eprintln!("{e}");
             return 2;
         }
+        worktree_guard.armed = true;
     } else if need_worktree_add {
         let base_ref = base_commit.as_deref().unwrap();
         let add_out = Command::new("git")
@@ -2971,7 +3014,10 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
             .current_dir(&root)
             .output();
         match add_out {
-            Ok(o) if o.status.success() => {}
+            Ok(o) if o.status.success() => {
+                worktree_guard.branch = Some(branch.clone());
+                worktree_guard.armed = true;
+            }
             Ok(o) => {
                 eprintln!(
                     "error: git worktree add failed: {}",
@@ -3060,6 +3106,8 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
                     warnings: Vec::new(),
                     fix_round: None,
                 };
+                start_guard.armed = false;
+                worktree_guard.armed = false;
                 return finish_summary(&summary, &root);
             }
         }
@@ -3190,6 +3238,7 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
         Some(&base_sha),
         |pid| {
             start_guard.armed = false;
+            worktree_guard.armed = false;
             let mut start_json = serde_json::json!({
                 "id": args.id,
                 "pid": pid,

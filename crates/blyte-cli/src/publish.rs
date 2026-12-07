@@ -365,7 +365,19 @@ pub fn parse_superseded_pr_numbers(body: &str, new_pr: Option<u64>) -> Vec<u64> 
     result
 }
 
-pub fn push_branch(root: &Path, branch: &str) -> Result<(), String> {
+fn validate_commit_sha(sha: &str) -> Result<&str, String> {
+    let trimmed = sha.trim();
+    if trimmed.len() < 7 || trimmed.len() > 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("invalid expected remote commit SHA '{sha}'"));
+    }
+    Ok(trimmed)
+}
+
+pub fn push_branch(
+    root: &Path,
+    branch: &str,
+    expected_remote_sha: Option<&str>,
+) -> Result<(), String> {
     validate_branch_name(branch)?;
     ensure_origin_remote(root)?;
     let default_branch = default_branch_from_origin_head(root)?;
@@ -376,10 +388,25 @@ pub fn push_branch(root: &Path, branch: &str) -> Result<(), String> {
     }
     ensure_local_branch(root, branch)?;
 
-    let out = run_git(root, &["push", "-u", "origin", branch])?;
+    let lease_arg = match expected_remote_sha {
+        Some(sha) => {
+            let sha = validate_commit_sha(sha)?;
+            Some(format!("--force-with-lease=refs/heads/{branch}:{sha}"))
+        }
+        None => None,
+    };
+    let out = match lease_arg.as_deref() {
+        Some(lease) => run_git(root, &["push", "-u", lease, "origin", branch])?,
+        None => run_git(root, &["push", "-u", "origin", branch])?,
+    };
     if !out.status.success() {
         let detail = output_detail(&out);
-        return Err(format!("git push -u origin {branch} failed: {detail}"));
+        return match lease_arg.as_deref() {
+            Some(lease) => Err(format!(
+                "git push -u {lease} origin {branch} failed: {detail}"
+            )),
+            None => Err(format!("git push -u origin {branch} failed: {detail}")),
+        };
     }
     Ok(())
 }

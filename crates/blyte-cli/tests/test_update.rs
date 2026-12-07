@@ -360,6 +360,16 @@ fn rollback_fails_when_restored_binary_exits_nonzero_on_version() {
         "expected binary path {} in error: {text}",
         canonical_bin.display()
     );
+    let after_ver = Command::new(&e.bin).arg("--version").output().unwrap();
+    assert!(
+        after_ver.status.success(),
+        "working binary must not be swapped with broken blyte.prev when verification fails"
+    );
+    let prev_contents = std::fs::read_to_string(&prev).unwrap();
+    assert!(
+        prev_contents.contains("broken binary"),
+        "broken blyte.prev must remain untouched when verification fails"
+    );
 }
 
 #[test]

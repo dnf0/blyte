@@ -297,6 +297,12 @@ fn run_combine_inner(
     request: &str,
 ) -> Result<CombineRecord, String> {
     let wt_dir = root.join(".wt");
+    let lock_path = wt_dir.join(format!("combine-{request}.lock"));
+    let Some(_combine_lock) = crate::clean::try_acquire_worktree_lock(&lock_path)? else {
+        return Err(format!(
+            "combine for request '{request}' is already running"
+        ));
+    };
     let runs = discover_and_validate_runs(root, request)?;
 
     let branch = format!("blyte/{request}");

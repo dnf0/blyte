@@ -116,10 +116,13 @@ fn main() {
         || cli.days.is_some()
         || cli.name.is_some()
         || cli.resume.is_some()
+        || cli.foreground
+        || cli.new
+        || cli.terminal
         || cli.yolo;
     if has_surface_flags && (cli.prompt.is_some() || cli.command.is_some()) {
         eprintln!(
-            "error: --port, --no-open, --open-in, --days, --name, --resume, and --yolo cannot be used with a prompt or a subcommand"
+            "error: --port, --no-open, --open-in, --days, --name, --resume, --foreground, --new, --terminal, and --yolo cannot be used with a prompt or a subcommand"
         );
         std::process::exit(2);
     }
@@ -230,11 +233,23 @@ fn main() {
                         std::process::exit(1);
                     }
                 };
+                let cwd = match std::env::current_dir() {
+                    Ok(dir) => dir,
+                    Err(e) => {
+                        eprintln!("blyte: cannot read current directory: {e}");
+                        std::process::exit(1);
+                    }
+                };
                 let mut out = std::io::stdout();
                 let mut err = std::io::stderr();
                 let opener = |url: &str| blyte_cli::serve::open_browser_in(open_in, url);
                 std::process::exit(blyte_cli::surfaces_cmd::run_open(
-                    &dir, &name, &opener, &mut out, &mut err,
+                    &dir,
+                    &cwd,
+                    name.as_deref(),
+                    &opener,
+                    &mut out,
+                    &mut err,
                 ));
             }
             blyte_cli::cli::Command::Reload(args) => {

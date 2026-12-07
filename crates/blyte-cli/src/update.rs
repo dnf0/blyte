@@ -395,16 +395,20 @@ pub fn rollback(exe: &Path) -> Result<String, String> {
             prev.display()
         ));
     }
-    let swap = exe.with_file_name(".blyte-swap");
-    std::fs::rename(exe, &swap).map_err(|e| format!("rollback failed: {e}"))?;
-    std::fs::rename(&prev, exe).map_err(|e| format!("rollback failed: {e}"))?;
-    std::fs::rename(&swap, &prev).map_err(|e| format!("rollback failed: {e}"))?;
-    version_of(exe).map_err(|e| {
+    let ver = version_of(&prev).map_err(|e| {
         format!(
             "rollback binary at {} could not be verified: {e}",
-            exe.display()
+            prev.display()
         )
-    })
+    })?;
+    let swap = exe.with_file_name(".blyte-swap");
+    std::fs::rename(exe, &swap).map_err(|e| format!("rollback failed: {e}"))?;
+    if let Err(e) = std::fs::rename(&prev, exe) {
+        let _ = std::fs::rename(&swap, exe);
+        return Err(format!("rollback failed: {e}"));
+    }
+    std::fs::rename(&swap, &prev).map_err(|e| format!("rollback failed: {e}"))?;
+    Ok(ver)
 }
 
 /// Refresh every installed skill copy with `new_exe` when unedited, keeping whether blyte is the default.
