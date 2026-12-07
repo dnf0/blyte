@@ -1,3 +1,9 @@
+## v0.124.0 (2026-12-07)
+
+### Feat
+
+- **surface,requests**: stream live ! shell output over SSE and silence duplicate publish notices (#660)
+
 ## v0.123.1 (2026-12-07)
 
 ### Fix
