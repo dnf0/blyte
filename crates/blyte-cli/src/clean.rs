@@ -4437,6 +4437,50 @@ pub fn clean_on_review(root: &Path, id: &str) {
     spawn_background_clean(root, Some(id));
 }
 
+fn check_worktree_safe_to_remove(
+    root: &Path,
+    wt_path: &Path,
+    cwds: &Result<Vec<PathBuf>, String>,
+) -> Result<(), String> {
+    match is_check_worktree_locked(root, wt_path) {
+        Ok(true) => {
+            return Err(format!(
+                "{} is locked by an active check",
+                wt_path.display()
+            ))
+        }
+        Ok(false) => {}
+        Err(err) => {
+            return Err(format!(
+                "cannot verify check lock for {}: {err}",
+                wt_path.display()
+            ));
+        }
+    }
+    match is_worktree_git_locked(wt_path) {
+        Ok(true) => return Err(format!("{} is git-locked", wt_path.display())),
+        Ok(false) => {}
+        Err(err) => return Err(err),
+    }
+    match cwds {
+        Ok(list) => {
+            if is_worktree_in_use(wt_path, list) {
+                return Err(format!(
+                    "{} is in use by another process",
+                    wt_path.display()
+                ));
+            }
+        }
+        Err(err) => {
+            return Err(format!(
+                "cannot verify running processes for {}: {err}",
+                wt_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Immediately cleans `.wt/combine-<request>`, its `blyte/<request>` branch, and any constituent
 /// `wip/<id>` worktrees/branches whose work is now merged into the default branch after `land`.
 pub fn clean_after_land(root: &Path, request: &str) {
@@ -4452,48 +4496,8 @@ pub fn clean_after_land_with_cwds(root: &Path, request: &str, cwds: &Result<Vec<
     let combine_branch = format!("blyte/{request}");
     let mut needs_prune = false;
 
-    let check_worktree_safe = |wt_path: &Path| -> Result<(), String> {
-        match is_check_worktree_locked(root, wt_path) {
-            Ok(true) => {
-                return Err(format!(
-                    "{} is locked by an active check",
-                    wt_path.display()
-                ))
-            }
-            Ok(false) => {}
-            Err(err) => {
-                return Err(format!(
-                    "cannot verify check lock for {}: {err}",
-                    wt_path.display()
-                ));
-            }
-        }
-        match is_worktree_git_locked(wt_path) {
-            Ok(true) => return Err(format!("{} is git-locked", wt_path.display())),
-            Ok(false) => {}
-            Err(err) => return Err(err),
-        }
-        match cwds {
-            Ok(list) => {
-                if is_worktree_in_use(wt_path, list) {
-                    return Err(format!(
-                        "{} is in use by another process",
-                        wt_path.display()
-                    ));
-                }
-            }
-            Err(err) => {
-                return Err(format!(
-                    "cannot verify running processes for {}: {err}",
-                    wt_path.display()
-                ));
-            }
-        }
-        Ok(())
-    };
-
     let combine_wt_removed = if combine_wt.exists() || combine_wt.symlink_metadata().is_ok() {
-        match check_worktree_safe(&combine_wt) {
+        match check_worktree_safe_to_remove(root, &combine_wt, cwds) {
             Err(reason) => {
                 eprintln!(
                     "warning: clean after land kept {}: {reason}",
@@ -4618,7 +4622,7 @@ pub fn clean_after_land_with_cwds(root: &Path, request: &str, cwds: &Result<Vec<
         }
         let run_wt = wt_dir.join(&id);
         let wt_removed = if run_wt.exists() {
-            if let Err(reason) = check_worktree_safe(&run_wt) {
+            if let Err(reason) = check_worktree_safe_to_remove(root, &run_wt, cwds) {
                 eprintln!(
                     "warning: clean after land kept {}: {reason}",
                     run_wt.display()
@@ -4679,6 +4683,323 @@ pub fn clean_after_land_with_cwds(root: &Path, request: &str, cwds: &Result<Vec<
             }
         }
     }
+}
+
+/// Immediately cleans `.wt/combine-<superseded_request>`, its `blyte/<superseded_request>` branch,
+/// and any unlocked constituent `wip/<id>` worktrees/branches not belonging to `current_request`.
+pub fn clean_superseded_request(
+    root: &Path,
+    superseded_request: &str,
+    current_request: Option<&str>,
+) -> Vec<String> {
+    let cwds = list_running_process_cwds();
+    clean_superseded_request_with_cwds(root, superseded_request, current_request, &cwds)
+}
+
+/// Immediately cleans a superseded request's combine worktree, combine branch, and constituent
+/// `wip/<id>` worktrees/branches using a supplied list of running process working directories.
+pub fn clean_superseded_request_with_cwds(
+    root: &Path,
+    superseded_request: &str,
+    current_request: Option<&str>,
+    cwds: &Result<Vec<PathBuf>, String>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut warn = |msg: String| {
+        eprintln!("blyte: warning: {msg}");
+        warnings.push(msg);
+    };
+
+    if current_request == Some(superseded_request) {
+        return warnings;
+    }
+
+    let wt_dir = root.join(".wt");
+    let combine_wt = wt_dir.join(format!("combine-{superseded_request}"));
+    let combine_branch = format!("blyte/{superseded_request}");
+    let mut needs_prune = false;
+
+    let combine_wt_removed = if combine_wt.exists() || combine_wt.symlink_metadata().is_ok() {
+        match check_worktree_safe_to_remove(root, &combine_wt, cwds) {
+            Err(reason) => {
+                warn(format!(
+                    "clean superseded request '{superseded_request}' kept {}: {reason}",
+                    combine_wt.display()
+                ));
+                false
+            }
+            Ok(()) => {
+                needs_prune = true;
+                match remove_git_worktree(root, &combine_wt, true) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        warn(format!(
+                            "clean superseded request '{superseded_request}': {err}"
+                        ));
+                        false
+                    }
+                }
+            }
+        }
+    } else {
+        true
+    };
+
+    let mut ctx = CleanContext::new(root);
+    if combine_wt_removed && ctx.get_branch_tip(&combine_branch).is_some() {
+        if let Err(err) = delete_wip_branch_strict(root, &combine_branch) {
+            warn(format!(
+                "clean superseded request '{superseded_request}' could not delete {combine_branch}: {err}"
+            ));
+        } else {
+            ctx.remove_branch(&combine_branch);
+        }
+    }
+
+    let mut excluded_run_ids = std::collections::BTreeSet::new();
+    let mut can_clean_constituents = true;
+
+    if let Some(curr) = current_request {
+        match crate::requests::load_combine_record(root, curr) {
+            Ok(Some(rec)) => {
+                for r in rec.runs {
+                    excluded_run_ids.insert(r.id);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn(format!(
+                    "clean superseded request '{superseded_request}' could not load combine record for current request '{curr}': {err}"
+                ));
+                can_clean_constituents = false;
+            }
+        }
+    }
+
+    let mut run_ids = std::collections::BTreeSet::new();
+    if can_clean_constituents {
+        match crate::requests::load_combine_record(root, superseded_request) {
+            Ok(Some(rec)) => {
+                for r in rec.runs {
+                    run_ids.insert(r.id);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn(format!(
+                    "clean superseded request '{superseded_request}' could not load combine record: {err}"
+                ));
+            }
+        }
+
+        match std::fs::read_dir(&wt_dir) {
+            Ok(entries) => {
+                for entry_res in entries {
+                    let entry = match entry_res {
+                        Ok(e) => e,
+                        Err(err) => {
+                            warn(format!(
+                                "clean superseded request '{superseded_request}' could not read entry in {}: {err}",
+                                wt_dir.display()
+                            ));
+                            can_clean_constituents = false;
+                            break;
+                        }
+                    };
+                    let name = entry.file_name();
+                    let Some(name_str) = name.to_str() else {
+                        continue;
+                    };
+                    let Some(run_id) = name_str.strip_suffix(".start.json") else {
+                        continue;
+                    };
+                    let path = entry.path();
+                    let raw = match std::fs::read_to_string(&path) {
+                        Ok(s) => s,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => {
+                            warn(format!(
+                                "clean superseded request '{superseded_request}' could not read {}: {err}",
+                                path.display()
+                            ));
+                            excluded_run_ids.insert(run_id.to_string());
+                            continue;
+                        }
+                    };
+                    let val = match serde_json::from_str::<serde_json::Value>(&raw) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            warn(format!(
+                                "clean superseded request '{superseded_request}' could not parse {}: {err}",
+                                path.display()
+                            ));
+                            excluded_run_ids.insert(run_id.to_string());
+                            continue;
+                        }
+                    };
+                    if val.get("research").and_then(|v| v.as_bool()) == Some(true) {
+                        continue;
+                    }
+                    match val.get("request").and_then(|v| v.as_str()) {
+                        Some(req) if req == superseded_request => {
+                            run_ids.insert(run_id.to_string());
+                        }
+                        Some(_) => {
+                            excluded_run_ids.insert(run_id.to_string());
+                        }
+                        None => {}
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                warn(format!(
+                    "clean superseded request '{superseded_request}' could not read {}: {err}",
+                    wt_dir.display()
+                ));
+                can_clean_constituents = false;
+            }
+        }
+    }
+
+    if can_clean_constituents {
+        for id in run_ids {
+            if excluded_run_ids.contains(&id) {
+                continue;
+            }
+            match is_run_currently_running(root, &id) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(err) => {
+                    warn(format!(
+                        "clean superseded request '{superseded_request}' could not check process state of {id}: {err}"
+                    ));
+                    continue;
+                }
+            }
+
+            let branch_name = format!("wip/{id}");
+            let run_wt = wt_dir.join(&id);
+            let wt_removed = if run_wt.exists() || run_wt.symlink_metadata().is_ok() {
+                if let Err(reason) = check_worktree_safe_to_remove(root, &run_wt, cwds) {
+                    warn(format!(
+                        "clean superseded request '{superseded_request}' kept {}: {reason}",
+                        run_wt.display()
+                    ));
+                    false
+                } else {
+                    match has_active_git_operation(&run_wt) {
+                        Ok(true) => {
+                            warn(format!(
+                                "clean superseded request '{superseded_request}' kept {}: git operation in progress",
+                                run_wt.display()
+                            ));
+                            false
+                        }
+                        Err(err) => {
+                            warn(format!(
+                                "clean superseded request '{superseded_request}' kept {}: {err}",
+                                run_wt.display()
+                            ));
+                            false
+                        }
+                        Ok(false) => {
+                            if has_uncommitted_changes(&run_wt) {
+                                warn(format!(
+                                    "clean superseded request '{superseded_request}' kept {}: uncommitted changes",
+                                    run_wt.display()
+                                ));
+                                false
+                            } else {
+                                let is_merged = match ctx.check_run_merged(&id) {
+                                    Ok(Some(_)) => true,
+                                    Ok(None) => false,
+                                    Err(err) => {
+                                        warn(format!(
+                                            "clean superseded request '{superseded_request}' could not check merge status of {id}: {err}"
+                                        ));
+                                        false
+                                    }
+                                };
+                                let had_prior = crate::removal_record::path(root, &id).exists();
+                                let recorded_merged = if is_merged {
+                                    match crate::removal_record::record_removal(
+                                        root,
+                                        &id,
+                                        &RemovalReason::Merged,
+                                    ) {
+                                        Ok(()) => true,
+                                        Err(err) => {
+                                            warn(format!(
+                                                "clean superseded request '{superseded_request}' could not record removal for {id}: {err}"
+                                            ));
+                                            false
+                                        }
+                                    }
+                                } else {
+                                    false
+                                };
+                                if is_merged && !recorded_merged {
+                                    false
+                                } else {
+                                    needs_prune = true;
+                                    match remove_git_worktree(root, &run_wt, false) {
+                                        Ok(()) => true,
+                                        Err(err) => {
+                                            if recorded_merged && !had_prior {
+                                                let _ = std::fs::remove_file(
+                                                    crate::removal_record::path(root, &id),
+                                                );
+                                            }
+                                            warn(format!(
+                                                "clean superseded request '{superseded_request}': {err}"
+                                            ));
+                                            false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                true
+            };
+
+            if wt_removed && ctx.get_branch_tip(&branch_name).is_some() {
+                if let Err(err) = delete_wip_branch_strict(root, &branch_name) {
+                    warn(format!(
+                        "clean superseded request '{superseded_request}' could not delete {branch_name}: {err}"
+                    ));
+                } else {
+                    ctx.remove_branch(&branch_name);
+                }
+            }
+        }
+    }
+
+    if needs_prune {
+        match std::process::Command::new("git")
+            .args(["worktree", "prune"])
+            .current_dir(root)
+            .output()
+        {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                warn(format!(
+                    "clean superseded request '{superseded_request}' git worktree prune failed: {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ));
+            }
+            Err(err) => {
+                warn(format!(
+                    "clean superseded request '{superseded_request}' could not run git worktree prune: {err}"
+                ));
+            }
+        }
+    }
+
+    warnings
 }
 
 /// Snapshot of ref tips used to key cached merge checks.

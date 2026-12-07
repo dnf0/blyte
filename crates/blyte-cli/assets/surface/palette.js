@@ -270,6 +270,35 @@
         run: () => startWelcomeTour(0)
       });
 
+      const recentShellCommands = typeof getRecentShellHistory === "function"
+        ? getRecentShellHistory(PALETTE_RECENT_SHELL_LIMIT)
+        : [];
+      for (let i = 0; i < recentShellCommands.length; i++) {
+        const entry = recentShellCommands[i];
+        const quiet = typeof isQuietShellModeValue === "function"
+          ? isQuietShellModeValue(entry)
+          : entry.startsWith("!!");
+        const command = typeof parseShellCommand === "function"
+          ? parseShellCommand(entry)
+          : entry.slice(quiet ? 2 : 1).trim();
+        if (!command) continue;
+        const displayTitle = entry.replace(/\s*\n+\s*/g, " ");
+        items.push({
+          id: "recent-shell-" + i,
+          group: "Recent shell",
+          title: displayTitle,
+          shortcut: "",
+          keywords: "recent shell command run " + (quiet ? "quiet !! " : "! ") + command,
+          disabled: false,
+          hint: quiet ? "quiet" : "shell",
+          run: () => {
+            if (typeof populateComposerShellCommand === "function") {
+              populateComposerShellCommand(command, quiet);
+            }
+          }
+        });
+      }
+
       for (const s of cachedRunningSurfaces) {
         if (!isPlainObject(s) || s.current) continue;
         if (typeof s.url !== "string" || !s.url) continue;

@@ -1,6 +1,6 @@
 # Roadmap
 
-What is planned next for blyte, what has shipped through `v0.119.0`, and what is parked. Full
+What is planned next for blyte, what has shipped through `v0.123.1`, and what is parked. Full
 release notes for every version live in `CHANGELOG.md`.
 
 ## Next
@@ -15,9 +15,28 @@ blyte's own repository. Current priorities:
 - **Surface extensibility:** refine MCP integration UX, deferred tool discovery, and custom auth
   check diagnostics across larger repositories and tool catalogs.
 
-## Shipped (through v0.119.0)
+## Shipped (through v0.123.1)
 
 Major milestones delivered in recent releases (see `CHANGELOG.md` for version-by-version details):
+
+- **Live `!` shell streaming & instant `Escape` cancel (`v0.123`):** `!` / `!!` host shell commands
+  stream redacted stdout/stderr live over SSE (`/api/session/stream`), `Escape` aborts in-flight
+  provider HTTP calls and retry sleeps in `< 200 ms`, and duplicate combine-ready publish notices
+  are silenced when a request is already published.
+- **Unhobble pass, stacked-base combine & away-only notifications (`v0.122`):** preserves prose on
+  `MAX_TOKENS` cutoffs, resets `READ_LOOP_LIMIT` on fold, preserves multi-line user instructions in
+  fold digests, adds capped-of-total notices for `glob`/`grep` (500 matches), raises Anthropic
+  default `max_tokens` to 64k, unifies `408`/`429`/`500`/`529` retries with `Retry-After` and
+  jitter, adds Ollama NDJSON streaming, preserves MCP `structured_content` with 120s default
+  `tools/call` timeout, switches `!shell` to head+tail 48–128 KiB, raises `web_fetch` to 4 MiB raw
+  / 48 KiB text, supports combining stacked and advancing-base runs in `combine`, defaults
+  `land_check` to `scripts/land.sh` or `gh pr checks {pr} --watch`, and adds away-only OS desktop
+  notifications with a top-bar bell toggle and switcher attention dots.
+- **200k default fold budget, 4-way benchmarks & cross-surface MCP sync (`v0.120–v0.121`):** raised
+  default `--fold-budget` to `200k` (clamped by context window) backed by 54/54 paired `blyte-eval`
+  benchmarks (`docs/benchmarks.md`), removed 500-char per-line tool clipping under 60 KB, added
+  file-locked cross-surface `USER` MCP OAuth token sync, GitHub-style green/red Review diffs,
+  rendered Markdown in Review details, and fixed Welcome tour spotlight CSS tokens.
 
 - **YOLO mode with hard safety invariants:** opt-in `--yolo`, `[surface] yolo = true`, and a
   top-bar UI toggle auto-approve direct user turns (unsandboxed commands, writes, MCP tools,

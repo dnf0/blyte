@@ -2462,6 +2462,19 @@ fn are_active_runs_merged(root: &Path, current_runs: &[CombinedRun]) -> Result<b
     Ok(true)
 }
 
+/// Records `archived_at` in `.wt/combined/<request>.published.json` and returns the updated record.
+pub fn archive_published_record(
+    root: &Path,
+    request: &str,
+    now_secs: u64,
+) -> Result<PublishedRecord, String> {
+    crate::dispatch::validate_request_id(request)?;
+    let mut record = load_published_record(root, request)?;
+    record.archived_at = Some(now_secs);
+    write_published_record(root, request, &record)?;
+    Ok(record)
+}
+
 /// Archives a request by recording `archived_at` in `.wt/combined/<request>.published.json`.
 pub fn archive_request(
     surface: &Surface,
@@ -2485,12 +2498,7 @@ pub fn archive_request(
             return Err(RequestActionError::Internal(msg));
         }
     }
-    let mut record =
-        load_published_record(&surface.root, request).map_err(RequestActionError::Internal)?;
-    record.archived_at = Some(now_secs);
-    write_published_record(&surface.root, request, &record)
-        .map_err(RequestActionError::Internal)?;
-    Ok(record)
+    archive_published_record(&surface.root, request, now_secs).map_err(RequestActionError::Internal)
 }
 
 /// Unarchives a request by clearing `archived_at` in `.wt/combined/<request>.published.json`.

@@ -79,6 +79,11 @@
     const composerHistorySeqs = new Set();
     let composerHistoryIndex = -1;
     let composerHistoryDraft = "";
+    const SHELL_HISTORY_STORAGE_KEY = "blyte.shellHistory";
+    const SHELL_HISTORY_MAX_ENTRIES = 50;
+    const PALETTE_RECENT_SHELL_LIMIT = 8;
+    let shellHistoryMemory = [];
+    let composerHistorySeedLength = 0;
     const queuedUserSeqs = [];
     const openToolsByName = new Map();
     const approvalsById = new Map();
@@ -2599,6 +2604,7 @@
       syncTelemetryFromSession(data);
       if (syncBusy) {
         hasAppliedInitialSession = true;
+        mergePersistedShellHistoryIntoComposer();
         sessionBusy = data.busy;
         pendingApprovalFromSession = data.state === "approval";
         waitingReplyUnseen = data.state === "replied";
@@ -3103,6 +3109,149 @@
       const ctor = getNotificationCtor();
       if (!ctor) return "unsupported";
       return typeof ctor.permission === "string" ? ctor.permission : "default";
+    }
+
+    function normalizeShellHistoryEntry(value) {
+      if (typeof value !== "string") return "";
+      const trimmed = value.trim();
+      if (!trimmed.startsWith("!")) return "";
+      const quiet = trimmed.startsWith("!!");
+      const cmd = trimmed.slice(quiet ? 2 : 1).trim();
+      if (!cmd) return "";
+      return (quiet ? "!! " : "! ") + cmd;
+    }
+
+    function dedupeShellHistoryEntries(entries, limit) {
+      const maxEntries = typeof limit === "number" && limit > 0 ? limit : SHELL_HISTORY_MAX_ENTRIES;
+      const list = Array.isArray(entries) ? entries : [];
+      const seen = new Set();
+      const out = [];
+      for (let i = 0; i < list.length; i++) {
+        const normalized = normalizeShellHistoryEntry(list[i]);
+        if (!normalized || seen.has(normalized)) continue;
+        seen.add(normalized);
+        out.push(normalized);
+        if (out.length >= maxEntries) break;
+      }
+      return out;
+    }
+
+    function getShellHistoryStorage() {
+      try {
+        if (
+          typeof localStorage !== "undefined" &&
+          localStorage &&
+          typeof localStorage.getItem === "function" &&
+          typeof localStorage.setItem === "function"
+        ) {
+          return localStorage;
+        }
+      } catch (_err) {
+      }
+      try {
+        if (
+          typeof window !== "undefined" &&
+          window &&
+          window.localStorage &&
+          typeof window.localStorage.getItem === "function" &&
+          typeof window.localStorage.setItem === "function"
+        ) {
+          return window.localStorage;
+        }
+      } catch (_err) {
+      }
+      return null;
+    }
+
+    function readPersistedShellHistory() {
+      const storage = getShellHistoryStorage();
+      if (storage) {
+        try {
+          const raw = storage.getItem(SHELL_HISTORY_STORAGE_KEY);
+          if (raw === null || raw === undefined || raw === "") {
+            shellHistoryMemory = [];
+            return [];
+          }
+          const parsed = JSON.parse(raw);
+          if (!Array.isArray(parsed)) {
+            shellHistoryMemory = [];
+            return [];
+          }
+          const cleaned = dedupeShellHistoryEntries(parsed, SHELL_HISTORY_MAX_ENTRIES);
+          shellHistoryMemory = cleaned.slice();
+          return cleaned;
+        } catch (_err) {
+          return shellHistoryMemory.slice();
+        }
+      }
+      return shellHistoryMemory.slice();
+    }
+
+    function writePersistedShellHistory(entries) {
+      const cleaned = dedupeShellHistoryEntries(entries, SHELL_HISTORY_MAX_ENTRIES);
+      shellHistoryMemory = cleaned.slice();
+      const storage = getShellHistoryStorage();
+      if (storage) {
+        try {
+          storage.setItem(SHELL_HISTORY_STORAGE_KEY, JSON.stringify(cleaned));
+        } catch (_err) {
+        }
+      }
+      return cleaned;
+    }
+
+    function recordShellHistoryCommand(entryText) {
+      const normalized = normalizeShellHistoryEntry(entryText);
+      if (!normalized) return readPersistedShellHistory();
+      const existing = readPersistedShellHistory();
+      const next = [normalized];
+      for (let i = 0; i < existing.length; i++) {
+        if (existing[i] !== normalized) {
+          next.push(existing[i]);
+        }
+        if (next.length >= SHELL_HISTORY_MAX_ENTRIES) break;
+      }
+      return writePersistedShellHistory(next);
+    }
+
+    function mergePersistedShellHistoryIntoComposer() {
+      if (composerHistorySeedLength > composerHistory.length) {
+        composerHistorySeedLength = composerHistory.length;
+      }
+      const persisted = readPersistedShellHistory();
+      if (persisted.length === 0) return;
+      const existingSet = new Set(composerHistory);
+      const toPrepend = [];
+      for (let i = persisted.length - 1; i >= 0; i--) {
+        const cmd = persisted[i];
+        if (!existingSet.has(cmd)) {
+          toPrepend.push(cmd);
+          existingSet.add(cmd);
+        }
+      }
+      if (toPrepend.length > 0) {
+        composerHistory.unshift(...toPrepend);
+        composerHistorySeedLength += toPrepend.length;
+        if (composerHistoryIndex >= 0) {
+          composerHistoryIndex += toPrepend.length;
+        }
+      }
+    }
+
+    function getRecentShellHistory(limit) {
+      const maxEntries = typeof limit === "number" && limit > 0 ? limit : PALETTE_RECENT_SHELL_LIMIT;
+      const combined = [];
+      const persisted = readPersistedShellHistory();
+      for (let i = 0; i < persisted.length; i++) {
+        combined.push(persisted[i]);
+      }
+      for (let i = composerHistory.length - 1; i >= 0; i--) {
+        const entry = normalizeShellHistoryEntry(composerHistory[i]);
+        if (entry) {
+          combined.push(entry);
+        }
+      }
+      return dedupeShellHistoryEntries(combined, maxEntries);
     }
 
     function readDesktopNotifPref() {

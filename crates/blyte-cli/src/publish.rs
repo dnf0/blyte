@@ -403,6 +403,125 @@ pub fn open_pull_request_with_gh(
     open_pull_request_with_gh_detailed(root, branch, title, body, gh_bin).map(|res| res.url)
 }
 
+fn current_unix_secs() -> Result<u64, String> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|e| format!("system clock is before UNIX_EPOCH: {e}"))
+}
+
+fn archive_and_clean_superseded_prs(
+    root: &Path,
+    current_branch: &str,
+    superseded_prs: &[u64],
+    warnings: &mut Vec<String>,
+) {
+    if superseded_prs.is_empty() {
+        return;
+    }
+    let combined_dir = root.join(".wt").join("combined");
+    let entries = match std::fs::read_dir(&combined_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            let warning = format!(
+                "could not scan {} for superseded requests: {e}",
+                combined_dir.display()
+            );
+            eprintln!("blyte: warning: {warning}");
+            warnings.push(warning);
+            return;
+        }
+    };
+
+    let current_request = current_branch.strip_prefix("blyte/");
+    let mut matches: Vec<(String, crate::requests::PublishedRecord)> = Vec::new();
+
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                let warning = format!(
+                    "could not read directory entry in {}: {e}",
+                    combined_dir.display()
+                );
+                eprintln!("blyte: warning: {warning}");
+                warnings.push(warning);
+                continue;
+            }
+        };
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        let Some(old_request) = name_str.strip_suffix(".published.json") else {
+            continue;
+        };
+        if old_request.is_empty() || current_request == Some(old_request) {
+            continue;
+        }
+        if crate::dispatch::validate_request_id(old_request).is_err() {
+            continue;
+        }
+        let published = match crate::requests::load_published_record(root, old_request) {
+            Ok(p) => p,
+            Err(e) => {
+                let warning = format!(
+                    "could not load published record for '{old_request}' while checking superseded PRs: {e}"
+                );
+                eprintln!("blyte: warning: {warning}");
+                warnings.push(warning);
+                continue;
+            }
+        };
+        let Some(recorded_pr) = published
+            .pull_request_url
+            .as_deref()
+            .and_then(extract_pr_number_from_url)
+        else {
+            continue;
+        };
+        if !superseded_prs.contains(&recorded_pr) {
+            continue;
+        }
+        if current_request.is_none() {
+            match crate::requests::load_combine_record(root, old_request) {
+                Ok(Some(rec)) if rec.branch == current_branch => continue,
+                Ok(_) => {}
+                Err(e) => {
+                    let warning = format!(
+                        "could not load combine record for '{old_request}' while checking superseded PRs: {e}"
+                    );
+                    eprintln!("blyte: warning: {warning}");
+                    warnings.push(warning);
+                }
+            }
+        }
+        matches.push((old_request.to_string(), published));
+    }
+
+    matches.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (old_request, published) in matches {
+        if published.archived_at.is_none() {
+            match current_unix_secs()
+                .and_then(|now| crate::requests::archive_published_record(root, &old_request, now))
+            {
+                Ok(_) => {}
+                Err(e) => {
+                    let warning =
+                        format!("could not archive superseded request '{old_request}': {e}");
+                    eprintln!("blyte: warning: {warning}");
+                    warnings.push(warning);
+                }
+            }
+        }
+        let clean_warnings =
+            crate::clean::clean_superseded_request(root, &old_request, current_request);
+        warnings.extend(clean_warnings);
+    }
+}
+
 /// Open a pull request with an explicit `gh` binary path and best-effort close any superseded PRs.
 pub fn open_pull_request_with_gh_detailed(
     root: &Path,
@@ -459,7 +578,7 @@ pub fn open_pull_request_with_gh_detailed(
     if !superseded.is_empty() {
         if let Some(new_pr) = pr_number {
             let comment = format!("Superseded by #{new_pr}.");
-            for old_pr in superseded {
+            for &old_pr in &superseded {
                 let old_pr_str = old_pr.to_string();
                 let label = format!("gh pr close {old_pr}");
                 match run_gh(
@@ -485,6 +604,7 @@ pub fn open_pull_request_with_gh_detailed(
             eprintln!("blyte: warning: {warning}");
             warnings.push(warning);
         }
+        archive_and_clean_superseded_prs(root, branch, &superseded, &mut warnings);
     }
 
     Ok(OpenPullRequestResult {
