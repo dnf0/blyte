@@ -380,18 +380,28 @@
       }, typeof ms === "number" ? ms : 1500);
     }
 
+    function isQuietRunnableShellCode(rawCode) {
+      const lines = String(rawCode || "").replace(/\r\n?/g, "\n").split("\n");
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        return trimmed.startsWith("!!");
+      }
+      return false;
+    }
+
     function extractRunnableShellCommand(rawCode) {
       const lines = String(rawCode || "").replace(/\r\n?/g, "\n").split("\n");
       const cleaned = [];
       for (const line of lines) {
         const trimmed = line.trim();
         if (!trimmed) continue;
-        cleaned.push(trimmed.replace(/^(?:!\s*|\$\s+)/, ""));
+        cleaned.push(trimmed.replace(/^(?:!!\s*|!\s*|\$\s+)/, ""));
       }
       return cleaned.join("\n").trim();
     }
 
-    function populateComposerShellCommand(cmd) {
+    function populateComposerShellCommand(cmd, quiet) {
       if (typeof document === "undefined") return;
       const trimmed = String(cmd || "").trim();
       if (!trimmed) return;
@@ -400,7 +410,7 @@
       }
       const input = document.getElementById("conversation-input");
       if (!input) return;
-      input.value = "! " + trimmed;
+      input.value = (quiet ? "!! " : "! ") + trimmed;
       resetComposerHistoryNavigation(false);
       setComposerError("");
       resizeComposer();
@@ -429,9 +439,10 @@
       if (runBtn) {
         const block = typeof runBtn.closest === "function" ? runBtn.closest(".code-block") : null;
         const codeEl = block && typeof block.querySelector === "function" ? block.querySelector("pre code") : null;
-        const cmd = extractRunnableShellCommand(codeEl ? codeEl.textContent : "");
+        const rawText = codeEl ? codeEl.textContent : "";
+        const cmd = extractRunnableShellCommand(rawText);
         if (cmd) {
-          populateComposerShellCommand(cmd);
+          populateComposerShellCommand(cmd, isQuietRunnableShellCode(rawText));
         }
         return true;
       }
