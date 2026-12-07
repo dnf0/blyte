@@ -436,3 +436,41 @@ fn parse_ndjson_reader_handles_content_thinking_tool_calls_usage_and_errors() {
         .unwrap_err();
     assert!(matches!(err, ProviderError::Parse(ref m) if m.contains("model not found")));
 }
+
+#[test]
+fn parse_ndjson_reader_rejects_missing_or_non_string_tool_call_name() {
+    for payload in [
+        "{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"arguments\":{}}}]},\"done\":true}\n",
+        "{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":123,\"arguments\":{}}}]},\"done\":true}\n",
+        "{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"\",\"arguments\":{}}}]},\"done\":true}\n",
+    ] {
+        let err =
+            Ollama::parse_ndjson_reader(std::io::Cursor::new(payload.as_bytes()), &mut |_| {})
+                .unwrap_err();
+        match err {
+            ProviderError::Parse(msg) => {
+                assert!(
+                    msg.contains("function.name"),
+                    "expected error naming function.name, got: {msg}"
+                );
+            }
+            other => panic!("expected Parse error for invalid function.name, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn parse_ndjson_reader_rejects_invalid_tool_call_arguments_json() {
+    let payload = "{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"bash\",\"arguments\":\"{invalid json\"}}]},\"done\":true}\n";
+    let err = Ollama::parse_ndjson_reader(std::io::Cursor::new(payload.as_bytes()), &mut |_| {})
+        .unwrap_err();
+    match err {
+        ProviderError::Parse(msg) => {
+            assert!(
+                msg.contains("arguments") && msg.contains("bash"),
+                "expected error naming tool call arguments and tool name, got: {msg}"
+            );
+        }
+        other => panic!("expected Parse error for invalid tool call arguments, got {other:?}"),
+    }
+}

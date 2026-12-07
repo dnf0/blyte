@@ -402,9 +402,7 @@ pub fn parse_retry_after_header_at(
         }
     }
     let target_secs = parse_http_date_unix_secs(trimmed)?;
-    let now_dur = now
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or(std::time::Duration::ZERO);
+    let now_dur = now.duration_since(std::time::UNIX_EPOCH).ok()?;
     Some(std::time::Duration::from_secs(target_secs).saturating_sub(now_dur))
 }
 
@@ -454,8 +452,25 @@ pub(crate) fn api_error_with_retry_after(
 
 pub(crate) fn api_error_from_response(status: u16, resp: ureq::Response) -> ProviderError {
     let retry_after = extract_retry_after(&resp);
-    let body = resp.into_string().unwrap_or_default();
-    api_error_with_retry_after(status, body, retry_after)
+    match resp.into_string() {
+        Ok(body) => api_error_with_retry_after(status, body, retry_after),
+        Err(e) => {
+            let msg = e.to_string();
+            let is_timeout = matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) || msg.to_ascii_lowercase().contains("timed out");
+            if is_timeout {
+                ProviderError::Transport(format!(
+                    "timed out reading HTTP {status} error response body: {msg}"
+                ))
+            } else {
+                ProviderError::Transport(format!(
+                    "failed to read HTTP {status} error response body: {msg}"
+                ))
+            }
+        }
+    }
 }
 
 fn parse_retry_after_tag(body: &str) -> Option<std::time::Duration> {
@@ -1020,6 +1035,49 @@ mod tests {
             parse_retry_after_header_at("Tue, 32 Dec 2026 00:00:00 GMT", imf_now),
             None
         );
+
+        let pre_epoch = std::time::UNIX_EPOCH
+            .checked_sub(std::time::Duration::from_secs(10))
+            .expect("pre-epoch SystemTime should be representable");
+        assert_eq!(
+            parse_retry_after_header_at("Tue, 01 Dec 2026 00:00:00 GMT", pre_epoch),
+            None
+        );
+    }
+
+    #[test]
+    fn test_api_error_from_response_fails_loudly_when_body_unreadable() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nTransfer-Encoding: chunked\r\n\r\nnot-a-chunk\r\n",
+            );
+            let _ = stream.flush();
+        });
+
+        let url = format!("http://{addr}/");
+        let err = match ureq::get(&url).call() {
+            Err(ureq::Error::Status(status, resp)) => api_error_from_response(status, resp),
+            other => panic!("expected HTTP status error, got {other:?}"),
+        };
+        handle.join().expect("server thread");
+
+        match err {
+            ProviderError::Transport(msg) => {
+                assert!(
+                    msg.contains("HTTP 502 error response body"),
+                    "expected error naming HTTP 502 error response body, got: {msg}"
+                );
+            }
+            other => panic!("expected Transport error for unreadable error body, got {other:?}"),
+        }
     }
 
     #[test]

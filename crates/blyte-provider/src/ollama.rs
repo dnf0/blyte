@@ -476,19 +476,28 @@ fn extract_ollama_error(v: &Value) -> Option<String> {
 fn parse_ollama_tool_calls(
     message: &serde_json::Map<String, Value>,
     tool_calls: &mut Vec<ToolCall>,
-) {
+) -> Result<(), ProviderError> {
     if let Some(calls) = message.get("tool_calls").and_then(|c| c.as_array()) {
         for call in calls {
             let function = call.get("function");
             let name = function
                 .and_then(|f| f.get("name"))
                 .and_then(|n| n.as_str())
-                .unwrap_or_default()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ProviderError::Parse(format!(
+                        "Ollama tool call missing string function.name: {call}"
+                    ))
+                })?
                 .to_string();
 
             let arguments = match function.and_then(|f| f.get("arguments")) {
                 Some(Value::Object(map)) => Value::Object(map.clone()),
-                Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
+                Some(Value::String(s)) => serde_json::from_str(s).map_err(|e| {
+                    ProviderError::Parse(format!(
+                        "invalid Ollama tool call arguments JSON for '{name}': {e}"
+                    ))
+                })?,
                 _ => json!({}),
             };
 
@@ -507,6 +516,7 @@ fn parse_ollama_tool_calls(
             });
         }
     }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -549,7 +559,7 @@ impl OllamaStreamState {
                 self.text.push_str(content);
                 on_text(content);
             }
-            parse_ollama_tool_calls(message, &mut self.tool_calls);
+            parse_ollama_tool_calls(message, &mut self.tool_calls)?;
         }
 
         if let Some(n) = v.get("prompt_eval_count").and_then(Value::as_u64) {
