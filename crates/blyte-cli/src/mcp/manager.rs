@@ -17,8 +17,8 @@ use super::client::McpClient;
 use super::config::{
     add_user_server, load_config_file, load_configured_servers, project_config_path,
     remove_user_server, save_config_file, trust_store_path, user_config_path, ApprovalPolicy,
-    ConfiguredServer, EnvLookup, OAuthClientConfig, ProjectTrustStore, ServerConfig, ServerSource,
-    ServerTransport, ToolApprovalMode, TransportKind,
+    ConfiguredServer, EnvLookup, McpConfigFile, OAuthClientConfig, ProjectTrustStore, ServerConfig,
+    ServerSource, ServerTransport, ToolApprovalMode, TransportKind,
 };
 use super::oauth::{
     logout_server as oauth_logout_server, prepare_oauth_flow_with_config,
@@ -1462,42 +1462,34 @@ impl McpManager {
                         if !proj_file.mcp_servers.is_empty() {
                             if let Ok(trust_store) = ProjectTrustStore::load(&self.trust_store_path)
                             {
-                                let mut guard = self.lock_state()?;
-                                for name in removed_user_names {
-                                    if guard.servers.contains_key(&name) {
-                                        continue;
+                                let restored = resolve_restored_project_servers(
+                                    root,
+                                    &proj_path,
+                                    &proj_file,
+                                    &trust_store,
+                                    &removed_user_names,
+                                )?;
+                                if !restored.is_empty() {
+                                    let mut guard = self.lock_state()?;
+                                    for configured in restored {
+                                        let name = configured.name.clone();
+                                        if guard.servers.contains_key(&name) {
+                                            continue;
+                                        }
+                                        let should_connect =
+                                            configured.enabled && configured.trusted;
+                                        guard.servers.insert(
+                                            name.clone(),
+                                            ManagedServer::from_configured(configured),
+                                        );
+                                        if should_connect {
+                                            to_connect.push(name);
+                                        }
+                                        any_config_change = true;
                                     }
-                                    let Some(cfg) = proj_file.mcp_servers.get(&name) else {
-                                        continue;
-                                    };
-                                    let Ok(transport_kind) = cfg.resolve_transport_kind(&name)
-                                    else {
-                                        continue;
-                                    };
-                                    let trusted =
-                                        trust_store.is_trusted(root, &name, cfg).unwrap_or(false);
-                                    let configured = ConfiguredServer {
-                                        name: name.clone(),
-                                        source: ServerSource::Project,
-                                        source_path: proj_path.clone(),
-                                        enabled: cfg.enabled,
-                                        approval: cfg.approval,
-                                        trusted,
-                                        transport_kind,
-                                        config: cfg.clone(),
-                                    };
-                                    let should_connect = configured.enabled && configured.trusted;
-                                    guard.servers.insert(
-                                        name.clone(),
-                                        ManagedServer::from_configured(configured),
-                                    );
-                                    if should_connect {
-                                        to_connect.push(name);
+                                    if any_config_change {
+                                        guard.prune_loaded_tools();
                                     }
-                                    any_config_change = true;
-                                }
-                                if any_config_change {
-                                    guard.prune_loaded_tools();
                                 }
                             }
                         }
@@ -2903,6 +2895,38 @@ fn try_connect_and_call(
     }
 }
 
+fn resolve_restored_project_servers(
+    root: &Path,
+    proj_path: &Path,
+    proj_file: &McpConfigFile,
+    trust_store: &ProjectTrustStore,
+    removed_user_names: &[String],
+) -> Result<Vec<ConfiguredServer>, String> {
+    let mut restored = Vec::new();
+    for name in removed_user_names {
+        let Some(cfg) = proj_file.mcp_servers.get(name) else {
+            continue;
+        };
+        let Ok(transport_kind) = cfg.resolve_transport_kind(name) else {
+            continue;
+        };
+        let trusted = trust_store
+            .is_trusted(root, name, cfg)
+            .map_err(|e| format!("failed to check project trust for MCP server '{name}': {e}"))?;
+        restored.push(ConfiguredServer {
+            name: name.clone(),
+            source: ServerSource::Project,
+            source_path: proj_path.to_path_buf(),
+            enabled: cfg.enabled,
+            approval: cfg.approval,
+            trusted,
+            transport_kind,
+            config: cfg.clone(),
+        });
+    }
+    Ok(restored)
+}
+
 fn only_approval_policy_changed(old: &ConfiguredServer, new: &ConfiguredServer) -> bool {
     old.name == new.name
         && old.source == new.source
@@ -3555,5 +3579,68 @@ mod tests {
             .map(|s| s.name.as_str())
             .collect();
         assert_eq!(after_names, vec!["mcp__alpha__ping", "mcp__alpha__pong"]);
+    }
+
+    #[test]
+    fn resolve_restored_project_servers_fails_when_project_trust_check_errors() {
+        let td = tempfile::tempdir().unwrap();
+        let existing_root = td.path().join("repo");
+        std::fs::create_dir_all(&existing_root).unwrap();
+        let missing_root = td.path().join("missing-repo");
+
+        let cfg = ServerConfig::http(
+            "http://127.0.0.1:1/mcp",
+            BTreeMap::new(),
+            ApprovalPolicy::ReadOnly,
+        );
+        let mut proj_file = McpConfigFile::default();
+        proj_file
+            .mcp_servers
+            .insert("shared".to_string(), cfg.clone());
+        let removed = vec!["shared".to_string()];
+
+        let mut trust_store = ProjectTrustStore::default();
+        let err = resolve_restored_project_servers(
+            &missing_root,
+            &missing_root.join(".mcp.json"),
+            &proj_file,
+            &trust_store,
+            &removed,
+        )
+        .expect_err(
+            "unreadable or missing project root must fail trust check instead of falling back",
+        );
+        assert!(
+            err.contains("shared"),
+            "expected error to name server 'shared', got: {err}"
+        );
+        assert!(
+            err.contains(&missing_root.display().to_string()),
+            "expected error to name missing project root '{}', got: {err}",
+            missing_root.display()
+        );
+
+        let untrusted = resolve_restored_project_servers(
+            &existing_root,
+            &existing_root.join(".mcp.json"),
+            &proj_file,
+            &trust_store,
+            &removed,
+        )
+        .unwrap();
+        assert_eq!(untrusted.len(), 1);
+        assert!(!untrusted[0].trusted);
+
+        trust_store.trust(&existing_root, "shared", &cfg).unwrap();
+        let trusted = resolve_restored_project_servers(
+            &existing_root,
+            &existing_root.join(".mcp.json"),
+            &proj_file,
+            &trust_store,
+            &removed,
+        )
+        .unwrap();
+        assert_eq!(trusted.len(), 1);
+        assert!(trusted[0].trusted);
     }
 }
