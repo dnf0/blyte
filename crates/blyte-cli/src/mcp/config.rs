@@ -1082,6 +1082,51 @@ impl Drop for ConfigFileLock {
     }
 }
 
+fn resolve_lock_parent_dir(parent: &Path) -> Result<PathBuf, McpConfigError> {
+    resolve_lock_parent_dir_with(parent, std::env::current_dir, |p| std::fs::canonicalize(p))
+}
+
+fn resolve_lock_parent_dir_with(
+    parent: &Path,
+    get_cwd: impl FnOnce() -> std::io::Result<PathBuf>,
+    canonicalize: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
+) -> Result<PathBuf, McpConfigError> {
+    if parent.as_os_str().is_empty() {
+        get_cwd().map_err(|source| McpConfigError::Io {
+            path: PathBuf::from("."),
+            source: std::io::Error::new(
+                source.kind(),
+                format!(
+                    "failed to determine current working directory for MCP config lock: {source}"
+                ),
+            ),
+        })
+    } else {
+        canonicalize(parent).map_err(|source| McpConfigError::Io {
+            path: parent.to_path_buf(),
+            source: std::io::Error::new(
+                source.kind(),
+                format!(
+                    "failed to canonicalize MCP config lock parent directory '{}': {source}",
+                    parent.display()
+                ),
+            ),
+        })
+    }
+}
+
+fn unix_timestamp_nanos(now: SystemTime, path: &Path) -> Result<u128, McpConfigError> {
+    now.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .map_err(|source| McpConfigError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::other(format!(
+                "system clock is before UNIX_EPOCH while generating temp file for '{}': {source}",
+                path.display()
+            )),
+        })
+}
+
 fn with_config_file_lock<T, F>(path: &Path, f: F) -> Result<T, McpConfigError>
 where
     F: FnOnce() -> Result<T, McpConfigError>,
@@ -1095,11 +1140,7 @@ where
     }
     let lock_name = format!(".{file_name}.lock");
     let lock_path = parent.join(&lock_name);
-    let key_parent = if parent.as_os_str().is_empty() {
-        std::env::current_dir().unwrap_or_else(|_| parent.to_path_buf())
-    } else {
-        std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf())
-    };
+    let key_parent = resolve_lock_parent_dir(parent)?;
     let mutex = config_lock_mutex(&key_parent.join(&lock_name))?;
     let _in_process = mutex.lock().map_err(|_| McpConfigError::Io {
         path: lock_path.clone(),
@@ -1125,10 +1166,7 @@ fn write_restricted_file_unlocked(path: &Path, bytes: &[u8]) -> Result<(), McpCo
 
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let nanos = unix_timestamp_nanos(SystemTime::now(), path)?;
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{nanos}.{seq}"));
 
@@ -1513,5 +1551,48 @@ mod tests {
             let mode = std::fs::metadata(&trust_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn resolve_lock_parent_dir_errors_when_current_dir_fails() {
+        let err = resolve_lock_parent_dir_with(
+            Path::new(""),
+            || {
+                Err(std::io::Error::new(
+                    ErrorKind::NotFound,
+                    "working directory removed",
+                ))
+            },
+            |_| unreachable!("canonicalize should not be called for empty parent"),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("current working directory") && msg.contains("working directory removed"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn resolve_lock_parent_dir_errors_when_canonicalize_fails() {
+        let td = tempfile::tempdir().unwrap();
+        let missing = td.path().join("does-not-exist");
+        let err = resolve_lock_parent_dir(&missing).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("canonicalize") && msg.contains("does-not-exist"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn unix_timestamp_nanos_errors_when_clock_precedes_unix_epoch() {
+        let before_epoch = UNIX_EPOCH - std::time::Duration::from_secs(1);
+        let err = unix_timestamp_nanos(before_epoch, Path::new("/tmp/mcp.json")).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("UNIX_EPOCH") && msg.contains("/tmp/mcp.json"),
+            "unexpected error: {msg}"
+        );
     }
 }

@@ -1271,17 +1271,41 @@ pub fn reload_entries(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
+    reload_entries_with(
+        targets,
+        out,
+        err,
+        |entry| {
+            let token = read_surface_token(entry)?;
+            request_reload(entry, &token)?;
+            Ok(token)
+        },
+        |entry, token| wait_for_reloaded_surface(entry, token, RELOAD_WAIT_TIMEOUT),
+    )
+}
+
+fn reload_entries_with<FTrigger, FWait>(
+    targets: Vec<RegistryEntry>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    trigger_fn: FTrigger,
+    wait_fn: FWait,
+) -> i32
+where
+    FTrigger: Fn(&RegistryEntry) -> Result<String, String> + Sync,
+    FWait: Fn(&RegistryEntry, &str) -> Result<(String, String), String> + Sync,
+{
     if targets.is_empty() {
         return 0;
     }
 
     let mut had_error = false;
+    let trigger_ref = &trigger_fn;
     let trigger_results: Vec<Result<(RegistryEntry, String), String>> = if targets.len() == 1 {
         targets
             .into_iter()
             .map(|entry| {
-                let token = read_surface_token(&entry)?;
-                request_reload(&entry, &token)?;
+                let token = trigger_ref(&entry)?;
                 Ok((entry, token))
             })
             .collect()
@@ -1291,8 +1315,7 @@ pub fn reload_entries(
                 .into_iter()
                 .map(|entry| {
                     scope.spawn(move || {
-                        let token = read_surface_token(&entry)?;
-                        request_reload(&entry, &token)?;
+                        let token = trigger_ref(&entry)?;
                         Ok((entry, token))
                     })
                 })
@@ -1319,12 +1342,13 @@ pub fn reload_entries(
         }
     }
 
+    let wait_ref = &wait_fn;
     let wait_results = if pending.len() <= 1 {
         pending
             .into_iter()
             .map(|(entry, token)| {
-                let res = wait_for_reloaded_surface(&entry, &token, RELOAD_WAIT_TIMEOUT);
-                (entry, res)
+                let res = wait_ref(&entry, &token);
+                res.map(|info| (entry, info))
             })
             .collect::<Vec<_>>()
     } else {
@@ -1332,22 +1356,28 @@ pub fn reload_entries(
             let handles: Vec<_> = pending
                 .into_iter()
                 .map(|(entry, token)| {
-                    scope.spawn(move || {
-                        let res = wait_for_reloaded_surface(&entry, &token, RELOAD_WAIT_TIMEOUT);
-                        (entry, res)
-                    })
+                    let name = entry.name.clone();
+                    let handle = scope.spawn(move || {
+                        let res = wait_ref(&entry, &token);
+                        res.map(|info| (entry, info))
+                    });
+                    (name, handle)
                 })
                 .collect();
             handles
                 .into_iter()
-                .filter_map(|handle| handle.join().ok())
+                .map(|(name, handle)| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(format!("reload wait thread for surface {name} panicked"))
+                    })
+                })
                 .collect::<Vec<_>>()
         })
     };
 
-    for (entry, result) in wait_results {
+    for result in wait_results {
         match result {
-            Ok((new_version, _new_boot_id)) => {
+            Ok((entry, (new_version, _new_boot_id))) => {
                 if !new_version.is_empty() && new_version != entry.runtime.version {
                     let _ = writeln!(
                         out,
@@ -2415,5 +2445,54 @@ mod tests {
         let (last_ts, last_user) = scan_entries_summary(&entries_path).expect("scan summary");
         assert_eq!(last_ts, Some(1_700_000_004));
         assert_eq!(last_user.as_deref(), Some("explicit human prompt"));
+    }
+
+    #[test]
+    fn reload_entries_records_error_when_wait_thread_panics() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pid = std::process::id();
+        let entries = vec![
+            test_entry(
+                tmp.path(),
+                "s00000000000000r1",
+                "panicking-surface",
+                pid,
+                unused_port(),
+            ),
+            test_entry(
+                tmp.path(),
+                "s00000000000000r2",
+                "healthy-surface",
+                pid,
+                unused_port(),
+            ),
+        ];
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = super::reload_entries_with(
+            entries,
+            &mut out,
+            &mut err,
+            |_entry| Ok("tok".to_string()),
+            |entry, _token| {
+                if entry.name == "panicking-surface" {
+                    panic!("simulated wait panic");
+                }
+                Ok(("0.99.0".to_string(), "boot-2".to_string()))
+            },
+        );
+
+        let out_str = String::from_utf8(out).expect("utf8 out");
+        let err_str = String::from_utf8(err).expect("utf8 err");
+        assert_eq!(code, 1);
+        assert!(
+            err_str.contains("panicking-surface") && err_str.contains("panicked"),
+            "expected panic error in stderr, got: {err_str}"
+        );
+        assert!(
+            out_str.contains("reloaded surface healthy-surface"),
+            "expected healthy surface reload output, got: {out_str}"
+        );
     }
 }

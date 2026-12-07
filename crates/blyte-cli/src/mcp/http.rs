@@ -5,13 +5,12 @@ use std::io::{BufRead, BufReader, Read};
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::mcp::client::McpTransport;
 use crate::mcp::oauth::parse_www_authenticate_param;
 use crate::mcp::protocol::{
-    ImplementationInfo, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpError,
-    JSONRPC_VERSION, MCP_PROTOCOL_VERSION,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpError, JSONRPC_VERSION,
 };
 
 const ACCEPT_HEADER: &str = "application/json, text/event-stream";
@@ -264,15 +263,17 @@ impl StreamableHttpTransport {
         let init_params = self
             .init_params
             .read()
-            .ok()
-            .and_then(|g| g.clone())
-            .unwrap_or_else(|| {
-                json!({
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "clientInfo": ImplementationInfo::blyte(),
-                })
-            });
+            .map_err(|_| McpError::Transport {
+                message: format!("HTTP init_params lock for '{}' is poisoned", self.url),
+                stderr: None,
+            })?
+            .clone()
+            .ok_or_else(|| {
+                McpError::Protocol(format!(
+                    "cannot re-initialize expired MCP HTTP session for '{}': missing prior initialize parameters",
+                    self.url
+                ))
+            })?;
         let init_req = JsonRpcRequest {
             jsonrpc: JSONRPC_VERSION,
             id: 1,
@@ -624,6 +625,8 @@ fn is_timeout_transport(t: &ureq::Transport) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::protocol::MCP_PROTOCOL_VERSION;
+    use serde_json::json;
     use std::io::Write as _;
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -974,5 +977,65 @@ mod tests {
         assert!(matches!(err, McpError::HttpStatus { status: 404, .. }));
         server.join().unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn http_404_reinit_fails_when_init_params_missing() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut stream);
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 15\r\nConnection: close\r\n\r\nsession expired",
+            );
+        });
+
+        let transport = StreamableHttpTransport::new(
+            format!("http://127.0.0.1:{port}/mcp"),
+            BTreeMap::new(),
+            None,
+        );
+        *transport.session_id.write().unwrap() = Some("sess-1".to_string());
+
+        let err = transport
+            .send_request(1, "tools/list", Some(json!({})), Duration::from_secs(5))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                McpError::Protocol(ref m) if m.contains("missing prior initialize parameters")
+            ),
+            "expected Protocol error for missing init_params, got: {err:?}"
+        );
+        server.join().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn http_404_reinit_fails_when_init_params_lock_poisoned() {
+        let transport =
+            StreamableHttpTransport::new("http://127.0.0.1:1/mcp", BTreeMap::new(), None);
+        *transport.session_id.write().unwrap() = Some("sess-1".to_string());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = transport.init_params.write().unwrap();
+            panic!("poison init_params lock");
+        }));
+
+        let timeout = Duration::from_secs(5);
+        let err = transport
+            .reinitialize_expired_session("sess-1", "tools/list", timeout, Instant::now() + timeout)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                McpError::Transport { ref message, .. }
+                    if message.contains("init_params") && message.contains("poisoned")
+            ),
+            "expected Transport error for poisoned init_params lock, got: {err:?}"
+        );
     }
 }
