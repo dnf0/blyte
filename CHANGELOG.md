@@ -1,3 +1,9 @@
+## v0.121.2 (2026-12-07)
+
+### Fix
+
+- **surface**: preserve !! quiet prefix when clicking Run ! on code blocks (#649)
+
 ## v0.121.1 (2026-12-07)
 
 ### Perf
