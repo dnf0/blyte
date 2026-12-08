@@ -36,18 +36,50 @@ pub const WORKING_OVERLAY_SCRIPT: &str = r#"(() => {
       const shadow = host.attachShadow({ mode: "open" });
       const style = document.createElement("style");
       style.textContent = ":host{all:initial;position:fixed;inset:0;pointer-events:none;user-select:none;z-index:2147483647;}" +
-        ".frame{position:fixed;inset:0;border:3px solid #D96B27;box-sizing:border-box;pointer-events:none;user-select:none;z-index:2147483647;}" +
-        ".pill{position:fixed;top:0;left:50%;transform:translateX(-50%);display:inline-flex;align-items:center;gap:8px;background:#B8522A;color:#FFFFFF;border-radius:0 0 12px 12px;padding:6px 14px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:12px;line-height:1;font-weight:600;box-shadow:0 4px 12px rgba(0,0,0,0.25);pointer-events:none;user-select:none;white-space:nowrap;z-index:2147483647;}" +
-        ".mark{display:block;width:14px;height:14px;flex:0 0 auto;}";
+        "@keyframes blytePulse{0%,100%{box-shadow:inset 0 0 0 3px #D96B27,inset 0 0 18px rgba(217,107,39,0.24);}50%{box-shadow:inset 0 0 0 3px #E8823F,inset 0 0 28px rgba(217,107,39,0.42);}}" +
+        "@keyframes blyteRipple{0%{transform:translate(-50%,-50%) scale(0.25);opacity:0.95;}100%{transform:translate(-50%,-50%) scale(2.4);opacity:0;}}" +
+        ".frame{position:fixed;inset:0;box-sizing:border-box;pointer-events:none;user-select:none;z-index:2147483647;animation:blytePulse 2.4s ease-in-out infinite;}" +
+        ".pill{position:fixed;top:0;left:50%;transform:translateX(-50%);display:inline-flex;align-items:center;gap:8px;background:#B8522A;color:#FFFFFF;border-radius:0 0 12px 12px;padding:6px 14px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:12px;line-height:1;font-weight:600;box-shadow:0 4px 12px rgba(0,0,0,0.28);pointer-events:none;user-select:none;white-space:nowrap;z-index:2147483647;}" +
+        ".mark{display:block;width:14px;height:14px;flex:0 0 auto;}" +
+        ".cursor{position:fixed;top:0;left:0;width:24px;height:24px;opacity:0;transform:translate(-40px,-40px);transition:transform 220ms cubic-bezier(0.22,1,0.36,1),opacity 140ms ease;filter:drop-shadow(0 2px 5px rgba(0,0,0,0.45));pointer-events:none;z-index:2147483647;}" +
+        ".cursor.visible{opacity:1;}" +
+        ".ripple{position:fixed;top:0;left:0;width:22px;height:22px;border-radius:50%;border:2.5px solid #D96B27;background:rgba(217,107,39,0.22);pointer-events:none;opacity:0;z-index:2147483647;}" +
+        ".ripple.pop{animation:blyteRipple 420ms ease-out forwards;}";
       const frame = document.createElement("div");
       frame.className = "frame";
       const pill = document.createElement("div");
       pill.className = "pill";
-      pill.innerHTML = '<svg class="mark" viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><rect x="13" y="2" width="9" height="9" rx="1.5"/><rect x="2" y="13" width="9" height="9" rx="1.5"/><rect x="13" y="13" width="9" height="9" rx="1.5"/></svg><span>blyte is working here</span>';
+      pill.innerHTML = '<svg class="mark" viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><rect x="13" y="2" width="9" height="9" rx="1.5"/><rect x="2" y="13" width="9" height="9" rx="1.5"/><rect x="13" y="13" width="9" height="9" rx="1.5"/></svg><span id="blyte-status">blyte is working here</span>';
+      const cursor = document.createElement("div");
+      cursor.className = "cursor";
+      cursor.innerHTML = '<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M4 2 L4 20 L9.5 14.8 L13.2 22 L15.8 20.7 L12.2 13.6 L19.5 13.6 Z" fill="#D96B27" stroke="#FFFFFF" stroke-width="1.6" stroke-linejoin="round"/></svg>';
+      const ripple = document.createElement("div");
+      ripple.className = "ripple";
       shadow.appendChild(style);
       shadow.appendChild(frame);
       shadow.appendChild(pill);
+      shadow.appendChild(ripple);
+      shadow.appendChild(cursor);
       document.documentElement.appendChild(host);
+      window.__blyteOverlay = {
+        setStatus(text) {
+          const el = shadow.getElementById("blyte-status");
+          if (el && typeof text === "string" && text.length > 0) el.textContent = text;
+        },
+        moveTo(x, y, clicked) {
+          if (typeof x === "number" && typeof y === "number") {
+            cursor.classList.add("visible");
+            cursor.style.transform = "translate(" + Math.round(x) + "px," + Math.round(y) + "px)";
+            if (clicked) {
+              ripple.style.left = Math.round(x) + "px";
+              ripple.style.top = Math.round(y) + "px";
+              ripple.classList.remove("pop");
+              void ripple.offsetWidth;
+              ripple.classList.add("pop");
+            }
+          }
+        }
+      };
     };
     if (typeof document !== "undefined" && document.documentElement) {
       mount();
@@ -241,6 +273,9 @@ impl BrowserSession {
         }
         self.visible = requested_visible;
         self.ensure_launched()?;
+        if self.visible {
+            let _ = self.cdp_mut()?.send("Page.bringToFront", json!({}));
+        }
 
         self.refs.clear();
         let prev_loads = {
@@ -342,7 +377,12 @@ impl BrowserSession {
             self.center_for_css_selector(trimmed)?
         };
 
+        let visible = self.visible;
         let cdp = self.cdp_mut()?;
+        if visible {
+            update_overlay_cursor(cdp, x, y, true, &format!("blyte · clicking {trimmed}"));
+            thread::sleep(Duration::from_millis(180));
+        }
         cdp.send(
             "Input.dispatchMouseEvent",
             json!({
@@ -467,7 +507,12 @@ impl BrowserSession {
             }
         };
 
-        let eval_res = self.cdp_mut()?.send(
+        let visible = self.visible;
+        let cdp = self.cdp_mut()?;
+        if visible {
+            update_overlay_status(cdp, &format!("blyte · scrolling {direction:?}").to_ascii_lowercase());
+        }
+        let eval_res = cdp.send(
             "Runtime.evaluate",
             json!({
                 "expression": expression,
@@ -952,6 +997,30 @@ fn evaluate_working_overlay(cdp: &mut CdpClient) -> Result<(), String> {
         }),
     )?;
     Ok(())
+}
+
+fn update_overlay_status(cdp: &mut CdpClient, status: &str) {
+    if let Ok(encoded) = serde_json::to_string(status) {
+        let expr = format!(
+            "(() => {{ if (window.__blyteOverlay) window.__blyteOverlay.setStatus({encoded}); return true; }})()"
+        );
+        let _ = cdp.send(
+            "Runtime.evaluate",
+            json!({ "expression": expr, "returnByValue": true }),
+        );
+    }
+}
+
+fn update_overlay_cursor(cdp: &mut CdpClient, x: f64, y: f64, clicked: bool, status: &str) {
+    if let Ok(encoded) = serde_json::to_string(status) {
+        let expr = format!(
+            "(() => {{ if (window.__blyteOverlay) {{ window.__blyteOverlay.setStatus({encoded}); window.__blyteOverlay.moveTo({x}, {y}, {clicked}); }} return true; }})()"
+        );
+        let _ = cdp.send(
+            "Runtime.evaluate",
+            json!({ "expression": expr, "returnByValue": true }),
+        );
+    }
 }
 
 fn quad_center_from_box_model(box_res: &Value) -> Option<(f64, f64)> {
