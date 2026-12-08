@@ -281,6 +281,9 @@ fn spawn_mock_cdp_server(
                 "Page.enable" | "Runtime.enable" | "DOM.enable" | "Accessibility.enable" => {
                     json!({ "id": id, "result": {} })
                 }
+                "Page.addScriptToEvaluateOnNewDocument" => {
+                    json!({ "id": id, "result": { "identifier": "1" } })
+                }
                 "Page.navigate" => {
                     let url = params["url"].as_str().unwrap_or("").to_string();
                     {
@@ -1136,4 +1139,358 @@ fn browser_session_errors_on_missing_eval_and_page_meta_fields() {
 
     session.close().unwrap();
     server.join().unwrap();
+}
+
+#[test]
+fn working_overlay_is_installed_on_attach_open_and_hidden_restored_around_screenshots() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock cdp");
+    let port = listener.local_addr().unwrap().port();
+    let commands: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let fail_next_screenshot = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server_cmds = Arc::clone(&commands);
+    let server_fail = Arc::clone(&fail_next_screenshot);
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let (_, key) = read_http_upgrade_request(&mut stream);
+        send_http_upgrade_response(&mut stream, &key);
+
+        let png_b64 = base64_encode(ONE_BY_ONE_PNG);
+
+        while let Some((op, _, payload)) = read_client_ws_frame(&mut stream) {
+            if op == 0x8 {
+                write_server_ws_frame(&mut stream, true, 0x8, &[0x03, 0xE8]);
+                break;
+            }
+            if op != 0x1 {
+                continue;
+            }
+            let msg: Value = serde_json::from_slice(&payload).unwrap();
+            let id = msg["id"].as_u64().unwrap();
+            let method = msg["method"].as_str().unwrap().to_string();
+            let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+            server_cmds
+                .lock()
+                .unwrap()
+                .push((method.clone(), params.clone()));
+
+            let resp = match method.as_str() {
+                "Page.enable" | "Runtime.enable" | "DOM.enable" | "Accessibility.enable" => {
+                    json!({ "id": id, "result": {} })
+                }
+                "Page.addScriptToEvaluateOnNewDocument" => {
+                    json!({ "id": id, "result": { "identifier": "overlay-1" } })
+                }
+                "Page.navigate" => {
+                    let load_evt = json!({
+                        "method": "Page.loadEventFired",
+                        "params": { "timestamp": 1.0 }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, load_evt.to_string().as_bytes());
+                    json!({ "id": id, "result": { "frameId": "F1" } })
+                }
+                "Accessibility.getFullAXTree" => {
+                    json!({
+                        "id": id,
+                        "result": {
+                            "nodes": [{
+                                "nodeId": "1",
+                                "ignored": false,
+                                "role": { "value": "RootWebArea" },
+                                "name": { "value": "Overlay Page" },
+                                "childIds": []
+                            }]
+                        }
+                    })
+                }
+                "Runtime.evaluate" => {
+                    let expr = params["expression"].as_str().unwrap_or("");
+                    if expr.contains("document.title") && expr.contains("location.href") {
+                        json!({
+                            "id": id,
+                            "result": {
+                                "result": {
+                                    "type": "object",
+                                    "value": { "title": "Overlay Page", "url": "http://localhost:3000/" }
+                                }
+                            }
+                        })
+                    } else {
+                        json!({ "id": id, "result": { "result": { "type": "boolean", "value": true } } })
+                    }
+                }
+                "Page.captureScreenshot" => {
+                    if server_fail.load(std::sync::atomic::Ordering::SeqCst) {
+                        json!({
+                            "id": id,
+                            "error": { "code": -32000, "message": "injected screenshot error" }
+                        })
+                    } else {
+                        json!({ "id": id, "result": { "data": png_b64 } })
+                    }
+                }
+                _ => json!({ "id": id, "result": {} }),
+            };
+            write_server_ws_frame(&mut stream, true, 0x1, resp.to_string().as_bytes());
+        }
+    });
+
+    let ws_url = format!("ws://127.0.0.1:{port}/overlay");
+    let mut session = BrowserSession::connect_cdp(&ws_url).expect("connect");
+    session.set_timings(Duration::from_secs(2), Duration::ZERO);
+
+    session
+        .open("http://localhost:3000/", None)
+        .expect("open page");
+
+    let shot = session.screenshot(false).expect("clean screenshot");
+    assert!(shot.screenshot.is_some());
+
+    fail_next_screenshot.store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = session
+        .screenshot(false)
+        .expect_err("injected screenshot failure should surface");
+    assert!(err.contains("injected screenshot error"), "err={err}");
+
+    session.close().unwrap();
+    server.join().unwrap();
+
+    let recorded = commands.lock().unwrap();
+
+    let add_script = recorded
+        .iter()
+        .find(|(m, _)| m == "Page.addScriptToEvaluateOnNewDocument")
+        .expect("Page.addScriptToEvaluateOnNewDocument must be called on attach");
+    let source = add_script.1["source"].as_str().unwrap_or("");
+    assert!(source.contains(blyte_cli::browser::WORKING_OVERLAY_HOST_ID));
+    assert!(source.contains("attachShadow"));
+    assert!(source.contains("#D96B27"));
+    assert!(source.contains("#B8522A"));
+    assert!(source.contains("pointer-events:none"));
+    assert!(source.contains("user-select:none"));
+    assert!(source.contains("blyte is working here"));
+    assert!(source.contains("<svg"));
+
+    let overlay_evals = recorded
+        .iter()
+        .filter(|(m, p)| {
+            m == "Runtime.evaluate"
+                && p["expression"].as_str().is_some_and(|e| {
+                    e.contains("blyte is working here") && e.contains("attachShadow")
+                })
+        })
+        .count();
+    assert!(
+        overlay_evals >= 2,
+        "overlay script should be evaluated on attach and open, got {overlay_evals}"
+    );
+
+    let capture_positions: Vec<usize> = recorded
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (m, _))| (m == "Page.captureScreenshot").then_some(i))
+        .collect();
+    assert_eq!(capture_positions.len(), 2);
+
+    for pos in capture_positions {
+        let (prev_method, prev_params) = &recorded[pos - 1];
+        assert_eq!(prev_method, "Runtime.evaluate");
+        let hide_expr = prev_params["expression"].as_str().unwrap_or("");
+        assert!(
+            hide_expr.contains("__blyte_working_overlay__")
+                && hide_expr.contains("display = 'none'"),
+            "expected hide before screenshot, got: {hide_expr}"
+        );
+
+        let (next_method, next_params) = &recorded[pos + 1];
+        assert_eq!(next_method, "Runtime.evaluate");
+        let show_expr = next_params["expression"].as_str().unwrap_or("");
+        assert!(
+            show_expr.contains("__blyte_working_overlay__") && show_expr.contains("display = ''"),
+            "expected restore after screenshot (even on error), got: {show_expr}"
+        );
+    }
+}
+
+#[test]
+fn surface_browser_tool_access_isolates_modes_peer_turns_redacts_and_returns_screenshot_images() {
+    struct StubShell;
+    impl blyte_agent::shell::Shell for StubShell {
+        fn exec(
+            &self,
+            _command: &str,
+            _cwd: &Path,
+            _timeout: Duration,
+        ) -> Result<blyte_agent::shell::Output, String> {
+            Ok(blyte_agent::shell::Output {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+
+        fn describe(&self) -> String {
+            "stub".to_string()
+        }
+    }
+
+    let (ws_url, _state, server_handle) = spawn_mock_cdp_server(HashSet::new());
+    let mut browser = BrowserSession::connect_cdp(&ws_url).expect("connect mock cdp");
+    browser.set_timings(Duration::from_secs(2), Duration::ZERO);
+
+    let enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let shared_browser = Arc::new(Mutex::new(browser));
+    let access = Arc::new(blyte_cli::session::SurfaceBrowserToolAccess::new(
+        Arc::clone(&enabled),
+        Arc::clone(&shared_browser),
+    ));
+
+    let root = tempfile::tempdir().unwrap();
+    let fake_secret = format!("{}{}", "sk-ant-", "A".repeat(24));
+
+    let prev_global = blyte_agent::tools::global_browser_tools().unwrap();
+    let prev_started = blyte_agent::tools::blyte_started_by();
+    blyte_agent::tools::set_global_browser_tools(None);
+    blyte_agent::tools::set_blyte_started_by(None);
+
+    {
+        let _guard = blyte_agent::tools::BrowserToolsGuard::enter(Some(access.clone()));
+
+        let conv_names: Vec<String> =
+            blyte_agent::tools::specs_for_tool_mode(blyte_agent::tools::ToolMode::Conversation)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+        assert!(conv_names.iter().any(|n| n == "browser"));
+
+        for mode in [
+            blyte_agent::tools::ToolMode::Implementer,
+            blyte_agent::tools::ToolMode::Research,
+        ] {
+            let names: Vec<String> = blyte_agent::tools::specs_for_tool_mode(mode)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+            assert!(!names.iter().any(|n| n == "browser"));
+        }
+
+        let shot = blyte_agent::tools::execute_with_timeout_for_tool_mode(
+            root.path(),
+            &StubShell,
+            &blyte_agent::fs::LocalFs,
+            "browser",
+            &json!({ "action": "screenshot", "full_page": false }),
+            Duration::from_secs(5),
+            blyte_agent::tools::ToolMode::Conversation,
+        );
+        assert!(!shot.is_error, "err={}", shot.content);
+        assert_eq!(shot.images.len(), 1);
+        assert_eq!(shot.images[0].mime_type, "image/png");
+        assert_eq!(base64_decode(&shot.images[0].data).unwrap(), ONE_BY_ONE_PNG);
+
+        let redacted = blyte_agent::tools::execute_with_timeout_for_tool_mode(
+            root.path(),
+            &StubShell,
+            &blyte_agent::fs::LocalFs,
+            "browser",
+            &json!({ "action": "eval", "expression": fake_secret }),
+            Duration::from_secs(5),
+            blyte_agent::tools::ToolMode::Conversation,
+        );
+        assert!(!redacted.is_error);
+        assert!(
+            !redacted.content.contains(&fake_secret),
+            "secret must be redacted from browser output: {}",
+            redacted.content
+        );
+        assert!(
+            redacted.content.contains("[redacted"),
+            "expected redaction marker, got: {}",
+            redacted.content
+        );
+
+        blyte_agent::tools::set_blyte_started_by(Some("peer-surface".to_string()));
+        let peer_specs: Vec<String> =
+            blyte_agent::tools::specs_for_tool_mode(blyte_agent::tools::ToolMode::Conversation)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+        assert!(!peer_specs.iter().any(|n| n == "browser"));
+        let peer_res = blyte_agent::tools::execute_with_timeout_for_tool_mode(
+            root.path(),
+            &StubShell,
+            &blyte_agent::fs::LocalFs,
+            "browser",
+            &json!({ "action": "snapshot" }),
+            Duration::from_secs(5),
+            blyte_agent::tools::ToolMode::Conversation,
+        );
+        assert!(peer_res.is_error);
+        assert!(peer_res.content.contains("inter-surface"));
+        blyte_agent::tools::set_blyte_started_by(None);
+
+        enabled.store(false, std::sync::atomic::Ordering::Relaxed);
+        let disabled_specs: Vec<String> =
+            blyte_agent::tools::specs_for_tool_mode(blyte_agent::tools::ToolMode::Conversation)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+        assert!(!disabled_specs.iter().any(|n| n == "browser"));
+        let disabled_res = blyte_agent::tools::execute_with_timeout_for_tool_mode(
+            root.path(),
+            &StubShell,
+            &blyte_agent::fs::LocalFs,
+            "browser",
+            &json!({ "action": "snapshot" }),
+            Duration::from_secs(5),
+            blyte_agent::tools::ToolMode::Conversation,
+        );
+        assert!(disabled_res.is_error);
+        assert!(disabled_res.content.contains("disabled"));
+
+        enabled.store(true, std::sync::atomic::Ordering::Relaxed);
+        let close_res = blyte_agent::tools::execute_with_timeout_for_tool_mode(
+            root.path(),
+            &StubShell,
+            &blyte_agent::fs::LocalFs,
+            "browser",
+            &json!({ "action": "close" }),
+            Duration::from_secs(5),
+            blyte_agent::tools::ToolMode::Conversation,
+        );
+        assert!(!close_res.is_error);
+        assert!(!shared_browser.lock().unwrap().is_running());
+    }
+
+    blyte_agent::tools::set_blyte_started_by(prev_started);
+    blyte_agent::tools::set_global_browser_tools(prev_global);
+    server_handle.join().unwrap();
+}
+
+#[test]
+fn surface_browser_config_defaults_to_true_and_merges_across_layers() {
+    let default_cfg = blyte_cli::config::RepoConfig::default();
+    assert!(default_cfg.surface.browser);
+
+    let root = tempfile::tempdir().unwrap();
+    let user_dir = tempfile::tempdir().unwrap();
+    let user_cfg = user_dir.path().join("config.toml");
+    std::fs::write(&user_cfg, "[surface]\nbrowser = false\n").unwrap();
+
+    let loaded_user =
+        blyte_cli::config::load_layered_from(root.path(), Some(&user_cfg), None).unwrap();
+    assert!(!loaded_user.config.surface.browser);
+
+    std::fs::write(
+        root.path().join("blyte.toml"),
+        "[surface]\nbrowser = true\n",
+    )
+    .unwrap();
+    let loaded_override =
+        blyte_cli::config::load_layered_from(root.path(), Some(&user_cfg), None).unwrap();
+    assert!(loaded_override.config.surface.browser);
 }

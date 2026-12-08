@@ -1285,6 +1285,8 @@ pub struct AgentRunner {
     conversation_store: Option<crate::conversation_store::ConversationStore>,
     mcp: Option<Arc<crate::mcp::McpManager>>,
     web_enabled: Arc<std::sync::atomic::AtomicBool>,
+    browser_enabled: Arc<std::sync::atomic::AtomicBool>,
+    browser_session: Arc<Mutex<crate::browser::BrowserSession>>,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     run_cache: Arc<blyte_agent::run::RunSessionCache>,
     instructions_cache: crate::conversation_text::ConversationInstructionsCache,
@@ -1328,6 +1330,8 @@ impl AgentRunner {
             conversation_store,
             mcp: None,
             web_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            browser_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            browser_session: Arc::new(Mutex::new(crate::browser::BrowserSession::new())),
             cancel: None,
             run_cache: Arc::new(blyte_agent::run::RunSessionCache::new()),
             instructions_cache,
@@ -1347,6 +1351,20 @@ impl AgentRunner {
 
     pub fn set_web_enabled_flag(&mut self, web_enabled: Arc<std::sync::atomic::AtomicBool>) {
         self.web_enabled = web_enabled;
+    }
+
+    pub fn set_browser_enabled_flag(
+        &mut self,
+        browser_enabled: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        self.browser_enabled = browser_enabled;
+    }
+
+    pub fn set_browser_session(
+        &mut self,
+        browser_session: Arc<Mutex<crate::browser::BrowserSession>>,
+    ) {
+        self.browser_session = browser_session;
     }
 
     pub fn new(
@@ -1511,6 +1529,23 @@ impl PromptRunner for AgentRunner {
                 blyte_agent::tools::set_web_tools(None);
             }
             WebToolsGuard { prev }
+        };
+        let _browser_guard = {
+            let is_peer_turn = blyte_agent::tools::blyte_started_by().is_some();
+            if !is_peer_turn
+                && self
+                    .browser_enabled
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                let browser_tools: Arc<dyn blyte_agent::tools::BrowserToolAccess> =
+                    Arc::new(SurfaceBrowserToolAccess::new(
+                        Arc::clone(&self.browser_enabled),
+                        Arc::clone(&self.browser_session),
+                    ));
+                blyte_agent::tools::BrowserToolsGuard::enter(Some(browser_tools))
+            } else {
+                blyte_agent::tools::BrowserToolsGuard::enter(None)
+            }
         };
         let _run_cache_guard =
             blyte_agent::run::RunSessionCache::install(Arc::clone(&self.run_cache));
@@ -2518,6 +2553,8 @@ struct Shared {
     hook_run_lock: Mutex<()>,
     models_cache: Mutex<Option<CachedModelsDiscovery>>,
     web_enabled: Mutex<Arc<std::sync::atomic::AtomicBool>>,
+    browser_enabled: Mutex<Arc<std::sync::atomic::AtomicBool>>,
+    browser_session: Mutex<Arc<Mutex<crate::browser::BrowserSession>>>,
     yolo: Arc<std::sync::atomic::AtomicBool>,
     log_cv: Condvar,
     work_cv: Condvar,
@@ -2576,6 +2613,10 @@ impl Shared {
             hook_run_lock: Mutex::new(()),
             models_cache: Mutex::new(None),
             web_enabled: Mutex::new(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+            browser_enabled: Mutex::new(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+            browser_session: Mutex::new(Arc::new(
+                Mutex::new(crate::browser::BrowserSession::new()),
+            )),
             yolo: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_cv: Condvar::new(),
             work_cv: Condvar::new(),
@@ -2715,6 +2756,10 @@ impl Shared {
             hook_run_lock: Mutex::new(()),
             models_cache: Mutex::new(None),
             web_enabled: Mutex::new(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+            browser_enabled: Mutex::new(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+            browser_session: Mutex::new(Arc::new(
+                Mutex::new(crate::browser::BrowserSession::new()),
+            )),
             yolo: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_cv: Condvar::new(),
             work_cv: Condvar::new(),
@@ -2736,6 +2781,33 @@ impl Shared {
         self.web_enabled
             .lock()
             .map_err(|_| "session web_enabled mutex is poisoned".to_string())
+    }
+
+    fn lock_browser_enabled(
+        &self,
+    ) -> Result<MutexGuard<'_, Arc<std::sync::atomic::AtomicBool>>, String> {
+        self.browser_enabled
+            .lock()
+            .map_err(|_| "session browser_enabled mutex is poisoned".to_string())
+    }
+
+    fn lock_browser_session(
+        &self,
+    ) -> Result<MutexGuard<'_, Arc<Mutex<crate::browser::BrowserSession>>>, String> {
+        self.browser_session
+            .lock()
+            .map_err(|_| "session browser_session mutex is poisoned".to_string())
+    }
+
+    fn close_browser(&self) -> Result<(), String> {
+        let session = {
+            let slot = self.lock_browser_session()?;
+            Arc::clone(&slot)
+        };
+        let mut guard = session
+            .lock()
+            .map_err(|_| "browser session mutex is poisoned".to_string())?;
+        guard.close().map(|_| ())
     }
 
     fn stream_start_turn(&self) -> Result<u64, String> {
@@ -2885,10 +2957,14 @@ impl Drop for SessionGuard {
             state.closed = true;
             state.deny_all_pending();
         }
+        let close_browser_result = self.shared.close_browser();
         let close_result = self.shared.close_streams();
         self.shared.work_cv.notify_all();
         self.shared.log_cv.notify_all();
         self.shared.approval_cv.notify_all();
+        if let Err(err) = close_browser_result {
+            eprintln!("blyte: failed to close browser session on drop: {err}");
+        }
         if let Err(err) = close_result {
             if std::thread::panicking() {
                 eprintln!("blyte: failed to close session streams during unwind: {err}");
@@ -3344,18 +3420,23 @@ impl Session {
     }
 
     pub fn try_begin_reload(&self) -> Result<(), &'static str> {
-        let mut state = self.guard.shared.lock_state();
-        if state.busy
-            || !state.queue.is_empty()
-            || !state.pending_shells.is_empty()
-            || state.pending_clear.is_some()
         {
-            return Err("cannot reload while a turn is in progress");
+            let mut state = self.guard.shared.lock_state();
+            if state.busy
+                || !state.queue.is_empty()
+                || !state.pending_shells.is_empty()
+                || state.pending_clear.is_some()
+            {
+                return Err("cannot reload while a turn is in progress");
+            }
+            if state.reloading {
+                return Err("reload is already in progress");
+            }
+            state.reloading = true;
         }
-        if state.reloading {
-            return Err("reload is already in progress");
+        if let Err(err) = self.guard.shared.close_browser() {
+            eprintln!("blyte: failed to close browser session during reload: {err}");
         }
-        state.reloading = true;
         Ok(())
     }
 
@@ -3747,6 +3828,60 @@ impl Session {
         Ok(Arc::clone(&flag))
     }
 
+    pub fn browser_enabled(&self) -> Result<bool, String> {
+        let flag = self.guard.shared.lock_browser_enabled()?;
+        Ok(flag.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub fn set_browser_enabled(&self, enabled: bool) -> Result<(), String> {
+        {
+            let flag = self.guard.shared.lock_browser_enabled()?;
+            flag.store(enabled, std::sync::atomic::Ordering::Relaxed);
+        }
+        if !enabled {
+            self.close_browser()?;
+        }
+        Ok(())
+    }
+
+    pub fn replace_browser_enabled_flag(
+        &self,
+        new_flag: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), String> {
+        let mut flag = self.guard.shared.lock_browser_enabled()?;
+        *flag = new_flag;
+        Ok(())
+    }
+
+    pub fn browser_enabled_flag(&self) -> Result<Arc<std::sync::atomic::AtomicBool>, String> {
+        let flag = self.guard.shared.lock_browser_enabled()?;
+        Ok(Arc::clone(&flag))
+    }
+
+    pub fn replace_browser_session(
+        &self,
+        new_session: Arc<Mutex<crate::browser::BrowserSession>>,
+    ) -> Result<(), String> {
+        let prev = {
+            let mut slot = self.guard.shared.lock_browser_session()?;
+            std::mem::replace(&mut *slot, new_session)
+        };
+        let mut guard = prev
+            .lock()
+            .map_err(|_| "browser session mutex is poisoned".to_string())?;
+        let _ = guard.close();
+        Ok(())
+    }
+
+    pub fn browser_session(&self) -> Result<Arc<Mutex<crate::browser::BrowserSession>>, String> {
+        let slot = self.guard.shared.lock_browser_session()?;
+        Ok(Arc::clone(&slot))
+    }
+
+    pub fn close_browser(&self) -> Result<(), String> {
+        self.guard.shared.close_browser()
+    }
+
     pub fn set_model(&self, model: &str) -> Result<(), String> {
         let trimmed = model.trim();
         if trimmed.is_empty() {
@@ -3905,6 +4040,203 @@ struct WebToolsGuard {
 impl Drop for WebToolsGuard {
     fn drop(&mut self) {
         blyte_agent::tools::restore_web_tools_override(self.prev.take());
+    }
+}
+
+/// Live-toggleable [`blyte_agent::tools::BrowserToolAccess`] backed by a shared
+/// [`crate::browser::BrowserSession`].
+pub struct SurfaceBrowserToolAccess {
+    enabled: Arc<std::sync::atomic::AtomicBool>,
+    session: Arc<Mutex<crate::browser::BrowserSession>>,
+}
+
+impl SurfaceBrowserToolAccess {
+    pub fn new(
+        enabled: Arc<std::sync::atomic::AtomicBool>,
+        session: Arc<Mutex<crate::browser::BrowserSession>>,
+    ) -> Self {
+        Self { enabled, session }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl blyte_agent::tools::BrowserToolAccess for SurfaceBrowserToolAccess {
+    fn tool_specs(&self) -> Vec<blyte_provider::ToolSpec> {
+        if !self.is_enabled() {
+            return Vec::new();
+        }
+        vec![blyte_agent::tools::browser_tool_spec()]
+    }
+
+    fn execute(
+        &self,
+        name: &str,
+        args: &serde_json::Value,
+        root: &Path,
+    ) -> Option<blyte_agent::tools::ToolOutcome> {
+        if name != "browser" {
+            return None;
+        }
+        if blyte_agent::tools::blyte_started_by().is_some() {
+            return Some(blyte_agent::tools::ToolOutcome::err(
+                "browser tool is disabled during inter-surface peer turns",
+            ));
+        }
+        if !self.is_enabled() {
+            return Some(blyte_agent::tools::ToolOutcome::err(
+                "browser tool is disabled for this surface; enable Browser access in Integrations",
+            ));
+        }
+        let action = match parse_browser_tool_action(args) {
+            Ok(action) => action,
+            Err(err) => return Some(blyte_agent::tools::ToolOutcome::err(err)),
+        };
+        let redactor = match blyte_agent::redact::Redactor::for_root(root) {
+            Ok(r) => r,
+            Err(err) => {
+                return Some(blyte_agent::tools::ToolOutcome::err(format!(
+                    "failed to initialize secret redactor for {}: {err}",
+                    root.display()
+                )));
+            }
+        };
+        let mut browser = match self.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return Some(blyte_agent::tools::ToolOutcome::err(
+                    "browser session mutex is poisoned",
+                ));
+            }
+        };
+        match browser.execute(action) {
+            Ok(result) => {
+                let safe_text = redactor.apply(&result.text);
+                if let Some(shot) = result.screenshot {
+                    let image = blyte_provider::ImagePart::new(shot.mime_type, shot.base64_data);
+                    Some(blyte_agent::tools::ToolOutcome::ok_with_images(
+                        safe_text,
+                        vec![image],
+                    ))
+                } else {
+                    Some(blyte_agent::tools::ToolOutcome::ok(safe_text))
+                }
+            }
+            Err(err) => Some(blyte_agent::tools::ToolOutcome::err(redactor.apply(&err))),
+        }
+    }
+
+    fn is_parallel_safe(&self, _name: &str) -> bool {
+        false
+    }
+}
+
+fn parse_optional_bool(args: &serde_json::Value, field: &str) -> Result<Option<bool>, String> {
+    match args.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("browser field `{field}` must be a boolean")),
+    }
+}
+
+fn parse_required_non_empty_str(args: &serde_json::Value, field: &str) -> Result<String, String> {
+    match args.get(field).and_then(|v| v.as_str()) {
+        Some(s) if !s.trim().is_empty() => Ok(s.to_string()),
+        _ => Err(format!("browser requires a non-empty string `{field}`")),
+    }
+}
+
+fn parse_browser_tool_action(
+    args: &serde_json::Value,
+) -> Result<crate::browser::BrowserAction, String> {
+    let Some(obj) = args.as_object() else {
+        return Err("browser arguments must be a JSON object".to_string());
+    };
+    let Some(action) = obj
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err("browser requires a non-empty string `action`".to_string());
+    };
+    match action {
+        "open" => {
+            let url = parse_required_non_empty_str(args, "url")?;
+            let visible = parse_optional_bool(args, "visible")?;
+            Ok(crate::browser::BrowserAction::Open { url, visible })
+        }
+        "snapshot" => Ok(crate::browser::BrowserAction::Snapshot),
+        "click" => {
+            let target = parse_required_non_empty_str(args, "target")?;
+            Ok(crate::browser::BrowserAction::Click { target })
+        }
+        "type" | "type_text" => {
+            let target = parse_required_non_empty_str(args, "target")?;
+            let text = match args.get("text").and_then(|v| v.as_str()) {
+                Some(s) => s.to_string(),
+                None => return Err("browser type requires a string `text`".to_string()),
+            };
+            let clear = parse_optional_bool(args, "clear")?;
+            let submit = parse_optional_bool(args, "submit")?;
+            Ok(crate::browser::BrowserAction::TypeText {
+                target,
+                text,
+                clear,
+                submit,
+            })
+        }
+        "press" => {
+            let key = parse_required_non_empty_str(args, "key")?;
+            Ok(crate::browser::BrowserAction::Press { key })
+        }
+        "scroll" => {
+            let direction = match args.get("direction") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                    "up" => Some(crate::browser::ScrollDirection::Up),
+                    "down" => Some(crate::browser::ScrollDirection::Down),
+                    "top" => Some(crate::browser::ScrollDirection::Top),
+                    "bottom" => Some(crate::browser::ScrollDirection::Bottom),
+                    other => {
+                        return Err(format!(
+                            "invalid scroll direction `{other}`; expected up, down, top, or bottom"
+                        ));
+                    }
+                },
+                Some(_) => {
+                    return Err("browser field `direction` must be a string".to_string());
+                }
+            };
+            let amount = match args.get("amount") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => match v.as_i64().and_then(|n| i32::try_from(n).ok()) {
+                    Some(n) => Some(n),
+                    None => {
+                        return Err("browser field `amount` must be a 32-bit integer".to_string());
+                    }
+                },
+            };
+            Ok(crate::browser::BrowserAction::Scroll { direction, amount })
+        }
+        "eval" => {
+            let expression = parse_required_non_empty_str(args, "expression")?;
+            Ok(crate::browser::BrowserAction::Eval { expression })
+        }
+        "console" => {
+            let clear = parse_optional_bool(args, "clear")?;
+            Ok(crate::browser::BrowserAction::Console { clear })
+        }
+        "screenshot" => {
+            let full_page = parse_optional_bool(args, "full_page")?;
+            Ok(crate::browser::BrowserAction::Screenshot { full_page })
+        }
+        "close" => Ok(crate::browser::BrowserAction::Close),
+        other => Err(format!(
+            "unknown browser action `{other}`; expected one of open, snapshot, click, type, press, scroll, eval, console, screenshot, close"
+        )),
     }
 }
 

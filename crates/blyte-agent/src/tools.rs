@@ -68,6 +68,93 @@ pub trait WebToolAccess: Send + Sync {
     }
 }
 
+/// Built-in CDP browser automation tool backend (`browser`), exposed only in
+/// [`ToolMode::Conversation`] when enabled on the surface.
+pub trait BrowserToolAccess: Send + Sync {
+    fn tool_specs(&self) -> Vec<ToolSpec> {
+        vec![browser_tool_spec()]
+    }
+    fn execute(&self, name: &str, args: &Value, root: &Path) -> Option<ToolOutcome>;
+    fn is_parallel_safe(&self, _name: &str) -> bool {
+        false
+    }
+}
+
+/// Returns the single compact `browser` [`ToolSpec`] exposed in conversation mode.
+pub fn browser_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: "browser".into(),
+        description: "Automate a local Chrome/Chromium page via CDP. Actions: open, snapshot, click, type, press, scroll, eval, console, screenshot, close. Set visible: true to open a visible Chrome window the user can watch or sign into.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "open",
+                        "snapshot",
+                        "click",
+                        "type",
+                        "press",
+                        "scroll",
+                        "eval",
+                        "console",
+                        "screenshot",
+                        "close"
+                    ],
+                    "description": "Browser action to perform"
+                },
+                "url": {
+                    "type": "string",
+                    "description": "http:// or https:// URL to navigate to (for action: open)"
+                },
+                "visible": {
+                    "type": "boolean",
+                    "description": "Set visible: true to open a visible Chrome window the user can watch or sign into (defaults to false headless)"
+                },
+                "target": {
+                    "type": "string",
+                    "description": "Element ref from snapshot (e.g. e1) or CSS selector (for click or type)"
+                },
+                "text": {
+                    "type": "string",
+                    "description": "Text to enter into the target input (for type)"
+                },
+                "clear": {
+                    "type": "boolean",
+                    "description": "Clear existing input before typing (for type) or clear buffer after reading (for console)"
+                },
+                "submit": {
+                    "type": "boolean",
+                    "description": "Press Enter after typing (for type)"
+                },
+                "key": {
+                    "type": "string",
+                    "description": "Keyboard key name such as Enter, Escape, Tab, Backspace, or ArrowDown (for press)"
+                },
+                "direction": {
+                    "type": "string",
+                    "enum": ["up", "down", "top", "bottom"],
+                    "description": "Scroll direction (for scroll, defaults to down)"
+                },
+                "amount": {
+                    "type": "integer",
+                    "description": "Scroll distance in CSS pixels for up/down (for scroll)"
+                },
+                "expression": {
+                    "type": "string",
+                    "description": "JavaScript expression to evaluate on the page (for eval)"
+                },
+                "full_page": {
+                    "type": "boolean",
+                    "description": "Capture the full scrollable page instead of just the viewport (for screenshot)"
+                }
+            },
+            "required": ["action"]
+        }),
+    }
+}
+
 /// Execution mode determining which optional tool surfaces may be exposed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolMode {
@@ -103,6 +190,8 @@ static GLOBAL_MCP_TOOLS: std::sync::RwLock<Option<Arc<dyn McpToolAccess>>> =
     std::sync::RwLock::new(None);
 static GLOBAL_WEB_TOOLS: std::sync::RwLock<Option<Arc<dyn WebToolAccess>>> =
     std::sync::RwLock::new(None);
+static GLOBAL_BROWSER_TOOLS: std::sync::RwLock<Option<Arc<dyn BrowserToolAccess>>> =
+    std::sync::RwLock::new(None);
 pub type RequestIdMinter = Arc<dyn Fn() -> String + Send + Sync>;
 
 #[derive(Clone)]
@@ -120,6 +209,7 @@ thread_local! {
     static BLYTE_STARTED_BY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static MCP_TOOLS: std::cell::RefCell<Option<Option<Arc<dyn McpToolAccess>>>> = const { std::cell::RefCell::new(None) };
     static WEB_TOOLS: std::cell::RefCell<Option<Option<Arc<dyn WebToolAccess>>>> = const { std::cell::RefCell::new(None) };
+    static BROWSER_TOOLS: std::cell::RefCell<Option<Option<Arc<dyn BrowserToolAccess>>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Absolute, canonical directories where `write` and `edit` may write without user approval.
@@ -566,6 +656,65 @@ pub fn web_tools() -> Result<Option<Arc<dyn WebToolAccess>>, String> {
         return Ok(local);
     }
     global_web_tools()
+}
+
+pub fn set_global_browser_tools(tools: Option<Arc<dyn BrowserToolAccess>>) {
+    match GLOBAL_BROWSER_TOOLS.write() {
+        Ok(mut lock) => *lock = tools,
+        Err(poisoned) => *poisoned.into_inner() = tools,
+    }
+}
+
+fn read_global_browser_tools(
+    lock: &std::sync::RwLock<Option<Arc<dyn BrowserToolAccess>>>,
+) -> Result<Option<Arc<dyn BrowserToolAccess>>, String> {
+    lock.read()
+        .map(|r| r.clone())
+        .map_err(|e| format!("global browser tools lock is poisoned: {e}"))
+}
+
+pub fn global_browser_tools() -> Result<Option<Arc<dyn BrowserToolAccess>>, String> {
+    read_global_browser_tools(&GLOBAL_BROWSER_TOOLS)
+}
+
+pub fn set_browser_tools(tools: Option<Arc<dyn BrowserToolAccess>>) {
+    BROWSER_TOOLS.with(|cell| *cell.borrow_mut() = Some(tools));
+}
+
+pub fn browser_tools_override() -> Option<Option<Arc<dyn BrowserToolAccess>>> {
+    BROWSER_TOOLS.with(|cell| cell.borrow().clone())
+}
+
+pub fn restore_browser_tools_override(prev: Option<Option<Arc<dyn BrowserToolAccess>>>) {
+    BROWSER_TOOLS.with(|cell| *cell.borrow_mut() = prev);
+}
+
+pub fn browser_tools() -> Result<Option<Arc<dyn BrowserToolAccess>>, String> {
+    if let Some(local) = BROWSER_TOOLS.with(|cell| cell.borrow().clone()) {
+        return Ok(local);
+    }
+    global_browser_tools()
+}
+
+/// Thread-local RAII guard that installs a [`BrowserToolAccess`] override and restores the
+/// previous thread-local override on drop.
+pub struct BrowserToolsGuard {
+    prev: Option<Option<Arc<dyn BrowserToolAccess>>>,
+}
+
+impl BrowserToolsGuard {
+    /// Installs `tools` on the current thread and returns a guard that restores the previous override.
+    pub fn enter(tools: Option<Arc<dyn BrowserToolAccess>>) -> Self {
+        let prev = browser_tools_override();
+        set_browser_tools(tools);
+        Self { prev }
+    }
+}
+
+impl Drop for BrowserToolsGuard {
+    fn drop(&mut self) {
+        restore_browser_tools_override(self.prev.take());
+    }
 }
 
 pub fn set_write_scope(scope: Option<WriteScope>) {
@@ -1544,6 +1693,13 @@ pub fn specs_for_tool_mode(mode: ToolMode) -> Result<Vec<ToolSpec>, String> {
                     }
                 }
             }
+            if let Some(browser) = browser_tools()? {
+                for spec in browser.tool_specs() {
+                    if seen.insert(spec.name.clone()) {
+                        tools.push(spec);
+                    }
+                }
+            }
         }
         if let Some(mcp) = mcp_tools()? {
             for spec in mcp.tool_specs() {
@@ -1627,7 +1783,7 @@ pub(crate) fn is_parallel_safe_tool(name: &str, allow_mcp: bool) -> bool {
     match name {
         "read" | "grep" | "glob" => true,
         "bash" | "write" | "edit" | "blyte" | "publish" | "land" | "tell" | "surfaces"
-        | "dispatch" => false,
+        | "dispatch" | "browser" => false,
         _ if allow_mcp => {
             if blyte_started_by().is_none()
                 && web_tools()
@@ -2532,9 +2688,22 @@ fn execute_unbounded(
                         Ok(None) => {}
                         Err(err) => return ToolOutcome::err(err),
                     }
+                    match browser_tools() {
+                        Ok(Some(browser)) => {
+                            if let Some(outcome) = browser.execute(other, args, root) {
+                                return outcome;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => return ToolOutcome::err(err),
+                    }
                 } else if matches!(other, "web_fetch" | "web_search") {
                     return ToolOutcome::err(
                         "web tools are disabled during inter-surface peer turns",
+                    );
+                } else if other == "browser" {
+                    return ToolOutcome::err(
+                        "browser tool is disabled during inter-surface peer turns",
                     );
                 }
                 match mcp_tools() {
@@ -3281,6 +3450,153 @@ mod tests {
         set_blyte_started_by(prev_started);
         set_global_web_tools(prev_global);
         restore_web_tools_override(prev_local);
+    }
+
+    #[test]
+    fn browser_tool_only_exposed_in_conversation_mode_and_not_during_peer_turns() {
+        struct StubShell;
+        impl Shell for StubShell {
+            fn exec(
+                &self,
+                _command: &str,
+                _cwd: &Path,
+                _timeout: Duration,
+            ) -> Result<crate::shell::Output, String> {
+                Ok(crate::shell::Output {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+
+            fn describe(&self) -> String {
+                "stub".to_string()
+            }
+        }
+
+        struct StubBrowserAccess;
+        impl BrowserToolAccess for StubBrowserAccess {
+            fn execute(&self, name: &str, args: &Value, _root: &Path) -> Option<ToolOutcome> {
+                if name != "browser" {
+                    return None;
+                }
+                if args["action"].as_str() == Some("screenshot") {
+                    Some(ToolOutcome::ok_with_images(
+                        "captured screenshot",
+                        vec![blyte_provider::ImagePart::new("image/png", "iVBORw0KGgo=")],
+                    ))
+                } else {
+                    Some(ToolOutcome::ok(format!(
+                        "browser:{}",
+                        args["action"].as_str().unwrap_or("")
+                    )))
+                }
+            }
+        }
+
+        let prev_global = global_browser_tools().unwrap();
+        let prev_started = blyte_started_by();
+        set_global_browser_tools(None);
+        set_blyte_started_by(None);
+
+        let without_browser: Vec<String> = specs_for_tool_mode(ToolMode::Conversation)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(!without_browser.iter().any(|n| n == "browser"));
+
+        {
+            let _guard = BrowserToolsGuard::enter(Some(Arc::new(StubBrowserAccess)));
+
+            let conv_specs = specs_for_tool_mode(ToolMode::Conversation).unwrap();
+            let browser_spec = conv_specs
+                .iter()
+                .find(|s| s.name == "browser")
+                .expect("browser tool must be exposed in Conversation mode");
+            assert!(
+                browser_spec.description.contains("visible: true"),
+                "description={}",
+                browser_spec.description
+            );
+
+            for mode in [ToolMode::Implementer, ToolMode::Research] {
+                let names: Vec<String> = specs_for_tool_mode(mode)
+                    .unwrap()
+                    .into_iter()
+                    .map(|s| s.name)
+                    .collect();
+                assert!(
+                    !names.iter().any(|n| n == "browser"),
+                    "browser must not be exposed in {mode:?}"
+                );
+            }
+
+            assert!(!is_parallel_safe_tool("browser", true));
+            assert!(!is_parallel_safe_tool("browser", false));
+
+            let root = tempfile::tempdir().unwrap();
+            let conv_outcome = execute_with_timeout_for_tool_mode(
+                root.path(),
+                &StubShell,
+                &crate::fs::LocalFs,
+                "browser",
+                &serde_json::json!({"action": "screenshot"}),
+                Duration::from_secs(5),
+                ToolMode::Conversation,
+            );
+            assert!(!conv_outcome.is_error);
+            assert_eq!(conv_outcome.content, "captured screenshot");
+            assert_eq!(conv_outcome.images.len(), 1);
+            assert_eq!(conv_outcome.images[0].mime_type, "image/png");
+
+            for mode in [ToolMode::Implementer, ToolMode::Research] {
+                let outcome = execute_with_timeout_for_tool_mode(
+                    root.path(),
+                    &StubShell,
+                    &crate::fs::LocalFs,
+                    "browser",
+                    &serde_json::json!({"action": "snapshot"}),
+                    Duration::from_secs(5),
+                    mode,
+                );
+                assert!(outcome.is_error);
+                assert!(outcome.content.contains("unknown tool"));
+            }
+
+            set_blyte_started_by(Some("peer-surface".to_string()));
+            let peer_names: Vec<String> = specs_for_tool_mode(ToolMode::Conversation)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+            assert!(!peer_names.iter().any(|n| n == "browser"));
+            let peer_outcome = execute_with_timeout_for_tool_mode(
+                root.path(),
+                &StubShell,
+                &crate::fs::LocalFs,
+                "browser",
+                &serde_json::json!({"action": "open", "url": "https://example.com"}),
+                Duration::from_secs(5),
+                ToolMode::Conversation,
+            );
+            assert!(peer_outcome.is_error);
+            assert!(peer_outcome.content.contains("inter-surface"));
+            set_blyte_started_by(None);
+        }
+
+        let after_drop: Vec<String> = specs_for_tool_mode(ToolMode::Conversation)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(
+            !after_drop.iter().any(|n| n == "browser"),
+            "BrowserToolsGuard must restore override on drop"
+        );
+
+        set_blyte_started_by(prev_started);
+        set_global_browser_tools(prev_global);
     }
 
     #[test]

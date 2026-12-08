@@ -1125,6 +1125,9 @@ fn handle_post_stop(surface: &Surface, stop_trigger: Option<&StopTrigger>) -> Re
     if let Err(err) = surface.session.cancel_active_turn() {
         return json_error(500, err);
     }
+    if let Err(err) = surface.session.close_browser() {
+        return json_error(500, err);
+    }
     if let Err(err) = surface.session.close_streams() {
         return json_error(500, err);
     }
@@ -1182,6 +1185,9 @@ fn handle_post_reload(surface: &Surface, reload_trigger: Option<&ReloadTrigger>)
     }
     if let Err(reason) = surface.session.try_begin_reload() {
         return json_error(409, reason);
+    }
+    if let Err(err) = surface.session.close_browser() {
+        return json_error(500, err);
     }
     if let Err(err) = surface.session.close_streams() {
         return json_error(500, err);
@@ -1357,6 +1363,10 @@ fn session_response(surface: &Surface) -> Response {
         Ok(v) => v,
         Err(err) => return json_error(500, err),
     };
+    let browser_enabled = match surface.session.browser_enabled() {
+        Ok(v) => v,
+        Err(err) => return json_error(500, err),
+    };
     Response::json(
         200,
         &serde_json::json!({
@@ -1377,6 +1387,7 @@ fn session_response(surface: &Surface) -> Response {
             "last_seq": info.last_seq,
             "state": info.state,
             "web_enabled": web_enabled,
+            "browser_enabled": browser_enabled,
             "yolo": surface.session.is_yolo(),
             "context": context_json(surface),
             "streaming_draft": streaming_draft,
@@ -2910,12 +2921,17 @@ fn handle_mcp_list_servers(surface: &Surface) -> Response {
         Ok(v) => v,
         Err(e) => return json_error(500, e),
     };
+    let browser_enabled = match surface.session.browser_enabled() {
+        Ok(v) => v,
+        Err(e) => return json_error(500, e),
+    };
     match serde_json::to_value(&servers) {
         Ok(val) => Response::json(
             200,
             &serde_json::json!({
                 "servers": val,
                 "web_enabled": web_enabled,
+                "browser_enabled": browser_enabled,
             }),
         ),
         Err(e) => json_error(500, format!("failed to serialize MCP servers: {e}")),
@@ -2934,6 +2950,20 @@ fn handle_post_surface_web(surface: &Surface, req: &Request) -> Response {
         return json_error(500, e);
     }
     Response::json(200, &serde_json::json!({ "web_enabled": enabled }))
+}
+
+fn handle_post_surface_browser(surface: &Surface, req: &Request) -> Response {
+    let body: serde_json::Value = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(e) => return json_error(400, format!("invalid JSON body: {e}")),
+    };
+    let Some(enabled) = body.get("enabled").and_then(|v| v.as_bool()) else {
+        return json_error(400, "field enabled must be a boolean");
+    };
+    if let Err(e) = surface.session.set_browser_enabled(enabled) {
+        return json_error(500, e);
+    }
+    Response::json(200, &serde_json::json!({ "browser_enabled": enabled }))
 }
 
 fn handle_post_surface_yolo(surface: &Surface, req: &Request) -> Response {
@@ -4536,6 +4566,12 @@ fn route_inner(
             }
             handle_post_surface_web(surface, req)
         }
+        "/api/surface/browser" => {
+            if req.method != "POST" {
+                return method_not_allowed(req);
+            }
+            handle_post_surface_browser(surface, req)
+        }
         "/api/surface/yolo" => {
             if req.method != "POST" {
                 return method_not_allowed(req);
@@ -5789,21 +5825,35 @@ where
             blyte_agent::tools::set_global_web_tools(self.prev.take());
         }
     }
-    let (initial_web_enabled, config_yolo) = match crate::config::load_with_fallback(&main_checkout)
-    {
-        Ok(Some((cfg, _))) => (cfg.surface.web, cfg.surface.yolo),
-        Ok(None) => (true, false),
-        Err(e) => {
-            let _ = writeln!(err, "blyte: failed to load repository configuration: {e}");
-            let _ = err.flush();
-            return 1;
+    struct GlobalBrowserToolsGuard {
+        prev: Option<Arc<dyn blyte_agent::tools::BrowserToolAccess>>,
+    }
+    impl Drop for GlobalBrowserToolsGuard {
+        fn drop(&mut self) {
+            blyte_agent::tools::set_global_browser_tools(self.prev.take());
         }
-    };
+    }
+    let (initial_web_enabled, initial_browser_enabled, config_yolo) =
+        match crate::config::load_with_fallback(&main_checkout) {
+            Ok(Some((cfg, _))) => (cfg.surface.web, cfg.surface.browser, cfg.surface.yolo),
+            Ok(None) => (true, true, false),
+            Err(e) => {
+                let _ = writeln!(err, "blyte: failed to load repository configuration: {e}");
+                let _ = err.flush();
+                return 1;
+            }
+        };
     let initial_yolo = args.yolo || config_yolo;
     let web_enabled_flag = Arc::new(std::sync::atomic::AtomicBool::new(initial_web_enabled));
     let web_enabled_for_session = Arc::clone(&web_enabled_flag);
+    let browser_enabled_flag =
+        Arc::new(std::sync::atomic::AtomicBool::new(initial_browser_enabled));
+    let browser_enabled_for_session = Arc::clone(&browser_enabled_flag);
+    let browser_session = Arc::new(std::sync::Mutex::new(crate::browser::BrowserSession::new()));
+    let browser_session_for_runner = Arc::clone(&browser_session);
     let mut _global_mcp_guard: Option<GlobalMcpToolsGuard> = None;
     let mut _global_web_guard: Option<GlobalWebToolsGuard> = None;
+    let mut _global_browser_guard: Option<GlobalBrowserToolsGuard> = None;
     let mut _private_tmp_guard: Option<PrivateTmpDirGuard> = None;
     let mcp_for_session = Arc::clone(&mcp);
     let session = match Session::try_start_with_log_and_resume_io(
@@ -5861,15 +5911,37 @@ where
                 _global_web_guard = Some(GlobalWebToolsGuard {
                     prev: prev_global_web,
                 });
+                let prev_global_browser = blyte_agent::tools::global_browser_tools()?;
+                blyte_agent::tools::set_global_browser_tools(Some(Arc::new(
+                    crate::session::SurfaceBrowserToolAccess::new(
+                        Arc::clone(&browser_enabled_for_session),
+                        Arc::clone(&browser_session_for_runner),
+                    ),
+                )));
+                _global_browser_guard = Some(GlobalBrowserToolsGuard {
+                    prev: prev_global_browser,
+                });
                 runner.set_conversation_store(conversation_store);
                 runner.set_mcp_manager(Arc::clone(&mcp_for_session));
                 runner.set_web_enabled_flag(Arc::clone(&web_enabled_for_session));
+                runner.set_browser_enabled_flag(Arc::clone(&browser_enabled_for_session));
+                runner.set_browser_session(Arc::clone(&browser_session_for_runner));
                 Ok(Box::new(runner) as Box<dyn crate::session::PromptRunner>)
             }
         },
     ) {
         Ok(s) => {
             if let Err(e) = s.replace_web_enabled_flag(Arc::clone(&web_enabled_flag)) {
+                let _ = writeln!(err, "blyte: {e}");
+                let _ = err.flush();
+                return 1;
+            }
+            if let Err(e) = s.replace_browser_enabled_flag(Arc::clone(&browser_enabled_flag)) {
+                let _ = writeln!(err, "blyte: {e}");
+                let _ = err.flush();
+                return 1;
+            }
+            if let Err(e) = s.replace_browser_session(Arc::clone(&browser_session)) {
                 let _ = writeln!(err, "blyte: {e}");
                 let _ = err.flush();
                 return 1;
@@ -6083,6 +6155,9 @@ where
             Err(e) => HandledResponse::Buffered(json_error(500, e)),
         });
 
+    if let Err(e) = surface_for_reload.session.close_browser() {
+        let _ = writeln!(err, "blyte: {e}");
+    }
     if let Err(e) = surface_for_reload.session.close_streams() {
         let _ = writeln!(err, "blyte: {e}");
     }
