@@ -698,7 +698,8 @@ mod tests {
             let (mut stream, _) = listener.accept().expect("accept");
             let mut req_buf = [0u8; 512];
             let _ = stream.read(&mut req_buf);
-            let body = r#"[{"type":"page","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/page/1"}]"#;
+            let body =
+                r#"[{"type":"page","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/page/1"}]"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                 body.len(),
