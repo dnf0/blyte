@@ -1,3 +1,9 @@
+## v0.128.0 (2026-12-08)
+
+### Feat
+
+- **surface,tell**: allow tell to auto-start a detached surface in a target folder (#671)
+
 ## v0.127.0 (2026-12-08)
 
 ### Feat
