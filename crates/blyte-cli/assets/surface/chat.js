@@ -1837,6 +1837,9 @@
         const groupName = run
           ? (typeof runGroup === "function" ? runGroup(run) : (run.group || null))
           : null;
+        if (typeof expandInspectorPane === "function") {
+          expandInspectorPane();
+        }
         if (typeof setNarrowPane === "function") {
           setNarrowPane("chat");
         }

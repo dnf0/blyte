@@ -38,7 +38,23 @@
       if (openReportKey !== null) {
         closeReport();
       }
+      if (typeof expandInspectorPane === "function") {
+        expandInspectorPane();
+      }
       setMapTab("runs");
+    }
+
+    function navigateToMapView(view) {
+      if (openRunLogId !== null) {
+        closeRunLog(false);
+      }
+      if (openReportKey !== null) {
+        closeReport();
+      }
+      if (typeof expandInspectorPane === "function") {
+        expandInspectorPane();
+      }
+      switchTab(view);
     }
 
     function buildCommandPaletteItems() {
@@ -91,7 +107,7 @@
           keywords: "system map architecture modules",
           disabled: false,
           hint: "",
-          run: () => setMapTab("system")
+          run: () => navigateToMapView("system")
         },
         {
           id: "nav-data",
@@ -101,7 +117,7 @@
           keywords: "data map structures types schema",
           disabled: false,
           hint: "",
-          run: () => setMapTab("data")
+          run: () => navigateToMapView("data")
         },
         {
           id: "nav-integrations",
@@ -132,6 +148,16 @@
           disabled: false,
           hint: workspaceRailOpen ? "Open" : "Hidden",
           run: () => toggleWorkspaceRail()
+        },
+        {
+          id: "action-toggle-inspector",
+          group: "Panes / Navigation",
+          title: "Toggle inspector pane",
+          shortcut: isMacPlatform() ? "Cmd+." : "Ctrl+.",
+          keywords: "toggle inspector pane right map runs sidebar collapse expand",
+          disabled: false,
+          hint: inspectorCollapsed ? "Hidden" : "Open",
+          run: () => toggleInspectorPane()
         }
       ];
 
@@ -622,6 +648,16 @@
       if (key === "Escape") {
         handleGlobalEscape(e);
         return;
+      }
+
+      if ((key === "." || code === "Period") && !e.altKey && !e.shiftKey) {
+        const isCmdPeriod = Boolean(e.metaKey && !e.ctrlKey && isMacPlatform());
+        const isCtrlPeriod = Boolean(e.ctrlKey && !e.metaKey && !isMacPlatform());
+        if (isCmdPeriod || isCtrlPeriod) {
+          preventEventDefault(e);
+          toggleInspectorPane();
+          return;
+        }
       }
 
       if ((key === "\\" || code === "Backslash") && !e.altKey && !e.shiftKey && !isTextInputTarget(e.target)) {
