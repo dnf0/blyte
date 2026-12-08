@@ -561,10 +561,9 @@ fn run_combine_inner(
 }
 
 struct MatchedStartEntry {
-    path: PathBuf,
     id: String,
     exact_id_match: bool,
-    started_at_hint: u64,
+    started_at: u64,
     val: serde_json::Value,
 }
 
@@ -660,20 +659,32 @@ fn discover_and_validate_runs(
         if is_research {
             continue;
         }
-        let started_at_hint = val.get("started_at").and_then(|v| v.as_u64()).unwrap_or(0);
+        let started_at = match val.get("started_at") {
+            None => {
+                return Err(format!(
+                    "start file {} is missing numeric started_at",
+                    path.display()
+                ));
+            }
+            Some(v) => v.as_u64().ok_or_else(|| {
+                format!(
+                    "start file {} has non-numeric started_at: {v}",
+                    path.display()
+                )
+            })?,
+        };
         let id = canonical_id.to_string();
         let key = id.to_ascii_lowercase();
         let entry = MatchedStartEntry {
-            path,
             id,
             exact_id_match,
-            started_at_hint,
+            started_at,
             val,
         };
         if let Some(&existing_idx) = seen_lower.get(&key) {
             let existing = &matched[existing_idx];
-            if (entry.exact_id_match, entry.started_at_hint)
-                > (existing.exact_id_match, existing.started_at_hint)
+            if (entry.exact_id_match, entry.started_at)
+                > (existing.exact_id_match, existing.started_at)
             {
                 matched[existing_idx] = entry;
             }
@@ -689,22 +700,13 @@ fn discover_and_validate_runs(
     let mut left_out_ids: BTreeSet<String> = BTreeSet::new();
 
     for entry in matched {
-        let path = entry.path;
         let id = entry.id;
+        let started_at = entry.started_at;
         let val = entry.val;
         if is_run_left_out(root, &id)? {
             left_out_ids.insert(id);
             continue;
         }
-        let started_at = val
-            .get("started_at")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| {
-                format!(
-                    "start file {} is missing numeric started_at",
-                    path.display()
-                )
-            })?;
         let base = val
             .get("base")
             .and_then(|v| v.as_str())
@@ -2443,7 +2445,88 @@ mod tests {
         let code = combine_in(root, "req-no-ts", &mut out, &mut err);
         assert_eq!(code, 2);
         let err_str = String::from_utf8(err).unwrap();
-        assert!(err_str.contains("T1.start.json"), "{err_str}");
+        assert!(
+            err_str.contains("T1.start.json") && err_str.contains("started_at"),
+            "{err_str}"
+        );
+    }
+
+    #[test]
+    fn start_file_with_non_u64_or_left_out_missing_started_at_errors() {
+        let (dir, base_sha) = init_repo("true");
+        let root = dir.path();
+        create_run_branch(
+            root,
+            "T1",
+            "req-bad-ts",
+            "main",
+            100,
+            &[("a.txt", "a\n", "add a")],
+            Some("verified"),
+        );
+        create_run_branch(
+            root,
+            "T2",
+            "req-bad-ts",
+            "main",
+            200,
+            &[("b.txt", "b\n", "add b")],
+            Some("verified"),
+        );
+
+        for bad_ts in [serde_json::json!("100"), serde_json::json!(-1)] {
+            let bad_start = serde_json::json!({
+                "id": "T1",
+                "request": "req-bad-ts",
+                "base": "main",
+                "base_sha": base_sha,
+                "started_at": bad_ts,
+                "research": false,
+            });
+            std::fs::write(
+                root.join(".wt/T1.start.json"),
+                serde_json::to_string_pretty(&bad_start).unwrap(),
+            )
+            .unwrap();
+
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = combine_in(root, "req-bad-ts", &mut out, &mut err);
+            assert_eq!(code, 2);
+            let err_str = String::from_utf8(err).unwrap();
+            assert!(
+                err_str.contains("T1.start.json") && err_str.contains("started_at"),
+                "{err_str}"
+            );
+        }
+
+        std::fs::write(
+            root.join(".wt/T1.verdict.json"),
+            r#"{"verdict":"redone","notes":"replaced","ts":10}"#,
+        )
+        .unwrap();
+        let missing_ts_start = serde_json::json!({
+            "id": "T1",
+            "request": "req-bad-ts",
+            "base": "main",
+            "base_sha": base_sha,
+            "research": false,
+        });
+        std::fs::write(
+            root.join(".wt/T1.start.json"),
+            serde_json::to_string_pretty(&missing_ts_start).unwrap(),
+        )
+        .unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = combine_in(root, "req-bad-ts", &mut out, &mut err);
+        assert_eq!(code, 2);
+        let err_str = String::from_utf8(err).unwrap();
+        assert!(
+            err_str.contains("T1.start.json") && err_str.contains("started_at"),
+            "{err_str}"
+        );
     }
 
     #[test]
