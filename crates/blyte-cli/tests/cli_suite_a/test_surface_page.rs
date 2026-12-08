@@ -22026,6 +22026,116 @@ assert.strictEqual(toggleBtn.getAttribute("aria-expanded"), "false");
 
 const mdHtml = renderReportMarkdown("| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |");
 assert.ok(mdHtml.includes("md-table-wrap"), "Markdown table must render inside .md-table-wrap: " + mdHtml);
+
+(async () => {
+  const copiedOutputs = [];
+  Object.defineProperty(global, "navigator", {
+    configurable: true,
+    value: {
+      clipboard: {
+        async writeText(text) {
+          copiedOutputs.push(text);
+        },
+      },
+    },
+  });
+
+  const copyCollapsedBtn = {
+    textContent: "Copy output",
+    dataset: {},
+    closest(sel) {
+      if (sel === "[data-shell-copy-output]") return copyCollapsedBtn;
+      if (sel === ".entry-shell") return { querySelector(q) { return q === ".shell-output" ? outEl : null; } };
+      return null;
+    },
+  };
+  assert.strictEqual(handleShellCardClick({ target: copyCollapsedBtn }), true);
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepStrictEqual(copiedOutputs, [longOut], "copying collapsed output must copy full stored output");
+  assert.strictEqual(copyCollapsedBtn.textContent, "Copied");
+  if (copyCollapsedBtn._flashTimer) clearTimeout(copyCollapsedBtn._flashTimer);
+
+  const missingCardBtn = {
+    closest(sel) {
+      if (sel === "[data-shell-copy-output]") return missingCardBtn;
+      return null;
+    },
+  };
+  assert.throws(
+    () => handleShellCardClick({ target: missingCardBtn }),
+    /\.entry-shell/,
+    "copy output without .entry-shell ancestor must throw"
+  );
+
+  const missingOutElBtn = {
+    closest(sel) {
+      if (sel === "[data-shell-copy-output]") return missingOutElBtn;
+      if (sel === ".entry-shell") return { querySelector() { return null; } };
+      return null;
+    },
+  };
+  assert.throws(
+    () => handleShellCardClick({ target: missingOutElBtn }),
+    /\.shell-output/,
+    "copy output without .shell-output element must throw"
+  );
+
+  const missingTextElBtn = {
+    closest(sel) {
+      if (sel === "[data-shell-copy-output]") return missingTextElBtn;
+      if (sel === ".entry-shell") return { querySelector(q) { return q === ".shell-output" ? { textContent: null } : null; } };
+      return null;
+    },
+  };
+  assert.throws(
+    () => handleShellCardClick({ target: missingTextElBtn }),
+    /textContent/,
+    "copy output with null textContent must throw"
+  );
+
+  const emptyTextElBtn = {
+    closest(sel) {
+      if (sel === "[data-shell-copy-output]") return emptyTextElBtn;
+      if (sel === ".entry-shell") return { querySelector(q) { return q === ".shell-output" ? { textContent: "" } : null; } };
+      return null;
+    },
+  };
+  assert.throws(
+    () => handleShellCardClick({ target: emptyTextElBtn }),
+    /textContent/,
+    "copy output with empty textContent must throw"
+  );
+
+  const missingStoredKeyBtn = {
+    closest(sel) {
+      if (sel === "[data-shell-copy-output]") return missingStoredKeyBtn;
+      if (sel === ".entry-shell") {
+        return {
+          querySelector(q) {
+            return q === ".shell-output"
+              ? { dataset: { shellOutputKey: "seq-missing-999" }, textContent: "partial tail" }
+              : null;
+          },
+        };
+      }
+      return null;
+    },
+  };
+  assert.throws(
+    () => handleShellCardClick({ target: missingStoredKeyBtn }),
+    /seq-missing-999/,
+    "copy output with missing stored shell output key must throw"
+  );
+
+  assert.deepStrictEqual(
+    copiedOutputs,
+    [longOut],
+    "failed copy output attempts must never write to clipboard"
+  );
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
 "##;
     run_surface_script(harness);
 }

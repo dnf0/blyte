@@ -508,10 +508,27 @@
       const copyOutBtn = e.target.closest("[data-shell-copy-output]");
       if (copyOutBtn) {
         const card = typeof copyOutBtn.closest === "function" ? copyOutBtn.closest(".entry-shell") : null;
-        const outEl = card && typeof card.querySelector === "function" ? card.querySelector(".shell-output") : null;
+        if (!card) {
+          throw new Error("shell copy output button is missing .entry-shell card");
+        }
+        const outEl = typeof card.querySelector === "function" ? card.querySelector(".shell-output") : null;
+        if (!outEl) {
+          throw new Error("shell card is missing .shell-output element");
+        }
         const outputKey = getShellOutputKeyFromElements(outEl, null);
         const stored = outputKey ? shellOutputsByKey.get(outputKey) : null;
-        const out = stored ? stored.full : (outEl ? (outEl.textContent || "") : "");
+        if (outputKey && (!stored || typeof stored.full !== "string" || stored.full.length === 0)) {
+          throw new Error("missing stored shell output for key: " + outputKey);
+        }
+        let out;
+        if (stored) {
+          out = stored.full;
+        } else {
+          if (typeof outEl.textContent !== "string" || outEl.textContent.length === 0) {
+            throw new Error("shell output element is missing textContent");
+          }
+          out = outEl.textContent;
+        }
         copyTextToClipboard(out).then((ok) => {
           if (ok) {
             flashButtonLabel(copyOutBtn, "Copied", "Copy output", 1500);
