@@ -1,0 +1,1082 @@
+//! Pure-Rust Chrome DevTools Protocol (CDP) browser automation engine with lazy Chrome launch.
+
+pub mod ax;
+pub mod cdp;
+pub mod launch;
+pub mod ws;
+
+use std::collections::HashMap;
+use std::thread;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::browser::ax::{normalize_ref, parse_ax_tree};
+use crate::browser::cdp::{CdpClient, ConsoleEntry};
+use crate::browser::launch::{LaunchConfig, LaunchedBrowser};
+
+/// Maximum UTF-8 byte length returned from `eval` results before truncation.
+pub const DEFAULT_MAX_EVAL_BYTES: usize = 32 * 1024;
+/// Default scroll distance in CSS pixels for `up` and `down`.
+pub const DEFAULT_SCROLL_AMOUNT: i32 = 600;
+
+const DEFAULT_LOAD_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_SETTLE_DELAY: Duration = Duration::from_millis(150);
+
+/// Scroll direction supported by [`BrowserAction::Scroll`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScrollDirection {
+    Up,
+    Down,
+    Top,
+    Bottom,
+}
+
+/// High-level browser automation command executed by [`BrowserSession`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum BrowserAction {
+    Open {
+        url: String,
+        #[serde(default)]
+        visible: Option<bool>,
+    },
+    Snapshot,
+    Click {
+        target: String,
+    },
+    TypeText {
+        target: String,
+        text: String,
+        #[serde(default)]
+        clear: Option<bool>,
+        #[serde(default)]
+        submit: Option<bool>,
+    },
+    Press {
+        key: String,
+    },
+    Scroll {
+        #[serde(default)]
+        direction: Option<ScrollDirection>,
+        #[serde(default)]
+        amount: Option<i32>,
+    },
+    Eval {
+        expression: String,
+    },
+    Console {
+        #[serde(default)]
+        clear: Option<bool>,
+    },
+    Screenshot {
+        #[serde(default)]
+        full_page: Option<bool>,
+    },
+    Close,
+}
+
+/// Captured PNG screenshot returned by [`BrowserSession::screenshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserScreenshot {
+    pub mime_type: String,
+    pub base64_data: String,
+    #[serde(skip)]
+    pub bytes: Vec<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+/// Structured output returned by [`BrowserSession`] actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserResult {
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screenshot: Option<BrowserScreenshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub console: Option<Vec<ConsoleEntry>>,
+}
+
+/// Stateful browser automation session that launches Chrome lazily on first navigation.
+pub struct BrowserSession {
+    browser: Option<LaunchedBrowser>,
+    cdp: Option<CdpClient>,
+    visible: bool,
+    refs: HashMap<String, i64>,
+    current_url: Option<String>,
+    current_title: Option<String>,
+    load_timeout: Duration,
+    settle_delay: Duration,
+}
+
+impl Default for BrowserSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BrowserSession {
+    /// Creates an idle browser session with zero launched processes and 0 MB browser overhead.
+    pub fn new() -> Self {
+        Self {
+            browser: None,
+            cdp: None,
+            visible: false,
+            refs: HashMap::new(),
+            current_url: None,
+            current_title: None,
+            load_timeout: DEFAULT_LOAD_TIMEOUT,
+            settle_delay: DEFAULT_SETTLE_DELAY,
+        }
+    }
+
+    /// Connects a session directly to an existing loopback CDP WebSocket endpoint.
+    pub fn connect_cdp(ws_url: &str) -> Result<Self, String> {
+        let mut cdp = CdpClient::connect(ws_url)?;
+        enable_cdp_domains(&mut cdp)?;
+        Ok(Self {
+            browser: None,
+            cdp: Some(cdp),
+            visible: false,
+            refs: HashMap::new(),
+            current_url: None,
+            current_title: None,
+            load_timeout: DEFAULT_LOAD_TIMEOUT,
+            settle_delay: DEFAULT_SETTLE_DELAY,
+        })
+    }
+
+    /// Configures page load and post-load settle timings.
+    pub fn set_timings(&mut self, load_timeout: Duration, settle_delay: Duration) {
+        self.load_timeout = load_timeout;
+        self.settle_delay = settle_delay;
+    }
+
+    /// Returns `true` when an active CDP connection is open.
+    pub fn is_running(&self) -> bool {
+        self.cdp.is_some()
+    }
+
+    /// Dispatches a [`BrowserAction`] against this session.
+    pub fn execute(&mut self, action: BrowserAction) -> Result<BrowserResult, String> {
+        match action {
+            BrowserAction::Open { url, visible } => self.open(&url, visible),
+            BrowserAction::Snapshot => self.snapshot(),
+            BrowserAction::Click { target } => self.click(&target),
+            BrowserAction::TypeText {
+                target,
+                text,
+                clear,
+                submit,
+            } => self.type_text(
+                &target,
+                &text,
+                clear.unwrap_or(false),
+                submit.unwrap_or(false),
+            ),
+            BrowserAction::Press { key } => self.press(&key),
+            BrowserAction::Scroll { direction, amount } => {
+                self.scroll(direction.unwrap_or(ScrollDirection::Down), amount)
+            }
+            BrowserAction::Eval { expression } => self.eval(&expression),
+            BrowserAction::Console { clear } => self.console(clear.unwrap_or(false)),
+            BrowserAction::Screenshot { full_page } => self.screenshot(full_page.unwrap_or(false)),
+            BrowserAction::Close => self.close(),
+        }
+    }
+
+    /// Navigates to an `http://` or `https://` URL, lazily launching Chrome if needed.
+    pub fn open(&mut self, url: &str, visible: Option<bool>) -> Result<BrowserResult, String> {
+        let validated_url = validate_navigation_url(url)?;
+        let requested_visible = visible.unwrap_or(self.visible);
+        if self.browser.is_some() && requested_visible != self.visible {
+            let _ = self.close();
+        }
+        self.visible = requested_visible;
+        self.ensure_launched()?;
+
+        self.refs.clear();
+        let prev_loads = {
+            let cdp = self.cdp_mut()?;
+            cdp.clear_console();
+            cdp.load_event_count()
+        };
+
+        let nav_res = self
+            .cdp_mut()?
+            .send("Page.navigate", json!({ "url": validated_url }))?;
+        if let Some(err_text) = nav_res
+            .get("errorText")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            return Err(format!("navigation to {validated_url} failed: {err_text}"));
+        }
+
+        let load_timeout = self.load_timeout;
+        self.cdp_mut()?.wait_for_load(prev_loads, load_timeout);
+        if !self.settle_delay.is_zero() {
+            thread::sleep(self.settle_delay);
+            self.cdp_mut()?.drain_events(Duration::from_millis(20));
+        }
+
+        let (title, final_url) = self.fetch_page_meta(&validated_url);
+        self.current_title = Some(title.clone());
+        self.current_url = Some(final_url.clone());
+
+        let snap_tree = self
+            .cdp_mut()?
+            .send("Accessibility.getFullAXTree", json!({}))?;
+        let snap = parse_ax_tree(&snap_tree);
+        self.refs = snap.refs;
+
+        let text = format!(
+            "Page: {}\nURL: {}\n\n{}",
+            if title.is_empty() {
+                "(untitled)"
+            } else {
+                &title
+            },
+            final_url,
+            snap.text
+        );
+
+        Ok(BrowserResult {
+            text,
+            url: Some(final_url),
+            title: Some(title),
+            screenshot: None,
+            console: None,
+        })
+    }
+
+    /// Captures the current page's compact accessibility tree and refreshes `[eN]` element refs.
+    pub fn snapshot(&mut self) -> Result<BrowserResult, String> {
+        let snap_tree = self
+            .cdp_mut()?
+            .send("Accessibility.getFullAXTree", json!({}))?;
+        let snap = parse_ax_tree(&snap_tree);
+        self.refs = snap.refs;
+
+        let fallback_url = self.current_url.clone().unwrap_or_default();
+        let (title, url) = self.fetch_page_meta(&fallback_url);
+        if !url.is_empty() {
+            self.current_url = Some(url.clone());
+        }
+        self.current_title = Some(title.clone());
+
+        let mut header = String::new();
+        if !title.is_empty() {
+            header.push_str(&format!("Page: {title}\n"));
+        }
+        if !url.is_empty() {
+            header.push_str(&format!("URL: {url}\n"));
+        }
+        let text = if header.is_empty() {
+            snap.text
+        } else {
+            format!("{header}\n{}", snap.text)
+        };
+
+        Ok(BrowserResult {
+            text,
+            url: (!url.is_empty()).then_some(url),
+            title: (!title.is_empty()).then_some(title),
+            screenshot: None,
+            console: None,
+        })
+    }
+
+    /// Clicks an element identified by accessibility ref (`e1` / `[e1]`) or CSS selector.
+    pub fn click(&mut self, target: &str) -> Result<BrowserResult, String> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err("click target must not be empty".to_string());
+        }
+
+        let (x, y) = if let Some(ref_id) = normalize_ref(trimmed) {
+            let backend_node_id = *self.refs.get(&ref_id).ok_or_else(|| {
+                format!("unknown element ref `{ref_id}`; take a fresh snapshot first")
+            })?;
+            self.center_for_backend_node(backend_node_id)?
+        } else {
+            self.center_for_css_selector(trimmed)?
+        };
+
+        let cdp = self.cdp_mut()?;
+        cdp.send(
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mouseMoved",
+                "x": x,
+                "y": y,
+                "button": "none",
+                "buttons": 0,
+            }),
+        )?;
+        cdp.send(
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mousePressed",
+                "x": x,
+                "y": y,
+                "button": "left",
+                "buttons": 1,
+                "clickCount": 1,
+            }),
+        )?;
+        cdp.send(
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mouseReleased",
+                "x": x,
+                "y": y,
+                "button": "left",
+                "buttons": 0,
+                "clickCount": 1,
+            }),
+        )?;
+
+        Ok(BrowserResult {
+            text: format!("Clicked {trimmed} at ({x:.1}, {y:.1})"),
+            url: self.current_url.clone(),
+            title: self.current_title.clone(),
+            screenshot: None,
+            console: None,
+        })
+    }
+
+    /// Focuses an element by ref or CSS selector, optionally clears it, inserts `text`, and optionally presses Enter.
+    pub fn type_text(
+        &mut self,
+        target: &str,
+        text: &str,
+        clear: bool,
+        submit: bool,
+    ) -> Result<BrowserResult, String> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err("type_text target must not be empty".to_string());
+        }
+
+        if let Some(ref_id) = normalize_ref(trimmed) {
+            let backend_node_id = *self.refs.get(&ref_id).ok_or_else(|| {
+                format!("unknown element ref `{ref_id}`; take a fresh snapshot first")
+            })?;
+            self.focus_backend_node(backend_node_id, clear)?;
+        } else {
+            self.focus_css_selector(trimmed, clear)?;
+        }
+
+        self.cdp_mut()?
+            .send("Input.insertText", json!({ "text": text }))?;
+
+        if submit {
+            self.dispatch_key("Enter")?;
+        }
+
+        let suffix = if submit { " and pressed Enter" } else { "" };
+        Ok(BrowserResult {
+            text: format!(
+                "Typed {} chars into {trimmed}{suffix}",
+                text.chars().count()
+            ),
+            url: self.current_url.clone(),
+            title: self.current_title.clone(),
+            screenshot: None,
+            console: None,
+        })
+    }
+
+    /// Dispatches a keyboard press (`keyDown` + `keyUp`) for keys such as `Enter`, `Escape`, `Tab`, `Backspace`, or arrows.
+    pub fn press(&mut self, key: &str) -> Result<BrowserResult, String> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return Err("press key must not be empty".to_string());
+        }
+        self.dispatch_key(trimmed)?;
+        Ok(BrowserResult {
+            text: format!("Pressed {trimmed}"),
+            url: self.current_url.clone(),
+            title: self.current_title.clone(),
+            screenshot: None,
+            console: None,
+        })
+    }
+
+    /// Scrolls the viewport `up`, `down`, `top`, or `bottom`.
+    pub fn scroll(
+        &mut self,
+        direction: ScrollDirection,
+        amount: Option<i32>,
+    ) -> Result<BrowserResult, String> {
+        let px = amount.unwrap_or(DEFAULT_SCROLL_AMOUNT).max(1);
+        let expression = match direction {
+            ScrollDirection::Up => format!(
+                "(() => {{ window.scrollBy(0, -{px}); return {{ x: window.scrollX, y: window.scrollY }}; }})()"
+            ),
+            ScrollDirection::Down => format!(
+                "(() => {{ window.scrollBy(0, {px}); return {{ x: window.scrollX, y: window.scrollY }}; }})()"
+            ),
+            ScrollDirection::Top => {
+                "(() => { window.scrollTo(0, 0); return { x: window.scrollX, y: window.scrollY }; })()"
+                    .to_string()
+            }
+            ScrollDirection::Bottom => {
+                "(() => { window.scrollTo(0, document.documentElement.scrollHeight); return { x: window.scrollX, y: window.scrollY }; })()"
+                    .to_string()
+            }
+        };
+
+        let eval_res = self.cdp_mut()?.send(
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "awaitPromise": true,
+                "returnByValue": true,
+            }),
+        )?;
+        let pos = eval_res
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "{}".to_string());
+
+        Ok(BrowserResult {
+            text: format!("Scrolled {direction:?} (position: {pos})"),
+            url: self.current_url.clone(),
+            title: self.current_title.clone(),
+            screenshot: None,
+            console: None,
+        })
+    }
+
+    /// Evaluates a JavaScript expression via `Runtime.evaluate` and returns bounded output.
+    pub fn eval(&mut self, expression: &str) -> Result<BrowserResult, String> {
+        if expression.trim().is_empty() {
+            return Err("eval expression must not be empty".to_string());
+        }
+        let res = self.cdp_mut()?.send(
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "awaitPromise": true,
+                "returnByValue": true,
+            }),
+        )?;
+        if let Some(exc) = res.get("exceptionDetails") {
+            let msg = exc
+                .get("exception")
+                .and_then(|e| e.get("description").and_then(|v| v.as_str()))
+                .or_else(|| exc.get("text").and_then(|v| v.as_str()))
+                .unwrap_or("JavaScript exception");
+            return Err(format!("JavaScript evaluation failed: {msg}"));
+        }
+
+        let formatted = format_eval_result(res.get("result"));
+        let (capped, truncated) = truncate_utf8(&formatted, DEFAULT_MAX_EVAL_BYTES);
+        let text = if truncated {
+            format!("{capped}\n... [truncated at {DEFAULT_MAX_EVAL_BYTES} bytes]")
+        } else {
+            capped.to_string()
+        };
+
+        Ok(BrowserResult {
+            text,
+            url: self.current_url.clone(),
+            title: self.current_title.clone(),
+            screenshot: None,
+            console: None,
+        })
+    }
+
+    /// Returns captured console messages and uncaught page exceptions (capped at 100 entries).
+    pub fn console(&mut self, clear: bool) -> Result<BrowserResult, String> {
+        let cdp = self.cdp_mut()?;
+        cdp.drain_events(Duration::from_millis(20));
+        let entries = cdp.console_entries(clear);
+
+        let text = if entries.is_empty() {
+            "No console messages or page exceptions captured.".to_string()
+        } else {
+            let mut lines = Vec::with_capacity(entries.len() + 1);
+            lines.push(format!("Console entries ({}):", entries.len()));
+            for entry in &entries {
+                let loc = match (&entry.source, entry.line) {
+                    (Some(src), Some(line)) => format!(" ({src}:{line})"),
+                    (Some(src), None) => format!(" ({src})"),
+                    _ => String::new(),
+                };
+                lines.push(format!("[{}] {}{}", entry.level, entry.text, loc));
+            }
+            lines.join("\n")
+        };
+
+        Ok(BrowserResult {
+            text,
+            url: self.current_url.clone(),
+            title: self.current_title.clone(),
+            screenshot: None,
+            console: Some(entries),
+        })
+    }
+
+    /// Captures a PNG screenshot of the viewport or full scrollable page.
+    pub fn screenshot(&mut self, full_page: bool) -> Result<BrowserResult, String> {
+        let res = self.cdp_mut()?.send(
+            "Page.captureScreenshot",
+            json!({
+                "format": "png",
+                "captureBeyondViewport": full_page,
+            }),
+        )?;
+        let base64_data = res
+            .get("data")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Page.captureScreenshot returned no image data".to_string())?
+            .to_string();
+        let bytes = base64_decode(&base64_data)?;
+        let (width, height) = parse_png_dimensions(&bytes)
+            .map(|(w, h)| (Some(w), Some(h)))
+            .unwrap_or((None, None));
+
+        let dims = match (width, height) {
+            (Some(w), Some(h)) => format!("{w}x{h}, "),
+            _ => String::new(),
+        };
+        let scope = if full_page { "full-page" } else { "viewport" };
+        let summary = format!(
+            "Captured {scope} PNG screenshot ({dims}{} bytes)",
+            bytes.len()
+        );
+
+        Ok(BrowserResult {
+            text: summary,
+            url: self.current_url.clone(),
+            title: self.current_title.clone(),
+            screenshot: Some(BrowserScreenshot {
+                mime_type: "image/png".to_string(),
+                base64_data,
+                bytes,
+                width,
+                height,
+            }),
+            console: None,
+        })
+    }
+
+    /// Closes the CDP connection, terminates any launched Chrome process, and deletes its temp profile.
+    pub fn close(&mut self) -> Result<BrowserResult, String> {
+        if let Some(mut cdp) = self.cdp.take() {
+            cdp.close();
+        }
+        if let Some(mut browser) = self.browser.take() {
+            browser.close();
+        }
+        self.refs.clear();
+        self.current_url = None;
+        self.current_title = None;
+        Ok(BrowserResult {
+            text: "Browser session closed.".to_string(),
+            url: None,
+            title: None,
+            screenshot: None,
+            console: None,
+        })
+    }
+
+    fn ensure_launched(&mut self) -> Result<(), String> {
+        if self.cdp.is_some() {
+            return Ok(());
+        }
+        let config = LaunchConfig {
+            visible: self.visible,
+            ..LaunchConfig::default()
+        };
+        let browser = LaunchedBrowser::launch(&config)?;
+        let mut cdp = CdpClient::connect(browser.page_ws_url())?;
+        enable_cdp_domains(&mut cdp)?;
+        self.browser = Some(browser);
+        self.cdp = Some(cdp);
+        Ok(())
+    }
+
+    fn cdp_mut(&mut self) -> Result<&mut CdpClient, String> {
+        self.cdp.as_mut().ok_or_else(|| {
+            "no active browser page; call open with an http(s) URL first".to_string()
+        })
+    }
+
+    fn fetch_page_meta(&mut self, fallback_url: &str) -> (String, String) {
+        let eval_res = self.cdp_mut().and_then(|cdp| {
+            cdp.send(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "({ title: document.title || '', url: location.href || '' })",
+                    "returnByValue": true,
+                }),
+            )
+        });
+        match eval_res {
+            Ok(res) => {
+                let val = res.get("result").and_then(|r| r.get("value"));
+                let title = val
+                    .and_then(|v| v.get("title"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let url = val
+                    .and_then(|v| v.get("url"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(fallback_url)
+                    .to_string();
+                (title, url)
+            }
+            Err(_) => (String::new(), fallback_url.to_string()),
+        }
+    }
+
+    fn center_for_backend_node(&mut self, backend_node_id: i64) -> Result<(f64, f64), String> {
+        let cdp = self.cdp_mut()?;
+        let _ = cdp.send(
+            "DOM.scrollIntoViewIfNeeded",
+            json!({ "backendNodeId": backend_node_id }),
+        );
+        if let Ok(box_res) = cdp.send(
+            "DOM.getBoxModel",
+            json!({ "backendNodeId": backend_node_id }),
+        ) {
+            if let Some(center) = quad_center_from_box_model(&box_res) {
+                return Ok(center);
+            }
+        }
+        let resolved = cdp.send(
+            "DOM.resolveNode",
+            json!({ "backendNodeId": backend_node_id }),
+        )?;
+        let object_id = resolved
+            .get("object")
+            .and_then(|o| o.get("objectId"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                format!("failed to resolve DOM object for backendNodeId {backend_node_id}")
+            })?;
+        let rect_res = cdp.send(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": object_id,
+                "functionDeclaration": "function() { this.scrollIntoView({ block: 'center', inline: 'center' }); const r = this.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; }",
+                "returnByValue": true,
+            }),
+        )?;
+        extract_point_from_eval(&rect_res).ok_or_else(|| {
+            format!("could not determine click coordinates for node {backend_node_id}")
+        })
+    }
+
+    fn center_for_css_selector(&mut self, selector: &str) -> Result<(f64, f64), String> {
+        let escaped = serde_json::to_string(selector)
+            .map_err(|e| format!("failed to serialize selector: {e}"))?;
+        let expr = format!(
+            "(() => {{ const el = document.querySelector({escaped}); if (!el) return null; el.scrollIntoView({{ block: 'center', inline: 'center' }}); const r = el.getBoundingClientRect(); return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }}; }})()"
+        );
+        let res = self.cdp_mut()?.send(
+            "Runtime.evaluate",
+            json!({
+                "expression": expr,
+                "returnByValue": true,
+            }),
+        )?;
+        extract_point_from_eval(&res)
+            .ok_or_else(|| format!("no element matched CSS selector `{selector}`"))
+    }
+
+    fn focus_backend_node(&mut self, backend_node_id: i64, clear: bool) -> Result<(), String> {
+        let cdp = self.cdp_mut()?;
+        let _ = cdp.send(
+            "DOM.scrollIntoViewIfNeeded",
+            json!({ "backendNodeId": backend_node_id }),
+        );
+        let resolved = cdp.send(
+            "DOM.resolveNode",
+            json!({ "backendNodeId": backend_node_id }),
+        )?;
+        let object_id = resolved
+            .get("object")
+            .and_then(|o| o.get("objectId"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                format!("failed to resolve DOM object for backendNodeId {backend_node_id}")
+            })?;
+        let func = if clear {
+            "function() { this.focus(); if ('value' in this) { this.value = ''; this.dispatchEvent(new Event('input', { bubbles: true })); } else if (this.isContentEditable) { this.textContent = ''; } return true; }"
+        } else {
+            "function() { this.focus(); return true; }"
+        };
+        cdp.send(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": object_id,
+                "functionDeclaration": func,
+                "returnByValue": true,
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn focus_css_selector(&mut self, selector: &str, clear: bool) -> Result<(), String> {
+        let escaped = serde_json::to_string(selector)
+            .map_err(|e| format!("failed to serialize selector: {e}"))?;
+        let clear_stmt = if clear {
+            "if ('value' in el) { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); } else if (el.isContentEditable) { el.textContent = ''; }"
+        } else {
+            ""
+        };
+        let expr = format!(
+            "(() => {{ const el = document.querySelector({escaped}); if (!el) return false; el.scrollIntoView({{ block: 'center', inline: 'center' }}); el.focus(); {clear_stmt} return true; }})()"
+        );
+        let res = self.cdp_mut()?.send(
+            "Runtime.evaluate",
+            json!({
+                "expression": expr,
+                "returnByValue": true,
+            }),
+        )?;
+        let found = res
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !found {
+            return Err(format!("no element matched CSS selector `{selector}`"));
+        }
+        Ok(())
+    }
+
+    fn dispatch_key(&mut self, key: &str) -> Result<(), String> {
+        let spec = resolve_key_spec(key);
+        let cdp = self.cdp_mut()?;
+        let mut down = json!({
+            "type": "keyDown",
+            "key": spec.key,
+            "code": spec.code,
+            "windowsVirtualKeyCode": spec.key_code,
+            "nativeVirtualKeyCode": spec.key_code,
+        });
+        if let Some(ref text) = spec.text {
+            down["text"] = Value::String(text.clone());
+            down["unmodifiedText"] = Value::String(text.clone());
+        }
+        cdp.send("Input.dispatchKeyEvent", down)?;
+        cdp.send(
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": "keyUp",
+                "key": spec.key,
+                "code": spec.code,
+                "windowsVirtualKeyCode": spec.key_code,
+                "nativeVirtualKeyCode": spec.key_code,
+            }),
+        )?;
+        Ok(())
+    }
+}
+
+impl Drop for BrowserSession {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+/// Validates that `raw` is a well-formed `http://` or `https://` URL and rejects unsafe schemes.
+pub fn validate_navigation_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("URL must not be empty".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("URL contains invalid whitespace or control characters".to_string());
+    }
+    let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
+        return Err(format!(
+            "only http:// and https:// URLs are allowed (rejected: {trimmed})"
+        ));
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!(
+            "only http:// and https:// URLs are allowed (rejected scheme: {scheme}://)"
+        ));
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(v6_rest) = host_port.strip_prefix('[') {
+        let Some((v6_host, _)) = v6_rest.split_once(']') else {
+            return Err("URL contains an unclosed IPv6 host bracket".to_string());
+        };
+        v6_host
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err("URL is missing a host".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Decodes standard RFC 4648 base64 (ignoring ASCII whitespace) into raw bytes.
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let filtered: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !filtered.len().is_multiple_of(4) {
+        return Err("invalid base64 length".to_string());
+    }
+    let mut out = Vec::with_capacity((filtered.len() / 4) * 3);
+    for chunk in filtered.as_chunks::<4>().0 {
+        let a = decode_b64_digit(chunk[0])?;
+        let b = decode_b64_digit(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+
+        if chunk[2] != b'=' {
+            let c = decode_b64_digit(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = decode_b64_digit(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        } else if chunk[3] != b'=' {
+            return Err("invalid base64 padding".to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// Parses `(width, height)` from a PNG IHDR chunk when present.
+pub fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 24 || &bytes[0..8] != PNG_SIG || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Some((width, height))
+}
+
+fn enable_cdp_domains(cdp: &mut CdpClient) -> Result<(), String> {
+    cdp.send("Page.enable", json!({}))?;
+    cdp.send("Runtime.enable", json!({}))?;
+    cdp.send("DOM.enable", json!({}))?;
+    cdp.send("Accessibility.enable", json!({}))?;
+    Ok(())
+}
+
+fn quad_center_from_box_model(box_res: &Value) -> Option<(f64, f64)> {
+    let quad = box_res
+        .get("model")
+        .and_then(|m| m.get("content").or_else(|| m.get("border")))
+        .and_then(|q| q.as_array())?;
+    if quad.len() < 8 {
+        return None;
+    }
+    let xs = [
+        quad[0].as_f64()?,
+        quad[2].as_f64()?,
+        quad[4].as_f64()?,
+        quad[6].as_f64()?,
+    ];
+    let ys = [
+        quad[1].as_f64()?,
+        quad[3].as_f64()?,
+        quad[5].as_f64()?,
+        quad[7].as_f64()?,
+    ];
+    let cx = xs.iter().sum::<f64>() / 4.0;
+    let cy = ys.iter().sum::<f64>() / 4.0;
+    Some((cx, cy))
+}
+
+fn extract_point_from_eval(res: &Value) -> Option<(f64, f64)> {
+    let val = res.get("result").and_then(|r| r.get("value"))?;
+    let x = val.get("x").and_then(|v| v.as_f64())?;
+    let y = val.get("y").and_then(|v| v.as_f64())?;
+    Some((x, y))
+}
+
+fn format_eval_result(result: Option<&Value>) -> String {
+    let Some(res) = result else {
+        return "undefined".to_string();
+    };
+    if let Some(val) = res.get("value") {
+        return match val {
+            Value::String(s) => s.clone(),
+            other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+        };
+    }
+    if let Some(desc) = res.get("description").and_then(|v| v.as_str()) {
+        return desc.to_string();
+    }
+    if let Some(unser) = res.get("unserializableValue").and_then(|v| v.as_str()) {
+        return unser.to_string();
+    }
+    res.get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("undefined")
+        .to_string()
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> (&str, bool) {
+    if s.len() <= max_bytes {
+        return (s, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&s[..end], true)
+}
+
+fn decode_b64_digit(b: u8) -> Result<u8, String> {
+    match b {
+        b'A'..=b'Z' => Ok(b - b'A'),
+        b'a'..=b'z' => Ok(b - b'a' + 26),
+        b'0'..=b'9' => Ok(b - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(format!("invalid base64 byte: 0x{b:02x}")),
+    }
+}
+
+struct KeySpec {
+    key: String,
+    code: String,
+    key_code: u32,
+    text: Option<String>,
+}
+
+fn resolve_key_spec(raw: &str) -> KeySpec {
+    match raw {
+        "Enter" | "Return" => KeySpec {
+            key: "Enter".to_string(),
+            code: "Enter".to_string(),
+            key_code: 13,
+            text: Some("\r".to_string()),
+        },
+        "Escape" | "Esc" => KeySpec {
+            key: "Escape".to_string(),
+            code: "Escape".to_string(),
+            key_code: 27,
+            text: None,
+        },
+        "Tab" => KeySpec {
+            key: "Tab".to_string(),
+            code: "Tab".to_string(),
+            key_code: 9,
+            text: None,
+        },
+        "Backspace" => KeySpec {
+            key: "Backspace".to_string(),
+            code: "Backspace".to_string(),
+            key_code: 8,
+            text: None,
+        },
+        "Delete" => KeySpec {
+            key: "Delete".to_string(),
+            code: "Delete".to_string(),
+            key_code: 46,
+            text: None,
+        },
+        "ArrowDown" => KeySpec {
+            key: "ArrowDown".to_string(),
+            code: "ArrowDown".to_string(),
+            key_code: 40,
+            text: None,
+        },
+        "ArrowUp" => KeySpec {
+            key: "ArrowUp".to_string(),
+            code: "ArrowUp".to_string(),
+            key_code: 38,
+            text: None,
+        },
+        "ArrowLeft" => KeySpec {
+            key: "ArrowLeft".to_string(),
+            code: "ArrowLeft".to_string(),
+            key_code: 37,
+            text: None,
+        },
+        "ArrowRight" => KeySpec {
+            key: "ArrowRight".to_string(),
+            code: "ArrowRight".to_string(),
+            key_code: 39,
+            text: None,
+        },
+        "Home" => KeySpec {
+            key: "Home".to_string(),
+            code: "Home".to_string(),
+            key_code: 36,
+            text: None,
+        },
+        "End" => KeySpec {
+            key: "End".to_string(),
+            code: "End".to_string(),
+            key_code: 35,
+            text: None,
+        },
+        "PageUp" => KeySpec {
+            key: "PageUp".to_string(),
+            code: "PageUp".to_string(),
+            key_code: 33,
+            text: None,
+        },
+        "PageDown" => KeySpec {
+            key: "PageDown".to_string(),
+            code: "PageDown".to_string(),
+            key_code: 34,
+            text: None,
+        },
+        "Space" | " " => KeySpec {
+            key: " ".to_string(),
+            code: "Space".to_string(),
+            key_code: 32,
+            text: Some(" ".to_string()),
+        },
+        other => {
+            let mut chars = other.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                let code = if ch.is_ascii_alphabetic() {
+                    format!("Key{}", ch.to_ascii_uppercase())
+                } else if ch.is_ascii_digit() {
+                    format!("Digit{ch}")
+                } else {
+                    other.to_string()
+                };
+                let key_code = if ch.is_ascii() {
+                    ch.to_ascii_uppercase() as u32
+                } else {
+                    0
+                };
+                KeySpec {
+                    key: other.to_string(),
+                    code,
+                    key_code,
+                    text: Some(other.to_string()),
+                }
+            } else {
+                KeySpec {
+                    key: other.to_string(),
+                    code: other.to_string(),
+                    key_code: 0,
+                    text: None,
+                }
+            }
+        }
+    }
+}

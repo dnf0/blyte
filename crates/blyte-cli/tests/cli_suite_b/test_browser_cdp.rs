@@ -1,0 +1,885 @@
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use blyte_cli::attachments::base64_encode;
+use blyte_cli::browser::ax::{normalize_ref, parse_ax_tree_with_limits};
+use blyte_cli::browser::cdp::MAX_CONSOLE_ENTRIES;
+use blyte_cli::browser::launch::{
+    build_chrome_args, discover_browser_binary_with, parse_devtools_listening_line, LaunchConfig,
+    LaunchedBrowser, BROWSER_BIN_ENV,
+};
+use blyte_cli::browser::ws::{compute_accept_key, parse_loopback_ws_url, WsClient, WsMessage};
+use blyte_cli::browser::{
+    base64_decode, parse_png_dimensions, validate_navigation_url, BrowserAction, BrowserSession,
+    ScrollDirection,
+};
+use serde_json::{json, Value};
+
+const ONE_BY_ONE_PNG: &[u8] = &[
+    0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R',
+    0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00,
+];
+
+fn read_http_upgrade_request(stream: &mut TcpStream) -> (String, String) {
+    let mut raw = Vec::new();
+    let mut b = [0u8; 1];
+    while raw.len() < 8192 {
+        stream.read_exact(&mut b).expect("read upgrade request");
+        raw.push(b[0]);
+        if raw.len() >= 4 && &raw[raw.len() - 4..] == b"\r\n\r\n" {
+            break;
+        }
+    }
+    let text = String::from_utf8(raw).expect("utf8 upgrade headers");
+    let mut key = String::new();
+    for line in text.split("\r\n") {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                key = val.trim().to_string();
+            }
+        }
+    }
+    assert!(!key.is_empty(), "client missing Sec-WebSocket-Key: {text}");
+    (text, key)
+}
+
+fn send_http_upgrade_response(stream: &mut TcpStream, client_key: &str) {
+    let accept = compute_accept_key(client_key);
+    let resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\
+         \r\n"
+    );
+    stream.write_all(resp.as_bytes()).expect("write 101");
+    stream.flush().expect("flush 101");
+}
+
+fn read_client_ws_frame(stream: &mut TcpStream) -> Option<(u8, bool, Vec<u8>)> {
+    let mut head = [0u8; 2];
+    if stream.read_exact(&mut head).is_err() {
+        return None;
+    }
+    let opcode = head[0] & 0x0F;
+    let masked = (head[1] & 0x80) != 0;
+    let len_code = head[1] & 0x7F;
+    let payload_len: usize = match len_code {
+        0..=125 => len_code as usize,
+        126 => {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).ok()?;
+            u16::from_be_bytes(ext) as usize
+        }
+        127 => {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext).ok()?;
+            u64::from_be_bytes(ext) as usize
+        }
+        _ => unreachable!(),
+    };
+    let mask = if masked {
+        let mut m = [0u8; 4];
+        stream.read_exact(&mut m).ok()?;
+        Some(m)
+    } else {
+        None
+    };
+    let mut payload = vec![0u8; payload_len];
+    if payload_len > 0 {
+        stream.read_exact(&mut payload).ok()?;
+    }
+    if let Some(m) = mask {
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte ^= m[i & 3];
+        }
+    }
+    Some((opcode, masked, payload))
+}
+
+fn write_server_ws_frame(stream: &mut TcpStream, fin: bool, opcode: u8, payload: &[u8]) {
+    let mut header = Vec::with_capacity(10);
+    header.push((if fin { 0x80 } else { 0x00 }) | (opcode & 0x0F));
+    let len = payload.len();
+    if len < 126 {
+        header.push(len as u8);
+    } else if len <= u16::MAX as usize {
+        header.push(126);
+        header.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        header.push(127);
+        header.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    stream.write_all(&header).expect("write server ws header");
+    if !payload.is_empty() {
+        stream.write_all(payload).expect("write server ws payload");
+    }
+    stream.flush().expect("flush server ws frame");
+}
+
+#[test]
+fn websocket_handshake_masking_fragmented_frames_and_ping_pong() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().unwrap();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept client");
+        let (req_head, key) = read_http_upgrade_request(&mut stream);
+        assert!(req_head.starts_with("GET /devtools/page/test HTTP/1.1\r\n"));
+        send_http_upgrade_response(&mut stream, &key);
+
+        let (op, masked, payload) = read_client_ws_frame(&mut stream).expect("read text frame");
+        assert_eq!(op, 0x1);
+        assert!(masked, "RFC 6455 requires client-to-server masking");
+        assert_eq!(String::from_utf8(payload).unwrap(), "hello-cdp");
+
+        write_server_ws_frame(&mut stream, false, 0x1, b"frag-1-");
+        write_server_ws_frame(&mut stream, true, 0x9, b"hb-42");
+
+        let (pong_op, pong_masked, pong_payload) =
+            read_client_ws_frame(&mut stream).expect("read pong reply");
+        assert_eq!(pong_op, 0xA);
+        assert!(pong_masked);
+        assert_eq!(pong_payload, b"hb-42");
+
+        write_server_ws_frame(&mut stream, false, 0x0, b"frag-2-");
+        write_server_ws_frame(&mut stream, true, 0x0, b"done");
+
+        write_server_ws_frame(&mut stream, true, 0x8, &[0x03, 0xE8, b'o', b'k']);
+        let (close_op, close_masked, _) =
+            read_client_ws_frame(&mut stream).expect("read close ack");
+        assert_eq!(close_op, 0x8);
+        assert!(close_masked);
+    });
+
+    let ws_url = format!("ws://127.0.0.1:{}/devtools/page/test", addr.port());
+    let mut client =
+        WsClient::connect_with_timeout(&ws_url, Duration::from_secs(5)).expect("connect ws client");
+    client.send_text("hello-cdp").expect("send text");
+
+    let msg = client.recv().expect("recv reassembled fragmented text");
+    assert_eq!(msg, WsMessage::Text("frag-1-frag-2-done".to_string()));
+
+    let close_msg = client.recv().expect("recv close");
+    assert_eq!(close_msg, WsMessage::Close(Some(1000), "ok".to_string()));
+
+    server.join().expect("server thread cleanly finished");
+}
+
+#[test]
+fn websocket_rejects_oversized_frame_and_non_loopback_hosts() {
+    assert!(parse_loopback_ws_url("ws://10.0.0.5:9222/ws").is_err());
+    assert!(parse_loopback_ws_url("wss://127.0.0.1:9222/ws").is_err());
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().unwrap();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let (_, key) = read_http_upgrade_request(&mut stream);
+        send_http_upgrade_response(&mut stream, &key);
+        let big = vec![b'a'; 256];
+        write_server_ws_frame(&mut stream, true, 0x1, &big);
+    });
+
+    let ws_url = format!("ws://127.0.0.1:{}/limit", addr.port());
+    let mut client = WsClient::connect(&ws_url).expect("connect");
+    client.set_max_frame_bytes(64);
+    let err = client.recv().expect_err("expected frame size rejection");
+    assert!(err.contains("exceeds limit"), "unexpected error: {err}");
+    server.join().unwrap();
+}
+
+#[test]
+fn browser_session_is_lazy_and_rejects_unsafe_url_schemes_without_launching() {
+    let mut session = BrowserSession::new();
+    assert!(
+        !session.is_running(),
+        "BrowserSession::new must not launch Chrome"
+    );
+
+    for blocked in [
+        "file:///etc/passwd",
+        "chrome://settings",
+        "chrome-extension://abcdef/index.html",
+        "javascript:alert(1)",
+        "data:text/html,<h1>hi</h1>",
+        "about:blank",
+        "ftp://example.com/file",
+        "",
+    ] {
+        let err = session
+            .open(blocked, None)
+            .expect_err(&format!("expected URL `{blocked}` to be rejected"));
+        assert!(!err.is_empty());
+        assert!(
+            !session.is_running(),
+            "rejected URL `{blocked}` must not trigger Chrome launch"
+        );
+    }
+
+    assert!(validate_navigation_url("http://localhost:3000/app").is_ok());
+    assert!(validate_navigation_url("http://127.0.0.1:8080/health").is_ok());
+    assert!(validate_navigation_url("https://example.com/docs").is_ok());
+
+    let closed = session.close().expect("close idle session is safe no-op");
+    assert!(closed.text.contains("closed"));
+}
+
+#[derive(Default)]
+struct MockCdpState {
+    commands: Vec<(String, Value)>,
+    current_url: String,
+    current_title: String,
+}
+
+fn spawn_mock_cdp_server(
+    fail_box_model_for: HashSet<i64>,
+) -> (String, Arc<Mutex<MockCdpState>>, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock cdp");
+    let port = listener.local_addr().unwrap().port();
+    let state = Arc::new(Mutex::new(MockCdpState {
+        commands: Vec::new(),
+        current_url: "about:blank".to_string(),
+        current_title: String::new(),
+    }));
+    let server_state = Arc::clone(&state);
+
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept cdp client");
+        let (_, key) = read_http_upgrade_request(&mut stream);
+        send_http_upgrade_response(&mut stream, &key);
+
+        let png_b64 = base64_encode(ONE_BY_ONE_PNG);
+
+        while let Some((opcode, masked, payload)) = read_client_ws_frame(&mut stream) {
+            assert!(masked, "CDP client frames must be masked");
+            if opcode == 0x8 {
+                write_server_ws_frame(&mut stream, true, 0x8, &[0x03, 0xE8]);
+                break;
+            }
+            if opcode != 0x1 {
+                continue;
+            }
+            let msg: Value = serde_json::from_slice(&payload).expect("valid cdp json");
+            let id = msg["id"].as_u64().expect("cdp request id");
+            let method = msg["method"].as_str().expect("cdp method").to_string();
+            let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+
+            {
+                let mut guard = server_state.lock().unwrap();
+                guard.commands.push((method.clone(), params.clone()));
+            }
+
+            let response = match method.as_str() {
+                "Page.enable" | "Runtime.enable" | "DOM.enable" | "Accessibility.enable" => {
+                    json!({ "id": id, "result": {} })
+                }
+                "Page.navigate" => {
+                    let url = params["url"].as_str().unwrap_or("").to_string();
+                    {
+                        let mut guard = server_state.lock().unwrap();
+                        guard.current_url = url.clone();
+                        guard.current_title = "Mock Dev App".to_string();
+                    }
+                    let console_evt = json!({
+                        "method": "Runtime.consoleAPICalled",
+                        "params": {
+                            "type": "warning",
+                            "args": [
+                                { "type": "string", "value": "deprecated API" },
+                                { "type": "number", "value": 42 }
+                            ],
+                            "stackTrace": {
+                                "callFrames": [{ "url": url, "lineNumber": 9 }]
+                            }
+                        }
+                    });
+                    write_server_ws_frame(
+                        &mut stream,
+                        true,
+                        0x1,
+                        console_evt.to_string().as_bytes(),
+                    );
+                    let exc_evt = json!({
+                        "method": "Runtime.exceptionThrown",
+                        "params": {
+                            "exceptionDetails": {
+                                "text": "Uncaught",
+                                "url": "http://localhost:3000/app.js",
+                                "lineNumber": 21,
+                                "exception": { "description": "TypeError: cannot read x" }
+                            }
+                        }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, exc_evt.to_string().as_bytes());
+                    let load_evt = json!({
+                        "method": "Page.loadEventFired",
+                        "params": { "timestamp": 123.45 }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, load_evt.to_string().as_bytes());
+                    json!({ "id": id, "result": { "frameId": "F1" } })
+                }
+                "Accessibility.getFullAXTree" => {
+                    json!({
+                        "id": id,
+                        "result": {
+                            "nodes": [
+                                {
+                                    "nodeId": "1",
+                                    "ignored": false,
+                                    "role": { "value": "RootWebArea" },
+                                    "name": { "value": "Mock Dev App" },
+                                    "childIds": ["2", "3", "4", "5"]
+                                },
+                                {
+                                    "nodeId": "2",
+                                    "ignored": false,
+                                    "role": { "value": "heading" },
+                                    "name": { "value": "Welcome" },
+                                    "properties": [{ "name": "level", "value": { "value": 1 } }],
+                                    "childIds": []
+                                },
+                                {
+                                    "nodeId": "3",
+                                    "ignored": false,
+                                    "role": { "value": "textbox" },
+                                    "name": { "value": "Search" },
+                                    "value": { "value": "" },
+                                    "backendDOMNodeId": 501,
+                                    "childIds": []
+                                },
+                                {
+                                    "nodeId": "4",
+                                    "ignored": false,
+                                    "role": { "value": "button" },
+                                    "name": { "value": "Submit" },
+                                    "backendDOMNodeId": 502,
+                                    "childIds": []
+                                },
+                                {
+                                    "nodeId": "5",
+                                    "ignored": false,
+                                    "role": { "value": "checkbox" },
+                                    "name": { "value": "Dark mode" },
+                                    "backendDOMNodeId": 503,
+                                    "properties": [
+                                        { "name": "checked", "value": { "value": true } }
+                                    ],
+                                    "childIds": []
+                                }
+                            ]
+                        }
+                    })
+                }
+                "DOM.scrollIntoViewIfNeeded" => json!({ "id": id, "result": {} }),
+                "DOM.getBoxModel" => {
+                    let dom_id = params["backendNodeId"].as_i64().unwrap_or(0);
+                    if fail_box_model_for.contains(&dom_id) {
+                        json!({
+                            "id": id,
+                            "error": { "code": -32000, "message": "Could not compute box model" }
+                        })
+                    } else {
+                        json!({
+                            "id": id,
+                            "result": {
+                                "model": {
+                                    "content": [100.0, 200.0, 200.0, 200.0, 200.0, 240.0, 100.0, 240.0]
+                                }
+                            }
+                        })
+                    }
+                }
+                "DOM.resolveNode" => {
+                    let dom_id = params["backendNodeId"].as_i64().unwrap_or(0);
+                    json!({
+                        "id": id,
+                        "result": { "object": { "objectId": format!("obj-{dom_id}") } }
+                    })
+                }
+                "Runtime.callFunctionOn" => {
+                    let decl = params["functionDeclaration"].as_str().unwrap_or("");
+                    if decl.contains("getBoundingClientRect") {
+                        json!({
+                            "id": id,
+                            "result": { "result": { "type": "object", "value": { "x": 310.0, "y": 420.0 } } }
+                        })
+                    } else {
+                        json!({
+                            "id": id,
+                            "result": { "result": { "type": "boolean", "value": true } }
+                        })
+                    }
+                }
+                "Input.dispatchMouseEvent" | "Input.insertText" | "Input.dispatchKeyEvent" => {
+                    json!({ "id": id, "result": {} })
+                }
+                "Runtime.evaluate" => {
+                    let expr = params["expression"].as_str().unwrap_or("");
+                    if expr.contains("document.title") && expr.contains("location.href") {
+                        let guard = server_state.lock().unwrap();
+                        json!({
+                            "id": id,
+                            "result": {
+                                "result": {
+                                    "type": "object",
+                                    "value": {
+                                        "title": guard.current_title,
+                                        "url": guard.current_url,
+                                    }
+                                }
+                            }
+                        })
+                    } else if expr.contains("querySelector")
+                        && expr.contains("getBoundingClientRect")
+                    {
+                        json!({
+                            "id": id,
+                            "result": {
+                                "result": { "type": "object", "value": { "x": 45.0, "y": 55.0 } }
+                            }
+                        })
+                    } else if expr.contains("querySelector") && expr.contains("focus()") {
+                        json!({
+                            "id": id,
+                            "result": { "result": { "type": "boolean", "value": true } }
+                        })
+                    } else if expr.contains("window.scroll") {
+                        json!({
+                            "id": id,
+                            "result": { "result": { "type": "object", "value": { "x": 0, "y": 600 } } }
+                        })
+                    } else if expr == "throw new Error('boom')" {
+                        json!({
+                            "id": id,
+                            "result": {
+                                "exceptionDetails": {
+                                    "text": "Uncaught",
+                                    "exception": { "description": "Error: boom" }
+                                }
+                            }
+                        })
+                    } else if expr == "1 + 2" {
+                        json!({
+                            "id": id,
+                            "result": { "result": { "type": "number", "value": 3 } }
+                        })
+                    } else {
+                        json!({
+                            "id": id,
+                            "result": { "result": { "type": "string", "value": format!("eval:{expr}") } }
+                        })
+                    }
+                }
+                "Page.captureScreenshot" => {
+                    json!({
+                        "id": id,
+                        "result": { "data": png_b64 }
+                    })
+                }
+                other => {
+                    json!({
+                        "id": id,
+                        "error": { "code": -32601, "message": format!("unhandled method {other}") }
+                    })
+                }
+            };
+
+            write_server_ws_frame(&mut stream, true, 0x1, response.to_string().as_bytes());
+        }
+    });
+
+    (
+        format!("ws://127.0.0.1:{port}/devtools/page/mock"),
+        state,
+        handle,
+    )
+}
+
+#[test]
+fn browser_session_end_to_end_against_mock_cdp_server() {
+    let mut fail_box = HashSet::new();
+    fail_box.insert(503);
+    let (ws_url, state, server_handle) = spawn_mock_cdp_server(fail_box);
+
+    let mut session = BrowserSession::connect_cdp(&ws_url).expect("connect mock cdp");
+    session.set_timings(Duration::from_secs(2), Duration::ZERO);
+    assert!(session.is_running());
+
+    let opened = session
+        .execute(BrowserAction::Open {
+            url: "http://localhost:3000/dashboard".to_string(),
+            visible: None,
+        })
+        .expect("open localhost url");
+    assert_eq!(opened.title.as_deref(), Some("Mock Dev App"));
+    assert_eq!(
+        opened.url.as_deref(),
+        Some("http://localhost:3000/dashboard")
+    );
+    assert!(opened.text.contains("[e1] textbox \"Search\""));
+    assert!(opened.text.contains("[e2] button \"Submit\""));
+    assert!(opened.text.contains("[e3] checkbox \"Dark mode\" checked"));
+
+    let snap = session.execute(BrowserAction::Snapshot).expect("snapshot");
+    assert!(snap.text.contains("heading[1] \"Welcome\""));
+    assert!(snap.text.contains("[e2] button \"Submit\""));
+
+    let clicked_ref = session
+        .execute(BrowserAction::Click {
+            target: "[e2]".to_string(),
+        })
+        .expect("click by ref via getBoxModel");
+    assert!(
+        clicked_ref.text.contains("(150.0, 220.0)"),
+        "{}",
+        clicked_ref.text
+    );
+
+    let clicked_fallback = session
+        .click("e3")
+        .expect("click by ref via resolveNode fallback");
+    assert!(
+        clicked_fallback.text.contains("(310.0, 420.0)"),
+        "{}",
+        clicked_fallback.text
+    );
+
+    let clicked_css = session.click("#custom-btn").expect("click by css selector");
+    assert!(
+        clicked_css.text.contains("(45.0, 55.0)"),
+        "{}",
+        clicked_css.text
+    );
+
+    let typed = session
+        .execute(BrowserAction::TypeText {
+            target: "e1".to_string(),
+            text: "rust cdp".to_string(),
+            clear: Some(true),
+            submit: Some(true),
+        })
+        .expect("type_text with clear and submit");
+    assert!(typed.text.contains("Typed 8 chars"));
+    assert!(typed.text.contains("Enter"));
+
+    let typed_css = session
+        .type_text("input[name=q]", "hello", false, false)
+        .expect("type_text via css");
+    assert!(typed_css.text.contains("Typed 5 chars"));
+
+    let pressed = session
+        .execute(BrowserAction::Press {
+            key: "ArrowDown".to_string(),
+        })
+        .expect("press ArrowDown");
+    assert!(pressed.text.contains("ArrowDown"));
+
+    let scrolled = session
+        .execute(BrowserAction::Scroll {
+            direction: Some(ScrollDirection::Down),
+            amount: Some(500),
+        })
+        .expect("scroll down");
+    assert!(scrolled.text.contains("Scrolled Down"));
+
+    let eval_ok = session
+        .execute(BrowserAction::Eval {
+            expression: "1 + 2".to_string(),
+        })
+        .expect("eval 1 + 2");
+    assert_eq!(eval_ok.text, "3");
+
+    let eval_err = session
+        .eval("throw new Error('boom')")
+        .expect_err("expected js exception error");
+    assert!(eval_err.contains("Error: boom"), "err={eval_err}");
+
+    let console_res = session
+        .execute(BrowserAction::Console { clear: Some(false) })
+        .expect("console");
+    let entries = console_res.console.expect("console entries");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].level, "warning");
+    assert_eq!(entries[0].text, "deprecated API 42");
+    assert_eq!(entries[0].line, Some(10));
+    assert_eq!(entries[1].level, "exception");
+    assert!(entries[1].text.contains("TypeError: cannot read x"));
+    assert_eq!(entries[1].line, Some(22));
+
+    let cleared = session.console(true).expect("console clear");
+    assert_eq!(cleared.console.unwrap().len(), 2);
+    let after_clear = session.console(false).expect("console empty after clear");
+    assert!(after_clear.console.unwrap().is_empty());
+
+    let shot = session
+        .execute(BrowserAction::Screenshot {
+            full_page: Some(true),
+        })
+        .expect("screenshot");
+    let img = shot.screenshot.expect("screenshot payload");
+    assert_eq!(img.mime_type, "image/png");
+    assert_eq!(img.bytes, ONE_BY_ONE_PNG);
+    assert_eq!(img.width, Some(2));
+    assert_eq!(img.height, Some(3));
+    assert_eq!(base64_decode(&img.base64_data).unwrap(), ONE_BY_ONE_PNG);
+    assert!(shot.text.contains("full-page PNG screenshot"));
+    assert!(shot.text.contains("2x3"));
+
+    session
+        .execute(BrowserAction::Close)
+        .expect("close session");
+    assert!(!session.is_running());
+
+    server_handle.join().expect("mock cdp server exited");
+
+    let recorded = state.lock().unwrap();
+    let methods: Vec<&str> = recorded.commands.iter().map(|(m, _)| m.as_str()).collect();
+    assert!(methods.contains(&"Page.navigate"));
+    assert!(methods.contains(&"Accessibility.getFullAXTree"));
+    assert!(methods.contains(&"DOM.scrollIntoViewIfNeeded"));
+    assert!(methods.contains(&"DOM.getBoxModel"));
+    assert!(methods.contains(&"DOM.resolveNode"));
+    assert!(methods.contains(&"Input.dispatchMouseEvent"));
+    assert!(methods.contains(&"Input.insertText"));
+    assert!(methods.contains(&"Input.dispatchKeyEvent"));
+    assert!(methods.contains(&"Page.captureScreenshot"));
+
+    let full_page_param = recorded
+        .commands
+        .iter()
+        .find(|(m, _)| m == "Page.captureScreenshot")
+        .and_then(|(_, p)| p["captureBeyondViewport"].as_bool());
+    assert_eq!(full_page_param, Some(true));
+
+    let press_down = recorded.commands.iter().find(|(m, p)| {
+        m == "Input.dispatchKeyEvent"
+            && p["type"].as_str() == Some("keyDown")
+            && p["key"].as_str() == Some("ArrowDown")
+    });
+    assert!(press_down.is_some(), "expected ArrowDown keyDown event");
+}
+
+#[test]
+fn console_buffer_caps_at_100_most_recent_entries() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let (_, key) = read_http_upgrade_request(&mut stream);
+        send_http_upgrade_response(&mut stream, &key);
+
+        while let Some((op, _, payload)) = read_client_ws_frame(&mut stream) {
+            if op == 0x8 {
+                write_server_ws_frame(&mut stream, true, 0x8, &[0x03, 0xE8]);
+                break;
+            }
+            let msg: Value = serde_json::from_slice(&payload).unwrap();
+            let id = msg["id"].as_u64().unwrap();
+            let method = msg["method"].as_str().unwrap();
+            if method == "Runtime.evaluate" {
+                for i in 0..130 {
+                    let evt = json!({
+                        "method": "Runtime.consoleAPICalled",
+                        "params": {
+                            "type": "log",
+                            "args": [{ "type": "string", "value": format!("msg-{i}") }]
+                        }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, evt.to_string().as_bytes());
+                }
+                let resp = json!({ "id": id, "result": { "result": { "type": "string", "value": "ok" } } });
+                write_server_ws_frame(&mut stream, true, 0x1, resp.to_string().as_bytes());
+            } else {
+                let resp = json!({ "id": id, "result": {} });
+                write_server_ws_frame(&mut stream, true, 0x1, resp.to_string().as_bytes());
+            }
+        }
+    });
+
+    let ws_url = format!("ws://127.0.0.1:{port}/cap");
+    let mut session = BrowserSession::connect_cdp(&ws_url).expect("connect");
+    session.eval("emitLogs()").expect("eval");
+    let console = session.console(false).expect("console");
+    let entries = console.console.unwrap();
+    assert_eq!(entries.len(), MAX_CONSOLE_ENTRIES);
+    assert_eq!(entries.first().unwrap().text, "msg-30");
+    assert_eq!(entries.last().unwrap().text, "msg-129");
+    session.close().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn chrome_discovery_supports_env_override_and_macos_linux_defaults() {
+    let custom = Path::new("/opt/custom/chrome");
+    let res = discover_browser_binary_with(
+        Some("/opt/custom/chrome"),
+        "linux",
+        None,
+        &|p| p == custom,
+        &|_| None,
+    )
+    .expect("env absolute path override");
+    assert_eq!(res, custom);
+
+    let err = discover_browser_binary_with(
+        Some("/does/not/exist/chrome"),
+        "macos",
+        None,
+        &|_| false,
+        &|_| None,
+    )
+    .expect_err("missing env override should error");
+    assert!(err.contains(BROWSER_BIN_ENV), "err={err}");
+
+    let env_cmd =
+        discover_browser_binary_with(Some("my-chromium"), "linux", None, &|_| false, &|name| {
+            (name == "my-chromium").then(|| PathBuf::from("/usr/local/bin/my-chromium"))
+        })
+        .expect("env command override in PATH");
+    assert_eq!(env_cmd, PathBuf::from("/usr/local/bin/my-chromium"));
+
+    let mac_chrome = Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+    let mac = discover_browser_binary_with(
+        None,
+        "macos",
+        Some(Path::new("/Users/tester")),
+        &|p| p == mac_chrome,
+        &|_| None,
+    )
+    .expect("macOS system Chrome");
+    assert_eq!(mac, mac_chrome);
+
+    let mac_home_chromium =
+        Path::new("/Users/tester/Applications/Chromium.app/Contents/MacOS/Chromium");
+    let mac_home = discover_browser_binary_with(
+        None,
+        "macos",
+        Some(Path::new("/Users/tester")),
+        &|p| p == mac_home_chromium,
+        &|_| None,
+    )
+    .expect("macOS home Chromium");
+    assert_eq!(mac_home, mac_home_chromium);
+
+    let linux = discover_browser_binary_with(None, "linux", None, &|_| false, &|name| {
+        (name == "chromium-browser").then(|| PathBuf::from("/usr/bin/chromium-browser"))
+    })
+    .expect("Linux PATH chromium-browser");
+    assert_eq!(linux, PathBuf::from("/usr/bin/chromium-browser"));
+
+    let missing =
+        discover_browser_binary_with(None, "linux", None, &|_| false, &|_| None).unwrap_err();
+    assert!(missing.contains(BROWSER_BIN_ENV));
+
+    let headless_args = build_chrome_args(Path::new("/tmp/isolated-profile"), false);
+    assert!(headless_args.contains(&"--remote-debugging-port=0".to_string()));
+    assert!(headless_args.contains(&"--user-data-dir=/tmp/isolated-profile".to_string()));
+    assert!(headless_args.contains(&"--headless=new".to_string()));
+
+    let visible_args = build_chrome_args(Path::new("/tmp/isolated-profile"), true);
+    assert!(!visible_args.iter().any(|a| a.starts_with("--headless")));
+
+    assert_eq!(
+        parse_devtools_listening_line(
+            "DevTools listening on ws://127.0.0.1:54321/devtools/browser/abc-123"
+        ),
+        Some("ws://127.0.0.1:54321/devtools/browser/abc-123".to_string())
+    );
+}
+
+#[test]
+fn ax_snapshot_truncates_cleanly_and_helpers_parse_png() {
+    let mut nodes = vec![json!({
+        "nodeId": "0",
+        "ignored": false,
+        "role": { "value": "RootWebArea" },
+        "name": { "value": "Huge Page" },
+        "childIds": (1..=30).map(|i| i.to_string()).collect::<Vec<_>>()
+    })];
+    for i in 1..=30 {
+        nodes.push(json!({
+            "nodeId": i.to_string(),
+            "ignored": false,
+            "role": { "value": "button" },
+            "name": { "value": format!("Action Button {i}") },
+            "backendDOMNodeId": 1000 + i,
+            "childIds": []
+        }));
+    }
+    let snap = parse_ax_tree_with_limits(&json!({ "nodes": nodes }), 200, 100);
+    assert!(snap.truncated);
+    assert!(snap.text.contains("[snapshot truncated]"));
+    assert_eq!(normalize_ref("[e1]"), Some("e1".to_string()));
+    assert_eq!(parse_png_dimensions(ONE_BY_ONE_PNG), Some((2, 3)));
+    assert_eq!(parse_png_dimensions(b"not-a-png"), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn launched_browser_discovers_page_target_and_cleans_up_temp_profile_on_drop() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock devtools http");
+    let port = listener.local_addr().unwrap().port();
+    let expected_ws = format!("ws://127.0.0.1:{port}/devtools/page/fake-1");
+    let expected_ws_server = expected_ws.clone();
+
+    let http_server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept devtools http");
+        let mut req = [0u8; 1024];
+        let _ = stream.read(&mut req);
+        let body = json!([{
+            "id": "fake-1",
+            "type": "page",
+            "webSocketDebuggerUrl": expected_ws_server,
+        }])
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(resp.as_bytes()).expect("write /json/list");
+    });
+
+    let script_dir = tempfile::tempdir().expect("tempdir for fake browser script");
+    let fake_bin = script_dir.path().join("fake-chrome.sh");
+    let script = format!(
+        "#!/bin/sh\necho \"DevTools listening on ws://127.0.0.1:{port}/devtools/browser/mock\" >&2\nexec sleep 30\n"
+    );
+    std::fs::write(&fake_bin, script).expect("write fake chrome script");
+    std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake chrome script");
+
+    let profile_dir = {
+        let browser = LaunchedBrowser::launch(&LaunchConfig {
+            visible: false,
+            binary: Some(fake_bin),
+            startup_timeout: Duration::from_secs(5),
+        })
+        .expect("launch fake browser");
+        assert_eq!(browser.page_ws_url(), expected_ws);
+        let dir = browser.user_data_dir().to_path_buf();
+        assert!(
+            dir.exists(),
+            "isolated profile dir should exist while running"
+        );
+        dir
+    };
+
+    assert!(
+        !profile_dir.exists(),
+        "isolated profile dir should be deleted on Drop: {}",
+        profile_dir.display()
+    );
+    http_server.join().expect("mock devtools http exited");
+}

@@ -1,6 +1,7 @@
 pub mod approval_file;
 pub mod attachments;
 pub mod auth_checks;
+pub mod browser;
 pub mod clean;
 pub mod cli;
 pub mod combine;
