@@ -809,6 +809,7 @@
       const msgEl = document.getElementById("provider-health-message");
       const cmdEl = document.getElementById("provider-health-remediation");
       const reauthErrEl = document.getElementById("provider-health-reauth-error");
+      const reauthOutEl = document.getElementById("provider-health-reauth-output");
       const reauthBtn = document.getElementById("provider-health-reauth");
       const copyBtn = document.getElementById("provider-health-copy");
       const recheckBtn = document.getElementById("provider-health-recheck");
@@ -830,6 +831,10 @@
         if (reauthErrEl) {
           reauthErrEl.textContent = "";
           reauthErrEl.hidden = true;
+        }
+        if (reauthOutEl) {
+          reauthOutEl.textContent = "";
+          reauthOutEl.hidden = true;
         }
         if (reauthBtn) {
           reauthBtn.hidden = true;
@@ -872,6 +877,18 @@
       if (reauthErrEl) {
         reauthErrEl.textContent = reauthError;
         reauthErrEl.hidden = reauthError.length === 0;
+      }
+      const reauthOutput = typeof providerHealthState.reauth_output === "string"
+        ? providerHealthState.reauth_output.trim()
+        : "";
+      if (reauthOutEl) {
+        if (reauthOutput.length > 0) {
+          reauthOutEl.innerHTML = linkifyPlainText(reauthOutput);
+          reauthOutEl.hidden = false;
+        } else {
+          reauthOutEl.textContent = "";
+          reauthOutEl.hidden = true;
+        }
       }
       const canReauth = Boolean(providerHealthState.can_reauth);
       const waitingForReauth = providerReauthStarting || Boolean(providerHealthState.reauth_in_progress);
