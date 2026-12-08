@@ -1,3 +1,9 @@
+## v0.128.1 (2026-12-08)
+
+### Fix
+
+- **cli**: handle APFS case-only start file id mismatches and prevent case-colliding run ids (#673)
+
 ## v0.128.0 (2026-12-08)
 
 ### Feat
