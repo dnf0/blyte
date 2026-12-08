@@ -21721,6 +21721,28 @@ global.fetch = async (url) => {
     "clicking another surface in rail must navigate in same tab while preserving rail state"
   );
 
+  setInspectorCollapsed(true);
+  navigateToSurface("http://127.0.0.1:4102/#token=gamma");
+  assert.strictEqual(
+    global.window.location.href,
+    "http://127.0.0.1:4102/#token=gamma&rail=1&inspector=1",
+    "navigating must preserve both rail and inspector collapsed states"
+  );
+
+  setWorkspaceRailOpen(false);
+  setInspectorCollapsed(false);
+  navigateToSurface("http://127.0.0.1:4103/#token=delta");
+  assert.strictEqual(
+    global.window.location.href,
+    "http://127.0.0.1:4103/#token=delta&rail=0&inspector=0",
+    "explicitly closing rail/re-expanding inspector must propagate rail=0 and inspector=0"
+  );
+
+  setWorkspaceRailOpen(true);
+  global.window.location.hash = "#token=abc&rail=0&inspector=1";
+  assert.strictEqual(consumeHashParam("rail"), "0");
+  assert.strictEqual(consumeHashParam("inspector"), "1");
+
   let prevented = false;
   handleGlobalKeydown({
     key: "\\",

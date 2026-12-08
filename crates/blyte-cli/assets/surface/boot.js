@@ -214,6 +214,7 @@
       const railParam = consumeHashParam("rail");
       if (railParam === "1" || railParam === "0") {
         workspaceRailOpen = railParam === "1";
+        workspaceRailTouched = true;
         writeWorkspaceRailPref(workspaceRailOpen);
       } else {
         workspaceRailOpen = readWorkspaceRailPref();
@@ -229,6 +230,7 @@
       const inspectorParam = consumeHashParam("inspector");
       if (inspectorParam === "1" || inspectorParam === "0") {
         inspectorCollapsed = inspectorParam === "1";
+        inspectorCollapsedTouched = true;
         writeInspectorCollapsedPref(inspectorCollapsed);
       } else {
         inspectorCollapsed = readInspectorCollapsedPref();
