@@ -5761,12 +5761,6 @@ where
     if !config.allow_read.iter().any(|p| p == &attachments_dir) {
         config.allow_read.push(attachments_dir);
     }
-    blyte_agent::tools::set_peer_tools(Some(Arc::new(crate::tell::SurfacePeerTools {
-        registry_dir: registry_dir.clone(),
-        surface_id: surface_id.clone(),
-        surface_name: surface_name.clone(),
-        repository: repo.clone(),
-    })));
     let mcp = match crate::mcp::McpManager::from_default_paths(Some(&main_checkout)) {
         Ok(m) => Arc::new(m),
         Err(e) => {
@@ -5888,6 +5882,16 @@ where
             return 1;
         }
     };
+    blyte_agent::tools::set_peer_tools(Some(Arc::new(crate::tell::SurfacePeerTools {
+        registry_dir: registry_dir.clone(),
+        state_dir: Some(state_dir.clone()),
+        surface_id: surface_id.clone(),
+        surface_name: surface_name.clone(),
+        repository: repo.clone(),
+        root: Some(main_checkout.clone()),
+        approver: Some(session.approver()),
+        exe: None,
+    })));
     let runtime = match crate::surface_version::SurfaceRuntimeInfo::current() {
         Ok(info) => info,
         Err(e) => {

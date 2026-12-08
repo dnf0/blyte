@@ -1834,6 +1834,265 @@ pub fn pick_launch_action(
     Ok(LaunchAction::StartNew)
 }
 
+const AUTO_START_TIMEOUT: Duration = Duration::from_secs(30);
+const REGISTER_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const REGISTER_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderSurfaceLookup {
+    Found(Box<RegistryEntry>),
+    NotRunning,
+}
+
+/// Expands `~` / `~/`, verifies the directory exists, and resolves its canonical surface root.
+pub fn resolve_tell_folder(raw: &str, base_dir: Option<&Path>) -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME");
+    resolve_tell_folder_with_home(raw, base_dir, home.as_deref())
+}
+
+/// Variant of [`resolve_tell_folder`] with an explicit `HOME` value for testing.
+pub fn resolve_tell_folder_with_home(
+    raw: &str,
+    base_dir: Option<&Path>,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("folder must not be empty".to_string());
+    }
+    let expanded = if trimmed == "~" {
+        let home_dir = home.filter(|v| !v.is_empty()).ok_or_else(|| {
+            format!("cannot expand folder {trimmed}: HOME is not set or is empty")
+        })?;
+        PathBuf::from(home_dir)
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home_dir = home.filter(|v| !v.is_empty()).ok_or_else(|| {
+            format!("cannot expand folder {trimmed}: HOME is not set or is empty")
+        })?;
+        PathBuf::from(home_dir).join(rest.trim_start_matches('/'))
+    } else {
+        let path = PathBuf::from(trimmed);
+        if path.is_absolute() {
+            path
+        } else if let Some(base) = base_dir {
+            base.join(path)
+        } else {
+            std::env::current_dir()
+                .map_err(|e| format!("cannot read current directory: {e}"))?
+                .join(path)
+        }
+    };
+
+    let meta = match std::fs::metadata(&expanded) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err(format!("folder {} does not exist", expanded.display()));
+        }
+        Err(e) => {
+            return Err(format!("cannot inspect folder {}: {e}", expanded.display()));
+        }
+    };
+    if !meta.is_dir() {
+        return Err(format!("folder {} is not a directory", expanded.display()));
+    }
+
+    crate::serve::resolve_folder(&expanded)
+}
+
+fn entry_matches_folder(entry: &RegistryEntry, canonical_folder: &Path) -> Result<bool, String> {
+    if entry.root == canonical_folder {
+        return Ok(true);
+    }
+    let canon = std::fs::canonicalize(&entry.root).map_err(|e| {
+        format!(
+            "cannot canonicalize root {} for running surface {} ({}): {e}",
+            entry.root.display(),
+            entry.name,
+            entry.id
+        )
+    })?;
+    Ok(canon == canonical_folder)
+}
+
+/// Finds a live surface matching `canonical_folder` (and optional `name`), ensuring consistency.
+pub fn find_live_surface_for_tell(
+    registry_dir: &Path,
+    name: Option<&str>,
+    canonical_folder: &Path,
+    self_id: Option<&str>,
+) -> Result<FolderSurfaceLookup, String> {
+    let listing = live_entries_parallel(registry_dir, self_id)?;
+    let entries = listing.entries;
+
+    if let Some(target_name) = name {
+        let name_matches: Vec<RegistryEntry> = entries
+            .iter()
+            .filter(|e| e.name == target_name || e.id == target_name)
+            .cloned()
+            .collect();
+        if !name_matches.is_empty() {
+            let mut both_matches = Vec::new();
+            for entry in &name_matches {
+                if entry_matches_folder(entry, canonical_folder)? {
+                    both_matches.push(entry.clone());
+                }
+            }
+            return match both_matches.len() {
+                1 => {
+                    let entry = both_matches.remove(0);
+                    if self_id == Some(entry.id.as_str()) {
+                        Err("a surface cannot tell itself".to_string())
+                    } else {
+                        Ok(FolderSurfaceLookup::Found(Box::new(entry)))
+                    }
+                }
+                n if n > 1 => {
+                    let ids: Vec<&str> = both_matches.iter().map(|e| e.id.as_str()).collect();
+                    Err(format!(
+                        "more than one running surface is named {target_name} in {}; use an id: {}",
+                        canonical_folder.display(),
+                        ids.join(", ")
+                    ))
+                }
+                _ => {
+                    if name_matches.len() == 1 {
+                        Err(format!(
+                            "running surface {} is in {}, not {}",
+                            name_matches[0].name,
+                            name_matches[0].root.display(),
+                            canonical_folder.display()
+                        ))
+                    } else {
+                        Err(format!(
+                            "running surfaces named {target_name} are not in {}",
+                            canonical_folder.display()
+                        ))
+                    }
+                }
+            };
+        }
+    }
+
+    let mut folder_matches = Vec::new();
+    for entry in entries {
+        if entry_matches_folder(&entry, canonical_folder)? {
+            folder_matches.push(entry);
+        }
+    }
+    if folder_matches.is_empty() {
+        return Ok(FolderSurfaceLookup::NotRunning);
+    }
+
+    let mut peer_matches: Vec<RegistryEntry> = folder_matches
+        .into_iter()
+        .filter(|e| self_id != Some(e.id.as_str()))
+        .collect();
+    match peer_matches.len() {
+        0 => Err("a surface cannot tell itself".to_string()),
+        1 => Ok(FolderSurfaceLookup::Found(Box::new(peer_matches.remove(0)))),
+        _ => {
+            let names: Vec<String> = peer_matches
+                .iter()
+                .map(|e| format!("{} ({})", e.name, e.id))
+                .collect();
+            Err(format!(
+                "multiple surfaces are running for {}; specify one by name or id: {}",
+                canonical_folder.display(),
+                names.join(", ")
+            ))
+        }
+    }
+}
+
+fn build_auto_start_args(
+    canonical_folder: &Path,
+    state_dir: &Path,
+    preferred_name: Option<&str>,
+) -> Result<Vec<std::ffi::OsString>, String> {
+    use std::ffi::OsString;
+
+    let mut args = vec![OsString::from("--foreground"), OsString::from("--no-open")];
+    let stopped = stopped_surfaces_for_root(canonical_folder, state_dir)?.surfaces;
+    match (preferred_name, stopped.as_slice()) {
+        (Some(name), list) => {
+            if let Some(matched) = list.iter().find(|s| s.name == name || s.id == name) {
+                args.push(OsString::from("--resume"));
+                args.push(OsString::from(&matched.id));
+            } else {
+                crate::surface_dir::validate_surface_name(name)?;
+                args.push(OsString::from("--name"));
+                args.push(OsString::from(name));
+            }
+        }
+        (None, [latest, ..]) => {
+            args.push(OsString::from("--resume"));
+            args.push(OsString::from(&latest.id));
+        }
+        (None, []) => {}
+    }
+    Ok(args)
+}
+
+fn wait_for_registered_surface(
+    registry_dir: &Path,
+    surface_id: &str,
+    timeout: Duration,
+) -> Result<RegistryEntry, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let err = match crate::surface_registry::find_by_name(registry_dir, surface_id) {
+            Ok(entry) => return Ok(entry),
+            Err(e) => e,
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "started surface {surface_id} did not register within {}s: {err}",
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(REGISTER_POLL_INTERVAL.min(remaining));
+    }
+}
+
+/// Starts a detached `--no-open` surface in `canonical_folder` (resuming the latest stopped
+/// surface if present) and waits for it to register in `registry_dir`.
+pub fn start_detached_surface_for_folder(
+    registry_dir: &Path,
+    state_dir: &Path,
+    canonical_folder: &Path,
+    preferred_name: Option<&str>,
+) -> Result<RegistryEntry, String> {
+    let exe =
+        std::env::current_exe().map_err(|e| format!("failed to locate blyte executable: {e}"))?;
+    start_detached_surface_for_folder_with_exe(
+        registry_dir,
+        state_dir,
+        canonical_folder,
+        preferred_name,
+        &exe,
+    )
+}
+
+/// Variant of [`start_detached_surface_for_folder`] with an explicit executable path for tests.
+pub fn start_detached_surface_for_folder_with_exe(
+    registry_dir: &Path,
+    state_dir: &Path,
+    canonical_folder: &Path,
+    preferred_name: Option<&str>,
+    exe: &Path,
+) -> Result<RegistryEntry, String> {
+    let args = build_auto_start_args(canonical_folder, state_dir, preferred_name)?;
+    let launched = crate::surface_start::launch_detached_surface_with_exe(
+        canonical_folder,
+        state_dir,
+        exe,
+        &args,
+        AUTO_START_TIMEOUT,
+    )?;
+    wait_for_registered_surface(registry_dir, &launched.id, REGISTER_WAIT_TIMEOUT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2493,6 +2752,87 @@ mod tests {
         assert!(
             out_str.contains("reloaded surface healthy-surface"),
             "expected healthy surface reload output, got: {out_str}"
+        );
+    }
+
+    #[test]
+    fn entry_matches_folder_fails_loudly_when_entry_root_cannot_be_canonicalized() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target_folder = tmp.path().join("target");
+        std::fs::create_dir_all(&target_folder).expect("create target");
+        let canonical_target = std::fs::canonicalize(&target_folder).expect("canonicalize target");
+
+        let mut entry = test_entry(
+            tmp.path(),
+            "s00000000000000f1",
+            "missing-root-surface",
+            std::process::id(),
+            unused_port(),
+        );
+        let missing_root = tmp.path().join("does-not-exist-root");
+        entry.root = missing_root.clone();
+
+        let err = super::entry_matches_folder(&entry, &canonical_target)
+            .expect_err("missing entry root must fail canonicalization");
+        assert!(
+            err.contains("cannot canonicalize root"),
+            "expected canonicalize error, got: {err}"
+        );
+        assert!(
+            err.contains(&missing_root.display().to_string()),
+            "error should name missing root path: {err}"
+        );
+        assert!(
+            err.contains("missing-root-surface") && err.contains("s00000000000000f1"),
+            "error should name surface name and id: {err}"
+        );
+    }
+
+    #[test]
+    fn find_live_surface_for_tell_fails_loudly_when_registered_root_is_missing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let reg_dir = tmp.path().join("registry");
+        let target_folder = tmp.path().join("target");
+        std::fs::create_dir_all(&reg_dir).expect("mkdir reg");
+        std::fs::create_dir_all(&target_folder).expect("mkdir target");
+        let canonical_target = std::fs::canonicalize(&target_folder).expect("canonicalize target");
+
+        let peer = SilentPeer::start();
+        let mut entry = test_entry(
+            tmp.path(),
+            "s00000000000000f2",
+            "vanished-root",
+            std::process::id(),
+            peer.port,
+        );
+        let missing_root = tmp.path().join("removed-workspace");
+        entry.root = missing_root.clone();
+        write_entry(&reg_dir, &entry).expect("write entry");
+
+        let err_by_folder = super::find_live_surface_for_tell(
+            &reg_dir,
+            None,
+            &canonical_target,
+            Some("s00000000000000f2"),
+        )
+        .expect_err("lookup by folder must fail when registered root cannot be canonicalized");
+        assert!(
+            err_by_folder.contains(&missing_root.display().to_string())
+                && err_by_folder.contains("vanished-root"),
+            "expected missing root error, got: {err_by_folder}"
+        );
+
+        let err_by_name_and_folder = super::find_live_surface_for_tell(
+            &reg_dir,
+            Some("vanished-root"),
+            &canonical_target,
+            Some("s00000000000000f2"),
+        )
+        .expect_err("lookup by name+folder must fail when registered root cannot be canonicalized");
+        assert!(
+            err_by_name_and_folder.contains(&missing_root.display().to_string())
+                && err_by_name_and_folder.contains("vanished-root"),
+            "expected missing root error, got: {err_by_name_and_folder}"
         );
     }
 }

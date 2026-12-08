@@ -79,13 +79,8 @@ pub enum Command {
     Rebuild(RebuildArgs),
     /// Stop one or more running surfaces
     Stop(StopArgs),
-    /// Send a message to a running surface
-    Tell {
-        name: String,
-        message: String,
-        #[arg(long, default_value = "terminal", value_name = "LABEL", value_parser = parse_from_label)]
-        from: String,
-    },
+    /// Send a message to a running surface (or start a detached surface in --folder)
+    Tell(TellArgs),
     /// Fail when the working tree adds comments since a base commit
     #[command(hide = true)]
     Comments(CommentsArgs),
@@ -195,6 +190,45 @@ pub struct RebuildArgs {
     /// Gracefully reload stale running surfaces after installing
     #[arg(long)]
     pub reload: bool,
+}
+
+#[derive(clap::Args, Debug, PartialEq, Clone)]
+#[command(
+    override_usage = "blyte tell [OPTIONS] <NAME> <MESSAGE>\n       blyte tell [OPTIONS] --folder <PATH> [NAME] <MESSAGE>"
+)]
+pub struct TellArgs {
+    /// Target surface name (or the message when --folder is set without a name)
+    #[arg(value_name = "NAME")]
+    pub first: String,
+
+    /// Message to send when NAME is provided
+    #[arg(value_name = "MESSAGE")]
+    pub second: Option<String>,
+
+    /// Target folder path (delivers to a running surface there, or starts a detached --no-open surface)
+    #[arg(long, value_name = "PATH")]
+    pub folder: Option<PathBuf>,
+
+    /// Sender label shown in the target surface
+    #[arg(long, default_value = "terminal", value_name = "LABEL", value_parser = parse_from_label)]
+    pub from: String,
+}
+
+impl TellArgs {
+    /// Resolves positional arguments into `(target_name, folder, message)`.
+    pub fn resolve(&self) -> Result<(Option<&str>, Option<&std::path::Path>, &str), String> {
+        match (&self.second, &self.folder) {
+            (Some(message), folder) => Ok((
+                Some(self.first.as_str()),
+                folder.as_deref(),
+                message.as_str(),
+            )),
+            (None, Some(folder)) => Ok((None, Some(folder.as_path()), self.first.as_str())),
+            (None, None) => Err(
+                "blyte tell requires <NAME> <MESSAGE>, or --folder <PATH> <MESSAGE>".to_string(),
+            ),
+        }
+    }
 }
 
 #[derive(clap::Args, Debug, PartialEq, Clone)]

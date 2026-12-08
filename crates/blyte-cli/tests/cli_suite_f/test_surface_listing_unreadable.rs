@@ -135,9 +135,13 @@ fn peer_listing_names_unreadable_records() {
 
     let tools = SurfacePeerTools {
         registry_dir: reg.path().to_path_buf(),
+        state_dir: None,
         surface_id: entry.id.clone(),
         surface_name: entry.name.clone(),
         repository: "repo-a".to_string(),
+        root: None,
+        approver: None,
+        exe: None,
     };
 
     let output = tools.surfaces().unwrap();
@@ -163,9 +167,13 @@ fn peer_listing_is_unchanged_when_all_records_read() {
 
     let tools = SurfacePeerTools {
         registry_dir: reg.path().to_path_buf(),
+        state_dir: None,
         surface_id: entry.id.clone(),
         surface_name: entry.name.clone(),
         repository: "repo-a".to_string(),
+        root: None,
+        approver: None,
+        exe: None,
     };
 
     let output = tools.surfaces().unwrap();
