@@ -1,3 +1,9 @@
+## v0.135.0 (2026-12-08)
+
+### Feat
+
+- **surface**: declutter top bar, add workspace rail, jump-to-latest pill, notice action chips, and collapsible shell outputs (#691)
+
 ## v0.134.0 (2026-12-08)
 
 ### Feat
