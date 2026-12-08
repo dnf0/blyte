@@ -23,7 +23,7 @@ pub const DEFAULT_SCROLL_AMOUNT: i32 = 600;
 /// DOM element ID for the non-interactive `blyte is working here` viewport overlay host.
 pub const WORKING_OVERLAY_HOST_ID: &str = "__blyte_working_overlay__";
 /// Self-contained Shadow-DOM script injecting the rust-orange `blyte is working here` viewport overlay.
-pub const WORKING_OVERLAY_SCRIPT: &str = r#"(() => {
+pub const WORKING_OVERLAY_SCRIPT: &str = r##"(() => {
   try {
     const HOST_ID = "__blyte_working_overlay__";
     const mount = () => {
@@ -87,7 +87,7 @@ pub const WORKING_OVERLAY_SCRIPT: &str = r#"(() => {
       document.addEventListener("DOMContentLoaded", mount, { once: true });
     }
   } catch (_) {}
-})()"#;
+})()"##;
 
 const HIDE_WORKING_OVERLAY_SCRIPT: &str = "(() => { const el = document.getElementById('__blyte_working_overlay__'); if (el) { el.style.display = 'none'; } return true; })()";
 const SHOW_WORKING_OVERLAY_SCRIPT: &str = "(() => { const el = document.getElementById('__blyte_working_overlay__'); if (el) { el.style.display = ''; } return true; })()";
@@ -510,7 +510,10 @@ impl BrowserSession {
         let visible = self.visible;
         let cdp = self.cdp_mut()?;
         if visible {
-            update_overlay_status(cdp, &format!("blyte · scrolling {direction:?}").to_ascii_lowercase());
+            update_overlay_status(
+                cdp,
+                &format!("blyte · scrolling {direction:?}").to_ascii_lowercase(),
+            );
         }
         let eval_res = cdp.send(
             "Runtime.evaluate",
