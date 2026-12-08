@@ -1,3 +1,9 @@
+## v0.129.0 (2026-12-08)
+
+### Feat
+
+- **surface**: preserve unread reply notifications and away badge across reloads (#675)
+
 ## v0.128.1 (2026-12-08)
 
 ### Fix
