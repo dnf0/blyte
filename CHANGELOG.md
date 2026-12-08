@@ -1,3 +1,9 @@
+## v0.136.0 (2026-12-08)
+
+### Feat
+
+- **surface**: add Cancel button on queued cards, live YOLO prompt awareness, and inline ! shell output (#694)
+
 ## v0.135.0 (2026-12-08)
 
 ### Feat
