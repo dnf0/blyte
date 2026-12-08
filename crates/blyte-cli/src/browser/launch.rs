@@ -62,6 +62,7 @@ pub struct LaunchConfig {
     pub visible: bool,
     pub binary: Option<PathBuf>,
     pub startup_timeout: Duration,
+    pub ephemeral: bool,
 }
 
 impl Default for LaunchConfig {
@@ -70,6 +71,7 @@ impl Default for LaunchConfig {
             visible: false,
             binary: None,
             startup_timeout: DEFAULT_LAUNCH_TIMEOUT,
+            ephemeral: false,
         }
     }
 }
@@ -224,7 +226,11 @@ impl LaunchedBrowser {
             Some(path) => path.clone(),
             None => discover_browser_binary()?,
         };
-        let (user_data_dir, ephemeral_profile, profile_lock) = acquire_browser_profile_dir()?;
+        let (user_data_dir, ephemeral_profile, profile_lock) = if config.ephemeral {
+            (create_isolated_profile_dir()?, true, None)
+        } else {
+            acquire_browser_profile_dir()?
+        };
 
         let mut cmd = Command::new(&binary);
         cmd.args(build_chrome_args(&user_data_dir, config.visible))
