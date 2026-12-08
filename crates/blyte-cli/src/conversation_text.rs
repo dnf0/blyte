@@ -17,6 +17,9 @@ pub const SANDBOX_ON_PARAGRAPH: &str = "The shell is sandboxed: shell and write 
 pub const SANDBOX_ON_NO_REPO_PARAGRAPH: &str = "This folder is not a git repository. The shell is sandboxed: shell and write tools can write only in temporary directories, with no network or credential reads. Files here are read-only without the user's approval, and writes are refused while an in-place run is editing. `blyte` allows `dispatch`, `wait`, `status`, and `review` (runs edit in place one at a time; research runs also work; the user can reverse edits with `blyte undo <id>`). Hand off work with `blyte` using `dispatch` and the `task` argument (do not write task files). Leaving the sandbox takes `unsandboxed` with a reason and user approval. Only if the user asks to make this folder a repository (never in their home folder unasked), run `git init` and `git commit --allow-empty -m \"chore: first commit\"` as unsandboxed commands they approve, then add only files they name (never `git add -A` or `git add .`).";
 pub const SANDBOX_OFF_PARAGRAPH: &str = "The shell is not sandboxed.";
 pub const SANDBOX_OFF_NO_REPO_PARAGRAPH: &str = "This folder is not a git repository. The shell is not sandboxed. Writes here are refused while an in-place run is editing. `blyte` allows `dispatch`, `wait`, `status`, and `review` (runs edit in place one at a time; research runs also work; the user can reverse edits with `blyte undo <id>`). Hand off work with `blyte` using `dispatch` and the `task` argument. Only if the user asks to make this folder a repository (never in their home folder unasked), run `git init` and `git commit --allow-empty -m \"chore: first commit\"`, then add only files they name (never `git add -A` or `git add .`).";
+pub const YOLO_MODE_PARAGRAPH: &str = "YOLO mode is ON: unsandboxed shell commands (`unsandboxed: true`), outside-sandbox writes, MCP tools, `publish`, and `land` are auto-approved. Run host commands directly via `bash(unsandboxed: true)` instead of asking the user to run `! ...` snippets. (Sealed gates, landing checks, and peer-turn restrictions still apply.)";
+const SANDBOX_ON_YOLO_PARAGRAPH: &str = "The shell is sandboxed: shell and write tools can write only in `.wt/tasks`, temporary directories, and the worktree of an open `blyte edit-start` (do not run `git commit` there; `edit-finish` commits). No network or credential reads.";
+const SANDBOX_ON_NO_REPO_YOLO_PARAGRAPH: &str = "This folder is not a git repository. The shell is sandboxed: shell and write tools can write only in temporary directories, with no network or credential reads. Writes are refused while an in-place run is editing. `blyte` allows `dispatch`, `wait`, `status`, and `review` (runs edit in place one at a time; research runs also work; the user can reverse edits with `blyte undo <id>`). Hand off work with `blyte` using `dispatch` and the `task` argument (do not write task files). Only if the user asks to make this folder a repository (never in their home folder unasked), run `git init` and `git commit --allow-empty -m \"chore: first commit\"` as unsandboxed commands, then add only files they name (never `git add -A` or `git add .`).";
 
 /// File modification time and byte length used to detect rules changes via `metadata()`.
 pub type FileStamp = (SystemTime, u64);
@@ -133,7 +136,7 @@ fn build_reference_and_process(
     root: &Path,
     sandbox_on: bool,
     include_default_process: bool,
-) -> (String, Option<Part>) {
+) -> (String, String, Option<Part>) {
     let in_repo = blyte_agent::sandbox::is_git_repository(root);
     let (base_reference, default_process) = if dispatch_tool {
         (REFERENCE_DISPATCH_TOOL, None)
@@ -156,19 +159,32 @@ fn build_reference_and_process(
         (false, true) => SANDBOX_OFF_PARAGRAPH,
         (false, false) => SANDBOX_OFF_NO_REPO_PARAGRAPH,
     };
+    let sandbox_yolo_paragraph = match (sandbox_on, in_repo) {
+        (true, true) => SANDBOX_ON_YOLO_PARAGRAPH,
+        (true, false) => SANDBOX_ON_NO_REPO_YOLO_PARAGRAPH,
+        (false, true) => SANDBOX_OFF_PARAGRAPH,
+        (false, false) => SANDBOX_OFF_NO_REPO_PARAGRAPH,
+    };
     let reference = format!("{}\n\n{sandbox_paragraph}", base_reference.trim());
+    let reference_yolo = format!(
+        "{}\n\n{sandbox_yolo_paragraph}\n\n{YOLO_MODE_PARAGRAPH}",
+        base_reference.trim()
+    );
     let process = default_process.map(|text| Part {
         source: DEFAULT_PROCESS_SOURCE.to_string(),
         text: text.trim().to_string(),
     });
-    (reference, process)
+    (reference, reference_yolo, process)
 }
 
 /// Cached conversation instructions that live-reload user (`~/.config/blyte/AGENTS.md`)
-/// and repository (`AGENTS.md`) rules when their file metadata changes between turns.
+/// and repository (`AGENTS.md`) rules when their file metadata changes between turns,
+/// and track live YOLO mode toggles.
 #[derive(Debug, Clone)]
 pub struct ConversationInstructionsCache {
     reference: String,
+    reference_yolo: String,
+    yolo: bool,
     answers: Answers,
     process: Option<Part>,
     sandbox_on: bool,
@@ -214,7 +230,7 @@ impl ConversationInstructionsCache {
         include_default_process: bool,
         user_path: Option<PathBuf>,
     ) -> Result<Self, String> {
-        let (reference, process) =
+        let (reference, reference_yolo, process) =
             build_reference_and_process(dispatch_tool, root, sandbox_on, include_default_process);
         let user = user_path.map(CachedRulesFile::load).transpose()?;
         let repo = CachedRulesFile::load(root.join(RULE_FILE))?;
@@ -231,6 +247,8 @@ impl ConversationInstructionsCache {
         };
         let mut cache = Self {
             reference,
+            reference_yolo,
+            yolo: false,
             answers,
             process,
             sandbox_on,
@@ -248,6 +266,11 @@ impl ConversationInstructionsCache {
     /// Returns the currently cached instructions string.
     pub fn instructions(&self) -> &str {
         &self.instructions
+    }
+
+    /// Returns whether YOLO mode guidance is currently active in the cached instructions.
+    pub fn yolo(&self) -> bool {
+        self.yolo
     }
 
     /// Returns the cached `(stamp, rendered)` state for user rules, if a user rules path is configured.
@@ -274,6 +297,12 @@ impl ConversationInstructionsCache {
     /// Returns `Ok(true)` if the cached instructions string was rebuilt, or `Ok(false)`
     /// if the exact cached string was reused unchanged.
     pub fn refresh(&mut self) -> Result<bool, String> {
+        self.refresh_with_yolo(self.yolo)
+    }
+
+    /// Stats the user and repository `AGENTS.md` files and applies the live `yolo` state,
+    /// rebuilding the cached instructions only when either rules metadata or `yolo` changed.
+    pub fn refresh_with_yolo(&mut self, yolo: bool) -> Result<bool, String> {
         let next_user = self
             .user
             .as_ref()
@@ -294,7 +323,8 @@ impl ConversationInstructionsCache {
             None
         };
 
-        if next_user.is_none() && next_repo.is_none() && next_fallback.is_none() {
+        let yolo_changed = self.yolo != yolo;
+        if !yolo_changed && next_user.is_none() && next_repo.is_none() && next_fallback.is_none() {
             return Ok(false);
         }
 
@@ -307,9 +337,10 @@ impl ConversationInstructionsCache {
         if let (Some(fallback), Some(entry)) = (self.repo_fallback.as_mut(), next_fallback) {
             fallback.apply(entry);
         }
+        self.yolo = yolo;
 
         let sources = self.sources();
-        let next_instructions = assemble(&self.reference, self.answers, &sources);
+        let next_instructions = assemble(self.active_reference(), self.answers, &sources);
         if next_instructions == self.instructions {
             return Ok(false);
         }
@@ -318,6 +349,14 @@ impl ConversationInstructionsCache {
         self.instructions = next_instructions;
         self.start_lines = [user_line, repo_line, sandbox_line];
         Ok(true)
+    }
+
+    fn active_reference(&self) -> &str {
+        if self.yolo {
+            &self.reference_yolo
+        } else {
+            &self.reference
+        }
     }
 
     fn sources(&self) -> Sources {
@@ -335,7 +374,7 @@ impl ConversationInstructionsCache {
 
     fn rebuild_rendered(&mut self) {
         let sources = self.sources();
-        self.instructions = assemble(&self.reference, self.answers, &sources);
+        self.instructions = assemble(self.active_reference(), self.answers, &sources);
         let [user_line, repo_line] = start_lines(&sources);
         let sandbox_line = sandbox_start_line(self.sandbox_on, self.allowed_in_advance);
         self.start_lines = [user_line, repo_line, sandbox_line];
@@ -364,13 +403,35 @@ pub fn build_with_sandbox(
     sandbox_on: bool,
     allowed_in_advance: usize,
 ) -> Result<Built, String> {
-    let cache = ConversationInstructionsCache::new_with_sandbox(
+    build_with_sandbox_and_yolo(
+        dispatch_tool,
+        answers,
+        root,
+        sandbox_on,
+        allowed_in_advance,
+        false,
+    )
+}
+
+/// Builds conversation instructions and start lines with explicit control over live YOLO mode.
+pub fn build_with_sandbox_and_yolo(
+    dispatch_tool: bool,
+    answers: Answers,
+    root: &Path,
+    sandbox_on: bool,
+    allowed_in_advance: usize,
+    yolo: bool,
+) -> Result<Built, String> {
+    let mut cache = ConversationInstructionsCache::new_with_sandbox(
         dispatch_tool,
         answers,
         root,
         sandbox_on,
         allowed_in_advance,
     )?;
+    if yolo {
+        cache.refresh_with_yolo(true)?;
+    }
     Ok(cache.into_built())
 }
 
@@ -581,5 +642,69 @@ mod tests {
         )
         .expect_err("directory at AGENTS.md must surface read error");
         assert!(err.contains("failed to read"), "{err}");
+    }
+
+    #[test]
+    fn yolo_mode_updates_reference_and_restores_byte_identical_normal_prompt() {
+        let repo = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo.path())
+            .status()
+            .unwrap()
+            .success());
+        let user_dir = tempfile::tempdir().unwrap();
+        let user_path = user_dir.path().join("AGENTS.md");
+
+        let mut cache = ConversationInstructionsCache::new_with_options_and_user_path(
+            false,
+            Answers::Person,
+            repo.path(),
+            true,
+            0,
+            true,
+            Some(user_path),
+        )
+        .unwrap();
+
+        let normal = cache.instructions().to_string();
+        assert!(!cache.yolo());
+        assert!(normal.contains(SANDBOX_ON_PARAGRAPH));
+        assert!(normal.contains("needs the user's approval"));
+        assert!(!normal.contains(YOLO_MODE_PARAGRAPH));
+
+        assert!(!cache.refresh_with_yolo(false).unwrap());
+        assert_eq!(cache.instructions(), normal);
+
+        assert!(cache.refresh_with_yolo(true).unwrap());
+        assert!(cache.yolo());
+        let with_yolo = cache.instructions().to_string();
+        assert!(with_yolo.contains(YOLO_MODE_PARAGRAPH));
+        assert!(!with_yolo.contains("needs the user's approval"));
+        let ptr_yolo = cache.instructions().as_ptr();
+        assert!(!cache.refresh_with_yolo(true).unwrap());
+        assert_eq!(cache.instructions().as_ptr(), ptr_yolo);
+
+        assert!(cache.refresh_with_yolo(false).unwrap());
+        assert!(!cache.yolo());
+        assert_eq!(cache.instructions(), normal);
+
+        let no_repo = tempfile::tempdir().unwrap();
+        let built_off_no_repo =
+            build_with_sandbox_and_yolo(false, Answers::Person, no_repo.path(), true, 0, false)
+                .unwrap();
+        let built_legacy =
+            build_with_sandbox(false, Answers::Person, no_repo.path(), true, 0).unwrap();
+        assert_eq!(built_off_no_repo.instructions, built_legacy.instructions);
+
+        let built_yolo_no_repo =
+            build_with_sandbox_and_yolo(false, Answers::Person, no_repo.path(), true, 0, true)
+                .unwrap();
+        assert!(built_yolo_no_repo
+            .instructions
+            .contains(YOLO_MODE_PARAGRAPH));
+        assert!(!built_yolo_no_repo
+            .instructions
+            .contains("without the user's approval"));
     }
 }

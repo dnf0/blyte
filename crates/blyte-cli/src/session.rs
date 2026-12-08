@@ -1278,8 +1278,16 @@ pub trait PromptRunner: Send + 'static {
 
     fn set_cancel_flag(&mut self, _cancel: Arc<std::sync::atomic::AtomicBool>) {}
 
+    /// Attaches the session's live YOLO mode flag so runners can reflect toggles on the next turn.
+    fn set_yolo_flag(&mut self, _yolo: Arc<std::sync::atomic::AtomicBool>) {}
+
     fn record_shell_command(&mut self, _record: &ShellCommandRecord<'_>) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Applies any runner-specific redaction to shell follow-up text before sending it to the model.
+    fn redact_shell_followup_text(&self, _root: &Path, text: String) -> String {
+        text
     }
 
     fn context_stats(&self) -> ContextStats {
@@ -1299,6 +1307,7 @@ pub struct AgentRunner {
     web_enabled: Arc<std::sync::atomic::AtomicBool>,
     browser_enabled: Arc<std::sync::atomic::AtomicBool>,
     browser_session: Arc<Mutex<crate::browser::BrowserSession>>,
+    yolo: Arc<std::sync::atomic::AtomicBool>,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     run_cache: Arc<blyte_agent::run::RunSessionCache>,
     instructions_cache: crate::conversation_text::ConversationInstructionsCache,
@@ -1344,6 +1353,7 @@ impl AgentRunner {
             web_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             browser_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             browser_session: Arc::new(Mutex::new(crate::browser::BrowserSession::new())),
+            yolo: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel: None,
             run_cache: Arc::new(blyte_agent::run::RunSessionCache::new()),
             instructions_cache,
@@ -1379,6 +1389,11 @@ impl AgentRunner {
         self.browser_session = browser_session;
     }
 
+    /// Connects a shared live YOLO flag checked before each turn when refreshing instructions.
+    pub fn set_yolo_flag(&mut self, yolo: Arc<std::sync::atomic::AtomicBool>) {
+        self.yolo = yolo;
+    }
+
     pub fn new(
         config: &crate::repl::ReplConfig,
         approver: Arc<dyn blyte_agent::approval::Approver>,
@@ -1399,10 +1414,11 @@ impl AgentRunner {
         self.repl.state.brief.instructions.as_deref()
     }
 
-    /// Stats user and repository `AGENTS.md` files and reloads the cached conversation
-    /// instructions only when their metadata changed.
+    /// Stats user and repository `AGENTS.md` files and applies the live YOLO flag,
+    /// reloading the cached conversation instructions only when metadata or YOLO state changed.
     pub fn refresh_instructions(&mut self) -> Result<bool, String> {
-        let changed = self.instructions_cache.refresh()?;
+        let yolo = self.yolo.load(std::sync::atomic::Ordering::Relaxed);
+        let changed = self.instructions_cache.refresh_with_yolo(yolo)?;
         if changed {
             self.repl.state.brief.instructions =
                 Some(self.instructions_cache.instructions().to_string());
@@ -1418,6 +1434,10 @@ impl PromptRunner for AgentRunner {
 
     fn set_cancel_flag(&mut self, cancel: Arc<std::sync::atomic::AtomicBool>) {
         self.cancel = Some(cancel);
+    }
+
+    fn set_yolo_flag(&mut self, yolo: Arc<std::sync::atomic::AtomicBool>) {
+        self.yolo = yolo;
     }
 
     fn run(
@@ -1628,6 +1648,13 @@ impl PromptRunner for AgentRunner {
         Ok(())
     }
 
+    fn redact_shell_followup_text(&self, root: &Path, text: String) -> String {
+        match self.mcp.as_deref() {
+            Some(mcp) => mcp.redact_text(&text, root),
+            None => text,
+        }
+    }
+
     fn context_stats(&self) -> ContextStats {
         let fold_budget = blyte_agent::context::resolve_fold_budget(
             self.repl.fold_budget,
@@ -1724,21 +1751,51 @@ fn redact_shell_strings(
     Ok((redacted_command, redacted_output))
 }
 
-fn shell_followup_prompt(command: &str, exit_code: i32, timed_out: bool) -> String {
+fn shell_followup_prompt(
+    command: &str,
+    exit_code: i32,
+    output: &str,
+    truncated: bool,
+    timed_out: bool,
+) -> String {
     let status = if timed_out {
         format!("exit code {exit_code}, timed out")
     } else {
         format!("exit code {exit_code}")
     };
-    if exit_code == 0 && !timed_out {
-        format!(
-            "[User shell command completed: `! {command}` ({status})]\nThe redacted output is in the conversation above. Briefly summarize what happened or address any relevant details."
-        )
+    let (bounded_output, context_truncated) =
+        truncate_head_tail_utf8(output, SHELL_CONTEXT_MAX_OUTPUT_BYTES);
+    let mut prompt = if exit_code == 0 && !timed_out {
+        format!("[User shell command completed: `! {command}` ({status})]")
     } else {
-        format!(
-            "[User shell command failed: `! {command}` ({status})]\nThe redacted output is in the conversation above. Inspect the failure, explain what went wrong, and continue fixing or advising on next steps."
-        )
+        format!("[User shell command failed: `! {command}` ({status})]")
+    };
+    if bounded_output.is_empty() {
+        prompt.push_str("\noutput: (none)");
+    } else {
+        prompt.push_str("\noutput:\n");
+        prompt.push_str(&bounded_output);
+        if !bounded_output.ends_with('\n') {
+            prompt.push('\n');
+        }
     }
+    if truncated || context_truncated {
+        if bounded_output.is_empty() {
+            prompt.push('\n');
+        }
+        prompt.push_str("[output truncated]\n");
+    }
+    if !prompt.ends_with('\n') {
+        prompt.push('\n');
+    }
+    if exit_code == 0 && !timed_out {
+        prompt.push_str("\nBriefly summarize what happened or address any relevant details.");
+    } else {
+        prompt.push_str(
+            "\nInspect the failure, explain what went wrong, and continue fixing or advising on next steps.",
+        );
+    }
+    prompt
 }
 
 pub use blyte_provider::default_context_window_for_model;
@@ -3156,7 +3213,8 @@ impl Session {
         let approver = Arc::new(SurfaceApprover {
             shared: Arc::clone(&shared),
         });
-        let runner = build_runner(approver);
+        let mut runner = build_runner(approver);
+        runner.set_yolo_flag(Arc::clone(&shared.yolo));
         shared.lock_state().context_stats = runner.context_stats();
         let worker_shared = Arc::clone(&shared);
         std::thread::spawn(move || worker_loop(runner, worker_shared));
@@ -3228,7 +3286,8 @@ impl Session {
         let approver = Arc::new(SurfaceApprover {
             shared: Arc::clone(&shared),
         });
-        let runner = build_runner(approver)?;
+        let mut runner = build_runner(approver)?;
+        runner.set_yolo_flag(Arc::clone(&shared.yolo));
         shared.lock_state().context_stats = runner.context_stats();
         let worker_shared = Arc::clone(&shared);
         std::thread::spawn(move || worker_loop(runner, worker_shared));
@@ -3239,11 +3298,12 @@ impl Session {
 
     #[doc(hidden)]
     pub fn start_paused(
-        runner: Box<dyn PromptRunner>,
+        mut runner: Box<dyn PromptRunner>,
         model: String,
     ) -> (Session, std::sync::mpsc::Sender<()>) {
         let (base_model, effort) = parse_model_and_effort(&model);
         let shared = Arc::new(Shared::new(base_model, effort));
+        runner.set_yolo_flag(Arc::clone(&shared.yolo));
         shared.lock_state().context_stats = runner.context_stats();
         let (tx, rx) = std::sync::mpsc::channel();
         let worker_shared = Arc::clone(&shared);
@@ -3280,6 +3340,11 @@ impl Session {
             .shared
             .yolo
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Returns a handle to the session's live YOLO mode flag.
+    pub fn yolo_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.guard.shared.yolo)
     }
 
     pub fn approver(&self) -> Arc<SurfaceApprover> {
@@ -4549,18 +4614,45 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                                 continue;
                             }
                         };
-                        let record = ShellCommandRecord {
-                            root: &req.root,
-                            command: &req.command,
-                            exit_code: out.exit_code,
-                            output: &out.output,
-                            truncated: out.truncated,
-                            timed_out: out.timed_out,
-                            model: &effective_model,
-                            mcp: req.mcp.as_deref(),
+                        let will_wake = req.wake_model && !out.cancelled;
+                        let followup_prompt = if will_wake {
+                            match catch_unwind(AssertUnwindSafe(|| {
+                                let followup_cmd = runner.redact_shell_followup_text(
+                                    &req.root,
+                                    redacted_command.clone(),
+                                );
+                                let followup_out = runner
+                                    .redact_shell_followup_text(&req.root, redacted_output.clone());
+                                shell_followup_prompt(
+                                    &followup_cmd,
+                                    out.exit_code,
+                                    &followup_out,
+                                    out.truncated,
+                                    out.timed_out,
+                                )
+                            })) {
+                                Ok(prompt) => Ok(Some(prompt)),
+                                Err(payload) => Err(panic_message(payload)),
+                            }
+                        } else {
+                            let record = ShellCommandRecord {
+                                root: &req.root,
+                                command: &req.command,
+                                exit_code: out.exit_code,
+                                output: &out.output,
+                                truncated: out.truncated,
+                                timed_out: out.timed_out,
+                                model: &effective_model,
+                                mcp: req.mcp.as_deref(),
+                            };
+                            match catch_unwind(AssertUnwindSafe(|| {
+                                runner.record_shell_command(&record)
+                            })) {
+                                Ok(Ok(())) => Ok(None),
+                                Ok(Err(err)) => Err(err),
+                                Err(payload) => Err(panic_message(payload)),
+                            }
                         };
-                        let record_outcome =
-                            catch_unwind(AssertUnwindSafe(|| runner.record_shell_command(&record)));
                         let stats = runner.context_stats();
                         let seq = {
                             let mut state = shared.lock_state();
@@ -4573,33 +4665,19 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                                 truncated: out.truncated,
                                 timed_out: out.timed_out,
                             });
-                            let record_ok = match record_outcome {
-                                Ok(Ok(())) => true,
-                                Ok(Err(err)) => {
+                            let followup = match followup_prompt {
+                                Ok(followup) => followup,
+                                Err(err) => {
                                     state.push_entry(EntryBody::Error {
                                         message: format!(
                                             "blyte: could not add shell output to conversation context: {err}"
                                         ),
                                     });
-                                    false
-                                }
-                                Err(payload) => {
-                                    let msg = panic_message(payload);
-                                    state.push_entry(EntryBody::Error {
-                                        message: format!(
-                                            "blyte: could not add shell output to conversation context: {msg}"
-                                        ),
-                                    });
-                                    false
+                                    None
                                 }
                             };
                             state.context_stats = stats;
-                            if req.wake_model && !out.cancelled && record_ok {
-                                let followup = shell_followup_prompt(
-                                    &redacted_command,
-                                    out.exit_code,
-                                    out.timed_out,
-                                );
+                            if let Some(followup) = followup {
                                 let request_id = state.next_request_id();
                                 state.queue.push_front(QueuedMessage {
                                     seq: None,

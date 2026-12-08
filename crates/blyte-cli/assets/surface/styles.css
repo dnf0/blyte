@@ -2279,6 +2279,73 @@
       color: var(--amber);
     }
 
+    .msg-cancelled-badge {
+      display: inline-block;
+      margin-left: 6px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 1px 5px;
+      border-radius: 3px;
+      background: var(--lane);
+      border: 1px solid var(--color-line-dark);
+      color: var(--color-muted);
+    }
+
+    .queued-cancel-btn {
+      display: inline-flex;
+      align-items: center;
+      margin-left: 6px;
+      padding: 1px 6px;
+      border-radius: 3px;
+      border: 1px solid var(--color-line-dark);
+      background: var(--color-card);
+      color: var(--color-text);
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      line-height: 1.4;
+      cursor: pointer;
+      vertical-align: middle;
+      transition: border-color 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+    }
+
+    .queued-cancel-btn:hover:not(:disabled) {
+      border-color: var(--fail);
+      background: var(--fail-soft);
+      color: var(--fail);
+    }
+
+    .queued-cancel-btn:disabled {
+      opacity: 0.6;
+      cursor: default;
+    }
+
+    .shell-meta .queued-cancel-btn {
+      margin-left: 0;
+      padding: 2px 7px;
+      font-size: 11px;
+      border-radius: 4px;
+    }
+
+    .queued-cancel-error {
+      display: inline-block;
+      margin-left: 6px;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--status-red);
+    }
+
+    .queued-cancel-error[hidden] {
+      display: none;
+    }
+
+    .entry-queued-cancelled {
+      opacity: 0.62;
+    }
+
     .turn-body.report-body {
       font-size: 13px;
       line-height: 1.5;
@@ -2929,6 +2996,11 @@
       color: var(--amber);
     }
 
+    .shell-exit-cancelled {
+      background: var(--lane);
+      color: var(--color-muted);
+    }
+
     .shell-exit-quiet {
       background: var(--lane);
       color: var(--color-muted);
@@ -2937,6 +3009,11 @@
     .entry-shell.shell-queued {
       border-left-color: var(--amber);
       opacity: 0.9;
+    }
+
+    .entry-shell.shell-cancelled {
+      border-left-color: var(--color-line-dark);
+      opacity: 0.62;
     }
 
     .shell-duration {
