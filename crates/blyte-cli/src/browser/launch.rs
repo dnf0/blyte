@@ -192,23 +192,39 @@ pub fn build_chrome_args(user_data_dir: &Path, visible: bool) -> Vec<String> {
     args
 }
 
-/// A managed Chrome/Chromium child process with an isolated temporary user profile.
+/// A managed Chrome/Chromium child process with an isolated user profile.
 pub struct LaunchedBrowser {
     child: Option<Child>,
     pgid: Option<u32>,
     user_data_dir: PathBuf,
+    ephemeral_profile: bool,
+    profile_lock: Option<ProfileLock>,
     page_ws_url: String,
     closed: bool,
 }
 
+struct ProfileLock {
+    #[cfg(unix)]
+    file: fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+
+        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 impl LaunchedBrowser {
-    /// Launches Chrome/Chromium lazily in an isolated temp profile and resolves the page CDP WebSocket URL.
+    /// Launches Chrome/Chromium lazily in an isolated profile and resolves the page CDP WebSocket URL.
     pub fn launch(config: &LaunchConfig) -> Result<Self, String> {
         let binary = match &config.binary {
             Some(path) => path.clone(),
             None => discover_browser_binary()?,
         };
-        let user_data_dir = create_isolated_profile_dir()?;
+        let (user_data_dir, ephemeral_profile, profile_lock) = acquire_browser_profile_dir()?;
 
         let mut cmd = Command::new(&binary);
         cmd.args(build_chrome_args(&user_data_dir, config.visible))
@@ -225,7 +241,9 @@ impl LaunchedBrowser {
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(e) => {
-                let _ = fs::remove_dir_all(&user_data_dir);
+                if ephemeral_profile {
+                    let _ = fs::remove_dir_all(&user_data_dir);
+                }
                 return Err(format!(
                     "failed to launch browser `{}`: {e}",
                     binary.display()
@@ -277,7 +295,9 @@ impl LaunchedBrowser {
             Ok(url) => url,
             Err(err) => {
                 terminate_process_group(&mut child, pgid);
-                let _ = fs::remove_dir_all(&user_data_dir);
+                if ephemeral_profile {
+                    let _ = fs::remove_dir_all(&user_data_dir);
+                }
                 return Err(err);
             }
         };
@@ -286,6 +306,8 @@ impl LaunchedBrowser {
             child: Some(child),
             pgid,
             user_data_dir,
+            ephemeral_profile,
+            profile_lock,
             page_ws_url,
             closed: false,
         })
@@ -296,12 +318,12 @@ impl LaunchedBrowser {
         &self.page_ws_url
     }
 
-    /// Returns the path to the isolated temporary `--user-data-dir`.
+    /// Returns the path to the isolated `--user-data-dir`.
     pub fn user_data_dir(&self) -> &Path {
         &self.user_data_dir
     }
 
-    /// Terminates the Chrome process group and deletes its temporary profile directory.
+    /// Terminates the Chrome process group and deletes its profile directory if ephemeral.
     pub fn close(&mut self) {
         if self.closed {
             return;
@@ -310,7 +332,10 @@ impl LaunchedBrowser {
         if let Some(mut child) = self.child.take() {
             terminate_process_group(&mut child, self.pgid);
         }
-        let _ = fs::remove_dir_all(&self.user_data_dir);
+        if self.ephemeral_profile {
+            let _ = fs::remove_dir_all(&self.user_data_dir);
+        }
+        self.profile_lock.take();
     }
 }
 
@@ -336,6 +361,91 @@ fn system_time_nanos(now: SystemTime) -> Result<u128, String> {
     now.duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .map_err(|e| format!("system clock is before UNIX_EPOCH: {e}"))
+}
+
+fn persistent_profile_dir() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("blyte").join("browser-profile"));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("blyte")
+                .join("browser-profile")
+        })
+}
+
+fn acquire_browser_profile_dir() -> Result<(PathBuf, bool, Option<ProfileLock>), String> {
+    if let Some(dir) = persistent_profile_dir() {
+        return acquire_profile_dir_at(&dir);
+    }
+    let temp = create_isolated_profile_dir()?;
+    Ok((temp, true, None))
+}
+
+fn acquire_profile_dir_at(dir: &Path) -> Result<(PathBuf, bool, Option<ProfileLock>), String> {
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create browser state directory {}: {e}",
+                parent.display()
+            )
+        })?;
+    }
+    fs::create_dir_all(dir).map_err(|e| {
+        format!(
+            "failed to create persistent browser profile dir {}: {e}",
+            dir.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+
+        let lock_path = dir.with_extension("lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| {
+                format!(
+                    "failed to open browser profile lock {}: {e}",
+                    lock_path.display()
+                )
+            })?;
+        let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if ret == 0 {
+            let _ = fs::remove_file(dir.join("DevToolsActivePort"));
+            return Ok((dir.to_path_buf(), false, Some(ProfileLock { file })));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.raw_os_error() == Some(libc::EAGAIN)
+        {
+            let temp = create_isolated_profile_dir()?;
+            return Ok((temp, true, None));
+        }
+        return Err(format!(
+            "failed to lock browser profile {}: {err}",
+            lock_path.display()
+        ));
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = fs::remove_file(dir.join("DevToolsActivePort"));
+        Ok((dir.to_path_buf(), false, None))
+    }
 }
 
 fn create_isolated_profile_dir() -> Result<PathBuf, String> {
@@ -687,6 +797,39 @@ mod tests {
         let before_epoch = UNIX_EPOCH - Duration::from_secs(1);
         let err = system_time_nanos(before_epoch).expect_err("clock before UNIX_EPOCH must fail");
         assert!(err.contains("UNIX_EPOCH"), "err={err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persistent_profile_clears_stale_port_and_falls_back_when_locked() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let profile = tmp.path().join("browser-profile");
+        fs::create_dir_all(&profile).expect("mkdir");
+        fs::write(
+            profile.join("DevToolsActivePort"),
+            "9999\n/devtools/browser/old\n",
+        )
+        .expect("write stale port");
+
+        let (dir1, eph1, lock1) = acquire_profile_dir_at(&profile).expect("first acquire");
+        assert_eq!(dir1, profile);
+        assert!(!eph1);
+        assert!(lock1.is_some());
+        assert!(!profile.join("DevToolsActivePort").exists());
+
+        let (dir2, eph2, lock2) =
+            acquire_profile_dir_at(&profile).expect("second acquire falls back");
+        assert_ne!(dir2, profile);
+        assert!(eph2);
+        assert!(lock2.is_none());
+        let _ = fs::remove_dir_all(&dir2);
+
+        drop(lock1);
+        let (dir3, eph3, lock3) =
+            acquire_profile_dir_at(&profile).expect("re-acquire after release");
+        assert_eq!(dir3, profile);
+        assert!(!eph3);
+        assert!(lock3.is_some());
     }
 
     #[test]
