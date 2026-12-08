@@ -435,10 +435,10 @@ fn acquire_profile_dir_at(dir: &Path) -> Result<(PathBuf, bool, Option<ProfileLo
             let temp = create_isolated_profile_dir()?;
             return Ok((temp, true, None));
         }
-        return Err(format!(
+        Err(format!(
             "failed to lock browser profile {}: {err}",
             lock_path.display()
-        ));
+        ))
     }
 
     #[cfg(not(unix))]
