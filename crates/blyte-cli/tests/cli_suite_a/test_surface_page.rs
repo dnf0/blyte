@@ -21717,8 +21717,8 @@ global.fetch = async (url) => {
   });
   assert.strictEqual(
     global.window.location.href,
-    "http://127.0.0.1:4101/#token=beta",
-    "clicking another surface in rail must navigate in same tab"
+    "http://127.0.0.1:4101/#token=beta&rail=1",
+    "clicking another surface in rail must navigate in same tab while preserving rail state"
   );
 
   let prevented = false;

@@ -40,9 +40,11 @@
     const WORKSPACE_RAIL_STORAGE_KEY = "blyte.workspaceRailOpen";
     let workspaceRailOpen = false;
     let workspaceRailMemoryPref = false;
+    let workspaceRailTouched = false;
     const INSPECTOR_COLLAPSED_STORAGE_KEY = "blyte.inspectorCollapsed";
     let inspectorCollapsed = false;
     let inspectorCollapsedMemoryPref = false;
+    let inspectorCollapsedTouched = false;
     const CHAT_JUMP_LATEST_THRESHOLD_PX = 120;
     let chatJumpLatestVisible = false;
     let chatJumpLatestUnread = false;
@@ -2030,21 +2032,43 @@
       if (list) list.hidden = true;
     }
 
+    function buildSurfaceNavigationUrl(url) {
+      if (!workspaceRailOpen && !workspaceRailTouched && !inspectorCollapsed && !inspectorCollapsedTouched) {
+        return url;
+      }
+      try {
+        const parsed = new URL(url, window.location.href);
+        const hashParams = new URLSearchParams(parsed.hash.replace(/^#/, ""));
+        if (workspaceRailOpen || workspaceRailTouched) {
+          hashParams.set("rail", workspaceRailOpen ? "1" : "0");
+        }
+        if (inspectorCollapsed || inspectorCollapsedTouched) {
+          hashParams.set("inspector", inspectorCollapsed ? "1" : "0");
+        }
+        const nextHash = hashParams.toString();
+        parsed.hash = nextHash ? "#" + nextHash : "";
+        return parsed.toString();
+      } catch (_) {
+        return url;
+      }
+    }
+
     function navigateToSurface(url) {
       closeSurfaceSwitcher();
       if (typeof dismissAttentionToast === "function") {
         dismissAttentionToast();
       }
       if (typeof window === "undefined" || !window.location) return;
+      const targetUrl = buildSurfaceNavigationUrl(url);
       let sameOrigin = false;
       try {
         const currentOrigin = window.location.origin;
-        const nextOrigin = new URL(url, window.location.href).origin;
+        const nextOrigin = new URL(targetUrl, window.location.href).origin;
         sameOrigin = Boolean(currentOrigin) && nextOrigin === currentOrigin;
       } catch (_) {
         sameOrigin = false;
       }
-      window.location.href = url;
+      window.location.href = targetUrl;
       if (sameOrigin && typeof window.location.reload === "function") {
         window.location.reload();
       }
@@ -4067,6 +4091,7 @@
 
     function setWorkspaceRailOpen(open, options) {
       workspaceRailOpen = Boolean(open);
+      workspaceRailTouched = true;
       if (!options || options.persist !== false) {
         writeWorkspaceRailPref(workspaceRailOpen);
       }
@@ -4144,6 +4169,7 @@
 
     function setInspectorCollapsed(collapsed, options) {
       inspectorCollapsed = Boolean(collapsed);
+      inspectorCollapsedTouched = true;
       if (!options || options.persist !== false) {
         writeInspectorCollapsedPref(inspectorCollapsed);
       }
