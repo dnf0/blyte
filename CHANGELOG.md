@@ -1,3 +1,9 @@
+## v0.136.1 (2026-12-08)
+
+### Fix
+
+- **surface**: preserve workspace rail and inspector state across cross-port surface switches (#698)
+
 ## v0.136.0 (2026-12-08)
 
 ### Feat
