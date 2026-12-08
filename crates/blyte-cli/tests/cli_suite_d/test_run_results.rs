@@ -865,3 +865,86 @@ fn verified_run_with_unparseable_checks_returns_error_naming_file() {
     assert!(prompts.lock().unwrap().is_empty());
     assert!(!root.join(".wt/BADCHK.reported.json").exists());
 }
+
+#[test]
+fn case_only_start_file_id_mismatch_reports_with_canonical_id() {
+    let (repo, base) = init_wt_dir();
+    let root = repo.path();
+    let now = now_secs();
+
+    let mismatched_start = json!({
+        "id": "R-COUNTRY",
+        "request": "req-case",
+        "base": "main",
+        "base_sha": base,
+        "started_at": now,
+        "research": false,
+        "surface": "s00000000000000aa",
+    });
+    std::fs::write(
+        root.join(".wt/R-country.start.json"),
+        serde_json::to_string_pretty(&mismatched_start).unwrap() + "\n",
+    )
+    .unwrap();
+    write_summary(
+        root,
+        "R-COUNTRY",
+        &json!({
+            "id": "R-COUNTRY",
+            "outcome": "verified",
+            "turns": 3,
+            "cost_usd": 0.05,
+            "seconds": 60,
+            "final_message": "Done.",
+            "gate_failures": []
+        }),
+    );
+    std::fs::write(
+        root.join(".wt/R-COUNTRY.checks.json"),
+        r#"{"flags":[],"fallbacks":[]}"#,
+    )
+    .unwrap();
+
+    let (surface, _prompts) = make_surface(root.to_path_buf());
+    report_finished_runs(&surface).unwrap();
+
+    assert!(root.join(".wt/R-COUNTRY.reported.json").exists());
+    let entries = surface.session.entries_after(0, Duration::from_millis(50));
+    assert!(
+        entries.iter().any(|e| matches!(
+            &e.body,
+            EntryBody::Decision { run, action, .. }
+                if run == "R-COUNTRY" && action == "finished"
+        )),
+        "expected finished decision recorded for canonical id R-COUNTRY: {entries:?}"
+    );
+}
+
+#[test]
+fn genuine_non_case_start_file_id_mismatch_still_errors_in_run_results() {
+    let (repo, base) = init_wt_dir();
+    let root = repo.path();
+    let now = now_secs();
+
+    let mismatched_start = json!({
+        "id": "R-bar",
+        "request": "req-mismatch",
+        "base": "main",
+        "base_sha": base,
+        "started_at": now,
+        "research": false,
+        "surface": "s00000000000000aa",
+    });
+    std::fs::write(
+        root.join(".wt/R-foo.start.json"),
+        serde_json::to_string_pretty(&mismatched_start).unwrap() + "\n",
+    )
+    .unwrap();
+
+    let (surface, _prompts) = make_surface(root.to_path_buf());
+    let err = report_finished_runs(&surface).unwrap_err();
+    assert!(
+        err.contains("R-foo") && err.contains("R-bar"),
+        "expected mismatch error naming both ids: {err}"
+    );
+}

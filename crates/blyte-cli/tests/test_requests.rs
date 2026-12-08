@@ -4186,3 +4186,164 @@ fn already_published_request_still_queues_conflict_notification() {
         recorded[0]
     );
 }
+
+#[test]
+fn case_only_start_file_id_mismatch_loads_combines_and_publishes_with_canonical_id() {
+    let (repo, base) = init_repo_with_gate("true");
+    let root = repo.path();
+    std::fs::write(
+        root.join("blyte.toml"),
+        "[dispatch]\ngate = \"true\"\n\n[surface]\npublish = \"auto\"\n",
+    )
+    .unwrap();
+    git(
+        root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/blyte-test.git",
+        ],
+    );
+    git(root, &["update-ref", "refs/remotes/origin/main", &base]);
+    let now = now_secs();
+
+    create_run_branch(
+        root,
+        "R-COUNTRY",
+        &base,
+        "country.txt",
+        "country\n",
+        "feat: country support",
+    );
+    let mismatched_start = json!({
+        "id": "R-COUNTRY",
+        "request": "req-case",
+        "base": "main",
+        "base_sha": base,
+        "started_at": now,
+        "research": false,
+        "surface": "s00000000000000aa",
+    });
+    std::fs::write(
+        root.join(".wt/R-country.start.json"),
+        serde_json::to_string_pretty(&mismatched_start).unwrap() + "\n",
+    )
+    .unwrap();
+    write_summary(root, "R-COUNTRY", "verified", Some("wip/R-COUNTRY"));
+    write_checks(root, "R-COUNTRY", &[]);
+
+    let publisher = FakePublisher::ok("https://github.com/example/blyte-test/pull/701");
+    let (surface, _prompts) = make_surface(root.to_path_buf(), publisher.clone());
+    let surface = Arc::new(surface);
+
+    let reqs = list_requests(&surface).unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].request, "req-case");
+    assert_eq!(reqs[0].runs, vec!["R-COUNTRY".to_string()]);
+    assert_eq!(
+        request_readiness(root, "req-case").unwrap(),
+        Readiness::Ready
+    );
+
+    let tool = blyte_cli::requests::SurfacePublishTool::new(Arc::clone(&surface));
+    let url = blyte_agent::tools::PublishTool::publish(
+        &tool,
+        "req-case",
+        "feat: country support",
+        "Body",
+    )
+    .unwrap();
+    assert_eq!(url, "https://github.com/example/blyte-test/pull/701");
+    let rec = blyte_cli::requests::load_combine_record(root, "req-case")
+        .unwrap()
+        .expect("combine record");
+    assert_eq!(rec.runs.len(), 1);
+    assert_eq!(rec.runs[0].id, "R-COUNTRY");
+}
+
+#[test]
+fn unrelated_broken_start_file_does_not_abort_combine_or_publish_for_target_request() {
+    let (repo, base) = init_repo_with_gate("true");
+    let root = repo.path();
+    std::fs::write(
+        root.join("blyte.toml"),
+        "[dispatch]\ngate = \"true\"\n\n[surface]\npublish = \"auto\"\n",
+    )
+    .unwrap();
+    git(
+        root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/blyte-test.git",
+        ],
+    );
+    git(root, &["update-ref", "refs/remotes/origin/main", &base]);
+    let now = now_secs();
+
+    create_run_branch(
+        root,
+        "R-target",
+        &base,
+        "target.txt",
+        "target\n",
+        "feat: target change",
+    );
+    write_start_file(root, "R-target", Some("target-req"), &base, now, false);
+    write_summary(root, "R-target", "verified", Some("wip/R-target"));
+    write_checks(root, "R-target", &[]);
+
+    let broken_other = json!({
+        "id": "R-bar",
+        "request": "other-req",
+        "base": "main",
+        "base_sha": base,
+        "started_at": now - 10,
+        "research": false,
+        "surface": "s00000000000000aa",
+    });
+    std::fs::write(
+        root.join(".wt/R-foo.start.json"),
+        serde_json::to_string_pretty(&broken_other).unwrap() + "\n",
+    )
+    .unwrap();
+
+    let publisher = FakePublisher::ok("https://github.com/example/blyte-test/pull/702");
+    let (surface, _prompts) = make_surface(root.to_path_buf(), publisher);
+    let surface = Arc::new(surface);
+
+    let other_err = request_readiness(root, "other-req").unwrap_err();
+    assert!(
+        other_err.contains("R-foo") && other_err.contains("R-bar"),
+        "expected genuine mismatch error for other-req: {other_err}"
+    );
+    let list_err = list_requests(&surface).unwrap_err();
+    assert!(
+        list_err.contains("R-foo") && list_err.contains("R-bar"),
+        "expected genuine mismatch error in list_requests: {list_err}"
+    );
+
+    assert_eq!(
+        request_readiness(root, "target-req").unwrap(),
+        Readiness::Ready
+    );
+    let tool = blyte_cli::requests::SurfacePublishTool::new(Arc::clone(&surface));
+    let url = blyte_agent::tools::PublishTool::publish(
+        &tool,
+        "target-req",
+        "feat: target change",
+        "Body",
+    )
+    .unwrap();
+    assert_eq!(url, "https://github.com/example/blyte-test/pull/702");
+
+    let target_broken_err =
+        blyte_agent::tools::PublishTool::publish(&tool, "other-req", "feat: other", "Body")
+            .unwrap_err();
+    assert!(
+        target_broken_err.contains("R-foo") && target_broken_err.contains("R-bar"),
+        "expected genuine mismatch error when publishing other-req: {target_broken_err}"
+    );
+}

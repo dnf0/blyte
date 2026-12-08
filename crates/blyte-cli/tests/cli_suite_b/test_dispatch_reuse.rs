@@ -628,3 +628,50 @@ fn dispatch_fails_on_unparsable_start_file() {
         "stderr must name the start file, got: {stderr}"
     );
 }
+
+#[test]
+fn dispatch_fails_fast_on_case_colliding_run_id() {
+    let r = init_repo();
+    let root = r.path();
+    let wt_dir = root.join(".wt");
+    std::fs::create_dir_all(&wt_dir).unwrap();
+
+    let existing_start = r#"{"id":"R-country","pid":999999,"started_at":1700000000}"#;
+    std::fs::write(wt_dir.join("R-country.start.json"), existing_start).unwrap();
+
+    let out = run_dispatch(root, "R-COUNTRY", "case collision task");
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("run id 'R-COUNTRY' collides with existing run 'R-country'"),
+        "expected case-collision error, got: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt_dir.join("R-country.start.json")).unwrap(),
+        existing_start
+    );
+    assert!(!wt_dir.join("R-COUNTRY").exists());
+
+    std::fs::write(wt_dir.join("R-summary.json"), r#"{"outcome":"verified"}"#).unwrap();
+    let out_summary = run_dispatch(root, "R-SUMMARY", "summary collision task");
+    assert_eq!(out_summary.status.code(), Some(2));
+    let stderr_summary = String::from_utf8_lossy(&out_summary.stderr);
+    assert!(
+        stderr_summary.contains("run id 'R-SUMMARY' collides with existing run 'R-summary'"),
+        "expected summary case-collision error, got: {stderr_summary}"
+    );
+
+    assert!(Command::new("git")
+        .args(["branch", "wip/R-branch"])
+        .current_dir(root)
+        .status()
+        .unwrap()
+        .success());
+    let out_branch = run_dispatch(root, "R-BRANCH", "branch collision task");
+    assert_eq!(out_branch.status.code(), Some(2));
+    let stderr_branch = String::from_utf8_lossy(&out_branch.stderr);
+    assert!(
+        stderr_branch.contains("run id 'R-BRANCH' collides with existing run 'R-branch'"),
+        "expected branch case-collision error, got: {stderr_branch}"
+    );
+}

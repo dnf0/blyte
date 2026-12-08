@@ -2176,6 +2176,93 @@ fn append_source_state(path: &Path, block: &str) {
     }
 }
 
+fn run_id_from_wt_entry(name: &str, is_dir: bool) -> Option<&str> {
+    if is_dir {
+        if matches!(name, "archive" | "combined" | "sccache") {
+            return None;
+        }
+        return Some(name);
+    }
+    for suffix in [".start.json", ".edit.json", ".json"] {
+        if let Some(stem) = name.strip_suffix(suffix) {
+            if !stem.is_empty() {
+                return Some(stem);
+            }
+        }
+    }
+    None
+}
+
+fn find_dir_run_id_case_collision(dir: &Path, id: &str) -> Result<Option<String>, String> {
+    let read_dir = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("failed to read {}: {e}", dir.display())),
+    };
+    let mut matches: Vec<String> = Vec::new();
+    for entry in read_dir {
+        let entry = entry.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+        if let Some(existing) = run_id_from_wt_entry(&name, is_dir) {
+            if existing.eq_ignore_ascii_case(id) && existing != id {
+                matches.push(existing.to_string());
+            }
+        }
+    }
+    matches.sort();
+    Ok(matches.into_iter().next())
+}
+
+fn find_branch_run_id_case_collision(root: &Path, id: &str) -> Result<Option<String>, String> {
+    let out = Command::new("git")
+        .args([
+            "for-each-ref",
+            "--format=%(refname:strip=2)",
+            "refs/heads/wip",
+        ])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("failed to run git for-each-ref: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("git for-each-ref failed: {stderr}"));
+    }
+    let mut matches: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("wip/"))
+        .filter(|existing| existing.eq_ignore_ascii_case(id) && *existing != id)
+        .map(ToString::to_string)
+        .collect();
+    matches.sort();
+    Ok(matches.into_iter().next())
+}
+
+fn case_collision_error(id: &str, existing: &str) -> String {
+    format!(
+        "run id '{id}' collides with existing run '{existing}' on case-insensitive filesystems; pick a new id or run blyte clean"
+    )
+}
+
+/// Checks whether `id` collides case-insensitively with an existing run record in `dir`.
+pub fn check_dir_run_id_case_collision(dir: &Path, id: &str) -> Result<(), String> {
+    if let Some(existing) = find_dir_run_id_case_collision(dir, id)? {
+        return Err(case_collision_error(id, &existing));
+    }
+    Ok(())
+}
+
+/// Checks whether `id` collides case-insensitively with an existing run in `.wt/` or `refs/heads/wip/`.
+pub fn check_run_id_case_collision(root: &Path, id: &str) -> Result<(), String> {
+    check_dir_run_id_case_collision(&root.join(".wt"), id)?;
+    if let Some(existing) = find_branch_run_id_case_collision(root, id)? {
+        return Err(case_collision_error(id, &existing));
+    }
+    Ok(())
+}
+
 pub fn validate_run_id(id: &str) -> Result<(), String> {
     if id.is_empty() {
         return Err("invalid run id: must not be empty".to_string());
@@ -2417,6 +2504,11 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
         );
         return 2;
     };
+
+    if let Err(e) = check_run_id_case_collision(&root, &args.id) {
+        eprintln!("error: {e}");
+        return 2;
+    }
 
     let model = args.model.as_ref().or(dispatch_cfg.model.as_ref());
     if let Err(e) = check_pre_dispatch_auth(model.map(String::as_str)) {
