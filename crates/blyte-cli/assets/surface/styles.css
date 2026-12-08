@@ -381,7 +381,7 @@
 
     select.ctrl-select {
       field-sizing: content;
-      padding: 4px 6px;
+      padding: 4px 8px;
       border-radius: 5px;
       border: 1px solid transparent;
       background: transparent;
