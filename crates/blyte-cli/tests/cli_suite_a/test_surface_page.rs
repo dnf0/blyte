@@ -23336,3 +23336,374 @@ fn calm_workstation_borderless_assistant_prose_and_ghost_top_bar_controls() {
         );
     }
 }
+
+#[test]
+fn initial_tail_load_renders_load_earlier_button_prepends_preserves_scroll_and_hides() {
+    let harness = r##"
+const assert = require("node:assert");
+
+function makeNode(tag, html) {
+  const attrs = new Map();
+  const classes = new Set();
+  const listeners = new Map();
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    id: "",
+    type: "",
+    className: "",
+    textContent: "",
+    hidden: false,
+    disabled: false,
+    dataset: {},
+    parentNode: null,
+    children: [],
+    style: {},
+    _innerHTML: html || "",
+    get innerHTML() {
+      return this._innerHTML;
+    },
+    set innerHTML(v) {
+      this._innerHTML = String(v);
+      const seqMatch = this._innerHTML.match(/data-seq="([^"]+)"/);
+      if (seqMatch) attrs.set("data-seq", seqMatch[1]);
+      const cancelledMatch = this._innerHTML.match(/data-queued-cancelled="([^"]+)"/);
+      if (cancelledMatch) attrs.set("data-queued-cancelled", cancelledMatch[1]);
+      const clsMatch = this._innerHTML.match(/class="([^"]+)"/);
+      if (clsMatch) {
+        this.className = clsMatch[1];
+        for (const c of clsMatch[1].split(/\s+/).filter(Boolean)) classes.add(c);
+      }
+      if (this.tagName === "TEMPLATE") {
+        const child = makeNode("div", this._innerHTML);
+        const childSeq = this._innerHTML.match(/data-seq="([^"]+)"/);
+        if (childSeq) child.setAttribute("data-seq", childSeq[1]);
+        const childCancelled = this._innerHTML.match(/data-queued-cancelled="([^"]+)"/);
+        if (childCancelled) child.setAttribute("data-queued-cancelled", childCancelled[1]);
+        const childCls = this._innerHTML.match(/class="([^"]+)"/);
+        if (childCls) child.className = childCls[1];
+        this.content = { firstElementChild: child };
+      }
+    },
+    get firstElementChild() {
+      return this.children.length > 0 ? this.children[0] : null;
+    },
+    classList: {
+      add(c) { classes.add(c); node.className = Array.from(classes).join(" "); },
+      remove(c) { classes.delete(c); node.className = Array.from(classes).join(" "); },
+      contains(c) { return classes.has(c); },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (classes.has(c)) classes.delete(c); else classes.add(c);
+        } else if (force) classes.add(c); else classes.delete(c);
+        node.className = Array.from(classes).join(" ");
+      },
+    },
+    setAttribute(k, v) {
+      attrs.set(k, String(v));
+      if (k === "id") this.id = String(v);
+    },
+    getAttribute(k) {
+      if (k === "id" && this.id) return this.id;
+      return attrs.has(k) ? attrs.get(k) : null;
+    },
+    hasAttribute(k) {
+      if (k === "id" && this.id) return true;
+      return attrs.has(k);
+    },
+    removeAttribute(k) { attrs.delete(k); },
+    addEventListener(ev, fn) {
+      if (!listeners.has(ev)) listeners.set(ev, []);
+      listeners.get(ev).push(fn);
+    },
+    dispatch(ev, evt) {
+      for (const fn of listeners.get(ev) || []) fn(evt || { target: this });
+    },
+    click() {
+      this.dispatch("click", { target: this, stopPropagation() {} });
+    },
+    closest(sel) {
+      if (sel === "#load-earlier-btn" && this.id === "load-earlier-btn") return this;
+      return null;
+    },
+    appendChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx !== -1) this.children.splice(idx, 1);
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    },
+    insertBefore(child, ref) {
+      const prevIdx = this.children.indexOf(child);
+      if (prevIdx !== -1) this.children.splice(prevIdx, 1);
+      child.parentNode = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx === -1) this.children.push(child);
+      else this.children.splice(idx, 0, child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx !== -1) this.children.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    },
+    remove() {
+      if (this.parentNode) this.parentNode.removeChild(this);
+    },
+    querySelector(sel) {
+      if (sel === "#load-earlier-btn") {
+        return this.children.find(c => c.id === "load-earlier-btn") || null;
+      }
+      const m = sel.match(/^\[data-seq="([^"]+)"\]$/);
+      if (m) {
+        return this.children.find(c => c.getAttribute("data-seq") === m[1]) || null;
+      }
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+  if (html) node.innerHTML = html;
+  return node;
+}
+
+const els = new Map();
+function getEl(id) {
+  if (!els.has(id)) {
+    const n = makeNode("div");
+    n.id = id;
+    els.set(id, n);
+  }
+  return els.get(id);
+}
+
+const threadEl = getEl("conversation-thread");
+threadEl.clientHeight = 200;
+threadEl.scrollTop = 0;
+Object.defineProperty(threadEl, "scrollHeight", {
+  get() {
+    let h = 0;
+    for (const c of this.children) {
+      if (c.hidden) continue;
+      h += c.id === "load-earlier-btn" ? 40 : 100;
+    }
+    return h;
+  },
+});
+
+const storage = new Map();
+global.window = {
+  location: { pathname: "/", search: "", hash: "" },
+  history: { replaceState() {} },
+  sessionStorage: {
+    getItem(k) { return storage.has(k) ? storage.get(k) : null; },
+    setItem(k, v) { storage.set(k, String(v)); },
+    removeItem(k) { storage.delete(k); },
+  },
+  addEventListener() {},
+};
+global.document = {
+  visibilityState: "visible",
+  title: "blyte",
+  getElementById(id) {
+    if (id === "load-earlier-btn") {
+      return threadEl.querySelector("#load-earlier-btn");
+    }
+    return getEl(id);
+  },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  createElement(tag) { return makeNode(tag); },
+  addEventListener() {},
+};
+
+const fetchCalls = [];
+let resolveSecondPoll = null;
+global.fetch = async (url, opts) => {
+  fetchCalls.push({ url, opts: opts || {} });
+  if (url === "/api/session/events?tail=120") {
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          entries: [
+            {
+              seq: 121,
+              ts: 1700000121,
+              kind: "user_message",
+              text: "Recent question",
+              reports: [],
+              queued: false,
+            },
+            {
+              seq: 122,
+              ts: 1700000122,
+              kind: "turn",
+              n: 1,
+              text: "Recent answer",
+              input_tokens: 50,
+              output_tokens: 10,
+              cost_usd: 0.01,
+            },
+            {
+              seq: 123,
+              ts: 1700000123,
+              kind: "queued_cancelled",
+              target_seq: 102,
+            },
+            {
+              seq: 124,
+              ts: 1700000124,
+              kind: "idle",
+              turns: 1,
+              cost_usd: 0.01,
+            },
+          ],
+          last_seq: 124,
+          has_more: true,
+          oldest_seq: 121,
+        };
+      },
+    };
+  }
+  if (url === "/api/session/events?after=124&wait_ms=25000") {
+    return await new Promise(resolve => {
+      resolveSecondPoll = resolve;
+    });
+  }
+  if (url === "/api/session/events?before=121&limit=120") {
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          entries: [
+            {
+              seq: 101,
+              ts: 1700000101,
+              kind: "user_message",
+              text: "Older message one",
+              reports: [],
+              queued: false,
+            },
+            {
+              seq: 102,
+              ts: 1700000102,
+              kind: "user_message",
+              text: "Cancelled earlier queued message",
+              reports: [],
+              queued: true,
+            },
+            {
+              seq: 103,
+              ts: 1700000103,
+              kind: "turn",
+              n: 1,
+              text: "Older reply one",
+              input_tokens: 40,
+              output_tokens: 8,
+              cost_usd: 0.01,
+            },
+          ],
+          has_more: false,
+          oldest_seq: 101,
+        };
+      },
+    };
+  }
+  throw new Error("unexpected fetch url: " + url);
+};
+
+(async () => {
+  surfaceToken = "tok-paginate-1";
+  pollingStopped = false;
+  bindEvents();
+
+  const pollPromise = pollEvents();
+  for (let i = 0; i < 12; i++) await Promise.resolve();
+
+  assert.strictEqual(fetchCalls[0].url, "/api/session/events?tail=120");
+  assert.strictEqual(lastSeqSeen, 124);
+  assert.strictEqual(initialEventsLoaded, true);
+  assert.strictEqual(
+    fetchCalls[1].url,
+    "/api/session/events?after=124&wait_ms=25000",
+    "after initial tail load, pollEvents must enter the after=lastSeqSeen long-poll loop"
+  );
+
+  const loadBtn = threadEl.querySelector("#load-earlier-btn");
+  assert.ok(loadBtn, "#load-earlier-btn must be rendered when has_more is true");
+  assert.strictEqual(loadBtn.hidden, false);
+  assert.strictEqual(threadEl.children[0], loadBtn, "#load-earlier-btn must be at the top of #conversation-thread");
+
+  const initialSeqs = threadEl.children
+    .map(c => c.getAttribute("data-seq"))
+    .filter(s => s !== null);
+  assert.deepStrictEqual(initialSeqs, ["121", "122", "124"]);
+
+  threadEl.scrollTop = 30;
+  const scrollHeightBefore = threadEl.scrollHeight;
+  loadBtn.click();
+  for (let i = 0; i < 12; i++) await Promise.resolve();
+
+  assert.ok(
+    fetchCalls.some(c => c.url === "/api/session/events?before=121&limit=120"),
+    "clicking #load-earlier-btn must fetch /api/session/events?before=121&limit=120"
+  );
+
+  const afterSeqs = threadEl.children
+    .map(c => c.getAttribute("data-seq"))
+    .filter(s => s !== null);
+  assert.deepStrictEqual(
+    afterSeqs,
+    ["101", "102", "103", "121", "122", "124"],
+    "older entries must be prepended in ascending seq order before existing entries"
+  );
+
+  const cancelledNode = threadEl.querySelector('[data-seq="102"]');
+  assert.ok(cancelledNode, "prepended seq 102 must be rendered");
+  assert.strictEqual(
+    cancelledNode.getAttribute("data-queued-cancelled"),
+    "1",
+    "queued_cancelled from initial tail batch must mark prepended target_seq 102 as cancelled"
+  );
+  assert.ok(
+    cancelledNode.innerHTML.includes("msg-cancelled-badge"),
+    "cancelled earlier entry must show cancelled badge"
+  );
+  assert.ok(
+    !cancelledNode.innerHTML.includes("queued-cancel-btn"),
+    "cancelled earlier entry must not render Cancel button"
+  );
+
+  const expectedDelta = threadEl.scrollHeight - scrollHeightBefore;
+  assert.ok(expectedDelta > 0);
+  assert.strictEqual(
+    threadEl.scrollTop,
+    30 + expectedDelta,
+    "scrollTop must advance by scrollHeight delta when older entries are prepended"
+  );
+  assert.strictEqual(
+    loadBtn.hidden,
+    true,
+    "#load-earlier-btn must hide once has_more is false"
+  );
+  assert.strictEqual(oldestEventSeq, 101);
+  assert.strictEqual(sessionBusy, false, "prepending historical entries must not flip sessionBusy");
+
+  pollingStopped = true;
+  if (resolveSecondPoll) {
+    resolveSecondPoll({
+      ok: true,
+      status: 200,
+      async json() { return { entries: [], last_seq: 124 }; },
+    });
+  }
+  await pollPromise;
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}

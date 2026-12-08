@@ -530,6 +530,7 @@ fn unknown_status_from_handler_is_500() {
         status: 418,
         content_type: "text/plain; charset=utf-8",
         body: b"teapot".to_vec(),
+        headers: Vec::new(),
     });
 
     let req = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");

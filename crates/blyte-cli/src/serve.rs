@@ -177,23 +177,148 @@ const SURFACE_PALETTE_JS: &str = include_str!("../assets/surface/palette.js");
 const SURFACE_BOOT_JS: &str = include_str!("../assets/surface/boot.js");
 const SURFACE_CSS_PLACEHOLDER: &str = "/*__BLYTE_SURFACE_CSS__*/";
 const SURFACE_JS_PLACEHOLDER: &str = "/*__BLYTE_SURFACE_JS__*/";
+const SURFACE_INLINE_CSS_BLOCK: &str = "  <style>\n/*__BLYTE_SURFACE_CSS__*/\n  </style>";
+const SURFACE_INLINE_JS_BLOCK: &str = "  <script>\n/*__BLYTE_SURFACE_JS__*/\n  </script>";
+const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+const EVENTS_PAGE_DEFAULT_LIMIT: usize = 120;
+const EVENTS_PAGE_MIN_LIMIT: usize = 1;
+const EVENTS_PAGE_MAX_LIMIT: usize = 2000;
 const USAGE_HTML: &str = include_str!("../assets/usage/index.html");
 
-/// Returns the assembled surface UI HTML document, cached on first call.
+fn combined_surface_js() -> String {
+    [
+        SURFACE_STATE_JS,
+        SURFACE_CHAT_JS,
+        SURFACE_REVIEW_JS,
+        SURFACE_MAP_JS,
+        SURFACE_MCP_JS,
+        SURFACE_TOUR_JS,
+        SURFACE_PALETTE_JS,
+        SURFACE_BOOT_JS,
+    ]
+    .join("\n")
+}
+
+fn short_sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(12);
+    for &byte in &digest[..6] {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+struct PrecompressedAsset {
+    path: String,
+    etag: String,
+    content_type: &'static str,
+    raw: Vec<u8>,
+    gzip: Vec<u8>,
+}
+
+struct SurfaceAssets {
+    css: PrecompressedAsset,
+    js: PrecompressedAsset,
+    shell_html_raw: Vec<u8>,
+    shell_html_gzip: Vec<u8>,
+}
+
+fn surface_assets() -> &'static SurfaceAssets {
+    static ASSETS: OnceLock<SurfaceAssets> = OnceLock::new();
+    ASSETS.get_or_init(|| {
+        let css_raw = SURFACE_STYLES_CSS.as_bytes().to_vec();
+        let css_hash = short_sha256_hex(&css_raw);
+        let css_path = format!("/assets/surface.{css_hash}.css");
+        let css_gzip = crate::http::gzip_bytes(&css_raw);
+
+        let js_raw = combined_surface_js().into_bytes();
+        let js_hash = short_sha256_hex(&js_raw);
+        let js_path = format!("/assets/surface.{js_hash}.js");
+        let js_gzip = crate::http::gzip_bytes(&js_raw);
+
+        let css_link = format!("  <link rel=\"stylesheet\" href=\"{css_path}\">");
+        let js_tag = format!("  <script src=\"{js_path}\"></script>");
+        let shell_html = SURFACE_INDEX_SHELL
+            .replacen(SURFACE_INLINE_CSS_BLOCK, &css_link, 1)
+            .replacen(SURFACE_INLINE_JS_BLOCK, &js_tag, 1);
+        let shell_html_raw = shell_html.into_bytes();
+        let shell_html_gzip = crate::http::gzip_bytes(&shell_html_raw);
+
+        SurfaceAssets {
+            css: PrecompressedAsset {
+                path: css_path,
+                etag: format!("\"{css_hash}\""),
+                content_type: "text/css; charset=utf-8",
+                raw: css_raw,
+                gzip: css_gzip,
+            },
+            js: PrecompressedAsset {
+                path: js_path,
+                etag: format!("\"{js_hash}\""),
+                content_type: "application/javascript; charset=utf-8",
+                raw: js_raw,
+                gzip: js_gzip,
+            },
+            shell_html_raw,
+            shell_html_gzip,
+        }
+    })
+}
+
+fn if_none_match_matches(req: &Request, etag: &str) -> bool {
+    for raw in req.header_values("If-None-Match") {
+        for candidate in raw.split(',') {
+            let trimmed = candidate.trim();
+            if trimmed == "*" || trimmed == etag || trimmed.strip_prefix("W/") == Some(etag) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn surface_asset_response(asset: &PrecompressedAsset, req: &Request) -> Response {
+    if if_none_match_matches(req, &asset.etag) {
+        return Response::bytes(304, asset.content_type, Vec::new())
+            .with_header("Cache-Control", IMMUTABLE_CACHE_CONTROL)
+            .with_header("ETag", asset.etag.clone())
+            .with_header("Vary", "Accept-Encoding");
+    }
+    let accepts_gzip = req.accepts_gzip();
+    let body = if accepts_gzip {
+        asset.gzip.clone()
+    } else {
+        asset.raw.clone()
+    };
+    let mut resp = Response::bytes(200, asset.content_type, body)
+        .with_header("Cache-Control", IMMUTABLE_CACHE_CONTROL)
+        .with_header("ETag", asset.etag.clone())
+        .with_header("Vary", "Accept-Encoding");
+    if accepts_gzip {
+        resp = resp.with_header("Content-Encoding", "gzip");
+    }
+    resp
+}
+
+fn surface_shell_response(req: &Request) -> Response {
+    let assets = surface_assets();
+    if req.accepts_gzip() {
+        Response::html(assets.shell_html_gzip.clone())
+            .with_header("Content-Encoding", "gzip")
+            .with_header("Vary", "Accept-Encoding")
+    } else {
+        Response::html(assets.shell_html_raw.clone()).with_header("Vary", "Accept-Encoding")
+    }
+}
+
+/// Returns the assembled surface UI HTML document with inline assets, cached on first call.
 pub fn surface_page_html() -> &'static str {
     static HTML: OnceLock<String> = OnceLock::new();
     HTML.get_or_init(|| {
-        let js = [
-            SURFACE_STATE_JS,
-            SURFACE_CHAT_JS,
-            SURFACE_REVIEW_JS,
-            SURFACE_MAP_JS,
-            SURFACE_MCP_JS,
-            SURFACE_TOUR_JS,
-            SURFACE_PALETTE_JS,
-            SURFACE_BOOT_JS,
-        ]
-        .join("\n");
+        let js = combined_surface_js();
         let with_css = SURFACE_INDEX_SHELL.replacen(
             SURFACE_CSS_PLACEHOLDER,
             SURFACE_STYLES_CSS.trim_end_matches('\n'),
@@ -1591,6 +1716,7 @@ fn handle_session_stream_buffered(surface: &Surface) -> Response {
         status: 200,
         content_type: "text/event-stream",
         body: body.into_bytes(),
+        headers: Vec::new(),
     }
 }
 
@@ -1611,6 +1737,73 @@ fn handle_session_stream_sse(surface: &Surface) -> HandledResponse {
 }
 
 fn handle_events(surface: &Surface, req: &Request) -> Response {
+    let tail_param = req.query_value("tail");
+    let before_param = req.query_value("before");
+    if tail_param.is_some() && before_param.is_some() {
+        return json_error(400, "query parameters tail and before cannot be combined");
+    }
+    if let Some(tail_raw) = tail_param {
+        let parsed = match tail_raw.parse::<usize>() {
+            Ok(v) => v,
+            Err(_) => {
+                return json_error(
+                    400,
+                    format!(
+                        "query parameter tail must be a non-negative integer, got '{tail_raw}'"
+                    ),
+                );
+            }
+        };
+        let limit = parsed.clamp(EVENTS_PAGE_MIN_LIMIT, EVENTS_PAGE_MAX_LIMIT);
+        let (entries, has_more, last_seq) = surface.session.entries_tail(limit);
+        let oldest_seq = entries.first().map(|e| e.seq);
+        return Response::json(
+            200,
+            &serde_json::json!({
+                "entries": entries,
+                "last_seq": last_seq,
+                "has_more": has_more,
+                "oldest_seq": oldest_seq,
+            }),
+        );
+    }
+    if let Some(before_raw) = before_param {
+        let before_seq = match before_raw.parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => {
+                return json_error(
+                    400,
+                    format!(
+                        "query parameter before must be a non-negative integer, got '{before_raw}'"
+                    ),
+                );
+            }
+        };
+        let limit = match req.query_value("limit") {
+            None => EVENTS_PAGE_DEFAULT_LIMIT,
+            Some(raw) => match raw.parse::<usize>() {
+                Ok(v) => v.clamp(EVENTS_PAGE_MIN_LIMIT, EVENTS_PAGE_MAX_LIMIT),
+                Err(_) => {
+                    return json_error(
+                        400,
+                        format!(
+                            "query parameter limit must be a non-negative integer, got '{raw}'"
+                        ),
+                    );
+                }
+            },
+        };
+        let (entries, has_more) = surface.session.entries_before(before_seq, limit);
+        let oldest_seq = entries.first().map(|e| e.seq);
+        return Response::json(
+            200,
+            &serde_json::json!({
+                "entries": entries,
+                "has_more": has_more,
+                "oldest_seq": oldest_seq,
+            }),
+        );
+    }
     let after_raw = match req.query_value("after") {
         Some(v) => v,
         None => return json_error(400, "missing required query parameter: after"),
@@ -4337,6 +4530,7 @@ fn handle_post_open(surface: &Surface, req: &Request, now: u64) -> Response {
         status: 403,
         content_type: "application/json",
         body: b"{}".to_vec(),
+        headers: Vec::new(),
     };
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
         return forbidden;
@@ -4427,14 +4621,29 @@ fn route_inner(
             status,
             content_type,
             body,
+            headers: Vec::new(),
         };
+    }
+
+    let assets = surface_assets();
+    if req.path == assets.css.path {
+        if req.method != "GET" {
+            return method_not_allowed(req);
+        }
+        return surface_asset_response(&assets.css, req);
+    }
+    if req.path == assets.js.path {
+        if req.method != "GET" {
+            return method_not_allowed(req);
+        }
+        return surface_asset_response(&assets.js, req);
     }
 
     if req.path == "/" || req.path == "/index.html" {
         if req.method != "GET" {
             return method_not_allowed(req);
         }
-        return Response::html(surface_page_html().as_bytes().to_vec());
+        return surface_shell_response(req);
     }
 
     if req.path == "/usage" {

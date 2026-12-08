@@ -4673,3 +4673,151 @@ fn shell_wake_model_inlines_redacted_output_without_duplication_while_quiet_reco
         other => panic!("expected Message::User for quiet shell command, got {other:?}"),
     }
 }
+
+#[test]
+fn entries_tail_and_before_paginate_ordered_slices_and_handle_boundaries() {
+    let (runner, _) = ScriptedRunner::new(vec![
+        ScriptAction::Ok(vec![
+            EntryBody::Turn {
+                n: 1,
+                text: "reply 1".into(),
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: None,
+                cached_tokens: None,
+                thinking_tokens: None,
+                first_event_ms: None,
+                first_output_ms: None,
+                total_ms: None,
+                retries: None,
+                retry_wait_ms: None,
+            },
+            EntryBody::ToolStarted {
+                name: "read".into(),
+                input: "a.rs".into(),
+            },
+            EntryBody::ToolFinished {
+                name: "read".into(),
+                summary: "ok".into(),
+                is_error: false,
+            },
+        ]),
+        ScriptAction::Ok(vec![EntryBody::Turn {
+            n: 1,
+            text: "reply 2".into(),
+            input_tokens: 12,
+            output_tokens: 6,
+            cost_usd: None,
+            cached_tokens: None,
+            thinking_tokens: None,
+            first_event_ms: None,
+            first_output_ms: None,
+            total_ms: None,
+            retries: None,
+            retry_wait_ms: None,
+        }]),
+        ScriptAction::Ok(vec![EntryBody::Turn {
+            n: 1,
+            text: "reply 3".into(),
+            input_tokens: 14,
+            output_tokens: 7,
+            cost_usd: None,
+            cached_tokens: None,
+            thinking_tokens: None,
+            first_event_ms: None,
+            first_output_ms: None,
+            total_ms: None,
+            retries: None,
+            retry_wait_ms: None,
+        }]),
+    ]);
+
+    let session = Session::start(Box::new(runner), "gemini-4-neon".into());
+
+    let (empty_tail, empty_has_more, empty_last_seq) = session.entries_tail(10);
+    assert!(empty_tail.is_empty());
+    assert!(!empty_has_more);
+    assert_eq!(empty_last_seq, 0);
+
+    let (empty_before, empty_before_more) = session.entries_before(10, 10);
+    assert!(empty_before.is_empty());
+    assert!(!empty_before_more);
+
+    session.submit("first", Vec::new()).unwrap();
+    wait_for_entries(&session, 5);
+    session.submit("second", Vec::new()).unwrap();
+    wait_for_entries(&session, 8);
+    session.submit("third", Vec::new()).unwrap();
+    let all = wait_for_entries(&session, 11);
+    let all_seqs: Vec<u64> = all.iter().map(|e| e.seq).collect();
+    assert_eq!(all_seqs, (1..=11).collect::<Vec<u64>>());
+
+    let (tail_zero, has_more_zero, last_seq_zero) = session.entries_tail(0);
+    assert!(tail_zero.is_empty());
+    assert!(has_more_zero);
+    assert_eq!(last_seq_zero, 11);
+
+    let (tail_4, has_more_4, last_seq_4) = session.entries_tail(4);
+    assert_eq!(
+        tail_4.iter().map(|e| e.seq).collect::<Vec<u64>>(),
+        vec![8, 9, 10, 11]
+    );
+    assert!(has_more_4);
+    assert_eq!(last_seq_4, 11);
+
+    let (tail_exact, has_more_exact, last_seq_exact) = session.entries_tail(11);
+    assert_eq!(
+        tail_exact.iter().map(|e| e.seq).collect::<Vec<u64>>(),
+        all_seqs
+    );
+    assert!(!has_more_exact);
+    assert_eq!(last_seq_exact, 11);
+
+    let (tail_over, has_more_over, last_seq_over) = session.entries_tail(100);
+    assert_eq!(
+        tail_over.iter().map(|e| e.seq).collect::<Vec<u64>>(),
+        all_seqs
+    );
+    assert!(!has_more_over);
+    assert_eq!(last_seq_over, 11);
+
+    let (page2, page2_more) = session.entries_before(8, 4);
+    assert_eq!(
+        page2.iter().map(|e| e.seq).collect::<Vec<u64>>(),
+        vec![4, 5, 6, 7]
+    );
+    assert!(page2_more);
+
+    let (page3, page3_more) = session.entries_before(4, 4);
+    assert_eq!(
+        page3.iter().map(|e| e.seq).collect::<Vec<u64>>(),
+        vec![1, 2, 3]
+    );
+    assert!(!page3_more);
+
+    let (exact_boundary, exact_boundary_more) = session.entries_before(4, 3);
+    assert_eq!(
+        exact_boundary.iter().map(|e| e.seq).collect::<Vec<u64>>(),
+        vec![1, 2, 3]
+    );
+    assert!(!exact_boundary_more);
+
+    let (before_first, before_first_more) = session.entries_before(1, 5);
+    assert!(before_first.is_empty());
+    assert!(!before_first_more);
+
+    let (before_zero, before_zero_more) = session.entries_before(0, 5);
+    assert!(before_zero.is_empty());
+    assert!(!before_zero_more);
+
+    let (before_beyond, before_beyond_more) = session.entries_before(999, 3);
+    assert_eq!(
+        before_beyond.iter().map(|e| e.seq).collect::<Vec<u64>>(),
+        vec![9, 10, 11]
+    );
+    assert!(before_beyond_more);
+
+    let (before_zero_limit, before_zero_limit_more) = session.entries_before(5, 0);
+    assert!(before_zero_limit.is_empty());
+    assert!(before_zero_limit_more);
+}
