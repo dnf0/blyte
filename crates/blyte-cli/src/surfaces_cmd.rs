@@ -1899,13 +1899,19 @@ pub fn resolve_tell_folder_with_home(
     crate::serve::resolve_folder(&expanded)
 }
 
-fn entry_matches_folder(entry: &RegistryEntry, canonical_folder: &Path) -> bool {
+fn entry_matches_folder(entry: &RegistryEntry, canonical_folder: &Path) -> Result<bool, String> {
     if entry.root == canonical_folder {
-        return true;
+        return Ok(true);
     }
-    std::fs::canonicalize(&entry.root)
-        .map(|canon| canon == canonical_folder)
-        .unwrap_or(false)
+    let canon = std::fs::canonicalize(&entry.root).map_err(|e| {
+        format!(
+            "cannot canonicalize root {} for running surface {} ({}): {e}",
+            entry.root.display(),
+            entry.name,
+            entry.id
+        )
+    })?;
+    Ok(canon == canonical_folder)
 }
 
 /// Finds a live surface matching `canonical_folder` (and optional `name`), ensuring consistency.
@@ -1925,11 +1931,12 @@ pub fn find_live_surface_for_tell(
             .cloned()
             .collect();
         if !name_matches.is_empty() {
-            let mut both_matches: Vec<RegistryEntry> = name_matches
-                .iter()
-                .filter(|e| entry_matches_folder(e, canonical_folder))
-                .cloned()
-                .collect();
+            let mut both_matches = Vec::new();
+            for entry in &name_matches {
+                if entry_matches_folder(entry, canonical_folder)? {
+                    both_matches.push(entry.clone());
+                }
+            }
             return match both_matches.len() {
                 1 => {
                     let entry = both_matches.remove(0);
@@ -1966,10 +1973,12 @@ pub fn find_live_surface_for_tell(
         }
     }
 
-    let folder_matches: Vec<RegistryEntry> = entries
-        .into_iter()
-        .filter(|e| entry_matches_folder(e, canonical_folder))
-        .collect();
+    let mut folder_matches = Vec::new();
+    for entry in entries {
+        if entry_matches_folder(&entry, canonical_folder)? {
+            folder_matches.push(entry);
+        }
+    }
     if folder_matches.is_empty() {
         return Ok(FolderSurfaceLookup::NotRunning);
     }
@@ -2743,6 +2752,87 @@ mod tests {
         assert!(
             out_str.contains("reloaded surface healthy-surface"),
             "expected healthy surface reload output, got: {out_str}"
+        );
+    }
+
+    #[test]
+    fn entry_matches_folder_fails_loudly_when_entry_root_cannot_be_canonicalized() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target_folder = tmp.path().join("target");
+        std::fs::create_dir_all(&target_folder).expect("create target");
+        let canonical_target = std::fs::canonicalize(&target_folder).expect("canonicalize target");
+
+        let mut entry = test_entry(
+            tmp.path(),
+            "s00000000000000f1",
+            "missing-root-surface",
+            std::process::id(),
+            unused_port(),
+        );
+        let missing_root = tmp.path().join("does-not-exist-root");
+        entry.root = missing_root.clone();
+
+        let err = super::entry_matches_folder(&entry, &canonical_target)
+            .expect_err("missing entry root must fail canonicalization");
+        assert!(
+            err.contains("cannot canonicalize root"),
+            "expected canonicalize error, got: {err}"
+        );
+        assert!(
+            err.contains(&missing_root.display().to_string()),
+            "error should name missing root path: {err}"
+        );
+        assert!(
+            err.contains("missing-root-surface") && err.contains("s00000000000000f1"),
+            "error should name surface name and id: {err}"
+        );
+    }
+
+    #[test]
+    fn find_live_surface_for_tell_fails_loudly_when_registered_root_is_missing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let reg_dir = tmp.path().join("registry");
+        let target_folder = tmp.path().join("target");
+        std::fs::create_dir_all(&reg_dir).expect("mkdir reg");
+        std::fs::create_dir_all(&target_folder).expect("mkdir target");
+        let canonical_target = std::fs::canonicalize(&target_folder).expect("canonicalize target");
+
+        let peer = SilentPeer::start();
+        let mut entry = test_entry(
+            tmp.path(),
+            "s00000000000000f2",
+            "vanished-root",
+            std::process::id(),
+            peer.port,
+        );
+        let missing_root = tmp.path().join("removed-workspace");
+        entry.root = missing_root.clone();
+        write_entry(&reg_dir, &entry).expect("write entry");
+
+        let err_by_folder = super::find_live_surface_for_tell(
+            &reg_dir,
+            None,
+            &canonical_target,
+            Some("s00000000000000f2"),
+        )
+        .expect_err("lookup by folder must fail when registered root cannot be canonicalized");
+        assert!(
+            err_by_folder.contains(&missing_root.display().to_string())
+                && err_by_folder.contains("vanished-root"),
+            "expected missing root error, got: {err_by_folder}"
+        );
+
+        let err_by_name_and_folder = super::find_live_surface_for_tell(
+            &reg_dir,
+            Some("vanished-root"),
+            &canonical_target,
+            Some("s00000000000000f2"),
+        )
+        .expect_err("lookup by name+folder must fail when registered root cannot be canonicalized");
+        assert!(
+            err_by_name_and_folder.contains(&missing_root.display().to_string())
+                && err_by_name_and_folder.contains("vanished-root"),
+            "expected missing root error, got: {err_by_name_and_folder}"
         );
     }
 }
