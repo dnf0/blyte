@@ -473,11 +473,64 @@ fn loopback_http_json(
         .write_all(req.as_bytes())
         .map_err(|e| format!("failed to write DevTools HTTP request: {e}"))?;
 
+    const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
     let mut raw = Vec::new();
-    stream
-        .take(2 * 1024 * 1024)
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("failed to read DevTools HTTP response: {e}"))?;
+    let mut buf = [0u8; 4096];
+    let mut expected_total_len: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut header_end_pos: Option<usize> = None;
+
+    loop {
+        if raw.len() >= MAX_RESPONSE_BYTES {
+            break;
+        }
+        let max_read = (MAX_RESPONSE_BYTES - raw.len()).min(buf.len());
+        match stream.read(&mut buf[..max_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if header_end_pos.is_none() {
+                    if let Some(end) = find_header_end(&raw) {
+                        header_end_pos = Some(end);
+                        let headers = std::str::from_utf8(&raw[..end]).map_err(|e| {
+                            format!("DevTools HTTP {path} headers are not valid UTF-8: {e}")
+                        })?;
+                        for line in headers.lines().skip(1) {
+                            if let Some((name, value)) = line.split_once(':') {
+                                if name.trim().eq_ignore_ascii_case("content-length") {
+                                    if let Ok(len) = value.trim().parse::<usize>() {
+                                        expected_total_len =
+                                            Some(end.saturating_add(4).saturating_add(len));
+                                    }
+                                } else if name.trim().eq_ignore_ascii_case("transfer-encoding")
+                                    && value.to_ascii_lowercase().contains("chunked")
+                                {
+                                    is_chunked = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(total) = expected_total_len {
+                    if raw.len() >= total {
+                        raw.truncate(total);
+                        break;
+                    }
+                } else if is_chunked {
+                    if let Some(end) = header_end_pos {
+                        let body = &raw[end + 4..];
+                        if body == b"0\r\n\r\n" || body.ends_with(b"\r\n0\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(format!("failed to read DevTools HTTP response: {e}"));
+            }
+        }
+    }
 
     parse_http_json_response(&raw, path)
 }
@@ -634,6 +687,43 @@ mod tests {
         let before_epoch = UNIX_EPOCH - Duration::from_secs(1);
         let err = system_time_nanos(before_epoch).expect_err("clock before UNIX_EPOCH must fail");
         assert!(err.contains("UNIX_EPOCH"), "err={err}");
+    }
+
+    #[test]
+    fn loopback_http_json_returns_promptly_on_keepalive_content_length() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut req_buf = [0u8; 512];
+            let _ = stream.read(&mut req_buf);
+            let body =
+                r#"[{"type":"page","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/page/1"}]"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).expect("write response");
+            stream.flush().expect("flush");
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let started = Instant::now();
+        let val = loopback_http_json(port, "GET", "/json/list", Duration::from_secs(2))
+            .expect("must parse keep-alive response without waiting for EOF");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "must return immediately once Content-Length arrives, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            val[0]["webSocketDebuggerUrl"].as_str(),
+            Some("ws://127.0.0.1:9222/devtools/page/1")
+        );
+        let _ = done_tx.send(());
+        server.join().expect("server join");
     }
 
     #[cfg(unix)]
