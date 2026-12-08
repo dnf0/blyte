@@ -379,6 +379,7 @@ fn session_info_shape() {
         "boot_id",
         "stale",
         "web_enabled",
+        "browser_enabled",
         "yolo",
     ]
     .into_iter()
@@ -7409,6 +7410,200 @@ fn surface_web_endpoint_requires_auth_toggles_state_and_reflects_in_session_and_
     let s2 = route(&surface, &get(&surface, "/api/session", vec![]), t);
     assert_eq!(s2.status, 200);
     assert_eq!(parse_json(&s2)["web_enabled"], true);
+}
+
+#[test]
+fn surface_browser_endpoint_requires_auth_toggles_state_and_closes_active_session() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    init_repo_with_commit(dir.path());
+    let (surface, _calls) = make_surface(dir.path().to_path_buf(), vec![]);
+    let t = now_secs();
+
+    let unauth = route(
+        &surface,
+        &post_json_headers(
+            "/api/surface/browser",
+            &serde_json::json!({ "enabled": false }),
+            vec![],
+        ),
+        t,
+    );
+    assert_eq!(unauth.status, 403);
+
+    let wrong_tok = route(
+        &surface,
+        &post_json_headers(
+            "/api/surface/browser",
+            &serde_json::json!({ "enabled": false }),
+            vec![(TOKEN_HEADER, "wrong-token")],
+        ),
+        t,
+    );
+    assert_eq!(wrong_tok.status, 403);
+
+    let s0 = route(&surface, &get(&surface, "/api/session", vec![]), t);
+    assert_eq!(s0.status, 200);
+    assert_eq!(parse_json(&s0)["browser_enabled"], true);
+
+    let m0 = route(&surface, &get(&surface, "/api/mcp/servers", vec![]), t);
+    assert_eq!(m0.status, 200);
+    assert_eq!(parse_json(&m0)["browser_enabled"], true);
+
+    let bad = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/surface/browser",
+            &serde_json::json!({ "enabled": "yes" }),
+        ),
+        t,
+    );
+    assert_eq!(bad.status, 400);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut raw = Vec::new();
+        let mut b = [0u8; 1];
+        while raw.len() < 8192 {
+            stream.read_exact(&mut b).unwrap();
+            raw.push(b[0]);
+            if raw.len() >= 4 && &raw[raw.len() - 4..] == b"\r\n\r\n" {
+                break;
+            }
+        }
+        let text = String::from_utf8(raw).unwrap();
+        let key = text
+            .split("\r\n")
+            .find_map(|line| {
+                let (n, v) = line.split_once(':')?;
+                n.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_string())
+            })
+            .unwrap();
+        let accept = blyte_cli::browser::ws::compute_accept_key(&key);
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+        stream.flush().unwrap();
+
+        loop {
+            let mut head = [0u8; 2];
+            if stream.read_exact(&mut head).is_err() {
+                break;
+            }
+            let opcode = head[0] & 0x0F;
+            let masked = (head[1] & 0x80) != 0;
+            let len_code = head[1] & 0x7F;
+            let len = match len_code {
+                0..=125 => len_code as usize,
+                126 => {
+                    let mut ext = [0u8; 2];
+                    if stream.read_exact(&mut ext).is_err() {
+                        break;
+                    }
+                    u16::from_be_bytes(ext) as usize
+                }
+                _ => {
+                    let mut ext = [0u8; 8];
+                    if stream.read_exact(&mut ext).is_err() {
+                        break;
+                    }
+                    u64::from_be_bytes(ext) as usize
+                }
+            };
+            let mask = if masked {
+                let mut m = [0u8; 4];
+                if stream.read_exact(&mut m).is_err() {
+                    break;
+                }
+                Some(m)
+            } else {
+                None
+            };
+            let mut payload = vec![0u8; len];
+            if len > 0 && stream.read_exact(&mut payload).is_err() {
+                break;
+            }
+            if let Some(m) = mask {
+                for (i, byte) in payload.iter_mut().enumerate() {
+                    *byte ^= m[i & 3];
+                }
+            }
+            if opcode == 0x8 {
+                let _ = stream.write_all(&[0x88, 0x02, 0x03, 0xE8]);
+                break;
+            }
+            if opcode != 0x1 {
+                continue;
+            }
+            let msg: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            let id = msg["id"].as_u64().unwrap();
+            let reply = serde_json::json!({ "id": id, "result": {} }).to_string();
+            let reply_bytes = reply.as_bytes();
+            let mut frame = vec![0x81, reply_bytes.len() as u8];
+            frame.extend_from_slice(reply_bytes);
+            stream.write_all(&frame).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/serve-test");
+    let active_browser = std::sync::Arc::new(std::sync::Mutex::new(
+        blyte_cli::browser::BrowserSession::connect_cdp(&ws_url).unwrap(),
+    ));
+    assert!(active_browser.lock().unwrap().is_running());
+    surface
+        .session
+        .replace_browser_session(std::sync::Arc::clone(&active_browser))
+        .unwrap();
+
+    let disable = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/surface/browser",
+            &serde_json::json!({ "enabled": false }),
+        ),
+        t,
+    );
+    assert_eq!(disable.status, 200);
+    assert_eq!(parse_json(&disable)["browser_enabled"], false);
+    assert!(
+        !active_browser.lock().unwrap().is_running(),
+        "toggling browser off must immediately close active BrowserSession"
+    );
+    server.join().unwrap();
+
+    let s1 = route(&surface, &get(&surface, "/api/session", vec![]), t);
+    assert_eq!(s1.status, 200);
+    assert_eq!(parse_json(&s1)["browser_enabled"], false);
+
+    let m1 = route(&surface, &get(&surface, "/api/mcp/servers", vec![]), t);
+    assert_eq!(m1.status, 200);
+    assert_eq!(parse_json(&m1)["browser_enabled"], false);
+
+    let enable = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/surface/browser",
+            &serde_json::json!({ "enabled": true }),
+        ),
+        t,
+    );
+    assert_eq!(enable.status, 200);
+    assert_eq!(parse_json(&enable)["browser_enabled"], true);
+
+    let s2 = route(&surface, &get(&surface, "/api/session", vec![]), t);
+    assert_eq!(s2.status, 200);
+    assert_eq!(parse_json(&s2)["browser_enabled"], true);
 }
 
 #[test]

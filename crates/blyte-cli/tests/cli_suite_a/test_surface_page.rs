@@ -15722,6 +15722,188 @@ fn integrations_panel_renders_web_access_card_and_posts_toggle() {
 }
 
 #[test]
+fn integrations_panel_renders_browser_access_card_and_posts_toggle() {
+    let html = load_surface_html();
+    let web_pos = html
+        .find("id=\"surface-web-card\"")
+        .expect("surface page must include #surface-web-card");
+    let browser_pos = html
+        .find("id=\"surface-browser-card\"")
+        .expect("surface page must include #surface-browser-card");
+    assert!(
+        browser_pos > web_pos,
+        "#surface-browser-card must appear below #surface-web-card in Integrations drawer"
+    );
+
+    let harness = r#"
+(async () => {
+  const assert = require("assert");
+
+  function makeNode(tag) {
+    const listeners = {};
+    const attrs = {};
+    const node = {
+      tagName: String(tag || "DIV").toUpperCase(),
+      type: "",
+      className: "",
+      textContent: "",
+      value: "",
+      checked: false,
+      disabled: false,
+      hidden: false,
+      style: {},
+      dataset: {},
+      children: [],
+      attributes: attrs,
+      classList: {
+        _set: new Set(),
+        add(c) { this._set.add(c); node.className = Array.from(this._set).join(" "); },
+        remove(c) { this._set.delete(c); node.className = Array.from(this._set).join(" "); },
+        toggle(c, force) {
+          const on = force === undefined ? !this._set.has(c) : !!force;
+          if (on) this._set.add(c); else this._set.delete(c);
+          node.className = Array.from(this._set).join(" ");
+          return on;
+        },
+        contains(c) { return this._set.has(c); },
+      },
+      appendChild(child) { this.children.push(child); return child; },
+      replaceChildren(...items) { this.children = items.slice(); },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
+      addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+      async trigger(ev, eventObj) {
+        const evt = Object.assign({
+          preventDefault() {},
+          stopPropagation() {},
+          target: node,
+        }, eventObj || {});
+        for (const fn of (listeners[ev] || [])) {
+          await fn(evt);
+        }
+        await new Promise(r => setTimeout(r, 0));
+      },
+      focus() {},
+    };
+    return node;
+  }
+
+  function collectAll(root, pred, out = []) {
+    if (!root) return out;
+    if (pred(root)) out.push(root);
+    for (const child of (root.children || [])) {
+      collectAll(child, pred, out);
+    }
+    return out;
+  }
+
+  const elements = {};
+  function getEl(id) {
+    if (!elements[id]) {
+      elements[id] = makeNode("div");
+      elements[id].id = id;
+    }
+    return elements[id];
+  }
+
+  getEl("integrations-panel").hidden = true;
+  getEl("integrations-backdrop").hidden = true;
+  getEl("integrations-alert-dot").hidden = true;
+  getEl("integrations-error").hidden = true;
+
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    createElement(tag) { return makeNode(tag); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+  global.window = {
+    addEventListener() {},
+  };
+
+  surfaceToken = "tok-browser-toggle";
+  let serverBrowserEnabled = true;
+  const requests = [];
+
+  global.fetch = async (url, opts) => {
+    const method = (opts && opts.method) || "GET";
+    const headers = (opts && opts.headers) || {};
+    const body = opts && opts.body ? JSON.parse(opts.body) : null;
+    requests.push({ url, method, headers, body });
+    if (url === "/api/mcp/servers" && method === "GET") {
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { servers: [], web_enabled: true, browser_enabled: serverBrowserEnabled }; },
+      };
+    }
+    if (url === "/api/surface/browser" && method === "POST") {
+      serverBrowserEnabled = Boolean(body && body.enabled);
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { browser_enabled: serverBrowserEnabled }; },
+      };
+    }
+    throw new Error("unexpected fetch: " + method + " " + url);
+  };
+
+  await openMcpPanel();
+
+  const browserContainer = getEl("surface-browser-card");
+  const card = collectAll(browserContainer, n => n.getAttribute("data-surface-browser-card") === "true")[0];
+  assert.ok(card, "Browser access card must render inside #surface-browser-card");
+
+  const nameNode = collectAll(card, n => n.textContent === "Browser access")[0];
+  assert.ok(nameNode, "Browser access card must render title");
+
+  const statusBefore = collectAll(card, n => n.getAttribute("data-surface-browser-status") !== null)[0];
+  assert.strictEqual(statusBefore.textContent, "Enabled");
+
+  const toggle = collectAll(card, n => n.getAttribute("data-surface-browser-toggle") === "true")[0];
+  assert.ok(toggle, "Browser access card must include toggle checkbox");
+  assert.strictEqual(toggle.checked, true);
+
+  toggle.checked = false;
+  await toggle.trigger("change");
+
+  const disableReq = requests.find(r => r.url === "/api/surface/browser" && r.method === "POST");
+  assert.ok(disableReq, "toggling must POST to /api/surface/browser");
+  assert.strictEqual(disableReq.headers["X-Blyte-Token"], "tok-browser-toggle");
+  assert.deepStrictEqual(disableReq.body, { enabled: false });
+
+  const statusAfter = collectAll(browserContainer, n => n.getAttribute("data-surface-browser-status") !== null)[0];
+  assert.strictEqual(statusAfter.textContent, "Disabled");
+  const toggleAfter = collectAll(browserContainer, n => n.getAttribute("data-surface-browser-toggle") === "true")[0];
+  assert.strictEqual(toggleAfter.checked, false);
+
+  toggleAfter.checked = true;
+  await toggleAfter.trigger("change");
+
+  const browserPosts = requests.filter(r => r.url === "/api/surface/browser" && r.method === "POST");
+  assert.strictEqual(browserPosts.length, 2);
+  assert.deepStrictEqual(browserPosts[1].body, { enabled: true });
+
+  const statusReenabled = collectAll(browserContainer, n => n.getAttribute("data-surface-browser-status") !== null)[0];
+  assert.strictEqual(statusReenabled.textContent, "Enabled");
+
+  syncSurfaceBrowserState(false);
+  const statusSynced = collectAll(browserContainer, n => n.getAttribute("data-surface-browser-status") !== null)[0];
+  assert.strictEqual(statusSynced.textContent, "Disabled");
+
+  stopAllPolling();
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+    run_surface_script(harness);
+}
+
+#[test]
 fn surface_switcher_stop_non_current_redirect_on_current_and_reload_all_stale() {
     let harness = r#"
 (async () => {

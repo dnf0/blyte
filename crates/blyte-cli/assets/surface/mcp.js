@@ -1,10 +1,19 @@
     let surfaceWebEnabled = true;
     let surfaceWebBusy = false;
+    let surfaceBrowserEnabled = true;
+    let surfaceBrowserBusy = false;
 
     function syncSurfaceWebState(enabled) {
       surfaceWebEnabled = Boolean(enabled);
       if (mcpPanelOpen) {
         renderSurfaceWebCard();
+      }
+    }
+
+    function syncSurfaceBrowserState(enabled) {
+      surfaceBrowserEnabled = Boolean(enabled);
+      if (mcpPanelOpen) {
+        renderSurfaceBrowserCard();
       }
     }
 
@@ -106,6 +115,108 @@
         }
       } finally {
         surfaceWebBusy = false;
+        renderIntegrationsPanel();
+      }
+    }
+
+    function buildSurfaceBrowserCard() {
+      const card = document.createElement("div");
+      card.className = "mcp-server-card surface-browser-card";
+      card.setAttribute("data-surface-browser-card", "true");
+
+      const head = document.createElement("div");
+      head.className = "mcp-server-head";
+
+      const idWrap = document.createElement("div");
+      idWrap.className = "mcp-server-id";
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "mcp-server-name";
+      nameEl.textContent = "Browser access";
+      idWrap.appendChild(nameEl);
+
+      const statusEl = document.createElement("span");
+      statusEl.className = "mcp-status-pill " + (surfaceBrowserEnabled ? "mcp-status-connected" : "mcp-status-disabled");
+      statusEl.setAttribute("data-surface-browser-status", surfaceBrowserEnabled ? "enabled" : "disabled");
+      statusEl.textContent = surfaceBrowserEnabled ? "Enabled" : "Disabled";
+      idWrap.appendChild(statusEl);
+
+      const toggleLabel = document.createElement("label");
+      toggleLabel.className = "mcp-toggle-wrap";
+      const toggleInput = document.createElement("input");
+      toggleInput.type = "checkbox";
+      toggleInput.className = "mcp-toggle-input";
+      toggleInput.checked = Boolean(surfaceBrowserEnabled);
+      toggleInput.disabled = surfaceBrowserBusy;
+      toggleInput.setAttribute("data-surface-browser-toggle", "true");
+      toggleInput.setAttribute("aria-label", "Toggle Browser access");
+      if (typeof toggleInput.addEventListener === "function") {
+        toggleInput.addEventListener("change", () => {
+          toggleSurfaceBrowser(Boolean(toggleInput.checked));
+        });
+      }
+      const toggleText = document.createElement("span");
+      toggleText.textContent = surfaceBrowserEnabled ? "on" : "off";
+      toggleLabel.appendChild(toggleInput);
+      toggleLabel.appendChild(toggleText);
+
+      head.appendChild(idWrap);
+      head.appendChild(toggleLabel);
+      card.appendChild(head);
+
+      const descEl = document.createElement("div");
+      descEl.className = "mcp-server-target";
+      descEl.textContent = "Built-in Chrome CDP browser tool for this surface";
+      card.appendChild(descEl);
+
+      return card;
+    }
+
+    function renderSurfaceBrowserCard() {
+      const container = document.getElementById("surface-browser-card");
+      if (!container) return;
+      container.replaceChildren(buildSurfaceBrowserCard());
+    }
+
+    async function toggleSurfaceBrowser(enabled) {
+      if (!surfaceToken) {
+        setMcpError(MISSING_TOKEN_MSG);
+        renderSurfaceBrowserCard();
+        return;
+      }
+      setMcpError("");
+      surfaceBrowserBusy = true;
+      renderSurfaceBrowserCard();
+      try {
+        let res;
+        try {
+          res = await fetchWithRetry("/api/surface/browser", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: Boolean(enabled) }),
+          });
+        } catch (err) {
+          setMcpError("/api/surface/browser request failed: " + (err && err.message ? err.message : String(err)));
+          return;
+        }
+        if (!res.ok) {
+          setMcpError(await parseErrorPayload(res, "/api/surface/browser"));
+          return;
+        }
+        let data;
+        try {
+          data = await res.json();
+        } catch (err) {
+          setMcpError("/api/surface/browser returned invalid JSON: " + (err && err.message ? err.message : String(err)));
+          return;
+        }
+        if (isPlainObject(data) && typeof data.browser_enabled === "boolean") {
+          surfaceBrowserEnabled = data.browser_enabled;
+        } else {
+          surfaceBrowserEnabled = Boolean(enabled);
+        }
+      } finally {
+        surfaceBrowserBusy = false;
         renderIntegrationsPanel();
       }
     }
@@ -760,6 +871,7 @@
       renderIntegrationsButton();
       if (mcpPanelOpen) {
         renderSurfaceWebCard();
+        renderSurfaceBrowserCard();
         renderIntegrationsList();
       }
       const errEl = document.getElementById("integrations-error");
@@ -829,6 +941,9 @@
         mcpServers = data.servers;
         if (typeof data.web_enabled === "boolean") {
           surfaceWebEnabled = data.web_enabled;
+        }
+        if (typeof data.browser_enabled === "boolean") {
+          surfaceBrowserEnabled = data.browser_enabled;
         }
         pruneMcpPendingAuthUrls();
         setMcpError("");

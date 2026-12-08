@@ -2703,6 +2703,9 @@
       if (typeof data.web_enabled === "boolean" && typeof syncSurfaceWebState === "function") {
         syncSurfaceWebState(data.web_enabled);
       }
+      if (typeof data.browser_enabled === "boolean" && typeof syncSurfaceBrowserState === "function") {
+        syncSurfaceBrowserState(data.browser_enabled);
+      }
       if (typeof data.yolo === "boolean") {
         syncSurfaceYoloState(data.yolo);
       }

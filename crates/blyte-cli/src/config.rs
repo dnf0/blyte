@@ -157,6 +157,8 @@ pub struct SurfaceConfig {
     pub auth_checks: Vec<CustomAuthCheckConfig>,
     #[serde(default = "default_true")]
     pub web: bool,
+    #[serde(default = "default_true")]
+    pub browser: bool,
     /// Whether to include blyte's built-in `process.md` workflow prompt in the conversation
     /// model's system prompt. Defaults to `true`.
     #[serde(default = "default_true")]
@@ -173,6 +175,7 @@ impl Default for SurfaceConfig {
             land_check: None,
             auth_checks: Vec::new(),
             web: true,
+            browser: true,
             include_default_process: true,
             yolo: false,
         }
@@ -241,6 +244,7 @@ struct PartialSurfaceConfig {
     #[serde(default)]
     auth_checks: Vec<CustomAuthCheckConfig>,
     web: Option<bool>,
+    browser: Option<bool>,
     include_default_process: Option<bool>,
     yolo: Option<bool>,
 }
@@ -317,6 +321,9 @@ fn apply_partial(target: &mut RepoConfig, layer: PartialRepoConfig) {
     }
     if let Some(web) = layer.surface.web {
         target.surface.web = web;
+    }
+    if let Some(browser) = layer.surface.browser {
+        target.surface.browser = browser;
     }
     if let Some(include_default_process) = layer.surface.include_default_process {
         target.surface.include_default_process = include_default_process;

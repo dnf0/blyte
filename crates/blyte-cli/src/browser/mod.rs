@@ -20,6 +20,45 @@ use crate::browser::launch::{LaunchConfig, LaunchedBrowser};
 pub const DEFAULT_MAX_EVAL_BYTES: usize = 32 * 1024;
 /// Default scroll distance in CSS pixels for `up` and `down`.
 pub const DEFAULT_SCROLL_AMOUNT: i32 = 600;
+/// DOM element ID for the non-interactive `blyte is working here` viewport overlay host.
+pub const WORKING_OVERLAY_HOST_ID: &str = "__blyte_working_overlay__";
+/// Self-contained Shadow-DOM script injecting the rust-orange `blyte is working here` viewport overlay.
+pub const WORKING_OVERLAY_SCRIPT: &str = r#"(() => {
+  try {
+    const HOST_ID = "__blyte_working_overlay__";
+    const mount = () => {
+      if (typeof document === "undefined" || !document.documentElement) return;
+      if (document.getElementById(HOST_ID)) return;
+      const host = document.createElement("div");
+      host.id = HOST_ID;
+      host.setAttribute("aria-hidden", "true");
+      host.style.cssText = "position:fixed;inset:0;pointer-events:none;user-select:none;z-index:2147483647;";
+      const shadow = host.attachShadow({ mode: "open" });
+      const style = document.createElement("style");
+      style.textContent = ":host{all:initial;position:fixed;inset:0;pointer-events:none;user-select:none;z-index:2147483647;}" +
+        ".frame{position:fixed;inset:0;border:3px solid #D96B27;box-sizing:border-box;pointer-events:none;user-select:none;z-index:2147483647;}" +
+        ".pill{position:fixed;top:0;left:50%;transform:translateX(-50%);display:inline-flex;align-items:center;gap:8px;background:#B8522A;color:#FFFFFF;border-radius:0 0 12px 12px;padding:6px 14px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:12px;line-height:1;font-weight:600;box-shadow:0 4px 12px rgba(0,0,0,0.25);pointer-events:none;user-select:none;white-space:nowrap;z-index:2147483647;}" +
+        ".mark{display:block;width:14px;height:14px;flex:0 0 auto;}";
+      const frame = document.createElement("div");
+      frame.className = "frame";
+      const pill = document.createElement("div");
+      pill.className = "pill";
+      pill.innerHTML = '<svg class="mark" viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><rect x="13" y="2" width="9" height="9" rx="1.5"/><rect x="2" y="13" width="9" height="9" rx="1.5"/><rect x="13" y="13" width="9" height="9" rx="1.5"/></svg><span>blyte is working here</span>';
+      shadow.appendChild(style);
+      shadow.appendChild(frame);
+      shadow.appendChild(pill);
+      document.documentElement.appendChild(host);
+    };
+    if (typeof document !== "undefined" && document.documentElement) {
+      mount();
+    } else if (typeof document !== "undefined") {
+      document.addEventListener("DOMContentLoaded", mount, { once: true });
+    }
+  } catch (_) {}
+})()"#;
+
+const HIDE_WORKING_OVERLAY_SCRIPT: &str = "(() => { const el = document.getElementById('__blyte_working_overlay__'); if (el) { el.style.display = 'none'; } return true; })()";
+const SHOW_WORKING_OVERLAY_SCRIPT: &str = "(() => { const el = document.getElementById('__blyte_working_overlay__'); if (el) { el.style.display = ''; } return true; })()";
 
 const DEFAULT_LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_SETTLE_DELAY: Duration = Duration::from_millis(150);
@@ -227,6 +266,7 @@ impl BrowserSession {
             thread::sleep(self.settle_delay);
             self.cdp_mut()?.drain_events(Duration::from_millis(20))?;
         }
+        evaluate_working_overlay(self.cdp_mut()?)?;
 
         let (title, final_url) = self.fetch_page_meta()?;
         self.current_title = Some(title.clone());
@@ -525,13 +565,29 @@ impl BrowserSession {
 
     /// Captures a PNG screenshot of the viewport or full scrollable page.
     pub fn screenshot(&mut self, full_page: bool) -> Result<BrowserResult, String> {
-        let res = self.cdp_mut()?.send(
+        let cdp = self.cdp_mut()?;
+        let _ = cdp.send(
+            "Runtime.evaluate",
+            json!({
+                "expression": HIDE_WORKING_OVERLAY_SCRIPT,
+                "returnByValue": true,
+            }),
+        );
+        let capture_res = cdp.send(
             "Page.captureScreenshot",
             json!({
                 "format": "png",
                 "captureBeyondViewport": full_page,
             }),
-        )?;
+        );
+        let _ = cdp.send(
+            "Runtime.evaluate",
+            json!({
+                "expression": SHOW_WORKING_OVERLAY_SCRIPT,
+                "returnByValue": true,
+            }),
+        );
+        let res = capture_res?;
         let base64_data = res
             .get("data")
             .and_then(|v| v.as_str())
@@ -874,6 +930,27 @@ fn enable_cdp_domains(cdp: &mut CdpClient) -> Result<(), String> {
     cdp.send("Runtime.enable", json!({}))?;
     cdp.send("DOM.enable", json!({}))?;
     cdp.send("Accessibility.enable", json!({}))?;
+    install_working_overlay(cdp)?;
+    Ok(())
+}
+
+fn install_working_overlay(cdp: &mut CdpClient) -> Result<(), String> {
+    cdp.send(
+        "Page.addScriptToEvaluateOnNewDocument",
+        json!({ "source": WORKING_OVERLAY_SCRIPT }),
+    )?;
+    evaluate_working_overlay(cdp)?;
+    Ok(())
+}
+
+fn evaluate_working_overlay(cdp: &mut CdpClient) -> Result<(), String> {
+    cdp.send(
+        "Runtime.evaluate",
+        json!({
+            "expression": WORKING_OVERLAY_SCRIPT,
+            "returnByValue": true,
+        }),
+    )?;
     Ok(())
 }
 
