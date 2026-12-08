@@ -502,7 +502,7 @@
 
     function handleInlineCodeDblClick(e) {
       if (!e || !e.target || typeof e.target.closest !== "function") return;
-      const targetEl = e.target.closest("code, a");
+      const targetEl = e.target.closest("code") || e.target.closest("a");
       if (!targetEl) return;
       if (typeof targetEl.closest === "function" && targetEl.closest("pre")) return;
       const sel =
