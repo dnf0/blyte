@@ -1,3 +1,9 @@
+## v0.131.1 (2026-12-08)
+
+### Fix
+
+- **surface**: select and copy full link or inline code on double-click (#682)
+
 ## v0.131.0 (2026-12-08)
 
 ### Feat
