@@ -238,15 +238,37 @@ impl Anthropic {
                     id,
                     content,
                     is_error,
+                    images,
                     ..
                 } => {
-                    // Tool results must be returned as user turns containing tool_result content blocks.
+                    let content_val = if images.is_empty() {
+                        json!(content)
+                    } else {
+                        let mut blocks = Vec::with_capacity(images.len() + 1);
+                        if !content.is_empty() {
+                            blocks.push(json!({
+                                "type": "text",
+                                "text": content,
+                            }));
+                        }
+                        for img in images {
+                            blocks.push(json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": img.mime_type,
+                                    "data": img.data.as_ref(),
+                                },
+                            }));
+                        }
+                        Value::Array(blocks)
+                    };
                     push_block(
                         "user",
                         json!({
                             "type": "tool_result",
                             "tool_use_id": id,
-                            "content": content,
+                            "content": content_val,
                             "is_error": is_error,
                         }),
                     );

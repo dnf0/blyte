@@ -872,10 +872,11 @@ fn command_ceiling(name: &str, args: &Value) -> Duration {
     COMMAND_TIMEOUT
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ToolOutcome {
     pub content: String,
     pub is_error: bool,
+    pub images: Vec<blyte_provider::ImagePart>,
 }
 
 impl ToolOutcome {
@@ -883,13 +884,30 @@ impl ToolOutcome {
         Self {
             content: s.into(),
             is_error: false,
+            images: Vec::new(),
         }
     }
     pub fn err(s: impl Into<String>) -> Self {
         Self {
             content: s.into(),
             is_error: true,
+            images: Vec::new(),
         }
+    }
+    pub fn ok_with_images(s: impl Into<String>, images: Vec<blyte_provider::ImagePart>) -> Self {
+        Self {
+            content: s.into(),
+            is_error: false,
+            images,
+        }
+    }
+    pub fn with_images(mut self, images: Vec<blyte_provider::ImagePart>) -> Self {
+        self.images = images;
+        self
+    }
+    pub fn with_image(mut self, image: blyte_provider::ImagePart) -> Self {
+        self.images.push(image);
+        self
     }
 }
 
@@ -1853,6 +1871,7 @@ fn execute_unbounded(
                         ToolOutcome {
                             content: format!("{banner}\nexit {}\n{body}", o.exit_code),
                             is_error: o.exit_code != 0,
+                            images: Vec::new(),
                         }
                     }
                     Err(e) => ToolOutcome::err(e),
@@ -1865,6 +1884,7 @@ fn execute_unbounded(
                         ToolOutcome {
                             content: format!("exit {}\n{body}", o.exit_code),
                             is_error: o.exit_code != 0,
+                            images: Vec::new(),
                         }
                     }
                     Err(e) => ToolOutcome::err(e),
@@ -3315,5 +3335,25 @@ mod tests {
         );
 
         set_blyte_request(None);
+    }
+
+    #[test]
+    fn tool_outcome_image_helpers_and_default() {
+        let img = blyte_provider::ImagePart::new("image/png", "QUJD");
+        let empty = ToolOutcome::default();
+        assert!(empty.content.is_empty());
+        assert!(!empty.is_error);
+        assert!(empty.images.is_empty());
+
+        let with_one = ToolOutcome::ok("captured").with_image(img.clone());
+        assert_eq!(with_one.content, "captured");
+        assert!(!with_one.is_error);
+        assert_eq!(with_one.images, vec![img.clone()]);
+
+        let with_many = ToolOutcome::ok_with_images("captured", vec![img.clone()]);
+        assert_eq!(with_many, with_one);
+
+        let via_builder = ToolOutcome::ok("captured").with_images(vec![img]);
+        assert_eq!(via_builder, with_one);
     }
 }

@@ -51,6 +51,7 @@ fn the_newest_message_block_is_a_cache_breakpoint() {
             name: "read".into(),
             content: "A".into(),
             is_error: false,
+            images: Vec::new(),
         },
     ]));
     let msgs = b["messages"].as_array().unwrap();
@@ -99,6 +100,7 @@ fn rolling_breakpoints_stay_within_four_limit_for_large_tool_turns() {
             name: "read".into(),
             content: format!("content-{i}"),
             is_error: false,
+            images: Vec::new(),
         });
     }
     messages.push(Message::Assistant("analyzed".into()));

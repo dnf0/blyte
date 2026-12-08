@@ -559,6 +559,24 @@ mod arc_str_serde {
     }
 }
 
+/// An image attachment: its MIME type and its bytes, base64-encoded (standard alphabet, padded).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImagePart {
+    pub mime_type: String,
+    #[serde(with = "arc_str_serde")]
+    pub data: std::sync::Arc<str>,
+}
+
+impl ImagePart {
+    /// Creates an [`ImagePart`] from a MIME type and base64-encoded image payload.
+    pub fn new(mime_type: impl Into<String>, data: impl Into<std::sync::Arc<str>>) -> Self {
+        Self {
+            mime_type: mime_type.into(),
+            data: data.into(),
+        }
+    }
+}
+
 /// One part of a multipart user message.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum UserPart {
@@ -600,6 +618,8 @@ pub enum Message {
         name: String,
         content: String,
         is_error: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImagePart>,
     },
 }
 
@@ -1479,6 +1499,40 @@ mod tests {
             ProviderError::Transport("timeout".into()).retry_after(),
             None
         );
+    }
+
+    #[test]
+    fn test_tool_result_serde_backward_compatibility_and_images_roundtrip() {
+        let legacy_json =
+            r#"{"ToolResult":{"id":"c1","name":"read","content":"ok","is_error":false}}"#;
+        let decoded: Message = serde_json::from_str(legacy_json).expect("legacy ToolResult JSON");
+        assert_eq!(
+            decoded,
+            Message::ToolResult {
+                id: "c1".into(),
+                name: "read".into(),
+                content: "ok".into(),
+                is_error: false,
+                images: Vec::new(),
+            }
+        );
+
+        let reserialized = serde_json::to_value(&decoded).expect("serialize empty images");
+        assert!(
+            reserialized["ToolResult"].get("images").is_none(),
+            "empty images must be omitted from JSON: {reserialized}"
+        );
+
+        let with_image = Message::ToolResult {
+            id: "c2".into(),
+            name: "browser_screenshot".into(),
+            content: "captured viewport".into(),
+            is_error: false,
+            images: vec![ImagePart::new("image/png", "QUJD")],
+        };
+        let encoded = serde_json::to_string(&with_image).expect("serialize with image");
+        let roundtripped: Message = serde_json::from_str(&encoded).expect("deserialize with image");
+        assert_eq!(roundtripped, with_image);
     }
 }
 

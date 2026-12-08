@@ -257,6 +257,7 @@ impl McpToolAccess for ParallelMcp {
             Some(ToolOutcome {
                 content: format!("lookup:{key}"),
                 is_error: false,
+                images: Vec::new(),
             })
         } else if name == "mcp__srv__mutate" {
             let now = self.serial_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
@@ -266,6 +267,7 @@ impl McpToolAccess for ParallelMcp {
             Some(ToolOutcome {
                 content: format!("mutate:{key}"),
                 is_error: false,
+                images: Vec::new(),
             })
         } else {
             None
@@ -1448,6 +1450,7 @@ fn cancel_between_parallel_and_serialized_tool_batches_records_interrupted_resul
                 name,
                 content,
                 is_error,
+                ..
             } => Some((id.as_str(), name.as_str(), *is_error, content.as_str())),
             _ => None,
         })

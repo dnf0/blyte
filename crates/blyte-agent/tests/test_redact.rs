@@ -247,6 +247,7 @@ fn redact_request_covers_system_messages_tool_results_and_tool_arguments() {
                 name: "run_tool".into(),
                 content: format!("result has {secret}"),
                 is_error: false,
+                images: Vec::new(),
             },
         ],
         tools: vec![],
@@ -308,6 +309,7 @@ fn redact_request_leaves_tool_definitions_ids_and_names() {
                 name: secret.into(),
                 content: "clean".into(),
                 is_error: false,
+                images: Vec::new(),
             },
         ],
         tools: vec![tool.clone()],
@@ -343,6 +345,7 @@ fn redact_request_leaves_tool_definitions_ids_and_names() {
             name: secret.into(),
             content: "clean".into(),
             is_error: false,
+            images: Vec::new(),
         }
     );
 }
@@ -366,6 +369,7 @@ fn redact_request_without_known_values_is_identity() {
                 name: "read".into(),
                 content: "tool output".into(),
                 is_error: false,
+                images: Vec::new(),
             },
         ],
         tools: vec![ToolSpec {
@@ -586,6 +590,7 @@ fn runner_redacts_rules_file_in_system_prompt_and_tool_results_sent_to_provider(
         name: "read".into(),
         content: format!("prior output {secret}"),
         is_error: false,
+        images: Vec::new(),
     }]);
     let (outcome, _report) = runner.run(&mut state);
     assert_eq!(outcome, Outcome::Verified);

@@ -307,3 +307,99 @@ fn pending_user_parts_are_sent_with_the_next_prompt_only() {
         ]
     );
 }
+
+#[test]
+fn runner_propagates_tool_outcome_images_into_tool_result_messages() {
+    use blyte_agent::tools::{self, McpToolAccess, ToolOutcome};
+    use blyte_provider::{ImagePart, ToolSpec};
+    use std::path::Path;
+    use std::sync::Arc;
+
+    struct ScreenshotMcp;
+    impl McpToolAccess for ScreenshotMcp {
+        fn tool_specs(&self) -> Vec<ToolSpec> {
+            vec![ToolSpec {
+                name: "mcp__browser__screenshot".into(),
+                description: "Take a screenshot".into(),
+                parameters: json!({"type": "object"}),
+            }]
+        }
+
+        fn execute(
+            &self,
+            name: &str,
+            _args: &serde_json::Value,
+            _root: &Path,
+        ) -> Option<ToolOutcome> {
+            if name == "mcp__browser__screenshot" {
+                Some(ToolOutcome::ok_with_images(
+                    "screenshot captured",
+                    vec![ImagePart::new("image/png", "QUJD")],
+                ))
+            } else {
+                None
+            }
+        }
+    }
+
+    let prev_local = tools::mcp_tools_override();
+    tools::set_mcp_tools(Some(Arc::new(ScreenshotMcp)));
+
+    let dir = tempfile::tempdir().unwrap();
+    let p = Scripted {
+        script: Mutex::new(vec![
+            Response {
+                text: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "mcp__browser__screenshot".into(),
+                    arguments: json!({}),
+                    signature: None,
+                }],
+                ..Default::default()
+            },
+            Response {
+                text: "Looks good.".into(),
+                ..Default::default()
+            },
+        ]),
+        seen: Mutex::new(Vec::new()),
+    };
+    let runner = Runner {
+        provider: &p,
+        shell: &LocalShell,
+        fs: &LocalFs,
+        context: &Conversational,
+        root: dir.path().to_path_buf(),
+        budget: Budget {
+            max_turns: 5,
+            max_gate_attempts: 1,
+            max_duration: None,
+        },
+        rollback: false,
+        on_event: None,
+        research: false,
+        claim_check: false,
+        base_check: blyte_agent::run::BaseCheck::None,
+    };
+    let mut state = State::new("check page", "");
+    state.brief.instructions = Some("Test instructions.\n".into());
+    state.runtime.conversation = Some(Vec::new());
+
+    let (outcome, _) = runner.run(&mut state);
+    tools::restore_mcp_tools_override(prev_local);
+
+    assert_eq!(outcome, Outcome::Finished);
+    let seen = p.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(
+        seen[1].messages.last(),
+        Some(&Message::ToolResult {
+            id: "c1".into(),
+            name: "mcp__browser__screenshot".into(),
+            content: "screenshot captured".into(),
+            is_error: false,
+            images: vec![ImagePart::new("image/png", "QUJD")],
+        })
+    );
+}

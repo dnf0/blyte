@@ -1123,12 +1123,28 @@ fn build_contents(req: &Request) -> Vec<Value> {
                 name,
                 content,
                 is_error,
+                images,
                 ..
             } => {
-                let part = json!({"functionResponse": {
+                let mut fr = json!({
                     "name": name,
                     "response": {"output": content, "error": is_error}
-                }});
+                });
+                if !images.is_empty() {
+                    let img_parts: Vec<Value> = images
+                        .iter()
+                        .map(|img| {
+                            json!({
+                                "inlineData": {
+                                    "mimeType": img.mime_type,
+                                    "data": img.data.as_ref(),
+                                }
+                            })
+                        })
+                        .collect();
+                    fr["parts"] = json!(img_parts);
+                }
+                let part = json!({"functionResponse": fr});
                 if matches!(prev, Some(Message::ToolResult { .. })) {
                     push_part(&mut contents, part);
                 } else {

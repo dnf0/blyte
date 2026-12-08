@@ -101,6 +101,7 @@ fn the_body_is_a_stateless_streaming_responses_request() {
                 name: "read".into(),
                 content: "A".into(),
                 is_error: false,
+                images: Vec::new(),
             },
         ],
         tools: vec![ToolSpec {
@@ -559,4 +560,73 @@ fn response_incomplete_records_finish_reason_and_usage() {
         "event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{}}\n\n";
     let r3 = ChatGpt::parse_sse(sse_minimal).unwrap();
     assert_eq!(r3.finish_reason.as_deref(), Some("incomplete"));
+}
+
+#[test]
+fn tool_result_images_wire_shape() {
+    use blyte_provider::ImagePart;
+
+    let h = home(json!({"tokens": {"access_token": jwt(NOW + 3600, "a"), "account_id": "a"}}));
+    let p = ChatGpt::from_codex_home(h.path(), NOW)
+        .unwrap()
+        .with_model("gpt-5.5");
+
+    let empty_body = p.body(&Request {
+        messages: vec![
+            Message::User("check page".into()),
+            Message::ToolCall {
+                id: "c1".into(),
+                name: "browser_screenshot".into(),
+                arguments: json!({}),
+                signature: None,
+            },
+            Message::ToolResult {
+                id: "c1".into(),
+                name: "browser_screenshot".into(),
+                content: "text only".into(),
+                is_error: false,
+                images: Vec::new(),
+            },
+        ],
+        ..Default::default()
+    });
+    assert_eq!(
+        empty_body["input"][2],
+        json!({
+            "type": "function_call_output",
+            "call_id": "c1",
+            "output": "text only"
+        })
+    );
+
+    let img_body = p.body(&Request {
+        messages: vec![
+            Message::User("check page".into()),
+            Message::ToolCall {
+                id: "c1".into(),
+                name: "browser_screenshot".into(),
+                arguments: json!({}),
+                signature: None,
+            },
+            Message::ToolResult {
+                id: "c1".into(),
+                name: "browser_screenshot".into(),
+                content: "captured viewport".into(),
+                is_error: false,
+                images: vec![ImagePart::new("image/png", "QUJD")],
+            },
+        ],
+        ..Default::default()
+    });
+    assert_eq!(
+        img_body["input"][2],
+        json!({
+            "type": "function_call_output",
+            "call_id": "c1",
+            "output": [
+                {"type": "input_text", "text": "captured viewport"},
+                {"type": "input_image", "image_url": "data:image/png;base64,QUJD"}
+            ]
+        })
+    );
 }

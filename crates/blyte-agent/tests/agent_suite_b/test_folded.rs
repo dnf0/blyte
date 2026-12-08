@@ -21,6 +21,7 @@ fn result(n: usize, body: &str) -> Message {
         name: "bash".into(),
         content: body.into(),
         is_error: false,
+        images: Vec::new(),
     }
 }
 
@@ -409,4 +410,58 @@ fn cached_fold_plan_and_digests_match_across_growing_and_mutated_history() {
         assert_eq!(strategy.folds(&session_b), exp_b_folds);
         assert_eq!(strategy.build(&st, &session_b), exp_b_built);
     }
+}
+
+#[test]
+fn approx_tokens_and_digest_handle_tool_result_images() {
+    use blyte_provider::ImagePart;
+
+    let secret_b64 = "SECRETTOOLSCREENSHOTBASE64DATA9876543210";
+    let tool_msg = Message::ToolResult {
+        id: "c1".into(),
+        name: "browser_screenshot".into(),
+        content: "captured viewport".into(),
+        is_error: false,
+        images: vec![
+            ImagePart::new("image/png", secret_b64),
+            ImagePart::new("image/webp", secret_b64),
+        ],
+    };
+    assert_eq!(
+        blyte_agent::context::approx_tokens(&tool_msg),
+        "captured viewport".len() / 4 + 2 * IMAGE_TOKEN_ESTIMATE
+    );
+
+    let st = State::new("inspect ui", "");
+    let mut h = vec![
+        Message::User("Begin. inspect ui".into()),
+        Message::ToolCall {
+            id: "c0".into(),
+            name: "browser_screenshot".into(),
+            arguments: json!({"url": "https://example.com"}),
+            signature: None,
+        },
+        Message::ToolResult {
+            id: "c0".into(),
+            name: "browser_screenshot".into(),
+            content: "captured viewport".into(),
+            is_error: false,
+            images: vec![ImagePart::new("image/png", secret_b64)],
+        },
+    ];
+    for i in 1..=20 {
+        h.push(Message::Assistant(format!("checking thing{i}")));
+        h.push(call(i));
+        h.push(result(i, &"x".repeat(400)));
+    }
+    let out = Folded {
+        budget_tokens: 1_500,
+    }
+    .build(&st, &h);
+    let all_digests = digests(&out);
+    assert!(!all_digests.is_empty(), "expected at least one fold");
+    let first = &all_digests[0];
+    assert!(first.contains("browser_screenshot"), "{first}");
+    assert!(first.contains("[1 image(s)]"), "{first}");
+    assert!(!first.contains(secret_b64), "{first}");
 }

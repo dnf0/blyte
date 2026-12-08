@@ -96,6 +96,7 @@ fn tool_call_and_tool_result_wire_shape() {
                 name: "bash".into(),
                 content: "Cargo.toml\nsrc\n".into(),
                 is_error: false,
+                images: Vec::new(),
             },
         ],
         tools: vec![tool()],
@@ -501,12 +502,14 @@ fn assistant_prose_and_consecutive_tool_calls_merge_into_single_assistant_messag
                 name: "read".into(),
                 content: "fn a() {}".into(),
                 is_error: false,
+                images: Vec::new(),
             },
             Message::ToolResult {
                 id: "c2".into(),
                 name: "bash".into(),
                 content: "a.rs".into(),
                 is_error: false,
+                images: Vec::new(),
             },
             Message::ToolCall {
                 id: "c3".into(),
@@ -555,4 +558,68 @@ fn assistant_prose_and_consecutive_tool_calls_merge_into_single_assistant_messag
     assert_eq!(second_calls.len(), 2);
     assert_eq!(second_calls[0]["id"], "c3");
     assert_eq!(second_calls[1]["id"], "c4");
+}
+
+#[test]
+fn tool_result_images_wire_shape() {
+    use blyte_provider::ImagePart;
+
+    let _guard = ENV_LOCK.lock().unwrap();
+    let empty_body = ollama_cloud().body(&Request {
+        messages: vec![
+            Message::User("check page".into()),
+            Message::ToolCall {
+                id: "c1".into(),
+                name: "browser_screenshot".into(),
+                arguments: json!({}),
+                signature: None,
+            },
+            Message::ToolResult {
+                id: "c1".into(),
+                name: "browser_screenshot".into(),
+                content: "text only".into(),
+                is_error: false,
+                images: Vec::new(),
+            },
+        ],
+        ..Default::default()
+    });
+    assert_eq!(
+        empty_body["messages"][2],
+        json!({
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": "text only"
+        })
+    );
+    assert!(empty_body["messages"][2].get("images").is_none());
+
+    let img_body = ollama_cloud().body(&Request {
+        messages: vec![
+            Message::User("check page".into()),
+            Message::ToolCall {
+                id: "c1".into(),
+                name: "browser_screenshot".into(),
+                arguments: json!({}),
+                signature: None,
+            },
+            Message::ToolResult {
+                id: "c1".into(),
+                name: "browser_screenshot".into(),
+                content: "captured viewport".into(),
+                is_error: false,
+                images: vec![ImagePart::new("image/png", "QUJD")],
+            },
+        ],
+        ..Default::default()
+    });
+    assert_eq!(
+        img_body["messages"][2],
+        json!({
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": "captured viewport",
+            "images": ["QUJD"]
+        })
+    );
 }

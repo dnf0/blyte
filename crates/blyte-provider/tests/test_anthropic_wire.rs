@@ -159,6 +159,7 @@ fn tool_call_and_tool_result_wire_shape() {
                 name: "read_file".into(),
                 content: "pub fn bar() {}".into(),
                 is_error: false,
+                images: Vec::new(),
             },
         ],
         tools: vec![tool()],
@@ -456,5 +457,106 @@ fn consecutive_user_and_user_parts_coalesce_into_single_turn() {
                 }
             ]
         })
+    );
+}
+
+#[test]
+fn tool_result_images_wire_shape() {
+    use blyte_provider::ImagePart;
+
+    let _guard = ENV_LOCK.lock().unwrap();
+    let empty_body = anthropic().body(&Request {
+        messages: vec![
+            Message::User("check page".into()),
+            Message::ToolCall {
+                id: "toolu_1".into(),
+                name: "browser_screenshot".into(),
+                arguments: json!({}),
+                signature: None,
+            },
+            Message::ToolResult {
+                id: "toolu_1".into(),
+                name: "browser_screenshot".into(),
+                content: "text only".into(),
+                is_error: false,
+                images: Vec::new(),
+            },
+        ],
+        ..Default::default()
+    });
+    assert_eq!(
+        empty_body["messages"][2]["content"][0]["content"],
+        json!("text only")
+    );
+
+    let img_body = anthropic().body(&Request {
+        messages: vec![
+            Message::User("check page".into()),
+            Message::ToolCall {
+                id: "toolu_1".into(),
+                name: "browser_screenshot".into(),
+                arguments: json!({}),
+                signature: None,
+            },
+            Message::ToolResult {
+                id: "toolu_1".into(),
+                name: "browser_screenshot".into(),
+                content: "captured viewport".into(),
+                is_error: false,
+                images: vec![ImagePart::new("image/png", "QUJD")],
+            },
+        ],
+        ..Default::default()
+    });
+    assert_eq!(
+        img_body["messages"][2]["content"][0],
+        json!({
+            "type": "tool_result",
+            "tool_use_id": "toolu_1",
+            "content": [
+                {"type": "text", "text": "captured viewport"},
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": "QUJD"
+                    }
+                }
+            ],
+            "is_error": false,
+            "cache_control": {"type": "ephemeral"}
+        })
+    );
+
+    let image_only_body = anthropic().body(&Request {
+        messages: vec![
+            Message::User("check page".into()),
+            Message::ToolCall {
+                id: "toolu_2".into(),
+                name: "browser_screenshot".into(),
+                arguments: json!({}),
+                signature: None,
+            },
+            Message::ToolResult {
+                id: "toolu_2".into(),
+                name: "browser_screenshot".into(),
+                content: String::new(),
+                is_error: false,
+                images: vec![ImagePart::new("image/png", "QUJD")],
+            },
+        ],
+        ..Default::default()
+    });
+    assert_eq!(
+        image_only_body["messages"][2]["content"][0]["content"],
+        json!([{
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": "QUJD"
+            }
+        }])
     );
 }
