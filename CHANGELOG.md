@@ -1,3 +1,9 @@
+## v0.130.0 (2026-12-08)
+
+### Feat
+
+- **provider,agent,browser**: add multimodal tool-result images and pure-Rust CDP browser engine (#678)
+
 ## v0.129.0 (2026-12-08)
 
 ### Feat
