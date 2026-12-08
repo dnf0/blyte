@@ -1413,17 +1413,17 @@
       if (!stopBtn) return;
       if (stateValue === "confirm") {
         stopBtn.disabled = false;
-        stopBtn.textContent = "Stop this surface?";
+        stopBtn.textContent = "Close this surface?";
         stopBtn.className = "surface-switcher-stop-btn surface-switcher-stop-confirm";
         stopBtn.setAttribute("data-stop-state", "confirm");
       } else if (stateValue === "force") {
         stopBtn.disabled = false;
-        stopBtn.textContent = "Force stop?";
+        stopBtn.textContent = "Force close?";
         stopBtn.className = "surface-switcher-stop-btn surface-switcher-stop-confirm";
         stopBtn.setAttribute("data-stop-state", "force");
       } else {
         stopBtn.disabled = false;
-        stopBtn.textContent = "Stop";
+        stopBtn.textContent = "Close";
         stopBtn.className = "surface-switcher-stop-btn";
         stopBtn.setAttribute("data-stop-state", "idle");
       }
@@ -1803,6 +1803,7 @@
         const stopBtn = document.createElement("button");
         stopBtn.type = "button";
         stopBtn.setAttribute("data-stop-surface-id", idStr);
+        stopBtn.setAttribute("title", "Close surface (chat history stays saved)");
         applyStopButtonState(stopBtn, stopState);
         stopBtn.addEventListener("click", (e) => {
           if (e && typeof e.stopPropagation === "function") {
@@ -1822,7 +1823,7 @@
           }
           const isForce = currentStopState === "force";
           stopBtn.disabled = true;
-          stopBtn.textContent = "Stopping\u2026";
+          stopBtn.textContent = "Closing\u2026";
           if (isCurrent) {
             stopCurrentSurface(idStr, nameStr, stopBtn, stopErrorEl, isForce, list);
           } else {

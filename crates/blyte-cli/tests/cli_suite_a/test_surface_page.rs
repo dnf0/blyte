@@ -5254,14 +5254,15 @@ const assert = require("assert");
     return { ok: true, status: 202, async json() { return { stopping: true }; } };
   };
   const stopBtn = afterReopenNodes.find(n => n.className.includes("surface-switcher-stop-btn"));
-  assert.ok(stopBtn, "expected stop button on current surface row");
-  assert.strictEqual(stopBtn.textContent, "Stop");
+  assert.ok(stopBtn, "expected close button on current surface row");
+  assert.strictEqual(stopBtn.textContent, "Close");
+  assert.strictEqual(stopBtn.getAttribute("title"), "Close surface (chat history stays saved)");
   const clickStop = stopBtn.listeners.get("click")[0];
 
   clickStop({ stopPropagation() {} });
   assert.strictEqual(stopCalls.length, 0);
   assert.strictEqual(confirmCalls, 0);
-  assert.strictEqual(stopBtn.textContent, "Stop this surface?");
+  assert.strictEqual(stopBtn.textContent, "Close this surface?");
 
   clickStop({ stopPropagation() {} });
   await new Promise(r => setImmediate(r));
@@ -7028,11 +7029,11 @@ const assert = require("assert");
   }
 
   const stopBtn = findStopBtn(listEl);
-  assert.ok(stopBtn, "surface switcher must render a Stop button for the current surface");
-  assert.strictEqual(stopBtn.textContent, "Stop");
+  assert.ok(stopBtn, "surface switcher must render a Close button for the current surface");
+  assert.strictEqual(stopBtn.textContent, "Close");
 
   await stopBtn.triggerClick();
-  assert.strictEqual(stopBtn.textContent, "Stop this surface?");
+  assert.strictEqual(stopBtn.textContent, "Close this surface?");
   assert.strictEqual(calls.length, 0);
 
   await stopBtn.triggerClick();
@@ -7041,7 +7042,7 @@ const assert = require("assert");
   assert.strictEqual(calls[0].opts.method, "POST");
   assert.strictEqual(calls[0].opts.headers["X-Blyte-Token"], "tok-stop-ui");
   assert.strictEqual(calls[0].opts.body, "{}");
-  assert.strictEqual(stopBtn.textContent, "Force stop?");
+  assert.strictEqual(stopBtn.textContent, "Force close?");
   assert.strictEqual(stopBtn.disabled, false);
 
   await stopBtn.triggerClick();
@@ -15931,11 +15932,11 @@ fn surface_switcher_stop_non_current_redirect_on_current_and_reload_all_stale() 
   );
 
   const betaStopBtn = collectAll(listEl, n => n.getAttribute("data-stop-surface-id") === "s-other")[0];
-  assert.ok(betaStopBtn, "switcher must render a Stop button on non-current surfaces");
-  assert.strictEqual(betaStopBtn.textContent, "Stop");
+  assert.ok(betaStopBtn, "switcher must render a Close button on non-current surfaces");
+  assert.strictEqual(betaStopBtn.textContent, "Close");
 
   await betaStopBtn.trigger("click");
-  assert.strictEqual(betaStopBtn.textContent, "Stop this surface?");
+  assert.strictEqual(betaStopBtn.textContent, "Close this surface?");
   assert.strictEqual(requests.filter(r => r.url === "/api/surfaces/stop").length, 0);
 
   await betaStopBtn.trigger("click");
