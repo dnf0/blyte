@@ -499,7 +499,8 @@ fn loopback_http_json(
                             if let Some((name, value)) = line.split_once(':') {
                                 if name.trim().eq_ignore_ascii_case("content-length") {
                                     if let Ok(len) = value.trim().parse::<usize>() {
-                                        expected_total_len = Some(end + 4 + len);
+                                        expected_total_len =
+                                            Some(end.saturating_add(4).saturating_add(len));
                                     }
                                 } else if name.trim().eq_ignore_ascii_case("transfer-encoding")
                                     && value.to_ascii_lowercase().contains("chunked")
@@ -686,6 +687,42 @@ mod tests {
         let before_epoch = UNIX_EPOCH - Duration::from_secs(1);
         let err = system_time_nanos(before_epoch).expect_err("clock before UNIX_EPOCH must fail");
         assert!(err.contains("UNIX_EPOCH"), "err={err}");
+    }
+
+    #[test]
+    fn loopback_http_json_returns_promptly_on_keepalive_content_length() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut req_buf = [0u8; 512];
+            let _ = stream.read(&mut req_buf);
+            let body = r#"[{"type":"page","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/page/1"}]"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).expect("write response");
+            stream.flush().expect("flush");
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let started = Instant::now();
+        let val = loopback_http_json(port, "GET", "/json/list", Duration::from_secs(2))
+            .expect("must parse keep-alive response without waiting for EOF");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "must return immediately once Content-Length arrives, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            val[0]["webSocketDebuggerUrl"].as_str(),
+            Some("ws://127.0.0.1:9222/devtools/page/1")
+        );
+        let _ = done_tx.send(());
+        server.join().expect("server join");
     }
 
     #[cfg(unix)]
