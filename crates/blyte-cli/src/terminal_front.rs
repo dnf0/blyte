@@ -134,6 +134,7 @@ pub fn render_entry(entry: &Entry) -> Option<String> {
             }
         }
         EntryBody::ContextReset => Some("--- Context reset ---".to_string()),
+        EntryBody::QueuedCancelled { seq } => Some(format!("cancelled queued #{seq}")),
     }
 }
 

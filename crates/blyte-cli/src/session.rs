@@ -15,6 +15,7 @@ const SEEN_GRACE_WINDOW: Duration = Duration::from_secs(2);
 pub const SHELL_TIMEOUT: Duration = Duration::from_secs(300);
 pub const SHELL_MAX_OUTPUT_BYTES: usize = 128 * 1024;
 pub const SHELL_CONTEXT_MAX_OUTPUT_BYTES: usize = 48 * 1024;
+const QUEUED_SHELL_SEQ_BASE: u64 = 1_000_000_000;
 
 pub const RESTART_NOTICE_TEXT: &str =
     "blyte restarted: the entries above are from before; the model does not remember them";
@@ -176,6 +177,10 @@ pub enum EntryBody {
         timed_out: bool,
     },
     ContextReset,
+    /// Marks a previously queued chat message or shell command as cancelled before execution.
+    QueuedCancelled {
+        seq: u64,
+    },
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -288,6 +293,10 @@ enum EntryBodyWire {
         timed_out: bool,
     },
     ContextReset,
+    QueuedCancelled {
+        #[serde(rename = "target_seq")]
+        seq: u64,
+    },
 }
 
 impl From<EntryBody> for EntryBodyWire {
@@ -466,6 +475,7 @@ impl From<EntryBody> for EntryBodyWire {
                 timed_out,
             },
             EntryBody::ContextReset => EntryBodyWire::ContextReset,
+            EntryBody::QueuedCancelled { seq } => EntryBodyWire::QueuedCancelled { seq },
         }
     }
 }
@@ -660,6 +670,7 @@ impl TryFrom<EntryBodyWire> for EntryBody {
                 timed_out,
             },
             EntryBodyWire::ContextReset => EntryBody::ContextReset,
+            EntryBodyWire::QueuedCancelled { seq } => EntryBody::QueuedCancelled { seq },
         };
         Ok(body)
     }
@@ -1047,6 +1058,7 @@ pub struct ShellCommandResult {
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct QueuedShellCommand {
+    pub seq: u64,
     pub queued: bool,
     pub command: String,
     pub quiet: bool,
@@ -1775,8 +1787,18 @@ pub fn has_unconsumed_context_reset(entries: &[Entry]) -> bool {
 /// after the last `EntryBody::ContextReset` entry.
 pub fn replay_conversation_from_entries(entries: &[Entry]) -> Vec<blyte_provider::Message> {
     let active = entries_after_last_context_reset(entries);
+    let cancelled_seqs: std::collections::HashSet<u64> = active
+        .iter()
+        .filter_map(|e| match e.body {
+            EntryBody::QueuedCancelled { seq } => Some(seq),
+            _ => None,
+        })
+        .collect();
     let mut messages = Vec::new();
     for entry in active {
+        if cancelled_seqs.contains(&entry.seq) {
+            continue;
+        }
         match &entry.body {
             EntryBody::UserMessage { text, .. } => {
                 if !text.trim().is_empty() {
@@ -1916,6 +1938,7 @@ fn trim_leading_utf8_continuations(bytes: &[u8]) -> (&[u8], usize) {
 }
 
 struct PendingShellRequest {
+    seq: Option<u64>,
     root: PathBuf,
     command: String,
     timeout: Duration,
@@ -1937,6 +1960,7 @@ struct ApprovalRecord {
 }
 
 struct QueuedMessage {
+    seq: Option<u64>,
     request_id: String,
     prompt: String,
     reports: Vec<Attachment>,
@@ -2319,6 +2343,7 @@ impl TurnTelemetry {
 struct SessionState {
     entries: Vec<Entry>,
     last_seq: u64,
+    next_queued_shell_seq: u64,
     log: Option<EntryLog>,
     attachments_root: Option<PathBuf>,
     write_failure_noticed: bool,
@@ -2452,6 +2477,31 @@ impl SessionState {
         format!("{}-{}", self.session_prefix, self.request_seq)
     }
 
+    fn next_queued_shell_seq(&mut self) -> u64 {
+        self.next_queued_shell_seq = self.next_queued_shell_seq.max(self.last_seq) + 1;
+        self.next_queued_shell_seq
+    }
+
+    fn cancel_queued(&mut self, target_seq: u64) -> bool {
+        let removed = if let Some(idx) = self.queue.iter().position(|m| m.seq == Some(target_seq)) {
+            self.queue.remove(idx);
+            true
+        } else if let Some(idx) = self
+            .pending_shells
+            .iter()
+            .position(|s| s.seq == Some(target_seq))
+        {
+            self.pending_shells.remove(idx);
+            true
+        } else {
+            false
+        };
+        if removed {
+            self.push_entry(EntryBody::QueuedCancelled { seq: target_seq });
+        }
+        removed
+    }
+
     fn cancel_active_turn(&mut self) -> (bool, bool) {
         if let Some(cancel) = &self.current_cancel {
             cancel.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2581,6 +2631,7 @@ impl Shared {
             state: Mutex::new(SessionState {
                 entries: Vec::new(),
                 last_seq: 0,
+                next_queued_shell_seq: QUEUED_SHELL_SEQ_BASE,
                 log: None,
                 attachments_root: None,
                 write_failure_noticed: false,
@@ -2698,19 +2749,29 @@ impl Shared {
             Some(idx) => &entries[idx + 1..],
             None => &entries[..],
         };
+        let cancelled_trailing: std::collections::HashSet<u64> = trailing_entries
+            .iter()
+            .filter_map(|e| match e.body {
+                EntryBody::QueuedCancelled { seq } => Some(seq),
+                _ => None,
+            })
+            .collect();
         let interrupted = trailing_entries.iter().any(|e| {
-            !is_restart_notice(&e.body)
+            !cancelled_trailing.contains(&e.seq)
+                && !is_restart_notice(&e.body)
                 && !matches!(
                     e.body,
                     EntryBody::ShellCommand { .. }
                         | EntryBody::ModelChanged { .. }
                         | EntryBody::EffortChanged { .. }
                         | EntryBody::ContextReset
+                        | EntryBody::QueuedCancelled { .. }
                 )
         });
         let mut state = SessionState {
             entries,
             last_seq,
+            next_queued_shell_seq: last_seq.max(QUEUED_SHELL_SEQ_BASE),
             log,
             attachments_root,
             write_failure_noticed: false,
@@ -3351,6 +3412,7 @@ impl Session {
             });
             let request_id = state.next_request_id();
             let item = QueuedMessage {
+                seq: Some(seq),
                 request_id,
                 prompt: text.to_string(),
                 reports,
@@ -3394,7 +3456,7 @@ impl Session {
         }
         let held = state.effective_peer_count() >= MAX_PEER_TURNS;
         let queued = state.busy || !state.queue.is_empty();
-        state.push_entry(EntryBody::PeerMessage {
+        let seq = state.push_entry(EntryBody::PeerMessage {
             from_name: from_name.to_string(),
             from_repository: from_repository.to_string(),
             text: text.to_string(),
@@ -3403,6 +3465,7 @@ impl Session {
         });
         let request_id = state.next_request_id();
         state.queue.push_back(QueuedMessage {
+            seq: Some(seq),
             request_id,
             prompt: full_prompt,
             reports: Vec::new(),
@@ -3483,6 +3546,27 @@ impl Session {
             cancelled: kind != CancelKind::None,
             kind,
         })
+    }
+
+    /// Cancels a queued chat message or queued `!` / `!!` shell command matching `target_seq`
+    /// before it starts executing.
+    pub fn cancel_queued(&self, target_seq: u64) -> Result<bool, String> {
+        let cancelled = {
+            let mut state = self
+                .guard
+                .shared
+                .state
+                .lock()
+                .map_err(|_| "session state mutex is poisoned".to_string())?;
+            if state.closed {
+                return Err("session is closed".to_string());
+            }
+            state.cancel_queued(target_seq)
+        };
+        if cancelled {
+            self.guard.shared.log_cv.notify_all();
+        }
+        Ok(cancelled)
     }
 
     /// Returns the currently active in-flight streaming assistant draft, if any.
@@ -3653,6 +3737,7 @@ impl Session {
             state.set_unread_reply(false);
             state.current_doing = Some(format!("! {trimmed}"));
             state.pending_shells.push_back(PendingShellRequest {
+                seq: None,
                 root,
                 command: trimmed.to_string(),
                 timeout,
@@ -3691,7 +3776,7 @@ impl Session {
         if trimmed.is_empty() {
             return Err(ShellRunError::EmptyCommand);
         }
-        let (rx_opt, denied, sync_needed) = {
+        let (rx_opt, queued_seq, denied, sync_needed) = {
             let mut state = self.guard.shared.lock_state();
             if state.closed {
                 return Err(ShellRunError::Failed("session is closed".to_string()));
@@ -3712,6 +3797,7 @@ impl Session {
                 state.surface_state = SurfaceState::Working;
                 state.current_doing = Some(format!("! {trimmed}"));
                 state.pending_shells.push_back(PendingShellRequest {
+                    seq: None,
                     root,
                     command: trimmed.to_string(),
                     timeout,
@@ -3720,10 +3806,11 @@ impl Session {
                     cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     reply: Some(tx),
                 });
-                (Some(rx), false, false)
+                (Some(rx), None, false, false)
             } else if interrupt {
                 let (tx, rx) = std::sync::mpsc::channel();
                 state.pending_shells.push_front(PendingShellRequest {
+                    seq: None,
                     root,
                     command: trimmed.to_string(),
                     timeout,
@@ -3733,9 +3820,11 @@ impl Session {
                     reply: Some(tx),
                 });
                 let (denied, sync_needed) = state.cancel_active_turn();
-                (Some(rx), denied, sync_needed)
+                (Some(rx), None, denied, sync_needed)
             } else {
+                let seq = state.next_queued_shell_seq();
                 state.pending_shells.push_back(PendingShellRequest {
+                    seq: Some(seq),
                     root,
                     command: trimmed.to_string(),
                     timeout,
@@ -3744,7 +3833,7 @@ impl Session {
                     cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     reply: None,
                 });
-                (None, false, false)
+                (None, Some(seq), false, false)
             }
         };
         if sync_needed {
@@ -3761,6 +3850,7 @@ impl Session {
                 .map_err(|_| ShellRunError::Failed("session worker stopped".to_string()))?
                 .map(ShellSubmission::Completed),
             None => Ok(ShellSubmission::Queued(QueuedShellCommand {
+                seq: queued_seq.unwrap_or(0),
                 queued: true,
                 command: trimmed.to_string(),
                 quiet: !wake_model,
@@ -3954,7 +4044,7 @@ impl Session {
         if let Some(msg) = conversation_message {
             state.set_unread_reply(false);
             let queued = state.busy || !state.queue.is_empty();
-            state.push_entry(EntryBody::UserMessage {
+            let msg_seq = state.push_entry(EntryBody::UserMessage {
                 text: msg.to_string(),
                 reports: Vec::new(),
                 queued,
@@ -3966,6 +4056,7 @@ impl Session {
             });
             let request_id = state.next_request_id();
             state.queue.push_back(QueuedMessage {
+                seq: Some(msg_seq),
                 request_id,
                 prompt: msg.to_string(),
                 reports: Vec::new(),
@@ -4001,6 +4092,7 @@ impl Session {
             interrupt: false,
         });
         state.queue.push_back(QueuedMessage {
+            seq: Some(seq),
             request_id: request_id.to_string(),
             prompt: text.to_string(),
             reports: Vec::new(),
@@ -4344,6 +4436,17 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                         cancel,
                     };
                 }
+                if state.busy {
+                    state.busy = false;
+                    if state.surface_state == SurfaceState::Working {
+                        state.surface_state = SurfaceState::Idle;
+                    }
+                    state.current_doing = None;
+                    drop(state);
+                    sync_activity_hook(&shared);
+                    state = shared.lock_state();
+                    continue;
+                }
                 state = shared
                     .work_cv
                     .wait(state)
@@ -4499,6 +4602,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                                 );
                                 let request_id = state.next_request_id();
                                 state.queue.push_front(QueuedMessage {
+                                    seq: None,
                                     request_id,
                                     prompt: followup,
                                     reports: Vec::new(),

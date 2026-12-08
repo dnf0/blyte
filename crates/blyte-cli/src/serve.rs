@@ -1121,6 +1121,33 @@ fn handle_post_session_cancel(surface: &Surface) -> Response {
     }
 }
 
+fn handle_cancel_queued(surface: &Surface, raw_seq: &str) -> Response {
+    let Ok(seq) = raw_seq.parse::<u64>() else {
+        return json_error(400, format!("invalid queue seq `{raw_seq}`"));
+    };
+    match surface.session.cancel_queued(seq) {
+        Ok(true) => {
+            let queued = surface.session.info().queued;
+            Response::json(
+                200,
+                &serde_json::json!({
+                    "cancelled": true,
+                    "seq": seq,
+                    "queued": queued,
+                }),
+            )
+        }
+        Ok(false) => Response::json(
+            409,
+            &serde_json::json!({
+                "error": "queued item already started or not found",
+                "cancelled": false,
+            }),
+        ),
+        Err(err) => json_error(500, err),
+    }
+}
+
 fn handle_post_stop(surface: &Surface, stop_trigger: Option<&StopTrigger>) -> Response {
     if let Err(err) = surface.session.cancel_active_turn() {
         return json_error(500, err);
@@ -4657,6 +4684,21 @@ fn route_inner(
                         return method_not_allowed(req);
                     }
                     return handle_post_approval(surface, id, req);
+                }
+            }
+            if let Some(rest) = path.strip_prefix("/api/session/queue/") {
+                if let Some(raw_seq) = rest.strip_suffix("/cancel") {
+                    if !raw_seq.is_empty() && !raw_seq.contains('/') {
+                        if req.method != "POST" {
+                            return method_not_allowed(req);
+                        }
+                        return handle_cancel_queued(surface, raw_seq);
+                    }
+                } else if !rest.is_empty() && !rest.contains('/') {
+                    if req.method != "DELETE" {
+                        return method_not_allowed(req);
+                    }
+                    return handle_cancel_queued(surface, rest);
                 }
             }
             if let Some(rest) = path.strip_prefix("/api/runs/") {
