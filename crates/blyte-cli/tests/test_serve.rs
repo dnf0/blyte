@@ -8786,3 +8786,288 @@ fn session_stream_snapshot_and_session_endpoint_include_active_tool() {
 
     let _ = finish_tx.send(());
 }
+
+#[test]
+fn session_queue_cancel_endpoints_auth_validation_cancel_and_conflict() {
+    struct BlockingRunner {
+        started: std::sync::mpsc::Sender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl PromptRunner for BlockingRunner {
+        fn run(
+            &mut self,
+            prompt: &str,
+            _model: &str,
+            _emit: &(dyn Fn(EntryBody) + Sync),
+        ) -> Result<(), String> {
+            self.calls.lock().unwrap().push(prompt.to_string());
+            if prompt == "active turn" {
+                let _ = self.started.send(());
+                let _ = self.release.lock().unwrap().recv_timeout(WAIT);
+            }
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let sentinel = root.join("shell_should_be_cancelled");
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let session = Session::start(
+        Box::new(BlockingRunner {
+            started: started_tx,
+            release: Mutex::new(release_rx),
+            calls: Arc::clone(&calls),
+        }),
+        "gemini-4-neon".to_string(),
+    );
+    let surface = Surface {
+        surface_id: "s00000000000000ee".to_string(),
+        surface_name: "repo".to_string(),
+        root: root.clone(),
+        repo: "repo".to_string(),
+        session,
+        session_id: "sess-test-queue-cancel".to_string(),
+        started_at: 1_700_000_000,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
+        days: 14,
+        token: generate_token().unwrap(),
+        message_credential: generate_token().unwrap(),
+        open_codes: blyte_cli::serve::OpenCodes::new(),
+        requests: Arc::new(blyte_cli::requests::RequestsState::new()),
+        publisher: Arc::new(blyte_cli::requests::RealPublisher),
+        mcp: Arc::new(blyte_cli::mcp::McpManager::empty_in(&root)),
+        reconcile_lock: Mutex::new(()),
+        reconcile_requested: AtomicBool::new(false),
+    };
+    surface.set_custom_auth_checks_user_path(None);
+
+    let unauth_post = route(
+        &surface,
+        &Request {
+            method: "POST".into(),
+            path: "/api/session/queue/1/cancel".into(),
+            query: Vec::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        },
+        1_700_000_400,
+    );
+    assert_eq!(unauth_post.status, 403);
+
+    let unauth_delete = route(
+        &surface,
+        &Request {
+            method: "DELETE".into(),
+            path: "/api/session/queue/1".into(),
+            query: Vec::new(),
+            headers: vec![("x-blyte-token".into(), "wrong-token".into())],
+            body: Vec::new(),
+        },
+        1_700_000_401,
+    );
+    assert_eq!(unauth_delete.status, 403);
+
+    let wrong_method_cancel = route(
+        &surface,
+        &get(&surface, "/api/session/queue/1/cancel", vec![]),
+        1_700_000_402,
+    );
+    assert_eq!(wrong_method_cancel.status, 405);
+
+    let wrong_method_direct = route(
+        &surface,
+        &post_json(&surface, "/api/session/queue/1", &serde_json::json!({})),
+        1_700_000_403,
+    );
+    assert_eq!(wrong_method_direct.status, 405);
+
+    let bad_seq_post = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/session/queue/not-a-number/cancel",
+            &serde_json::json!({}),
+        ),
+        1_700_000_404,
+    );
+    assert_eq!(bad_seq_post.status, 400);
+
+    let bad_seq_delete = route(
+        &surface,
+        &Request {
+            method: "DELETE".into(),
+            path: "/api/session/queue/-5".into(),
+            query: Vec::new(),
+            headers: vec![(TOKEN_HEADER.into(), surface.token.clone())],
+            body: Vec::new(),
+        },
+        1_700_000_405,
+    );
+    assert_eq!(bad_seq_delete.status, 400);
+
+    let active_resp = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/session/messages",
+            &serde_json::json!({ "text": "active turn" }),
+        ),
+        1_700_000_406,
+    );
+    assert_eq!(active_resp.status, 200);
+    let active_seq = parse_json(&active_resp)["seq"].as_u64().unwrap();
+    started_rx.recv_timeout(WAIT).unwrap();
+
+    let started_conflict = route(
+        &surface,
+        &post_json(
+            &surface,
+            &format!("/api/session/queue/{active_seq}/cancel"),
+            &serde_json::json!({}),
+        ),
+        1_700_000_407,
+    );
+    assert_eq!(started_conflict.status, 409);
+    let started_conflict_json = parse_json(&started_conflict);
+    assert_eq!(started_conflict_json["cancelled"], false);
+    assert_eq!(
+        started_conflict_json["error"],
+        "queued item already started or not found"
+    );
+
+    let queued_msg_resp = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/session/messages",
+            &serde_json::json!({ "text": "cancel this message" }),
+        ),
+        1_700_000_408,
+    );
+    assert_eq!(queued_msg_resp.status, 200);
+    let queued_msg_seq = parse_json(&queued_msg_resp)["seq"].as_u64().unwrap();
+
+    let kept_msg_resp = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/session/messages",
+            &serde_json::json!({ "text": "keep this message" }),
+        ),
+        1_700_000_409,
+    );
+    assert_eq!(kept_msg_resp.status, 200);
+
+    let queued_shell_resp = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/shell",
+            &serde_json::json!({
+                "command": format!("touch {}", sentinel.display()),
+                "quiet": true
+            }),
+        ),
+        1_700_000_410,
+    );
+    assert_eq!(queued_shell_resp.status, 202);
+    let queued_shell_seq = parse_json(&queued_shell_resp)["seq"].as_u64().unwrap();
+    assert!(queued_shell_seq > 0);
+    assert_eq!(surface.session.info().queued, 3);
+
+    let cancel_msg_resp = route(
+        &surface,
+        &post_json(
+            &surface,
+            &format!("/api/session/queue/{queued_msg_seq}/cancel"),
+            &serde_json::json!({}),
+        ),
+        1_700_000_411,
+    );
+    assert_eq!(cancel_msg_resp.status, 200);
+    assert_eq!(
+        parse_json(&cancel_msg_resp),
+        serde_json::json!({
+            "cancelled": true,
+            "seq": queued_msg_seq,
+            "queued": 2,
+        })
+    );
+
+    let cancel_shell_resp = route(
+        &surface,
+        &Request {
+            method: "DELETE".into(),
+            path: format!("/api/session/queue/{queued_shell_seq}"),
+            query: Vec::new(),
+            headers: vec![(TOKEN_HEADER.into(), surface.token.clone())],
+            body: Vec::new(),
+        },
+        1_700_000_412,
+    );
+    assert_eq!(cancel_shell_resp.status, 200);
+    assert_eq!(
+        parse_json(&cancel_shell_resp),
+        serde_json::json!({
+            "cancelled": true,
+            "seq": queued_shell_seq,
+            "queued": 1,
+        })
+    );
+
+    let duplicate_cancel = route(
+        &surface,
+        &Request {
+            method: "DELETE".into(),
+            path: format!("/api/session/queue/{queued_shell_seq}"),
+            query: Vec::new(),
+            headers: vec![(TOKEN_HEADER.into(), surface.token.clone())],
+            body: Vec::new(),
+        },
+        1_700_000_413,
+    );
+    assert_eq!(duplicate_cancel.status, 409);
+    assert_eq!(parse_json(&duplicate_cancel)["cancelled"], false);
+
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + WAIT;
+    while (surface.session.info().busy || surface.session.info().queued > 0)
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!surface.session.info().busy);
+    assert_eq!(surface.session.info().queued, 0);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec!["active turn".to_string(), "keep this message".to_string()]
+    );
+    assert!(!sentinel.exists());
+
+    let events_resp = route(
+        &surface,
+        &get(
+            &surface,
+            "/api/session/events",
+            vec![("after", "0"), ("wait_ms", "0")],
+        ),
+        1_700_000_414,
+    );
+    assert_eq!(events_resp.status, 200);
+    let events_json = parse_json(&events_resp);
+    let cancelled_targets: Vec<u64> = events_json["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "queued_cancelled")
+        .map(|e| e["target_seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(cancelled_targets, vec![queued_msg_seq, queued_shell_seq]);
+}

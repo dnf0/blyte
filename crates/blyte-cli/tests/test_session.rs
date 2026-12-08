@@ -4103,3 +4103,193 @@ fn unread_reply_state_persists_across_resume_and_clears_on_seen_or_submit() {
         "legacy surface dir without notification_state.json must resume as Idle"
     );
 }
+
+#[test]
+fn cancel_queued_removes_chat_and_shell_items_emits_entry_and_replays_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let log_path = tmp.path().join("entries.jsonl");
+    let sentinel = root.join("cancelled_shell_must_not_exist");
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (runner, calls) = ScriptedRunner::new(vec![
+        ScriptAction::Block {
+            entered: entered_tx,
+            release: release_rx,
+            emit: vec![EntryBody::Turn {
+                n: 1,
+                text: "first done".into(),
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: None,
+                cached_tokens: None,
+                thinking_tokens: None,
+                first_event_ms: None,
+                first_output_ms: None,
+                total_ms: None,
+                retries: None,
+                retry_wait_ms: None,
+            }],
+        },
+        ScriptAction::Ok(vec![EntryBody::Turn {
+            n: 1,
+            text: "third done".into(),
+            input_tokens: 10,
+            output_tokens: 5,
+            cost_usd: None,
+            cached_tokens: None,
+            thinking_tokens: None,
+            first_event_ms: None,
+            first_output_ms: None,
+            total_ms: None,
+            retries: None,
+            retry_wait_ms: None,
+        }]),
+    ]);
+
+    let session = Session::start_with_log("gemini-4-neon".into(), Some(log_path.clone()), |_| {
+        Box::new(runner)
+    })
+    .unwrap();
+
+    let s1 = session.submit("first running", Vec::new()).unwrap();
+    assert_eq!(s1, 1);
+    entered_rx
+        .recv_timeout(WAIT)
+        .expect("timed out waiting for first turn to start");
+
+    assert_eq!(
+        session.cancel_queued(s1),
+        Ok(false),
+        "already running turn must return Ok(false)"
+    );
+    assert_eq!(
+        session.cancel_queued(999_999),
+        Ok(false),
+        "unknown seq must return Ok(false)"
+    );
+
+    let s2 = session.submit("second cancelled", Vec::new()).unwrap();
+    let s3 = session.submit("third kept", Vec::new()).unwrap();
+    assert_eq!(s2, 2);
+    assert_eq!(s3, 3);
+
+    let shell_cmd = format!("touch {}", sentinel.display());
+    let queued_shell = match session
+        .submit_shell(root.clone(), &shell_cmd, None, true, false)
+        .unwrap()
+    {
+        blyte_cli::session::ShellSubmission::Queued(q) => q,
+        blyte_cli::session::ShellSubmission::Completed(_) => {
+            panic!("expected shell command to be queued while busy")
+        }
+    };
+    assert!(queued_shell.seq > 0);
+    assert_eq!(session.info().queued, 3);
+
+    let waiter_session = session.clone();
+    let after_before_cancel = session.info().last_seq;
+    let waiter =
+        std::thread::spawn(move || waiter_session.entries_after(after_before_cancel, WAIT));
+    std::thread::sleep(Duration::from_millis(40));
+
+    assert_eq!(session.cancel_queued(s2), Ok(true));
+    assert_eq!(session.info().queued, 2);
+    assert_eq!(
+        session.cancel_queued(s2),
+        Ok(false),
+        "second cancel of same seq must return Ok(false)"
+    );
+
+    let woken = waiter.join().unwrap();
+    assert!(
+        woken
+            .iter()
+            .any(|e| e.body == EntryBody::QueuedCancelled { seq: s2 }),
+        "long-poll waiter must receive QueuedCancelled for seq {s2}: {woken:?}"
+    );
+
+    assert_eq!(session.cancel_queued(queued_shell.seq), Ok(true));
+    assert_eq!(session.info().queued, 1);
+    assert_eq!(session.cancel_queued(queued_shell.seq), Ok(false));
+
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + WAIT;
+    while (session.info().busy || session.info().queued > 0) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!session.info().busy);
+    assert_eq!(session.info().queued, 0);
+
+    let recorded: Vec<String> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| c.prompt.clone())
+        .collect();
+    assert_eq!(recorded, vec!["first running", "third kept"]);
+    assert!(
+        !sentinel.exists(),
+        "cancelled queued shell command must never execute"
+    );
+
+    let entries = session.entries_after(0, Duration::ZERO);
+    assert!(
+        entries
+            .iter()
+            .all(|e| !matches!(e.body, EntryBody::ShellCommand { .. })),
+        "cancelled shell must not produce ShellCommand entry: {entries:?}"
+    );
+    let cancel_entries: Vec<&Entry> = entries
+        .iter()
+        .filter(|e| matches!(e.body, EntryBody::QueuedCancelled { .. }))
+        .collect();
+    assert_eq!(cancel_entries.len(), 2);
+    assert_eq!(
+        cancel_entries[0].body,
+        EntryBody::QueuedCancelled { seq: s2 }
+    );
+    assert_eq!(
+        cancel_entries[1].body,
+        EntryBody::QueuedCancelled {
+            seq: queued_shell.seq
+        }
+    );
+
+    let wire = serde_json::to_value(cancel_entries[0]).unwrap();
+    assert_eq!(wire["kind"], "queued_cancelled");
+    assert_eq!(wire["seq"], cancel_entries[0].seq);
+    assert_eq!(wire["target_seq"], s2);
+    let roundtrip: Entry = serde_json::from_value(wire).unwrap();
+    assert_eq!(&roundtrip, cancel_entries[0]);
+
+    let replayed_msgs = blyte_cli::session::replay_conversation_from_entries(&entries);
+    assert!(
+        !replayed_msgs
+            .iter()
+            .any(|m| matches!(m, blyte_provider::Message::User(t) if t == "second cancelled")),
+        "cancelled queued user message must be excluded from conversation replay: {replayed_msgs:?}"
+    );
+    assert!(
+        replayed_msgs
+            .iter()
+            .any(|m| matches!(m, blyte_provider::Message::User(t) if t == "third kept")),
+        "kept queued user message must remain in conversation replay: {replayed_msgs:?}"
+    );
+
+    drop(session);
+    let (runner_after_reload, _) = ScriptedRunner::new(Vec::new());
+    let reloaded = Session::start_with_log("gemini-4-neon".into(), Some(log_path), |_| {
+        Box::new(runner_after_reload)
+    })
+    .unwrap();
+    let reloaded_entries = reloaded.entries_after(0, Duration::ZERO);
+    assert!(
+        reloaded_entries
+            .iter()
+            .any(|e| e.body == EntryBody::QueuedCancelled { seq: s2 }),
+        "reloaded transcript must preserve QueuedCancelled entries: {reloaded_entries:?}"
+    );
+}
