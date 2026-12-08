@@ -1,3 +1,9 @@
+## v0.127.0 (2026-12-08)
+
+### Feat
+
+- **surface**: render live linkified reauth_output in provider health banner (#669)
+
 ## v0.126.0 (2026-12-07)
 
 ### Feat
