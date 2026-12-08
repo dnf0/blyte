@@ -40,6 +40,9 @@
     const WORKSPACE_RAIL_STORAGE_KEY = "blyte.workspaceRailOpen";
     let workspaceRailOpen = false;
     let workspaceRailMemoryPref = false;
+    const INSPECTOR_COLLAPSED_STORAGE_KEY = "blyte.inspectorCollapsed";
+    let inspectorCollapsed = false;
+    let inspectorCollapsedMemoryPref = false;
     const CHAT_JUMP_LATEST_THRESHOLD_PX = 120;
     let chatJumpLatestVisible = false;
     let chatJumpLatestUnread = false;
@@ -159,6 +162,7 @@
     let lastQueueSig = "";
     let lastMapSig = "";
     let mapTab = "runs";
+    let mapView = "system";
     let mapWide = false;
     let mapState = null;
     let mapLoadSeq = 0;
@@ -3063,13 +3067,39 @@
       }
     }
 
+    function setMapView(nextView) {
+      const view = nextView === "data" ? "data" : "system";
+      mapView = view;
+      setMapTab(view);
+    }
+
     function setMapTab(nextTab) {
-      if (nextTab === mapTab) return;
-      mapTab = nextTab;
+      const resolved = nextTab === "map" ? mapView : nextTab;
+      if (resolved === "system" || resolved === "data") {
+        mapView = resolved;
+      }
+      if (typeof expandInspectorPane === "function") {
+        expandInspectorPane();
+      }
+      if (resolved === mapTab) {
+        if (typeof renderMapChrome === "function") {
+          renderMapChrome();
+        }
+        return;
+      }
+      mapTab = resolved;
       if (mapTab === "system" || mapTab === "data") {
         ensureMapLoaded();
       }
       renderAll(true);
+    }
+
+    function switchTab(nextTab) {
+      if (nextTab === "design" || nextTab === "review" || nextTab === "activity") {
+        switchMode(nextTab, null);
+        return;
+      }
+      setMapTab(nextTab);
     }
 
     function setHeaderError(msg) {
@@ -4064,6 +4094,82 @@
 
     function toggleWorkspaceRail() {
       setWorkspaceRailOpen(!workspaceRailOpen);
+    }
+
+    function readInspectorCollapsedPref() {
+      try {
+        if (typeof localStorage !== "undefined" && localStorage && typeof localStorage.getItem === "function") {
+          const raw = localStorage.getItem(INSPECTOR_COLLAPSED_STORAGE_KEY);
+          if (raw === null) return false;
+          return raw === "1" || raw === "true";
+        }
+      } catch (_err) {
+      }
+      return inspectorCollapsedMemoryPref;
+    }
+
+    function writeInspectorCollapsedPref(collapsed) {
+      inspectorCollapsedMemoryPref = Boolean(collapsed);
+      try {
+        if (typeof localStorage !== "undefined" && localStorage && typeof localStorage.setItem === "function") {
+          localStorage.setItem(INSPECTOR_COLLAPSED_STORAGE_KEY, inspectorCollapsedMemoryPref ? "1" : "0");
+        }
+      } catch (_err) {
+      }
+    }
+
+    function renderInspectorPane() {
+      if (typeof document === "undefined") return;
+      const appEl = document.getElementById("app");
+      const shellEl = typeof document.querySelector === "function" ? document.querySelector(".shell") : null;
+      if (appEl && appEl.classList && typeof appEl.classList.toggle === "function") {
+        appEl.classList.toggle("inspector-collapsed", inspectorCollapsed);
+      }
+      if (shellEl && shellEl !== appEl && shellEl.classList && typeof shellEl.classList.toggle === "function") {
+        shellEl.classList.toggle("inspector-collapsed", inspectorCollapsed);
+      }
+      const mapPaneEl = document.getElementById("map-pane");
+      const rightPaneEl = typeof document.querySelector === "function" ? document.querySelector(".pane-right") : null;
+      if (mapPaneEl) {
+        mapPaneEl.hidden = inspectorCollapsed;
+      }
+      if (rightPaneEl && rightPaneEl !== mapPaneEl) {
+        rightPaneEl.hidden = inspectorCollapsed;
+      }
+      const toggleBtn = document.getElementById("inspector-toggle");
+      if (toggleBtn && typeof toggleBtn.setAttribute === "function") {
+        toggleBtn.setAttribute("aria-pressed", inspectorCollapsed ? "false" : "true");
+      }
+    }
+
+    function setInspectorCollapsed(collapsed, options) {
+      inspectorCollapsed = Boolean(collapsed);
+      if (!options || options.persist !== false) {
+        writeInspectorCollapsedPref(inspectorCollapsed);
+      }
+      renderInspectorPane();
+      if (commandPaletteOpen && typeof renderCommandPalette === "function") {
+        renderCommandPalette();
+      }
+      if (
+        !inspectorCollapsed &&
+        mapTab === "system" &&
+        mapState &&
+        mapState.status === "ok" &&
+        typeof requestAnimationFrame === "function"
+      ) {
+        requestAnimationFrame(() => drawSystemEdges(mapState.data));
+      }
+    }
+
+    function toggleInspectorPane() {
+      setInspectorCollapsed(!inspectorCollapsed);
+    }
+
+    function expandInspectorPane() {
+      if (inspectorCollapsed) {
+        setInspectorCollapsed(false);
+      }
     }
 
     function bindNotificationEvents() {

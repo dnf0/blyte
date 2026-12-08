@@ -32,6 +32,9 @@
 
     function setNarrowPane(nextPane) {
       const normalized = nextPane === "map" ? "map" : "chat";
+      if (normalized === "map" && typeof expandInspectorPane === "function") {
+        expandInspectorPane();
+      }
       if (narrowPane === normalized) {
         renderNarrowPaneChrome();
         return;
@@ -210,6 +213,15 @@
       }
       workspaceRailOpen = readWorkspaceRailPref();
       renderWorkspaceRail();
+
+      const inspectorToggleBtn = document.getElementById("inspector-toggle");
+      if (inspectorToggleBtn) {
+        inspectorToggleBtn.addEventListener("click", () => {
+          toggleInspectorPane();
+        });
+      }
+      inspectorCollapsed = readInspectorCollapsedPref();
+      renderInspectorPane();
 
       const reloadBtn = document.getElementById("surface-reload");
       if (reloadBtn) {
@@ -419,14 +431,35 @@
       }
 
       document.getElementById("map-tabs").addEventListener("click", (e) => {
-        const btn = e.target.closest("[data-map-tab]");
+        const btn = e.target.closest("[data-map-tab], [data-tab]");
         if (!btn) return;
-        setMapTab(btn.dataset.mapTab);
+        const nextTab = (btn.dataset && (btn.dataset.mapTab || btn.dataset.tab)) ||
+          (typeof btn.getAttribute === "function" ? (btn.getAttribute("data-map-tab") || btn.getAttribute("data-tab")) : "");
+        if (nextTab) {
+          setMapTab(nextTab);
+        }
       });
+
+      const mapViewSwitchEl = document.getElementById("map-view-switch");
+      if (mapViewSwitchEl) {
+        mapViewSwitchEl.addEventListener("click", (e) => {
+          const btn = e.target && typeof e.target.closest === "function"
+            ? e.target.closest("[data-map-view]")
+            : null;
+          if (!btn) return;
+          const view = btn.dataset && btn.dataset.mapView !== undefined
+            ? btn.dataset.mapView
+            : (typeof btn.getAttribute === "function" ? btn.getAttribute("data-map-view") : "");
+          if (view) {
+            setMapView(view);
+          }
+        });
+      }
 
       const reviewPillEl = document.getElementById("review-pill");
       if (reviewPillEl) {
         reviewPillEl.addEventListener("click", () => {
+          expandInspectorPane();
           setNarrowPane("chat");
           switchMode("review", null);
           const queueEl = document.getElementById("queue");
@@ -443,6 +476,7 @@
       const runningPillEl = document.getElementById("running-pill");
       if (runningPillEl) {
         runningPillEl.addEventListener("click", () => {
+          expandInspectorPane();
           if (openRunLogId !== null) {
             closeRunLog(true);
           }
@@ -691,6 +725,7 @@
 
         const reportOpenBtn = e.target.closest("[data-report-open]");
         if (reportOpenBtn) {
+          expandInspectorPane();
           openReport(reportOpenBtn.dataset.reportOpen);
           setNarrowPane("map");
           return;

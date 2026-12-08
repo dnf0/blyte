@@ -130,6 +130,12 @@
               <button id="tour-btn" class="more-menu-item tour-btn" type="button" role="menuitem" aria-label="Welcome tour" title="Welcome to blyte tour" aria-expanded="false" aria-controls="tour-popover">Welcome to blyte tour</button>
             </div>
           </div>
+          <button id="inspector-toggle" class="inspector-toggle" type="button" aria-pressed="true" aria-controls="map-pane" aria-label="Toggle inspector pane" title="Toggle inspector pane (Cmd+.)">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="1.5" y="2.5" width="13" height="11" rx="1.5"></rect>
+              <line x1="10.5" y1="2.5" x2="10.5" y2="13.5"></line>
+            </svg>
+          </button>
         </div>
       </div>
     </header>
@@ -314,12 +320,15 @@
         <div id="activity" class="thread" hidden></div>
       </section>
 
-      <aside class="pane-right" aria-label="System map">
+      <aside id="map-pane" class="pane-right" aria-label="System map">
         <div class="pane-head map-pane-head">
           <div id="map-tabs" role="tablist" aria-label="Map view">
-            <button type="button" class="mode-btn active" data-map-tab="runs" role="tab" aria-selected="true">Runs</button>
-            <button type="button" class="mode-btn" data-map-tab="system" role="tab" aria-selected="false">System</button>
-            <button type="button" class="mode-btn" data-map-tab="data" role="tab" aria-selected="false">Data</button>
+            <button type="button" id="tab-runs" class="mode-btn active" data-map-tab="runs" data-tab="runs" role="tab" aria-selected="true">Runs</button>
+            <button type="button" id="tab-map" class="mode-btn" data-map-tab="map" data-tab="map" role="tab" aria-selected="false">Map</button>
+          </div>
+          <div id="map-view-switch" class="map-view-switch" role="group" aria-label="Map view mode" hidden>
+            <button type="button" id="map-view-system" class="map-view-btn active" data-map-view="system" aria-pressed="true">System</button>
+            <button type="button" id="map-view-data" class="map-view-btn" data-map-view="data" aria-pressed="false">Data</button>
           </div>
           <div class="map-controls">
             <button type="button" id="map-refresh" class="btn btn-ghost" hidden>Refresh</button>

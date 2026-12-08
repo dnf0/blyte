@@ -59,6 +59,9 @@
 
     function openRunLog(runId, runKey, runGroup) {
       if (!runId) return;
+      if (typeof expandInspectorPane === "function") {
+        expandInspectorPane();
+      }
       if (openReportKey !== null) {
         openReportKey = null;
         lastReportReaderKey = null;
@@ -609,11 +612,30 @@
       const readerEl = document.getElementById("report-reader");
       const drawerEl = document.getElementById("run-log-drawer");
 
+      const isMapView = mapTab === "system" || mapTab === "data";
       tabsEl.querySelectorAll("[data-map-tab]").forEach(btn => {
-        const isActive = btn.dataset.mapTab === mapTab;
+        const tabKey = btn.dataset && btn.dataset.mapTab !== undefined
+          ? btn.dataset.mapTab
+          : (typeof btn.getAttribute === "function" ? btn.getAttribute("data-map-tab") : "");
+        const isActive = tabKey === "map" ? isMapView : tabKey === mapTab;
         btn.classList.toggle("active", isActive);
         btn.setAttribute("aria-selected", isActive ? "true" : "false");
       });
+
+      const viewSwitchEl = document.getElementById("map-view-switch");
+      if (viewSwitchEl) {
+        viewSwitchEl.hidden = overlayOpen || !isMapView;
+        if (typeof viewSwitchEl.querySelectorAll === "function") {
+          viewSwitchEl.querySelectorAll("[data-map-view]").forEach(btn => {
+            const viewKey = btn.dataset && btn.dataset.mapView !== undefined
+              ? btn.dataset.mapView
+              : (typeof btn.getAttribute === "function" ? btn.getAttribute("data-map-view") : "");
+            const isActive = isMapView && viewKey === mapTab;
+            btn.classList.toggle("active", isActive);
+            btn.setAttribute("aria-pressed", isActive ? "true" : "false");
+          });
+        }
+      }
 
       if (paneHead) paneHead.hidden = overlayOpen;
       tabsEl.hidden = overlayOpen;

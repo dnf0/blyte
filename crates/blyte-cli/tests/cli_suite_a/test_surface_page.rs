@@ -21,6 +21,10 @@ fn page_has_its_parts() {
         "effort-select",
         "review-pill",
         "running-pill",
+        "inspector-toggle",
+        "map-pane",
+        "tab-map",
+        "map-view-switch",
         "queue",
         "map",
         "report-reader",
@@ -15456,12 +15460,16 @@ fn top_bar_running_pill_replaces_wip_and_waiting_and_opens_runs_tab() {
 
   const runsTabBtn = makeStubElement("tab-runs");
   runsTabBtn.dataset.mapTab = "runs";
-  const systemTabBtn = makeStubElement("tab-system");
-  systemTabBtn.dataset.mapTab = "system";
-  const dataTabBtn = makeStubElement("tab-data");
-  dataTabBtn.dataset.mapTab = "data";
+  const mapTabBtn = makeStubElement("tab-map");
+  mapTabBtn.dataset.mapTab = "map";
   const mapTabsEl = global.document.getElementById("map-tabs");
-  mapTabsEl.querySelectorAll = (sel) => (sel === "[data-map-tab]" ? [runsTabBtn, systemTabBtn, dataTabBtn] : []);
+  mapTabsEl.querySelectorAll = (sel) => (sel === "[data-map-tab]" ? [runsTabBtn, mapTabBtn] : []);
+  const systemViewBtn = makeStubElement("map-view-system");
+  systemViewBtn.dataset.mapView = "system";
+  const dataViewBtn = makeStubElement("map-view-data");
+  dataViewBtn.dataset.mapView = "data";
+  const mapViewSwitchEl = global.document.getElementById("map-view-switch");
+  mapViewSwitchEl.querySelectorAll = (sel) => (sel === "[data-map-view]" ? [systemViewBtn, dataViewBtn] : []);
 
   bindEvents();
 
@@ -15514,8 +15522,11 @@ fn top_bar_running_pill_replaces_wip_and_waiting_and_opens_runs_tab() {
   assert.strictEqual(mapTab, "system");
   assert.strictEqual(global.document.getElementById("map").hidden, true);
   assert.strictEqual(global.document.getElementById("map-system").hidden, false);
-  assert.strictEqual(systemTabBtn.getAttribute("aria-selected"), "true");
+  assert.strictEqual(mapTabBtn.getAttribute("aria-selected"), "true");
   assert.strictEqual(runsTabBtn.getAttribute("aria-selected"), "false");
+  assert.strictEqual(mapViewSwitchEl.hidden, false);
+  assert.strictEqual(systemViewBtn.getAttribute("aria-pressed"), "true");
+  assert.strictEqual(dataViewBtn.getAttribute("aria-pressed"), "false");
 
   const pillClicks = listeners.get("running-pill:click") || [];
   assert.ok(pillClicks.length > 0, "#running-pill must have a click handler bound");
@@ -15526,7 +15537,8 @@ fn top_bar_running_pill_replaces_wip_and_waiting_and_opens_runs_tab() {
   assert.strictEqual(global.document.getElementById("map-system").hidden, true);
   assert.strictEqual(global.document.getElementById("map-data").hidden, true);
   assert.strictEqual(runsTabBtn.getAttribute("aria-selected"), "true");
-  assert.strictEqual(systemTabBtn.getAttribute("aria-selected"), "false");
+  assert.strictEqual(mapTabBtn.getAttribute("aria-selected"), "false");
+  assert.strictEqual(mapViewSwitchEl.hidden, true);
 
   openRunLogId = "R1";
   renderAll(true);
@@ -22780,4 +22792,525 @@ assert.strictEqual(card6.querySelector(".queued-cancel-btn"), null, "starting qu
 assert.deepStrictEqual(queuedUserSeqs, []);
 "##;
     run_surface_script(harness);
+}
+
+#[test]
+fn inspector_pane_toggles_via_button_shortcut_palette_persists_and_auto_expands() {
+    let html = load_surface_html();
+    for needle in [
+        "id=\"inspector-toggle\"",
+        "aria-controls=\"map-pane\"",
+        "title=\"Toggle inspector pane (Cmd+.)\"",
+        "id=\"map-pane\"",
+        "blyte.inspectorCollapsed",
+        "Toggle inspector pane",
+        ".shell.inspector-collapsed",
+        "max-width: 820px;",
+        "margin-inline: auto;",
+    ] {
+        assert!(
+            html.contains(needle),
+            "surface HTML/CSS/JS must contain {needle}"
+        );
+    }
+
+    let harness = r##"
+const assert = require("node:assert");
+
+function makeEl(id, tag) {
+  const attrs = new Map();
+  const classes = new Set();
+  const listeners = new Map();
+  const el = {
+    id: id || "",
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    innerHTML: "",
+    textContent: "",
+    hidden: false,
+    disabled: false,
+    value: "",
+    scrollTop: 0,
+    dataset: {},
+    style: {},
+    children: [],
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      toggle(c, f) {
+        const on = f === undefined ? !classes.has(c) : Boolean(f);
+        if (on) classes.add(c); else classes.delete(c);
+        return on;
+      },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    removeAttribute(k) { attrs.delete(k); },
+    addEventListener(t, fn) {
+      if (!listeners.has(t)) listeners.set(t, []);
+      listeners.get(t).push(fn);
+    },
+    dispatch(t, evt) {
+      for (const fn of listeners.get(t) || []) {
+        fn(evt || { target: el, preventDefault() {}, stopPropagation() {} });
+      }
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+    scrollIntoView() {},
+  };
+  return el;
+}
+
+const els = Object.create(null);
+function getEl(id) {
+  if (!els[id]) els[id] = makeEl(id, "div");
+  return els[id];
+}
+
+const localMap = new Map();
+let platform = "MacIntel";
+
+Object.defineProperty(global, "navigator", {
+  configurable: true,
+  value: {
+    get platform() { return platform; },
+    userAgent: "",
+  },
+});
+
+global.window = {
+  location: { pathname: "/", search: "", hash: "" },
+  localStorage: {
+    getItem(k) { return localMap.has(k) ? localMap.get(k) : null; },
+    setItem(k, v) { localMap.set(k, String(v)); },
+    removeItem(k) { localMap.delete(k); },
+  },
+  addEventListener() {},
+};
+global.localStorage = global.window.localStorage;
+
+global.document = {
+  title: "",
+  visibilityState: "visible",
+  getElementById(id) { return getEl(id); },
+  querySelector(sel) {
+    if (sel === ".shell") return getEl("app");
+    if (sel === ".pane-right") return getEl("map-pane");
+    return null;
+  },
+  querySelectorAll() { return []; },
+  createElement(tag) { return makeEl("", tag); },
+  addEventListener() {},
+};
+
+global.fetch = async () => ({
+  ok: true,
+  status: 200,
+  async json() {
+    return { groups: [], units: [], edges: [], structures: [], unparsed: [], unresolved: [] };
+  },
+});
+
+(async () => {
+  surfaceToken = "tok-inspector";
+  pollingStopped = false;
+  bindEvents();
+
+  const shell = getEl("app");
+  const mapPane = getEl("map-pane");
+  const toggleBtn = getEl("inspector-toggle");
+
+  assert.strictEqual(inspectorCollapsed, false, "inspector must default to expanded when unset");
+  assert.strictEqual(mapPane.hidden, false);
+  assert.strictEqual(shell.classList.contains("inspector-collapsed"), false);
+  assert.strictEqual(toggleBtn.getAttribute("aria-pressed"), "true");
+
+  toggleBtn.dispatch("click");
+  assert.strictEqual(inspectorCollapsed, true);
+  assert.strictEqual(mapPane.hidden, true, "clicking #inspector-toggle must collapse #map-pane");
+  assert.strictEqual(shell.classList.contains("inspector-collapsed"), true);
+  assert.strictEqual(toggleBtn.getAttribute("aria-pressed"), "false");
+  assert.strictEqual(localMap.get("blyte.inspectorCollapsed"), "1", "collapsed state must persist to localStorage");
+
+  let prevented = false;
+  handleGlobalKeydown({
+    key: ".",
+    code: "Period",
+    metaKey: true,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    target: { tagName: "TEXTAREA" },
+    preventDefault() { prevented = true; },
+  });
+  assert.strictEqual(prevented, true, "Cmd+. must toggle inspector pane on macOS");
+  assert.strictEqual(inspectorCollapsed, false);
+  assert.strictEqual(mapPane.hidden, false);
+  assert.strictEqual(shell.classList.contains("inspector-collapsed"), false);
+  assert.strictEqual(toggleBtn.getAttribute("aria-pressed"), "true");
+  assert.strictEqual(localMap.get("blyte.inspectorCollapsed"), "0");
+
+  platform = "Linux x86_64";
+  prevented = false;
+  handleGlobalKeydown({
+    key: ".",
+    code: "Period",
+    metaKey: false,
+    ctrlKey: true,
+    altKey: false,
+    shiftKey: false,
+    target: { tagName: "DIV" },
+    preventDefault() { prevented = true; },
+  });
+  assert.strictEqual(prevented, true, "Ctrl+. must toggle inspector pane on non-macOS");
+  assert.strictEqual(inspectorCollapsed, true);
+  assert.strictEqual(mapPane.hidden, true);
+  assert.strictEqual(localMap.get("blyte.inspectorCollapsed"), "1");
+
+  const items = buildCommandPaletteItems();
+  const toggleCmd = items.find(i => i.title === "Toggle inspector pane");
+  assert.ok(toggleCmd, "Command Palette must include 'Toggle inspector pane'");
+  toggleCmd.run();
+  assert.strictEqual(inspectorCollapsed, false, "palette action must expand inspector");
+  toggleCmd.run();
+  assert.strictEqual(inspectorCollapsed, true, "palette action must collapse inspector");
+
+  getEl("review-pill").dispatch("click");
+  assert.strictEqual(inspectorCollapsed, false, "clicking #review-pill must auto-expand inspector");
+  assert.strictEqual(mapPane.hidden, false);
+  assert.strictEqual(mode, "review");
+
+  setInspectorCollapsed(true);
+  assert.strictEqual(mapPane.hidden, true);
+  getEl("running-pill").dispatch("click");
+  assert.strictEqual(inspectorCollapsed, false, "clicking #running-pill must auto-expand inspector");
+  assert.strictEqual(mapPane.hidden, false);
+  assert.strictEqual(mapTab, "runs");
+
+  setInspectorCollapsed(true);
+  const reviewChip = { dataset: { noticeAction: "review", noticeRunId: "R1" } };
+  const handled = handleNoticeActionClick({
+    target: { closest(sel) { return sel === "[data-notice-action]" ? reviewChip : null; } },
+  });
+  assert.strictEqual(handled, true);
+  assert.strictEqual(inspectorCollapsed, false, "clicking inline Review notice chip must auto-expand inspector");
+  assert.strictEqual(mapPane.hidden, false);
+
+  setInspectorCollapsed(true);
+  const dataMapCmd = buildCommandPaletteItems().find(i => i.id === "nav-data");
+  assert.ok(dataMapCmd);
+  dataMapCmd.run();
+  assert.strictEqual(inspectorCollapsed, false, "choosing a right-pane tab in Cmd+K must auto-expand inspector");
+  assert.strictEqual(mapPane.hidden, false);
+  assert.strictEqual(mapTab, "data");
+
+  setInspectorCollapsed(true);
+  inspectorCollapsed = false;
+  inspectorCollapsed = readInspectorCollapsedPref();
+  renderInspectorPane();
+  assert.strictEqual(inspectorCollapsed, true, "reading localStorage must restore collapsed inspector state");
+  assert.strictEqual(mapPane.hidden, true);
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn unified_map_tab_switches_between_system_and_data_views_and_preserves_aliases() {
+    let html = load_surface_html();
+    let map_tabs_start = html.find("id=\"map-tabs\"").expect("#map-tabs must exist");
+    let map_tabs_end = html[map_tabs_start..].find("</div>").unwrap() + map_tabs_start;
+    let map_tabs_html = &html[map_tabs_start..map_tabs_end];
+    assert!(
+        map_tabs_html.contains("id=\"tab-map\"") && map_tabs_html.contains("data-tab=\"map\""),
+        "#map-tabs must contain unified Map tab: {map_tabs_html}"
+    );
+    assert!(
+        !map_tabs_html.contains("data-map-tab=\"system\"")
+            && !map_tabs_html.contains("data-map-tab=\"data\""),
+        "#map-tabs must not contain separate System/Data tabs: {map_tabs_html}"
+    );
+    assert!(
+        html.contains("data-map-view=\"system\"") && html.contains("data-map-view=\"data\""),
+        "Map pane header must contain System | Data segmented switch"
+    );
+
+    let harness = r##"
+const assert = require("node:assert");
+
+function makeEl(id, tag) {
+  const attrs = new Map();
+  const classes = new Set();
+  const listeners = new Map();
+  const el = {
+    id: id || "",
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    innerHTML: "",
+    textContent: "",
+    hidden: false,
+    disabled: false,
+    value: "",
+    dataset: {},
+    style: {},
+    children: [],
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      toggle(c, f) {
+        const on = f === undefined ? !classes.has(c) : Boolean(f);
+        if (on) classes.add(c); else classes.delete(c);
+        return on;
+      },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    removeAttribute(k) { attrs.delete(k); },
+    addEventListener(t, fn) {
+      if (!listeners.has(t)) listeners.set(t, []);
+      listeners.get(t).push(fn);
+    },
+    dispatch(t, evt) {
+      for (const fn of listeners.get(t) || []) {
+        fn(evt || { target: el, preventDefault() {}, stopPropagation() {} });
+      }
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+  };
+  return el;
+}
+
+const els = Object.create(null);
+function getEl(id) {
+  if (!els[id]) els[id] = makeEl(id, "div");
+  return els[id];
+}
+
+global.window = {
+  location: { pathname: "/", search: "", hash: "" },
+  addEventListener() {},
+};
+global.requestAnimationFrame = (fn) => { fn(); return 1; };
+global.document = {
+  title: "",
+  visibilityState: "visible",
+  getElementById(id) { return getEl(id); },
+  querySelector(sel) {
+    if (sel === ".shell") return getEl("app");
+    if (sel === ".pane-right") return getEl("map-pane");
+    return null;
+  },
+  querySelectorAll() { return []; },
+  createElement(tag) { return makeEl("", tag); },
+  addEventListener() {},
+};
+global.fetch = async () => ({
+  ok: true,
+  status: 200,
+  async json() {
+    return {
+      groups: [{ id: "crate-a", path: "crates/a", kind: "crate" }],
+      units: [{ id: "a::lib", group: "crate-a", file: "crates/a/src/lib.rs" }],
+      edges: [],
+      structures: [{ id: "a::Item", name: "Item", kind: "struct", unit: "a::lib", file: "crates/a/src/lib.rs", line: 1, serialisable: true, fields: [], referenced_by: [] }],
+      unparsed: [],
+      unresolved: [],
+    };
+  },
+});
+
+(async () => {
+  surfaceToken = "tok-map-unified";
+  pollingStopped = false;
+
+  const runsTabBtn = getEl("tab-runs");
+  runsTabBtn.dataset.mapTab = "runs";
+  runsTabBtn.dataset.tab = "runs";
+  const mapTabBtn = getEl("tab-map");
+  mapTabBtn.dataset.mapTab = "map";
+  mapTabBtn.dataset.tab = "map";
+  const mapTabsEl = getEl("map-tabs");
+  mapTabsEl.querySelectorAll = (sel) => (sel === "[data-map-tab]" ? [runsTabBtn, mapTabBtn] : []);
+
+  const systemViewBtn = getEl("map-view-system");
+  systemViewBtn.dataset.mapView = "system";
+  const dataViewBtn = getEl("map-view-data");
+  dataViewBtn.dataset.mapView = "data";
+  const viewSwitchEl = getEl("map-view-switch");
+  viewSwitchEl.querySelectorAll = (sel) => (sel === "[data-map-view]" ? [systemViewBtn, dataViewBtn] : []);
+
+  bindEvents();
+  renderAll(true);
+
+  assert.strictEqual(mapTab, "runs");
+  assert.strictEqual(runsTabBtn.getAttribute("aria-selected"), "true");
+  assert.strictEqual(mapTabBtn.getAttribute("aria-selected"), "false");
+  assert.strictEqual(viewSwitchEl.hidden, true, "System|Data switch must hide on Runs tab");
+
+  mapTabsEl.dispatch("click", {
+    target: { closest() { return mapTabBtn; } },
+  });
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  assert.strictEqual(mapTab, "system", "clicking unified Map tab must default to System view");
+  assert.strictEqual(mapTabBtn.getAttribute("aria-selected"), "true");
+  assert.strictEqual(runsTabBtn.getAttribute("aria-selected"), "false");
+  assert.strictEqual(viewSwitchEl.hidden, false);
+  assert.strictEqual(systemViewBtn.getAttribute("aria-pressed"), "true");
+  assert.strictEqual(dataViewBtn.getAttribute("aria-pressed"), "false");
+  assert.strictEqual(getEl("map-system").hidden, false);
+  assert.strictEqual(getEl("map-data").hidden, true);
+
+  viewSwitchEl.dispatch("click", {
+    target: { closest(sel) { return sel === "[data-map-view]" ? dataViewBtn : null; } },
+  });
+  assert.strictEqual(mapTab, "data", "clicking Data in segmented switch must show Data view");
+  assert.strictEqual(mapTabBtn.getAttribute("aria-selected"), "true");
+  assert.strictEqual(dataViewBtn.getAttribute("aria-pressed"), "true");
+  assert.strictEqual(systemViewBtn.getAttribute("aria-pressed"), "false");
+  assert.strictEqual(getEl("map-data").hidden, false);
+  assert.strictEqual(getEl("map-system").hidden, true);
+
+  mapTabsEl.dispatch("click", {
+    target: { closest() { return runsTabBtn; } },
+  });
+  assert.strictEqual(mapTab, "runs");
+  assert.strictEqual(viewSwitchEl.hidden, true);
+
+  mapTabsEl.dispatch("click", {
+    target: { closest() { return mapTabBtn; } },
+  });
+  assert.strictEqual(mapTab, "data", "returning to Map tab must remember the last selected System/Data view");
+  assert.strictEqual(dataViewBtn.getAttribute("aria-pressed"), "true");
+
+  switchTab("system");
+  assert.strictEqual(mapTab, "system", "switchTab('system') alias must activate Map tab in System view");
+  assert.strictEqual(mapTabBtn.getAttribute("aria-selected"), "true");
+  assert.strictEqual(systemViewBtn.getAttribute("aria-pressed"), "true");
+  assert.strictEqual(getEl("map-system").hidden, false);
+  assert.strictEqual(getEl("map-data").hidden, true);
+
+  switchTab("data");
+  assert.strictEqual(mapTab, "data", "switchTab('data') alias must activate Map tab in Data view");
+  assert.strictEqual(mapTabBtn.getAttribute("aria-selected"), "true");
+  assert.strictEqual(dataViewBtn.getAttribute("aria-pressed"), "true");
+  assert.strictEqual(getEl("map-data").hidden, false);
+  assert.strictEqual(getEl("map-system").hidden, true);
+
+  const sysCmd = buildCommandPaletteItems().find(i => i.id === "nav-system");
+  const dataCmd = buildCommandPaletteItems().find(i => i.id === "nav-data");
+  assert.ok(sysCmd && dataCmd, "Cmd+K must preserve System map and Data map commands");
+  sysCmd.run();
+  assert.strictEqual(mapTab, "system");
+  dataCmd.run();
+  assert.strictEqual(mapTab, "data");
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn calm_workstation_borderless_assistant_prose_and_ghost_top_bar_controls() {
+    let html = load_surface_html();
+
+    let assistant_start = html
+        .find(".msg-line.assistant {")
+        .expect("surface page must define .msg-line.assistant CSS rule");
+    let assistant_end = html[assistant_start..]
+        .find('}')
+        .expect(".msg-line.assistant rule must close");
+    let assistant_rule = &html[assistant_start..=assistant_start + assistant_end];
+    assert!(
+        assistant_rule.contains("background: transparent;"),
+        ".msg-line.assistant must use transparent background:\n{assistant_rule}"
+    );
+    assert!(
+        assistant_rule.contains("border: none;"),
+        ".msg-line.assistant must omit outer card border:\n{assistant_rule}"
+    );
+    assert!(
+        assistant_rule.contains("padding-inline: 2px;"),
+        ".msg-line.assistant must set padding-inline: 2px:\n{assistant_rule}"
+    );
+
+    for selector in [
+        ".msg-line.user {",
+        ".code-block {",
+        ".entry-shell {",
+        ".entry-approval {",
+        ".entry-error {",
+        ".entry-harness {",
+    ] {
+        let start = html
+            .find(selector)
+            .unwrap_or_else(|| panic!("missing bordered card selector {selector}"));
+        let end = html[start..].find('}').expect("CSS rule must close");
+        let rule = &html[start..=start + end];
+        assert!(
+            rule.contains("border:") || rule.contains("border-color:"),
+            "{selector} must retain a crisp bordered surface:\n{rule}"
+        );
+    }
+
+    let ghost_start = html
+        .find("#bar #model-select,")
+        .expect("surface page must style passive top-bar controls as ghost at rest");
+    let ghost_end = html[ghost_start..]
+        .find('}')
+        .expect("ghost top-bar rule must close");
+    let ghost_rule = &html[ghost_start..=ghost_start + ghost_end];
+    for ctrl in [
+        "#model-select",
+        "#effort-select",
+        "#integrations-btn",
+        "#yolo-toggle[data-yolo=\"off\"]",
+        "#more-menu-btn",
+        "#workspace-rail-toggle",
+        "#inspector-toggle",
+        "#surface-switcher",
+    ] {
+        assert!(
+            ghost_rule.contains(ctrl),
+            "ghost top-bar rule must include passive control {ctrl}:\n{ghost_rule}"
+        );
+    }
+    assert!(
+        ghost_rule.contains("background: transparent;")
+            && ghost_rule.contains("border-color: transparent;"),
+        "passive top-bar controls must be borderless and transparent at rest:\n{ghost_rule}"
+    );
+    assert!(
+        html.contains("--color-surface-hover:")
+            && html.contains("background: var(--color-surface-hover);"),
+        "top-bar controls must use --color-surface-hover tint on hover/focus"
+    );
+
+    for alert_selector in [
+        ".yolo-toggle[data-yolo=\"on\"] {",
+        ".btn-warn {",
+        ".metric-review {",
+        ".metric-running {",
+        ".working-pill {",
+    ] {
+        let start = html
+            .find(alert_selector)
+            .unwrap_or_else(|| panic!("missing high-contrast alert selector {alert_selector}"));
+        let end = html[start..].find('}').expect("CSS rule must close");
+        let rule = &html[start..=start + end];
+        assert!(
+            !rule.contains("background: transparent;"),
+            "alert control {alert_selector} must stay high-contrast:\n{rule}"
+        );
+    }
 }
