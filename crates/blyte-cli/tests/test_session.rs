@@ -4293,3 +4293,383 @@ fn cancel_queued_removes_chat_and_shell_items_emits_entry_and_replays_cleanly() 
         "reloaded transcript must preserve QueuedCancelled entries: {reloaded_entries:?}"
     );
 }
+
+#[test]
+fn yolo_toggle_updates_conversation_instructions_on_next_turn() {
+    struct EnvAndPolicyGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev_xdg: Option<std::ffi::OsString>,
+        prev_approval: Option<blyte_agent::approval::ApprovalConfig>,
+        prev_scope: Option<blyte_agent::tools::WriteScope>,
+    }
+
+    impl Drop for EnvAndPolicyGuard {
+        fn drop(&mut self) {
+            blyte_agent::tools::set_write_scope(self.prev_scope.take());
+            blyte_agent::tools::set_approval(self.prev_approval.take());
+            match &self.prev_xdg {
+                Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                None => std::env::remove_var("XDG_CONFIG_HOME"),
+            }
+        }
+    }
+
+    struct YoloRecordingRunner {
+        inner: blyte_cli::session::AgentRunner,
+        turns: Arc<Mutex<Vec<(bool, String)>>>,
+    }
+
+    impl PromptRunner for YoloRecordingRunner {
+        fn set_yolo_flag(&mut self, yolo: Arc<std::sync::atomic::AtomicBool>) {
+            self.inner.set_yolo_flag(yolo);
+        }
+
+        fn run(
+            &mut self,
+            _prompt: &str,
+            _model: &str,
+            emit: &(dyn Fn(EntryBody) + Sync),
+        ) -> Result<(), String> {
+            let changed = self.inner.refresh_instructions()?;
+            let instructions = self
+                .inner
+                .instructions()
+                .expect("conversation instructions set")
+                .to_string();
+            self.turns.lock().unwrap().push((changed, instructions));
+            emit(EntryBody::Turn {
+                n: 1,
+                text: "ok".to_string(),
+                input_tokens: 1,
+                output_tokens: 1,
+                cost_usd: None,
+                cached_tokens: None,
+                thinking_tokens: None,
+                first_event_ms: None,
+                first_output_ms: None,
+                total_ms: None,
+                retries: None,
+                retry_wait_ms: None,
+            });
+            Ok(())
+        }
+    }
+
+    let lock = GLOBAL_POLICY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let repo = tempfile::tempdir().unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(repo.path())
+        .status()
+        .unwrap()
+        .success());
+    let xdg = tempfile::tempdir().unwrap();
+    let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+    let prev_approval = blyte_agent::tools::approval();
+    let prev_scope = blyte_agent::tools::write_scope();
+    std::env::set_var("XDG_CONFIG_HOME", xdg.path());
+    let _guard = EnvAndPolicyGuard {
+        _lock: lock,
+        prev_xdg,
+        prev_approval,
+        prev_scope,
+    };
+
+    let cfg = blyte_cli::repl::ReplConfig {
+        repo_root: repo.path().to_path_buf(),
+        sandbox: "on".to_string(),
+        ..Default::default()
+    };
+    let turns = Arc::new(Mutex::new(Vec::new()));
+    let turns_ref = Arc::clone(&turns);
+    let session = Session::start_with_log("gemini-4-neon".into(), None, move |approver| {
+        let inner = blyte_cli::session::AgentRunner::try_new(&cfg, approver).unwrap();
+        Box::new(YoloRecordingRunner {
+            inner,
+            turns: turns_ref,
+        })
+    })
+    .unwrap();
+
+    let submit_and_wait = |prompt: &str, expected_turns: usize| {
+        session.submit(prompt, Vec::new()).unwrap();
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline {
+            if turns.lock().unwrap().len() >= expected_turns && !session.info().busy {
+                return turns.lock().unwrap()[expected_turns - 1].clone();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for turn {expected_turns}");
+    };
+
+    let (changed1, text1) = submit_and_wait("turn 1 yolo off", 1);
+    assert!(!changed1);
+    assert!(text1.contains(blyte_cli::conversation_text::SANDBOX_ON_PARAGRAPH));
+    assert!(text1.contains("needs the user's approval"));
+    assert!(!text1.contains(blyte_cli::conversation_text::YOLO_MODE_PARAGRAPH));
+
+    session.set_yolo(true);
+    let (changed2, text2) = submit_and_wait("turn 2 yolo on", 2);
+    assert!(changed2);
+    assert!(text2.contains(blyte_cli::conversation_text::YOLO_MODE_PARAGRAPH));
+    assert!(!text2.contains("needs the user's approval"));
+
+    let (changed3, text3) = submit_and_wait("turn 3 yolo still on", 3);
+    assert!(!changed3);
+    assert_eq!(text3, text2);
+
+    session.set_yolo(false);
+    let (changed4, text4) = submit_and_wait("turn 4 yolo off again", 4);
+    assert!(changed4);
+    assert_eq!(text4, text1);
+    assert!(text4.contains(blyte_cli::conversation_text::SANDBOX_ON_PARAGRAPH));
+    assert!(!text4.contains(blyte_cli::conversation_text::YOLO_MODE_PARAGRAPH));
+}
+
+#[test]
+fn shell_wake_model_inlines_redacted_output_without_duplication_while_quiet_records_silently() {
+    use blyte_cli::conversation_store::ConversationStore;
+    use blyte_cli::session::{
+        AgentRunner, ShellCommandRecord, ShellSubmission, SHELL_CONTEXT_MAX_OUTPUT_BYTES,
+    };
+
+    struct ShellHistoryRunner {
+        inner: AgentRunner,
+        followup_prompts: Arc<Mutex<Vec<String>>>,
+        recorded_shell_calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl PromptRunner for ShellHistoryRunner {
+        fn run(
+            &mut self,
+            prompt: &str,
+            _model: &str,
+            emit: &(dyn Fn(EntryBody) + Sync),
+        ) -> Result<(), String> {
+            self.followup_prompts
+                .lock()
+                .unwrap()
+                .push(prompt.to_string());
+            emit(EntryBody::Turn {
+                n: 1,
+                text: "handled shell followup".to_string(),
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: None,
+                cached_tokens: None,
+                thinking_tokens: None,
+                first_event_ms: None,
+                first_output_ms: None,
+                total_ms: None,
+                retries: None,
+                retry_wait_ms: None,
+            });
+            Ok(())
+        }
+
+        fn record_shell_command(&mut self, record: &ShellCommandRecord<'_>) -> Result<(), String> {
+            let ctx = blyte_cli::session::build_redacted_shell_context(
+                record.root,
+                record.command,
+                record.exit_code,
+                record.output,
+                record.truncated,
+                record.timed_out,
+                None,
+                record.mcp,
+            )?;
+            self.recorded_shell_calls.lock().unwrap().push(ctx);
+            self.inner.record_shell_command(record)
+        }
+
+        fn redact_shell_followup_text(&self, root: &std::path::Path, text: String) -> String {
+            self.inner.redact_shell_followup_text(root, text)
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let secret = "inline-shell-secret-987654321";
+    std::fs::write(root.join(".env"), format!("SHELL_SECRET={secret}\n")).unwrap();
+
+    let store_path = tmp.path().join("conversation.json");
+    let store = ConversationStore::new_for_fresh(store_path.clone()).unwrap();
+    let cfg = blyte_cli::repl::ReplConfig {
+        repo_root: root.clone(),
+        sandbox: "off".to_string(),
+        ..Default::default()
+    };
+
+    let followup_prompts = Arc::new(Mutex::new(Vec::new()));
+    let recorded_shell_calls = Arc::new(Mutex::new(Vec::new()));
+    let fp_ref = Arc::clone(&followup_prompts);
+    let rec_ref = Arc::clone(&recorded_shell_calls);
+
+    let session = Session::start_with("gemini-4-neon".to_string(), move |approver| {
+        let inner =
+            AgentRunner::try_new_with_conversation(&cfg, approver, Some(store), None).unwrap();
+        Box::new(ShellHistoryRunner {
+            inner,
+            followup_prompts: fp_ref,
+            recorded_shell_calls: rec_ref,
+        })
+    });
+
+    let wake_cmd = format!(
+        "echo \"stdout-marker secret={secret}\" && echo \"stderr-marker secret={secret}\" >&2"
+    );
+    let wake_res = match session
+        .submit_shell(root.clone(), &wake_cmd, None, true, false)
+        .unwrap()
+    {
+        ShellSubmission::Completed(res) => res,
+        ShellSubmission::Queued(_) => panic!("expected immediate shell completion"),
+    };
+    assert_eq!(wake_res.exit_code, 0);
+    assert!(!wake_res.output.contains(secret));
+
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        if !session.info().busy && followup_prompts.lock().unwrap().len() == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    {
+        let prompts = followup_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("completed"), "prompt={}", prompts[0]);
+        assert!(prompts[0].contains("exit code 0"), "prompt={}", prompts[0]);
+        assert!(
+            prompts[0].contains("stdout-marker"),
+            "stdout missing from inline follow-up prompt: {}",
+            prompts[0]
+        );
+        assert!(
+            prompts[0].contains("stderr-marker"),
+            "stderr missing from inline follow-up prompt: {}",
+            prompts[0]
+        );
+        assert!(
+            prompts[0].contains("[redacted SHELL_SECRET]"),
+            "redaction marker missing: {}",
+            prompts[0]
+        );
+        assert!(
+            !prompts[0].contains(secret),
+            "secret leaked into inline follow-up prompt: {}",
+            prompts[0]
+        );
+        assert!(
+            !prompts[0].contains("in the conversation above"),
+            "follow-up prompt should embed output directly: {}",
+            prompts[0]
+        );
+    }
+    assert!(
+        recorded_shell_calls.lock().unwrap().is_empty(),
+        "wake_model = true must not duplicate shell output via record_shell_command"
+    );
+
+    let fail_cmd = "echo \"boom-stderr\" >&2 && exit 4";
+    let fail_res = match session
+        .submit_shell(root.clone(), fail_cmd, None, true, false)
+        .unwrap()
+    {
+        ShellSubmission::Completed(res) => res,
+        ShellSubmission::Queued(_) => panic!("expected immediate shell completion"),
+    };
+    assert_eq!(fail_res.exit_code, 4);
+
+    let deadline2 = Instant::now() + WAIT;
+    while Instant::now() < deadline2 {
+        if !session.info().busy && followup_prompts.lock().unwrap().len() == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    {
+        let prompts = followup_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].contains("failed"), "prompt={}", prompts[1]);
+        assert!(prompts[1].contains("exit code 4"), "prompt={}", prompts[1]);
+        assert!(
+            prompts[1].contains("boom-stderr"),
+            "failing stderr missing from inline follow-up prompt: {}",
+            prompts[1]
+        );
+    }
+    assert!(recorded_shell_calls.lock().unwrap().is_empty());
+
+    let big_cmd =
+        "python3 -c 'print(\"INLINE_HEAD\"); print(\"x\" * 80000); print(\"INLINE_TAIL\")'";
+    let big_res = match session
+        .submit_shell(root.clone(), big_cmd, None, true, false)
+        .unwrap()
+    {
+        ShellSubmission::Completed(res) => res,
+        ShellSubmission::Queued(_) => panic!("expected immediate shell completion"),
+    };
+    assert_eq!(big_res.exit_code, 0);
+
+    let deadline3 = Instant::now() + WAIT;
+    while Instant::now() < deadline3 {
+        if !session.info().busy && followup_prompts.lock().unwrap().len() == 3 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    {
+        let prompts = followup_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 3);
+        assert!(prompts[2].contains("INLINE_HEAD"));
+        assert!(prompts[2].contains("INLINE_TAIL"));
+        assert!(prompts[2].contains("bytes elided ...]"));
+        assert!(prompts[2].contains("[output truncated]"));
+        assert!(
+            prompts[2].len() < SHELL_CONTEXT_MAX_OUTPUT_BYTES + 1024,
+            "inline follow-up prompt must stay bounded to SHELL_CONTEXT_MAX_OUTPUT_BYTES, got {} bytes",
+            prompts[2].len()
+        );
+    }
+    assert!(recorded_shell_calls.lock().unwrap().is_empty());
+
+    let quiet_cmd = format!("echo \"quiet-stdout secret={secret}\" && echo \"quiet-stderr\" >&2");
+    let quiet_res = match session
+        .submit_shell(root, &quiet_cmd, None, false, false)
+        .unwrap()
+    {
+        ShellSubmission::Completed(res) => res,
+        ShellSubmission::Queued(_) => panic!("expected immediate quiet shell completion"),
+    };
+    assert_eq!(quiet_res.exit_code, 0);
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(!session.info().busy);
+    assert_eq!(
+        followup_prompts.lock().unwrap().len(),
+        3,
+        "quiet !! command must not trigger a model follow-up turn"
+    );
+
+    let recorded = recorded_shell_calls.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert!(recorded[0].contains("quiet-stdout"));
+    assert!(recorded[0].contains("quiet-stderr"));
+    assert!(recorded[0].contains("[redacted SHELL_SECRET]"));
+    assert!(!recorded[0].contains(secret));
+
+    let (_store2, loaded_opt) = ConversationStore::load(store_path).unwrap();
+    let loaded = loaded_opt.expect("quiet command must persist into conversation store");
+    assert_eq!(loaded.messages.len(), 1);
+    match &loaded.messages[0] {
+        blyte_provider::Message::User(text) => {
+            assert!(text.contains("quiet-stdout"));
+            assert!(text.contains("quiet-stderr"));
+            assert!(!text.contains(secret));
+        }
+        other => panic!("expected Message::User for quiet shell command, got {other:?}"),
+    }
+}

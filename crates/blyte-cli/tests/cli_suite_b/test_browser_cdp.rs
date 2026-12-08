@@ -103,6 +103,15 @@ fn read_client_ws_frame(stream: &mut TcpStream) -> Option<(u8, bool, Vec<u8>)> {
     Some((opcode, masked, payload))
 }
 
+fn is_client_disconnect(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+    )
+}
+
 fn write_server_ws_frame(stream: &mut TcpStream, fin: bool, opcode: u8, payload: &[u8]) {
     let mut header = Vec::with_capacity(10);
     header.push((if fin { 0x80 } else { 0x00 }) | (opcode & 0x0F));
@@ -116,11 +125,26 @@ fn write_server_ws_frame(stream: &mut TcpStream, fin: bool, opcode: u8, payload:
         header.push(127);
         header.extend_from_slice(&(len as u64).to_be_bytes());
     }
-    stream.write_all(&header).expect("write server ws header");
-    if !payload.is_empty() {
-        stream.write_all(payload).expect("write server ws payload");
+    if let Err(err) = stream.write_all(&header) {
+        if is_client_disconnect(&err) {
+            return;
+        }
+        panic!("write server ws header: {err}");
     }
-    stream.flush().expect("flush server ws frame");
+    if !payload.is_empty() {
+        if let Err(err) = stream.write_all(payload) {
+            if is_client_disconnect(&err) {
+                return;
+            }
+            panic!("write server ws payload: {err}");
+        }
+    }
+    if let Err(err) = stream.flush() {
+        if is_client_disconnect(&err) {
+            return;
+        }
+        panic!("flush server ws frame: {err}");
+    }
 }
 
 #[test]
