@@ -1,3 +1,9 @@
+## v0.132.0 (2026-12-08)
+
+### Feat
+
+- **browser**: bring visible Chrome to front and add animated cursor, ripple, and live status pill (#686)
+
 ## v0.131.2 (2026-12-08)
 
 ### Fix
