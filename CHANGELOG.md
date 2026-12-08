@@ -1,3 +1,9 @@
+## v0.133.0 (2026-12-08)
+
+### Feat
+
+- **browser**: use persistent locked XDG browser profile with ephemeral fallback (#688)
+
 ## v0.132.0 (2026-12-08)
 
 ### Feat
