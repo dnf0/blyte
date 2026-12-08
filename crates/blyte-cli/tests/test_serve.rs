@@ -360,6 +360,7 @@ fn session_info_shape() {
     let keys: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
     let expected: BTreeSet<&str> = [
         "session_id",
+        "surface_id",
         "surface_name",
         "repo",
         "repository",

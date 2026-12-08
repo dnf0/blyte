@@ -921,7 +921,7 @@
         return;
       }
       applySessionState(data, true);
-      if (isPageVisible() && !sessionBusy) {
+      if (isUserLookingAtCurrentSurface() && !sessionBusy) {
         reportSessionSeen();
       }
     }

@@ -1361,6 +1361,7 @@ fn session_response(surface: &Surface) -> Response {
         200,
         &serde_json::json!({
             "session_id": surface.session_id,
+            "surface_id": surface.surface_id,
             "surface_name": surface.surface_name,
             "repo": surface.repo,
             "repository": repository,
@@ -5913,6 +5914,7 @@ where
         return 1;
     }
     starting_dir_guard.disarm();
+    let initial_state = session.info().state;
     let registry_entry = crate::surface_registry::RegistryEntry {
         id: surface_id.clone(),
         name: surface_name.clone(),
@@ -5922,7 +5924,7 @@ where
         port: actual_port,
         started_at,
         doing: "idle".to_string(),
-        state: crate::surface_registry::SurfaceState::Idle,
+        state: initial_state,
         runtime: runtime.clone(),
     };
     if let Err(e) = crate::surface_registry::write_entry(&registry_dir, &registry_entry) {
