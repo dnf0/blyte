@@ -2028,6 +2028,21 @@ fn load_notification_state(path: &Path, err: &mut dyn Write) -> PersistedNotific
 }
 
 fn write_notification_state(path: &Path, unread_reply: bool) -> Result<(), String> {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| {
+            format!(
+                "cannot write notification state {}: path has no file name",
+                path.display()
+            )
+        })?
+        .to_str()
+        .ok_or_else(|| {
+            format!(
+                "cannot write notification state {}: file name is not valid UTF-8",
+                path.display()
+            )
+        })?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -2039,10 +2054,6 @@ fn write_notification_state(path: &Path, unread_reply: bool) -> Result<(), Strin
         .map_err(|e| format!("failed to serialize {}: {e}", path.display()))?;
     json.push('\n');
     let seq = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("notification_state.json");
     let tmp = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -5780,5 +5791,29 @@ mod tests {
             .unwrap();
         shared.stream_end_turn(turn_id).unwrap();
         assert_eq!(shared.lock_stream_hub().unwrap().draft.active_tool, None);
+    }
+
+    #[test]
+    fn write_notification_state_rejects_missing_or_non_utf8_file_name() {
+        for missing in [Path::new(""), Path::new("/"), Path::new("/tmp/..")] {
+            let err = write_notification_state(missing, true).unwrap_err();
+            assert!(
+                err.contains("no file name"),
+                "expected missing file name error for {}, got: {err}",
+                missing.display()
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8 = Path::new("/tmp").join(OsStr::from_bytes(b"notification-\xff.json"));
+            let err = write_notification_state(&non_utf8, true).unwrap_err();
+            assert!(
+                err.contains("not valid UTF-8"),
+                "expected non-UTF-8 file name error, got: {err}"
+            );
+        }
     }
 }
