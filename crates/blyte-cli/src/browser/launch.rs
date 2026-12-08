@@ -473,11 +473,63 @@ fn loopback_http_json(
         .write_all(req.as_bytes())
         .map_err(|e| format!("failed to write DevTools HTTP request: {e}"))?;
 
+    const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
     let mut raw = Vec::new();
-    stream
-        .take(2 * 1024 * 1024)
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("failed to read DevTools HTTP response: {e}"))?;
+    let mut buf = [0u8; 4096];
+    let mut expected_total_len: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut header_end_pos: Option<usize> = None;
+
+    loop {
+        if raw.len() >= MAX_RESPONSE_BYTES {
+            break;
+        }
+        let max_read = (MAX_RESPONSE_BYTES - raw.len()).min(buf.len());
+        match stream.read(&mut buf[..max_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if header_end_pos.is_none() {
+                    if let Some(end) = find_header_end(&raw) {
+                        header_end_pos = Some(end);
+                        let headers = std::str::from_utf8(&raw[..end]).map_err(|e| {
+                            format!("DevTools HTTP {path} headers are not valid UTF-8: {e}")
+                        })?;
+                        for line in headers.lines().skip(1) {
+                            if let Some((name, value)) = line.split_once(':') {
+                                if name.trim().eq_ignore_ascii_case("content-length") {
+                                    if let Ok(len) = value.trim().parse::<usize>() {
+                                        expected_total_len = Some(end + 4 + len);
+                                    }
+                                } else if name.trim().eq_ignore_ascii_case("transfer-encoding")
+                                    && value.to_ascii_lowercase().contains("chunked")
+                                {
+                                    is_chunked = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(total) = expected_total_len {
+                    if raw.len() >= total {
+                        raw.truncate(total);
+                        break;
+                    }
+                } else if is_chunked {
+                    if let Some(end) = header_end_pos {
+                        let body = &raw[end + 4..];
+                        if body == b"0\r\n\r\n" || body.ends_with(b"\r\n0\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(format!("failed to read DevTools HTTP response: {e}"));
+            }
+        }
+    }
 
     parse_http_json_response(&raw, path)
 }
