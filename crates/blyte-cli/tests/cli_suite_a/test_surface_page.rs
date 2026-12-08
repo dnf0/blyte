@@ -10532,7 +10532,7 @@ const assert = require("node:assert");
   assert.ok(longCard.includes('data-shell-copy-cmd="1"'), longCard);
   assert.ok(longCard.includes('data-shell-copy-output="1"'), longCard);
   assert.ok(longCard.includes('data-shell-rerun="1"'), longCard);
-  assert.ok(longCard.includes('data-shell-toggle-output="1" aria-expanded="false">Expand<'), longCard);
+  assert.ok(longCard.includes('data-shell-toggle-output="1"') && longCard.includes('aria-expanded="false">Show all 25 lines<'), longCard);
 
   const copied = [];
   Object.defineProperty(global, "navigator", {
@@ -21166,4 +21166,976 @@ global.window.Notification = FakeNotification;
 "##
     );
     run_surface_script(&run3);
+}
+
+#[test]
+fn more_menu_declutters_top_bar_closes_on_outside_click_and_escape_and_keeps_controls_working() {
+    let html = load_surface_html();
+
+    for needle in [
+        "id=\"more-menu-btn\"",
+        "aria-haspopup=\"menu\"",
+        "aria-expanded=\"false\"",
+        "aria-controls=\"more-menu-popover\"",
+        "title=\"More options\"",
+        "id=\"more-menu-popover\"",
+        "id=\"usage-link\"",
+        "href=\"/usage\"",
+        "id=\"notif-toggle\"",
+        "id=\"tour-btn\"",
+    ] {
+        assert!(html.contains(needle), "surface HTML must contain {needle}");
+    }
+
+    let popover_idx = html
+        .find("id=\"more-menu-popover\"")
+        .expect("more-menu-popover must exist");
+    let popover_end = html[popover_idx..]
+        .find("</div>")
+        .map(|i| popover_idx + i)
+        .expect("more-menu-popover must close");
+    let popover_html = &html[popover_idx..popover_end];
+    for id in [
+        "id=\"usage-link\"",
+        "id=\"notif-toggle\"",
+        "id=\"tour-btn\"",
+    ] {
+        assert!(
+            popover_html.contains(id),
+            "{id} must live inside #more-menu-popover"
+        );
+    }
+
+    let harness = r##"
+const assert = require("node:assert");
+
+function makeEl(id, tag) {
+  const attrs = new Map();
+  const classes = new Set();
+  const listeners = new Map();
+  const el = {
+    id: id || "",
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    innerHTML: "",
+    textContent: "",
+    hidden: false,
+    disabled: false,
+    value: "",
+    title: "",
+    focused: false,
+    dataset: {},
+    style: {},
+    children: [],
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      toggle(c, f) {
+        const on = f === undefined ? !classes.has(c) : Boolean(f);
+        if (on) classes.add(c); else classes.delete(c);
+        return on;
+      },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    removeAttribute(k) { attrs.delete(k); },
+    addEventListener(t, fn) {
+      if (!listeners.has(t)) listeners.set(t, []);
+      listeners.get(t).push(fn);
+    },
+    dispatch(t, evt) {
+      for (const fn of listeners.get(t) || []) {
+        fn(evt || { target: el, preventDefault() {}, stopPropagation() {} });
+      }
+    },
+    contains(other) {
+      return other === el || el.children.includes(other);
+    },
+    focus() { el.focused = true; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+    getBoundingClientRect() { return { top: 10, left: 10, right: 40, bottom: 38, width: 30, height: 28 }; },
+  };
+  return el;
+}
+
+const els = Object.create(null);
+function getEl(id) {
+  if (!els[id]) els[id] = makeEl(id, "div");
+  return els[id];
+}
+
+const docListeners = new Map();
+const localMap = new Map();
+
+global.window = {
+  innerWidth: 1200,
+  innerHeight: 800,
+  location: { origin: "http://127.0.0.1:4100", href: "http://127.0.0.1:4100/", pathname: "/", search: "", hash: "" },
+  localStorage: {
+    getItem(k) { return localMap.has(k) ? localMap.get(k) : null; },
+    setItem(k, v) { localMap.set(k, String(v)); },
+    removeItem(k) { localMap.delete(k); },
+  },
+  addEventListener() {},
+  focus() {},
+};
+global.localStorage = global.window.localStorage;
+
+class FakeNotification {
+  constructor() {}
+  static get permission() { return "granted"; }
+  static async requestPermission() { return "granted"; }
+}
+global.Notification = FakeNotification;
+global.window.Notification = FakeNotification;
+
+global.document = {
+  title: "",
+  visibilityState: "visible",
+  hasFocus() { return true; },
+  getElementById(id) { return getEl(id); },
+  querySelector(sel) {
+    if (sel === "#more-menu-btn") return getEl("more-menu-btn");
+    return null;
+  },
+  querySelectorAll() { return []; },
+  createElement(tag) { return makeEl("", tag); },
+  addEventListener(t, fn) {
+    if (!docListeners.has(t)) docListeners.set(t, []);
+    docListeners.get(t).push(fn);
+  },
+  dispatch(t, evt) {
+    for (const fn of docListeners.get(t) || []) fn(evt);
+  },
+};
+
+const wrap = getEl("more-menu-wrap");
+const moreBtn = getEl("more-menu-btn");
+const popover = getEl("more-menu-popover");
+const notifBtn = getEl("notif-toggle");
+const tourBtn = getEl("tour-btn");
+popover.hidden = true;
+wrap.children.push(moreBtn, popover, notifBtn, tourBtn);
+
+bindEvents();
+
+assert.strictEqual(popover.hidden, true, "more menu popover must start hidden");
+assert.strictEqual(moreBtn.getAttribute("aria-expanded"), "false");
+
+moreBtn.dispatch("click");
+assert.strictEqual(popover.hidden, false, "clicking #more-menu-btn must open #more-menu-popover");
+assert.strictEqual(moreBtn.getAttribute("aria-expanded"), "true");
+
+const outsideTarget = makeEl("outside", "div");
+document.dispatch("click", { target: outsideTarget });
+assert.strictEqual(popover.hidden, true, "outside click must close #more-menu-popover");
+assert.strictEqual(moreBtn.getAttribute("aria-expanded"), "false");
+
+moreBtn.dispatch("click");
+assert.strictEqual(popover.hidden, false);
+moreBtn.focused = false;
+let escPrevented = false;
+handleGlobalKeydown({
+  key: "Escape",
+  code: "Escape",
+  target: document.body || outsideTarget,
+  preventDefault() { escPrevented = true; },
+});
+assert.strictEqual(escPrevented, true, "Escape must handle open #more-menu-popover");
+assert.strictEqual(popover.hidden, true, "Escape must close #more-menu-popover");
+assert.strictEqual(moreBtn.getAttribute("aria-expanded"), "false");
+assert.strictEqual(moreBtn.focused, true, "Escape must return focus to #more-menu-btn");
+
+(async () => {
+  moreBtn.dispatch("click");
+  await toggleDesktopNotifications();
+  assert.strictEqual(notifBtn.getAttribute("data-notif"), "on", "#notif-toggle must enable desktop notifications");
+  assert.strictEqual(notifBtn.getAttribute("aria-pressed"), "true");
+  await toggleDesktopNotifications();
+  assert.strictEqual(notifBtn.getAttribute("data-notif"), "off");
+  assert.strictEqual(notifBtn.getAttribute("aria-pressed"), "false");
+
+  tourBtn.dispatch("click");
+  assert.strictEqual(welcomeTourOpen, true, "#tour-btn inside more menu must start welcome tour");
+  assert.strictEqual(popover.hidden, true, "launching tour from more menu must close popover");
+  assert.strictEqual(
+    findWelcomeTourTarget("#tour-btn"),
+    moreBtn,
+    "tour target lookup for #tour-btn must resolve to #more-menu-btn"
+  );
+  assert.strictEqual(
+    findWelcomeTourTarget("#notif-toggle"),
+    moreBtn,
+    "tour target lookup for #notif-toggle must resolve to #more-menu-btn"
+  );
+  const targetSelectors = WELCOME_TOUR_STEPS.map(s => s.selector);
+  assert.ok(!targetSelectors.includes("#tour-btn") && !targetSelectors.includes("#notif-toggle"));
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn chat_jump_latest_pill_tracks_scroll_marks_unread_and_jumps_to_bottom() {
+    let html = load_surface_html();
+    assert!(
+        html.contains("id=\"chat-jump-latest\"") && html.contains("chat-jump-latest"),
+        "surface HTML must define #chat-jump-latest"
+    );
+
+    let harness = r##"
+const assert = require("node:assert");
+
+function makeEl(id, tag) {
+  const attrs = new Map();
+  const classes = new Set();
+  const listeners = new Map();
+  const el = {
+    id: id || "",
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    innerHTML: "",
+    textContent: "",
+    hidden: false,
+    disabled: false,
+    value: "",
+    scrollHeight: 1000,
+    scrollTop: 800,
+    clientHeight: 200,
+    dataset: {},
+    style: {},
+    children: [],
+    parentNode: null,
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      toggle(c, f) {
+        const on = f === undefined ? !classes.has(c) : Boolean(f);
+        if (on) classes.add(c); else classes.delete(c);
+        return on;
+      },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    removeAttribute(k) { attrs.delete(k); },
+    addEventListener(t, fn) {
+      if (!listeners.has(t)) listeners.set(t, []);
+      listeners.get(t).push(fn);
+    },
+    dispatch(t, evt) {
+      for (const fn of listeners.get(t) || []) {
+        fn(evt || { target: el, preventDefault() {}, stopPropagation() {} });
+      }
+    },
+    appendChild(child) {
+      child.parentNode = el;
+      if (!el.children.includes(child)) el.children.push(child);
+      return child;
+    },
+    insertBefore(child, ref) {
+      child.parentNode = el;
+      const idx = ref ? el.children.indexOf(ref) : -1;
+      if (idx === -1) el.children.push(child);
+      else el.children.splice(idx, 0, child);
+      return child;
+    },
+    remove() {
+      if (el.parentNode) {
+        const idx = el.parentNode.children.indexOf(el);
+        if (idx !== -1) el.parentNode.children.splice(idx, 1);
+        el.parentNode = null;
+      }
+    },
+    scrollToCalls: [],
+    scrollTo(opts) {
+      el.scrollToCalls.push(opts);
+      el.scrollTop = opts.top;
+    },
+    querySelector(sel) {
+      if (sel === '[data-streaming-draft="1"]') {
+        return el.children.find(c => c.getAttribute("data-streaming-draft") === "1") || null;
+      }
+      return null;
+    },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+  };
+  return el;
+}
+
+const els = Object.create(null);
+function getEl(id) {
+  if (!els[id]) els[id] = makeEl(id, "div");
+  return els[id];
+}
+
+global.window = {
+  location: { origin: "http://127.0.0.1:4100", href: "http://127.0.0.1:4100/", pathname: "/", search: "", hash: "" },
+  addEventListener() {},
+};
+global.document = {
+  title: "",
+  visibilityState: "visible",
+  getElementById(id) { return getEl(id); },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  createElement(tag) {
+    const node = makeEl("", tag);
+    if (String(tag || "").toLowerCase() === "template") {
+      let raw = "";
+      node.content = { firstElementChild: null };
+      Object.defineProperty(node, "innerHTML", {
+        get() { return raw; },
+        set(v) {
+          raw = String(v);
+          const child = makeEl("", "div");
+          child.innerHTML = raw;
+          const seqMatch = raw.match(/data-seq="([^"]+)"/);
+          if (seqMatch) child.setAttribute("data-seq", seqMatch[1]);
+          node.content.firstElementChild = child;
+        },
+      });
+    }
+    return node;
+  },
+  addEventListener() {},
+};
+
+const thread = getEl("conversation-thread");
+const jumpBtn = getEl("chat-jump-latest");
+jumpBtn.hidden = true;
+
+bindEvents();
+
+thread.scrollHeight = 1000;
+thread.clientHeight = 200;
+thread.scrollTop = 700;
+thread.dispatch("scroll");
+assert.strictEqual(jumpBtn.hidden, true, "100px from bottom must stay hidden");
+
+thread.scrollTop = 650;
+thread.dispatch("scroll");
+assert.strictEqual(jumpBtn.hidden, false, "> 120px from bottom must show #chat-jump-latest");
+assert.strictEqual(jumpBtn.classList.contains("has-unread"), false);
+assert.strictEqual(jumpBtn.textContent, "\u2193 Latest");
+
+applyLogEntries([
+  { seq: 1, ts: 1700000001, kind: "turn", n: 1, text: "Fresh response", input_tokens: 10, output_tokens: 5, cost_usd: 0.001 },
+], { isReplay: false });
+assert.strictEqual(jumpBtn.hidden, false, "new output while scrolled up must keep pill visible");
+assert.strictEqual(jumpBtn.classList.contains("has-unread"), true, "new output must add .has-unread");
+assert.strictEqual(jumpBtn.textContent, "\u2193 New output");
+
+jumpBtn.dispatch("click");
+assert.strictEqual(thread.scrollToCalls.length, 1, "clicking pill must smoothly scroll thread to bottom");
+assert.strictEqual(thread.scrollToCalls[0].behavior, "smooth");
+assert.strictEqual(thread.scrollToCalls[0].top, thread.scrollHeight);
+assert.strictEqual(jumpBtn.hidden, true, "clicking pill must hide it");
+assert.strictEqual(jumpBtn.classList.contains("has-unread"), false, "clicking pill must clear .has-unread");
+
+thread.scrollTop = 500;
+thread.dispatch("scroll");
+assert.strictEqual(jumpBtn.hidden, false);
+assert.strictEqual(jumpBtn.classList.contains("has-unread"), false);
+
+handleStreamTurnStart({ turn_id: 12 });
+handleStreamTextDelta({ turn_id: 12, delta: "streaming chunk", text: "streaming chunk" });
+renderStreamingDraftNow();
+assert.strictEqual(jumpBtn.classList.contains("has-unread"), true, "streamed tokens while scrolled up must add .has-unread");
+assert.strictEqual(jumpBtn.textContent, "\u2193 New output");
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn workspace_rail_defaults_collapsed_toggles_via_button_shortcut_and_palette_persists_and_lists_surfaces(
+) {
+    let html = load_surface_html();
+    for needle in [
+        "id=\"workspace-rail\"",
+        "id=\"workspace-rail-toggle\"",
+        "id=\"workspace-rail-list\"",
+        "blyte.workspaceRailOpen",
+        "Toggle workspace rail",
+    ] {
+        assert!(
+            html.contains(needle),
+            "surface HTML/JS must contain {needle}"
+        );
+    }
+
+    let harness = r##"
+const assert = require("node:assert");
+
+function makeEl(id, tag) {
+  const attrs = new Map();
+  const classes = new Set();
+  const listeners = new Map();
+  const el = {
+    id: id || "",
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    innerHTML: "",
+    textContent: "",
+    hidden: id === "workspace-rail",
+    disabled: false,
+    value: "",
+    dataset: {},
+    style: {},
+    children: [],
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      toggle(c, f) {
+        const on = f === undefined ? !classes.has(c) : Boolean(f);
+        if (on) classes.add(c); else classes.delete(c);
+        return on;
+      },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    removeAttribute(k) { attrs.delete(k); },
+    addEventListener(t, fn) {
+      if (!listeners.has(t)) listeners.set(t, []);
+      listeners.get(t).push(fn);
+    },
+    dispatch(t, evt) {
+      for (const fn of listeners.get(t) || []) {
+        fn(evt || { target: el, preventDefault() {}, stopPropagation() {} });
+      }
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+  };
+  return el;
+}
+
+const els = Object.create(null);
+function getEl(id) {
+  if (!els[id]) els[id] = makeEl(id, "div");
+  return els[id];
+}
+
+const localMap = new Map();
+const navigatedTo = [];
+
+global.navigator = { platform: "MacIntel", userAgent: "Macintosh" };
+global.window = {
+  location: {
+    origin: "http://127.0.0.1:4100",
+    href: "http://127.0.0.1:4100/",
+    pathname: "/",
+    search: "",
+    hash: "",
+    assign(url) { navigatedTo.push(url); },
+  },
+  localStorage: {
+    getItem(k) { return localMap.has(k) ? localMap.get(k) : null; },
+    setItem(k, v) { localMap.set(k, String(v)); },
+    removeItem(k) { localMap.delete(k); },
+  },
+  addEventListener() {},
+};
+global.localStorage = global.window.localStorage;
+
+global.document = {
+  title: "",
+  visibilityState: "visible",
+  getElementById(id) { return getEl(id); },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  createElement(tag) { return makeEl("", tag); },
+  addEventListener() {},
+};
+
+const sampleSurfaces = [
+  { id: "s1", name: "alpha-api", root: "/repo/alpha", branch: "main", state: "working", doing: "editing", current: true, url: "http://127.0.0.1:4100/", error: null },
+  { id: "s2", name: "beta-web", root: "/repo/beta", branch: "main", state: "replied", doing: "idle", current: false, url: "http://127.0.0.1:4101/#token=beta", error: null },
+  { id: "s3", name: "gamma-ops", root: "/repo/gamma", branch: "main", state: "approval", doing: "waiting", current: false, url: "http://127.0.0.1:4102/#token=gamma", error: null },
+  { id: "s4", name: "delta-docs", root: "/repo/delta", branch: "main", state: "idle", doing: "idle", current: false, url: "http://127.0.0.1:4103/#token=delta", error: null },
+];
+
+global.fetch = async (url) => {
+  if (String(url) === "/api/surfaces") {
+    return { ok: true, status: 200, async json() { return { surfaces: sampleSurfaces, stopped: [], folders: [] }; } };
+  }
+  return { ok: true, status: 200, async json() { return {}; } };
+};
+
+(async () => {
+  surfaceToken = "tok-rail";
+  pollingStopped = false;
+  bindEvents();
+
+  const rail = getEl("workspace-rail");
+  const toggleBtn = getEl("workspace-rail-toggle");
+  const railList = getEl("workspace-rail-list");
+
+  assert.strictEqual(rail.hidden, true, "workspace rail must be collapsed by default");
+  assert.strictEqual(toggleBtn.getAttribute("aria-pressed"), "false");
+
+  toggleBtn.dispatch("click");
+  assert.strictEqual(rail.hidden, false, "clicking toggle must open workspace rail");
+  assert.strictEqual(toggleBtn.getAttribute("aria-pressed"), "true");
+  assert.strictEqual(localMap.get("blyte.workspaceRailOpen"), "1", "open state must persist to localStorage");
+
+  await refreshSurfacesInBackground({ force: true });
+  assert.strictEqual(state.surfacesList.length, 4, "state.surfacesList must sync from /api/surfaces");
+  assert.ok(railList.innerHTML.includes("alpha-api") && railList.innerHTML.includes("is-active"));
+  assert.ok(railList.innerHTML.includes("workspace-rail-dot-working"));
+  assert.ok(railList.innerHTML.includes("workspace-rail-dot-replied"));
+  assert.ok(railList.innerHTML.includes("workspace-rail-dot-approval"));
+  assert.ok(railList.innerHTML.includes("workspace-rail-dot-idle"));
+  assert.ok(railList.innerHTML.includes('data-rail-surface-url="http://127.0.0.1:4101/#token=beta"'));
+
+  const fakeItem = { disabled: false, dataset: { railSurfaceUrl: "http://127.0.0.1:4101/#token=beta" } };
+  railList.dispatch("click", {
+    target: { closest(sel) { return sel === "[data-rail-surface-url]" ? fakeItem : null; } },
+  });
+  assert.strictEqual(
+    global.window.location.href,
+    "http://127.0.0.1:4101/#token=beta",
+    "clicking another surface in rail must navigate in same tab"
+  );
+
+  let prevented = false;
+  handleGlobalKeydown({
+    key: "\\",
+    code: "Backslash",
+    metaKey: true,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    target: { tagName: "DIV" },
+    preventDefault() { prevented = true; },
+  });
+  assert.strictEqual(prevented, true, "Cmd+\\ must toggle rail on macOS");
+  assert.strictEqual(rail.hidden, true);
+  assert.strictEqual(localMap.get("blyte.workspaceRailOpen"), "0");
+
+  prevented = false;
+  handleGlobalKeydown({
+    key: "\\",
+    code: "Backslash",
+    metaKey: true,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    target: { tagName: "TEXTAREA" },
+    preventDefault() { prevented = true; },
+  });
+  assert.strictEqual(prevented, false, "Cmd+\\ inside textarea must not toggle workspace rail");
+  assert.strictEqual(rail.hidden, true);
+
+  const items = buildCommandPaletteItems();
+  const railCmd = items.find(i => i.title === "Toggle workspace rail");
+  assert.ok(railCmd, "Command Palette must include 'Toggle workspace rail'");
+  railCmd.run();
+  assert.strictEqual(rail.hidden, false, "palette action must toggle workspace rail open");
+  assert.strictEqual(localMap.get("blyte.workspaceRailOpen"), "1");
+
+  workspaceRailOpen = false;
+  workspaceRailOpen = readWorkspaceRailPref();
+  renderWorkspaceRail();
+  assert.strictEqual(rail.hidden, false, "reading localStorage preference must restore open rail");
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn harness_notice_renders_review_accept_and_open_pr_action_chips() {
+    let harness = r##"
+const assert = require("node:assert");
+
+function makeEl(id, tag) {
+  const attrs = new Map();
+  const classes = new Set();
+  const listeners = new Map();
+  const el = {
+    id: id || "",
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    innerHTML: "",
+    textContent: "",
+    hidden: false,
+    disabled: false,
+    value: "",
+    focused: false,
+    scrolledIntoView: false,
+    dataset: {},
+    style: {},
+    children: [],
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      toggle(c, f) {
+        const on = f === undefined ? !classes.has(c) : Boolean(f);
+        if (on) classes.add(c); else classes.delete(c);
+        return on;
+      },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    removeAttribute(k) { attrs.delete(k); },
+    addEventListener(t, fn) {
+      if (!listeners.has(t)) listeners.set(t, []);
+      listeners.get(t).push(fn);
+    },
+    dispatch(t, evt) {
+      for (const fn of listeners.get(t) || []) {
+        fn(evt || { target: el, preventDefault() {}, stopPropagation() {} });
+      }
+    },
+    focus() { el.focused = true; },
+    scrollIntoView() { el.scrolledIntoView = true; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+  };
+  return el;
+}
+
+const els = Object.create(null);
+function getEl(id) {
+  if (!els[id]) els[id] = makeEl(id, "div");
+  return els[id];
+}
+
+const reviewCard = makeEl("card-r42", "div");
+reviewCard.closest = (sel) => sel.includes(".exception-card") ? reviewCard : null;
+const queueEl = getEl("queue");
+queueEl.querySelector = (sel) => sel.includes("R-42") ? reviewCard : null;
+queueEl.querySelectorAll = () => [];
+
+global.CSS = { escape(s) { return String(s); } };
+global.window = {
+  location: { origin: "http://127.0.0.1:4100", href: "http://127.0.0.1:4100/", pathname: "/", search: "", hash: "" },
+  addEventListener() {},
+};
+global.document = {
+  title: "",
+  visibilityState: "visible",
+  getElementById(id) { return getEl(id); },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  createElement(tag) { return makeEl("", tag); },
+  addEventListener() {},
+};
+
+const decisionCalls = [];
+global.fetch = async (url, opts) => {
+  const s = String(url);
+  if (s.includes("/decision")) {
+    decisionCalls.push({ url: s, body: JSON.parse(opts.body) });
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          seq: 99,
+          decision: {
+            run: "R-42",
+            action: "accept",
+            note: null,
+            conversation_message: "Accepted R-42",
+          },
+        };
+      },
+    };
+  }
+  if (s === "/api/runs") {
+    return { ok: true, status: 200, async json() { return { runs: [], running: [], combined: [] }; } };
+  }
+  return { ok: true, status: 200, async json() { return {}; } };
+};
+
+(async () => {
+  surfaceToken = "tok-notice";
+  liveRuns = {
+    runs: [
+      {
+        key: "R-42",
+        id: "R-42",
+        task: "Fix auth",
+        status: "review_flagged",
+        group: "auth",
+      },
+    ],
+    running: [],
+    combined: [],
+  };
+
+  const flaggedHtml = renderEntry({
+    seq: 10,
+    ts: 1700000100,
+    kind: "user_message",
+    source: "harness",
+    event_kind: "review_flagged",
+    reports: [],
+    queued: false,
+    text: "Run R-42 passed its check but review flagged it. PR: https://github.com/acme/blyte/pull/128",
+  });
+
+  assert.ok(flaggedHtml.includes('class="notice-actions"'), flaggedHtml);
+  assert.ok(flaggedHtml.includes('data-notice-action="review"') && flaggedHtml.includes('data-notice-run-id="R-42"'), flaggedHtml);
+  assert.ok(flaggedHtml.includes('data-notice-action="accept"') && flaggedHtml.includes('data-notice-run-id="R-42"'), flaggedHtml);
+  assert.ok(
+    flaggedHtml.includes('href="https://github.com/acme/blyte/pull/128"') &&
+    flaggedHtml.includes('target="_blank"') &&
+    flaggedHtml.includes('rel="noopener noreferrer"') &&
+    flaggedHtml.includes(">Open PR #128<"),
+    flaggedHtml
+  );
+
+  const originBodyHtml = renderEntry({
+    seq: 11,
+    ts: 1700000105,
+    kind: "user_message",
+    reports: [],
+    queued: false,
+    body: { origin: "harness" },
+    text: "Opened pull request https://github.com/acme/blyte/pull/205 for review.",
+  });
+  assert.ok(originBodyHtml.includes("entry-harness"), "entry.body.origin === 'harness' must render as harness notice");
+  assert.ok(originBodyHtml.includes(">Open PR #205<"), originBodyHtml);
+
+  const reviewChip = makeEl("chip-review", "button");
+  reviewChip.dataset = { noticeAction: "review", noticeRunId: "R-42" };
+  const handledReview = handleNoticeActionClick({
+    target: { closest(sel) { return sel === "[data-notice-action]" ? reviewChip : null; } },
+  });
+  assert.strictEqual(handledReview, true);
+  assert.strictEqual(mode, "review", "Review chip must switch to Review tab");
+  assert.strictEqual(reviewCard.classList.contains("review-card-highlight"), true, "Review chip must highlight card");
+  assert.strictEqual(reviewCard.focused, true, "Review chip must focus card");
+
+  const acceptChip = makeEl("chip-accept", "button");
+  acceptChip.dataset = { noticeAction: "accept", noticeRunId: "R-42" };
+  acceptChip.textContent = "Accept";
+  const handledAccept = handleNoticeActionClick({
+    target: { closest(sel) { return sel === "[data-notice-action]" ? acceptChip : null; } },
+  });
+  assert.strictEqual(handledAccept, true);
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(decisionCalls.length, 1, "Accept chip must call review accept API");
+  assert.strictEqual(decisionCalls[0].body.action, "accept");
+  assert.strictEqual(acceptChip.textContent, "Accepted", "Accept chip must show done state");
+  assert.strictEqual(acceptChip.classList.contains("is-done"), true);
+  assert.strictEqual(acceptChip.disabled, true);
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn shell_output_over_15_lines_collapses_to_last_10_lines_and_markdown_tables_have_sticky_headers() {
+    let html = load_surface_html();
+    assert!(
+        html.contains(".md-table-wrap th")
+            && html.contains("position: sticky;")
+            && html.contains("top: 0;"),
+        "surface CSS must style sticky headers on Markdown tables"
+    );
+
+    let harness = r##"
+const assert = require("node:assert");
+
+const shortOut = Array.from({ length: 15 }, (_, i) => "short-" + (i + 1)).join("\n");
+const shortHtml = renderEntry({
+  seq: 1,
+  ts: 1700000001,
+  kind: "shell_command",
+  command: "seq 1 15",
+  output: shortOut,
+  exit_code: 0,
+  duration_ms: 8,
+  quiet: false,
+});
+assert.ok(!shortHtml.includes("shell-output-toggle"), "15-line output must not auto-collapse");
+assert.ok(shortHtml.includes("short-1") && shortHtml.includes("short-15"));
+
+const longLines = Array.from({ length: 22 }, (_, i) => "line-" + (i + 1));
+const longOut = longLines.join("\n");
+const longHtml = renderEntry({
+  seq: 2,
+  ts: 1700000002,
+  kind: "shell_command",
+  command: "cargo test",
+  output: longOut,
+  exit_code: 1,
+  duration_ms: 42,
+  quiet: false,
+});
+assert.ok(longHtml.includes("shell-output-toggle"), ">15-line output must render .shell-output-toggle");
+assert.ok(longHtml.includes(">Show all 22 lines<"), longHtml);
+assert.ok(longHtml.includes("line-13") && longHtml.includes("line-22"), "must preserve last 10 lines");
+assert.ok(!longHtml.includes("line-1\n") && !longHtml.includes("line-12"), "must hide earlier lines when collapsed");
+
+const classes = new Set(["shell-output", "shell-output-collapsed"]);
+const outEl = {
+  dataset: { shellOutputKey: "seq-2" },
+  textContent: longLines.slice(-10).join("\n"),
+  classList: {
+    toggle(c, force) {
+      const on = force === undefined ? !classes.has(c) : Boolean(force);
+      if (on) classes.add(c); else classes.delete(c);
+      return on;
+    },
+    contains(c) { return classes.has(c); },
+  },
+};
+const attrs = new Map([["aria-expanded", "false"]]);
+const toggleBtn = {
+  dataset: { shellOutputKey: "seq-2" },
+  textContent: "Show all 22 lines",
+  setAttribute(k, v) { attrs.set(k, String(v)); },
+  getAttribute(k) { return attrs.get(k); },
+  closest(sel) {
+    if (sel === "[data-shell-toggle-output]") return toggleBtn;
+    if (sel === ".entry-shell") return { querySelector(q) { return q === ".shell-output" ? outEl : null; } };
+    return null;
+  },
+};
+
+assert.strictEqual(handleShellCardClick({ target: toggleBtn }), true);
+assert.strictEqual(outEl.textContent, longOut, "expanding must reveal all 22 lines");
+assert.strictEqual(toggleBtn.textContent, "Show less");
+assert.strictEqual(toggleBtn.getAttribute("aria-expanded"), "true");
+
+assert.strictEqual(handleShellCardClick({ target: toggleBtn }), true);
+assert.strictEqual(outEl.textContent, longLines.slice(-10).join("\n"), "collapsing must restore last 10 lines");
+assert.strictEqual(toggleBtn.textContent, "Show all 22 lines");
+assert.strictEqual(toggleBtn.getAttribute("aria-expanded"), "false");
+
+const mdHtml = renderReportMarkdown("| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |");
+assert.ok(mdHtml.includes("md-table-wrap"), "Markdown table must render inside .md-table-wrap: " + mdHtml);
+
+(async () => {
+  const copiedOutputs = [];
+  Object.defineProperty(global, "navigator", {
+    configurable: true,
+    value: {
+      clipboard: {
+        async writeText(text) {
+          copiedOutputs.push(text);
+        },
+      },
+    },
+  });
+
+  const copyCollapsedBtn = {
+    textContent: "Copy output",
+    dataset: {},
+    closest(sel) {
+      if (sel === "[data-shell-copy-output]") return copyCollapsedBtn;
+      if (sel === ".entry-shell") return { querySelector(q) { return q === ".shell-output" ? outEl : null; } };
+      return null;
+    },
+  };
+  assert.strictEqual(handleShellCardClick({ target: copyCollapsedBtn }), true);
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepStrictEqual(copiedOutputs, [longOut], "copying collapsed output must copy full stored output");
+  assert.strictEqual(copyCollapsedBtn.textContent, "Copied");
+  if (copyCollapsedBtn._flashTimer) clearTimeout(copyCollapsedBtn._flashTimer);
+
+  const missingCardBtn = {
+    closest(sel) {
+      if (sel === "[data-shell-copy-output]") return missingCardBtn;
+      return null;
+    },
+  };
+  assert.throws(
+    () => handleShellCardClick({ target: missingCardBtn }),
+    /\.entry-shell/,
+    "copy output without .entry-shell ancestor must throw"
+  );
+
+  const missingOutElBtn = {
+    closest(sel) {
+      if (sel === "[data-shell-copy-output]") return missingOutElBtn;
+      if (sel === ".entry-shell") return { querySelector() { return null; } };
+      return null;
+    },
+  };
+  assert.throws(
+    () => handleShellCardClick({ target: missingOutElBtn }),
+    /\.shell-output/,
+    "copy output without .shell-output element must throw"
+  );
+
+  const missingTextElBtn = {
+    closest(sel) {
+      if (sel === "[data-shell-copy-output]") return missingTextElBtn;
+      if (sel === ".entry-shell") return { querySelector(q) { return q === ".shell-output" ? { textContent: null } : null; } };
+      return null;
+    },
+  };
+  assert.throws(
+    () => handleShellCardClick({ target: missingTextElBtn }),
+    /textContent/,
+    "copy output with null textContent must throw"
+  );
+
+  const emptyTextElBtn = {
+    closest(sel) {
+      if (sel === "[data-shell-copy-output]") return emptyTextElBtn;
+      if (sel === ".entry-shell") return { querySelector(q) { return q === ".shell-output" ? { textContent: "" } : null; } };
+      return null;
+    },
+  };
+  assert.throws(
+    () => handleShellCardClick({ target: emptyTextElBtn }),
+    /textContent/,
+    "copy output with empty textContent must throw"
+  );
+
+  const missingStoredKeyBtn = {
+    closest(sel) {
+      if (sel === "[data-shell-copy-output]") return missingStoredKeyBtn;
+      if (sel === ".entry-shell") {
+        return {
+          querySelector(q) {
+            return q === ".shell-output"
+              ? { dataset: { shellOutputKey: "seq-missing-999" }, textContent: "partial tail" }
+              : null;
+          },
+        };
+      }
+      return null;
+    },
+  };
+  assert.throws(
+    () => handleShellCardClick({ target: missingStoredKeyBtn }),
+    /seq-missing-999/,
+    "copy output with missing stored shell output key must throw"
+  );
+
+  assert.deepStrictEqual(
+    copiedOutputs,
+    [longOut],
+    "failed copy output attempts must never write to clipboard"
+  );
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
 }

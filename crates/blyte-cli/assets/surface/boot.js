@@ -172,6 +172,45 @@
         });
       }
 
+      const moreMenuBtn = document.getElementById("more-menu-btn");
+      if (moreMenuBtn) {
+        moreMenuBtn.addEventListener("click", (e) => {
+          if (e && typeof e.stopPropagation === "function") e.stopPropagation();
+          toggleMoreMenu();
+        });
+      }
+      if (typeof document.addEventListener === "function") {
+        document.addEventListener("click", (e) => {
+          if (!moreMenuOpen) return;
+          const wrap = document.getElementById("more-menu-wrap");
+          if (wrap && e.target && typeof wrap.contains === "function" && wrap.contains(e.target)) {
+            return;
+          }
+          closeMoreMenu();
+        });
+      }
+      renderMoreMenu();
+
+      const railToggleBtn = document.getElementById("workspace-rail-toggle");
+      if (railToggleBtn) {
+        railToggleBtn.addEventListener("click", () => {
+          toggleWorkspaceRail();
+        });
+      }
+      const railListEl = document.getElementById("workspace-rail-list");
+      if (railListEl) {
+        railListEl.addEventListener("click", (e) => {
+          const item = e.target && typeof e.target.closest === "function"
+            ? e.target.closest("[data-rail-surface-url]")
+            : null;
+          if (item && !item.disabled && item.dataset && item.dataset.railSurfaceUrl) {
+            navigateToSurface(item.dataset.railSurfaceUrl);
+          }
+        });
+      }
+      workspaceRailOpen = readWorkspaceRailPref();
+      renderWorkspaceRail();
+
       const reloadBtn = document.getElementById("surface-reload");
       if (reloadBtn) {
         reloadBtn.addEventListener("click", () => {
@@ -230,7 +269,8 @@
         document.addEventListener("mouseup", handleChatSelectionCopy);
       }
 
-      document.getElementById("conversation-thread").addEventListener("click", (e) => {
+      const convThreadEl = document.getElementById("conversation-thread");
+      convThreadEl.addEventListener("click", (e) => {
         if (e.target && typeof e.target.closest === "function" && e.target.closest("a[href]")) {
           return;
         }
@@ -238,6 +278,9 @@
           return;
         }
         if (handleShellCardClick(e)) {
+          return;
+        }
+        if (handleNoticeActionClick(e)) {
           return;
         }
         const markerBtn = e.target.closest(".msg-marker-btn[data-marker-kind]");
@@ -259,7 +302,17 @@
         submitApprovalAnswer(btn.dataset.approvalId, btn.dataset.approvalAnswer);
       });
 
-      document.getElementById("conversation-thread").addEventListener("dblclick", handleInlineCodeDblClick);
+      convThreadEl.addEventListener("dblclick", handleInlineCodeDblClick);
+      convThreadEl.addEventListener("scroll", () => {
+        updateChatJumpLatestFromScroll(convThreadEl);
+      });
+
+      const jumpLatestBtn = document.getElementById("chat-jump-latest");
+      if (jumpLatestBtn) {
+        jumpLatestBtn.addEventListener("click", () => {
+          jumpChatToLatest();
+        });
+      }
 
       document.getElementById("attached-reports").addEventListener("click", (e) => {
         const detachAttBtn = e.target.closest("[data-attachment-detach]");

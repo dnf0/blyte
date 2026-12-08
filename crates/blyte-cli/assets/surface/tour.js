@@ -94,13 +94,16 @@
       if (typeof document === "undefined" || typeof selector !== "string" || !selector) {
         return null;
       }
-      if (selector.startsWith("#") && typeof document.getElementById === "function") {
-        const byId = document.getElementById(selector.slice(1));
+      const effectiveSelector = (selector === "#tour-btn" || selector === "#notif-toggle")
+        ? "#more-menu-btn"
+        : selector;
+      if (effectiveSelector.startsWith("#") && typeof document.getElementById === "function") {
+        const byId = document.getElementById(effectiveSelector.slice(1));
         if (byId) return byId;
       }
       if (typeof document.querySelector === "function") {
         try {
-          return document.querySelector(selector);
+          return document.querySelector(effectiveSelector);
         } catch (_err) {
           return null;
         }
@@ -330,6 +333,9 @@
       const tourBtn = document.getElementById("tour-btn");
       if (tourBtn && typeof tourBtn.addEventListener === "function") {
         tourBtn.addEventListener("click", () => {
+          if (typeof closeMoreMenu === "function") {
+            closeMoreMenu();
+          }
           if (welcomeTourOpen) {
             closeWelcomeTour(true);
           } else {

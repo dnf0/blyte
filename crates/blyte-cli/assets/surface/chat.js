@@ -21,6 +21,38 @@
     const SHELL_INDICATOR_QUIET_NOTE = "Runs in the repository root without triggering a model response";
     const SHELL_INDICATOR_BUSY_NOTE = "Will queue to run after the current turn finishes (Ctrl+Enter to interrupt)";
     const SHELL_INDICATOR_BUSY_QUIET_NOTE = "Will queue to run quietly after the current turn finishes (Ctrl+Enter to interrupt)";
+    const SHELL_OUTPUT_COLLAPSE_THRESHOLD = 15;
+    const SHELL_OUTPUT_TAIL_LINES = 10;
+    const shellOutputsByKey = new Map();
+    let nextShellOutputFallbackId = 0;
+
+    function splitShellOutputLines(output) {
+      if (typeof output !== "string" || output.length === 0) {
+        return { lines: [], totalLines: 0 };
+      }
+      const normalized = output.replace(/\r\n?/g, "\n");
+      const trimmed = normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized;
+      const lines = trimmed.length > 0 ? trimmed.split("\n") : [];
+      return { lines, totalLines: lines.length };
+    }
+
+    function getShellOutputKeyFromElements(outEl, btnEl) {
+      if (btnEl && btnEl.dataset && btnEl.dataset.shellOutputKey) {
+        return btnEl.dataset.shellOutputKey;
+      }
+      if (btnEl && typeof btnEl.getAttribute === "function") {
+        const attr = btnEl.getAttribute("data-shell-output-key");
+        if (attr) return attr;
+      }
+      if (outEl && outEl.dataset && outEl.dataset.shellOutputKey) {
+        return outEl.dataset.shellOutputKey;
+      }
+      if (outEl && typeof outEl.getAttribute === "function") {
+        const attr = outEl.getAttribute("data-shell-output-key");
+        if (attr) return attr;
+      }
+      return "";
+    }
 
     function removePendingShellCard() {
       if (pendingShellTimer !== null) {
@@ -190,6 +222,15 @@
         const pre = card.querySelector(".shell-output");
         const btn = card.querySelector("[data-shell-toggle-output]");
         if (!pre || !btn) continue;
+        const outputKey = getShellOutputKeyFromElements(pre, btn);
+        if (outputKey && shellOutputsByKey.has(outputKey)) {
+          btn.hidden = false;
+          continue;
+        }
+        if (btn.classList && typeof btn.classList.contains === "function" && btn.classList.contains("shell-output-toggle")) {
+          btn.hidden = false;
+          continue;
+        }
         if (typeof pre.clientHeight === "number" && pre.clientHeight > 0 && typeof pre.scrollHeight === "number") {
           const expanded = Boolean(pre.classList && pre.classList.contains("shell-output-expanded"));
           const overflows = pre.scrollHeight > pre.clientHeight + 2;
@@ -467,8 +508,27 @@
       const copyOutBtn = e.target.closest("[data-shell-copy-output]");
       if (copyOutBtn) {
         const card = typeof copyOutBtn.closest === "function" ? copyOutBtn.closest(".entry-shell") : null;
-        const outEl = card && typeof card.querySelector === "function" ? card.querySelector(".shell-output") : null;
-        const out = outEl ? (outEl.textContent || "") : "";
+        if (!card) {
+          throw new Error("shell copy output button is missing .entry-shell card");
+        }
+        const outEl = typeof card.querySelector === "function" ? card.querySelector(".shell-output") : null;
+        if (!outEl) {
+          throw new Error("shell card is missing .shell-output element");
+        }
+        const outputKey = getShellOutputKeyFromElements(outEl, null);
+        const stored = outputKey ? shellOutputsByKey.get(outputKey) : null;
+        if (outputKey && (!stored || typeof stored.full !== "string" || stored.full.length === 0)) {
+          throw new Error("missing stored shell output for key: " + outputKey);
+        }
+        let out;
+        if (stored) {
+          out = stored.full;
+        } else {
+          if (typeof outEl.textContent !== "string" || outEl.textContent.length === 0) {
+            throw new Error("shell output element is missing textContent");
+          }
+          out = outEl.textContent;
+        }
         copyTextToClipboard(out).then((ok) => {
           if (ok) {
             flashButtonLabel(copyOutBtn, "Copied", "Copy output", 1500);
@@ -490,9 +550,17 @@
       if (toggleBtn) {
         const card = typeof toggleBtn.closest === "function" ? toggleBtn.closest(".entry-shell") : null;
         const outEl = card && typeof card.querySelector === "function" ? card.querySelector(".shell-output") : null;
+        const outputKey = getShellOutputKeyFromElements(outEl, toggleBtn);
+        const stored = outputKey ? shellOutputsByKey.get(outputKey) : null;
         if (outEl && outEl.classList && typeof outEl.classList.toggle === "function") {
           const expanded = outEl.classList.toggle("shell-output-expanded");
-          toggleBtn.textContent = expanded ? "Collapse" : "Expand";
+          if (stored) {
+            outEl.classList.toggle("shell-output-collapsed", !expanded);
+            outEl.textContent = expanded ? stored.full : stored.tail;
+            toggleBtn.textContent = expanded ? "Show less" : "Show all " + String(stored.totalLines) + " lines";
+          } else {
+            toggleBtn.textContent = expanded ? "Collapse" : "Expand";
+          }
           toggleBtn.setAttribute("aria-expanded", expanded ? "true" : "false");
         }
         return true;
@@ -1230,6 +1298,7 @@
     function isHarnessUserMessageEntry(entry) {
       if (!isPlainObject(entry) || entry.kind !== "user_message") return false;
       if (entry.source === "harness") return true;
+      if (isPlainObject(entry.body) && entry.body.origin === "harness") return true;
       if (entry.source === undefined || entry.source === null) {
         return detectLegacyHarnessKind(entry.text) !== null;
       }
@@ -1272,6 +1341,176 @@
       return firstLine;
     }
 
+    function extractFlaggedRunId(text, eventKind) {
+      if (typeof text !== "string" || !text) return null;
+      const flaggedMatch = /\bRun\s+([A-Za-z0-9_.-]+)\s+passed its check but review flagged it\b/.exec(text);
+      if (flaggedMatch && flaggedMatch[1]) {
+        return flaggedMatch[1];
+      }
+      if (eventKind === "review_flagged") {
+        const fallback = /\bRun\s+([A-Za-z0-9_.-]+)\b/.exec(text);
+        if (fallback && fallback[1]) {
+          return fallback[1];
+        }
+      }
+      return null;
+    }
+
+    function extractGithubPullRequests(text) {
+      if (typeof text !== "string" || !text) return [];
+      const matches = [];
+      const seen = new Set();
+      const re = /https:\/\/github\.com\/[^\s<>\x22\x60)]+\/pull\/(\d+)(?:[^\s<>\x22\x60)]*)/gi;
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        const url = trimTrailingUrlPunctuation(m[0]);
+        if (!isSafeLinkUrl(url) || seen.has(url)) continue;
+        seen.add(url);
+        matches.push({ url, number: m[1] });
+      }
+      return matches;
+    }
+
+    function renderNoticeActionsHtml(text, eventKind) {
+      const chips = [];
+      const flaggedRunId = extractFlaggedRunId(text, eventKind);
+      if (flaggedRunId) {
+        const idAttr = escapeHtml(flaggedRunId);
+        chips.push(
+          '<button type="button" class="notice-chip" data-notice-action="review" data-notice-run-id="' + idAttr + '">Review</button>'
+        );
+        chips.push(
+          '<button type="button" class="notice-chip notice-chip-accept" data-notice-action="accept" data-notice-run-id="' + idAttr + '">Accept</button>'
+        );
+      }
+      const prs = extractGithubPullRequests(text);
+      for (const pr of prs) {
+        chips.push(
+          '<a class="notice-chip notice-chip-link" href="' + escapeHtml(pr.url) + '" target="_blank" rel="noopener noreferrer" data-notice-pr="' + escapeHtml(pr.number) + '">Open PR #' + escapeHtml(pr.number) + '</a>'
+        );
+      }
+      if (chips.length === 0) return "";
+      return '<div class="notice-actions">' + chips.join("") + '</div>';
+    }
+
+    function findRunByIdOrKey(runId) {
+      if (typeof runId !== "string" || !runId) return null;
+      if (typeof findRunByKey === "function") {
+        const byKey = findRunByKey(runId);
+        if (byKey) return byKey;
+      }
+      const runs = liveRuns && Array.isArray(liveRuns.runs) ? liveRuns.runs : [];
+      return runs.find(r => r && (r.id === runId || r.key === runId)) || null;
+    }
+
+    function highlightReviewCardForRun(runKey, runId) {
+      if (typeof document === "undefined") return;
+      const queueEl = document.getElementById("queue");
+      if (!queueEl) return;
+      if (typeof queueEl.querySelectorAll === "function") {
+        for (const prev of queueEl.querySelectorAll(".review-card-highlight")) {
+          if (prev && prev.classList && typeof prev.classList.remove === "function") {
+            prev.classList.remove("review-card-highlight");
+          }
+        }
+      }
+      if (typeof queueEl.querySelector !== "function") return;
+      const candidates = [runKey, runId].filter(v => typeof v === "string" && v.length > 0);
+      let target = null;
+      for (const key of candidates) {
+        const esc = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(key) : key;
+        target = queueEl.querySelector('[data-run-key="' + esc + '"]') ||
+          queueEl.querySelector('[data-toggle-details="' + esc + '"]');
+        if (target) break;
+      }
+      if (!target) return;
+      const card = typeof target.closest === "function"
+        ? (target.closest(".exception-card, .clean-row, .research-card") || target)
+        : target;
+      if (card && card.classList && typeof card.classList.add === "function") {
+        card.classList.add("review-card-highlight");
+      }
+      if (card && typeof card.scrollIntoView === "function") {
+        card.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      if (typeof target.focus === "function") {
+        target.focus();
+      }
+    }
+
+    async function handleNoticeAcceptClick(btn, runId) {
+      if (!btn || btn.disabled || (btn.dataset && btn.dataset.noticeDone === "1")) return;
+      btn.disabled = true;
+      btn.textContent = "Accepting\u2026";
+      if (btn.classList) {
+        btn.classList.remove("is-error");
+        btn.classList.add("is-loading");
+      }
+      let ok = false;
+      try {
+        const run = findRunByIdOrKey(runId);
+        if (run && typeof postDecision === "function") {
+          ok = Boolean(await postDecision(run.key, "accept", "", true));
+        } else if (surfaceToken && typeof fetchWithRetry === "function") {
+          const res = await fetchWithRetry("/api/runs/" + encodeURIComponent(runId) + "/decision", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "accept", note: "" }),
+          });
+          ok = Boolean(res && res.ok);
+          if (ok && typeof fetchRuns === "function") {
+            fetchRuns();
+          }
+        }
+      } catch (_) {
+        ok = false;
+      }
+      if (btn.classList) {
+        btn.classList.remove("is-loading");
+      }
+      if (ok) {
+        if (btn.dataset) btn.dataset.noticeDone = "1";
+        if (btn.classList) btn.classList.add("is-done");
+        btn.disabled = true;
+        btn.textContent = "Accepted";
+      } else {
+        if (btn.classList) btn.classList.add("is-error");
+        btn.disabled = false;
+        btn.textContent = "Accept";
+      }
+    }
+
+    function handleNoticeActionClick(e) {
+      if (!e || !e.target || typeof e.target.closest !== "function") return false;
+      const chipBtn = e.target.closest("[data-notice-action]");
+      if (!chipBtn) return false;
+      const action = chipBtn.dataset ? chipBtn.dataset.noticeAction : chipBtn.getAttribute("data-notice-action");
+      const runId = chipBtn.dataset ? chipBtn.dataset.noticeRunId : chipBtn.getAttribute("data-notice-run-id");
+      if (!runId) return true;
+      if (action === "review") {
+        const run = findRunByIdOrKey(runId);
+        const runKey = run ? run.key : runId;
+        const groupName = run
+          ? (typeof runGroup === "function" ? runGroup(run) : (run.group || null))
+          : null;
+        if (typeof setNarrowPane === "function") {
+          setNarrowPane("chat");
+        }
+        if (typeof openRunInReview === "function") {
+          openRunInReview(runKey, groupName);
+        } else if (typeof switchMode === "function") {
+          switchMode("review", groupName);
+        }
+        highlightReviewCardForRun(runKey, runId);
+        return true;
+      }
+      if (action === "accept") {
+        handleNoticeAcceptClick(chipBtn, runId);
+        return true;
+      }
+      return false;
+    }
+
     function renderHarnessEntry(seqAttr, entry, queuedBadge) {
       const eventKind = typeof entry.event_kind === "string" && entry.event_kind.length > 0
         ? entry.event_kind
@@ -1280,6 +1519,7 @@
       const cls = accent ? "entry entry-harness " + accent : "entry entry-harness";
       const kindAttr = eventKind ? ' data-event-kind="' + escapeHtml(eventKind) + '"' : "";
       const summary = harnessSummaryText(entry.text, eventKind);
+      const actionsHtml = renderNoticeActionsHtml(entry.text, eventKind);
       return (
         '<div class="' + cls + '" data-seq="' + seqAttr + '"' + kindAttr + '>' +
           '<div class="harness-head">' +
@@ -1287,6 +1527,7 @@
             '<span class="harness-summary">' + escapeHtml(summary) + '</span>' +
             queuedBadge +
           '</div>' +
+          actionsHtml +
           '<details class="harness-details">' +
             '<summary>Details</summary>' +
             '<pre class="harness-raw">' + escapeHtml(entry.text) + '</pre>' +
@@ -1490,7 +1731,8 @@
             return renderEntryError(entry.seq, "error entry missing or invalid field message");
           }
           if (isNeutralRestartNotice(entry.message)) {
-            return '<div class="entry entry-notice" data-seq="' + seqAttr + '">' + escapeHtml(entry.message) + '</div>';
+            const actionsHtml = renderNoticeActionsHtml(entry.message, "");
+            return '<div class="entry entry-notice" data-seq="' + seqAttr + '">' + escapeHtml(entry.message) + actionsHtml + '</div>';
           }
           return '<div class="entry entry-error" data-seq="' + seqAttr + '">' + escapeHtml(entry.message) + '</div>';
         }
@@ -1698,12 +1940,34 @@
             ? "timed out (exit " + String(entry.exit_code) + ")"
             : "exit " + String(entry.exit_code);
           const hasOutput = entry.output.length > 0;
-          const outputLineCount = hasOutput ? entry.output.split("\n").length : 0;
-          const likelyOverflows = outputLineCount > 15 || entry.output.length > 1200;
-          const outputHtml = hasOutput
-            ? '<pre class="shell-output">' + escapeHtml(entry.output) + '</pre>' +
-              '<button type="button" class="shell-expand-btn" data-shell-toggle-output="1" aria-expanded="false"' + (likelyOverflows ? "" : " hidden") + '>Expand</button>'
-            : '<div class="shell-output-empty">(no output)</div>';
+          const { lines: outputLines, totalLines } = splitShellOutputLines(entry.output);
+          const collapseByLines = hasOutput && totalLines > SHELL_OUTPUT_COLLAPSE_THRESHOLD;
+          let outputHtml;
+          if (!hasOutput) {
+            outputHtml = '<div class="shell-output-empty">(no output)</div>';
+          } else if (collapseByLines) {
+            const tailOutput = outputLines.slice(-SHELL_OUTPUT_TAIL_LINES).join("\n");
+            const outputKey = typeof entry.seq === "number" && Number.isFinite(entry.seq)
+              ? "seq-" + String(entry.seq)
+              : "tmp-" + String(++nextShellOutputFallbackId);
+            shellOutputsByKey.set(outputKey, {
+              full: entry.output,
+              tail: tailOutput,
+              totalLines,
+            });
+            const keyAttr = escapeHtml(outputKey);
+            const totalAttr = escapeHtml(String(totalLines));
+            outputHtml =
+              '<pre class="shell-output shell-output-collapsed" data-shell-output-key="' + keyAttr + '" data-shell-total-lines="' + totalAttr + '">' +
+                escapeHtml(tailOutput) +
+              '</pre>' +
+              '<button type="button" class="shell-expand-btn shell-output-toggle" data-shell-toggle-output="1" data-shell-output-key="' + keyAttr + '" data-shell-total-lines="' + totalAttr + '" aria-expanded="false">Show all ' + totalAttr + ' lines</button>';
+          } else {
+            const likelyOverflows = entry.output.length > 1200;
+            outputHtml =
+              '<pre class="shell-output">' + escapeHtml(entry.output) + '</pre>' +
+              '<button type="button" class="shell-expand-btn" data-shell-toggle-output="1" aria-expanded="false"' + (likelyOverflows ? "" : " hidden") + '>Expand</button>';
+          }
           const copyOutputBtn = hasOutput
             ? '<button type="button" class="shell-action-btn" data-shell-copy-output="1">Copy output</button>'
             : "";
@@ -1835,7 +2099,12 @@
       wrap.className = "entry entry-error";
       wrap.textContent = msg;
       threadEl.appendChild(wrap);
-      if (atBottom) threadEl.scrollTop = threadEl.scrollHeight;
+      if (atBottom) {
+        threadEl.scrollTop = threadEl.scrollHeight;
+        updateChatJumpLatestFromScroll(threadEl);
+      } else {
+        markChatJumpLatestUnreadIfVisible();
+      }
     }
 
     function truncateOneLine(str, maxLen) {
@@ -2072,6 +2341,65 @@
           parent.children.splice(idx, 1);
         }
       }
+    }
+
+    function getThreadDistanceFromBottom(threadEl) {
+      if (!threadEl) return 0;
+      if (
+        typeof threadEl.scrollHeight !== "number" ||
+        typeof threadEl.scrollTop !== "number" ||
+        typeof threadEl.clientHeight !== "number"
+      ) {
+        return 0;
+      }
+      return Math.max(0, threadEl.scrollHeight - threadEl.scrollTop - threadEl.clientHeight);
+    }
+
+    function renderChatJumpLatest() {
+      if (typeof document === "undefined") return;
+      const btn = document.getElementById("chat-jump-latest");
+      if (!btn) return;
+      btn.hidden = !chatJumpLatestVisible;
+      const showUnread = chatJumpLatestVisible && chatJumpLatestUnread;
+      if (btn.classList && typeof btn.classList.toggle === "function") {
+        btn.classList.toggle("has-unread", showUnread);
+      }
+      btn.textContent = showUnread ? "\u2193 New output" : "\u2193 Latest";
+    }
+
+    function updateChatJumpLatestFromScroll(threadEl) {
+      const el = threadEl || (typeof document !== "undefined" ? document.getElementById("conversation-thread") : null);
+      const dist = getThreadDistanceFromBottom(el);
+      const shouldShow = dist > CHAT_JUMP_LATEST_THRESHOLD_PX;
+      chatJumpLatestVisible = shouldShow;
+      if (!shouldShow) {
+        chatJumpLatestUnread = false;
+      }
+      renderChatJumpLatest();
+    }
+
+    function markChatJumpLatestUnreadIfVisible() {
+      const el = typeof document !== "undefined" ? document.getElementById("conversation-thread") : null;
+      if (!chatJumpLatestVisible && getThreadDistanceFromBottom(el) > CHAT_JUMP_LATEST_THRESHOLD_PX) {
+        chatJumpLatestVisible = true;
+      }
+      if (!chatJumpLatestVisible) return;
+      chatJumpLatestUnread = true;
+      renderChatJumpLatest();
+    }
+
+    function jumpChatToLatest() {
+      const el = typeof document !== "undefined" ? document.getElementById("conversation-thread") : null;
+      if (el) {
+        if (typeof el.scrollTo === "function") {
+          el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+        } else if (typeof el.scrollHeight === "number") {
+          el.scrollTop = el.scrollHeight;
+        }
+      }
+      chatJumpLatestUnread = false;
+      chatJumpLatestVisible = false;
+      renderChatJumpLatest();
     }
 
     function isNearThreadBottom(threadEl) {
@@ -2323,6 +2651,9 @@
       }
       if (atBottom) {
         threadEl.scrollTop = threadEl.scrollHeight;
+        updateChatJumpLatestFromScroll(threadEl);
+      } else if (textChanged || statusChanged) {
+        markChatJumpLatestUnreadIfVisible();
       }
     }
 
@@ -2588,6 +2919,9 @@
       }
       if (atBottom) {
         threadEl.scrollTop = threadEl.scrollHeight;
+        updateChatJumpLatestFromScroll(threadEl);
+      } else {
+        markChatJumpLatestUnreadIfVisible();
       }
     }
 
@@ -3065,6 +3399,7 @@
       let sawDecision = false;
       let sawPendingApproval = false;
       let sawActivityEntry = false;
+      let sawNewThreadEntry = false;
       for (const entry of sorted) {
         const hasValidSeq = isPlainObject(entry) && typeof entry.seq === "number" && Number.isFinite(entry.seq);
         if (hasValidSeq) {
@@ -3157,6 +3492,7 @@
             }
             if (reply.firstTurnSeq === null) reply.firstTurnSeq = entry.seq;
             insertEntryHtml(threadEl, entry.seq, renderTurn(entry));
+            sawNewThreadEntry = true;
             if (preservedActiveTool) {
               cancelStreamingDraftFrame();
               renderStreamingDraftNow();
@@ -3269,6 +3605,7 @@
           removeQueuedShellCard(entry.command);
         }
         insertEntryHtml(threadEl, hasValidSeq ? entry.seq : null, renderEntry(entry));
+        sawNewThreadEntry = true;
         if (isPlainObject(entry) && entry.kind === "shell_command") {
           syncShellOutputExpandButtons(threadEl);
         }
@@ -3430,6 +3767,9 @@
         }
         if (atBottom || sawPendingApproval) {
           threadEl.scrollTop = threadEl.scrollHeight;
+          updateChatJumpLatestFromScroll(threadEl);
+        } else if (!isReplay && sawNewThreadEntry) {
+          markChatJumpLatestUnreadIfVisible();
         }
       }
       if (activityEl) {
@@ -3937,7 +4277,7 @@
                 return "<tr>" + cells.join("") + "</tr>";
               }).join("") + "</tbody>"
             : "";
-          blocks.push('<div class="report-table-wrap"><table>' + headHtml + bodyHtml + "</table></div>");
+          blocks.push('<div class="report-table-wrap md-table-wrap"><table>' + headHtml + bodyHtml + "</table></div>");
           continue;
         }
 
@@ -4179,6 +4519,7 @@
       if (entry.peer === true) return false;
       if (entry.source === "peer" || entry.origin === "peer" || entry.role === "peer") return false;
       if (entry.source === "harness" || entry.source === "review_action") return false;
+      if (isPlainObject(entry.body) && entry.body.origin === "harness") return false;
       if (isHarnessUserMessageEntry(entry)) return false;
       if (typeof entry.from_name === "string" && entry.from_name.length > 0) return false;
       if (entry.human === false) return false;

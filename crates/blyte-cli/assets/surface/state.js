@@ -36,6 +36,13 @@
     let lastSeqSeen = 0;
     let initialEventsLoaded = false;
     let surfaceSwitcherOpen = false;
+    let moreMenuOpen = false;
+    const WORKSPACE_RAIL_STORAGE_KEY = "blyte.workspaceRailOpen";
+    let workspaceRailOpen = false;
+    let workspaceRailMemoryPref = false;
+    const CHAT_JUMP_LATEST_THRESHOLD_PX = 120;
+    let chatJumpLatestVisible = false;
+    let chatJumpLatestUnread = false;
     let surfaceSwitcherReqId = 0;
     let surfacesPollTimer = null;
     let surfaceStarting = false;
@@ -101,6 +108,7 @@
     const state = {
       streamingDraft: null,
       streamingShell: null,
+      surfacesList: [],
     };
 
     const STREAM_RECONNECT_DELAYS_MS = [500, 1000, 2000, 5000, 10000];
@@ -1537,6 +1545,8 @@
       }
       setSurfaceStopState(id, "idle");
       cachedRunningSurfaces = cachedRunningSurfaces.filter(s => !s || String(s.id) !== id);
+      state.surfacesList = cachedRunningSurfaces.slice();
+      renderWorkspaceRail();
       if (commandPaletteOpen) {
         renderCommandPalette();
       }
@@ -2089,7 +2099,9 @@
         return;
       }
       cachedRunningSurfaces = Array.isArray(data.surfaces) ? data.surfaces.slice() : [];
+      state.surfacesList = cachedRunningSurfaces.slice();
       cachedSurfacesUpdatedAt = Date.now();
+      renderWorkspaceRail(state.surfacesList);
       updateTopbarReloadAllUI(data.surfaces);
       if (commandPaletteOpen) {
         renderCommandPalette();
@@ -2140,7 +2152,9 @@
         return;
       }
       cachedRunningSurfaces = Array.isArray(data.surfaces) ? data.surfaces.slice() : [];
+      state.surfacesList = cachedRunningSurfaces.slice();
       cachedSurfacesUpdatedAt = Date.now();
+      renderWorkspaceRail(state.surfacesList);
       updateTopbarReloadAllUI(data.surfaces);
       if (commandPaletteOpen) {
         renderCommandPalette();
@@ -3892,6 +3906,164 @@
           }
         }
       }
+    }
+
+    function renderMoreMenu() {
+      if (typeof document === "undefined") return;
+      const btn = document.getElementById("more-menu-btn");
+      const popover = document.getElementById("more-menu-popover");
+      if (btn && typeof btn.setAttribute === "function") {
+        btn.setAttribute("aria-expanded", moreMenuOpen ? "true" : "false");
+      }
+      if (popover) {
+        popover.hidden = !moreMenuOpen;
+      }
+    }
+
+    function openMoreMenu() {
+      moreMenuOpen = true;
+      renderMoreMenu();
+    }
+
+    function closeMoreMenu() {
+      if (!moreMenuOpen) {
+        renderMoreMenu();
+        return;
+      }
+      moreMenuOpen = false;
+      renderMoreMenu();
+    }
+
+    function toggleMoreMenu() {
+      if (moreMenuOpen) {
+        closeMoreMenu();
+      } else {
+        openMoreMenu();
+      }
+    }
+
+    function readWorkspaceRailPref() {
+      try {
+        if (typeof localStorage !== "undefined" && localStorage && typeof localStorage.getItem === "function") {
+          const raw = localStorage.getItem(WORKSPACE_RAIL_STORAGE_KEY);
+          if (raw === null) return false;
+          return raw === "1" || raw === "true";
+        }
+      } catch (_err) {
+      }
+      return workspaceRailMemoryPref;
+    }
+
+    function writeWorkspaceRailPref(open) {
+      workspaceRailMemoryPref = Boolean(open);
+      try {
+        if (typeof localStorage !== "undefined" && localStorage && typeof localStorage.setItem === "function") {
+          localStorage.setItem(WORKSPACE_RAIL_STORAGE_KEY, workspaceRailMemoryPref ? "1" : "0");
+        }
+      } catch (_err) {
+      }
+    }
+
+    function workspaceRailStateMeta(surfaceState) {
+      if (surfaceState === "working") {
+        return { key: "working", label: "working" };
+      }
+      if (surfaceState === "approval") {
+        return { key: "approval", label: "approval waiting" };
+      }
+      if (surfaceState === "replied") {
+        return { key: "replied", label: "waiting on you" };
+      }
+      return { key: "idle", label: "idle" };
+    }
+
+    function renderWorkspaceRail(surfaces) {
+      if (typeof document === "undefined") return;
+      const railEl = document.getElementById("workspace-rail");
+      const toggleBtn = document.getElementById("workspace-rail-toggle");
+      if (railEl) {
+        railEl.hidden = !workspaceRailOpen;
+      }
+      if (toggleBtn && typeof toggleBtn.setAttribute === "function") {
+        toggleBtn.setAttribute("aria-pressed", workspaceRailOpen ? "true" : "false");
+      }
+      const listEl = document.getElementById("workspace-rail-list");
+      if (!listEl) return;
+      const sourceList = Array.isArray(surfaces)
+        ? surfaces
+        : (Array.isArray(state.surfacesList) && state.surfacesList.length > 0
+          ? state.surfacesList
+          : cachedRunningSurfaces);
+      const valid = Array.isArray(sourceList) ? sourceList.filter(s => isPlainObject(s)) : [];
+      if (valid.length === 0) {
+        listEl.innerHTML = '<div class="workspace-rail-empty">No running surfaces</div>';
+        return;
+      }
+      let html = "";
+      for (const s of valid) {
+        const name = typeof s.name === "string" && s.name ? s.name : (typeof s.id === "string" ? s.id : "surface");
+        const idAttr = typeof s.id === "string" && s.id ? ' data-surface-id="' + escapeHtml(s.id) + '"' : "";
+        const isCurrent = Boolean(s.current);
+        const url = typeof s.url === "string" && s.url ? s.url : "";
+        const meta = workspaceRailStateMeta(typeof s.state === "string" ? s.state : "idle");
+        const dotHtml =
+          '<span class="workspace-rail-dot workspace-rail-dot-' + meta.key + '"' +
+          ' data-surface-state="' + meta.key + '"' +
+          ' title="' + escapeHtml(meta.label) + '"' +
+          ' aria-label="' + escapeHtml(meta.label) + '"></span>';
+        const nameHtml = '<span class="workspace-rail-name">' + escapeHtml(name) + '</span>';
+        if (isCurrent) {
+          html +=
+            '<button type="button" class="workspace-rail-item is-active" role="listitem" aria-current="page" disabled' + idAttr + '>' +
+              dotHtml +
+              nameHtml +
+            '</button>';
+        } else if (url) {
+          html +=
+            '<button type="button" class="workspace-rail-item" role="listitem" data-rail-surface-url="' + escapeHtml(url) + '"' + idAttr + '>' +
+              dotHtml +
+              nameHtml +
+            '</button>';
+        } else {
+          html +=
+            '<button type="button" class="workspace-rail-item is-disabled" role="listitem" disabled' + idAttr + '>' +
+              dotHtml +
+              nameHtml +
+            '</button>';
+        }
+      }
+      listEl.innerHTML = html;
+    }
+
+    function setWorkspaceRailOpen(open, options) {
+      workspaceRailOpen = Boolean(open);
+      if (!options || options.persist !== false) {
+        writeWorkspaceRailPref(workspaceRailOpen);
+      }
+      renderWorkspaceRail();
+      if (commandPaletteOpen && typeof renderCommandPalette === "function") {
+        renderCommandPalette();
+      }
+      if (
+        workspaceRailOpen &&
+        state.surfacesList.length === 0 &&
+        cachedRunningSurfaces.length === 0 &&
+        typeof refreshSurfacesInBackground === "function"
+      ) {
+        refreshSurfacesInBackground();
+      }
+      if (
+        mapTab === "system" &&
+        mapState &&
+        mapState.status === "ok" &&
+        typeof requestAnimationFrame === "function"
+      ) {
+        requestAnimationFrame(() => drawSystemEdges(mapState.data));
+      }
+    }
+
+    function toggleWorkspaceRail() {
+      setWorkspaceRailOpen(!workspaceRailOpen);
     }
 
     function bindNotificationEvents() {
