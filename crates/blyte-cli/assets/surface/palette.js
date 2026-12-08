@@ -122,6 +122,16 @@
           disabled: false,
           hint: "",
           run: () => openChatSearch()
+        },
+        {
+          id: "action-toggle-workspace-rail",
+          group: "Panes / Navigation",
+          title: "Toggle workspace rail",
+          shortcut: isMacPlatform() ? "Cmd+\\" : "Ctrl+\\",
+          keywords: "toggle workspace rail sidebar surfaces list",
+          disabled: false,
+          hint: workspaceRailOpen ? "Open" : "Hidden",
+          run: () => toggleWorkspaceRail()
         }
       ];
 
@@ -545,6 +555,15 @@
         closeContextPopover();
         return true;
       }
+      if (moreMenuOpen) {
+        preventEventDefault(e);
+        closeMoreMenu();
+        const moreBtn = typeof document !== "undefined" ? document.getElementById("more-menu-btn") : null;
+        if (moreBtn && typeof moreBtn.focus === "function") {
+          moreBtn.focus();
+        }
+        return true;
+      }
       if (surfaceSwitcherOpen) {
         preventEventDefault(e);
         closeSurfaceSwitcher();
@@ -603,6 +622,16 @@
       if (key === "Escape") {
         handleGlobalEscape(e);
         return;
+      }
+
+      if ((key === "\\" || code === "Backslash") && !e.altKey && !e.shiftKey && !isTextInputTarget(e.target)) {
+        const isCmdBackslash = Boolean(e.metaKey && !e.ctrlKey && isMacPlatform());
+        const isCtrlBackslash = Boolean(e.ctrlKey && !e.metaKey && !isMacPlatform());
+        if (isCmdBackslash || isCtrlBackslash) {
+          preventEventDefault(e);
+          toggleWorkspaceRail();
+          return;
+        }
       }
 
       if ((keyLower === "f" || code === "KeyF") && e.shiftKey && !e.altKey) {
