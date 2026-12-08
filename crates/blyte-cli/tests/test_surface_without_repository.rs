@@ -473,9 +473,13 @@ fn registry_entry_has_no_branch_and_surfaces_prints_a_dash() {
 
     let peer_tools = SurfacePeerTools {
         registry_dir: reg_dir,
+        state_dir: None,
         surface_id: "s0000000000000099".to_string(),
         surface_name: "other".to_string(),
         repository: "other".to_string(),
+        root: None,
+        approver: None,
+        exe: None,
     };
     let tool_table = peer_tools.surfaces().unwrap();
     let tool_row = tool_table

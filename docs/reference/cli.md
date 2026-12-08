@@ -125,7 +125,7 @@ blyte init --force                    # detect CI/project checks, verify on HEAD
 | `blyte reload [NAME]` | `--all` | Reload surface(s) onto installed binary keeping port, token, `--config`, and session (`409` if turn in flight) |
 | `blyte rebuild` | `--reload` | Run `cargo install --path crates/blyte-cli --locked --force`, verify `--version`, optionally reload stale surfaces |
 | `blyte stop [NAME]` | `--all`, `--force` | Stop running surface(s) cleanly (`409` / non-zero if turn in flight unless `--force`) |
-| `blyte tell <NAME> <MESSAGE>` | `--from <LABEL>` (`terminal`) | Send a sandboxed, non-YOLO message to a running surface |
+| `blyte tell [NAME] <MESSAGE>` | `--folder <PATH>`, `--from <LABEL>` (`terminal`) | Send a sandboxed, non-YOLO message to a running surface; with `--folder`, matches a running surface in `<PATH>` or starts a detached `--no-open` surface there |
 | `blyte dashboard` | `--port <N>` (`7171`), `--root <DIR>`…, `--runs-dir <DIR>`…, `--hours <N>` (`24`), `--open` | Serve local job dashboard (guards reused PIDs via ≤60 s start skew; recognizes `<id>.json` agy summaries) |
 
 ## blyte mcp

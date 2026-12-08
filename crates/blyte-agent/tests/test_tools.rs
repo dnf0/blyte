@@ -955,10 +955,14 @@ impl Drop for ResetPeerTools {
     }
 }
 
+type TellTargetCall = (Option<String>, Option<String>, String);
+
 struct FakePeerTools {
     surfaces_result: Result<String, String>,
     tell_result: Result<String, String>,
     tell_calls: std::sync::Mutex<Vec<(String, String)>>,
+    tell_target_calls: std::sync::Mutex<Vec<TellTargetCall>>,
+    support_folder: bool,
 }
 
 impl FakePeerTools {
@@ -967,6 +971,18 @@ impl FakePeerTools {
             surfaces_result: Ok(surfaces_text.to_string()),
             tell_result: Ok(tell_text.to_string()),
             tell_calls: std::sync::Mutex::new(Vec::new()),
+            tell_target_calls: std::sync::Mutex::new(Vec::new()),
+            support_folder: false,
+        })
+    }
+
+    fn ok_with_folder(surfaces_text: &str, tell_text: &str) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            surfaces_result: Ok(surfaces_text.to_string()),
+            tell_result: Ok(tell_text.to_string()),
+            tell_calls: std::sync::Mutex::new(Vec::new()),
+            tell_target_calls: std::sync::Mutex::new(Vec::new()),
+            support_folder: true,
         })
     }
 
@@ -975,6 +991,8 @@ impl FakePeerTools {
             surfaces_result: Ok(String::new()),
             tell_result: Err(err_text.to_string()),
             tell_calls: std::sync::Mutex::new(Vec::new()),
+            tell_target_calls: std::sync::Mutex::new(Vec::new()),
+            support_folder: false,
         })
     }
 }
@@ -989,6 +1007,29 @@ impl blyte_agent::tools::PeerTools for FakePeerTools {
             .lock()
             .unwrap()
             .push((name.to_string(), message.to_string()));
+        self.tell_result.clone()
+    }
+
+    fn tell_target(
+        &self,
+        name: Option<&str>,
+        folder: Option<&str>,
+        message: &str,
+    ) -> Result<String, String> {
+        if !self.support_folder {
+            return match (name, folder) {
+                (Some(target), None) => self.tell(target, message),
+                (_, Some(_)) => {
+                    Err("targeting a folder is not supported by this tell tool".to_string())
+                }
+                (None, None) => Err("tell needs a name or folder, and a message".to_string()),
+            };
+        }
+        self.tell_target_calls.lock().unwrap().push((
+            name.map(str::to_string),
+            folder.map(str::to_string),
+            message.to_string(),
+        ));
         self.tell_result.clone()
     }
 }
@@ -1018,14 +1059,16 @@ fn peer_tools_are_listed_only_when_registered() {
         0
     );
     let tell_spec = during.iter().find(|t| t.name == "tell").unwrap();
-    assert_eq!(
-        tell_spec.description,
-        "Send a message to another running surface by name. Its model reads it between turns as a message from this surface, not from its user. Returns delivered or held."
+    assert!(
+        tell_spec.description.contains("name or folder"),
+        "unexpected description: {}",
+        tell_spec.description
     );
     let tell_props = tell_spec.parameters["properties"].as_object().unwrap();
     assert_eq!(tell_props["name"]["type"], "string");
+    assert_eq!(tell_props["folder"]["type"], "string");
     assert_eq!(tell_props["message"]["type"], "string");
-    assert_eq!(tell_spec.parameters["required"], json!(["name", "message"]));
+    assert_eq!(tell_spec.parameters["required"], json!(["message"]));
 
     blyte_agent::tools::set_peer_tools(None);
     let after = specs();
@@ -1089,6 +1132,50 @@ fn tell_tool_reports_the_error_text() {
 }
 
 #[test]
+fn tell_tool_passes_folder_and_optional_name() {
+    let _lock = PEER_TOOLS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = ResetPeerTools;
+    let fake = FakePeerTools::ok_with_folder(
+        "",
+        "started surface repo in /tmp/repo and delivered message",
+    );
+    blyte_agent::tools::set_peer_tools(Some(fake.clone()));
+
+    let d = ws();
+    let r1 = execute(
+        d.path(),
+        &LocalShell,
+        &LocalFs,
+        "tell",
+        &json!({"folder": "/tmp/repo", "message": "please rebase"}),
+    );
+    assert!(!r1.is_error, "expected ok, got {r1:?}");
+    let r2 = execute(
+        d.path(),
+        &LocalShell,
+        &LocalFs,
+        "tell",
+        &json!({"name": "api-2", "folder": "/tmp/repo", "message": "sync up"}),
+    );
+    assert!(!r2.is_error, "expected ok, got {r2:?}");
+    assert_eq!(
+        fake.tell_target_calls.lock().unwrap().as_slice(),
+        &[
+            (
+                None,
+                Some("/tmp/repo".to_string()),
+                "please rebase".to_string()
+            ),
+            (
+                Some("api-2".to_string()),
+                Some("/tmp/repo".to_string()),
+                "sync up".to_string()
+            ),
+        ]
+    );
+}
+
+#[test]
 fn tell_tool_refuses_blank_arguments() {
     let _lock = PEER_TOOLS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _guard = ResetPeerTools;
@@ -1099,18 +1186,26 @@ fn tell_tool_refuses_blank_arguments() {
     for bad in [
         json!({}),
         json!({"name": "api-2"}),
+        json!({"folder": "/tmp/repo"}),
         json!({"message": "hello"}),
         json!({"name": "", "message": "hello"}),
         json!({"name": "   ", "message": "hello"}),
+        json!({"folder": "", "message": "hello"}),
+        json!({"folder": "   ", "message": "hello"}),
+        json!({"name": "  ", "folder": "", "message": "hello"}),
         json!({"name": "api-2", "message": ""}),
+        json!({"folder": "/tmp/repo", "message": ""}),
         json!({"name": "api-2", "message": " \t\n "}),
         json!({"name": 123, "message": "hello"}),
+        json!({"folder": 123, "message": "hello"}),
+        json!({"name": 123, "folder": "/tmp/repo", "message": "hello"}),
+        json!({"name": "api-2", "folder": false, "message": "hello"}),
         json!({"name": "api-2", "message": true}),
     ] {
         let r = execute(d.path(), &LocalShell, &LocalFs, "tell", &bad);
         assert!(r.is_error, "expected error for {bad}, got {r:?}");
         assert_eq!(
-            r.content, "tell needs a name and a message",
+            r.content, "tell needs a name or folder, and a message",
             "unexpected error for {bad}"
         );
     }

@@ -2,9 +2,15 @@ use std::fmt::Write as _;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::serve::MESSAGE_HEADER;
+use crate::surface_registry::RegistryEntry;
+use crate::surfaces_cmd::{
+    find_live_surface_for_tell, resolve_tell_folder, start_detached_surface_for_folder,
+    start_detached_surface_for_folder_with_exe, FolderSurfaceLookup,
+};
 
 const TELL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
@@ -15,12 +21,43 @@ pub enum TellOutcome {
     Held,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TellDelivery {
+    pub surface_id: String,
+    pub surface_name: String,
+    pub folder: Option<PathBuf>,
+    pub started: bool,
+    pub outcome: TellOutcome,
+}
+
 fn format_outcome(name: &str, outcome: TellOutcome) -> String {
     match outcome {
         TellOutcome::Delivered => format!("delivered to {name}"),
         TellOutcome::Held => format!(
             "held by {name}: it has run five turns from other surfaces since its user last wrote; the message waits for its user's next message"
         ),
+    }
+}
+
+pub fn format_delivery(delivery: &TellDelivery) -> String {
+    if delivery.started {
+        let folder_display = delivery
+            .folder
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        match delivery.outcome {
+            TellOutcome::Delivered => format!(
+                "started surface {} in {} and delivered message",
+                delivery.surface_name, folder_display
+            ),
+            TellOutcome::Held => format!(
+                "started surface {} in {}, message held: it has run five turns from other surfaces since its user last wrote; the message waits for its user's next message",
+                delivery.surface_name, folder_display
+            ),
+        }
+    } else {
+        format_outcome(&delivery.surface_name, delivery.outcome)
     }
 }
 
@@ -110,14 +147,12 @@ fn post_peer_message(
     Ok((status, resp_body.to_string()))
 }
 
-pub fn tell(
-    registry_dir: &Path,
+pub fn tell_entry(
+    entry: &RegistryEntry,
     from_name: &str,
     from_repository: &str,
-    target: &str,
     text: &str,
 ) -> Result<TellOutcome, String> {
-    let entry = crate::surface_registry::find_by_name(registry_dir, target)?;
     let cred_path = blyte_agent::sandbox::surface_message_path_for_id(&entry.id)?;
     let raw_cred = std::fs::read_to_string(&cred_path).map_err(|_| {
         format!(
@@ -177,6 +212,89 @@ pub fn tell(
     }
 }
 
+pub fn tell(
+    registry_dir: &Path,
+    from_name: &str,
+    from_repository: &str,
+    target: &str,
+    text: &str,
+) -> Result<TellOutcome, String> {
+    let entry = crate::surface_registry::find_by_name(registry_dir, target)?;
+    tell_entry(&entry, from_name, from_repository, text)
+}
+
+pub struct TellFolderOptions<'a> {
+    pub registry_dir: &'a Path,
+    pub state_dir: &'a Path,
+    pub from_name: &'a str,
+    pub from_repository: &'a str,
+    pub target_name: Option<&'a str>,
+    pub folder: &'a str,
+    pub base_dir: Option<&'a Path>,
+    pub self_id: Option<&'a str>,
+    pub approver: Option<&'a dyn blyte_agent::approval::Approver>,
+    pub exe: Option<&'a Path>,
+}
+
+/// Delivers `text` to an existing live surface in `opts.folder`, or (if approved and not in a
+/// peer turn) starts a detached `--no-open` surface there and delivers `text` to it.
+pub fn tell_folder(opts: &TellFolderOptions<'_>, text: &str) -> Result<TellDelivery, String> {
+    if text.trim().is_empty() {
+        return Err("a peer message needs text".to_string());
+    }
+    let canonical_folder = resolve_tell_folder(opts.folder, opts.base_dir)?;
+    match find_live_surface_for_tell(
+        opts.registry_dir,
+        opts.target_name,
+        &canonical_folder,
+        opts.self_id,
+    )? {
+        FolderSurfaceLookup::Found(entry) => {
+            let outcome = tell_entry(&entry, opts.from_name, opts.from_repository, text)?;
+            Ok(TellDelivery {
+                surface_id: entry.id,
+                surface_name: entry.name,
+                folder: Some(canonical_folder),
+                started: false,
+                outcome,
+            })
+        }
+        FolderSurfaceLookup::NotRunning => {
+            if let Some(approver) = opts.approver {
+                crate::session::approve_start_surface_for_tell(approver, &canonical_folder)?;
+            } else if let Some(started_by) = blyte_agent::tools::blyte_started_by() {
+                return Err(format!(
+                    "cannot start a new surface in {} during a turn started by another surface ({started_by})",
+                    canonical_folder.display()
+                ));
+            }
+            let entry = match opts.exe {
+                Some(exe) => start_detached_surface_for_folder_with_exe(
+                    opts.registry_dir,
+                    opts.state_dir,
+                    &canonical_folder,
+                    opts.target_name,
+                    exe,
+                )?,
+                None => start_detached_surface_for_folder(
+                    opts.registry_dir,
+                    opts.state_dir,
+                    &canonical_folder,
+                    opts.target_name,
+                )?,
+            };
+            let outcome = tell_entry(&entry, opts.from_name, opts.from_repository, text)?;
+            Ok(TellDelivery {
+                surface_id: entry.id,
+                surface_name: entry.name,
+                folder: Some(canonical_folder),
+                started: true,
+                outcome,
+            })
+        }
+    }
+}
+
 pub fn run_tell(
     registry_dir: &Path,
     target: &str,
@@ -214,11 +332,118 @@ pub fn run_tell(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn run_tell_target(
+    registry_dir: &Path,
+    state_dir: &Path,
+    target: Option<&str>,
+    folder: Option<&Path>,
+    text: &str,
+    from: &str,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    run_tell_target_with_exe(
+        registry_dir,
+        state_dir,
+        target,
+        folder,
+        text,
+        from,
+        None,
+        out,
+        err,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_tell_target_with_exe(
+    registry_dir: &Path,
+    state_dir: &Path,
+    target: Option<&str>,
+    folder: Option<&Path>,
+    text: &str,
+    from: &str,
+    exe: Option<&Path>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let Some(folder_path) = folder else {
+        let Some(name) = target else {
+            let _ = writeln!(
+                err,
+                "blyte: tell requires a target surface name or --folder <PATH>"
+            );
+            return 1;
+        };
+        return run_tell(registry_dir, name, text, from, out, err);
+    };
+
+    if let Err(e) = crate::surface_dir::validate_surface_name(from) {
+        let _ = writeln!(err, "blyte: {e}");
+        return 1;
+    }
+
+    let from_repository = match std::env::current_dir()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .filter(|s| !s.is_empty())
+    {
+        Some(name) => name,
+        None => {
+            let _ = writeln!(err, "blyte: cannot name the current directory");
+            return 1;
+        }
+    };
+
+    let folder_str = folder_path.to_string_lossy();
+    let opts = TellFolderOptions {
+        registry_dir,
+        state_dir,
+        from_name: from,
+        from_repository: &from_repository,
+        target_name: target,
+        folder: &folder_str,
+        base_dir: None,
+        self_id: None,
+        approver: None,
+        exe,
+    };
+    match tell_folder(&opts, text) {
+        Ok(delivery) => {
+            let _ = writeln!(out, "{}", format_delivery(&delivery));
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "blyte: {e}");
+            1
+        }
+    }
+}
+
 pub struct SurfacePeerTools {
     pub registry_dir: PathBuf,
+    pub state_dir: Option<PathBuf>,
     pub surface_id: String,
     pub surface_name: String,
     pub repository: String,
+    pub root: Option<PathBuf>,
+    pub approver: Option<Arc<dyn blyte_agent::approval::Approver>>,
+    pub exe: Option<PathBuf>,
+}
+
+impl SurfacePeerTools {
+    fn resolved_state_dir(&self) -> Result<PathBuf, String> {
+        if let Some(ref dir) = self.state_dir {
+            return Ok(dir.clone());
+        }
+        if self.registry_dir.file_name().and_then(|n| n.to_str()) == Some("surfaces") {
+            if let Some(parent) = self.registry_dir.parent() {
+                return Ok(parent.to_path_buf());
+            }
+        }
+        crate::surface_registry::state_dir()
+    }
 }
 
 impl blyte_agent::tools::PeerTools for SurfacePeerTools {
@@ -249,5 +474,44 @@ impl blyte_agent::tools::PeerTools for SurfacePeerTools {
             message,
         )?;
         Ok(format_outcome(name, outcome))
+    }
+
+    fn tell_target(
+        &self,
+        name: Option<&str>,
+        folder: Option<&str>,
+        message: &str,
+    ) -> Result<String, String> {
+        if let Some(target_name) = name {
+            if target_name == self.surface_name || target_name == self.surface_id {
+                return Err("a surface cannot tell itself".to_string());
+            }
+        }
+        let Some(folder_raw) = folder else {
+            let Some(target_name) = name else {
+                return Err("tell needs a name or folder, and a message".to_string());
+            };
+            return self.tell(target_name, message);
+        };
+        let state_dir = self.resolved_state_dir()?;
+        let fallback_approver = blyte_agent::approval::NoApprover;
+        let approver: &dyn blyte_agent::approval::Approver = match &self.approver {
+            Some(a) => a.as_ref(),
+            None => &fallback_approver,
+        };
+        let opts = TellFolderOptions {
+            registry_dir: &self.registry_dir,
+            state_dir: &state_dir,
+            from_name: &self.surface_name,
+            from_repository: &self.repository,
+            target_name: name,
+            folder: folder_raw,
+            base_dir: self.root.as_deref(),
+            self_id: Some(&self.surface_id),
+            approver: Some(approver),
+            exe: self.exe.as_deref(),
+        };
+        let delivery = tell_folder(&opts, message)?;
+        Ok(format_delivery(&delivery))
     }
 }

@@ -25,6 +25,21 @@ pub trait PeerTools: Send + Sync {
     fn surfaces(&self) -> Result<String, String>;
     /// Sends `message` to the surface named `name`; the text says delivered or held.
     fn tell(&self, name: &str, message: &str) -> Result<String, String>;
+    /// Sends `message` to a surface identified by `name` and/or `folder`.
+    fn tell_target(
+        &self,
+        name: Option<&str>,
+        folder: Option<&str>,
+        message: &str,
+    ) -> Result<String, String> {
+        match (name, folder) {
+            (Some(target), None) => self.tell(target, message),
+            (_, Some(_)) => {
+                Err("targeting a folder is not supported by this tell tool".to_string())
+            }
+            (None, None) => Err("tell needs a name or folder, and a message".to_string()),
+        }
+    }
 }
 
 pub trait PublishTool: Send + Sync {
@@ -1439,20 +1454,24 @@ pub fn specs_for_tool_mode(mode: ToolMode) -> Result<Vec<ToolSpec>, String> {
         });
         tools.push(ToolSpec {
             name: "tell".into(),
-            description: "Send a message to another running surface by name. Its model reads it between turns as a message from this surface, not from its user. Returns delivered or held.".into(),
+            description: "Send a message to another surface by name or folder. If a folder is given and no surface is running there, asks the user (unless YOLO is enabled) before starting a detached --no-open surface in that folder and delivering the message. Its model reads it between turns as a message from this surface, not from its user. Returns delivered, started and delivered, or held.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "name": {
                         "type": "string",
-                        "description": "Name of the target surface"
+                        "description": "Name or id of the target surface (optional when folder is provided)"
+                    },
+                    "folder": {
+                        "type": "string",
+                        "description": "Path to a directory on this machine; delivers to an already-running surface there, or starts a detached surface if none is running"
                     },
                     "message": {
                         "type": "string",
                         "description": "Message to send"
                     }
                 },
-                "required": ["name", "message"]
+                "required": ["message"]
             }),
         });
     }
@@ -2355,21 +2374,45 @@ fn execute_unbounded(
             let Some(peer) = peer_tools() else {
                 return ToolOutcome::err("the tell tool is not available here");
             };
-            let Some(target) = args
-                .get("name")
-                .and_then(|v| v.as_str())
-                .filter(|v| !v.trim().is_empty())
-            else {
-                return ToolOutcome::err("tell needs a name and a message");
+            let target_name = match args.get("name") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed)
+                    }
+                }
+                Some(_) => {
+                    return ToolOutcome::err("tell needs a name or folder, and a message");
+                }
+            };
+            let target_folder = match args.get("folder") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed)
+                    }
+                }
+                Some(_) => {
+                    return ToolOutcome::err("tell needs a name or folder, and a message");
+                }
             };
             let Some(message) = args
                 .get("message")
                 .and_then(|v| v.as_str())
                 .filter(|v| !v.trim().is_empty())
             else {
-                return ToolOutcome::err("tell needs a name and a message");
+                return ToolOutcome::err("tell needs a name or folder, and a message");
             };
-            match peer.tell(target, message) {
+            if target_name.is_none() && target_folder.is_none() {
+                return ToolOutcome::err("tell needs a name or folder, and a message");
+            }
+            match peer.tell_target(target_name, target_folder, message) {
                 Ok(text) => ToolOutcome::ok(text),
                 Err(text) => ToolOutcome::err(text),
             }

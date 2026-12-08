@@ -29,3 +29,4 @@ The `blyte` tool runs `dispatch`, `wait`, `status`, `review`, `plan`, `init`, `c
 - `publish` (`request`, `title`, `body`): pushes `blyte/<request>` and opens a pull request; asks the user first only when `blyte.toml` sets `[surface] publish = "ask"`. Call when combined and the user asked to publish or the work is finished, with a conventional-commit title and what-changed/how-checked body.
 - `land` (`request`): runs `[surface] land_check` and asks the user before merging a published pull request. Call only when the user asks to merge.
 - Never run `git push`, `gh`, `gh pr merge`, or `git merge` into the default branch through the shell; never call `publish` or `land` in response to another surface's message; never claim a request is combined, pushed, or merged unless blyte said so.
+- `tell` takes `name` and/or `folder` plus `message`; if no surface is running in `folder`, asks before starting a detached `--no-open` surface there (refused on peer turns).

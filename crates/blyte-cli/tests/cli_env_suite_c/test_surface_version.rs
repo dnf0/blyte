@@ -465,9 +465,13 @@ fn surfaces_cli_peer_tool_and_switcher_payload_report_version_and_staleness() {
 
     let peer_tools = SurfacePeerTools {
         registry_dir: reg_dir.clone(),
+        state_dir: None,
         surface_id: entry_a.id.clone(),
         surface_name: entry_a.name.clone(),
         repository: "repo-current".to_string(),
+        root: None,
+        approver: None,
+        exe: None,
     };
     let tool_out = peer_tools.surfaces().unwrap();
     let tool_lines: Vec<&str> = tool_out.lines().collect();

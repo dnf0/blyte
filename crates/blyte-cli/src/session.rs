@@ -922,6 +922,37 @@ impl blyte_agent::approval::Approver for SurfaceApprover {
     }
 }
 
+/// Checks whether starting a detached surface in `canonical_folder` for `tell` is allowed.
+/// Always refuses during incoming peer `tell` turns so a peer surface cannot spawn new surfaces;
+/// otherwise prompts via `approver` (which auto-approves when YOLO is active on a direct user turn).
+pub fn approve_start_surface_for_tell(
+    approver: &dyn blyte_agent::approval::Approver,
+    canonical_folder: &Path,
+) -> Result<(), String> {
+    if let Some(started_by) = blyte_agent::tools::blyte_started_by() {
+        return Err(format!(
+            "cannot start a new surface in {} during a turn started by another surface ({started_by})",
+            canonical_folder.display()
+        ));
+    }
+    let command = format!("blyte --no-open ({})", canonical_folder.display());
+    let reason = format!(
+        "Start a detached blyte surface in {} and deliver a message to it",
+        canonical_folder.display()
+    );
+    match approver.ask(&command, &reason) {
+        blyte_agent::approval::Approval::Approved => Ok(()),
+        blyte_agent::approval::Approval::Denied => Err(format!(
+            "declined starting a detached surface in {}",
+            canonical_folder.display()
+        )),
+        blyte_agent::approval::Approval::Unavailable => Err(format!(
+            "cannot ask for approval to start a detached surface in {}",
+            canonical_folder.display()
+        )),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attachment {
     pub run: String,
