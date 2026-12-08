@@ -502,9 +502,9 @@
 
     function handleInlineCodeDblClick(e) {
       if (!e || !e.target || typeof e.target.closest !== "function") return;
-      const codeEl = e.target.closest("code");
-      if (!codeEl) return;
-      if (typeof codeEl.closest === "function" && codeEl.closest("pre")) return;
+      const targetEl = e.target.closest("code") || e.target.closest("a");
+      if (!targetEl) return;
+      if (typeof targetEl.closest === "function" && targetEl.closest("pre")) return;
       const sel =
         typeof window !== "undefined" && typeof window.getSelection === "function"
           ? window.getSelection()
@@ -513,9 +513,13 @@
             : null;
       if (!sel || typeof document === "undefined" || typeof document.createRange !== "function") return;
       const range = document.createRange();
-      range.selectNodeContents(codeEl);
+      range.selectNodeContents(targetEl);
       if (typeof sel.removeAllRanges === "function") sel.removeAllRanges();
       if (typeof sel.addRange === "function") sel.addRange(range);
+      const selectedText = String(targetEl.textContent || "").trim();
+      if (selectedText) {
+        copyTextToClipboard(selectedText);
+      }
       if (typeof e.preventDefault === "function") e.preventDefault();
     }
 
