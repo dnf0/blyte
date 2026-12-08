@@ -570,6 +570,32 @@
       display: none;
     }
 
+    .provider-health-reauth-output {
+      flex-basis: 100%;
+      margin: 6px 0 0;
+      padding: 6px 8px;
+      max-height: 120px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.45;
+      background: rgba(0, 0, 0, 0.06);
+      border: 1px solid rgba(0, 0, 0, 0.12);
+      border-radius: 4px;
+    }
+
+    .provider-health-reauth-output a {
+      color: inherit;
+      text-decoration: underline;
+      font-weight: 600;
+    }
+
+    .provider-health-reauth-output[hidden] {
+      display: none;
+    }
+
     .surface-stopped[hidden] {
       display: none;
     }
