@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,6 +16,7 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 struct StartInfo {
     id: String,
+    exact_id_match: bool,
     request: Option<String>,
     surface: Option<String>,
     started_at: u64,
@@ -81,20 +83,24 @@ fn parse_start_file(wt_dir: &Path, path: &Path) -> Result<StartInfo, String> {
         .map_err(|e| format!("run {file_id}: failed to read {}: {e}", path.display()))?;
     let val: serde_json::Value = serde_json::from_str(&content)
         .map_err(|e| format!("run {file_id}: failed to parse {}: {e}", path.display()))?;
-    if let Some(id_val) = val.get("id") {
+    let canonical_id = if let Some(id_val) = val.get("id") {
         let field_id = id_val.as_str().ok_or_else(|| {
             format!(
                 "run {file_id}: start file {} has non-string id",
                 path.display()
             )
         })?;
-        if field_id != file_id {
+        if field_id != file_id && !field_id.eq_ignore_ascii_case(file_id) {
             return Err(format!(
                 "run {file_id}: start file {} has id {field_id} which differs from file name id {file_id}",
                 path.display()
             ));
         }
-    }
+        field_id
+    } else {
+        file_id
+    };
+    let exact_id_match = canonical_id == file_id;
     let request = match val.get("request") {
         None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
@@ -116,7 +122,8 @@ fn parse_start_file(wt_dir: &Path, path: &Path) -> Result<StartInfo, String> {
             ));
         }
     };
-    let is_research = is_research_start(wt_dir, file_id, &val);
+    let is_research = is_research_start(wt_dir, canonical_id, &val)
+        || (!exact_id_match && wt_dir.join(format!("{file_id}.report.md")).exists());
     let started_at = match val.get("started_at") {
         Some(v) => v.as_u64().ok_or_else(|| {
             format!(
@@ -127,7 +134,8 @@ fn parse_start_file(wt_dir: &Path, path: &Path) -> Result<StartInfo, String> {
         None => 0,
     };
     Ok(StartInfo {
-        id: file_id.to_string(),
+        id: canonical_id.to_string(),
+        exact_id_match,
         request,
         surface,
         started_at,
@@ -491,7 +499,8 @@ fn report_finished_runs_impl(
     in_place: bool,
 ) -> Result<(), String> {
     let start_files = list_start_files(records_dir)?;
-    let mut candidates = Vec::new();
+    let mut candidates: Vec<(u64, String, String, bool, bool)> = Vec::new();
+    let mut seen_lower: HashMap<String, usize> = HashMap::new();
     let mut errors = Vec::new();
 
     for path in start_files {
@@ -499,7 +508,23 @@ fn report_finished_runs_impl(
             Ok(info) => {
                 if info.surface.as_deref() == Some(surface.surface_id.as_str()) {
                     if let Some(request) = info.request {
-                        candidates.push((info.started_at, info.id, request, info.is_research));
+                        let key = info.id.to_ascii_lowercase();
+                        let entry = (
+                            info.started_at,
+                            info.id,
+                            request,
+                            info.is_research,
+                            info.exact_id_match,
+                        );
+                        if let Some(&idx) = seen_lower.get(&key) {
+                            let existing = &candidates[idx];
+                            if (entry.4, entry.0) > (existing.4, existing.0) {
+                                candidates[idx] = entry;
+                            }
+                        } else {
+                            seen_lower.insert(key, candidates.len());
+                            candidates.push(entry);
+                        }
                     }
                 }
             }
@@ -509,7 +534,7 @@ fn report_finished_runs_impl(
 
     candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    for (_, run_id, request, is_research) in candidates {
+    for (_, run_id, request, is_research, _) in candidates {
         if let Err(e) = report_single_run(
             surface,
             records_dir,

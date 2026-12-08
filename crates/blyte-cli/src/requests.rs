@@ -238,6 +238,8 @@ struct PollMetrics {
 #[derive(Clone)]
 struct RawStartRunInfo {
     id: String,
+    file_id: String,
+    exact_id_match: bool,
     request: Option<String>,
     surface: Option<String>,
     started_by: Option<String>,
@@ -296,20 +298,24 @@ fn parse_start_file_raw(path: &Path) -> Result<RawStartRunInfo, String> {
         .and_then(|n| n.strip_suffix(".start.json"))
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("invalid start file name: {}", path.display()))?;
-    if let Some(id_val) = val.get("id") {
+    let canonical_id = if let Some(id_val) = val.get("id") {
         let field_id = id_val.as_str().ok_or_else(|| {
             format!(
                 "start file {} has non-string id {id_val}, expected {file_id}",
                 path.display()
             )
         })?;
-        if field_id != file_id {
+        if field_id != file_id && !field_id.eq_ignore_ascii_case(file_id) {
             return Err(format!(
                 "start file {} has id {field_id} which differs from file name id {file_id}",
                 path.display()
             ));
         }
-    }
+        field_id
+    } else {
+        file_id
+    };
+    let exact_id_match = canonical_id == file_id;
     let request = match val.get("request") {
         None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::String(s)) => Some(s.clone()),
@@ -358,7 +364,9 @@ fn parse_start_file_raw(path: &Path) -> Result<RawStartRunInfo, String> {
         None => 0,
     };
     Ok(RawStartRunInfo {
-        id: file_id.to_string(),
+        id: canonical_id.to_string(),
+        file_id: file_id.to_string(),
+        exact_id_match,
         request,
         surface,
         started_by,
@@ -366,6 +374,17 @@ fn parse_start_file_raw(path: &Path) -> Result<RawStartRunInfo, String> {
         started_at,
         is_research_field,
     })
+}
+
+fn start_file_request_if_parseable(path: &Path) -> Option<Option<String>> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&content).ok()?;
+    val.as_object()?;
+    match val.get("request") {
+        None | Some(serde_json::Value::Null) => Some(None),
+        Some(serde_json::Value::String(s)) => Some(Some(s.clone())),
+        Some(_) => None,
+    }
 }
 
 fn lock_start_file_cache(
@@ -429,7 +448,8 @@ fn parse_start_file_cached(
 fn parse_start_file(wt_dir: &Path, path: &Path) -> Result<StartRunInfo, String> {
     let mut metrics = PollMetrics::default();
     let raw = parse_start_file_cached(path, &mut metrics)?;
-    let has_report = wt_dir.join(format!("{}.report.md", raw.id)).exists();
+    let has_report = wt_dir.join(format!("{}.report.md", raw.id)).exists()
+        || (!raw.exact_id_match && wt_dir.join(format!("{}.report.md", raw.file_id)).exists());
     Ok(StartRunInfo {
         id: raw.id,
         request: raw.request,
@@ -448,6 +468,22 @@ struct StartIndex {
 
 impl StartIndex {
     fn load(wt_dir: &Path, metrics: &mut PollMetrics) -> Result<Self, String> {
+        Self::load_inner(wt_dir, None, metrics)
+    }
+
+    fn load_for_request(
+        wt_dir: &Path,
+        target_request: &str,
+        metrics: &mut PollMetrics,
+    ) -> Result<Self, String> {
+        Self::load_inner(wt_dir, Some(target_request), metrics)
+    }
+
+    fn load_inner(
+        wt_dir: &Path,
+        target_request: Option<&str>,
+        metrics: &mut PollMetrics,
+    ) -> Result<Self, String> {
         metrics.start_dir_scans += 1;
         let read_dir = match std::fs::read_dir(wt_dir) {
             Ok(rd) => rd,
@@ -470,18 +506,52 @@ impl StartIndex {
                     start_paths.push(path);
                 } else if let Some(id) = name.strip_suffix(".report.md") {
                     if !id.is_empty() {
-                        report_ids.insert(id.to_string());
+                        report_ids.insert(id.to_ascii_lowercase());
                     }
                 }
             }
         }
         start_paths.sort();
 
-        let mut runs = Vec::with_capacity(start_paths.len());
-        let mut by_request: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut deduped: Vec<RawStartRunInfo> = Vec::with_capacity(start_paths.len());
+        let mut seen_lower: HashMap<String, usize> = HashMap::new();
         for path in start_paths {
-            let raw = parse_start_file_cached(&path, metrics)?;
-            let is_research = raw.is_research_field || report_ids.contains(&raw.id);
+            let raw = match parse_start_file_cached(&path, metrics) {
+                Ok(raw) => raw,
+                Err(err) => {
+                    if let Some(target_req) = target_request {
+                        if let Some(file_req) = start_file_request_if_parseable(&path) {
+                            if file_req.as_deref() != Some(target_req) {
+                                eprintln!(
+                                    "blyte: warning: skipping broken start file {} (unrelated to request {target_req}): {err}",
+                                    path.display()
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+            let key = raw.id.to_ascii_lowercase();
+            if let Some(&existing_idx) = seen_lower.get(&key) {
+                let existing = &deduped[existing_idx];
+                if (raw.exact_id_match, raw.started_at)
+                    > (existing.exact_id_match, existing.started_at)
+                {
+                    deduped[existing_idx] = raw;
+                }
+            } else {
+                seen_lower.insert(key, deduped.len());
+                deduped.push(raw);
+            }
+        }
+
+        let mut runs = Vec::with_capacity(deduped.len());
+        let mut by_request: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for raw in deduped {
+            let is_research =
+                raw.is_research_field || report_ids.contains(&raw.id.to_ascii_lowercase());
             let idx = runs.len();
             if let Some(ref req) = raw.request {
                 by_request.entry(req.clone()).or_default().push(idx);
@@ -1040,8 +1110,8 @@ pub(crate) fn check_request_ownership(
 ) -> Result<RequestOwnership, RequestOwnershipError> {
     let wt_dir = surface.root.join(".wt");
     let mut metrics = PollMetrics::default();
-    let index =
-        StartIndex::load(&wt_dir, &mut metrics).map_err(RequestOwnershipError::IoOrParse)?;
+    let index = StartIndex::load_for_request(&wt_dir, request, &mut metrics)
+        .map_err(RequestOwnershipError::IoOrParse)?;
     check_request_ownership_in_index(&surface.surface_id, &index, request)
 }
 
@@ -1235,7 +1305,7 @@ pub fn request_readiness(root: &Path, request: &str) -> Result<Readiness, String
     crate::dispatch::validate_request_id(request)?;
     let wt_dir = root.join(".wt");
     let mut metrics = PollMetrics::default();
-    let index = StartIndex::load(&wt_dir, &mut metrics)?;
+    let index = StartIndex::load_for_request(&wt_dir, request, &mut metrics)?;
     let mut disk = RunDiskCache::default();
     request_readiness_with_index(root, request, &index, &mut disk)
 }
@@ -1459,7 +1529,7 @@ fn request_is_done_with_index(
 fn request_is_done(root: &Path, request: &str, rec: &CombineRecord) -> Result<bool, String> {
     let wt_dir = root.join(".wt");
     let mut metrics = PollMetrics::default();
-    let index = StartIndex::load(&wt_dir, &mut metrics)?;
+    let index = StartIndex::load_for_request(&wt_dir, request, &mut metrics)?;
     let mut disk = RunDiskCache::default();
     let mut branches = LazyGitBranches::default();
     request_is_done_with_index(
@@ -1869,7 +1939,7 @@ fn combine_ready_request_on_demand(
             .map_err(|_| format!("reconcile lock is poisoned while combining request {request}"))?;
         let wt_dir = surface.root.join(".wt");
         let mut metrics = PollMetrics::default();
-        let index = StartIndex::load(&wt_dir, &mut metrics)?;
+        let index = StartIndex::load_for_request(&wt_dir, request, &mut metrics)?;
         let mut disk = RunDiskCache::default();
         match request_readiness_with_index(&surface.root, request, &index, &mut disk)? {
             Readiness::Waiting { .. } | Readiness::Redone => {
@@ -2040,7 +2110,7 @@ pub fn maybe_combine(surface: &Surface, request: &str) -> Result<bool, String> {
     crate::dispatch::validate_request_id(request)?;
     let wt_dir = surface.root.join(".wt");
     let mut metrics = PollMetrics::default();
-    let index = StartIndex::load(&wt_dir, &mut metrics)?;
+    let index = StartIndex::load_for_request(&wt_dir, request, &mut metrics)?;
     match check_request_ownership_in_index(&surface.surface_id, &index, request) {
         Ok(RequestOwnership::Owned) => {}
         Ok(
@@ -2295,17 +2365,23 @@ struct RequestBuildContext<'a> {
     metrics: &'a mut PollMetrics,
 }
 
-fn list_requests_with_metrics(
+fn list_requests_for_with_metrics(
     surface: &Surface,
+    target_request: Option<&str>,
     metrics: &mut PollMetrics,
 ) -> Result<Vec<RequestStatus>, String> {
     let wt_dir = surface.root.join(".wt");
-    let index = StartIndex::load(&wt_dir, metrics)?;
+    let index = StartIndex::load_inner(&wt_dir, target_request, metrics)?;
     let mut groups: BTreeMap<String, RequestGroup> = BTreeMap::new();
     for info in &index.runs {
         let Some(ref req_id) = info.request else {
             continue;
         };
+        if let Some(target) = target_request {
+            if req_id != target {
+                continue;
+            }
+        }
         let entry = groups
             .entry(req_id.clone())
             .or_insert_with(|| RequestGroup {
@@ -2398,6 +2474,21 @@ fn list_requests_with_metrics(
         ));
     }
     Ok(result)
+}
+
+fn list_requests_with_metrics(
+    surface: &Surface,
+    metrics: &mut PollMetrics,
+) -> Result<Vec<RequestStatus>, String> {
+    list_requests_for_with_metrics(surface, None, metrics)
+}
+
+fn status_for_request(surface: &Surface, request: &str) -> Result<RequestStatus, String> {
+    let mut metrics = PollMetrics::default();
+    list_requests_for_with_metrics(surface, Some(request), &mut metrics)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("unknown request {request}"))
 }
 
 pub fn list_requests(surface: &Surface) -> Result<Vec<RequestStatus>, String> {
@@ -3346,12 +3437,7 @@ pub fn publish_request_with_approval(
             "request {request} is still combining — wait for the combined notification before calling publish"
         ));
     }
-    let find_status = || -> Result<RequestStatus, String> {
-        list_requests(surface)?
-            .into_iter()
-            .find(|s| s.request == request)
-            .ok_or_else(|| format!("unknown request {request}"))
-    };
+    let find_status = || status_for_request(surface, request);
     let mut status = find_status()?;
     if status.state == "waiting" {
         match combine_ready_request_on_demand(surface, request)? {

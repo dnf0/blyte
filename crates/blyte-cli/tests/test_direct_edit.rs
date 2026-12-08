@@ -292,6 +292,26 @@ fn edit_start_refuses_existing_id_across_all_four_cases() {
 }
 
 #[test]
+fn edit_start_fails_fast_on_case_colliding_run_id() {
+    let repo = setup_repo("[dispatch]\ngate = \"true\"\n");
+    let root = repo.path();
+    std::fs::create_dir_all(root.join(".wt")).unwrap();
+
+    std::fs::write(
+        root.join(".wt/R-country.start.json"),
+        r#"{"id":"R-country"}"#,
+    )
+    .unwrap();
+    let out = run_blyte(root, &["edit-start", "R-COUNTRY", "--task", "x"]);
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("run id 'R-COUNTRY' collides with existing run 'R-country'"),
+        "stderr: {err}"
+    );
+}
+
+#[test]
 fn edit_start_refuses_empty_task_bad_base_and_cleans_up_failed_setup() {
     let repo = setup_repo("[dispatch]\ngate = \"true\"\n");
     let root = repo.path();

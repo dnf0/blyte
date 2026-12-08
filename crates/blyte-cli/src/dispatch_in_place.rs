@@ -305,6 +305,11 @@ pub fn run(args: &DispatchArgs) -> i32 {
     let scratch_dir = store.join(format!("{}.scratch", args.id));
     let research_report_path = store.join(format!("{}.report.md", args.id));
 
+    if let Err(e) = crate::dispatch::check_dir_run_id_case_collision(&store, &args.id) {
+        eprintln!("error: {e}");
+        return 2;
+    }
+
     if summary_path.exists() {
         eprintln!(
             "error: run {} has already finished here; use a new id",

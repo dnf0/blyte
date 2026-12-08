@@ -243,7 +243,7 @@ fn combine_in_with_dirs(
         return 2;
     }
 
-    match run_combine_inner(root, dirs, request) {
+    match run_combine_inner(root, dirs, request, err) {
         Ok(record) => {
             let json = match serde_json::to_string_pretty(&record) {
                 Ok(j) => j,
@@ -295,6 +295,7 @@ fn run_combine_inner(
     root: &Path,
     dirs: Option<RepoDirs>,
     request: &str,
+    err: &mut impl Write,
 ) -> Result<CombineRecord, String> {
     let wt_dir = root.join(".wt");
     let lock_path = wt_dir.join(format!("combine-{request}.lock"));
@@ -303,7 +304,7 @@ fn run_combine_inner(
             "combine for request '{request}' is already running"
         ));
     };
-    let runs = discover_and_validate_runs(root, request)?;
+    let runs = discover_and_validate_runs(root, request, err)?;
 
     let branch = format!("blyte/{request}");
     let worktree_dir = wt_dir.join(format!("combine-{request}"));
@@ -559,7 +560,18 @@ fn run_combine_inner(
     Ok(record)
 }
 
-fn discover_and_validate_runs(root: &Path, request: &str) -> Result<Vec<RunMeta>, String> {
+struct MatchedStartEntry {
+    id: String,
+    exact_id_match: bool,
+    started_at: u64,
+    val: serde_json::Value,
+}
+
+fn discover_and_validate_runs(
+    root: &Path,
+    request: &str,
+    err: &mut impl Write,
+) -> Result<Vec<RunMeta>, String> {
     let wt_dir = root.join(".wt");
     if !wt_dir.is_dir() {
         return Err(format!("no runs found for request {request}"));
@@ -582,39 +594,60 @@ fn discover_and_validate_runs(root: &Path, request: &str) -> Result<Vec<RunMeta>
     }
     entries.sort();
 
-    let mut found = Vec::new();
-    let mut bad_runs = Vec::new();
-    let mut active_bases: Vec<(String, Option<String>)> = Vec::new();
-    let mut left_out_ids: BTreeSet<String> = BTreeSet::new();
+    let mut matched: Vec<MatchedStartEntry> = Vec::new();
+    let mut seen_lower: HashMap<String, usize> = HashMap::new();
 
     for path in entries {
         let content = std::fs::read_to_string(&path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         let val: serde_json::Value = serde_json::from_str(&content)
             .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
-        if val.get("request").and_then(|v| v.as_str()) != Some(request) {
-            continue;
-        }
         let file_id = path
             .file_name()
             .and_then(|n| n.to_str())
             .and_then(|n| n.strip_suffix(".start.json"))
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("invalid start file name: {}", path.display()))?;
-        if let Some(id_val) = val.get("id") {
+        if val.get("request").and_then(|v| v.as_str()) != Some(request) {
+            if let Some(id_val) = val.get("id") {
+                match id_val.as_str() {
+                    None => {
+                        let _ = writeln!(
+                            err,
+                            "blyte: warning: skipping broken start file {} (unrelated to request {request}): non-string id {id_val}",
+                            path.display()
+                        );
+                    }
+                    Some(field_id) if !field_id.eq_ignore_ascii_case(file_id) => {
+                        let _ = writeln!(
+                            err,
+                            "blyte: warning: skipping mismatched start file {} (unrelated to request {request}): id {field_id} differs from file name id {file_id}",
+                            path.display()
+                        );
+                    }
+                    Some(_) => {}
+                }
+            }
+            continue;
+        }
+        let canonical_id = if let Some(id_val) = val.get("id") {
             let field_id = id_val.as_str().ok_or_else(|| {
                 format!(
                     "start file {} has non-string id {id_val}, expected {file_id}",
                     path.display()
                 )
             })?;
-            if field_id != file_id {
+            if field_id != file_id && !field_id.eq_ignore_ascii_case(file_id) {
                 return Err(format!(
                     "start file {} has id {field_id} which differs from file name id {file_id}",
                     path.display()
                 ));
             }
-        }
+            field_id
+        } else {
+            file_id
+        };
+        let exact_id_match = canonical_id == file_id;
         let is_research = val
             .get("research")
             .and_then(|v| v.as_bool())
@@ -626,20 +659,54 @@ fn discover_and_validate_runs(root: &Path, request: &str) -> Result<Vec<RunMeta>
         if is_research {
             continue;
         }
-        let id = file_id.to_string();
+        let started_at = match val.get("started_at") {
+            None => {
+                return Err(format!(
+                    "start file {} is missing numeric started_at",
+                    path.display()
+                ));
+            }
+            Some(v) => v.as_u64().ok_or_else(|| {
+                format!(
+                    "start file {} has non-numeric started_at: {v}",
+                    path.display()
+                )
+            })?,
+        };
+        let id = canonical_id.to_string();
+        let key = id.to_ascii_lowercase();
+        let entry = MatchedStartEntry {
+            id,
+            exact_id_match,
+            started_at,
+            val,
+        };
+        if let Some(&existing_idx) = seen_lower.get(&key) {
+            let existing = &matched[existing_idx];
+            if (entry.exact_id_match, entry.started_at)
+                > (existing.exact_id_match, existing.started_at)
+            {
+                matched[existing_idx] = entry;
+            }
+        } else {
+            seen_lower.insert(key, matched.len());
+            matched.push(entry);
+        }
+    }
+
+    let mut found = Vec::new();
+    let mut bad_runs = Vec::new();
+    let mut active_bases: Vec<(String, Option<String>)> = Vec::new();
+    let mut left_out_ids: BTreeSet<String> = BTreeSet::new();
+
+    for entry in matched {
+        let id = entry.id;
+        let started_at = entry.started_at;
+        let val = entry.val;
         if is_run_left_out(root, &id)? {
             left_out_ids.insert(id);
             continue;
         }
-        let started_at = val
-            .get("started_at")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| {
-                format!(
-                    "start file {} is missing numeric started_at",
-                    path.display()
-                )
-            })?;
         let base = val
             .get("base")
             .and_then(|v| v.as_str())
@@ -2248,6 +2315,106 @@ mod tests {
     }
 
     #[test]
+    fn case_only_start_file_id_mismatch_combines_using_canonical_id() {
+        let (dir, base_sha) = init_repo("test -f country.txt");
+        let root = dir.path();
+        let tip = create_run_branch(
+            root,
+            "R-COUNTRY",
+            "req-apfs-case",
+            "main",
+            100,
+            &[("country.txt", "ok\n", "add country")],
+            Some("verified"),
+        );
+        std::fs::remove_file(root.join(".wt/R-COUNTRY.start.json")).unwrap();
+        let case_mismatch_start = serde_json::json!({
+            "id": "R-COUNTRY",
+            "request": "req-apfs-case",
+            "base": "main",
+            "base_sha": base_sha,
+            "started_at": 100,
+            "research": false,
+        });
+        std::fs::write(
+            root.join(".wt/R-country.start.json"),
+            serde_json::to_string_pretty(&case_mismatch_start).unwrap(),
+        )
+        .unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = combine_in(root, "req-apfs-case", &mut out, &mut err);
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let record: CombineRecord = serde_json::from_slice(&out).unwrap();
+        assert_eq!(record.state, CombineState::Combined);
+        assert_eq!(
+            record.runs,
+            vec![CombinedRun {
+                id: "R-COUNTRY".to_string(),
+                tip,
+            }]
+        );
+    }
+
+    #[test]
+    fn unrelated_mismatched_start_file_warns_and_does_not_abort_combine() {
+        let (dir, base_sha) = init_repo("test -f target.txt");
+        let root = dir.path();
+        let tip = create_run_branch(
+            root,
+            "T1",
+            "target-req",
+            "main",
+            100,
+            &[("target.txt", "ok\n", "add target")],
+            Some("verified"),
+        );
+        let unrelated_bad_start = serde_json::json!({
+            "id": "R-bar",
+            "request": "other-req",
+            "base": "main",
+            "base_sha": base_sha,
+            "started_at": 50,
+            "research": false,
+        });
+        std::fs::write(
+            root.join(".wt/R-foo.start.json"),
+            serde_json::to_string_pretty(&unrelated_bad_start).unwrap(),
+        )
+        .unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = combine_in(root, "target-req", &mut out, &mut err);
+        let err_str = String::from_utf8(err).unwrap();
+        assert_eq!(code, 0, "stderr: {err_str}");
+        assert!(
+            err_str.contains("warning:") && err_str.contains("R-foo.start.json"),
+            "expected warning for unrelated broken start file: {err_str}"
+        );
+        let record: CombineRecord = serde_json::from_slice(&out).unwrap();
+        assert_eq!(record.state, CombineState::Combined);
+        assert_eq!(
+            record.runs,
+            vec![CombinedRun {
+                id: "T1".to_string(),
+                tip,
+            }]
+        );
+
+        let mut other_out = Vec::new();
+        let mut other_err = Vec::new();
+        let other_code = combine_in(root, "other-req", &mut other_out, &mut other_err);
+        assert_eq!(other_code, 2);
+        let other_err_str = String::from_utf8(other_err).unwrap();
+        assert!(
+            other_err_str.contains("R-foo") && other_err_str.contains("R-bar"),
+            "{other_err_str}"
+        );
+    }
+
+    #[test]
     fn start_file_without_started_at_errors_with_file_name() {
         let (dir, base_sha) = init_repo("true");
         let root = dir.path();
@@ -2278,7 +2445,88 @@ mod tests {
         let code = combine_in(root, "req-no-ts", &mut out, &mut err);
         assert_eq!(code, 2);
         let err_str = String::from_utf8(err).unwrap();
-        assert!(err_str.contains("T1.start.json"), "{err_str}");
+        assert!(
+            err_str.contains("T1.start.json") && err_str.contains("started_at"),
+            "{err_str}"
+        );
+    }
+
+    #[test]
+    fn start_file_with_non_u64_or_left_out_missing_started_at_errors() {
+        let (dir, base_sha) = init_repo("true");
+        let root = dir.path();
+        create_run_branch(
+            root,
+            "T1",
+            "req-bad-ts",
+            "main",
+            100,
+            &[("a.txt", "a\n", "add a")],
+            Some("verified"),
+        );
+        create_run_branch(
+            root,
+            "T2",
+            "req-bad-ts",
+            "main",
+            200,
+            &[("b.txt", "b\n", "add b")],
+            Some("verified"),
+        );
+
+        for bad_ts in [serde_json::json!("100"), serde_json::json!(-1)] {
+            let bad_start = serde_json::json!({
+                "id": "T1",
+                "request": "req-bad-ts",
+                "base": "main",
+                "base_sha": base_sha,
+                "started_at": bad_ts,
+                "research": false,
+            });
+            std::fs::write(
+                root.join(".wt/T1.start.json"),
+                serde_json::to_string_pretty(&bad_start).unwrap(),
+            )
+            .unwrap();
+
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = combine_in(root, "req-bad-ts", &mut out, &mut err);
+            assert_eq!(code, 2);
+            let err_str = String::from_utf8(err).unwrap();
+            assert!(
+                err_str.contains("T1.start.json") && err_str.contains("started_at"),
+                "{err_str}"
+            );
+        }
+
+        std::fs::write(
+            root.join(".wt/T1.verdict.json"),
+            r#"{"verdict":"redone","notes":"replaced","ts":10}"#,
+        )
+        .unwrap();
+        let missing_ts_start = serde_json::json!({
+            "id": "T1",
+            "request": "req-bad-ts",
+            "base": "main",
+            "base_sha": base_sha,
+            "research": false,
+        });
+        std::fs::write(
+            root.join(".wt/T1.start.json"),
+            serde_json::to_string_pretty(&missing_ts_start).unwrap(),
+        )
+        .unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = combine_in(root, "req-bad-ts", &mut out, &mut err);
+        assert_eq!(code, 2);
+        let err_str = String::from_utf8(err).unwrap();
+        assert!(
+            err_str.contains("T1.start.json") && err_str.contains("started_at"),
+            "{err_str}"
+        );
     }
 
     #[test]

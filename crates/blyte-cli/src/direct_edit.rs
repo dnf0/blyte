@@ -329,6 +329,8 @@ fn run_edit_start_inner(args: &EditStartArgs) -> Result<EditStartOutput, String>
     let task_path = wt_parent.join(format!("{}.task.md", args.id));
     let branch = format!("wip/{}", args.id);
 
+    crate::dispatch::check_run_id_case_collision(&root, &args.id)?;
+
     if worktree_dir.exists() {
         return Err(format!(
             "worktree {} already exists",
@@ -478,6 +480,11 @@ pub fn run_edit_finish_in(
     let worktree_dir = wt_parent.join(&args.id);
     let branch = format!("wip/{}", args.id);
 
+    if let Err(e) = crate::dispatch::check_run_id_case_collision(root, &args.id) {
+        eprintln!("error: {e}");
+        return 2;
+    }
+
     if !edit_path.exists() {
         eprintln!("error: missing edit record {}", edit_path.display());
         return 2;
@@ -505,6 +512,15 @@ pub fn run_edit_finish_in(
             return 2;
         }
     };
+    if edit.id != args.id {
+        eprintln!(
+            "error: edit record {} has id {} which differs from requested id {}",
+            edit_path.display(),
+            edit.id,
+            args.id
+        );
+        return 2;
+    }
 
     if !worktree_dir.exists() {
         eprintln!("error: missing worktree {}", worktree_dir.display());
