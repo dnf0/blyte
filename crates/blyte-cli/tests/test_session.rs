@@ -3982,3 +3982,124 @@ fn cancel_active_handles_idle_active_turn_and_running_shell_command() {
         }
     );
 }
+
+#[test]
+fn unread_reply_state_persists_across_resume_and_clears_on_seen_or_submit() {
+    use blyte_cli::surface_registry::SurfaceState;
+
+    struct QuickReplyRunner;
+
+    impl PromptRunner for QuickReplyRunner {
+        fn run(
+            &mut self,
+            prompt: &str,
+            _model: &str,
+            emit: &(dyn Fn(EntryBody) + Sync),
+        ) -> Result<(), String> {
+            emit(EntryBody::Turn {
+                n: 1,
+                text: format!("reply to {prompt}"),
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: None,
+                cached_tokens: None,
+                thinking_tokens: None,
+                first_event_ms: None,
+                first_output_ms: None,
+                total_ms: None,
+                retries: None,
+                retry_wait_ms: None,
+            });
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let log_path = tmp.path().join("entries.jsonl");
+
+    let session = Session::start_with_log("gemini-4-neon".into(), Some(log_path.clone()), |_| {
+        Box::new(QuickReplyRunner)
+    })
+    .unwrap();
+    assert_eq!(session.info().state, SurfaceState::Idle);
+
+    session.submit("hello unseen", Vec::new()).unwrap();
+    let entries = wait_for_entries(&session, 3);
+    assert!(matches!(
+        entries.last().map(|e| &e.body),
+        Some(EntryBody::Idle { .. })
+    ));
+    assert_eq!(session.info().state, SurfaceState::Replied);
+    drop(session);
+
+    let resumed = Session::start_with_log("gemini-4-neon".into(), Some(log_path.clone()), |_| {
+        Box::new(QuickReplyRunner)
+    })
+    .unwrap();
+    assert_eq!(
+        resumed.info().state,
+        SurfaceState::Replied,
+        "unread reply must persist across resume/reload"
+    );
+
+    resumed.mark_seen();
+    assert_eq!(resumed.info().state, SurfaceState::Idle);
+    drop(resumed);
+
+    let resumed_after_seen =
+        Session::start_with_log("gemini-4-neon".into(), Some(log_path.clone()), |_| {
+            Box::new(QuickReplyRunner)
+        })
+        .unwrap();
+    assert_eq!(
+        resumed_after_seen.info().state,
+        SurfaceState::Idle,
+        "mark_seen must persist Idle across subsequent resume"
+    );
+
+    resumed_after_seen
+        .submit("second unseen", Vec::new())
+        .unwrap();
+    let target_len = resumed_after_seen.entries_after(0, Duration::ZERO).len() + 2;
+    let _ = wait_for_entries(&resumed_after_seen, target_len);
+    assert_eq!(resumed_after_seen.info().state, SurfaceState::Replied);
+
+    let shell_res = resumed_after_seen
+        .submit_shell(tmp.path().to_path_buf(), "true", None, false, false)
+        .unwrap();
+    assert!(matches!(
+        shell_res,
+        blyte_cli::session::ShellSubmission::Completed(_)
+    ));
+    assert_eq!(resumed_after_seen.info().state, SurfaceState::Idle);
+    drop(resumed_after_seen);
+
+    let resumed_after_shell =
+        Session::start_with_log("gemini-4-neon".into(), Some(log_path.clone()), |_| {
+            Box::new(QuickReplyRunner)
+        })
+        .unwrap();
+    assert_eq!(
+        resumed_after_shell.info().state,
+        SurfaceState::Idle,
+        "submitting a shell command must clear unread reply across resume"
+    );
+    drop(resumed_after_shell);
+
+    let legacy_dir = tempfile::tempdir().unwrap();
+    let legacy_log = legacy_dir.path().join("entries.jsonl");
+    std::fs::write(
+        &legacy_log,
+        "{\"seq\":1,\"ts\":1,\"kind\":\"idle\",\"turns\":1,\"cost_usd\":null}\n",
+    )
+    .unwrap();
+    let legacy_session = Session::start_with_log("gemini-4-neon".into(), Some(legacy_log), |_| {
+        Box::new(QuickReplyRunner)
+    })
+    .unwrap();
+    assert_eq!(
+        legacy_session.info().state,
+        SurfaceState::Idle,
+        "legacy surface dir without notification_state.json must resume as Idle"
+    );
+}

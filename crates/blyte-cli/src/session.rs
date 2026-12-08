@@ -1980,6 +1980,108 @@ impl EntryLog {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PersistedNotificationState {
+    #[serde(default)]
+    unread_reply: bool,
+}
+
+fn notification_state_path_for_log(log_path: &Path) -> PathBuf {
+    let file_stem = log_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty());
+    let file_name = match file_stem {
+        Some("entries") | None => "notification_state.json".to_string(),
+        Some(stem) => format!("{stem}.notification_state.json"),
+    };
+    let parent = log_path.parent().unwrap_or_else(|| Path::new(""));
+    parent.join(file_name)
+}
+
+fn load_notification_state(path: &Path, err: &mut dyn Write) -> PersistedNotificationState {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return PersistedNotificationState::default();
+        }
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "blyte: warning: could not read {}: {e}",
+                path.display()
+            );
+            return PersistedNotificationState::default();
+        }
+    };
+    match serde_json::from_slice::<PersistedNotificationState>(&bytes) {
+        Ok(state) => state,
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "blyte: warning: could not parse {}: {e}",
+                path.display()
+            );
+            PersistedNotificationState::default()
+        }
+    }
+}
+
+fn write_notification_state(path: &Path, unread_reply: bool) -> Result<(), String> {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| {
+            format!(
+                "cannot write notification state {}: path has no file name",
+                path.display()
+            )
+        })?
+        .to_str()
+        .ok_or_else(|| {
+            format!(
+                "cannot write notification state {}: file name is not valid UTF-8",
+                path.display()
+            )
+        })?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+    let state = PersistedNotificationState { unread_reply };
+    let mut json = serde_json::to_string(&state)
+        .map_err(|e| format!("failed to serialize {}: {e}", path.display()))?;
+    json.push('\n');
+    let seq = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("failed to create {}: {e}", tmp.display()))?;
+    if let Err(e) = file.write_all(json.as_bytes()).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("failed to write {}: {e}", tmp.display()));
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "failed to rename {} to {}: {e}",
+            tmp.display(),
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn gap_notice_message(missing: u64) -> String {
     if missing == 1 {
         "blyte: 1 entry was not saved here".to_string()
@@ -2206,9 +2308,24 @@ struct SessionState {
     surface_state: SurfaceState,
     current_doing: Option<String>,
     last_seen: Option<Instant>,
+    notification_state_path: Option<PathBuf>,
+    persisted_unread_reply: bool,
 }
 
 impl SessionState {
+    fn set_unread_reply(&mut self, unread: bool) {
+        if self.persisted_unread_reply == unread {
+            return;
+        }
+        if let Some(ref path) = self.notification_state_path {
+            if let Err(err) = write_notification_state(path, unread) {
+                eprintln!("blyte: could not save notification state: {err}");
+                return;
+            }
+        }
+        self.persisted_unread_reply = unread;
+    }
+
     fn effective_peer_count(&self) -> usize {
         let mut count = self.peer_turns_since_user;
         let mut waiting_peers = 0usize;
@@ -2451,6 +2568,8 @@ impl Shared {
                 surface_state: SurfaceState::Idle,
                 current_doing: None,
                 last_seen: None,
+                notification_state_path: None,
+                persisted_unread_reply: false,
             }),
             stream_hub: Arc::new(Mutex::new(StreamHub::new())),
             activity_hook: Mutex::new(None),
@@ -2476,12 +2595,24 @@ impl Shared {
             .and_then(|p| p.parent())
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf);
+        let notification_state_path = log_path
+            .as_ref()
+            .map(|p| notification_state_path_for_log(p));
         let (log, entries) = match log_path {
             Some(path) => {
                 let (log, entries) = EntryLog::open(path, err)?;
                 (Some(log), entries)
             }
             None => (None, Vec::new()),
+        };
+        let persisted_notification = notification_state_path
+            .as_deref()
+            .map(|p| load_notification_state(p, err))
+            .unwrap_or_default();
+        let initial_surface_state = if persisted_notification.unread_reply {
+            SurfaceState::Replied
+        } else {
+            SurfaceState::Idle
         };
         let last_seq = entries.iter().map(|e| e.seq).max().unwrap_or(0);
         let next_approval_id = max_approval_id(&entries);
@@ -2560,9 +2691,11 @@ impl Shared {
             approvals: HashMap::new(),
             next_approval_id,
             peer_turns_since_user: 0,
-            surface_state: SurfaceState::Idle,
+            surface_state: initial_surface_state,
             current_doing: None,
             last_seen: None,
+            notification_state_path,
+            persisted_unread_reply: persisted_notification.unread_reply,
         };
         if had_entries {
             let notice = match resume_memory {
@@ -3078,12 +3211,12 @@ impl Session {
         let changed = {
             let mut state = self.guard.shared.lock_state();
             state.last_seen = Some(Instant::now());
-            if state.surface_state == SurfaceState::Replied {
+            let was_replied = state.surface_state == SurfaceState::Replied;
+            if was_replied {
                 state.surface_state = SurfaceState::Idle;
-                true
-            } else {
-                false
             }
+            state.set_unread_reply(false);
+            was_replied
         };
         if changed {
             sync_activity_hook(&self.guard.shared);
@@ -3128,6 +3261,7 @@ impl Session {
             if state.reloading {
                 return Err(RELOAD_IN_PROGRESS_ERR.to_string());
             }
+            state.set_unread_reply(false);
             let queued = state.busy || !state.queue.is_empty();
             let seq = state.push_entry(EntryBody::UserMessage {
                 text: text.to_string(),
@@ -3435,6 +3569,7 @@ impl Session {
             }
             state.busy = true;
             state.surface_state = SurfaceState::Working;
+            state.set_unread_reply(false);
             state.current_doing = Some(format!("! {trimmed}"));
             state.pending_shells.push_back(PendingShellRequest {
                 root,
@@ -3489,6 +3624,7 @@ impl Session {
                 || !state.queue.is_empty()
                 || !state.pending_shells.is_empty()
                 || state.pending_clear.is_some();
+            state.set_unread_reply(false);
             if !is_busy {
                 let (tx, rx) = std::sync::mpsc::channel();
                 state.busy = true;
@@ -3681,6 +3817,7 @@ impl Session {
             note: note.map(str::to_string),
         });
         if let Some(msg) = conversation_message {
+            state.set_unread_reply(false);
             let queued = state.busy || !state.queue.is_empty();
             state.push_entry(EntryBody::UserMessage {
                 text: msg.to_string(),
@@ -3890,6 +4027,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                     let mut state = shared.lock_state();
                     state.busy = false;
                     state.surface_state = SurfaceState::Idle;
+                    state.set_unread_reply(false);
                     state.current_doing = None;
                     state.context_stats = stats;
                     match clear_outcome {
@@ -3958,6 +4096,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                                         state.current_doing = None;
                                     } else {
                                         state.surface_state = SurfaceState::Idle;
+                                        state.set_unread_reply(false);
                                         state.current_doing = None;
                                         state.busy = false;
                                     }
@@ -4043,6 +4182,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                                 state.current_doing = None;
                             } else {
                                 state.surface_state = SurfaceState::Idle;
+                                state.set_unread_reply(false);
                                 state.current_doing = None;
                                 state.busy = false;
                             }
@@ -4083,6 +4223,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                                 state.current_doing = None;
                             } else {
                                 state.surface_state = SurfaceState::Idle;
+                                state.set_unread_reply(false);
                                 state.current_doing = None;
                                 state.busy = false;
                             }
@@ -4245,11 +4386,13 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                 let seen_recently = state.last_seen.is_some_and(|at| {
                     at >= started && finished.saturating_duration_since(at) <= SEEN_GRACE_WINDOW
                 });
-                state.surface_state = if seen_recently {
+                let next_state = if seen_recently {
                     SurfaceState::Idle
                 } else {
                     SurfaceState::Replied
                 };
+                state.surface_state = next_state;
+                state.set_unread_reply(next_state == SurfaceState::Replied);
             }
             state.current_doing = None;
         }
@@ -5648,5 +5791,29 @@ mod tests {
             .unwrap();
         shared.stream_end_turn(turn_id).unwrap();
         assert_eq!(shared.lock_stream_hub().unwrap().draft.active_tool, None);
+    }
+
+    #[test]
+    fn write_notification_state_rejects_missing_or_non_utf8_file_name() {
+        for missing in [Path::new(""), Path::new("/"), Path::new("/tmp/..")] {
+            let err = write_notification_state(missing, true).unwrap_err();
+            assert!(
+                err.contains("no file name"),
+                "expected missing file name error for {}, got: {err}",
+                missing.display()
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8 = Path::new("/tmp").join(OsStr::from_bytes(b"notification-\xff.json"));
+            let err = write_notification_state(&non_utf8, true).unwrap_err();
+            assert!(
+                err.contains("not valid UTF-8"),
+                "expected non-UTF-8 file name error, got: {err}"
+            );
+        }
     }
 }

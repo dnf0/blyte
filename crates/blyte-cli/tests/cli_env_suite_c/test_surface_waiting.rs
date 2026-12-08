@@ -519,3 +519,141 @@ fn surface_waiting_state_lifecycle_and_seen_endpoint() {
     let (code, stderr) = running.stop_and_join();
     assert_eq!(code, 0, "stderr={stderr}");
 }
+
+fn resume_scripted_surface(
+    repo: &Path,
+    resume_target: &str,
+    steps: Arc<Mutex<VecDeque<ScriptStep>>>,
+) -> RunningSurface {
+    let out_buf = Arc::new(Mutex::new(Vec::new()));
+    let err_buf = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let repo_bg = repo.to_path_buf();
+    let out_bg = Arc::clone(&out_buf);
+    let err_bg = Arc::clone(&err_buf);
+    let stop_bg = Arc::clone(&stop);
+    let args = SurfaceArgs {
+        port: 0,
+        no_open: true,
+        days: 14,
+        name: None,
+        resume: Some(resume_target.to_string()),
+        open_in: blyte_cli::open_window::OpenIn::Browser,
+        yolo: false,
+    };
+    let handle = std::thread::spawn(move || {
+        let cfg = default_repl_config(repo_bg);
+        let mut out = SharedBuf(out_bg);
+        let mut err = SharedBuf(err_bg);
+        let mut opener = |_: &str| {};
+        run_with_runner_factory(
+            &args,
+            cfg,
+            &mut out,
+            &mut err,
+            &mut opener,
+            stop_bg,
+            Box::new(move |_cfg, approver| {
+                Ok((
+                    Box::new(ScriptedRunner { steps, approver }) as Box<dyn PromptRunner>,
+                    None,
+                ))
+            }),
+        )
+    });
+
+    let deadline = Instant::now() + WAIT_DEADLINE;
+    let (_name, port, token) = loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for resumed surface URL; stderr={}",
+            String::from_utf8_lossy(&err_buf.lock().unwrap())
+        );
+        let stdout = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+        if let Some(parsed) = stdout.lines().find_map(parse_surface_ready_line) {
+            break parsed;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+
+    RunningSurface {
+        port,
+        token,
+        stop,
+        err_buf,
+        handle,
+    }
+}
+
+#[test]
+fn surface_replied_state_persists_in_registry_and_session_across_resume() {
+    let state = IsolatedStateDir::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("waiting-resume-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_init_with_commit(&repo);
+
+    let entered = Gate::new();
+    let release = Gate::new();
+    let steps = Arc::new(Mutex::new(VecDeque::from(vec![ScriptStep::GatedOk {
+        entered: entered.clone(),
+        release: release.clone(),
+    }])));
+
+    let running = start_scripted_surface(&repo, "resume-replied", steps);
+    let reg = state.registry_dir();
+
+    assert_state(reg, running.port, &running.token, SurfaceState::Idle);
+    let after = get_session(running.port, &running.token)["last_seq"]
+        .as_u64()
+        .unwrap();
+    post_message(running.port, &running.token, "finish unseen");
+    entered.wait();
+    wait_for_state(reg, running.port, &running.token, SurfaceState::Working);
+
+    release.signal();
+    let _idle = wait_for_event_kind(running.port, &running.token, after, "idle");
+    wait_for_state(reg, running.port, &running.token, SurfaceState::Replied);
+
+    let _ = get_session(running.port, &running.token);
+    let _ = get_session(running.port, &running.token);
+    assert_state(reg, running.port, &running.token, SurfaceState::Replied);
+
+    let (code1, stderr1) = running.stop_and_join();
+    assert_eq!(code1, 0, "stderr={stderr1}");
+
+    let resumed = resume_scripted_surface(
+        &repo,
+        "resume-replied",
+        Arc::new(Mutex::new(VecDeque::new())),
+    );
+    assert_state(reg, resumed.port, &resumed.token, SurfaceState::Replied);
+    assert_eq!(
+        registry_entry(reg).state.display_label(),
+        "waiting on you (replied)"
+    );
+
+    let _ = get_session(resumed.port, &resumed.token);
+    assert_state(reg, resumed.port, &resumed.token, SurfaceState::Replied);
+
+    assert_eq!(post_seen(resumed.port, Some(&resumed.token)), 204);
+    wait_for_state(reg, resumed.port, &resumed.token, SurfaceState::Idle);
+
+    let (code2, stderr2) = resumed.stop_and_join();
+    assert_eq!(code2, 0, "stderr={stderr2}");
+
+    let resumed_again = resume_scripted_surface(
+        &repo,
+        "resume-replied",
+        Arc::new(Mutex::new(VecDeque::new())),
+    );
+    assert_state(
+        reg,
+        resumed_again.port,
+        &resumed_again.token,
+        SurfaceState::Idle,
+    );
+
+    let (code3, stderr3) = resumed_again.stop_and_join();
+    assert_eq!(code3, 0, "stderr={stderr3}");
+}

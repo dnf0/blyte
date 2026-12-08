@@ -774,6 +774,9 @@
       if (typeof data.last_seq !== "number" || !Number.isFinite(data.last_seq)) {
         return route + ": missing or invalid field last_seq";
       }
+      if (hasOwn(data, "surface_id") && data.surface_id !== undefined && typeof data.surface_id !== "string") {
+        return route + ": invalid field surface_id";
+      }
       if (hasOwn(data, "version") && data.version !== undefined && typeof data.version !== "string") {
         return route + ": invalid field version";
       }
@@ -1129,7 +1132,10 @@
     }
 
     function reportSessionSeen() {
-      if (pollingStopped || !isPageVisible() || sessionBusy || typeof fetch !== "function") {
+      const looking = typeof isUserLookingAtCurrentSurface === "function"
+        ? isUserLookingAtCurrentSurface()
+        : isPageVisible();
+      if (pollingStopped || !looking || sessionBusy || typeof fetch !== "function") {
         return;
       }
       const headers = {};
@@ -1147,14 +1153,17 @@
       if (!isPageVisible()) {
         return;
       }
-      if (!sessionBusy) {
-        if (waitingReplyUnseen) {
-          waitingReplyUnseen = false;
-          updateWorkingState();
+      const looking = typeof isUserLookingAtCurrentSurface === "function"
+        ? isUserLookingAtCurrentSurface()
+        : true;
+      if (looking) {
+        if (!sessionBusy) {
+          if (waitingReplyUnseen) {
+            waitingReplyUnseen = false;
+            updateWorkingState();
+          }
+          reportSessionSeen();
         }
-        reportSessionSeen();
-      }
-      if (typeof isUserLookingAtCurrentSurface === "function" && isUserLookingAtCurrentSurface()) {
         if (typeof clearCurrentSurfaceAttention === "function") {
           clearCurrentSurfaceAttention();
         }
@@ -2234,6 +2243,9 @@
     function triggerPageReload() {
       if (pageReloadTriggered) return;
       pageReloadTriggered = true;
+      if (typeof persistAwayAttentionState === "function") {
+        persistAwayAttentionState();
+      }
       stopAllPolling();
       if (typeof window !== "undefined" && window.location && typeof window.location.reload === "function") {
         window.location.reload();
@@ -2619,11 +2631,17 @@
       syncTelemetryFromSession(data);
       if (syncBusy) {
         hasAppliedInitialSession = true;
+        if (typeof restoreAwayAttentionState === "function") {
+          restoreAwayAttentionState();
+        }
         mergePersistedShellHistoryIntoComposer();
         sessionBusy = data.busy;
         pendingApprovalFromSession = data.state === "approval";
         waitingReplyUnseen = data.state === "replied";
-        if (isPageVisible() && !sessionBusy) {
+        const looking = typeof isUserLookingAtCurrentSurface === "function"
+          ? isUserLookingAtCurrentSurface()
+          : isPageVisible();
+        if (looking && !sessionBusy) {
           waitingReplyUnseen = false;
         }
         if (!isFirstSync && typeof notifyCurrentSurfaceAttention === "function") {
@@ -3095,10 +3113,13 @@
     }
 
     const DESKTOP_NOTIF_STORAGE_KEY = "blyte.desktopNotifications";
+    const AWAY_ATTENTION_STORAGE_PREFIX = "blyte.surface.awayAttention:";
+    const AWAY_ATTENTION_MAX_KEYS = 100;
     const ATTENTION_TOAST_DURATION_MS = 8000;
 
     let desktopNotifMemoryPref = false;
     let unreadAttentionCount = 0;
+    let awayAttentionRestoredForKey = null;
     const seenCurrentAttentionKeys = new Set();
     const seenCrossSurfaceAttentionKeys = new Map();
     const prevOtherSurfaceStates = new Map();
@@ -3108,6 +3129,178 @@
     const seenRequestAttentionKeys = new Set();
     let attentionToastTimer = null;
     let activeAttentionToast = null;
+
+    function getAwayAttentionStorage() {
+      try {
+        if (
+          typeof window !== "undefined" &&
+          window &&
+          window.sessionStorage &&
+          typeof window.sessionStorage.getItem === "function" &&
+          typeof window.sessionStorage.setItem === "function"
+        ) {
+          return window.sessionStorage;
+        }
+      } catch (_err) {
+      }
+      try {
+        if (
+          typeof sessionStorage !== "undefined" &&
+          sessionStorage &&
+          typeof sessionStorage.getItem === "function" &&
+          typeof sessionStorage.setItem === "function"
+        ) {
+          return sessionStorage;
+        }
+      } catch (_err) {
+      }
+      return null;
+    }
+
+    function getAwayAttentionScope() {
+      if (sessionState && typeof sessionState.surface_id === "string" && sessionState.surface_id.trim()) {
+        return sessionState.surface_id.trim();
+      }
+      if (
+        typeof window !== "undefined" &&
+        window &&
+        window.location &&
+        typeof window.location.origin === "string" &&
+        window.location.origin &&
+        window.location.origin !== "null"
+      ) {
+        return window.location.origin;
+      }
+      if (sessionState && typeof sessionState.surface_name === "string" && sessionState.surface_name.trim()) {
+        return sessionState.surface_name.trim();
+      }
+      return "default";
+    }
+
+    function getAwayAttentionStorageKey() {
+      return AWAY_ATTENTION_STORAGE_PREFIX + getAwayAttentionScope();
+    }
+
+    function boundedKeyArray(set, maxKeys) {
+      const limit = typeof maxKeys === "number" && maxKeys > 0 ? maxKeys : AWAY_ATTENTION_MAX_KEYS;
+      const arr = [];
+      for (const k of set) {
+        if (typeof k === "string" && k.length > 0) {
+          arr.push(k);
+        }
+      }
+      return arr.length > limit ? arr.slice(arr.length - limit) : arr;
+    }
+
+    function recordSeenCurrentAttentionKey(eventKey) {
+      if (seenCurrentAttentionKeys.has(eventKey)) {
+        seenCurrentAttentionKeys.delete(eventKey);
+      }
+      seenCurrentAttentionKeys.add(eventKey);
+      while (seenCurrentAttentionKeys.size > AWAY_ATTENTION_MAX_KEYS) {
+        const oldest = seenCurrentAttentionKeys.values().next().value;
+        seenCurrentAttentionKeys.delete(oldest);
+      }
+    }
+
+    function recordSeenCrossSurfaceAttentionKey(surfaceId, eventKey) {
+      let seenSet = seenCrossSurfaceAttentionKeys.get(surfaceId);
+      if (!seenSet) {
+        seenSet = new Set();
+        seenCrossSurfaceAttentionKeys.set(surfaceId, seenSet);
+      }
+      if (seenSet.has(eventKey)) {
+        seenSet.delete(eventKey);
+      }
+      seenSet.add(eventKey);
+      while (seenSet.size > AWAY_ATTENTION_MAX_KEYS) {
+        const oldest = seenSet.values().next().value;
+        seenSet.delete(oldest);
+      }
+    }
+
+    function persistAwayAttentionState() {
+      const storage = getAwayAttentionStorage();
+      if (!storage) return;
+      const crossKeys = {};
+      for (const [sid, keySet] of seenCrossSurfaceAttentionKeys.entries()) {
+        if (typeof sid !== "string" || !sid || !(keySet instanceof Set)) continue;
+        const arr = boundedKeyArray(keySet, AWAY_ATTENTION_MAX_KEYS);
+        if (arr.length > 0) {
+          crossKeys[sid] = arr;
+        }
+      }
+      const payload = {
+        unreadCount: typeof unreadAttentionCount === "number" && Number.isFinite(unreadAttentionCount) && unreadAttentionCount > 0
+          ? Math.floor(unreadAttentionCount)
+          : 0,
+        notifiedEventKeys: boundedKeyArray(seenCurrentAttentionKeys, AWAY_ATTENTION_MAX_KEYS),
+        crossSurfaceEventKeys: crossKeys,
+      };
+      try {
+        storage.setItem(getAwayAttentionStorageKey(), JSON.stringify(payload));
+      } catch (_err) {
+      }
+    }
+
+    function restoreAwayAttentionState() {
+      const storageKey = getAwayAttentionStorageKey();
+      if (awayAttentionRestoredForKey === storageKey) {
+        return;
+      }
+      awayAttentionRestoredForKey = storageKey;
+      const storage = getAwayAttentionStorage();
+      if (!storage) return;
+      let raw = null;
+      try {
+        raw = storage.getItem(storageKey);
+      } catch (_err) {
+        return;
+      }
+      if (typeof raw !== "string" || !raw) {
+        return;
+      }
+      let parsed = null;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (_err) {
+        return;
+      }
+      if (!isPlainObject(parsed)) {
+        return;
+      }
+      if (Array.isArray(parsed.notifiedEventKeys)) {
+        const keys = parsed.notifiedEventKeys
+          .filter(k => typeof k === "string" && k.length > 0)
+          .slice(-AWAY_ATTENTION_MAX_KEYS);
+        for (const k of keys) {
+          recordSeenCurrentAttentionKey(k);
+        }
+      }
+      if (isPlainObject(parsed.crossSurfaceEventKeys)) {
+        for (const sid of Object.keys(parsed.crossSurfaceEventKeys)) {
+          const list = parsed.crossSurfaceEventKeys[sid];
+          if (!Array.isArray(list)) continue;
+          const keys = list
+            .filter(k => typeof k === "string" && k.length > 0)
+            .slice(-AWAY_ATTENTION_MAX_KEYS);
+          for (const k of keys) {
+            recordSeenCrossSurfaceAttentionKey(sid, k);
+          }
+        }
+      }
+      const savedCount = typeof parsed.unreadCount === "number" && Number.isFinite(parsed.unreadCount) && parsed.unreadCount > 0
+        ? Math.floor(parsed.unreadCount)
+        : 0;
+      if (isUserLookingAtCurrentSurface()) {
+        unreadAttentionCount = 0;
+        if (savedCount > 0) {
+          persistAwayAttentionState();
+        }
+      } else if (savedCount > 0) {
+        unreadAttentionCount = Math.max(unreadAttentionCount, savedCount);
+      }
+    }
 
     function getNotificationCtor() {
       if (typeof Notification === "function") return Notification;
@@ -3450,13 +3643,15 @@
       if (seenCurrentAttentionKeys.has(eventKey)) {
         return false;
       }
-      seenCurrentAttentionKeys.add(eventKey);
+      recordSeenCurrentAttentionKey(eventKey);
 
       if (isUserLookingAtCurrentSurface()) {
+        persistAwayAttentionState();
         return false;
       }
 
       unreadAttentionCount += 1;
+      persistAwayAttentionState();
       updateDocumentTitle();
 
       const notifTitle = title || (currentSurfaceDisplayName() + " \u2014 blyte");
@@ -3519,6 +3714,7 @@
       const hadUnread = unreadAttentionCount > 0;
       unreadAttentionCount = 0;
       if (hadUnread) {
+        persistAwayAttentionState();
         updateDocumentTitle();
       }
       dismissAttentionToast();
@@ -3637,10 +3833,15 @@
         if (s.state === "working") {
           const seenSet = seenCrossSurfaceAttentionKeys.get(surfaceId);
           if (seenSet) {
+            let pruned = false;
             for (const k of Array.from(seenSet)) {
               if (k.includes(":working->idle:")) {
                 seenSet.delete(k);
+                pruned = true;
               }
+            }
+            if (pruned) {
+              persistAwayAttentionState();
             }
           }
         }
@@ -3655,15 +3856,12 @@
           continue;
         }
 
-        let seenSet = seenCrossSurfaceAttentionKeys.get(surfaceId);
-        if (!seenSet) {
-          seenSet = new Set();
-          seenCrossSurfaceAttentionKeys.set(surfaceId, seenSet);
-        }
-        if (seenSet.has(attn.key)) {
+        const existingSeenSet = seenCrossSurfaceAttentionKeys.get(surfaceId);
+        if (existingSeenSet && existingSeenSet.has(attn.key)) {
           continue;
         }
-        seenSet.add(attn.key);
+        recordSeenCrossSurfaceAttentionKey(surfaceId, attn.key);
+        persistAwayAttentionState();
 
         if (!isUserLookingAtCurrentSurface()) {
           fireDesktopNotification(

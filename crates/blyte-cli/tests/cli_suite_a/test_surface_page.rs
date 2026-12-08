@@ -20441,3 +20441,546 @@ const assert = require("assert");
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn away_tab_badge_and_dedup_keys_persist_across_reload_and_clear_on_focus() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage_file = dir.path().join("session_storage.json");
+    let storage_path_json = serde_json::to_string(&storage_file.to_string_lossy()).unwrap();
+
+    let run1 = format!(
+        r##"
+const assert = require("node:assert");
+const fs = require("node:fs");
+const STORAGE_FILE = {storage_path_json};
+
+const sessionMap = new Map();
+const localMap = new Map([["blyte.desktopNotifications", "1"]]);
+let reloadCount = 0;
+let docFocused = false;
+const firedNotifications = [];
+const seenCalls = [];
+
+function makeEl(id) {{
+  const attrs = new Map();
+  const classes = new Set();
+  const listeners = new Map();
+  return {{
+    id,
+    textContent: "",
+    innerHTML: "",
+    hidden: false,
+    disabled: false,
+    value: "",
+    title: "",
+    dataset: {{}},
+    style: {{}},
+    children: [],
+    classList: {{
+      add(c) {{ classes.add(c); }},
+      remove(c) {{ classes.delete(c); }},
+      toggle(c, f) {{ if (f === undefined ? !classes.has(c) : Boolean(f)) classes.add(c); else classes.delete(c); }},
+      contains(c) {{ return classes.has(c); }},
+    }},
+    setAttribute(k, v) {{ attrs.set(k, String(v)); }},
+    getAttribute(k) {{ return attrs.has(k) ? attrs.get(k) : null; }},
+    removeAttribute(k) {{ attrs.delete(k); }},
+    addEventListener(t, fn) {{
+      if (!listeners.has(t)) listeners.set(t, []);
+      listeners.get(t).push(fn);
+    }},
+    dispatch(t, evt) {{
+      for (const fn of listeners.get(t) || []) fn(evt || {{ preventDefault() {{}}, stopPropagation() {{}} }});
+    }},
+    querySelector() {{ return null; }},
+    querySelectorAll() {{ return []; }},
+  }};
+}}
+
+const els = Object.create(null);
+function getEl(id) {{
+  if (!els[id]) els[id] = makeEl(id);
+  return els[id];
+}}
+
+const winListeners = new Map();
+global.window = {{
+  location: {{
+    origin: "http://127.0.0.1:4100",
+    href: "http://127.0.0.1:4100/",
+    pathname: "/",
+    search: "",
+    hash: "",
+    reload() {{ reloadCount += 1; }},
+  }},
+  sessionStorage: {{
+    getItem(k) {{ return sessionMap.has(k) ? sessionMap.get(k) : null; }},
+    setItem(k, v) {{ sessionMap.set(k, String(v)); }},
+    removeItem(k) {{ sessionMap.delete(k); }},
+  }},
+  localStorage: {{
+    getItem(k) {{ return localMap.has(k) ? localMap.get(k) : null; }},
+    setItem(k, v) {{ localMap.set(k, String(v)); }},
+    removeItem(k) {{ localMap.delete(k); }},
+  }},
+  addEventListener(t, fn) {{
+    if (!winListeners.has(t)) winListeners.set(t, []);
+    winListeners.get(t).push(fn);
+  }},
+  dispatch(t) {{
+    for (const fn of winListeners.get(t) || []) fn({{}});
+  }},
+  focus() {{}},
+}};
+global.sessionStorage = global.window.sessionStorage;
+global.localStorage = global.window.localStorage;
+
+global.document = {{
+  title: "",
+  visibilityState: "visible",
+  hasFocus() {{ return docFocused; }},
+  getElementById(id) {{ return getEl(id); }},
+  querySelector() {{ return null; }},
+  querySelectorAll() {{ return []; }},
+  createElement(tag) {{ return makeEl(tag); }},
+  addEventListener() {{}},
+}};
+
+class FakeNotification {{
+  constructor(title, opts) {{
+    this.title = title;
+    this.body = opts && opts.body ? opts.body : "";
+    this.tag = opts && opts.tag ? opts.tag : "";
+    firedNotifications.push(this);
+  }}
+  static get permission() {{ return "granted"; }}
+}}
+global.Notification = FakeNotification;
+global.window.Notification = FakeNotification;
+
+global.fetch = async (url, opts) => {{
+  const s = String(url);
+  if (s === "/api/session/seen") {{
+    seenCalls.push(opts);
+    return {{ ok: true, status: 204 }};
+  }}
+  if (s === "/api/session") {{
+    return {{
+      ok: true,
+      status: 200,
+      async json() {{
+        return {{
+          session_id: "sess-1",
+          surface_id: "s0000000000000001",
+          surface_name: "alpha",
+          repo: "alpha",
+          repository: true,
+          started_at: 1700000000,
+          model: "claude",
+          effort: null,
+          effort_supported: false,
+          busy: false,
+          queued: 0,
+          last_seq: 10,
+          state: "idle",
+          boot_id: "boot-1",
+          version: "0.100.0",
+          stale: false,
+        }};
+      }},
+    }};
+  }}
+  return {{ ok: true, status: 200, async json() {{ return {{}}; }} }};
+}};
+
+(async () => {{
+  surfaceToken = "tok-reload-1";
+  pollingStopped = false;
+  await loadInitialSession();
+  assert.strictEqual(seenCalls.length, 0, "unfocused initial load must NOT call /api/session/seen");
+
+  for (let i = 1; i <= 105; i++) {{
+    notifyCurrentSurfaceAttention("ev:" + i, "alpha event " + i, "body " + i);
+  }}
+  assert.strictEqual(firedNotifications.length, 105);
+  assert.strictEqual(document.title, "(105) alpha - blyte");
+
+  processCrossSurfaceAttention([
+    {{
+      id: "surf-peer-1",
+      name: "peer",
+      state: "replied",
+      doing: "idle",
+      current: false,
+      url: "http://127.0.0.1:4200/#token=p1",
+    }},
+  ]);
+  assert.strictEqual(firedNotifications.length, 106);
+
+  const triggered = syncSurfaceRuntime({{ boot_id: "boot-2", version: "0.100.0", stale: false }});
+  assert.strictEqual(triggered, true);
+  assert.strictEqual(reloadCount, 1);
+
+  const storedRaw = sessionMap.get("blyte.surface.awayAttention:s0000000000000001");
+  assert.ok(storedRaw, "away attention state must be stored under surface_id key");
+  const parsed = JSON.parse(storedRaw);
+  assert.strictEqual(parsed.unreadCount, 105);
+  assert.strictEqual(parsed.notifiedEventKeys.length, 100, "notifiedEventKeys must be bounded to last 100 keys");
+  assert.strictEqual(parsed.notifiedEventKeys[0], "ev:6");
+  assert.strictEqual(parsed.notifiedEventKeys[99], "ev:105");
+  assert.deepStrictEqual(parsed.crossSurfaceEventKeys["surf-peer-1"], ["surf-peer-1:replied:idle"]);
+
+  fs.writeFileSync(STORAGE_FILE, JSON.stringify(Object.fromEntries(sessionMap)));
+}})().catch(err => {{
+  console.error(err);
+  process.exit(1);
+}});
+"##
+    );
+    run_surface_script(&run1);
+
+    let run2 = format!(
+        r##"
+const assert = require("node:assert");
+const fs = require("node:fs");
+const STORAGE_FILE = {storage_path_json};
+
+const loadedEntries = JSON.parse(fs.readFileSync(STORAGE_FILE, "utf8"));
+const sessionMap = new Map(Object.entries(loadedEntries));
+const localMap = new Map([["blyte.desktopNotifications", "1"]]);
+let docFocused = false;
+const firedNotifications = [];
+const seenCalls = [];
+
+function makeEl(id) {{
+  const attrs = new Map();
+  const classes = new Set();
+  const listeners = new Map();
+  return {{
+    id,
+    textContent: "",
+    innerHTML: "",
+    hidden: false,
+    disabled: false,
+    value: "",
+    title: "",
+    dataset: {{}},
+    style: {{}},
+    children: [],
+    classList: {{
+      add(c) {{ classes.add(c); }},
+      remove(c) {{ classes.delete(c); }},
+      toggle(c, f) {{ if (f === undefined ? !classes.has(c) : Boolean(f)) classes.add(c); else classes.delete(c); }},
+      contains(c) {{ return classes.has(c); }},
+    }},
+    setAttribute(k, v) {{ attrs.set(k, String(v)); }},
+    getAttribute(k) {{ return attrs.has(k) ? attrs.get(k) : null; }},
+    removeAttribute(k) {{ attrs.delete(k); }},
+    addEventListener(t, fn) {{
+      if (!listeners.has(t)) listeners.set(t, []);
+      listeners.get(t).push(fn);
+    }},
+    dispatch(t, evt) {{
+      for (const fn of listeners.get(t) || []) fn(evt || {{ preventDefault() {{}}, stopPropagation() {{}} }});
+    }},
+    querySelector() {{ return null; }},
+    querySelectorAll() {{ return []; }},
+  }};
+}}
+
+const els = Object.create(null);
+function getEl(id) {{
+  if (!els[id]) els[id] = makeEl(id);
+  return els[id];
+}}
+
+const winListeners = new Map();
+global.window = {{
+  location: {{
+    origin: "http://127.0.0.1:4100",
+    href: "http://127.0.0.1:4100/",
+    pathname: "/",
+    search: "",
+    hash: "",
+    reload() {{}},
+  }},
+  sessionStorage: {{
+    getItem(k) {{ return sessionMap.has(k) ? sessionMap.get(k) : null; }},
+    setItem(k, v) {{ sessionMap.set(k, String(v)); }},
+    removeItem(k) {{ sessionMap.delete(k); }},
+  }},
+  localStorage: {{
+    getItem(k) {{ return localMap.has(k) ? localMap.get(k) : null; }},
+    setItem(k, v) {{ localMap.set(k, String(v)); }},
+    removeItem(k) {{ localMap.delete(k); }},
+  }},
+  addEventListener(t, fn) {{
+    if (!winListeners.has(t)) winListeners.set(t, []);
+    winListeners.get(t).push(fn);
+  }},
+  dispatch(t) {{
+    for (const fn of winListeners.get(t) || []) fn({{}});
+  }},
+  focus() {{}},
+}};
+global.sessionStorage = global.window.sessionStorage;
+global.localStorage = global.window.localStorage;
+
+global.document = {{
+  title: "",
+  visibilityState: "visible",
+  hasFocus() {{ return docFocused; }},
+  getElementById(id) {{ return getEl(id); }},
+  querySelector() {{ return null; }},
+  querySelectorAll() {{ return []; }},
+  createElement(tag) {{ return makeEl(tag); }},
+  addEventListener() {{}},
+}};
+
+class FakeNotification {{
+  constructor(title, opts) {{
+    this.title = title;
+    this.body = opts && opts.body ? opts.body : "";
+    this.tag = opts && opts.tag ? opts.tag : "";
+    firedNotifications.push(this);
+  }}
+  static get permission() {{ return "granted"; }}
+}}
+global.Notification = FakeNotification;
+global.window.Notification = FakeNotification;
+
+global.fetch = async (url, opts) => {{
+  const s = String(url);
+  if (s === "/api/session/seen") {{
+    seenCalls.push(opts);
+    return {{ ok: true, status: 204 }};
+  }}
+  if (s === "/api/session") {{
+    return {{
+      ok: true,
+      status: 200,
+      async json() {{
+        return {{
+          session_id: "sess-2",
+          surface_id: "s0000000000000001",
+          surface_name: "alpha",
+          repo: "alpha",
+          repository: true,
+          started_at: 1700000100,
+          model: "claude",
+          effort: null,
+          effort_supported: false,
+          busy: false,
+          queued: 0,
+          last_seq: 11,
+          state: "replied",
+          boot_id: "boot-2",
+          version: "0.100.0",
+          stale: false,
+        }};
+      }},
+    }};
+  }}
+  return {{ ok: true, status: 200, async json() {{ return {{}}; }} }};
+}};
+
+(async () => {{
+  surfaceToken = "tok-reload-1";
+  pollingStopped = false;
+  bindNotificationEvents();
+  await loadInitialSession();
+
+  assert.strictEqual(seenCalls.length, 0, "reload while unfocused must NOT call /api/session/seen");
+  assert.strictEqual(
+    document.title,
+    "(105) alpha: waiting on you - blyte",
+    "reload while unfocused must restore away badge count and waiting-on-you title"
+  );
+
+  const dup = notifyCurrentSurfaceAttention("ev:105", "alpha event 105", "body 105");
+  assert.strictEqual(dup, false, "deduplicated event key from before reload must not re-fire");
+  assert.strictEqual(firedNotifications.length, 0);
+  assert.strictEqual(document.title, "(105) alpha: waiting on you - blyte");
+
+  processCrossSurfaceAttention([
+    {{
+      id: "surf-peer-1",
+      name: "peer",
+      state: "replied",
+      doing: "idle",
+      current: false,
+      url: "http://127.0.0.1:4200/#token=p1",
+    }},
+  ]);
+  assert.strictEqual(firedNotifications.length, 0, "cross-surface event from before reload must not re-fire");
+
+  docFocused = true;
+  global.window.dispatch("focus");
+  assert.strictEqual(seenCalls.length, 1, "focusing tab must call /api/session/seen");
+  assert.strictEqual(document.title, "alpha - blyte", "focusing tab must immediately clear away badge and waiting-on-you title");
+
+  const afterFocus = JSON.parse(sessionMap.get("blyte.surface.awayAttention:s0000000000000001"));
+  assert.strictEqual(afterFocus.unreadCount, 0, "focusing must persist unreadCount = 0");
+  assert.ok(afterFocus.notifiedEventKeys.includes("ev:105"), "dedup keys must stay preserved after focus");
+
+  fs.writeFileSync(STORAGE_FILE, JSON.stringify(Object.fromEntries(sessionMap)));
+}})().catch(err => {{
+  console.error(err);
+  process.exit(1);
+}});
+"##
+    );
+    run_surface_script(&run2);
+
+    let run3 = format!(
+        r##"
+const assert = require("node:assert");
+const fs = require("node:fs");
+const STORAGE_FILE = {storage_path_json};
+
+const loadedEntries = JSON.parse(fs.readFileSync(STORAGE_FILE, "utf8"));
+const sessionMap = new Map(Object.entries(loadedEntries));
+const localMap = new Map([["blyte.desktopNotifications", "1"]]);
+let docFocused = false;
+const firedNotifications = [];
+
+function makeEl(id) {{
+  const attrs = new Map();
+  const classes = new Set();
+  return {{
+    id,
+    textContent: "",
+    innerHTML: "",
+    hidden: false,
+    disabled: false,
+    value: "",
+    title: "",
+    dataset: {{}},
+    style: {{}},
+    children: [],
+    classList: {{
+      add(c) {{ classes.add(c); }},
+      remove(c) {{ classes.delete(c); }},
+      toggle(c, f) {{ if (f === undefined ? !classes.has(c) : Boolean(f)) classes.add(c); else classes.delete(c); }},
+      contains(c) {{ return classes.has(c); }},
+    }},
+    setAttribute(k, v) {{ attrs.set(k, String(v)); }},
+    getAttribute(k) {{ return attrs.has(k) ? attrs.get(k) : null; }},
+    removeAttribute(k) {{ attrs.delete(k); }},
+    addEventListener() {{}},
+    querySelector() {{ return null; }},
+    querySelectorAll() {{ return []; }},
+  }};
+}}
+
+const els = Object.create(null);
+function getEl(id) {{
+  if (!els[id]) els[id] = makeEl(id);
+  return els[id];
+}}
+
+global.window = {{
+  location: {{
+    origin: "http://127.0.0.1:4100",
+    href: "http://127.0.0.1:4100/",
+    pathname: "/",
+    search: "",
+    hash: "",
+    reload() {{}},
+  }},
+  sessionStorage: {{
+    getItem(k) {{ return sessionMap.has(k) ? sessionMap.get(k) : null; }},
+    setItem(k, v) {{ sessionMap.set(k, String(v)); }},
+    removeItem(k) {{ sessionMap.delete(k); }},
+  }},
+  localStorage: {{
+    getItem(k) {{ return localMap.has(k) ? localMap.get(k) : null; }},
+    setItem(k, v) {{ localMap.set(k, String(v)); }},
+    removeItem(k) {{ localMap.delete(k); }},
+  }},
+  addEventListener() {{}},
+  focus() {{}},
+}};
+global.sessionStorage = global.window.sessionStorage;
+global.localStorage = global.window.localStorage;
+
+global.document = {{
+  title: "",
+  visibilityState: "visible",
+  hasFocus() {{ return docFocused; }},
+  getElementById(id) {{ return getEl(id); }},
+  querySelector() {{ return null; }},
+  querySelectorAll() {{ return []; }},
+  createElement(tag) {{ return makeEl(tag); }},
+  addEventListener() {{}},
+}};
+
+class FakeNotification {{
+  constructor(title, opts) {{
+    this.title = title;
+    this.body = opts && opts.body ? opts.body : "";
+    firedNotifications.push(this);
+  }}
+  static get permission() {{ return "granted"; }}
+}}
+global.Notification = FakeNotification;
+global.window.Notification = FakeNotification;
+
+(async () => {{
+  applySessionState({{
+    session_id: "sess-3",
+    surface_id: "s0000000000000001",
+    surface_name: "alpha",
+    repo: "alpha",
+    repository: true,
+    started_at: 1700000200,
+    model: "claude",
+    effort: null,
+    effort_supported: false,
+    busy: false,
+    queued: 0,
+    last_seq: 11,
+    state: "idle",
+    boot_id: "boot-3",
+    version: "0.100.0",
+    stale: false,
+  }}, true);
+  assert.strictEqual(document.title, "alpha - blyte", "cleared badge must stay cleared on subsequent reload");
+  assert.strictEqual(notifyCurrentSurfaceAttention("ev:105", "alpha", "dup"), false);
+  assert.strictEqual(firedNotifications.length, 0);
+
+  awayAttentionRestoredForKey = null;
+  unreadAttentionCount = 0;
+  seenCurrentAttentionKeys.clear();
+  applySessionState({{
+    session_id: "sess-other",
+    surface_id: "s0000000000000002",
+    surface_name: "beta",
+    repo: "beta",
+    repository: true,
+    started_at: 1700000200,
+    model: "claude",
+    effort: null,
+    effort_supported: false,
+    busy: false,
+    queued: 0,
+    last_seq: 1,
+    state: "idle",
+    boot_id: "boot-b1",
+    version: "0.100.0",
+    stale: false,
+  }}, true);
+  assert.strictEqual(
+    notifyCurrentSurfaceAttention("ev:105", "beta", "fresh for beta"),
+    true,
+    "sessionStorage dedup keys must be scoped per surface_id"
+  );
+  assert.strictEqual(firedNotifications.length, 1);
+}})().catch(err => {{
+  console.error(err);
+  process.exit(1);
+}});
+"##
+    );
+    run_surface_script(&run3);
+}
