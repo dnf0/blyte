@@ -1,3 +1,9 @@
+## v0.131.2 (2026-12-08)
+
+### Fix
+
+- **browser**: read exact Content-Length from Chrome DevTools HTTP keep-alive responses (#683)
+
 ## v0.131.1 (2026-12-08)
 
 ### Fix
