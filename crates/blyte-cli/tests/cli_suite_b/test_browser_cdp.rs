@@ -869,6 +869,7 @@ fn launched_browser_discovers_page_target_and_cleans_up_temp_profile_on_drop() {
             visible: false,
             binary: Some(fake_bin),
             startup_timeout: Duration::from_secs(5),
+            ephemeral: true,
         })
         .expect("launch fake browser");
         assert_eq!(browser.page_ws_url(), expected_ws);
