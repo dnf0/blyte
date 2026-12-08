@@ -1,3 +1,9 @@
+## v0.131.0 (2026-12-08)
+
+### Feat
+
+- **surface,browser**: wire built-in CDP browser tool with working overlay and Integrations toggle (#680)
+
 ## v0.130.0 (2026-12-08)
 
 ### Feat
