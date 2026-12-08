@@ -1,3 +1,9 @@
+## v0.134.0 (2026-12-08)
+
+### Feat
+
+- **surface**: add backend support to cancel queued messages and shell commands (#690)
+
 ## v0.133.0 (2026-12-08)
 
 ### Feat
