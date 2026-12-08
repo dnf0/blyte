@@ -1477,11 +1477,13 @@ impl Redactor {
                 name,
                 content,
                 is_error,
+                images,
             } => Message::ToolResult {
                 id: id.clone(),
                 name: name.clone(),
                 content: self.apply(content),
                 is_error: *is_error,
+                images: images.clone(),
             },
         }
     }

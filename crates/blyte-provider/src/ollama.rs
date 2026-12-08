@@ -309,12 +309,22 @@ impl Ollama {
                         "tool_calls": tool_calls,
                     }));
                 }
-                Message::ToolResult { id, content, .. } => {
-                    messages.push(json!({
+                Message::ToolResult {
+                    id,
+                    content,
+                    images,
+                    ..
+                } => {
+                    let mut entry = json!({
                         "role": "tool",
                         "tool_call_id": id,
                         "content": content,
-                    }));
+                    });
+                    if !images.is_empty() {
+                        let imgs: Vec<&str> = images.iter().map(|img| img.data.as_ref()).collect();
+                        entry["images"] = json!(imgs);
+                    }
+                    messages.push(entry);
                 }
             }
         }

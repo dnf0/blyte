@@ -57,12 +57,14 @@ fn the_body_puts_system_first_and_merges_a_parallel_batch() {
                 name: "read".into(),
                 content: "X".into(),
                 is_error: false,
+                images: Vec::new(),
             },
             Message::ToolResult {
                 id: "b".into(),
                 name: "bash".into(),
                 content: "Y".into(),
                 is_error: false,
+                images: Vec::new(),
             },
         ],
         tools: vec![ToolSpec {
@@ -242,12 +244,14 @@ fn openrouter_claude_attaches_cache_control_breakpoints() {
                 name: "read".into(),
                 content: "A".into(),
                 is_error: false,
+                images: Vec::new(),
             },
             Message::ToolResult {
                 id: "c2".into(),
                 name: "bash".into(),
                 content: "B".into(),
                 is_error: false,
+                images: Vec::new(),
             },
         ],
         tools: vec![
@@ -409,12 +413,14 @@ fn assistant_prose_followed_by_tool_calls_merges_into_single_message() {
                 name: "read".into(),
                 content: "fn a() {}".into(),
                 is_error: false,
+                images: Vec::new(),
             },
             Message::ToolResult {
                 id: "c2".into(),
                 name: "bash".into(),
                 content: "a.rs".into(),
                 is_error: false,
+                images: Vec::new(),
             },
             Message::Assistant("All done.".into()),
         ],
@@ -440,4 +446,102 @@ fn assistant_prose_followed_by_tool_calls_merges_into_single_message() {
     assert_eq!(m[5]["role"], "assistant");
     assert_eq!(m[5]["content"], "All done.");
     assert!(m[5].get("tool_calls").is_none());
+}
+
+#[test]
+fn tool_result_images_wire_shape_and_parallel_ordering() {
+    use blyte_provider::ImagePart;
+
+    let empty_body = provider().body(&Request {
+        messages: vec![
+            Message::User("check page".into()),
+            Message::ToolCall {
+                id: "c1".into(),
+                name: "browser_screenshot".into(),
+                arguments: json!({}),
+                signature: None,
+            },
+            Message::ToolResult {
+                id: "c1".into(),
+                name: "browser_screenshot".into(),
+                content: "text only".into(),
+                is_error: false,
+                images: Vec::new(),
+            },
+        ],
+        ..Default::default()
+    });
+    let empty_msgs = empty_body["messages"].as_array().unwrap();
+    assert_eq!(empty_msgs.len(), 3);
+    assert_eq!(
+        empty_msgs[2],
+        json!({
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": "text only"
+        })
+    );
+
+    let img_body = provider().body(&Request {
+        messages: vec![
+            Message::User("check page".into()),
+            Message::ToolCall {
+                id: "c1".into(),
+                name: "browser_screenshot".into(),
+                arguments: json!({}),
+                signature: None,
+            },
+            Message::ToolCall {
+                id: "c2".into(),
+                name: "read".into(),
+                arguments: json!({"path": "a.rs"}),
+                signature: None,
+            },
+            Message::ToolResult {
+                id: "c1".into(),
+                name: "browser_screenshot".into(),
+                content: "captured viewport".into(),
+                is_error: false,
+                images: vec![ImagePart::new("image/png", "QUJD")],
+            },
+            Message::ToolResult {
+                id: "c2".into(),
+                name: "read".into(),
+                content: "fn main() {}".into(),
+                is_error: false,
+                images: Vec::new(),
+            },
+        ],
+        ..Default::default()
+    });
+    let msgs = img_body["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 5, "{msgs:?}");
+    assert_eq!(
+        msgs[2],
+        json!({
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": "captured viewport"
+        })
+    );
+    assert_eq!(
+        msgs[3],
+        json!({
+            "role": "tool",
+            "tool_call_id": "c2",
+            "content": "fn main() {}"
+        })
+    );
+    assert_eq!(
+        msgs[4],
+        json!({
+            "role": "user",
+            "content": [{
+                "type": "image_url",
+                "image_url": {
+                    "url": "data:image/png;base64,QUJD"
+                }
+            }]
+        })
+    );
 }

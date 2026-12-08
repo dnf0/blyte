@@ -293,12 +293,55 @@ impl OpenAi {
                         "tool_calls": tool_calls,
                     }));
                 }
-                Message::ToolResult { id, content, .. } => {
+                Message::ToolResult {
+                    id,
+                    content,
+                    images,
+                    ..
+                } => {
+                    let mut pending_images: Vec<Value> = Vec::new();
                     messages.push(json!({
                         "role": "tool",
                         "tool_call_id": id,
                         "content": content,
                     }));
+                    for img in images {
+                        pending_images.push(json!({
+                            "type": "image_url",
+                            "image_url": {
+                                "url": format!("data:{};base64,{}", img.mime_type, img.data),
+                            },
+                        }));
+                    }
+                    while let Some(Message::ToolResult { .. }) = iter.peek() {
+                        if let Some(Message::ToolResult {
+                            id,
+                            content,
+                            images,
+                            ..
+                        }) = iter.next()
+                        {
+                            messages.push(json!({
+                                "role": "tool",
+                                "tool_call_id": id,
+                                "content": content,
+                            }));
+                            for img in images {
+                                pending_images.push(json!({
+                                    "type": "image_url",
+                                    "image_url": {
+                                        "url": format!("data:{};base64,{}", img.mime_type, img.data),
+                                    },
+                                }));
+                            }
+                        }
+                    }
+                    if !pending_images.is_empty() {
+                        messages.push(json!({
+                            "role": "user",
+                            "content": pending_images,
+                        }));
+                    }
                 }
             }
         }

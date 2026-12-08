@@ -1389,6 +1389,7 @@ fn vertex_explicit_cache_never_splits_tool_call_and_response_pair() {
             name: "read".into(),
             content: "fn a() {}".into(),
             is_error: false,
+            images: Vec::new(),
         },
         Message::ToolCall {
             id: "c2".into(),
@@ -1401,6 +1402,7 @@ fn vertex_explicit_cache_never_splits_tool_call_and_response_pair() {
             name: "read".into(),
             content: "fn b() {}".into(),
             is_error: false,
+            images: Vec::new(),
         },
         Message::ToolCall {
             id: "c3".into(),
@@ -1413,6 +1415,7 @@ fn vertex_explicit_cache_never_splits_tool_call_and_response_pair() {
             name: "read".into(),
             content: "fn c() {}".into(),
             is_error: false,
+            images: Vec::new(),
         },
     ];
 

@@ -138,7 +138,9 @@ fn message_chars(m: &Message) -> usize {
             })
             .sum(),
         Message::ToolCall { arguments, .. } => arguments.to_string().len(),
-        Message::ToolResult { content, .. } => content.len(),
+        Message::ToolResult {
+            content, images, ..
+        } => content.len() + images.len() * crate::context::IMAGE_TOKEN_ESTIMATE * 4,
     }
 }
 
@@ -2017,6 +2019,7 @@ impl<'a> Runner<'a> {
                                 name: call.name.clone(),
                                 content: "interrupted by user".to_string(),
                                 is_error: true,
+                                images: Vec::new(),
                             });
                         }
                         continue;
@@ -2107,10 +2110,9 @@ impl<'a> Runner<'a> {
                                 .into_iter()
                                 .map(|h| match h.join() {
                                     Ok(outcome) => outcome,
-                                    Err(_) => tools::ToolOutcome {
-                                        content: "error: tool worker thread panicked".to_string(),
-                                        is_error: true,
-                                    },
+                                    Err(_) => tools::ToolOutcome::err(
+                                        "error: tool worker thread panicked",
+                                    ),
                                 })
                                 .collect()
                         });
@@ -2174,6 +2176,7 @@ impl<'a> Runner<'a> {
                                 name: call.name.clone(),
                                 content: outcome.content,
                                 is_error: outcome.is_error,
+                                images: outcome.images,
                             });
                             if repeats >= READ_LOOP_LIMIT && read_loop_turn.is_none() {
                                 report.read_loop = true;
@@ -2205,6 +2208,7 @@ impl<'a> Runner<'a> {
                                 name: call.name.clone(),
                                 content: "interrupted by user".to_string(),
                                 is_error: true,
+                                images: Vec::new(),
                             });
                             continue;
                         }
@@ -2244,15 +2248,13 @@ impl<'a> Runner<'a> {
                             input: input.clone(),
                         });
                         let mut outcome = if read_closed {
-                            tools::ToolOutcome {
-                                content: "[blyte] reading is closed; write report.md now from what you have found.".to_string(),
-                                is_error: true,
-                            }
+                            tools::ToolOutcome::err(
+                                "[blyte] reading is closed; write report.md now from what you have found.",
+                            )
                         } else if wrap_up_closed {
-                            tools::ToolOutcome {
-                                content: "[blyte] almost out of budget: write report.md now (write or edit). Other tools are closed until report.md has changed.".to_string(),
-                                is_error: true,
-                            }
+                            tools::ToolOutcome::err(
+                                "[blyte] almost out of budget: write report.md now (write or edit). Other tools are closed until report.md has changed.",
+                            )
                         } else {
                             let tool_timeout = deadline
                                 .map(|d| d.saturating_duration_since(now()))
@@ -2331,6 +2333,7 @@ impl<'a> Runner<'a> {
                             name: call.name.clone(),
                             content: outcome.content,
                             is_error: outcome.is_error,
+                            images: outcome.images,
                         });
                         if repeats >= READ_LOOP_LIMIT && read_loop_turn.is_none() {
                             report.read_loop = true;
@@ -2681,12 +2684,18 @@ fn hash_message(msg: &Message) -> u64 {
             name,
             content,
             is_error,
+            images,
         } => {
             4u8.hash(&mut h);
             id.hash(&mut h);
             name.hash(&mut h);
             content.hash(&mut h);
             is_error.hash(&mut h);
+            images.len().hash(&mut h);
+            for img in images {
+                img.mime_type.hash(&mut h);
+                img.data.hash(&mut h);
+            }
         }
     }
     h.finish()
@@ -2781,12 +2790,18 @@ fn hash_message_for_redaction(m: &Message) -> u64 {
             name,
             content,
             is_error,
+            images,
         } => {
             4u8.hash(&mut h);
             id.hash(&mut h);
             name.hash(&mut h);
             content.hash(&mut h);
             is_error.hash(&mut h);
+            images.len().hash(&mut h);
+            for img in images {
+                img.mime_type.hash(&mut h);
+                img.data.len().hash(&mut h);
+            }
         }
     }
     h.finish()
@@ -2812,6 +2827,7 @@ fn push_aborted_tool_results(
                 name: call.name.clone(),
                 content: reason.to_string(),
                 is_error: true,
+                images: Vec::new(),
             },
         );
     }

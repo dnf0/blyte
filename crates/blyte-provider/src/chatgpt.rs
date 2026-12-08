@@ -268,11 +268,34 @@ impl ChatGpt {
                         },
                     }));
                 }
-                Message::ToolResult { id, content, .. } => {
+                Message::ToolResult {
+                    id,
+                    content,
+                    images,
+                    ..
+                } => {
+                    let output = if images.is_empty() {
+                        json!(content)
+                    } else {
+                        let mut parts = Vec::with_capacity(images.len() + 1);
+                        if !content.is_empty() {
+                            parts.push(json!({
+                                "type": "input_text",
+                                "text": content,
+                            }));
+                        }
+                        for img in images {
+                            parts.push(json!({
+                                "type": "input_image",
+                                "image_url": format!("data:{};base64,{}", img.mime_type, img.data),
+                            }));
+                        }
+                        Value::Array(parts)
+                    };
                     input.push(json!({
                         "type": "function_call_output",
                         "call_id": id,
-                        "output": content,
+                        "output": output,
                     }));
                 }
             }

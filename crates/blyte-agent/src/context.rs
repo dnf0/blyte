@@ -145,7 +145,9 @@ pub fn approx_tokens(m: &Message) -> usize {
             text_chars / 4 + images * IMAGE_TOKEN_ESTIMATE
         }
         Message::ToolCall { arguments, .. } => json_byte_len(arguments) / 4,
-        Message::ToolResult { content, .. } => content.len() / 4,
+        Message::ToolResult {
+            content, images, ..
+        } => content.len() / 4 + images.len() * IMAGE_TOKEN_ESTIMATE,
     }
 }
 
@@ -209,9 +211,19 @@ pub fn digest(folded: &[Message], first: usize, last: usize) -> Message {
                     let target = crate::run::extract_action_target(name, arguments);
                     let summary = match folded.get(calls_end + k) {
                         Some(Message::ToolResult {
-                            content, is_error, ..
+                            content,
+                            is_error,
+                            images,
+                            ..
                         }) if calls_end + k < results_end => {
-                            crate::run::extract_action_summary(name, content, *is_error)
+                            let base = crate::run::extract_action_summary(name, content, *is_error);
+                            if images.is_empty() {
+                                base
+                            } else if base.is_empty() {
+                                format!("[{} image(s)]", images.len())
+                            } else {
+                                format!("{base} [{} image(s)]", images.len())
+                            }
                         }
                         _ => "no result".to_string(),
                     };
@@ -381,12 +393,18 @@ fn hash_message(m: &Message) -> u64 {
             name,
             content,
             is_error,
+            images,
         } => {
             h.write_u64(5);
             h.write_bytes(id.as_bytes());
             h.write_bytes(name.as_bytes());
             h.write_bytes(content.as_bytes());
             h.write_u64(*is_error as u64);
+            h.write_u64(images.len() as u64);
+            for img in images {
+                h.write_bytes(img.mime_type.as_bytes());
+                h.write_u64(img.data.len() as u64);
+            }
         }
     }
     h.finish()
@@ -710,6 +728,47 @@ mod tests {
         assert_eq!(hash_message(&img_a), hash_message(&img_b));
         assert_ne!(hash_message(&img_a), hash_message(&img_diff_len));
         assert_ne!(hash_message(&img_a), hash_message(&img_diff_mime));
+
+        let tr_a = Message::ToolResult {
+            id: "c1".into(),
+            name: "screenshot".into(),
+            content: "ok".into(),
+            is_error: false,
+            images: vec![blyte_provider::ImagePart::new(
+                "image/png",
+                "A".repeat(4096),
+            )],
+        };
+        let tr_b = Message::ToolResult {
+            id: "c1".into(),
+            name: "screenshot".into(),
+            content: "ok".into(),
+            is_error: false,
+            images: vec![blyte_provider::ImagePart::new(
+                "image/png",
+                "B".repeat(4096),
+            )],
+        };
+        let tr_no_img = Message::ToolResult {
+            id: "c1".into(),
+            name: "screenshot".into(),
+            content: "ok".into(),
+            is_error: false,
+            images: Vec::new(),
+        };
+        let tr_diff_mime = Message::ToolResult {
+            id: "c1".into(),
+            name: "screenshot".into(),
+            content: "ok".into(),
+            is_error: false,
+            images: vec![blyte_provider::ImagePart::new(
+                "image/jpeg",
+                "A".repeat(4096),
+            )],
+        };
+        assert_eq!(hash_message(&tr_a), hash_message(&tr_b));
+        assert_ne!(hash_message(&tr_a), hash_message(&tr_no_img));
+        assert_ne!(hash_message(&tr_a), hash_message(&tr_diff_mime));
     }
 
     #[test]

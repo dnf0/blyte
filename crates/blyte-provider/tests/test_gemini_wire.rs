@@ -74,6 +74,7 @@ fn a_tool_call_round_trip_has_the_shape_gemini_expects() {
                 name: "read_file".into(),
                 content: "fn main(){}".into(),
                 is_error: false,
+                images: Vec::new(),
             },
         ],
         tools: vec![tool()],
@@ -394,12 +395,14 @@ fn a_parallel_batch_is_one_model_turn_and_one_reply() {
             name: "read".into(),
             content: "A".into(),
             is_error: false,
+            images: Vec::new(),
         },
         Message::ToolResult {
             id: "b".into(),
             name: "read".into(),
             content: "B".into(),
             is_error: false,
+            images: Vec::new(),
         },
     ];
     let b = gemini().body(&Request {
@@ -434,6 +437,7 @@ fn interleaved_calls_still_encode_one_per_turn() {
             name: "read".into(),
             content: "A".into(),
             is_error: false,
+            images: Vec::new(),
         },
         Message::ToolCall {
             id: "b".into(),
@@ -446,6 +450,7 @@ fn interleaved_calls_still_encode_one_per_turn() {
             name: "read".into(),
             content: "B".into(),
             is_error: false,
+            images: Vec::new(),
         },
     ];
     let b = gemini().body(&Request {
@@ -481,6 +486,7 @@ fn reply_with_text_and_tool_call_is_one_model_turn() {
             name: "read_file".into(),
             content: "fn main(){}".into(),
             is_error: false,
+            images: Vec::new(),
         },
     ];
     let b = gemini().body(&Request {
@@ -533,12 +539,14 @@ fn reply_with_text_and_multiple_tool_calls_joins_into_single_model_turn() {
             name: "c1".into(),
             content: "res1".into(),
             is_error: false,
+            images: Vec::new(),
         },
         Message::ToolResult {
             id: "2".into(),
             name: "c2".into(),
             content: "res2".into(),
             is_error: false,
+            images: Vec::new(),
         },
     ];
     let b = gemini().body(&Request {
@@ -834,5 +842,82 @@ fn parse_stream_merges_many_text_chunks_and_discards_thought_text_preserving_sig
     assert_eq!(
         resp.tool_calls[0].signature.as_deref(),
         Some("sig-preserved")
+    );
+}
+
+#[test]
+fn tool_result_images_wire_shape() {
+    use blyte_provider::ImagePart;
+
+    let empty_req = Request {
+        messages: vec![
+            Message::User("check page".into()),
+            Message::ToolCall {
+                id: "c1".into(),
+                name: "browser_screenshot".into(),
+                arguments: json!({}),
+                signature: None,
+            },
+            Message::ToolResult {
+                id: "c1".into(),
+                name: "browser_screenshot".into(),
+                content: "no screenshot".into(),
+                is_error: false,
+                images: Vec::new(),
+            },
+        ],
+        ..Default::default()
+    };
+    let empty_body = gemini().body(&empty_req);
+    assert_eq!(
+        empty_body["contents"][2],
+        json!({
+            "role": "user",
+            "parts": [{
+                "functionResponse": {
+                    "name": "browser_screenshot",
+                    "response": {"output": "no screenshot", "error": false}
+                }
+            }]
+        })
+    );
+
+    let img_req = Request {
+        messages: vec![
+            Message::User("check page".into()),
+            Message::ToolCall {
+                id: "c1".into(),
+                name: "browser_screenshot".into(),
+                arguments: json!({}),
+                signature: None,
+            },
+            Message::ToolResult {
+                id: "c1".into(),
+                name: "browser_screenshot".into(),
+                content: "captured viewport".into(),
+                is_error: false,
+                images: vec![ImagePart::new("image/png", "QUJD")],
+            },
+        ],
+        ..Default::default()
+    };
+    let img_body = gemini().body(&img_req);
+    assert_eq!(
+        img_body["contents"][2],
+        json!({
+            "role": "user",
+            "parts": [{
+                "functionResponse": {
+                    "name": "browser_screenshot",
+                    "response": {"output": "captured viewport", "error": false},
+                    "parts": [{
+                        "inlineData": {
+                            "mimeType": "image/png",
+                            "data": "QUJD"
+                        }
+                    }]
+                }
+            }]
+        })
     );
 }

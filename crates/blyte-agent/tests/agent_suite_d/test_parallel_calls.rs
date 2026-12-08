@@ -55,6 +55,7 @@ fn result(n: usize, body: &str) -> Message {
         name: "bash".into(),
         content: body.into(),
         is_error: false,
+        images: Vec::new(),
     }
 }
 
@@ -233,6 +234,7 @@ fn folded_digests_pair_by_position_not_by_repeating_gemini_ids() {
         name: "read".into(),
         content: "line\n".repeat(n),
         is_error: false,
+        images: Vec::new(),
     };
     let mut h = vec![Message::User("Begin.".into())];
     for t in 0..60 {

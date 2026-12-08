@@ -160,6 +160,7 @@ fn trailing_unmatched_tool_call_is_removed_on_load_and_from_file_while_completed
             name: "read".to_string(),
             content: "contents".to_string(),
             is_error: false,
+            images: Vec::new(),
         },
     ];
     let mut with_dangling = kept.clone();
