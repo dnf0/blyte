@@ -58,6 +58,7 @@ fn page_calls_every_route() {
         "/api/session/events",
         "/api/session/stream",
         "/api/session/messages",
+        "/api/session/queue/",
         "/api/shell",
         "/api/session/approvals/",
         "/api/models",
@@ -93,6 +94,7 @@ fn page_handles_every_entry_kind() {
         "approval_requested",
         "approval_answered",
         "shell_command",
+        "queued_cancelled",
     ] {
         let double_quoted = format!("\"{kind}\"");
         let single_quoted = format!("'{kind}'");
@@ -22136,6 +22138,646 @@ assert.ok(mdHtml.includes("md-table-wrap"), "Markdown table must render inside .
   console.error(err);
   process.exit(1);
 });
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn queued_cards_render_cancel_button_and_post_cancel_endpoint() {
+    let html = load_surface_html();
+    for css_needle in [
+        ".queued-cancel-btn",
+        ".msg-cancelled-badge",
+        ".shell-exit-cancelled",
+        ".entry-queued-cancelled",
+        ".queued-cancel-error",
+    ] {
+        assert!(
+            html.contains(css_needle),
+            "surface CSS must style {css_needle}"
+        );
+    }
+
+    let harness = r##"
+const assert = require("node:assert");
+
+const ts = 1700000100;
+
+const queuedUserHtml = renderEntry({
+  seq: 21,
+  ts,
+  kind: "user_message",
+  text: "follow up while busy",
+  reports: [],
+  queued: true,
+});
+assert.ok(
+  queuedUserHtml.includes(
+    '<span class="msg-queued-badge">queued</span><button type="button" class="queued-cancel-btn" data-cancel-seq="21" title="Cancel queued item">Cancel</button>'
+  ),
+  "queued user_message must render Cancel button right next to queued badge: " + queuedUserHtml
+);
+
+const notQueuedUserHtml = renderEntry({
+  seq: 22,
+  ts,
+  kind: "user_message",
+  text: "immediate message",
+  reports: [],
+  queued: false,
+});
+assert.ok(!notQueuedUserHtml.includes("queued-cancel-btn"), notQueuedUserHtml);
+
+const clearedUserHtml = renderEntry(
+  {
+    seq: 21,
+    ts,
+    kind: "user_message",
+    text: "now running",
+    reports: [],
+    queued: true,
+  },
+  { stillQueued: false }
+);
+assert.ok(!clearedUserHtml.includes("msg-queued-badge"), clearedUserHtml);
+assert.ok(!clearedUserHtml.includes("queued-cancel-btn"), clearedUserHtml);
+
+const queuedShellEntryHtml = renderEntry({
+  seq: 31,
+  ts,
+  kind: "shell_command",
+  command: "cargo test",
+  queued: true,
+  quiet: false,
+});
+assert.ok(
+  queuedShellEntryHtml.includes(
+    '<span class="shell-exit-pill shell-exit-queued">queued</span><button type="button" class="queued-cancel-btn" data-cancel-seq="31" title="Cancel queued item">Cancel</button>'
+  ),
+  "queued shell_command entry must render Cancel button next to queued pill: " + queuedShellEntryHtml
+);
+
+const queuedQuietShellEntryHtml = renderEntry({
+  seq: 32,
+  ts,
+  kind: "shell_command",
+  command: "git status",
+  queued: true,
+  quiet: true,
+});
+assert.ok(queuedQuietShellEntryHtml.includes("shell-exit-quiet"), queuedQuietShellEntryHtml);
+assert.ok(queuedQuietShellEntryHtml.includes('data-cancel-seq="32"'), queuedQuietShellEntryHtml);
+
+const finishedShellHtml = renderEntry({
+  seq: 33,
+  ts,
+  kind: "shell_command",
+  command: "git status",
+  exit_code: 0,
+  output: "clean\n",
+  duration_ms: 12,
+  truncated: false,
+  timed_out: false,
+});
+assert.ok(!finishedShellHtml.includes("queued-cancel-btn"), finishedShellHtml);
+
+function makeDomNode(tag, className, attrsMap) {
+  const attrs = new Map(Object.entries(attrsMap || {}));
+  const classes = new Set((className || "").split(/\s+/).filter(Boolean));
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    textContent: "",
+    innerHTML: "",
+    hidden: false,
+    disabled: false,
+    scrollHeight: 0,
+    style: {},
+    parentNode: null,
+    children: [],
+    dataset: {},
+    get className() {
+      return Array.from(classes).join(" ");
+    },
+    set className(v) {
+      classes.clear();
+      for (const c of String(v || "").split(/\s+/).filter(Boolean)) classes.add(c);
+    },
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      contains(c) { return classes.has(c); },
+      toggle(c, force) {
+        const on = force === undefined ? !classes.has(c) : Boolean(force);
+        if (on) classes.add(c); else classes.delete(c);
+        return on;
+      },
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    removeAttribute(k) { attrs.delete(k); },
+    appendChild(child) {
+      child.parentNode = node;
+      node.children.push(child);
+      return child;
+    },
+    remove() {
+      if (node.parentNode) {
+        const idx = node.parentNode.children.indexOf(node);
+        if (idx !== -1) node.parentNode.children.splice(idx, 1);
+        node.parentNode = null;
+      }
+    },
+    matches(sel) {
+      for (const part of sel.split(",").map(s => s.trim())) {
+        if (part.startsWith(".")) {
+          if (classes.has(part.slice(1))) return true;
+        } else if (part.startsWith("[") && part.endsWith("]")) {
+          const inner = part.slice(1, -1);
+          const eq = inner.indexOf("=");
+          if (eq === -1) {
+            if (attrs.has(inner)) return true;
+          } else {
+            const k = inner.slice(0, eq);
+            const v = inner.slice(eq + 1).replace(/^"|"$/g, "");
+            if (attrs.get(k) === v) return true;
+          }
+        }
+      }
+      return false;
+    },
+    closest(sel) {
+      let cur = node;
+      while (cur) {
+        if (cur.matches(sel)) return cur;
+        cur = cur.parentNode;
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      const out = [];
+      function walk(n) {
+        for (const ch of n.children) {
+          if (ch.matches(sel)) out.push(ch);
+          walk(ch);
+        }
+      }
+      walk(node);
+      return out;
+    },
+    querySelector(sel) {
+      return node.querySelectorAll(sel)[0] || null;
+    },
+  };
+  return node;
+}
+
+function buildQueuedMessageCard(seq) {
+  const card = makeDomNode("div", "entry msg-line user", { "data-seq": String(seq) });
+  const meta = makeDomNode("div", "msg-meta");
+  const badge = makeDomNode("span", "msg-queued-badge");
+  badge.textContent = "queued";
+  const btn = makeDomNode("button", "queued-cancel-btn", {
+    "data-cancel-seq": String(seq),
+    title: "Cancel queued item",
+  });
+  btn.dataset.cancelSeq = String(seq);
+  btn.textContent = "Cancel";
+  meta.appendChild(badge);
+  meta.appendChild(btn);
+  card.appendChild(meta);
+  return { card, meta, badge, btn };
+}
+
+function buildQueuedShellCard(seq, command) {
+  const card = makeDomNode("div", "entry entry-shell shell-queued", {
+    "data-seq": String(seq),
+    "data-shell-queued": "1",
+    "data-shell-command": command,
+  });
+  const header = makeDomNode("div", "shell-header");
+  const meta = makeDomNode("span", "shell-meta");
+  const badge = makeDomNode("span", "shell-exit-pill shell-exit-queued");
+  badge.textContent = "queued";
+  const btn = makeDomNode("button", "queued-cancel-btn", {
+    "data-cancel-seq": String(seq),
+    title: "Cancel queued item",
+  });
+  btn.dataset.cancelSeq = String(seq);
+  btn.textContent = "Cancel";
+  meta.appendChild(badge);
+  meta.appendChild(btn);
+  header.appendChild(meta);
+  card.appendChild(header);
+  return { card, meta, badge, btn };
+}
+
+(async () => {
+  const threadEl = makeDomNode("div", "thread", { id: "conversation-thread" });
+  const inputEl = makeDomNode("textarea", "", { id: "conversation-input" });
+  inputEl.value = "";
+  const sendBtn = makeDomNode("button", "", { id: "conversation-send" });
+  const errEl = makeDomNode("div", "", { id: "composer-error" });
+
+  const byId = {
+    "conversation-thread": threadEl,
+    "conversation-input": inputEl,
+    "conversation-send": sendBtn,
+    "composer-error": errEl,
+  };
+  global.window = {
+    innerHeight: 800,
+    addEventListener() {},
+    location: { hash: "", pathname: "/", search: "" },
+  };
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return byId[id] || null; },
+    createElement(tag) {
+      const el = makeDomNode(tag);
+      Object.defineProperty(el, "firstElementChild", {
+        get() {
+          const child = makeDomNode("div");
+          child.innerHTML = el.innerHTML;
+          return child;
+        },
+      });
+      return el;
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+
+  surfaceToken = "tok-cancel-test";
+  pollingStopped = false;
+  sessionBusy = true;
+  sessionState = {
+    session_id: "sess-1",
+    repo: "demo",
+    model: "m1",
+    started_at: ts,
+    effort: null,
+    effort_supported: false,
+    busy: true,
+    queued: 2,
+    last_seq: 40,
+  };
+
+  const fetchCalls = [];
+  let resolveMsgCancel = null;
+  global.fetch = (url, opts) => {
+    const s = String(url);
+    fetchCalls.push({ url: s, opts });
+    if (s === "/api/session/queue/41/cancel") {
+      return new Promise(resolve => {
+        resolveMsgCancel = resolve;
+      });
+    }
+    if (s === "/api/session/queue/1000000001/cancel") {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        async json() { return { cancelled: true, seq: 1000000001, queued: 0 }; },
+      });
+    }
+    if (s === "/api/session/queue/42/cancel") {
+      return Promise.resolve({
+        ok: false,
+        status: 409,
+        async text() { return JSON.stringify({ error: "queued item already started or not found", cancelled: false }); },
+      });
+    }
+    if (s === "/api/session/queue/43/cancel") {
+      return Promise.resolve({
+        ok: false,
+        status: 500,
+        async text() { return JSON.stringify({ error: "session locked" }); },
+      });
+    }
+    if (s === "/api/session/queue/44/cancel") {
+      return Promise.reject(new Error("network down"));
+    }
+    if (s === "/api/shell") {
+      return Promise.resolve({
+        ok: true,
+        status: 202,
+        async json() { return { seq: 1000000005, queued: true, command: "ls -la", quiet: false }; },
+      });
+    }
+    if (s === "/api/session") {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            session_id: "sess-1",
+            repo: "demo",
+            model: "m1",
+            started_at: ts,
+            effort: null,
+            effort_supported: false,
+            busy: true,
+            queued: 0,
+            last_seq: 45,
+          };
+        },
+      });
+    }
+    throw new Error("unexpected fetch: " + s);
+  };
+
+  inputEl.value = "! ls -la";
+  await submitMessage();
+  assert.strictEqual(threadEl.children.length, 1, "202 /api/shell must insert queued shell card");
+  assert.ok(
+    threadEl.children[0].innerHTML.includes('class="queued-cancel-btn" data-cancel-seq="1000000005" title="Cancel queued item">Cancel</button>'),
+    "202 /api/shell with numeric seq must render Cancel button: " + threadEl.children[0].innerHTML
+  );
+  threadEl.children.length = 0;
+  queuedShellCards.length = 0;
+
+  const msg41 = buildQueuedMessageCard(41);
+  threadEl.appendChild(msg41.card);
+  queuedUserSeqs.push(41);
+  queuedReplies.push(createReply("queued msg", ts, 41));
+
+  const handled41 = handleShellCardClick({
+    target: msg41.btn,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  assert.strictEqual(handled41, true);
+  assert.strictEqual(msg41.btn.disabled, true, "Cancel button must disable while cancelling");
+  assert.strictEqual(msg41.btn.textContent, "Cancelling\u2026");
+
+  const cancelReq41 = fetchCalls.find(c => c.url === "/api/session/queue/41/cancel");
+  assert.ok(cancelReq41, "must POST /api/session/queue/41/cancel");
+  assert.strictEqual(cancelReq41.opts.method, "POST");
+  assert.strictEqual(cancelReq41.opts.headers["X-Blyte-Token"], "tok-cancel-test");
+
+  resolveMsgCancel({
+    ok: true,
+    status: 200,
+    async json() { return { cancelled: true, seq: 41, queued: 1 }; },
+  });
+  await new Promise(r => setTimeout(r, 15));
+
+  assert.strictEqual(msg41.card.classList.contains("entry-queued-cancelled"), true, "200 OK must dim card");
+  assert.strictEqual(msg41.card.getAttribute("data-queued-cancelled"), "1");
+  assert.strictEqual(msg41.card.querySelector(".queued-cancel-btn"), null, "Cancel button must be removed on 200 OK");
+  assert.strictEqual(msg41.card.querySelector(".msg-queued-badge"), null, "queued badge must be replaced on 200 OK");
+  const cancelledBadge41 = msg41.card.querySelector(".msg-cancelled-badge");
+  assert.ok(cancelledBadge41 && cancelledBadge41.textContent === "cancelled", "muted cancelled badge must appear");
+  assert.strictEqual(queuedUserSeqs.includes(41), false, "cancelled seq must be removed from queuedUserSeqs");
+  assert.strictEqual(queuedReplies.some(r => r.userSeq === 41), false, "cancelled reply must be removed from queuedReplies");
+  assert.ok(fetchCalls.some(c => c.url === "/api/session"), "200 OK must trigger state refresh");
+
+  const shell1 = buildQueuedShellCard(1000000001, "cargo test");
+  threadEl.appendChild(shell1.card);
+  queuedShellCards.push({ command: "cargo test", seq: 1000000001, el: shell1.card });
+
+  handleShellCardClick({
+    target: shell1.btn,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  await new Promise(r => setTimeout(r, 15));
+
+  const shellCancelReq = fetchCalls.find(c => c.url === "/api/session/queue/1000000001/cancel");
+  assert.ok(shellCancelReq, "shell Cancel must POST /api/session/queue/1000000001/cancel");
+  assert.strictEqual(shellCancelReq.opts.headers["X-Blyte-Token"], "tok-cancel-test");
+  assert.strictEqual(shell1.card.classList.contains("shell-cancelled"), true);
+  assert.strictEqual(shell1.card.classList.contains("entry-queued-cancelled"), true);
+  assert.strictEqual(shell1.card.classList.contains("shell-queued"), false);
+  assert.strictEqual(shell1.card.hasAttribute("data-shell-queued"), false);
+  assert.strictEqual(shell1.card.querySelector(".queued-cancel-btn"), null);
+  const cancelledShellPill = shell1.card.querySelector(".shell-exit-cancelled");
+  assert.ok(cancelledShellPill && cancelledShellPill.textContent === "cancelled");
+  assert.strictEqual(queuedShellCards.length, 0);
+
+  const msg42 = buildQueuedMessageCard(42);
+  threadEl.appendChild(msg42.card);
+  await cancelQueuedItem(42, msg42.btn);
+  assert.strictEqual(msg42.card.querySelector(".msg-queued-badge"), null, "409 must remove queued badge");
+  assert.strictEqual(msg42.card.querySelector(".queued-cancel-btn"), null, "409 must remove Cancel button");
+  assert.strictEqual(msg42.card.querySelector(".msg-cancelled-badge"), null, "409 must not mark cancelled");
+  assert.strictEqual(msg42.card.querySelector(".queued-cancel-error"), null, "409 must not show noisy error");
+
+  const msg43 = buildQueuedMessageCard(43);
+  threadEl.appendChild(msg43.card);
+  await cancelQueuedItem(43, msg43.btn);
+  assert.strictEqual(msg43.btn.disabled, false, "500 error must re-enable Cancel button");
+  assert.strictEqual(msg43.btn.textContent, "Cancel");
+  const err43 = msg43.card.querySelector(".queued-cancel-error");
+  assert.ok(err43 && !err43.hidden && err43.textContent.includes("session locked"), "500 error must show inline error");
+
+  const msg44 = buildQueuedMessageCard(44);
+  threadEl.appendChild(msg44.card);
+  await cancelQueuedItem(44, msg44.btn);
+  assert.strictEqual(msg44.btn.disabled, false, "network error must re-enable Cancel button");
+  assert.strictEqual(msg44.btn.textContent, "Cancel");
+  const err44 = msg44.card.querySelector(".queued-cancel-error");
+  assert.ok(err44 && !err44.hidden && err44.textContent.includes("network down"), "network error must show inline error");
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn queued_cancelled_replay_and_live_updates_transition_cards_without_extra_bubble() {
+    let harness = r##"
+const assert = require("node:assert");
+
+function makeRenderedCard(html) {
+  const seqMatch = html.match(/data-seq="([^"]*)"/);
+  const classMatch = html.match(/^<div class="([^"]*)"/);
+  const classes = new Set((classMatch ? classMatch[1] : "").split(/\s+/).filter(Boolean));
+  const attrs = new Map();
+  if (seqMatch) attrs.set("data-seq", seqMatch[1]);
+  if (html.includes('data-queued-cancelled="1"')) attrs.set("data-queued-cancelled", "1");
+  if (html.includes('data-shell-queued="1"')) attrs.set("data-shell-queued", "1");
+  if (html.includes('data-shell-command="')) attrs.set("data-shell-command", "1");
+
+  const subElements = [];
+  function makeSub(className, text) {
+    const subClasses = new Set(className.split(/\s+/).filter(Boolean));
+    const sub = {
+      textContent: text,
+      removed: false,
+      get className() { return Array.from(subClasses).join(" "); },
+      set className(v) {
+        subClasses.clear();
+        for (const c of String(v || "").split(/\s+/).filter(Boolean)) subClasses.add(c);
+      },
+      classList: {
+        add(c) { subClasses.add(c); },
+        remove(c) { subClasses.delete(c); },
+        contains(c) { return subClasses.has(c); },
+      },
+      remove() { sub.removed = true; },
+    };
+    subElements.push(sub);
+    return sub;
+  }
+
+  if (html.includes('class="msg-queued-badge"')) makeSub("msg-queued-badge", "queued");
+  if (html.includes('class="msg-cancelled-badge"')) makeSub("msg-cancelled-badge", "cancelled");
+  if (html.includes('shell-exit-queued')) makeSub("shell-exit-pill shell-exit-queued", "queued");
+  if (html.includes('shell-exit-cancelled')) makeSub("shell-exit-pill shell-exit-cancelled", "cancelled");
+  if (html.includes('class="queued-cancel-btn"')) makeSub("queued-cancel-btn", "Cancel");
+
+  return {
+    html,
+    seq: seqMatch ? seqMatch[1] : null,
+    get className() { return Array.from(classes).join(" "); },
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      contains(c) { return classes.has(c); },
+    },
+    hasAttribute(k) { return attrs.has(k); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    removeAttribute(k) { attrs.delete(k); },
+    querySelectorAll(sel) {
+      const wanted = sel.split(",").map(s => s.trim().replace(/^\./, ""));
+      return subElements.filter(s => !s.removed && wanted.some(w => s.classList.contains(w)));
+    },
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    },
+  };
+}
+
+function makeContainer() {
+  return {
+    children: [],
+    scrollHeight: 0,
+    scrollTop: 0,
+    clientHeight: 100,
+    appendChild(node) { this.children.push(node); },
+    insertBefore(node, ref) {
+      const idx = this.children.indexOf(ref);
+      if (idx === -1) this.children.push(node);
+      else this.children.splice(idx, 0, node);
+    },
+    querySelector(sel) {
+      const m = sel.match(/^\[data-seq="([^"]+)"\]$/);
+      if (m) return this.children.find(c => c.seq === m[1]) || null;
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+}
+
+const threadEl = makeContainer();
+const activityEl = makeContainer();
+
+global.document = {
+  title: "",
+  visibilityState: "visible",
+  getElementById(id) {
+    if (id === "conversation-thread") return threadEl;
+    if (id === "activity") return activityEl;
+    return null;
+  },
+  createElement(tag) {
+    if (tag === "template") {
+      return {
+        _inner: "",
+        set innerHTML(v) { this._inner = String(v); },
+        get content() {
+          const trimmed = this._inner.trim();
+          return { firstElementChild: trimmed ? makeRenderedCard(trimmed) : null };
+        },
+      };
+    }
+    return {};
+  },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+};
+
+const ts = 1700000200;
+
+assert.strictEqual(
+  renderEntry({ seq: 99, ts, kind: "queued_cancelled", target_seq: 2 }),
+  "",
+  "renderEntry must return empty string for wire queued_cancelled"
+);
+assert.strictEqual(
+  renderEntry({ seq: 100, ts, body: { kind: "queued_cancelled", seq: 2 } }),
+  "",
+  "renderEntry must return empty string for nested body queued_cancelled"
+);
+
+applyLogEntries(
+  [
+    { seq: 1, ts, kind: "user_message", text: "active prompt", reports: [], queued: false },
+    { seq: 2, ts: ts + 1, kind: "user_message", text: "cancelled queued prompt", reports: [], queued: true },
+    { seq: 3, ts: ts + 2, kind: "queued_cancelled", target_seq: 2 },
+    { seq: 4, ts: ts + 3, kind: "shell_command", command: "cargo test", queued: true, quiet: false },
+    { seq: 5, ts: ts + 4, body: { kind: "queued_cancelled", seq: 4 } },
+    { seq: 6, ts: ts + 5, kind: "user_message", text: "still queued prompt", reports: [], queued: true },
+  ],
+  { isReplay: true }
+);
+
+assert.deepStrictEqual(
+  threadEl.children.map(c => c.seq),
+  ["1", "2", "4", "6"],
+  "queued_cancelled entries must not render as separate bubbles"
+);
+
+const card2 = threadEl.querySelector('[data-seq="2"]');
+assert.ok(card2.html.includes('<span class="msg-cancelled-badge">cancelled</span>'), card2.html);
+assert.ok(card2.html.includes("entry-queued-cancelled"), card2.html);
+assert.ok(!card2.html.includes("msg-queued-badge"), card2.html);
+assert.ok(!card2.html.includes("queued-cancel-btn"), card2.html);
+
+const card4 = threadEl.querySelector('[data-seq="4"]');
+assert.ok(card4.html.includes('<span class="shell-exit-pill shell-exit-cancelled">cancelled</span>'), card4.html);
+assert.ok(card4.html.includes("entry-queued-cancelled"), card4.html);
+assert.ok(!card4.html.includes("shell-exit-queued"), card4.html);
+assert.ok(!card4.html.includes("queued-cancel-btn"), card4.html);
+
+const card6 = threadEl.querySelector('[data-seq="6"]');
+assert.ok(card6.html.includes('<span class="msg-queued-badge">queued</span>'), card6.html);
+assert.ok(card6.html.includes('data-cancel-seq="6"'), card6.html);
+assert.deepStrictEqual(queuedUserSeqs, [6], "cancelled queued messages must not remain in queuedUserSeqs");
+
+applyLogEntries(
+  [{ seq: 7, ts: ts + 6, kind: "user_message", text: "live queued then cancelled", reports: [], queued: true }],
+  { isReplay: false }
+);
+const card7 = threadEl.querySelector('[data-seq="7"]');
+assert.ok(card7.querySelector(".msg-queued-badge"), "live queued message must start with queued badge");
+assert.ok(card7.querySelector(".queued-cancel-btn"), "live queued message must start with Cancel button");
+assert.deepStrictEqual(queuedUserSeqs, [6, 7]);
+
+applyLogEntries(
+  [{ seq: 8, ts: ts + 7, kind: "queued_cancelled", target_seq: 7 }],
+  { isReplay: false }
+);
+assert.strictEqual(threadEl.children.length, 5, "live queued_cancelled must not add a bubble");
+assert.strictEqual(card7.classList.contains("entry-queued-cancelled"), true);
+assert.strictEqual(card7.querySelector(".queued-cancel-btn"), null, "live queued_cancelled must remove Cancel button");
+assert.strictEqual(card7.querySelector(".msg-queued-badge"), null, "live queued_cancelled must remove queued badge");
+const card7Cancelled = card7.querySelector(".msg-cancelled-badge");
+assert.ok(card7Cancelled && card7Cancelled.textContent === "cancelled");
+assert.deepStrictEqual(queuedUserSeqs, [6]);
+
+applyLogEntries(
+  [{ seq: 9, ts: ts + 8, kind: "idle", turns: 1, cost_usd: null, seconds: 1.0 }],
+  { isReplay: false }
+);
+assert.strictEqual(card6.querySelector(".msg-queued-badge"), null, "starting queued item must remove queued badge");
+assert.strictEqual(card6.querySelector(".queued-cancel-btn"), null, "starting queued item must hide Cancel button");
+assert.deepStrictEqual(queuedUserSeqs, []);
 "##;
     run_surface_script(harness);
 }

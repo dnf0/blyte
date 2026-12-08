@@ -15,6 +15,354 @@
     let pendingShellCardEl = null;
     let pendingShellTimer = null;
     const queuedShellCards = [];
+    const cancelledQueuedSeqs = new Set();
+    const cancelQueuedInFlight = new Set();
+
+    function authHeaders(extra) {
+      const headers = Object.assign({}, extra || {});
+      if (surfaceToken) {
+        headers[TOKEN_HEADER] = surfaceToken;
+      }
+      return headers;
+    }
+
+    function isQueuedCancelledEntry(entry) {
+      if (!isPlainObject(entry)) return false;
+      if (entry.kind === "queued_cancelled") return true;
+      if (isPlainObject(entry.body) && entry.body.kind === "queued_cancelled") return true;
+      return false;
+    }
+
+    function extractQueuedCancelledTargetSeq(entry) {
+      if (!isQueuedCancelledEntry(entry)) return null;
+      if (typeof entry.target_seq === "number" && Number.isFinite(entry.target_seq)) {
+        return entry.target_seq;
+      }
+      if (isPlainObject(entry.body)) {
+        if (typeof entry.body.target_seq === "number" && Number.isFinite(entry.body.target_seq)) {
+          return entry.body.target_seq;
+        }
+        if (typeof entry.body.seq === "number" && Number.isFinite(entry.body.seq)) {
+          return entry.body.seq;
+        }
+      }
+      return null;
+    }
+
+    function renderQueuedCancelButtonHtml(seq) {
+      if (typeof seq !== "number" || !Number.isFinite(seq)) return "";
+      return '<button type="button" class="queued-cancel-btn" data-cancel-seq="' + escapeHtml(String(seq)) + '" title="Cancel queued item">Cancel</button>';
+    }
+
+    function removeNodeSafe(node) {
+      if (!node) return;
+      if (typeof node.remove === "function") {
+        node.remove();
+      } else if (node.parentNode && typeof node.parentNode.removeChild === "function") {
+        node.parentNode.removeChild(node);
+      }
+    }
+
+    function findQueuedCardBySeq(threadEl, seq) {
+      if (typeof seq !== "number" || !Number.isFinite(seq)) return null;
+      const seqStr = String(seq);
+      if (threadEl && typeof threadEl.querySelector === "function") {
+        const found = threadEl.querySelector('[data-seq="' + seqStr + '"]');
+        if (found) return found;
+      }
+      const shellRec = queuedShellCards.find(item => item && item.seq === seq);
+      if (shellRec && shellRec.el) return shellRec.el;
+      return null;
+    }
+
+    function clearQueuedControlsOnCard(cardEl) {
+      if (!cardEl) return;
+      if (typeof cardEl.querySelectorAll === "function") {
+        for (const el of cardEl.querySelectorAll(".msg-queued-badge, .shell-exit-queued, .queued-cancel-btn, .queued-cancel-error")) {
+          removeNodeSafe(el);
+        }
+      } else if (typeof cardEl.querySelector === "function") {
+        removeNodeSafe(cardEl.querySelector(".msg-queued-badge"));
+        removeNodeSafe(cardEl.querySelector(".shell-exit-queued"));
+        removeNodeSafe(cardEl.querySelector(".queued-cancel-btn"));
+        removeNodeSafe(cardEl.querySelector(".queued-cancel-error"));
+      }
+      if (cardEl.classList && typeof cardEl.classList.remove === "function") {
+        cardEl.classList.remove("shell-queued");
+      }
+      if (typeof cardEl.removeAttribute === "function") {
+        cardEl.removeAttribute("data-shell-queued");
+      }
+    }
+
+    function setQueuedCancelError(cardEl, btnEl, msg) {
+      let errEl = cardEl && typeof cardEl.querySelector === "function"
+        ? cardEl.querySelector(".queued-cancel-error")
+        : null;
+      if (!msg) {
+        if (errEl) {
+          errEl.textContent = "";
+          errEl.hidden = true;
+        }
+        return;
+      }
+      if (!errEl && typeof document !== "undefined" && typeof document.createElement === "function") {
+        errEl = document.createElement("span");
+        errEl.className = "queued-cancel-error";
+        if (typeof errEl.setAttribute === "function") {
+          errEl.setAttribute("role", "alert");
+        }
+        const host =
+          (btnEl && btnEl.parentNode && typeof btnEl.parentNode.appendChild === "function" ? btnEl.parentNode : null) ||
+          (cardEl && typeof cardEl.querySelector === "function"
+            ? (cardEl.querySelector(".shell-meta") || cardEl.querySelector(".msg-meta") || cardEl.querySelector(".harness-head"))
+            : null) ||
+          cardEl;
+        if (host && typeof host.appendChild === "function") {
+          host.appendChild(errEl);
+        }
+      }
+      if (errEl) {
+        errEl.textContent = msg;
+        errEl.hidden = false;
+      }
+    }
+
+    function markQueuedCardCancelled(threadEl, seq, fallbackCardEl) {
+      const cardEl = fallbackCardEl || findQueuedCardBySeq(threadEl, seq);
+      if (!cardEl) return;
+      const isShell = Boolean(
+        (cardEl.classList && typeof cardEl.classList.contains === "function" && cardEl.classList.contains("entry-shell")) ||
+        (typeof cardEl.className === "string" && cardEl.className.includes("entry-shell")) ||
+        (typeof cardEl.hasAttribute === "function" && cardEl.hasAttribute("data-shell-command"))
+      );
+      if (cardEl.classList) {
+        if (typeof cardEl.classList.add === "function") {
+          cardEl.classList.add("entry-queued-cancelled");
+          if (isShell) cardEl.classList.add("shell-cancelled");
+        }
+        if (typeof cardEl.classList.remove === "function") {
+          cardEl.classList.remove("shell-queued");
+        }
+      }
+      if (typeof cardEl.removeAttribute === "function") {
+        cardEl.removeAttribute("data-shell-queued");
+      }
+      if (typeof cardEl.setAttribute === "function") {
+        cardEl.setAttribute("data-queued-cancelled", "1");
+      }
+      if (typeof cardEl.querySelectorAll === "function") {
+        for (const el of cardEl.querySelectorAll(".queued-cancel-btn, .queued-cancel-error")) {
+          removeNodeSafe(el);
+        }
+      } else if (typeof cardEl.querySelector === "function") {
+        removeNodeSafe(cardEl.querySelector(".queued-cancel-btn"));
+        removeNodeSafe(cardEl.querySelector(".queued-cancel-error"));
+      }
+      const existingCancelled = typeof cardEl.querySelector === "function"
+        ? (cardEl.querySelector(".msg-cancelled-badge") || cardEl.querySelector(".shell-exit-cancelled"))
+        : null;
+      if (existingCancelled) {
+        if (typeof cardEl.querySelector === "function") {
+          removeNodeSafe(cardEl.querySelector(".msg-queued-badge"));
+          removeNodeSafe(cardEl.querySelector(".shell-exit-queued"));
+        }
+        return;
+      }
+      const queuedBadge = typeof cardEl.querySelector === "function"
+        ? (cardEl.querySelector(isShell ? ".shell-exit-queued" : ".msg-queued-badge") ||
+            cardEl.querySelector(".msg-queued-badge") ||
+            cardEl.querySelector(".shell-exit-queued"))
+        : null;
+      if (queuedBadge) {
+        if (isShell) {
+          queuedBadge.className = "shell-exit-pill shell-exit-cancelled";
+          if (queuedBadge.classList) {
+            if (typeof queuedBadge.classList.remove === "function") queuedBadge.classList.remove("shell-exit-queued");
+            if (typeof queuedBadge.classList.add === "function") queuedBadge.classList.add("shell-exit-cancelled");
+          }
+        } else {
+          queuedBadge.className = "msg-cancelled-badge";
+          if (queuedBadge.classList) {
+            if (typeof queuedBadge.classList.remove === "function") queuedBadge.classList.remove("msg-queued-badge");
+            if (typeof queuedBadge.classList.add === "function") queuedBadge.classList.add("msg-cancelled-badge");
+          }
+        }
+        queuedBadge.textContent = "cancelled";
+        return;
+      }
+      if (typeof document !== "undefined" && typeof document.createElement === "function") {
+        const badge = document.createElement("span");
+        badge.className = isShell ? "shell-exit-pill shell-exit-cancelled" : "msg-cancelled-badge";
+        badge.textContent = "cancelled";
+        const host = typeof cardEl.querySelector === "function"
+          ? (cardEl.querySelector(isShell ? ".shell-meta" : ".msg-meta") || cardEl.querySelector(".harness-head") || cardEl)
+          : cardEl;
+        if (host && typeof host.appendChild === "function") {
+          host.appendChild(badge);
+        }
+      }
+    }
+
+    function removeSeqFromQueuedTracking(seq) {
+      if (typeof seq !== "number" || !Number.isFinite(seq)) return;
+      const seqIdx = queuedUserSeqs.indexOf(seq);
+      if (seqIdx !== -1) {
+        queuedUserSeqs.splice(seqIdx, 1);
+      }
+      const replyIdx = queuedReplies.findIndex(r => r && r.userSeq === seq);
+      if (replyIdx !== -1) {
+        queuedReplies.splice(replyIdx, 1);
+      }
+      const shellIdx = queuedShellCards.findIndex(item => item && item.seq === seq);
+      if (shellIdx !== -1) {
+        queuedShellCards.splice(shellIdx, 1);
+      }
+    }
+
+    async function cancelQueuedItem(seq, btnEl) {
+      if (typeof seq !== "number" || !Number.isFinite(seq)) return false;
+      if (cancelQueuedInFlight.has(seq)) return false;
+      const threadEl = typeof document !== "undefined" ? document.getElementById("conversation-thread") : null;
+      const cardEl =
+        (btnEl && typeof btnEl.closest === "function" ? btnEl.closest(".entry") : null) ||
+        findQueuedCardBySeq(threadEl, seq);
+      if (!surfaceToken) {
+        setQueuedCancelError(cardEl, btnEl, MISSING_TOKEN_MSG);
+        return false;
+      }
+      if (typeof fetch !== "function") {
+        setQueuedCancelError(cardEl, btnEl, "Cancel unavailable");
+        return false;
+      }
+      cancelQueuedInFlight.add(seq);
+      setQueuedCancelError(cardEl, btnEl, "");
+      if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.textContent = "Cancelling\u2026";
+      }
+      const route = "/api/session/queue/" + encodeURIComponent(String(seq)) + "/cancel";
+      try {
+        const res = await fetch(route, {
+          method: "POST",
+          headers: authHeaders(),
+        });
+        if (!res) {
+          if (btnEl) {
+            btnEl.disabled = false;
+            btnEl.textContent = "Cancel";
+          }
+          setQueuedCancelError(cardEl, btnEl, "Cancel failed");
+          return false;
+        }
+        if (res.status === 200 || res.ok) {
+          cancelledQueuedSeqs.add(seq);
+          markQueuedCardCancelled(threadEl, seq, cardEl);
+          removeSeqFromQueuedTracking(seq);
+          let data = null;
+          if (typeof res.json === "function") {
+            try {
+              data = await res.json();
+            } catch (_) {
+              data = null;
+            }
+          }
+          if (sessionState && isPlainObject(data) && typeof data.queued === "number" && Number.isFinite(data.queued)) {
+            sessionState.queued = data.queued;
+          }
+          if (typeof updateWorkingState === "function") {
+            updateWorkingState();
+          }
+          if (typeof refreshSessionState === "function" && !pollingStopped) {
+            refreshSessionState();
+          }
+          return true;
+        }
+        if (res.status === 409) {
+          removeSeqFromQueuedTracking(seq);
+          clearQueuedControlsOnCard(cardEl);
+          if (typeof updateWorkingState === "function") {
+            updateWorkingState();
+          }
+          if (typeof refreshSessionState === "function" && !pollingStopped) {
+            refreshSessionState();
+          }
+          return false;
+        }
+        if (res.status === 403 && typeof clearSurfaceToken === "function") {
+          clearSurfaceToken();
+        }
+        const errMsg = await parseErrorPayload(res, route);
+        if (btnEl) {
+          btnEl.disabled = false;
+          btnEl.textContent = "Cancel";
+        }
+        setQueuedCancelError(cardEl, btnEl, errMsg);
+        return false;
+      } catch (err) {
+        if (btnEl) {
+          btnEl.disabled = false;
+          btnEl.textContent = "Cancel";
+        }
+        setQueuedCancelError(cardEl, btnEl, "Cancel failed: " + (err && err.message ? err.message : String(err)));
+        return false;
+      } finally {
+        cancelQueuedInFlight.delete(seq);
+      }
+    }
+
+    function handleQueuedCancelClick(e) {
+      if (!e || !e.target || typeof e.target.closest !== "function") return false;
+      const cancelBtn = e.target.closest("[data-cancel-seq]");
+      if (!cancelBtn) return false;
+      if (typeof e.preventDefault === "function") e.preventDefault();
+      if (typeof e.stopPropagation === "function") e.stopPropagation();
+      if (cancelBtn.disabled) return true;
+      const rawSeq =
+        (cancelBtn.dataset && cancelBtn.dataset.cancelSeq !== undefined)
+          ? cancelBtn.dataset.cancelSeq
+          : (typeof cancelBtn.getAttribute === "function" ? cancelBtn.getAttribute("data-cancel-seq") : null);
+      const seq = Number(rawSeq);
+      if (!Number.isFinite(seq)) return true;
+      cancelQueuedItem(seq, cancelBtn);
+      return true;
+    }
+
+    function renderQueuedShellCardHtml(command, quiet, seq, opts) {
+      const hasSeq = typeof seq === "number" && Number.isFinite(seq);
+      const isCancelled = (opts && typeof opts.cancelled === "boolean")
+        ? opts.cancelled
+        : (hasSeq && cancelledQueuedSeqs.has(seq));
+      const stillQueued = isCancelled
+        ? false
+        : ((opts && typeof opts.stillQueued === "boolean") ? opts.stillQueued : true);
+      const seqAttr = hasSeq ? ' data-seq="' + escapeHtml(String(seq)) + '"' : "";
+      const quietPill = quiet
+        ? '<span class="shell-exit-pill shell-exit-quiet">quiet</span>'
+        : "";
+      let statusControls = "";
+      if (isCancelled) {
+        statusControls = '<span class="shell-exit-pill shell-exit-cancelled">cancelled</span>';
+      } else if (stillQueued) {
+        statusControls = '<span class="shell-exit-pill shell-exit-queued">queued</span>' + renderQueuedCancelButtonHtml(seq);
+      }
+      const cardClass = isCancelled
+        ? "entry entry-shell shell-cancelled entry-queued-cancelled"
+        : (stillQueued ? "entry entry-shell shell-queued" : "entry entry-shell");
+      const queuedAttr = stillQueued ? ' data-shell-queued="1"' : "";
+      const cancelledAttr = isCancelled ? ' data-queued-cancelled="1"' : "";
+      return (
+        '<div class="' + cardClass + '"' + seqAttr + queuedAttr + cancelledAttr + ' data-shell-command="' + escapeHtml(command) + '">' +
+          '<div class="shell-header">' +
+            '<span class="shell-cmd">' + escapeHtml(command) + '</span>' +
+            '<span class="shell-meta">' +
+              quietPill +
+              statusControls +
+            '</span>' +
+          '</div>' +
+        '</div>'
+      );
+    }
     const SHELL_INDICATOR_DEFAULT_BADGE = "$ shell";
     const SHELL_INDICATOR_QUIET_BADGE = "Shell (quiet)";
     const SHELL_INDICATOR_DEFAULT_NOTE = "Runs in the repository root and triggers a model response when finished";
@@ -133,7 +481,7 @@
       return cardEl;
     }
 
-    function insertQueuedShellCard(command, quiet) {
+    function insertQueuedShellCard(command, quiet, seq) {
       if (typeof document === "undefined") return null;
       const threadEl = document.getElementById("conversation-thread");
       if (!threadEl) return null;
@@ -143,19 +491,12 @@
           empty.remove();
         }
       }
-      const quietPill = quiet
-        ? '<span class="shell-exit-pill shell-exit-quiet">quiet</span>'
-        : "";
-      const cardHtml =
-        '<div class="entry entry-shell shell-queued" data-shell-queued="1" data-shell-command="' + escapeHtml(command) + '">' +
-          '<div class="shell-header">' +
-            '<span class="shell-cmd">' + escapeHtml(command) + '</span>' +
-            '<span class="shell-meta">' +
-              quietPill +
-              '<span class="shell-exit-pill shell-exit-queued">queued</span>' +
-            '</span>' +
-          '</div>' +
-        '</div>';
+      const hasSeq = typeof seq === "number" && Number.isFinite(seq);
+      const isCancelled = hasSeq && cancelledQueuedSeqs.has(seq);
+      const cardHtml = renderQueuedShellCardHtml(command, quiet, hasSeq ? seq : null, {
+        cancelled: isCancelled,
+        stillQueued: !isCancelled,
+      });
       let cardEl = null;
       if (typeof document.createElement === "function" && typeof threadEl.appendChild === "function") {
         const wrap = document.createElement("div");
@@ -171,8 +512,8 @@
           cardEl = all.length > 0 ? all[all.length - 1] : null;
         }
       }
-      if (cardEl) {
-        queuedShellCards.push({ command, el: cardEl });
+      if (cardEl && !isCancelled) {
+        queuedShellCards.push({ command, seq: hasSeq ? seq : null, el: cardEl });
       }
       if (typeof threadEl.scrollHeight === "number") {
         threadEl.scrollTop = threadEl.scrollHeight;
@@ -492,6 +833,9 @@
     }
 
     function handleShellCardClick(e) {
+      if (handleQueuedCancelClick(e)) {
+        return true;
+      }
       if (!e || !e.target || typeof e.target.closest !== "function") return false;
       const copyCmdBtn = e.target.closest("[data-shell-copy-cmd]");
       if (copyCmdBtn) {
@@ -1511,17 +1855,17 @@
       return false;
     }
 
-    function renderHarnessEntry(seqAttr, entry, queuedBadge) {
+    function renderHarnessEntry(seqAttr, entry, queuedBadge, cancelledClass, cancelledAttr) {
       const eventKind = typeof entry.event_kind === "string" && entry.event_kind.length > 0
         ? entry.event_kind
         : (detectLegacyHarnessKind(entry.text) || "");
       const accent = harnessAccentClass(eventKind);
-      const cls = accent ? "entry entry-harness " + accent : "entry entry-harness";
+      const cls = (accent ? "entry entry-harness " + accent : "entry entry-harness") + (cancelledClass || "");
       const kindAttr = eventKind ? ' data-event-kind="' + escapeHtml(eventKind) + '"' : "";
       const summary = harnessSummaryText(entry.text, eventKind);
       const actionsHtml = renderNoticeActionsHtml(entry.text, eventKind);
       return (
-        '<div class="' + cls + '" data-seq="' + seqAttr + '"' + kindAttr + '>' +
+        '<div class="' + cls + '" data-seq="' + seqAttr + '"' + (cancelledAttr || "") + kindAttr + '>' +
           '<div class="harness-head">' +
             '<span class="harness-badge">blyte</span>' +
             '<span class="harness-summary">' + escapeHtml(summary) + '</span>' +
@@ -1551,10 +1895,10 @@
       return firstLine ? "you · " + firstLine : "you · " + (kind || "review action");
     }
 
-    function renderReviewActionEntry(seqAttr, entry, queuedBadge) {
+    function renderReviewActionEntry(seqAttr, entry, queuedBadge, cancelledClass, cancelledAttr) {
       const pill = formatReviewActionPillText(entry);
       return (
-        '<div class="entry entry-review-action" data-seq="' + seqAttr + '">' +
+        '<div class="entry entry-review-action' + (cancelledClass || "") + '" data-seq="' + seqAttr + '"' + (cancelledAttr || "") + '>' +
           '<span class="review-action-text">' + escapeHtml(pill) + '</span>' +
           queuedBadge +
         '</div>'
@@ -1572,6 +1916,9 @@
     function renderEntry(entry, opts) {
       if (!isPlainObject(entry)) {
         return renderEntryError("", "invalid entry: expected object");
+      }
+      if (isQueuedCancelledEntry(entry)) {
+        return "";
       }
       if (typeof entry.seq !== "number" || !Number.isFinite(entry.seq)) {
         return renderEntryError("", "entry missing or invalid field seq");
@@ -1600,13 +1947,22 @@
           if (!isValidOptionalPastes(entry)) {
             return renderEntryError(entry.seq, "user_message entry has invalid field pastes");
           }
-          const stillQueued = (opts && typeof opts.stillQueued === "boolean") ? opts.stillQueued : entry.queued;
-          const queuedBadge = stillQueued ? '<span class="msg-queued-badge">queued</span>' : "";
+          const isCancelled = (opts && typeof opts.cancelled === "boolean")
+            ? opts.cancelled
+            : cancelledQueuedSeqs.has(entry.seq);
+          const stillQueued = isCancelled
+            ? false
+            : ((opts && typeof opts.stillQueued === "boolean") ? opts.stillQueued : entry.queued);
+          const queuedBadge = isCancelled
+            ? '<span class="msg-cancelled-badge">cancelled</span>'
+            : (stillQueued ? '<span class="msg-queued-badge">queued</span>' + renderQueuedCancelButtonHtml(entry.seq) : "");
+          const cancelledClass = isCancelled ? " entry-queued-cancelled" : "";
+          const cancelledAttr = isCancelled ? ' data-queued-cancelled="1"' : "";
           if (isHarnessUserMessageEntry(entry)) {
-            return renderHarnessEntry(seqAttr, entry, queuedBadge);
+            return renderHarnessEntry(seqAttr, entry, queuedBadge, cancelledClass, cancelledAttr);
           }
           if (isReviewActionUserMessageEntry(entry)) {
-            return renderReviewActionEntry(seqAttr, entry, queuedBadge);
+            return renderReviewActionEntry(seqAttr, entry, queuedBadge, cancelledClass, cancelledAttr);
           }
           const reportsHtml = entry.reports.length > 0
             ? '<div>' + entry.reports.map(id => '<span class="msg-report-tag">with report ' + escapeHtml(id) + '</span>').join("") + '</div>'
@@ -1621,7 +1977,7 @@
           } else {
             bodyHtml = '<div>' + linkifyPlainText(entry.text) + '</div>';
           }
-          return '<div class="entry msg-line user" data-seq="' + seqAttr + '">' +
+          return '<div class="entry msg-line user' + cancelledClass + '" data-seq="' + seqAttr + '"' + cancelledAttr + '>' +
             '<div class="msg-meta">you' + queuedBadge + '</div>' +
             bodyHtml +
             reportsHtml +
@@ -1643,13 +1999,22 @@
           if (typeof entry.held !== "boolean") {
             return renderEntryError(entry.seq, "peer_message entry missing or invalid field held");
           }
-          const stillQueued = (opts && typeof opts.stillQueued === "boolean") ? opts.stillQueued : entry.queued;
-          const queuedBadge = stillQueued ? '<span class="msg-queued-badge">queued</span>' : "";
+          const isCancelled = (opts && typeof opts.cancelled === "boolean")
+            ? opts.cancelled
+            : cancelledQueuedSeqs.has(entry.seq);
+          const stillQueued = isCancelled
+            ? false
+            : ((opts && typeof opts.stillQueued === "boolean") ? opts.stillQueued : entry.queued);
+          const queuedBadge = isCancelled
+            ? '<span class="msg-cancelled-badge">cancelled</span>'
+            : (stillQueued ? '<span class="msg-queued-badge">queued</span>' : "");
+          const cancelledClass = isCancelled ? " entry-queued-cancelled" : "";
+          const cancelledAttr = isCancelled ? ' data-queued-cancelled="1"' : "";
           const heldHtml = entry.held
             ? '<div class="msg-held-note">held: this surface has run five turns from other surfaces since you last wrote. It runs after your next message.</div>'
             : "";
           const heading = "from surface " + entry.from_name + " (" + entry.from_repository + ")";
-          return '<div class="entry msg-line peer" data-seq="' + seqAttr + '">' +
+          return '<div class="entry msg-line peer' + cancelledClass + '" data-seq="' + seqAttr + '"' + cancelledAttr + '>' +
             '<div class="msg-meta">' + escapeHtml(heading) + queuedBadge + '</div>' +
             '<div>' + linkifyPlainText(entry.text) + '</div>' +
             heldHtml +
@@ -1925,6 +2290,24 @@
           if (typeof entry.command !== "string") {
             return renderEntryError(entry.seq, "shell_command entry missing or invalid field command");
           }
+          if (entry.queued === true) {
+            const isCancelled = (opts && typeof opts.cancelled === "boolean")
+              ? opts.cancelled
+              : cancelledQueuedSeqs.has(entry.seq);
+            const stillQueued = isCancelled
+              ? false
+              : ((opts && typeof opts.stillQueued === "boolean") ? opts.stillQueued : true);
+            const hasFinishedFields =
+              typeof entry.exit_code === "number" && Number.isFinite(entry.exit_code) &&
+              typeof entry.output === "string" &&
+              typeof entry.duration_ms === "number" && Number.isFinite(entry.duration_ms);
+            if (isCancelled || stillQueued || !hasFinishedFields) {
+              return renderQueuedShellCardHtml(entry.command, Boolean(entry.quiet), entry.seq, {
+                cancelled: isCancelled,
+                stillQueued,
+              });
+            }
+          }
           if (typeof entry.exit_code !== "number" || !Number.isFinite(entry.exit_code)) {
             return renderEntryError(entry.seq, "shell_command entry missing or invalid field exit_code");
           }
@@ -2006,6 +2389,8 @@
             '</div>'
           );
         }
+        case "queued_cancelled":
+          return "";
         default:
           return renderEntryError(entry.seq, "unknown entry kind " + entry.kind);
       }
@@ -3396,6 +3781,12 @@
         const sb = isPlainObject(b) && typeof b.seq === "number" ? b.seq : Number.MAX_SAFE_INTEGER;
         return sa - sb;
       });
+      for (const entry of sorted) {
+        const cancelledTarget = extractQueuedCancelledTargetSeq(entry);
+        if (cancelledTarget !== null) {
+          cancelledQueuedSeqs.add(cancelledTarget);
+        }
+      }
       let sawDecision = false;
       let sawPendingApproval = false;
       let sawActivityEntry = false;
@@ -3406,6 +3797,17 @@
           if (seenSeqs.has(entry.seq)) continue;
           seenSeqs.add(entry.seq);
           if (entry.seq > lastSeqSeen) lastSeqSeen = entry.seq;
+        }
+
+        if (isQueuedCancelledEntry(entry)) {
+          const targetSeq = extractQueuedCancelledTargetSeq(entry);
+          if (targetSeq !== null) {
+            cancelledQueuedSeqs.add(targetSeq);
+            markQueuedCardCancelled(threadEl, targetSeq, null);
+            removeSeqFromQueuedTracking(targetSeq);
+            updateWorkingState();
+          }
+          continue;
         }
 
         if (isPlainObject(entry) && entry.kind === "tool_started" && typeof entry.name === "string" && hasOwn(entry, "input") && hasValidSeq && isTimestamp(entry.ts)) {
@@ -3597,7 +3999,7 @@
           renderContextPopover();
           mergePersistedShellHistoryIntoComposer();
         }
-        if (isPlainObject(entry) && entry.kind === "shell_command") {
+        if (isPlainObject(entry) && entry.kind === "shell_command" && entry.queued !== true) {
           if (!isReplay && state.streamingShell) {
             clearStreamingShell();
           }
@@ -3606,7 +4008,7 @@
         }
         insertEntryHtml(threadEl, hasValidSeq ? entry.seq : null, renderEntry(entry));
         sawNewThreadEntry = true;
-        if (isPlainObject(entry) && entry.kind === "shell_command") {
+        if (isPlainObject(entry) && entry.kind === "shell_command" && entry.queued !== true) {
           syncShellOutputExpandButtons(threadEl);
         }
 
@@ -3624,14 +4026,17 @@
             pushComposerHistory(entry.text);
             if (hasValidSeq) composerHistorySeqs.add(entry.seq);
           }
+          const isCancelledQueued = entry.queued && hasValidSeq && cancelledQueuedSeqs.has(entry.seq);
           const nextReply = createReply(entry.text, entry.ts, hasValidSeq ? entry.seq : null);
           if (entry.queued) {
-            if (entry.interrupt === true) {
-              if (hasValidSeq) queuedUserSeqs.unshift(entry.seq);
-              queuedReplies.unshift(nextReply);
-            } else {
-              if (hasValidSeq) queuedUserSeqs.push(entry.seq);
-              queuedReplies.push(nextReply);
+            if (!isCancelledQueued) {
+              if (entry.interrupt === true) {
+                if (hasValidSeq) queuedUserSeqs.unshift(entry.seq);
+                queuedReplies.unshift(nextReply);
+              } else {
+                if (hasValidSeq) queuedUserSeqs.push(entry.seq);
+                queuedReplies.push(nextReply);
+              }
             }
           } else {
             finalizeReply(threadEl, activeReply);
@@ -3640,7 +4045,9 @@
           if (!isReplay) {
             waitingReplyUnseen = false;
           }
-          sessionBusy = true;
+          if (!isCancelledQueued) {
+            sessionBusy = true;
+          }
           updateWorkingState();
         } else if (
           entry.kind === "peer_message" &&
@@ -3652,10 +4059,13 @@
           isTimestamp(entry.ts)
         ) {
           if (!entry.held) {
+            const isCancelledQueued = entry.queued && hasValidSeq && cancelledQueuedSeqs.has(entry.seq);
             const nextReply = createReply("from " + entry.from_name + ": " + entry.text, entry.ts, hasValidSeq ? entry.seq : null);
             if (entry.queued) {
-              if (hasValidSeq) queuedUserSeqs.push(entry.seq);
-              queuedReplies.push(nextReply);
+              if (!isCancelledQueued) {
+                if (hasValidSeq) queuedUserSeqs.push(entry.seq);
+                queuedReplies.push(nextReply);
+              }
             } else {
               finalizeReply(threadEl, activeReply);
               activeReply = nextReply;
@@ -3663,7 +4073,9 @@
             if (!isReplay) {
               waitingReplyUnseen = false;
             }
-            sessionBusy = true;
+            if (!isCancelledQueued) {
+              sessionBusy = true;
+            }
             updateWorkingState();
           }
         } else if (
@@ -3710,8 +4122,7 @@
             if (threadEl) {
               const userEl = threadEl.querySelector('[data-seq="' + String(startedSeq) + '"]');
               if (userEl) {
-                const badge = userEl.querySelector(".msg-queued-badge");
-                if (badge) badge.remove();
+                clearQueuedControlsOnCard(userEl);
               }
             }
             sessionBusy = true;
@@ -5077,7 +5488,10 @@
           const historyText = (quiet ? "!! " : "! ") + command;
           if (res.status === 202 || (isPlainObject(data) && data.queued === true)) {
             removePendingShellCard();
-            insertQueuedShellCard(command, quiet);
+            const queuedSeq = isPlainObject(data) && typeof data.seq === "number" && Number.isFinite(data.seq)
+              ? data.seq
+              : null;
+            insertQueuedShellCard(command, quiet, queuedSeq);
             pushComposerHistory(historyText);
             recordShellHistoryCommand(historyText);
             resetComposerHistoryNavigation(true);
