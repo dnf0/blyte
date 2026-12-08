@@ -222,20 +222,20 @@ impl BrowserSession {
         }
 
         let load_timeout = self.load_timeout;
-        self.cdp_mut()?.wait_for_load(prev_loads, load_timeout);
+        self.cdp_mut()?.wait_for_load(prev_loads, load_timeout)?;
         if !self.settle_delay.is_zero() {
             thread::sleep(self.settle_delay);
-            self.cdp_mut()?.drain_events(Duration::from_millis(20));
+            self.cdp_mut()?.drain_events(Duration::from_millis(20))?;
         }
 
-        let (title, final_url) = self.fetch_page_meta(&validated_url);
+        let (title, final_url) = self.fetch_page_meta()?;
         self.current_title = Some(title.clone());
         self.current_url = Some(final_url.clone());
 
         let snap_tree = self
             .cdp_mut()?
             .send("Accessibility.getFullAXTree", json!({}))?;
-        let snap = parse_ax_tree(&snap_tree);
+        let snap = parse_ax_tree(&snap_tree)?;
         self.refs = snap.refs;
 
         let text = format!(
@@ -263,32 +263,23 @@ impl BrowserSession {
         let snap_tree = self
             .cdp_mut()?
             .send("Accessibility.getFullAXTree", json!({}))?;
-        let snap = parse_ax_tree(&snap_tree);
+        let snap = parse_ax_tree(&snap_tree)?;
         self.refs = snap.refs;
 
-        let fallback_url = self.current_url.clone().unwrap_or_default();
-        let (title, url) = self.fetch_page_meta(&fallback_url);
-        if !url.is_empty() {
-            self.current_url = Some(url.clone());
-        }
+        let (title, url) = self.fetch_page_meta()?;
+        self.current_url = Some(url.clone());
         self.current_title = Some(title.clone());
 
         let mut header = String::new();
         if !title.is_empty() {
             header.push_str(&format!("Page: {title}\n"));
         }
-        if !url.is_empty() {
-            header.push_str(&format!("URL: {url}\n"));
-        }
-        let text = if header.is_empty() {
-            snap.text
-        } else {
-            format!("{header}\n{}", snap.text)
-        };
+        header.push_str(&format!("URL: {url}\n"));
+        let text = format!("{header}\n{}", snap.text);
 
         Ok(BrowserResult {
             text,
-            url: (!url.is_empty()).then_some(url),
+            url: Some(url),
             title: (!title.is_empty()).then_some(title),
             screenshot: None,
             console: None,
@@ -448,7 +439,7 @@ impl BrowserSession {
             .get("result")
             .and_then(|r| r.get("value"))
             .map(|v| v.to_string())
-            .unwrap_or_else(|| "{}".to_string());
+            .ok_or_else(|| "Runtime.evaluate for scroll is missing `result.value`".to_string())?;
 
         Ok(BrowserResult {
             text: format!("Scrolled {direction:?} (position: {pos})"),
@@ -477,11 +468,14 @@ impl BrowserSession {
                 .get("exception")
                 .and_then(|e| e.get("description").and_then(|v| v.as_str()))
                 .or_else(|| exc.get("text").and_then(|v| v.as_str()))
-                .unwrap_or("JavaScript exception");
+                .ok_or_else(|| {
+                    "Runtime.evaluate exceptionDetails is missing both `exception.description` and `text`"
+                        .to_string()
+                })?;
             return Err(format!("JavaScript evaluation failed: {msg}"));
         }
 
-        let formatted = format_eval_result(res.get("result"));
+        let formatted = format_eval_result(res.get("result"))?;
         let (capped, truncated) = truncate_utf8(&formatted, DEFAULT_MAX_EVAL_BYTES);
         let text = if truncated {
             format!("{capped}\n... [truncated at {DEFAULT_MAX_EVAL_BYTES} bytes]")
@@ -501,7 +495,7 @@ impl BrowserSession {
     /// Returns captured console messages and uncaught page exceptions (capped at 100 entries).
     pub fn console(&mut self, clear: bool) -> Result<BrowserResult, String> {
         let cdp = self.cdp_mut()?;
-        cdp.drain_events(Duration::from_millis(20));
+        cdp.drain_events(Duration::from_millis(20))?;
         let entries = cdp.console_entries(clear);
 
         let text = if entries.is_empty() {
@@ -616,34 +610,34 @@ impl BrowserSession {
         })
     }
 
-    fn fetch_page_meta(&mut self, fallback_url: &str) -> (String, String) {
-        let eval_res = self.cdp_mut().and_then(|cdp| {
-            cdp.send(
-                "Runtime.evaluate",
-                json!({
-                    "expression": "({ title: document.title || '', url: location.href || '' })",
-                    "returnByValue": true,
-                }),
-            )
-        });
-        match eval_res {
-            Ok(res) => {
-                let val = res.get("result").and_then(|r| r.get("value"));
-                let title = val
-                    .and_then(|v| v.get("title"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let url = val
-                    .and_then(|v| v.get("url"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(fallback_url)
-                    .to_string();
-                (title, url)
-            }
-            Err(_) => (String::new(), fallback_url.to_string()),
-        }
+    fn fetch_page_meta(&mut self) -> Result<(String, String), String> {
+        let res = self.cdp_mut()?.send(
+            "Runtime.evaluate",
+            json!({
+                "expression": "({ title: document.title || '', url: location.href || '' })",
+                "returnByValue": true,
+            }),
+        )?;
+        let val = res
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .ok_or_else(|| {
+                "Runtime.evaluate for page metadata is missing `result.value`".to_string()
+            })?;
+        let title = val
+            .get("title")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Runtime.evaluate page metadata is missing string `title`".to_string())?
+            .to_string();
+        let url = val
+            .get("url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "Runtime.evaluate page metadata is missing non-empty string `url`".to_string()
+            })?
+            .to_string();
+        Ok((title, url))
     }
 
     fn center_for_backend_node(&mut self, backend_node_id: i64) -> Result<(f64, f64), String> {
@@ -756,7 +750,11 @@ impl BrowserSession {
             .get("result")
             .and_then(|r| r.get("value"))
             .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+            .ok_or_else(|| {
+                format!(
+                    "Runtime.evaluate while focusing CSS selector `{selector}` is missing boolean `result.value`"
+                )
+            })?;
         if !found {
             return Err(format!("no element matched CSS selector `{selector}`"));
         }
@@ -911,26 +909,29 @@ fn extract_point_from_eval(res: &Value) -> Option<(f64, f64)> {
     Some((x, y))
 }
 
-fn format_eval_result(result: Option<&Value>) -> String {
-    let Some(res) = result else {
-        return "undefined".to_string();
-    };
+fn serialize_eval_value<T: Serialize>(value: &T) -> Result<String, String> {
+    serde_json::to_string_pretty(value)
+        .map_err(|e| format!("failed to serialize eval result value as JSON: {e}"))
+}
+
+fn format_eval_result(result: Option<&Value>) -> Result<String, String> {
+    let res = result.ok_or_else(|| "Runtime.evaluate response is missing `result`".to_string())?;
     if let Some(val) = res.get("value") {
         return match val {
-            Value::String(s) => s.clone(),
-            other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+            Value::String(s) => Ok(s.clone()),
+            other => serialize_eval_value(other),
         };
     }
     if let Some(desc) = res.get("description").and_then(|v| v.as_str()) {
-        return desc.to_string();
+        return Ok(desc.to_string());
     }
     if let Some(unser) = res.get("unserializableValue").and_then(|v| v.as_str()) {
-        return unser.to_string();
+        return Ok(unser.to_string());
     }
     res.get("type")
         .and_then(|v| v.as_str())
-        .unwrap_or("undefined")
-        .to_string()
+        .map(str::to_string)
+        .ok_or_else(|| "Runtime.evaluate RemoteObject is missing string `type`".to_string())
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> (&str, bool) {
@@ -1078,5 +1079,44 @@ fn resolve_key_spec(raw: &str) -> KeySpec {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FailingSerialize;
+
+    impl Serialize for FailingSerialize {
+        fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            Err(serde::ser::Error::custom("injected serialize failure"))
+        }
+    }
+
+    #[test]
+    fn serialize_eval_value_errors_on_serialization_failure() {
+        let err = serialize_eval_value(&FailingSerialize)
+            .expect_err("serialization failure must return Err");
+        assert!(err.contains("serialize"), "err={err}");
+        assert!(err.contains("injected serialize failure"), "err={err}");
+    }
+
+    #[test]
+    fn format_eval_result_errors_when_remote_object_type_or_result_missing() {
+        let missing_result = format_eval_result(None).expect_err("missing result must fail");
+        assert!(missing_result.contains("result"), "err={missing_result}");
+
+        let missing_type =
+            format_eval_result(Some(&json!({}))).expect_err("missing RemoteObject type must fail");
+        assert!(missing_type.contains("type"), "err={missing_type}");
+
+        assert_eq!(
+            format_eval_result(Some(&json!({ "type": "undefined" }))).expect("explicit undefined"),
+            "undefined"
+        );
     }
 }

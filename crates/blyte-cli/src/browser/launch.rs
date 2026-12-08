@@ -332,11 +332,14 @@ pub fn parse_devtools_listening_line(line: &str) -> Option<String> {
     }
 }
 
-fn create_isolated_profile_dir() -> Result<PathBuf, String> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+fn system_time_nanos(now: SystemTime) -> Result<u128, String> {
+    now.duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_err(|e| format!("system clock is before UNIX_EPOCH: {e}"))
+}
+
+fn create_isolated_profile_dir() -> Result<PathBuf, String> {
+    let nanos = system_time_nanos(SystemTime::now())?;
     let seq = PROFILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
         "blyte-browser-profile-{}-{}-{}",
@@ -384,13 +387,10 @@ fn wait_for_devtools_port(
             }
         }
         if let Ok(Some(status)) = child.try_wait() {
-            let stderr_tail = err_rx
-                .recv_timeout(Duration::from_millis(100))
-                .unwrap_or_default();
-            let detail = if stderr_tail.is_empty() {
-                String::new()
-            } else {
-                format!(": {stderr_tail}")
+            let detail = match err_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(stderr_tail) if !stderr_tail.is_empty() => format!(": {stderr_tail}"),
+                Ok(_) => String::new(),
+                Err(e) => format!("; failed to read browser stderr tail: {e}"),
             };
             return Err(format!(
                 "browser exited before DevTools became ready ({status}){detail}"
@@ -479,12 +479,33 @@ fn loopback_http_json(
         .read_to_end(&mut raw)
         .map_err(|e| format!("failed to read DevTools HTTP response: {e}"))?;
 
-    let raw_str = String::from_utf8_lossy(&raw);
-    let Some((headers, body)) = raw_str.split_once("\r\n\r\n") else {
+    parse_http_json_response(&raw, path)
+}
+
+fn find_header_end(bytes: &[u8]) -> Option<usize> {
+    bytes.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn find_crlf(bytes: &[u8]) -> Option<usize> {
+    bytes.windows(2).position(|w| w == b"\r\n")
+}
+
+fn parse_http_json_response(raw: &[u8], path: &str) -> Result<Value, String> {
+    let Some(header_end) = find_header_end(raw) else {
         return Err("malformed HTTP response from Chrome DevTools".to_string());
     };
-    let status_line = headers.lines().next().unwrap_or("");
-    let status_code = status_line.split_whitespace().nth(1).unwrap_or("");
+    let headers = std::str::from_utf8(&raw[..header_end])
+        .map_err(|e| format!("DevTools HTTP {path} headers are not valid UTF-8: {e}"))?;
+    let body = &raw[header_end + 4..];
+
+    let status_line = headers
+        .lines()
+        .next()
+        .filter(|line| !line.trim().is_empty())
+        .ok_or_else(|| format!("DevTools HTTP {path} response is missing HTTP status line"))?;
+    let status_code = status_line.split_whitespace().nth(1).ok_or_else(|| {
+        format!("DevTools HTTP {path} response status line is missing status code: `{status_line}`")
+    })?;
     if !status_code.starts_with('2') {
         return Err(format!("DevTools HTTP {path} returned {status_line}"));
     }
@@ -494,27 +515,45 @@ fn loopback_http_json(
     {
         decode_chunked_body(body)?
     } else {
-        body.to_string()
+        body.to_vec()
     };
-    serde_json::from_str(&decoded_body)
+    let decoded_str = String::from_utf8(decoded_body)
+        .map_err(|e| format!("DevTools HTTP {path} response body is not valid UTF-8: {e}"))?;
+    serde_json::from_str(&decoded_str)
         .map_err(|e| format!("invalid JSON from DevTools {path}: {e}"))
 }
 
-fn decode_chunked_body(raw: &str) -> Result<String, String> {
-    let mut out = String::new();
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
     let mut rest = raw;
-    while let Some((size_line, after_size)) = rest.split_once("\r\n") {
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+    loop {
+        let Some(crlf_idx) = find_crlf(rest) else {
+            return Err(
+                "chunked response from DevTools is missing chunk size terminator `\\r\\n`"
+                    .to_string(),
+            );
+        };
+        let size_line = std::str::from_utf8(&rest[..crlf_idx])
+            .map_err(|e| format!("invalid UTF-8 in DevTools chunk size line: {e}"))?;
+        let size_hex = size_line
+            .split(';')
+            .next()
+            .ok_or_else(|| "chunked response from DevTools is missing chunk size".to_string())?
+            .trim();
         let size = usize::from_str_radix(size_hex, 16)
             .map_err(|_| format!("invalid chunked size `{size_hex}` from DevTools"))?;
+        let after_size = &rest[crlf_idx + 2..];
         if size == 0 {
             break;
         }
         if after_size.len() < size {
             return Err("truncated chunked response from DevTools".to_string());
         }
-        out.push_str(&after_size[..size]);
-        rest = after_size[size..].strip_prefix("\r\n").unwrap_or("");
+        out.extend_from_slice(&after_size[..size]);
+        rest = after_size[size..].strip_prefix(b"\r\n").ok_or_else(|| {
+            "chunked response from DevTools is missing trailing `\\r\\n` after chunk data"
+                .to_string()
+        })?;
     }
     Ok(out)
 }
@@ -584,4 +623,114 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_time_nanos_errors_before_unix_epoch() {
+        let before_epoch = UNIX_EPOCH - Duration::from_secs(1);
+        let err = system_time_nanos(before_epoch).expect_err("clock before UNIX_EPOCH must fail");
+        assert!(err.contains("UNIX_EPOCH"), "err={err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_for_devtools_port_reports_stderr_channel_failure_on_early_exit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let mut child_disc = Command::new("sh")
+            .args(["-c", "exit 1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn short-lived process");
+        let (_ws_tx, ws_rx) = mpsc::channel::<String>();
+        let (err_tx, err_rx) = mpsc::channel::<String>();
+        drop(err_tx);
+        let err = wait_for_devtools_port(
+            &mut child_disc,
+            dir.path(),
+            &ws_rx,
+            &err_rx,
+            Duration::from_secs(2),
+        )
+        .expect_err("early exit must error");
+        assert!(err.contains("stderr tail"), "err={err}");
+
+        let mut child_timeout = Command::new("sh")
+            .args(["-c", "exit 1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn short-lived process");
+        let (_ws_tx2, ws_rx2) = mpsc::channel::<String>();
+        let (_held_err_tx, err_rx2) = mpsc::channel::<String>();
+        let err_timeout = wait_for_devtools_port(
+            &mut child_timeout,
+            dir.path(),
+            &ws_rx2,
+            &err_rx2,
+            Duration::from_secs(2),
+        )
+        .expect_err("early exit with stderr timeout must error");
+        assert!(err_timeout.contains("stderr tail"), "err={err_timeout}");
+        assert!(err_timeout.contains("timed out"), "err={err_timeout}");
+    }
+
+    #[test]
+    fn parse_http_json_response_errors_when_status_line_or_code_missing() {
+        let err_no_status = parse_http_json_response(b"\r\n\r\n{}", "/json/list")
+            .expect_err("missing status line must fail");
+        assert!(err_no_status.contains("status line"), "err={err_no_status}");
+
+        let err_no_code = parse_http_json_response(b"HTTP/1.1\r\n\r\n{}", "/json/list")
+            .expect_err("missing status code must fail");
+        assert!(err_no_code.contains("status code"), "err={err_no_code}");
+    }
+
+    #[test]
+    fn decode_chunked_body_handles_multibyte_utf8_split_across_chunks() {
+        let json_payload = r#"[{"type":"page","title":"🚀 日本語"}]"#;
+        let bytes = json_payload.as_bytes();
+        let emoji_start = json_payload.find('🚀').expect("emoji offset");
+        let split_point = emoji_start + 2;
+        assert!(
+            !json_payload.is_char_boundary(split_point),
+            "split point must lie inside a multi-byte UTF-8 sequence"
+        );
+
+        let part1 = &bytes[..split_point];
+        let part2 = &bytes[split_point..];
+
+        let mut raw_http = Vec::new();
+        raw_http.extend_from_slice(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n",
+        );
+        raw_http.extend_from_slice(format!("{:x}\r\n", part1.len()).as_bytes());
+        raw_http.extend_from_slice(part1);
+        raw_http.extend_from_slice(b"\r\n");
+        raw_http.extend_from_slice(format!("{:x}\r\n", part2.len()).as_bytes());
+        raw_http.extend_from_slice(part2);
+        raw_http.extend_from_slice(b"\r\n0\r\n\r\n");
+
+        let parsed =
+            parse_http_json_response(&raw_http, "/json/list").expect("split UTF-8 chunks decode");
+        assert_eq!(parsed[0]["title"].as_str(), Some("🚀 日本語"));
+    }
+
+    #[test]
+    fn decode_chunked_body_errors_when_trailing_crlf_missing() {
+        let err_eof =
+            decode_chunked_body(b"5\r\nhello").expect_err("missing trailing CRLF at EOF must fail");
+        assert!(err_eof.contains("trailing"), "err={err_eof}");
+
+        let err_bad = decode_chunked_body(b"5\r\nhelloXX0\r\n\r\n")
+            .expect_err("invalid chunk terminator must fail");
+        assert!(err_bad.contains("trailing"), "err={err_bad}");
+    }
 }

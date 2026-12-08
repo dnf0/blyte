@@ -104,18 +104,30 @@ impl CdpClient {
                     if let Some(resp_id) = parsed.get("id").and_then(|v| v.as_u64()) {
                         if resp_id == id {
                             if let Some(err_obj) = parsed.get("error") {
-                                let code =
-                                    err_obj.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
+                                let code = err_obj
+                                    .get("code")
+                                    .and_then(|v| v.as_i64())
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "CDP error response for {method} is missing integer `error.code`"
+                                        )
+                                    })?;
                                 let message = err_obj
                                     .get("message")
                                     .and_then(|v| v.as_str())
-                                    .unwrap_or("unknown CDP error");
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "CDP error response for {method} is missing string `error.message`"
+                                        )
+                                    })?;
                                 return Err(format!("CDP error in {method} ({code}): {message}"));
                             }
-                            return Ok(parsed.get("result").cloned().unwrap_or_else(|| json!({})));
+                            return parsed.get("result").cloned().ok_or_else(|| {
+                                format!("CDP response for {method} is missing `result`")
+                            });
                         }
                     } else {
-                        self.handle_event(&parsed);
+                        self.handle_event(&parsed)?;
                     }
                 }
                 WsMessage::Binary(_) => {}
@@ -134,9 +146,13 @@ impl CdpClient {
     }
 
     /// Waits up to `timeout` for a new `Page.loadEventFired` beyond `prev_load_count`.
-    pub fn wait_for_load(&mut self, prev_load_count: u64, timeout: Duration) -> bool {
+    pub fn wait_for_load(
+        &mut self,
+        prev_load_count: u64,
+        timeout: Duration,
+    ) -> Result<bool, String> {
         if self.load_events > prev_load_count {
-            return true;
+            return Ok(true);
         }
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
@@ -145,36 +161,37 @@ impl CdpClient {
             match self.ws.recv_with_timeout(step) {
                 Ok(Some(WsMessage::Text(text))) => {
                     if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
-                        self.handle_event(&parsed);
+                        self.handle_event(&parsed)?;
                         if self.load_events > prev_load_count {
-                            return true;
+                            return Ok(true);
                         }
                     }
                 }
-                Ok(Some(WsMessage::Close(_, _))) => return false,
+                Ok(Some(WsMessage::Close(_, _))) => return Ok(false),
                 Ok(Some(WsMessage::Binary(_))) => {}
                 Ok(None) => {}
-                Err(_) => return false,
+                Err(_) => return Ok(false),
             }
         }
-        self.load_events > prev_load_count
+        Ok(self.load_events > prev_load_count)
     }
 
     /// Drains any pending CDP events arriving within `timeout`.
-    pub fn drain_events(&mut self, timeout: Duration) {
+    pub fn drain_events(&mut self, timeout: Duration) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match self.ws.recv_with_timeout(remaining) {
                 Ok(Some(WsMessage::Text(text))) => {
                     if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
-                        self.handle_event(&parsed);
+                        self.handle_event(&parsed)?;
                     }
                 }
                 Ok(Some(WsMessage::Binary(_))) => {}
                 Ok(Some(WsMessage::Close(_, _))) | Ok(None) | Err(_) => break,
             }
         }
+        Ok(())
     }
 
     /// Returns captured console entries and optionally clears the buffer.
@@ -196,9 +213,9 @@ impl CdpClient {
         let _ = self.ws.send_close(1000, "session closed");
     }
 
-    fn handle_event(&mut self, event: &Value) {
+    fn handle_event(&mut self, event: &Value) -> Result<(), String> {
         let Some(method) = event.get("method").and_then(|v| v.as_str()) else {
-            return;
+            return Ok(());
         };
         let params = event.get("params");
         match method {
@@ -210,7 +227,10 @@ impl CdpClient {
                     let level = params
                         .get("type")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("log")
+                        .ok_or_else(|| {
+                            "Runtime.consoleAPICalled event is missing string `params.type`"
+                                .to_string()
+                        })?
                         .to_string();
                     let text = format_console_args(params.get("args"));
                     let (source, line) = extract_stack_origin(params.get("stackTrace"));
@@ -227,7 +247,10 @@ impl CdpClient {
                     let base_text = details
                         .get("text")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("Uncaught exception");
+                        .ok_or_else(|| {
+                            "Runtime.exceptionThrown event is missing string `exceptionDetails.text`"
+                                .to_string()
+                        })?;
                     let exc_desc = details
                         .get("exception")
                         .and_then(|e| {
@@ -264,6 +287,7 @@ impl CdpClient {
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn push_console(&mut self, entry: ConsoleEntry) {

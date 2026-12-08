@@ -212,12 +212,16 @@ pub fn parse_loopback_ws_url(raw: &str) -> Result<LoopbackWsUrl, String> {
     })
 }
 
-fn next_pseudo_random_bytes<const N: usize>() -> [u8; N] {
+fn next_pseudo_random_bytes<const N: usize>() -> Result<[u8; N], String> {
+    next_pseudo_random_bytes_at(SystemTime::now())
+}
+
+fn next_pseudo_random_bytes_at<const N: usize>(now: SystemTime) -> Result<[u8; N], String> {
     let mut seed = Vec::with_capacity(40);
-    let nanos = SystemTime::now()
+    let nanos = now
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_err(|e| format!("system clock is before UNIX_EPOCH: {e}"))?;
     let counter = ENTROPY_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let stack_addr = (&counter as *const u64) as usize;
@@ -231,7 +235,7 @@ fn next_pseudo_random_bytes<const N: usize>() -> [u8; N] {
     for (i, slot) in out.iter_mut().enumerate() {
         *slot = digest[i % digest.len()];
     }
-    out
+    Ok(out)
 }
 
 /// Minimal synchronous RFC 6455 WebSocket client over loopback TCP.
@@ -260,7 +264,7 @@ impl WsClient {
             .map_err(|e| format!("failed to set WebSocket write timeout: {e}"))?;
         let _ = stream.set_nodelay(true);
 
-        let key_bytes: [u8; 16] = next_pseudo_random_bytes();
+        let key_bytes: [u8; 16] = next_pseudo_random_bytes()?;
         let client_key = base64_encode(&key_bytes);
         let expected_accept = compute_accept_key(&client_key);
 
@@ -387,7 +391,7 @@ impl WsClient {
             header.extend_from_slice(&(len as u64).to_be_bytes());
         }
 
-        let mask: [u8; 4] = next_pseudo_random_bytes();
+        let mask: [u8; 4] = next_pseudo_random_bytes()?;
         header.extend_from_slice(&mask);
 
         let mut masked = Vec::with_capacity(len);
@@ -649,8 +653,12 @@ fn verify_handshake_response(raw_headers: &str, expected_accept: &str) -> Result
         return Err("empty WebSocket handshake response".to_string());
     };
     let mut status_parts = status_line.split_whitespace();
-    let http_ver = status_parts.next().unwrap_or("");
-    let status_code = status_parts.next().unwrap_or("");
+    let http_ver = status_parts.next().ok_or_else(|| {
+        format!("WebSocket handshake status line is missing HTTP version: `{status_line}`")
+    })?;
+    let status_code = status_parts.next().ok_or_else(|| {
+        format!("WebSocket handshake status line is missing status code: `{status_line}`")
+    })?;
     if !http_ver.starts_with("HTTP/1.") || status_code != "101" {
         return Err(format!("WebSocket upgrade rejected: {status_line}"));
     }
@@ -757,5 +765,24 @@ mod tests {
                 "expected rejection for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn next_pseudo_random_bytes_errors_before_unix_epoch() {
+        let before_epoch = UNIX_EPOCH - Duration::from_secs(1);
+        let err = next_pseudo_random_bytes_at::<16>(before_epoch)
+            .expect_err("clock before UNIX_EPOCH must fail");
+        assert!(err.contains("UNIX_EPOCH"), "err={err}");
+    }
+
+    #[test]
+    fn verify_handshake_response_errors_when_http_version_or_status_code_missing() {
+        let err_ver = verify_handshake_response("\r\n\r\n", "accept")
+            .expect_err("missing HTTP version must fail");
+        assert!(err_ver.contains("HTTP version"), "err={err_ver}");
+
+        let err_code = verify_handshake_response("HTTP/1.1\r\n\r\n", "accept")
+            .expect_err("missing status code must fail");
+        assert!(err_code.contains("status code"), "err={err_code}");
     }
 }

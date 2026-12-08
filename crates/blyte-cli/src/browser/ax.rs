@@ -61,7 +61,7 @@ pub fn normalize_ref(target: &str) -> Option<String> {
 }
 
 /// Parses a CDP `Accessibility.getFullAXTree` result into a compact snapshot using default caps.
-pub fn parse_ax_tree(result: &Value) -> AxSnapshot {
+pub fn parse_ax_tree(result: &Value) -> Result<AxSnapshot, String> {
     parse_ax_tree_with_limits(
         result,
         DEFAULT_MAX_SNAPSHOT_BYTES,
@@ -70,14 +70,18 @@ pub fn parse_ax_tree(result: &Value) -> AxSnapshot {
 }
 
 /// Parses a CDP `Accessibility.getFullAXTree` result with explicit byte and line caps.
-pub fn parse_ax_tree_with_limits(result: &Value, max_bytes: usize, max_nodes: usize) -> AxSnapshot {
+pub fn parse_ax_tree_with_limits(
+    result: &Value,
+    max_bytes: usize,
+    max_nodes: usize,
+) -> Result<AxSnapshot, String> {
     let Some(raw_nodes) = result.get("nodes").and_then(|v| v.as_array()) else {
-        return AxSnapshot {
+        return Ok(AxSnapshot {
             text: "(empty accessibility tree)".to_string(),
             refs: HashMap::new(),
             elements: Vec::new(),
             truncated: false,
-        };
+        });
     };
 
     let mut nodes_by_id: HashMap<&str, AxNode<'_>> = HashMap::with_capacity(raw_nodes.len());
@@ -85,7 +89,7 @@ pub fn parse_ax_tree_with_limits(result: &Value, max_bytes: usize, max_nodes: us
     let mut referenced_children: HashSet<&str> = HashSet::new();
 
     for raw in raw_nodes {
-        let Some(node) = extract_node(raw) else {
+        let Some(node) = extract_node(raw)? else {
             continue;
         };
         for &cid in &node.child_ids {
@@ -127,12 +131,12 @@ pub fn parse_ax_tree_with_limits(result: &Value, max_bytes: usize, max_nodes: us
     }
 
     if state.lines.is_empty() {
-        return AxSnapshot {
+        return Ok(AxSnapshot {
             text: "(no accessible elements)".to_string(),
             refs: state.refs,
             elements: state.elements,
             truncated: state.truncated,
-        };
+        });
     }
 
     let mut text = state.lines.join("\n");
@@ -140,12 +144,12 @@ pub fn parse_ax_tree_with_limits(result: &Value, max_bytes: usize, max_nodes: us
         text.push_str("\n... [snapshot truncated]");
     }
 
-    AxSnapshot {
+    Ok(AxSnapshot {
         text,
         refs: state.refs,
         elements: state.elements,
         truncated: state.truncated,
-    }
+    })
 }
 
 struct RenderState<'a> {
@@ -294,8 +298,10 @@ impl<'a> RenderState<'a> {
     }
 }
 
-fn extract_node<'a>(raw: &'a Value) -> Option<AxNode<'a>> {
-    let node_id = raw.get("nodeId").and_then(|v| v.as_str())?;
+fn extract_node<'a>(raw: &'a Value) -> Result<Option<AxNode<'a>>, String> {
+    let Some(node_id) = raw.get("nodeId").and_then(|v| v.as_str()) else {
+        return Ok(None);
+    };
     let ignored = raw
         .get("ignored")
         .and_then(|v| v.as_bool())
@@ -304,7 +310,7 @@ fn extract_node<'a>(raw: &'a Value) -> Option<AxNode<'a>> {
         .get("role")
         .and_then(|r| r.get("value"))
         .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
+        .ok_or_else(|| format!("AXNode `{node_id}` is missing string `role.value`"))?;
     let name = raw
         .get("name")
         .and_then(|n| n.get("value"))
@@ -376,7 +382,7 @@ fn extract_node<'a>(raw: &'a Value) -> Option<AxNode<'a>> {
         }
     }
 
-    Some(AxNode {
+    Ok(Some(AxNode {
         node_id,
         ignored,
         role,
@@ -386,7 +392,7 @@ fn extract_node<'a>(raw: &'a Value) -> Option<AxNode<'a>> {
         child_ids,
         states,
         level,
-    })
+    }))
 }
 
 fn ax_value_to_string(v: &Value) -> Option<String> {
@@ -571,7 +577,7 @@ mod tests {
             ]
         });
 
-        let snap = parse_ax_tree(&tree);
+        let snap = parse_ax_tree(&tree).expect("valid ax tree");
         assert!(!snap.truncated);
         assert_eq!(snap.refs.get("e1"), Some(&101));
         assert_eq!(snap.refs.get("e2"), Some(&102));
@@ -597,5 +603,34 @@ mod tests {
             "redundant StaticText child should not duplicate button name: {}",
             snap.text
         );
+    }
+
+    #[test]
+    fn parse_ax_tree_errors_when_role_value_is_missing_or_non_string() {
+        let missing_role = json!({
+            "nodes": [
+                {
+                    "nodeId": "1",
+                    "ignored": false,
+                    "name": { "value": "No Role" },
+                    "childIds": []
+                }
+            ]
+        });
+        let err = parse_ax_tree(&missing_role).expect_err("missing role.value must fail");
+        assert!(err.contains("role.value"), "err={err}");
+
+        let non_string_role = json!({
+            "nodes": [
+                {
+                    "nodeId": "2",
+                    "ignored": false,
+                    "role": { "value": 42 },
+                    "childIds": []
+                }
+            ]
+        });
+        let err = parse_ax_tree(&non_string_role).expect_err("non-string role.value must fail");
+        assert!(err.contains("role.value"), "err={err}");
     }
 }

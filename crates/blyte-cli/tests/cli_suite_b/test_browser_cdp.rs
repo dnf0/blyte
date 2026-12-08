@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use blyte_cli::attachments::base64_encode;
 use blyte_cli::browser::ax::{normalize_ref, parse_ax_tree_with_limits};
-use blyte_cli::browser::cdp::MAX_CONSOLE_ENTRIES;
+use blyte_cli::browser::cdp::{CdpClient, MAX_CONSOLE_ENTRIES};
 use blyte_cli::browser::launch::{
     build_chrome_args, discover_browser_binary_with, parse_devtools_listening_line, LaunchConfig,
     LaunchedBrowser, BROWSER_BIN_ENV,
@@ -815,7 +815,8 @@ fn ax_snapshot_truncates_cleanly_and_helpers_parse_png() {
             "childIds": []
         }));
     }
-    let snap = parse_ax_tree_with_limits(&json!({ "nodes": nodes }), 200, 100);
+    let snap =
+        parse_ax_tree_with_limits(&json!({ "nodes": nodes }), 200, 100).expect("valid ax tree");
     assert!(snap.truncated);
     assert!(snap.text.contains("[snapshot truncated]"));
     assert_eq!(normalize_ref("[e1]"), Some("e1".to_string()));
@@ -882,4 +883,257 @@ fn launched_browser_discovers_page_target_and_cleans_up_temp_profile_on_drop() {
         profile_dir.display()
     );
     http_server.join().expect("mock devtools http exited");
+}
+
+#[test]
+fn cdp_client_errors_on_malformed_error_and_missing_result_responses() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let (_, key) = read_http_upgrade_request(&mut stream);
+        send_http_upgrade_response(&mut stream, &key);
+
+        while let Some((op, _, payload)) = read_client_ws_frame(&mut stream) {
+            if op == 0x8 {
+                write_server_ws_frame(&mut stream, true, 0x8, &[0x03, 0xE8]);
+                break;
+            }
+            if op != 0x1 {
+                continue;
+            }
+            let msg: Value = serde_json::from_slice(&payload).unwrap();
+            let id = msg["id"].as_u64().unwrap();
+            let method = msg["method"].as_str().unwrap();
+            let resp = match method {
+                "Test.missingErrorCode" => json!({
+                    "id": id,
+                    "error": { "message": "boom" }
+                }),
+                "Test.missingErrorMessage" => json!({
+                    "id": id,
+                    "error": { "code": -32000 }
+                }),
+                "Test.missingResult" => json!({
+                    "id": id
+                }),
+                _ => json!({ "id": id, "result": {} }),
+            };
+            write_server_ws_frame(&mut stream, true, 0x1, resp.to_string().as_bytes());
+        }
+    });
+
+    let ws_url = format!("ws://127.0.0.1:{port}/cdp-errors");
+    let mut client = CdpClient::connect(&ws_url).expect("connect cdp");
+
+    let err_code = client
+        .send("Test.missingErrorCode", json!({}))
+        .expect_err("missing error.code must fail");
+    assert!(err_code.contains("error.code"), "err={err_code}");
+
+    let err_msg = client
+        .send("Test.missingErrorMessage", json!({}))
+        .expect_err("missing error.message must fail");
+    assert!(err_msg.contains("error.message"), "err={err_msg}");
+
+    let err_result = client
+        .send("Test.missingResult", json!({}))
+        .expect_err("missing result must fail");
+    assert!(err_result.contains("result"), "err={err_result}");
+
+    client.close();
+    server.join().unwrap();
+}
+
+#[test]
+fn cdp_client_errors_on_malformed_console_and_exception_events() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let (_, key) = read_http_upgrade_request(&mut stream);
+        send_http_upgrade_response(&mut stream, &key);
+
+        while let Some((op, _, payload)) = read_client_ws_frame(&mut stream) {
+            if op == 0x8 {
+                write_server_ws_frame(&mut stream, true, 0x8, &[0x03, 0xE8]);
+                break;
+            }
+            if op != 0x1 {
+                continue;
+            }
+            let msg: Value = serde_json::from_slice(&payload).unwrap();
+            let id = msg["id"].as_u64().unwrap();
+            let method = msg["method"].as_str().unwrap();
+            match method {
+                "Test.consoleMissingType" => {
+                    let evt = json!({
+                        "method": "Runtime.consoleAPICalled",
+                        "params": {
+                            "args": [{ "type": "string", "value": "hi" }]
+                        }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, evt.to_string().as_bytes());
+                }
+                "Test.exceptionMissingText" => {
+                    let evt = json!({
+                        "method": "Runtime.exceptionThrown",
+                        "params": {
+                            "exceptionDetails": {
+                                "exception": { "description": "ReferenceError: x" }
+                            }
+                        }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, evt.to_string().as_bytes());
+                }
+                _ => {
+                    let resp = json!({ "id": id, "result": {} });
+                    write_server_ws_frame(&mut stream, true, 0x1, resp.to_string().as_bytes());
+                }
+            }
+        }
+    });
+
+    let ws_url = format!("ws://127.0.0.1:{port}/cdp-events");
+    let mut client = CdpClient::connect(&ws_url).expect("connect cdp");
+
+    let err_console = client
+        .send("Test.consoleMissingType", json!({}))
+        .expect_err("console event missing type must fail");
+    assert!(err_console.contains("params.type"), "err={err_console}");
+
+    let err_exc = client
+        .send("Test.exceptionMissingText", json!({}))
+        .expect_err("exception event missing text must fail");
+    assert!(err_exc.contains("exceptionDetails.text"), "err={err_exc}");
+
+    client.close();
+    server.join().unwrap();
+}
+
+#[test]
+fn browser_session_errors_on_missing_eval_and_page_meta_fields() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let meta_mode = Arc::new(Mutex::new("missing_title"));
+    let server_meta_mode = Arc::clone(&meta_mode);
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let (_, key) = read_http_upgrade_request(&mut stream);
+        send_http_upgrade_response(&mut stream, &key);
+
+        while let Some((op, _, payload)) = read_client_ws_frame(&mut stream) {
+            if op == 0x8 {
+                write_server_ws_frame(&mut stream, true, 0x8, &[0x03, 0xE8]);
+                break;
+            }
+            if op != 0x1 {
+                continue;
+            }
+            let msg: Value = serde_json::from_slice(&payload).unwrap();
+            let id = msg["id"].as_u64().unwrap();
+            let method = msg["method"].as_str().unwrap();
+            let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+
+            let resp = match method {
+                "Page.enable" | "Runtime.enable" | "DOM.enable" | "Accessibility.enable" => {
+                    json!({ "id": id, "result": {} })
+                }
+                "Accessibility.getFullAXTree" => {
+                    json!({
+                        "id": id,
+                        "result": {
+                            "nodes": [
+                                {
+                                    "nodeId": "1",
+                                    "ignored": false,
+                                    "role": { "value": "RootWebArea" },
+                                    "name": { "value": "Test" },
+                                    "childIds": []
+                                }
+                            ]
+                        }
+                    })
+                }
+                "Runtime.evaluate" => {
+                    let expr = params["expression"].as_str().unwrap_or("");
+                    if expr.contains("window.scroll") {
+                        json!({ "id": id, "result": { "result": { "type": "object" } } })
+                    } else if expr == "empty_exception" {
+                        json!({ "id": id, "result": { "exceptionDetails": {} } })
+                    } else if expr == "missing_remote_type" {
+                        json!({ "id": id, "result": { "result": {} } })
+                    } else if expr.contains("querySelector") && expr.contains("focus()") {
+                        json!({ "id": id, "result": { "result": { "type": "string", "value": "yes" } } })
+                    } else if expr.contains("document.title") && expr.contains("location.href") {
+                        let mode = *server_meta_mode.lock().unwrap();
+                        let val = match mode {
+                            "missing_title" => json!({ "url": "http://localhost:3000/" }),
+                            "missing_url" => json!({ "title": "Home" }),
+                            "empty_url" => json!({ "title": "Home", "url": "" }),
+                            _ => json!({ "title": "Home", "url": "http://localhost:3000/" }),
+                        };
+                        json!({
+                            "id": id,
+                            "result": { "result": { "type": "object", "value": val } }
+                        })
+                    } else {
+                        json!({ "id": id, "result": { "result": { "type": "undefined" } } })
+                    }
+                }
+                _ => json!({ "id": id, "result": {} }),
+            };
+            write_server_ws_frame(&mut stream, true, 0x1, resp.to_string().as_bytes());
+        }
+    });
+
+    let ws_url = format!("ws://127.0.0.1:{port}/session-errors");
+    let mut session = BrowserSession::connect_cdp(&ws_url).expect("connect session");
+
+    let scroll_err = session
+        .scroll(ScrollDirection::Down, Some(100))
+        .expect_err("scroll missing result.value must fail");
+    assert!(scroll_err.contains("result.value"), "err={scroll_err}");
+
+    let exc_err = session
+        .eval("empty_exception")
+        .expect_err("exceptionDetails missing description and text must fail");
+    assert!(
+        exc_err.contains("exception.description") && exc_err.contains("text"),
+        "err={exc_err}"
+    );
+
+    let type_err = session
+        .eval("missing_remote_type")
+        .expect_err("RemoteObject missing type must fail");
+    assert!(type_err.contains("type"), "err={type_err}");
+
+    let focus_err = session
+        .type_text("input#q", "hello", false, false)
+        .expect_err("focus_css_selector non-boolean result.value must fail");
+    assert!(focus_err.contains("result.value"), "err={focus_err}");
+
+    *meta_mode.lock().unwrap() = "missing_title";
+    let title_err = session
+        .snapshot()
+        .expect_err("page metadata missing title must fail");
+    assert!(title_err.contains("title"), "err={title_err}");
+
+    *meta_mode.lock().unwrap() = "missing_url";
+    let missing_url_err = session
+        .snapshot()
+        .expect_err("page metadata missing url must fail");
+    assert!(missing_url_err.contains("url"), "err={missing_url_err}");
+
+    *meta_mode.lock().unwrap() = "empty_url";
+    let empty_url_err = session
+        .snapshot()
+        .expect_err("page metadata empty url must fail");
+    assert!(empty_url_err.contains("url"), "err={empty_url_err}");
+
+    session.close().unwrap();
+    server.join().unwrap();
 }
