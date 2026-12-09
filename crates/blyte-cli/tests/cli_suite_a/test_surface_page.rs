@@ -26309,7 +26309,7 @@ const assert = require("assert");
 }
 
 #[test]
-fn workspace_rail_add_button_opens_switcher_and_focuses_start_folder() {
+fn workspace_rail_add_button_toggles_inline_start_form_tab_complete_and_create_confirm() {
     let html = load_surface_html();
     assert!(
         html.contains("id=\"workspace-rail-add\"")
@@ -26318,8 +26318,15 @@ fn workspace_rail_add_button_opens_switcher_and_focuses_start_folder() {
         "surface HTML must contain #workspace-rail-add with expected title and aria-label"
     );
     assert!(
-        html.contains(".workspace-rail-add {"),
-        "surface CSS must style .workspace-rail-add"
+        html.contains("id=\"rail-start-form\"")
+            && html.contains("id=\"rail-start-folder\"")
+            && html.contains("spellcheck=\"false\"")
+            && html.contains("id=\"rail-start-submit\""),
+        "surface HTML must contain inline #rail-start-form inside #workspace-rail"
+    );
+    assert!(
+        html.contains(".workspace-rail-add {") && html.contains(".rail-start-form {"),
+        "surface CSS must style .workspace-rail-add and .rail-start-form"
     );
 
     let harness = r##"
@@ -26336,12 +26343,14 @@ const assert = require("assert");
       className: "",
       type: "",
       value: "",
-      hidden: id === "surface-switcher-list",
+      hidden: id === "surface-switcher-list" || id === "rail-start-form" || id === "rail-start-completions" || id === "rail-start-hint" || id === "rail-start-error",
       disabled: false,
+      spellcheck: id !== "rail-start-folder",
       dataset: {},
       style: {},
       children: [],
       focusCount: 0,
+      selectionRange: null,
       scrollIntoViewCount: 0,
       _text: "",
       get textContent() { return this._text; },
@@ -26360,7 +26369,11 @@ const assert = require("assert");
       getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
       removeAttribute(k) { attrs.delete(k); },
       appendChild(child) { this.children.push(child); return child; },
-      focus() { this.focusCount += 1; },
+      focus() {
+        this.focusCount += 1;
+        global.document.activeElement = this;
+      },
+      setSelectionRange(start, end) { this.selectionRange = [start, end]; },
       scrollIntoView() { this.scrollIntoViewCount += 1; },
       querySelector() { return null; },
       querySelectorAll() { return []; },
@@ -26376,35 +26389,45 @@ const assert = require("assert");
     };
   }
 
-  function collectNodes(root, out = []) {
-    for (const child of root.children) {
-      out.push(child);
-      collectNodes(child, out);
+  function fireKeydown(el, props) {
+    let prevented = false;
+    let stopped = false;
+    const ev = Object.assign({
+      target: el,
+      preventDefault() { prevented = true; },
+      stopPropagation() { stopped = true; },
+    }, props);
+    for (const fn of (el.listeners.get("keydown") || [])) {
+      fn(ev);
     }
-    return out;
+    return { prevented, stopped };
   }
 
   const elements = {};
   function getEl(id) {
-    if (!elements[id]) elements[id] = makeDomEl("div", id);
+    if (!elements[id]) elements[id] = makeDomEl(id.includes("input") || id.includes("folder") ? "input" : "div", id);
     return elements[id];
   }
   const docListeners = new Map();
+  let navigatedHref = "";
 
   global.window = {
     innerHeight: 800,
-    location: { origin: "http://127.0.0.1:4100", href: "http://127.0.0.1:4100/", hash: "", pathname: "/", search: "" },
+    location: {
+      origin: "http://127.0.0.1:4100",
+      get href() { return navigatedHref || "http://127.0.0.1:4100/"; },
+      set href(v) { navigatedHref = String(v); },
+      hash: "",
+      pathname: "/",
+      search: "",
+      reload() {},
+    },
     addEventListener() {},
   };
   global.document = {
+    activeElement: null,
     createElement(tag) { return makeDomEl(tag, ""); },
-    getElementById(id) {
-      if (id === "surface-start-folder") {
-        const nodes = collectNodes(getEl("surface-switcher-list"));
-        return nodes.find(n => n.id === "surface-start-folder") || null;
-      }
-      return getEl(id);
-    },
+    getElementById(id) { return getEl(id); },
     querySelector() { return null; },
     querySelectorAll() { return []; },
     addEventListener(ev, fn) {
@@ -26413,68 +26436,138 @@ const assert = require("assert");
     },
   };
 
-  global.fetch = async (url) => {
-    if (url === "/api/surfaces") {
+  const fetchCalls = [];
+  let startAttempt = 0;
+  global.fetch = async (url, opts) => {
+    fetchCalls.push({ url, opts });
+    if (url.startsWith("/api/folders/complete?prefix=")) {
+      const prefix = decodeURIComponent(url.slice("/api/folders/complete?prefix=".length));
+      if (prefix === "/tmp/r") {
+        return {
+          ok: true,
+          status: 200,
+          async json() { return { matches: ["/tmp/repos/"], common_prefix: "/tmp/repos/" }; },
+        };
+      }
+      if (prefix === "/tmp/repos/") {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              matches: ["/tmp/repos/alpha/", "/tmp/repos/beta/"],
+              common_prefix: "/tmp/repos/",
+            };
+          },
+        };
+      }
+      return { ok: true, status: 200, async json() { return { matches: [], common_prefix: null }; } };
+    }
+    if (url === "/api/surfaces/start") {
+      startAttempt += 1;
+      const body = JSON.parse(opts.body);
+      if (startAttempt === 1) {
+        assert.strictEqual(body.folder, "/tmp/brand-new-dir");
+        assert.strictEqual(body.create_if_missing, undefined);
+        return {
+          ok: false,
+          status: 404,
+          async text() {
+            return JSON.stringify({ code: "folder_not_found", path: "/tmp/brand-new-dir", error: "not found" });
+          },
+        };
+      }
+      assert.strictEqual(body.folder, "/tmp/brand-new-dir");
+      assert.strictEqual(body.create_if_missing, true);
       return {
         ok: true,
         status: 200,
-        async json() {
-          return {
-            surfaces: [
-              {
-                id: "surf-1",
-                name: "repo-a",
-                root: "/tmp/repo-a",
-                branch: "main",
-                doing: "",
-                state: "idle",
-                current: true,
-                url: "http://127.0.0.1:4100/",
-              },
-            ],
-            stopped: [],
-            folders: [],
-          };
-        },
+        async json() { return { url: "http://127.0.0.1:4202/#token=newtok" }; },
       };
+    }
+    if (url === "/api/surfaces") {
+      return { ok: true, status: 200, async json() { return { surfaces: [], stopped: [], folders: [] }; } };
     }
     throw new Error("unexpected fetch: " + url);
   };
 
+  surfaceToken = "tok-rail-inline";
   bindEvents();
 
   const railAddBtn = getEl("workspace-rail-add");
+  const railForm = getEl("rail-start-form");
+  const railInput = getEl("rail-start-folder");
+  const railSubmit = getEl("rail-start-submit");
+  const railCompletions = getEl("rail-start-completions");
+  const railHint = getEl("rail-start-hint");
   const switcherList = getEl("surface-switcher-list");
+
+  assert.strictEqual(railForm.hidden, true);
   assert.strictEqual(surfaceSwitcherOpen, false);
   assert.strictEqual(switcherList.hidden, true);
 
   let stopped = false;
-  const clickEvent = {
+  railAddBtn.listeners.get("click")[0]({
     target: railAddBtn,
     stopPropagation() { stopped = true; },
-  };
-  railAddBtn.listeners.get("click")[0](clickEvent);
-  if (!stopped) {
-    for (const fn of (docListeners.get("click") || [])) {
-      fn(clickEvent);
-    }
-  }
-
+  });
   assert.strictEqual(stopped, true);
-  assert.strictEqual(surfaceSwitcherOpen, true);
-  assert.strictEqual(switcherList.hidden, false);
+  assert.strictEqual(railStartFormOpen, true);
+  assert.strictEqual(railForm.hidden, false);
+  assert.strictEqual(railAddBtn.getAttribute("aria-expanded"), "true");
+  assert.strictEqual(surfaceSwitcherOpen, false, "rail + must NOT open top-bar #surface-switcher");
+  assert.strictEqual(switcherList.hidden, true, "top-bar #surface-switcher-list must stay hidden");
+  assert.strictEqual(global.document.activeElement, railInput);
 
-  const initialFolderInput = document.getElementById("surface-start-folder");
-  assert.ok(initialFolderInput, "start-in-folder input must be rendered immediately");
-  assert.ok(initialFolderInput.focusCount >= 1, "start-in-folder input must be focused immediately");
+  railInput.value = "/tmp/r";
+  const tabRes = fireKeydown(railInput, { key: "Tab" });
+  assert.strictEqual(tabRes.prevented, true);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(railInput.value, "/tmp/repos/");
+  assert.strictEqual(railCompletions.hidden, false);
+  assert.deepStrictEqual(railCompletions.children.map(c => c.textContent), ["alpha/", "beta/"]);
 
-  await new Promise((r) => setImmediate(r));
+  sessionBusy = true;
+  const esc1 = fireKeydown(railInput, { key: "Escape" });
+  assert.strictEqual(esc1.prevented, true);
+  assert.strictEqual(esc1.stopped, true);
+  assert.strictEqual(railCompletions.hidden, true);
+  assert.strictEqual(railStartFormOpen, true, "first Escape closes completions only");
 
-  assert.strictEqual(surfaceSwitcherOpen, true);
-  assert.strictEqual(switcherList.hidden, false);
-  const refreshedFolderInput = document.getElementById("surface-start-folder");
-  assert.ok(refreshedFolderInput, "start-in-folder input must remain present after /api/surfaces resolves");
-  assert.ok(refreshedFolderInput.focusCount >= 1, "start-in-folder input must be focused after refresh");
+  const esc2 = fireKeydown(railInput, { key: "Escape" });
+  assert.strictEqual(esc2.prevented, true);
+  assert.strictEqual(esc2.stopped, true);
+  assert.strictEqual(railStartFormOpen, false, "second Escape collapses #rail-start-form");
+  assert.strictEqual(railForm.hidden, true);
+  assert.strictEqual(global.document.activeElement, railAddBtn);
+  assert.ok(!fetchCalls.some(c => c.url === "/api/session/cancel"), "Escape on rail form must not cancel active work");
+  sessionBusy = false;
+
+  railAddBtn.listeners.get("click")[0]({ target: railAddBtn, stopPropagation() {} });
+  assert.strictEqual(railStartFormOpen, true);
+  assert.strictEqual(railForm.hidden, false);
+
+  railInput.value = "/tmp/brand-new-dir";
+  for (const fn of (railInput.listeners.get("input") || [])) fn();
+  railSubmit.listeners.get("click")[0]({ target: railSubmit, stopPropagation() {} });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  assert.strictEqual(railSubmit.textContent, "Create & Start?");
+  assert.ok(railSubmit.className.includes("surface-switcher-start-confirm"), railSubmit.className);
+  assert.strictEqual(railSubmit.getAttribute("data-start-confirm"), "1");
+  assert.strictEqual(railHint.hidden, false);
+  assert.ok(railHint.textContent.includes("/tmp/brand-new-dir"));
+
+  railSubmit.listeners.get("click")[0]({ target: railSubmit, stopPropagation() {} });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  assert.strictEqual(startAttempt, 2);
+  assert.strictEqual(railStartFormOpen, false, "form must collapse after starting");
+  assert.strictEqual(railForm.hidden, true);
+  assert.ok(navigatedHref.startsWith("http://127.0.0.1:4202/"), navigatedHref);
 })().catch((err) => {
   console.error(err);
   process.exit(1);
@@ -26898,6 +26991,523 @@ const assert = require("assert");
   await new Promise(r => setImmediate(r));
   assert.strictEqual(folderInput.value, "/Users/dev/repos/zeta-app/");
   assert.strictEqual(completeList.hidden, true);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn composer_slash_commands_popover_autocomplete_execution_and_escape() {
+    let html = load_surface_html();
+    assert!(
+        html.contains("id=\"slash-cmd-popover\"") && html.contains("role=\"listbox\""),
+        "surface HTML must contain #slash-cmd-popover with role=listbox"
+    );
+    assert!(
+        html.contains(".slash-cmd-popover {"),
+        "surface CSS must style .slash-cmd-popover"
+    );
+
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  function makeEl(tag, id) {
+    const attrs = new Map();
+    const classes = new Set();
+    const listeners = new Map();
+    const el = {
+      tagName: String(tag || "div").toUpperCase(),
+      id: id || "",
+      className: "",
+      value: "",
+      hidden: id === "slash-cmd-popover" || id === "at-file-popover" || id === "shortcuts-modal" || id === "shortcuts-backdrop" || id === "rail-start-form" || id === "composer-shell-indicator",
+      disabled: false,
+      selectionStart: 0,
+      selectionEnd: 0,
+      innerHTML: "",
+      textContent: "",
+      dataset: {},
+      style: {},
+      scrollHeight: 40,
+      focusCount: 0,
+      clickCount: 0,
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
+        contains(c) { return classes.has(c); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      focus() {
+        this.focusCount += 1;
+        global.document.activeElement = this;
+      },
+      click() { this.clickCount += 1; },
+      setSelectionRange(s, e) {
+        this.selectionStart = s;
+        this.selectionEnd = e;
+      },
+      requestSubmit() {
+        for (const fn of (listeners.get("submit") || [])) {
+          fn({ preventDefault() {} });
+        }
+      },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      contains(target) { return target === this; },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      listeners,
+    };
+    return el;
+  }
+
+  const elements = {};
+  function getEl(id) {
+    if (!elements[id]) {
+      const tag = id === "conversation-input" ? "textarea" : (id === "conversation-form" ? "form" : "div");
+      elements[id] = makeEl(tag, id);
+    }
+    return elements[id];
+  }
+  const docListeners = new Map();
+  let navigatedHref = "";
+
+  global.window = {
+    innerHeight: 900,
+    location: {
+      origin: "http://127.0.0.1:4100",
+      get href() { return navigatedHref || "http://127.0.0.1:4100/"; },
+      set href(v) { navigatedHref = String(v); },
+      pathname: "/",
+      search: "",
+      hash: "",
+    },
+    history: { replaceState() {} },
+    addEventListener() {},
+  };
+  global.document = {
+    activeElement: null,
+    title: "blyte",
+    hidden: false,
+    createElement(tag) { return makeEl(tag, ""); },
+    getElementById(id) { return getEl(id); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener(ev, fn) {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    },
+  };
+
+  const baseSession = {
+    session_id: "sess-1",
+    surface_id: "surf-1",
+    repo: "blyte",
+    model: "claude-sonnet-4-6",
+    started_at: 1700000000,
+    effort: null,
+    effort_supported: true,
+    busy: false,
+    queued: 0,
+    last_seq: 0,
+  };
+
+  const calls = [];
+  global.fetch = async (url, opts) => {
+    calls.push({ url, opts });
+    if (url === "/api/session/clear") {
+      return { ok: true, status: 200, async json() { return baseSession; } };
+    }
+    if (url === "/api/surface/yolo") {
+      const body = JSON.parse(opts.body);
+      return { ok: true, status: 200, async json() { return { yolo: Boolean(body.enabled) }; } };
+    }
+    if (url === "/api/session/model") {
+      const body = JSON.parse(opts.body);
+      return { ok: true, status: 200, async json() { return Object.assign({}, baseSession, { model: body.model }); } };
+    }
+    if (url === "/api/session/effort") {
+      const body = JSON.parse(opts.body);
+      return { ok: true, status: 200, async json() { return Object.assign({}, baseSession, { effort: body.effort }); } };
+    }
+    if (url === "/api/surfaces/reload-all") {
+      return { ok: true, status: 200, async json() { return { reloaded: [], failed: [] }; } };
+    }
+    if (url === "/api/surfaces") {
+      return { ok: true, status: 200, async json() { return { surfaces: [], stopped: [], folders: [] }; } };
+    }
+    if (url === "/api/health/provider?force=1") {
+      return { ok: true, status: 200, async json() { return { status: "healthy" }; } };
+    }
+    if (url === "/api/session/messages") {
+      throw new Error("slash command must NOT POST /api/session/messages");
+    }
+    throw new Error("unexpected fetch: " + url);
+  };
+
+  surfaceToken = "tok-slash";
+  sessionState = Object.assign({}, baseSession);
+  modelsList = [
+    { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
+    { id: "claude-opus-4-6", label: "Claude Opus 4.6" },
+  ];
+  composerHistory.push("older prompt");
+  bindEvents();
+
+  const input = getEl("conversation-input");
+  const popover = getEl("slash-cmd-popover");
+
+  function setInputAndFire(val) {
+    input.value = val;
+    input.selectionStart = val.length;
+    input.selectionEnd = val.length;
+    for (const fn of (input.listeners.get("input") || [])) fn();
+  }
+
+  function fireKey(key, extra) {
+    let prevented = false;
+    let stopped = false;
+    const ev = Object.assign({
+      key,
+      target: input,
+      shiftKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      preventDefault() { prevented = true; },
+      stopPropagation() { stopped = true; },
+    }, extra || {});
+    for (const fn of (input.listeners.get("keydown") || [])) fn(ev);
+    return { prevented, stopped };
+  }
+
+  setInputAndFire("/cl");
+  assert.strictEqual(slashCmdPopoverOpen, true, "typing /cl must open #slash-cmd-popover");
+  assert.strictEqual(popover.hidden, false);
+  assert.ok(popover.innerHTML.includes("/clear"), popover.innerHTML);
+
+  const enterClear = fireKey("Enter");
+  assert.strictEqual(enterClear.prevented, true);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(input.value, "", "/clear must clear composer");
+  assert.strictEqual(slashCmdPopoverOpen, false);
+  assert.strictEqual(popover.hidden, true);
+  assert.ok(calls.some(c => c.url === "/api/session/clear"), "Enter on /cl must POST /api/session/clear");
+  assert.ok(!calls.some(c => c.url === "/api/session/messages"), "must NOT POST /api/session/messages");
+
+  setInputAndFire("/");
+  assert.strictEqual(slashCmdPopoverOpen, true);
+  const firstIdx = slashCmdActiveIndex;
+  const downEv = fireKey("ArrowDown");
+  assert.strictEqual(downEv.prevented, true);
+  assert.strictEqual(slashCmdActiveIndex, firstIdx + 1);
+  assert.strictEqual(input.value, "/", "ArrowDown while popover open must not trigger composer history");
+
+  setInputAndFire("/mo");
+  const tabEv = fireKey("Tab");
+  assert.strictEqual(tabEv.prevented, true);
+  assert.strictEqual(input.value, "/model ");
+  assert.strictEqual(slashCmdPopoverOpen, false, "trailing space after /model closes popover for argument entry");
+
+  input.value = "/model opus";
+  fireKey("Enter");
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(input.value, "");
+  assert.ok(
+    calls.some(c => c.url === "/api/session/model" && JSON.parse(c.opts.body).model === "claude-opus-4-6"),
+    "/model opus must switch to matching loaded model"
+  );
+
+  input.value = "/effort high";
+  fireKey("Enter");
+  await new Promise(r => setImmediate(r));
+  assert.ok(
+    calls.some(c => c.url === "/api/session/effort" && JSON.parse(c.opts.body).effort === "high"),
+    "/effort high must POST /api/session/effort"
+  );
+
+  setInputAndFire("/yolo");
+  fireKey("Enter");
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(input.value, "");
+  assert.ok(
+    calls.some(c => c.url === "/api/surface/yolo" && JSON.parse(c.opts.body).enabled === true),
+    "/yolo must toggle YOLO mode"
+  );
+  assert.strictEqual(surfaceYoloEnabled, true);
+
+  setInputAndFire("/shortcuts");
+  fireKey("Enter");
+  assert.strictEqual(input.value, "");
+  assert.strictEqual(shortcutsModalOpen, true, "/shortcuts must open shortcuts modal");
+  assert.strictEqual(getEl("shortcuts-modal").hidden, false);
+  closeShortcutsModal(false);
+
+  setInputAndFire("/new");
+  fireKey("Enter");
+  assert.strictEqual(railStartFormOpen, true, "/new must open inline #rail-start-form");
+  assert.strictEqual(getEl("rail-start-form").hidden, false);
+  closeRailStartForm(false);
+
+  setInputAndFire("/cost");
+  fireKey("Enter");
+  assert.strictEqual(getEl("usage-link").clickCount, 1, "/cost must open Usage panel");
+
+  sessionBusy = true;
+  setInputAndFire("/");
+  assert.strictEqual(slashCmdPopoverOpen, true);
+  const escEv = fireKey("Escape");
+  assert.strictEqual(escEv.prevented, true);
+  assert.strictEqual(escEv.stopped, true);
+  assert.strictEqual(slashCmdPopoverOpen, false);
+  assert.strictEqual(popover.hidden, true);
+  assert.ok(!calls.some(c => c.url === "/api/session/cancel"), "Escape on slash popover must not cancel active work");
+  sessionBusy = false;
+
+  setInputAndFire("!/clear");
+  assert.strictEqual(slashCmdPopoverOpen, false, "shell mode must not trigger slash popover");
+  assert.ok(!calls.some(c => c.url === "/api/session/messages"));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn inspector_changes_tab_fetches_diff_renders_diffstat_and_palette_navigation() {
+    let html = load_surface_html();
+    assert!(
+        html.contains("id=\"tab-changes\"") && html.contains("data-map-tab=\"changes\""),
+        "surface HTML must contain #tab-changes inside #map-tabs"
+    );
+    assert!(
+        html.contains("id=\"map-changes\""),
+        "surface HTML must contain #map-changes container"
+    );
+    assert!(
+        html.contains(".map-changes {"),
+        "surface CSS must style .map-changes"
+    );
+
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  function makeEl(tag, id) {
+    const attrs = new Map();
+    const classes = new Set();
+    const listeners = new Map();
+    const el = {
+      tagName: String(tag || "div").toUpperCase(),
+      id: id || "",
+      className: "",
+      value: "",
+      hidden: id === "map-changes" || id === "map-system" || id === "map-data" || id === "map-refresh",
+      disabled: false,
+      innerHTML: "",
+      textContent: id === "tab-changes" ? "Changes" : "",
+      dataset: id === "tab-changes" ? { mapTab: "changes", tab: "changes" } : (id === "tab-runs" ? { mapTab: "runs", tab: "runs" } : (id === "tab-map" ? { mapTab: "map", tab: "map" } : {})),
+      style: {},
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
+        contains(c) { return classes.has(c); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      querySelector() { return null; },
+      querySelectorAll(sel) {
+        if (id === "map-tabs" && sel === "[data-map-tab]") {
+          return [getEl("tab-runs"), getEl("tab-map"), getEl("tab-changes")];
+        }
+        return [];
+      },
+      closest() { return null; },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      listeners,
+    };
+    return el;
+  }
+
+  const elements = {};
+  function getEl(id) {
+    if (!elements[id]) elements[id] = makeEl("div", id);
+    return elements[id];
+  }
+  const docListeners = new Map();
+
+  global.window = {
+    innerHeight: 900,
+    location: { origin: "http://127.0.0.1:4100", href: "http://127.0.0.1:4100/", pathname: "/", search: "", hash: "" },
+    history: { replaceState() {} },
+    addEventListener() {},
+  };
+  global.document = {
+    title: "blyte",
+    hidden: false,
+    visibilityState: "visible",
+    createElement(tag) { return makeEl(tag, ""); },
+    getElementById(id) { return getEl(id); },
+    querySelector(sel) {
+      if (sel === ".map-pane-head") return getEl("map-pane-head");
+      if (sel === ".map-controls") return getEl("map-controls");
+      if (sel === ".workspace") return getEl("workspace");
+      if (sel === ".shell") return getEl("app");
+      if (sel === ".pane-right") return getEl("map-pane");
+      return null;
+    },
+    querySelectorAll() { return []; },
+    addEventListener(ev, fn) {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    },
+  };
+
+  let changesFixture = {
+    is_git: true,
+    branch: "feat/changes-tab",
+    files: [
+      { path: "src/lib.rs", status: "M", staged: false, insertions: 12, deletions: 3 },
+      { path: "src/new_file.rs", status: "A", staged: true, insertions: 40, deletions: 0 },
+    ],
+    truncated: false,
+  };
+  const fetchUrls = [];
+  global.fetch = async (url) => {
+    fetchUrls.push(String(url));
+    if (url === "/api/git/changes") {
+      return { ok: true, status: 200, async json() { return changesFixture; } };
+    }
+    if (url === "/api/git/diff?path=src%2Flib.rs") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            path: "src/lib.rs",
+            diff: "@@ -1,3 +1,4 @@\n-old_line();\n+new_line();\n unchanged();",
+            truncated: false,
+          };
+        },
+      };
+    }
+    if (url === "/api/proxy/surf-2/api/git/changes") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { is_git: true, branch: "other", files: [], truncated: false };
+        },
+      };
+    }
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+
+  surfaceToken = "tok-changes";
+  hostSurfaceId = "surf-1";
+  activeSurfaceId = "surf-1";
+  bindEvents();
+
+  const paletteItems = buildCommandPaletteItems();
+  const changesPaletteItem = paletteItems.find(i => i.title === "Switch to Changes");
+  assert.ok(changesPaletteItem, "Command Palette must include Switch to Changes");
+  assert.strictEqual(changesPaletteItem.shortcut, "Alt+5");
+
+  const mapTabs = getEl("map-tabs");
+  const tabChanges = getEl("tab-changes");
+  const mapChangesEl = getEl("map-changes");
+  const mapRefreshBtn = getEl("map-refresh");
+
+  mapTabs.listeners.get("click")[0]({
+    target: { closest(sel) { return sel.includes("data-map-tab") ? tabChanges : null; } },
+  });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  assert.strictEqual(mapTab, "changes");
+  assert.strictEqual(mapChangesEl.hidden, false);
+  assert.strictEqual(mapRefreshBtn.hidden, false, "Refresh button must be visible on Changes tab");
+  assert.strictEqual(tabChanges.textContent, "Changes (2)");
+  assert.ok(fetchUrls.includes("/api/git/changes"), fetchUrls.join(", "));
+  assert.ok(mapChangesEl.innerHTML.includes("src/lib.rs"), mapChangesEl.innerHTML);
+  assert.ok(mapChangesEl.innerHTML.includes("+12") && mapChangesEl.innerHTML.includes("-3"), mapChangesEl.innerHTML);
+  assert.ok(mapChangesEl.innerHTML.includes("diffstat-ins") && mapChangesEl.innerHTML.includes("diffstat-del"), mapChangesEl.innerHTML);
+  assert.ok(mapChangesEl.innerHTML.includes("changes-status-m") && mapChangesEl.innerHTML.includes("changes-status-a"), mapChangesEl.innerHTML);
+
+  mapChangesEl.listeners.get("click")[0]({
+    target: {
+      closest(sel) {
+        if (sel === "[data-change-path]") return { dataset: { changePath: "src/lib.rs" } };
+        return null;
+      },
+    },
+  });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  assert.ok(fetchUrls.includes("/api/git/diff?path=src%2Flib.rs"), fetchUrls.join(", "));
+  assert.ok(mapChangesEl.innerHTML.includes("map-diff-hunk"), mapChangesEl.innerHTML);
+  assert.ok(mapChangesEl.innerHTML.includes("map-diff-del") && mapChangesEl.innerHTML.includes("-old_line();"), mapChangesEl.innerHTML);
+  assert.ok(mapChangesEl.innerHTML.includes("map-diff-add") && mapChangesEl.innerHTML.includes("+new_line();"), mapChangesEl.innerHTML);
+
+  mapChangesEl.listeners.get("click")[0]({
+    target: {
+      closest(sel) {
+        if (sel === "[data-change-path]") return { dataset: { changePath: "src/lib.rs" } };
+        return null;
+      },
+    },
+  });
+  assert.ok(!mapChangesEl.innerHTML.includes("map-diff-add"), "second click must collapse inline diff");
+
+  changesFixture = { is_git: true, branch: "main", files: [], truncated: false };
+  mapRefreshBtn.listeners.get("click")[0]();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(tabChanges.textContent, "Changes");
+  assert.ok(mapChangesEl.innerHTML.includes("Working tree clean"), mapChangesEl.innerHTML);
+
+  changesFixture = { is_git: false, branch: null, files: [], truncated: false };
+  mapRefreshBtn.listeners.get("click")[0]();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.ok(mapChangesEl.innerHTML.includes("Not a git repository"), mapChangesEl.innerHTML);
+
+  setMapTab("runs");
+  assert.strictEqual(mapTab, "runs");
+  const keyListeners = docListeners.get("keydown") || [];
+  let alt5Prevented = false;
+  for (const fn of keyListeners) {
+    fn({
+      key: "5",
+      code: "Digit5",
+      altKey: true,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      target: makeEl("div", "body"),
+      preventDefault() { alt5Prevented = true; },
+    });
+  }
+  assert.strictEqual(alt5Prevented, true, "Alt+5 must switch to Changes tab");
+  assert.strictEqual(mapTab, "changes");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

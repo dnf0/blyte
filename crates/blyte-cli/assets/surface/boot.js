@@ -206,11 +206,66 @@
           if (e && typeof e.stopPropagation === "function") {
             e.stopPropagation();
           }
-          if (typeof openNewSurfaceFlow === "function") {
-            openNewSurfaceFlow();
-          } else if (typeof openSurfaceSwitcher === "function") {
-            openSurfaceSwitcher({ focusStartFolder: true });
+          if (typeof toggleRailStartForm === "function") {
+            toggleRailStartForm();
           }
+        });
+      }
+      const railStartForm = document.getElementById("rail-start-form");
+      const railStartInput = document.getElementById("rail-start-folder");
+      const railStartSubmit = document.getElementById("rail-start-submit");
+      if (railStartForm && railStartInput) {
+        railStartForm.addEventListener("submit", (e) => {
+          if (e && typeof e.preventDefault === "function") {
+            e.preventDefault();
+          }
+          const ctrl = getRailStartControls();
+          if (ctrl) {
+            surfaceStartControls = ctrl;
+          }
+          if (railStartSubmit && railStartSubmit.disabled) return;
+          closeFolderCompletions();
+          startSurfaceInFolder(railStartInput);
+        });
+        railStartInput.addEventListener("focus", () => {
+          const ctrl = getRailStartControls();
+          if (ctrl) {
+            surfaceStartControls = ctrl;
+          }
+        });
+        railStartInput.addEventListener("input", () => {
+          const ctrl = getRailStartControls();
+          if (ctrl) {
+            surfaceStartControls = ctrl;
+          }
+          surfaceStartFolderValue = railStartInput.value;
+          if (surfaceStartConfirmFolder !== null) {
+            clearSurfaceStartConfirm();
+            syncSurfaceStartControls();
+          }
+          scheduleFolderCompletions(railStartInput);
+        });
+        railStartInput.addEventListener("keydown", (e) => {
+          const ctrl = getRailStartControls();
+          if (ctrl) {
+            surfaceStartControls = ctrl;
+          }
+          handleFolderInputKeydown(e, railStartInput, railStartSubmit, () => {
+            closeRailStartForm(true);
+          });
+        });
+      }
+      if (railStartSubmit && railStartInput) {
+        railStartSubmit.addEventListener("click", (e) => {
+          if (e && typeof e.stopPropagation === "function") {
+            e.stopPropagation();
+          }
+          if (railStartSubmit.disabled) return;
+          const ctrl = getRailStartControls();
+          if (ctrl) {
+            surfaceStartControls = ctrl;
+          }
+          startSurfaceInFolder(railStartInput);
         });
       }
       const railListEl = document.getElementById("workspace-rail-list");
@@ -290,6 +345,28 @@
         }
       });
 
+      const slashCmdPopover = document.getElementById("slash-cmd-popover");
+      if (slashCmdPopover) {
+        slashCmdPopover.addEventListener("mousedown", (e) => {
+          if (e && typeof e.preventDefault === "function") {
+            e.preventDefault();
+          }
+        });
+        slashCmdPopover.addEventListener("click", (e) => {
+          const item = e.target && typeof e.target.closest === "function"
+            ? e.target.closest("[data-slash-cmd-index]")
+            : null;
+          if (!item) return;
+          const rawIdx = item.dataset && item.dataset.slashCmdIndex !== undefined
+            ? item.dataset.slashCmdIndex
+            : (typeof item.getAttribute === "function" ? item.getAttribute("data-slash-cmd-index") : null);
+          const idx = Number(rawIdx);
+          if (Number.isInteger(idx)) {
+            executeSlashCommandByIndex(idx);
+          }
+        });
+      }
+
       const atFilePopover = document.getElementById("at-file-popover");
       if (atFilePopover) {
         atFilePopover.addEventListener("mousedown", (e) => {
@@ -314,17 +391,27 @@
 
       if (typeof document.addEventListener === "function") {
         document.addEventListener("click", (e) => {
-          if (!atFilePopoverOpen) return;
-          const popover = document.getElementById("at-file-popover");
           const inputEl = document.getElementById("conversation-input");
-          if (popover && e.target && typeof popover.contains === "function" && popover.contains(e.target)) {
-            return;
-          }
-          if (
+          const clickedInput = Boolean(
             inputEl &&
             e.target &&
             (e.target === inputEl || (typeof inputEl.contains === "function" && inputEl.contains(e.target)))
-          ) {
+          );
+          if (slashCmdPopoverOpen) {
+            const slashPop = document.getElementById("slash-cmd-popover");
+            const clickedSlashPop = Boolean(
+              slashPop && e.target && typeof slashPop.contains === "function" && slashPop.contains(e.target)
+            );
+            if (!clickedSlashPop && !clickedInput) {
+              closeSlashCmdPopover();
+            }
+          }
+          if (!atFilePopoverOpen) return;
+          const popover = document.getElementById("at-file-popover");
+          if (popover && e.target && typeof popover.contains === "function" && popover.contains(e.target)) {
+            return;
+          }
+          if (clickedInput) {
             return;
           }
           closeAtFilePopover();
@@ -559,7 +646,31 @@
       const mapRefreshBtn = document.getElementById("map-refresh");
       if (mapRefreshBtn) {
         mapRefreshBtn.addEventListener("click", () => {
-          refreshMap();
+          if (mapTab === "changes") {
+            fetchGitChanges();
+          } else {
+            refreshMap();
+          }
+        });
+      }
+
+      const mapChangesEl = document.getElementById("map-changes");
+      if (mapChangesEl) {
+        mapChangesEl.addEventListener("click", (e) => {
+          if (e.target && typeof e.target.closest === "function") {
+            if (e.target.closest("[data-changes-retry]")) {
+              fetchGitChanges();
+              return;
+            }
+            const fileRow = e.target.closest("[data-change-path]");
+            if (fileRow) {
+              const filePath = (fileRow.dataset && fileRow.dataset.changePath) ||
+                (typeof fileRow.getAttribute === "function" ? fileRow.getAttribute("data-change-path") : "");
+              if (filePath) {
+                toggleGitChangeFile(filePath);
+              }
+            }
+          }
         });
       }
 

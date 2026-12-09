@@ -786,6 +786,9 @@
       if (shellMode && atFilePopoverOpen) {
         closeAtFilePopover();
       }
+      if (shellMode && typeof slashCmdPopoverOpen !== "undefined" && slashCmdPopoverOpen) {
+        closeSlashCmdPopover();
+      }
     }
 
     function formatShellDuration(ms) {
@@ -5542,6 +5545,372 @@
       }, AT_FILE_DEBOUNCE_MS);
     }
 
+    const SLASH_COMMANDS = [
+      {
+        name: "clear",
+        argHint: "",
+        takesArg: false,
+        description: "Reset context window (keeps scrollback)",
+        run() {
+          if (sessionBusy && typeof showStatusToast === "function") {
+            showStatusToast("Busy \u2014 wait or stop turn");
+          }
+          return resetSessionContext();
+        },
+      },
+      {
+        name: "model",
+        argHint: "[name]",
+        takesArg: true,
+        description: "Switch model or focus model selector",
+        run(arg) {
+          const query = String(arg || "").trim();
+          const select = typeof document !== "undefined" ? document.getElementById("model-select") : null;
+          if (!query) {
+            if (select && !select.disabled && typeof select.focus === "function") {
+              select.focus();
+              return true;
+            }
+            if (typeof openCommandPalette === "function") {
+              openCommandPalette();
+              return true;
+            }
+            return false;
+          }
+          const needle = query.toLowerCase();
+          const candidates = Array.isArray(modelsList) && modelsList.length > 0
+            ? modelsList.map(m => ({
+                id: typeof m.id === "string" ? m.id : "",
+                label: typeof m.label === "string" ? m.label : (typeof m.id === "string" ? m.id : ""),
+              }))
+            : (select && select.options
+                ? Array.from(select.options).map(opt => ({
+                    id: String(opt.value || ""),
+                    label: String(opt.textContent || opt.value || ""),
+                  }))
+                : []);
+          const exact = candidates.find(
+            c => c.id.toLowerCase() === needle || c.label.toLowerCase() === needle
+          );
+          const partial = exact || candidates.find(
+            c => c.id.toLowerCase().includes(needle) || c.label.toLowerCase().includes(needle)
+          );
+          if (partial && partial.id) {
+            return changeModel(partial.id);
+          }
+          if (typeof showStatusToast === "function") {
+            showStatusToast("Unknown model: " + query);
+          }
+          if (select && !select.disabled && typeof select.focus === "function") {
+            select.focus();
+          }
+          return false;
+        },
+      },
+      {
+        name: "effort",
+        argHint: "[low|medium|high|default]",
+        takesArg: true,
+        description: "Switch thinking effort or focus selector",
+        run(arg) {
+          const query = String(arg || "").trim().toLowerCase();
+          const select = typeof document !== "undefined" ? document.getElementById("effort-select") : null;
+          if (!query) {
+            if (select && !select.disabled && typeof select.focus === "function") {
+              select.focus();
+              return true;
+            }
+            if (typeof showStatusToast === "function") {
+              showStatusToast("Effort is not supported for this model");
+            }
+            return false;
+          }
+          if (query === "default") {
+            return changeEffort(null);
+          }
+          if (query === "low" || query === "medium" || query === "high" || query === "max") {
+            return changeEffort(query);
+          }
+          if (typeof showStatusToast === "function") {
+            showStatusToast("Unknown effort: " + query + " (use low, medium, high, or default)");
+          }
+          return false;
+        },
+      },
+      {
+        name: "yolo",
+        argHint: "",
+        takesArg: false,
+        description: "Toggle YOLO auto-approve mode",
+        run() {
+          if (typeof postSurfaceYolo === "function") {
+            return postSurfaceYolo(!surfaceYoloEnabled);
+          }
+          return false;
+        },
+      },
+      {
+        name: "reload",
+        argHint: "[all]",
+        takesArg: true,
+        description: "Reload active surface (or /reload all)",
+        run(arg) {
+          const query = String(arg || "").trim().toLowerCase();
+          if (query === "all") {
+            if (typeof handleReloadAllStale === "function") {
+              return handleReloadAllStale();
+            }
+            return false;
+          }
+          if (typeof handleSurfaceReload === "function") {
+            return handleSurfaceReload();
+          }
+          return false;
+        },
+      },
+      {
+        name: "cost",
+        argHint: "",
+        takesArg: false,
+        description: "Open Usage & Cost panel",
+        run() {
+          const usageLink = typeof document !== "undefined" ? document.getElementById("usage-link") : null;
+          if (usageLink && typeof usageLink.click === "function") {
+            usageLink.click();
+            return true;
+          }
+          const href = (usageLink && typeof usageLink.getAttribute === "function" && usageLink.getAttribute("href")) || "/usage";
+          if (typeof window !== "undefined" && window.location) {
+            window.location.href = href;
+            return true;
+          }
+          return false;
+        },
+      },
+      {
+        name: "new",
+        argHint: "",
+        takesArg: false,
+        description: "Open inline new-surface folder input",
+        run() {
+          if (typeof openRailStartForm === "function") {
+            return openRailStartForm({ ensureRailOpen: true });
+          }
+          if (typeof openNewSurfaceFlow === "function") {
+            openNewSurfaceFlow();
+            return true;
+          }
+          return false;
+        },
+      },
+      {
+        name: "shortcuts",
+        argHint: "",
+        takesArg: false,
+        description: "Open Keyboard Shortcuts",
+        run() {
+          if (typeof openShortcutsModal === "function") {
+            openShortcutsModal();
+            return true;
+          }
+          return false;
+        },
+      },
+    ];
+
+    let slashCmdPopoverOpen = false;
+    let slashCmdItems = [];
+    let slashCmdActiveIndex = 0;
+
+    function parseSlashInput(value) {
+      if (typeof value !== "string" || !value.startsWith("/")) return null;
+      if (isShellModeValue(value)) return null;
+      if (value.includes("\n") || value.includes("\r")) return null;
+      const m = /^\/([^\s]*)(?:\s+(.*))?$/.exec(value);
+      if (!m) return null;
+      const hasSpace = /\s/.test(value);
+      return {
+        token: m[1].toLowerCase(),
+        hasSpace,
+        arg: typeof m[2] === "string" ? m[2].trim() : "",
+      };
+    }
+
+    function findExactSlashCommand(name) {
+      const lower = String(name || "").toLowerCase();
+      if (!lower) return null;
+      return SLASH_COMMANDS.find(c => c.name === lower) || null;
+    }
+
+    function filterSlashCommands(token) {
+      const q = String(token || "").toLowerCase();
+      if (!q) return SLASH_COMMANDS.slice();
+      const prefix = [];
+      const contains = [];
+      for (const cmd of SLASH_COMMANDS) {
+        if (cmd.name.startsWith(q)) {
+          prefix.push(cmd);
+        } else if (cmd.name.includes(q) || cmd.description.toLowerCase().includes(q)) {
+          contains.push(cmd);
+        }
+      }
+      return prefix.concat(contains);
+    }
+
+    function closeSlashCmdPopover() {
+      slashCmdPopoverOpen = false;
+      slashCmdItems = [];
+      slashCmdActiveIndex = 0;
+      if (typeof document === "undefined") return;
+      const popover = document.getElementById("slash-cmd-popover");
+      if (popover) {
+        popover.hidden = true;
+        popover.innerHTML = "";
+      }
+      const input = document.getElementById("conversation-input");
+      if (input && !atFilePopoverOpen && typeof input.removeAttribute === "function") {
+        input.removeAttribute("aria-activedescendant");
+      }
+    }
+
+    function renderSlashCmdPopover() {
+      if (typeof document === "undefined") return;
+      const popover = document.getElementById("slash-cmd-popover");
+      if (!popover) return;
+      if (!slashCmdPopoverOpen || slashCmdItems.length === 0) {
+        popover.hidden = true;
+        popover.innerHTML = "";
+        const input = document.getElementById("conversation-input");
+        if (input && !atFilePopoverOpen && typeof input.removeAttribute === "function") {
+          input.removeAttribute("aria-activedescendant");
+        }
+        return;
+      }
+      if (slashCmdActiveIndex < 0) slashCmdActiveIndex = 0;
+      if (slashCmdActiveIndex >= slashCmdItems.length) slashCmdActiveIndex = slashCmdItems.length - 1;
+      let html = "";
+      for (let i = 0; i < slashCmdItems.length; i++) {
+        const cmd = slashCmdItems[i];
+        const active = i === slashCmdActiveIndex;
+        const argHtml = cmd.argHint
+          ? '<span class="slash-cmd-arg">' + escapeHtml(cmd.argHint) + "</span>"
+          : "";
+        html +=
+          '<button type="button" id="slash-cmd-option-' + String(i) + '"' +
+            ' class="slash-cmd-item' + (active ? " active" : "") + '"' +
+            ' role="option" aria-selected="' + (active ? "true" : "false") + '"' +
+            ' data-slash-cmd-index="' + String(i) + '"' +
+            ' data-slash-cmd-name="' + escapeHtml(cmd.name) + '">' +
+            '<span class="slash-cmd-main">' +
+              '<span class="slash-cmd-name">/' + escapeHtml(cmd.name) + "</span>" +
+              argHtml +
+            "</span>" +
+            '<span class="slash-cmd-desc">' + escapeHtml(cmd.description) + "</span>" +
+          "</button>";
+      }
+      popover.innerHTML = html;
+      popover.hidden = false;
+      const input = document.getElementById("conversation-input");
+      if (input && typeof input.setAttribute === "function") {
+        input.setAttribute("aria-activedescendant", "slash-cmd-option-" + String(slashCmdActiveIndex));
+      }
+      if (typeof popover.querySelector === "function") {
+        const activeEl = popover.querySelector(".slash-cmd-item.active");
+        if (activeEl && typeof activeEl.scrollIntoView === "function") {
+          activeEl.scrollIntoView({ block: "nearest" });
+        }
+      }
+    }
+
+    function moveSlashCmdSelection(delta) {
+      if (!slashCmdPopoverOpen || slashCmdItems.length === 0) return;
+      slashCmdActiveIndex = ((slashCmdActiveIndex + delta) % slashCmdItems.length + slashCmdItems.length) % slashCmdItems.length;
+      renderSlashCmdPopover();
+    }
+
+    function completeSlashCommandByIndex(index) {
+      if (!Number.isInteger(index) || index < 0 || index >= slashCmdItems.length) {
+        return false;
+      }
+      const cmd = slashCmdItems[index];
+      const input = typeof document !== "undefined" ? document.getElementById("conversation-input") : null;
+      if (!input) {
+        closeSlashCmdPopover();
+        return false;
+      }
+      const nextValue = "/" + cmd.name + (cmd.takesArg ? " " : "");
+      input.value = nextValue;
+      setComposerSelection(input, nextValue.length);
+      if (typeof window !== "undefined") {
+        resizeComposer();
+      }
+      updateComposerMode();
+      updateSlashCmdAutocomplete();
+      if (typeof input.focus === "function") {
+        input.focus();
+      }
+      return true;
+    }
+
+    function runSlashCommandAndClear(cmd, arg) {
+      closeSlashCmdPopover();
+      const input = typeof document !== "undefined" ? document.getElementById("conversation-input") : null;
+      if (input) {
+        input.value = "";
+        if (typeof window !== "undefined") {
+          resizeComposer();
+        }
+      }
+      resetComposerHistoryNavigation(true);
+      setComposerError("");
+      updateComposerMode();
+      cmd.run(arg || "");
+      return true;
+    }
+
+    function executeSlashCommandByIndex(index) {
+      if (!Number.isInteger(index) || index < 0 || index >= slashCmdItems.length) {
+        return false;
+      }
+      const cmd = slashCmdItems[index];
+      return runSlashCommandAndClear(cmd, "");
+    }
+
+    function tryExecuteSlashCommand(rawValue) {
+      const parsed = parseSlashInput(String(rawValue || "").trim());
+      if (!parsed || !parsed.token) return false;
+      const cmd = findExactSlashCommand(parsed.token);
+      if (!cmd) return false;
+      return runSlashCommandAndClear(cmd, parsed.arg);
+    }
+
+    function updateSlashCmdAutocomplete() {
+      if (typeof document === "undefined") return;
+      const input = document.getElementById("conversation-input");
+      if (!input) return;
+      const parsed = parseSlashInput(typeof input.value === "string" ? input.value : "");
+      if (!parsed || parsed.hasSpace) {
+        if (slashCmdPopoverOpen) {
+          closeSlashCmdPopover();
+        }
+        return;
+      }
+      const matches = filterSlashCommands(parsed.token);
+      if (matches.length === 0) {
+        closeSlashCmdPopover();
+        return;
+      }
+      if (atFilePopoverOpen) {
+        closeAtFilePopover();
+      }
+      const prevActiveName = slashCmdItems[slashCmdActiveIndex] ? slashCmdItems[slashCmdActiveIndex].name : "";
+      slashCmdItems = matches;
+      const preservedIdx = prevActiveName ? matches.findIndex(c => c.name === prevActiveName) : -1;
+      slashCmdActiveIndex = preservedIdx >= 0 ? preservedIdx : 0;
+      slashCmdPopoverOpen = true;
+      renderSlashCmdPopover();
+    }
+
     function handleComposerInput() {
       const input = document.getElementById("conversation-input");
       if (!input) {
@@ -5551,11 +5920,39 @@
       pruneDeletedPastes(input.value);
       resizeComposer();
       updateComposerMode();
-      updateAtFileAutocomplete();
+      updateSlashCmdAutocomplete();
+      if (!slashCmdPopoverOpen) {
+        updateAtFileAutocomplete();
+      }
     }
 
     function handleComposerKeydown(e) {
       if (e.isComposing || e.keyCode === 229) return;
+      if (slashCmdPopoverOpen && slashCmdItems.length > 0) {
+        if ((e.key === "ArrowDown" || e.key === "ArrowUp") && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault();
+          moveSlashCmdSelection(e.key === "ArrowDown" ? 1 : -1);
+          return;
+        }
+        if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault();
+          completeSlashCommandByIndex(slashCmdActiveIndex);
+          return;
+        }
+        if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault();
+          executeSlashCommandByIndex(slashCmdActiveIndex);
+          return;
+        }
+        if (e.key === "Escape") {
+          e.preventDefault();
+          if (typeof e.stopPropagation === "function") {
+            e.stopPropagation();
+          }
+          closeSlashCmdPopover();
+          return;
+        }
+      }
       if (atFilePopoverOpen && atFileItems.length > 0) {
         if ((e.key === "ArrowDown" || e.key === "ArrowUp") && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
           e.preventDefault();
@@ -6095,14 +6492,20 @@
       if (atFilePopoverOpen) {
         closeAtFilePopover();
       }
+      if (slashCmdPopoverOpen) {
+        closeSlashCmdPopover();
+      }
+      const input = document.getElementById("conversation-input");
+      const rawInput = input ? input.value : "";
+      if (!isShellModeValue(rawInput) && tryExecuteSlashCommand(rawInput)) {
+        return;
+      }
       const interrupt = Boolean(options && options.interrupt);
       if (!surfaceToken) {
         setComposerError(MISSING_TOKEN_MSG);
         return;
       }
       if (uploadsInFlight > 0) return;
-      const input = document.getElementById("conversation-input");
-      const rawInput = input.value;
       const sendBtn = document.getElementById("conversation-send");
       if (isShellModeValue(rawInput)) {
         if (shellInFlight) return;
