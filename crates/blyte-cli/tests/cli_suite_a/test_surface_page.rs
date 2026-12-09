@@ -25428,3 +25428,305 @@ const assert = require("assert");
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn tool_finished_renders_inline_screenshot_previews_and_preserves_plain_entries() {
+    let html = load_surface_html();
+    assert!(
+        html.contains(".tool-screenshot-preview {") && html.contains("max-width: 280px;"),
+        "surface CSS must style .tool-screenshot-preview with max-width: 280px"
+    );
+
+    let harness = r##"
+const assert = require("assert");
+
+const ts = "2026-12-10T10:00:00Z";
+const pngAttachment = {
+  id: "a7",
+  name: "browser-screenshot.png",
+  mime_type: "image/png",
+  size: 4096,
+  image: true,
+};
+
+const plainHtml = renderEntry({
+  seq: 1,
+  ts,
+  kind: "tool_finished",
+  name: "browser",
+  summary: "Clicked e1 at (10.0, 20.0)",
+  is_error: false,
+});
+assert.strictEqual(
+  plainHtml,
+  '<div class="entry entry-tool entry-tool-finished" data-seq="1">' +
+    '<div class="tool-summary">' +
+      '<span class="tool-name">browser</span>' +
+      '<span class="tool-status tool-done">Clicked e1 at (10.0, 20.0)</span>' +
+    '</div>' +
+  '</div>'
+);
+assert.ok(!plainHtml.includes("tool-screenshot-preview"), plainHtml);
+
+const emptyAttHtml = renderEntry({
+  seq: 2,
+  ts,
+  kind: "tool_finished",
+  name: "browser",
+  summary: "Clicked e2",
+  is_error: false,
+  attachments: [],
+});
+assert.ok(!emptyAttHtml.includes("tool-screenshot-preview"), emptyAttHtml);
+
+const invalidAttHtml = renderEntry({
+  seq: 3,
+  ts,
+  kind: "tool_finished",
+  name: "browser",
+  summary: "Captured screenshot",
+  is_error: false,
+  attachments: [{ id: 123 }],
+});
+assert.ok(invalidAttHtml.includes("invalid field attachments"), invalidAttHtml);
+
+const previewHtml = renderEntry({
+  seq: 4,
+  ts,
+  kind: "tool_finished",
+  name: "browser",
+  summary: "Captured viewport PNG screenshot (1280x800, 4096 bytes)",
+  is_error: false,
+  attachments: [pngAttachment],
+});
+assert.ok(previewHtml.includes('class="tool-screenshot-preview"'), previewHtml);
+assert.ok(previewHtml.includes('href="/api/session/attachments/a7"'), previewHtml);
+assert.ok(previewHtml.includes('target="_blank"'), previewHtml);
+assert.ok(previewHtml.includes('rel="noopener noreferrer"'), previewHtml);
+assert.ok(previewHtml.includes('data-attachment-id="a7"'), previewHtml);
+assert.ok(previewHtml.includes('class="tool-screenshot-thumb"'), previewHtml);
+assert.ok(previewHtml.includes("browser-screenshot.png (4.0 KiB)"), previewHtml);
+
+const matchedStartHtml = renderEntry(
+  { seq: 5, ts, kind: "tool_started", name: "browser", input: '{"action":"screenshot"}' },
+  {
+    matchedFinish: {
+      seq: 6,
+      ts,
+      kind: "tool_finished",
+      name: "browser",
+      summary: "Captured viewport PNG screenshot",
+      is_error: false,
+      attachments: [pngAttachment],
+    },
+  }
+);
+assert.ok(matchedStartHtml.includes('class="tool-screenshot-preview"'), matchedStartHtml);
+assert.ok(matchedStartHtml.includes('href="/api/session/attachments/a7"'), matchedStartHtml);
+
+function makeToolNode(html) {
+  const seqMatch = html.match(/data-seq="([^"]*)"/);
+  const statusMatch = html.match(/<span class="([^"]*tool-status[^"]*)">([^<]*)<\/span>/);
+  const statusEl = statusMatch ? { className: statusMatch[1], textContent: statusMatch[2] } : null;
+  const linkMatches = Array.from(
+    html.matchAll(/<a class="tool-screenshot-preview"[^>]*href="([^"]*)"[^>]*data-attachment-id="([^"]*)"[^>]*>/g)
+  );
+  const previewLinks = linkMatches.map((m) => {
+    const imgEl = { src: "", alt: "browser-screenshot.png" };
+    return {
+      href: m[1],
+      dataset: { attachmentId: m[2] },
+      imgEl,
+      getAttribute(name) { return name === "data-attachment-id" ? m[2] : null; },
+      querySelector(sel) { return sel === ".tool-screenshot-thumb" ? imgEl : null; },
+    };
+  });
+  return {
+    html,
+    seq: seqMatch ? seqMatch[1] : null,
+    statusEl,
+    previewLinks,
+    children: [],
+    hasAttribute(name) { return name === "data-seq" && this.seq !== null; },
+    getAttribute(name) { return name === "data-seq" ? this.seq : null; },
+    appendChild(child) {
+      this.children.push(child);
+      if (child.previewLinks && child.previewLinks.length > 0) {
+        this.previewLinks.push(...child.previewLinks);
+      }
+      return child;
+    },
+    querySelector(sel) {
+      if (sel === ".tool-status") return this.statusEl;
+      if (sel === ".tool-screenshot-preview") return this.previewLinks[0] || null;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === ".tool-screenshot-preview[data-attachment-id]") return this.previewLinks;
+      return [];
+    },
+  };
+}
+
+function makeContainer() {
+  return {
+    children: [],
+    scrollHeight: 0,
+    scrollTop: 0,
+    clientHeight: 100,
+    appendChild(node) { this.children.push(node); },
+    insertBefore(node, ref) {
+      const idx = this.children.indexOf(ref);
+      if (idx === -1) this.children.push(node);
+      else this.children.splice(idx, 0, node);
+    },
+    querySelector(sel) {
+      if (sel === ".thread-empty") return null;
+      const m = sel.match(/^\[data-seq="([^"]+)"\]$/);
+      if (m) return this.children.find(c => c.seq === m[1]) || null;
+      return null;
+    },
+  };
+}
+
+const threadEl = makeContainer();
+const activityEl = makeContainer();
+const fetched = [];
+const revoked = [];
+let blobSeq = 0;
+
+global.document = {
+  getElementById(id) {
+    if (id === "conversation-thread") return threadEl;
+    if (id === "activity") return activityEl;
+    return null;
+  },
+  createElement(tag) {
+    if (tag === "template") {
+      return {
+        _inner: "",
+        set innerHTML(v) { this._inner = v; },
+        get content() { return { firstElementChild: makeToolNode(this._inner) }; },
+      };
+    }
+    return {};
+  },
+};
+
+global.URL = {
+  createObjectURL(blob) {
+    blobSeq += 1;
+    return "blob:screenshot-" + blobSeq + ":" + blob.kind;
+  },
+  revokeObjectURL(url) {
+    revoked.push(url);
+  },
+};
+
+global.fetch = async (url, opts) => {
+  fetched.push({ url, headers: opts && opts.headers ? opts.headers : {} });
+  return {
+    ok: true,
+    status: 200,
+    async blob() { return { kind: "png" }; },
+  };
+};
+
+(async () => {
+  surfaceToken = "tok-shot-preview";
+  pollingStopped = false;
+
+  applyLogEntries([
+    { seq: 201, ts, kind: "tool_started", name: "browser", input: '{"action":"screenshot"}' },
+    {
+      seq: 202,
+      ts,
+      kind: "tool_finished",
+      name: "browser",
+      summary: "Captured viewport PNG screenshot",
+      is_error: false,
+      attachments: [pngAttachment],
+    },
+    { seq: 203, ts, kind: "tool_started", name: "browser", input: '{"action":"click","target":"e1"}' },
+    {
+      seq: 204,
+      ts,
+      kind: "tool_finished",
+      name: "browser",
+      summary: "Clicked e1",
+      is_error: false,
+    },
+  ]);
+
+  await new Promise((r) => setTimeout(r, 15));
+
+  const shotNode = activityEl.querySelector('[data-seq="201"]');
+  assert.ok(shotNode, "matched screenshot tool_started node must exist");
+  assert.strictEqual(shotNode.previewLinks.length, 1, "matched tool_started must append preview link");
+  assert.strictEqual(fetched.length, 1, "screenshot preview must fetch attachment once");
+  assert.strictEqual(fetched[0].url, "/api/session/attachments/a7");
+  assert.strictEqual(fetched[0].headers[TOKEN_HEADER], "tok-shot-preview");
+  assert.strictEqual(shotNode.previewLinks[0].href, "blob:screenshot-1:png");
+  assert.strictEqual(shotNode.previewLinks[0].imgEl.src, "blob:screenshot-1:png");
+
+  const plainNode = activityEl.querySelector('[data-seq="203"]');
+  assert.ok(plainNode, "plain browser tool_started node must exist");
+  assert.strictEqual(plainNode.previewLinks.length, 0, "tool_finished without attachments must not add previews");
+
+  revokeAllMessageObjectUrls();
+  assert.deepStrictEqual(revoked, ["blob:screenshot-1:png"]);
+
+  const linkForRevokeThrow = {
+    href: "/api/session/attachments/a8",
+    imgEl: { src: "" },
+    querySelector(sel) { return sel === ".tool-screenshot-thumb" ? this.imgEl : null; },
+  };
+  global.fetch = async () => ({
+    ok: true,
+    status: 200,
+    async blob() {
+      activeToolObjectUrls.set("a8", "blob:stale-a8");
+      return { kind: "png" };
+    },
+  });
+  global.URL = {
+    createObjectURL() {
+      return "blob:fresh-a8";
+    },
+    revokeObjectURL() {
+      throw new Error("revokeObjectURL boom");
+    },
+  };
+  await assert.rejects(
+    () => loadToolScreenshotPreview(linkForRevokeThrow, "a8", surfaceSwitchGeneration),
+    /revokeObjectURL boom/,
+    "loadToolScreenshotPreview must propagate URL.revokeObjectURL errors"
+  );
+  activeToolObjectUrls.delete("a8");
+
+  global.fetch = async () => ({
+    ok: true,
+    status: 200,
+    async blob() {
+      activeToolObjectUrls.set("a9", "blob:stale-a9");
+      return { kind: "png" };
+    },
+  });
+  global.URL = {
+    createObjectURL() {
+      return "blob:fresh-a9";
+    },
+  };
+  await assert.rejects(
+    () => loadToolScreenshotPreview(linkForRevokeThrow, "a9", surfaceSwitchGeneration),
+    /URL is missing revokeObjectURL\(\).*a9/,
+    "loadToolScreenshotPreview must fail loudly when URL.revokeObjectURL is missing"
+  );
+  activeToolObjectUrls.delete("a9");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}

@@ -306,6 +306,7 @@ fn render_entry_empty_turn_successful_tool_and_idle_unknowns() {
             name: "shell".to_string(),
             summary: "ok".to_string(),
             is_error: false,
+            attachments: Vec::new(),
         },
     };
     assert_eq!(render_entry(&ok_tool), None);
@@ -349,6 +350,7 @@ fn render_entry_remaining_variants() {
             name: "shell".to_string(),
             summary: "exit 1".to_string(),
             is_error: true,
+            attachments: Vec::new(),
         },
     };
     assert_eq!(

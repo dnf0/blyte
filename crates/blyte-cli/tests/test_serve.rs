@@ -485,6 +485,7 @@ fn message_then_events() {
                 name: "read".into(),
                 summary: "ok".into(),
                 is_error: false,
+                attachments: Vec::new(),
             },
         ])],
     );

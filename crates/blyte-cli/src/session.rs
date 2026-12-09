@@ -106,6 +106,7 @@ pub enum EntryBody {
         name: String,
         summary: String,
         is_error: bool,
+        attachments: Vec<crate::attachments::Meta>,
     },
     Retry {
         attempt: u32,
@@ -230,6 +231,8 @@ enum EntryBodyWire {
         name: String,
         summary: String,
         is_error: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<crate::attachments::Meta>,
     },
     Retry {
         attempt: u32,
@@ -353,10 +356,12 @@ impl From<EntryBody> for EntryBodyWire {
                 name,
                 summary,
                 is_error,
+                attachments,
             } => EntryBodyWire::ToolFinished {
                 name,
                 summary,
                 is_error,
+                attachments,
             },
             EntryBody::Retry {
                 attempt,
@@ -536,10 +541,12 @@ impl TryFrom<EntryBodyWire> for EntryBody {
                 name,
                 summary,
                 is_error,
+                attachments,
             } => EntryBody::ToolFinished {
                 name,
                 summary,
                 is_error,
+                attachments,
             },
             EntryBodyWire::Retry {
                 attempt,
@@ -1281,6 +1288,9 @@ pub trait PromptRunner: Send + 'static {
     /// Attaches the session's live YOLO mode flag so runners can reflect toggles on the next turn.
     fn set_yolo_flag(&mut self, _yolo: Arc<std::sync::atomic::AtomicBool>) {}
 
+    /// Sets the session's attachments root directory for persisting tool-captured image previews.
+    fn set_attachments_root(&mut self, _attachments_root: Option<PathBuf>) {}
+
     fn record_shell_command(&mut self, _record: &ShellCommandRecord<'_>) -> Result<(), String> {
         Ok(())
     }
@@ -1307,6 +1317,7 @@ pub struct AgentRunner {
     web_enabled: Arc<std::sync::atomic::AtomicBool>,
     browser_enabled: Arc<std::sync::atomic::AtomicBool>,
     browser_session: Arc<Mutex<crate::browser::BrowserSession>>,
+    attachments_root: Option<PathBuf>,
     yolo: Arc<std::sync::atomic::AtomicBool>,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     run_cache: Arc<blyte_agent::run::RunSessionCache>,
@@ -1353,6 +1364,7 @@ impl AgentRunner {
             web_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             browser_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             browser_session: Arc::new(Mutex::new(crate::browser::BrowserSession::new())),
+            attachments_root: None,
             yolo: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel: None,
             run_cache: Arc::new(blyte_agent::run::RunSessionCache::new()),
@@ -1387,6 +1399,11 @@ impl AgentRunner {
         browser_session: Arc<Mutex<crate::browser::BrowserSession>>,
     ) {
         self.browser_session = browser_session;
+    }
+
+    /// Configures the session's attachments root directory for saving tool screenshot previews.
+    pub fn set_attachments_root(&mut self, attachments_root: Option<PathBuf>) {
+        self.attachments_root = attachments_root;
     }
 
     /// Connects a shared live YOLO flag checked before each turn when refreshing instructions.
@@ -1440,6 +1457,10 @@ impl PromptRunner for AgentRunner {
         self.yolo = yolo;
     }
 
+    fn set_attachments_root(&mut self, attachments_root: Option<PathBuf>) {
+        self.attachments_root = attachments_root;
+    }
+
     fn run(
         &mut self,
         prompt: &str,
@@ -1477,6 +1498,9 @@ impl PromptRunner for AgentRunner {
         let pricing = blyte_provider::pricing(model);
         let mcp_for_redact = self.mcp.as_deref();
         let root_for_redact = self.repl.repo_root.as_path();
+        let pending_browser_attachments: Arc<Mutex<Vec<crate::attachments::Meta>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let pending_for_events = Arc::clone(&pending_browser_attachments);
         let on_event = |event: &blyte_agent::run::Event<'_>| match event {
             blyte_agent::run::Event::FirstOutput { at } => {
                 on_first_output(*at);
@@ -1523,10 +1547,19 @@ impl PromptRunner for AgentRunner {
                 is_error,
                 ..
             } => {
+                let attachments = if *name == "browser" {
+                    match take_pending_browser_attachments(&pending_for_events) {
+                        Ok(attachments) => attachments,
+                        Err(err) => panic!("{err}"),
+                    }
+                } else {
+                    Vec::new()
+                };
                 emit(EntryBody::ToolFinished {
                     name: (*name).to_string(),
                     summary: summary.clone(),
                     is_error: *is_error,
+                    attachments,
                 });
             }
             blyte_agent::run::Event::Retry {
@@ -1569,11 +1602,16 @@ impl PromptRunner for AgentRunner {
                     .browser_enabled
                     .load(std::sync::atomic::Ordering::Relaxed)
             {
-                let browser_tools: Arc<dyn blyte_agent::tools::BrowserToolAccess> =
-                    Arc::new(SurfaceBrowserToolAccess::new(
+                let browser_tools: Arc<dyn blyte_agent::tools::BrowserToolAccess> = Arc::new(
+                    SurfaceBrowserToolAccess::new(
                         Arc::clone(&self.browser_enabled),
                         Arc::clone(&self.browser_session),
-                    ));
+                    )
+                    .with_attachment_sink(
+                        self.attachments_root.clone(),
+                        Arc::clone(&pending_browser_attachments),
+                    ),
+                );
                 blyte_agent::tools::BrowserToolsGuard::enter(Some(browser_tools))
             } else {
                 blyte_agent::tools::BrowserToolsGuard::enter(None)
@@ -3122,6 +3160,15 @@ fn lock_turn_totals(
         .map_err(|_| "turn totals mutex is poisoned".to_string())
 }
 
+fn take_pending_browser_attachments(
+    pending: &Mutex<Vec<crate::attachments::Meta>>,
+) -> Result<Vec<crate::attachments::Meta>, String> {
+    pending
+        .lock()
+        .map(|mut guard| std::mem::take(&mut *guard))
+        .map_err(|_| "pending browser attachments mutex is poisoned".to_string())
+}
+
 fn lock_stream_redactor<'m, 'r>(
     redactor: &'m Mutex<blyte_agent::redact::StreamingRedactor<'r>>,
 ) -> Result<MutexGuard<'m, blyte_agent::redact::StreamingRedactor<'r>>, String> {
@@ -3288,6 +3335,8 @@ impl Session {
         });
         let mut runner = build_runner(approver)?;
         runner.set_yolo_flag(Arc::clone(&shared.yolo));
+        let attachments_root = shared.lock_state().attachments_root.clone();
+        runner.set_attachments_root(attachments_root);
         shared.lock_state().context_stats = runner.context_stats();
         let worker_shared = Arc::clone(&shared);
         std::thread::spawn(move || worker_loop(runner, worker_shared));
@@ -4227,6 +4276,8 @@ impl Drop for WebToolsGuard {
 pub struct SurfaceBrowserToolAccess {
     enabled: Arc<std::sync::atomic::AtomicBool>,
     session: Arc<Mutex<crate::browser::BrowserSession>>,
+    attachments_root: Option<PathBuf>,
+    pending_attachments: Option<Arc<Mutex<Vec<crate::attachments::Meta>>>>,
 }
 
 impl SurfaceBrowserToolAccess {
@@ -4234,12 +4285,56 @@ impl SurfaceBrowserToolAccess {
         enabled: Arc<std::sync::atomic::AtomicBool>,
         session: Arc<Mutex<crate::browser::BrowserSession>>,
     ) -> Self {
-        Self { enabled, session }
+        Self {
+            enabled,
+            session,
+            attachments_root: None,
+            pending_attachments: None,
+        }
+    }
+
+    /// Configures a session attachment root and sink so captured PNG screenshots are saved and
+    /// attached to the corresponding `tool_finished` transcript entry.
+    pub fn with_attachment_sink(
+        mut self,
+        attachments_root: Option<PathBuf>,
+        pending_attachments: Arc<Mutex<Vec<crate::attachments::Meta>>>,
+    ) -> Self {
+        self.attachments_root = attachments_root;
+        self.pending_attachments = Some(pending_attachments);
+        self
     }
 
     pub fn is_enabled(&self) -> bool {
         self.enabled.load(std::sync::atomic::Ordering::Relaxed)
     }
+}
+
+/// Persists image outputs returned by a tool call into the session attachment store and returns
+/// their attachment metadata for transcript previews.
+pub fn persist_tool_image_attachments(
+    attachments_root: &Path,
+    images: &[blyte_provider::ImagePart],
+) -> Vec<crate::attachments::Meta> {
+    let mut persisted = Vec::new();
+    for image in images {
+        let Ok(bytes) = crate::browser::base64_decode(&image.data) else {
+            continue;
+        };
+        let filename = match crate::attachments::detect_image(&bytes) {
+            Some("image/png") => "browser-screenshot.png",
+            Some("image/jpeg") => "browser-screenshot.jpg",
+            Some("image/webp") => "browser-screenshot.webp",
+            Some("image/gif") => "browser-screenshot.gif",
+            _ => continue,
+        };
+        if let Ok(meta) = crate::attachments::store(attachments_root, filename, &bytes) {
+            if meta.image {
+                persisted.push(meta);
+            }
+        }
+    }
+    persisted
 }
 
 impl blyte_agent::tools::BrowserToolAccess for SurfaceBrowserToolAccess {
@@ -4294,10 +4389,23 @@ impl blyte_agent::tools::BrowserToolAccess for SurfaceBrowserToolAccess {
             Ok(result) => {
                 let safe_text = redactor.apply(&result.text);
                 if let Some(shot) = result.screenshot {
-                    let image = blyte_provider::ImagePart::new(shot.mime_type, shot.base64_data);
+                    let images = vec![blyte_provider::ImagePart::new(
+                        shot.mime_type,
+                        shot.base64_data,
+                    )];
+                    if let (Some(dir), Some(sink)) = (
+                        self.attachments_root.as_deref(),
+                        self.pending_attachments.as_ref(),
+                    ) {
+                        let persisted = persist_tool_image_attachments(dir, &images);
+                        if !persisted.is_empty() {
+                            if let Ok(mut pending) = sink.lock() {
+                                pending.extend(persisted);
+                            }
+                        }
+                    }
                     Some(blyte_agent::tools::ToolOutcome::ok_with_images(
-                        safe_text,
-                        vec![image],
+                        safe_text, images,
                     ))
                 } else {
                     Some(blyte_agent::tools::ToolOutcome::ok(safe_text))
@@ -4353,6 +4461,23 @@ fn parse_required_non_empty_str(args: &serde_json::Value, field: &str) -> Result
     match args.get(field).and_then(|v| v.as_str()) {
         Some(s) if !s.trim().is_empty() => Ok(s.to_string()),
         _ => Err(format!("browser requires a non-empty string `{field}`")),
+    }
+}
+
+fn parse_optional_non_empty_str(
+    args: &serde_json::Value,
+    field: &str,
+) -> Result<Option<String>, String> {
+    match args.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => {
+            if s.trim().is_empty() {
+                Err(format!("browser field `{field}` must not be empty"))
+            } else {
+                Ok(Some(s.clone()))
+            }
+        }
+        Some(_) => Err(format!("browser field `{field}` must be a string")),
     }
 }
 
@@ -4429,6 +4554,35 @@ fn parse_browser_tool_action(
             };
             Ok(crate::browser::BrowserAction::Scroll { direction, amount })
         }
+        "wait" => {
+            let target = match parse_optional_non_empty_str(args, "target")? {
+                Some(t) => Some(t),
+                None => parse_optional_non_empty_str(args, "selector")?,
+            };
+            let text = parse_optional_non_empty_str(args, "text")?;
+            if target.is_none() && text.is_none() {
+                return Err(
+                    "browser wait requires at least one of `target` (CSS selector) or `text`"
+                        .to_string(),
+                );
+            }
+            let timeout_ms = match args.get("timeout_ms") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(n) => Some(n),
+                    None => {
+                        return Err(
+                            "browser field `timeout_ms` must be a non-negative integer".to_string(),
+                        );
+                    }
+                },
+            };
+            Ok(crate::browser::BrowserAction::Wait {
+                target,
+                text,
+                timeout_ms,
+            })
+        }
         "eval" => {
             let expression = parse_required_non_empty_str(args, "expression")?;
             Ok(crate::browser::BrowserAction::Eval { expression })
@@ -4452,7 +4606,7 @@ fn parse_browser_tool_action(
         }
         "close" => Ok(crate::browser::BrowserAction::Close),
         other => Err(format!(
-            "unknown browser action `{other}`; expected one of open, snapshot, click, type, press, scroll, eval, console, network, tabs, screenshot, close"
+            "unknown browser action `{other}`; expected one of open, snapshot, click, type, press, scroll, wait, eval, console, network, tabs, screenshot, close"
         )),
     }
 }
@@ -6389,5 +6543,35 @@ mod tests {
                 "expected non-UTF-8 file name error, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn take_pending_browser_attachments_drains_and_fails_when_mutex_is_poisoned() {
+        let pending = Arc::new(Mutex::new(vec![crate::attachments::Meta {
+            id: "a1".to_string(),
+            name: "browser-screenshot.png".to_string(),
+            mime_type: "image/png".to_string(),
+            size: 128,
+            image: true,
+        }]));
+        let drained = take_pending_browser_attachments(&pending).unwrap();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].id, "a1");
+        assert!(take_pending_browser_attachments(&pending)
+            .unwrap()
+            .is_empty());
+
+        let poisoned = Arc::clone(&pending);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("intentional pending browser attachments poison");
+        })
+        .join();
+
+        let err = take_pending_browser_attachments(&pending).unwrap_err();
+        assert!(
+            err.contains("pending browser attachments") && err.contains("poisoned"),
+            "unexpected error: {err}"
+        );
     }
 }

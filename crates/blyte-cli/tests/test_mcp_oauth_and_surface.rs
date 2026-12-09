@@ -1400,6 +1400,7 @@ impl PromptRunner for McpCallPromptRunner {
             name: "mcp__notion__create_page".to_string(),
             summary: outcome.content,
             is_error: outcome.is_error,
+            attachments: Vec::new(),
         });
         Ok(())
     }
@@ -1532,6 +1533,7 @@ fn surface_session_approval_card_gates_mcp_write_tool() {
                 name,
                 summary,
                 is_error,
+                ..
             } if name == "mcp__notion__create_page" => {
                 assert!(!is_error);
                 Some(summary.clone())
@@ -1587,6 +1589,7 @@ fn surface_session_approval_card_gates_mcp_write_tool() {
                 name,
                 summary,
                 is_error,
+                ..
             } if name == "mcp__notion__create_page" => {
                 assert!(!is_error);
                 Some(summary.clone())

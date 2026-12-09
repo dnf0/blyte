@@ -58,26 +58,45 @@ Common flags: `--open-in browser`, `--no-open`, `--port N`, `--name NAME`, `--re
 
 | Area | What's inside |
 |---|---|
-| **Top bar** | Surface switcher (`Reload all stale`), model & thinking selector, context ring (`% cached`, TTFT, `Reset context`), `N running` pill, **Integrations** drawer, `/usage` |
-| **Left pane** | `Design` (SSE chat), `Review` (diffstat/model/cost cards), `Activity` (event feed) |
-| **Right pane** | `Runs` (live log tailing), `Requests` (combined branches/PRs), `System` (code map), `Data` |
-| **Shortcuts** | `Cmd+K` / `Ctrl+K` palette · `Return` send · `Shift+Return` newline · `Ctrl+Return` interrupt |
+| **Workspace rail (`Cmd+\`)** | Collapsible `SURFACES` rail for 0 ms single-tab switching across repos, waiting indicators, and `Reload all stale` |
+| **Top bar** | Model & thinking selector, context ring (`% cached`, TTFT, `Reset context`), `N running` pill, **Integrations** drawer, `/usage` |
+| **Main pane** | `Design` (borderless SSE chat, inline `!` shell output, queued-card `Cancel`), `Review` (diffstat/model/cost cards), `Activity` (event feed) |
+| **Inspector pane (`Cmd+.`)** | `Runs` (live log tailing), `Requests` (combined branches/PRs), `System` (code map), `Data` |
 
-Enabled by default before your first prompt: **`AGENTS.md` rules** (`~/.config/blyte/AGENTS.md` + `<repo>/AGENTS.md`, live-reloaded between turns), **SSRF-safe `web_fetch`/`web_search`**, and **native MCP** (stdio/HTTP, OAuth 2.1 PKCE, one-click Notion/Slack presets in **Integrations**).
+Enabled by default before your first prompt: **`AGENTS.md` rules** (`~/.config/blyte/AGENTS.md` + `<repo>/AGENTS.md`, live-reloaded between turns), **SSRF-safe `web_fetch`/`web_search`**, **built-in pure-Rust CDP `browser` automation** (`[surface] browser = true`, persistent profile, toggleable in **Integrations**), and **native MCP** (stdio/HTTP, OAuth 2.1 PKCE, one-click Notion/Slack presets).
+
+### Surface keyboard shortcuts
+
+Use `Cmd` on macOS and `Ctrl` on Linux/Windows (except `Ctrl+Shift+↑/↓` and `Ctrl+Enter`).
+
+| Shortcut | Action |
+|---|---|
+| `[` / `]` or `Ctrl+Shift+↑/↓` | Cycle previous / next running surface (0 ms single-tab switch) |
+| `Cmd+J` | Jump to next surface waiting on you |
+| `Cmd+Shift+O` | Open or start a new surface |
+| `Cmd+\` | Toggle `SURFACES` workspace rail |
+| `Cmd+.` | Toggle inspector pane (`Runs` / `Requests` / `System` / `Data`) |
+| `Cmd+K` | Command palette (switch surfaces, resume stopped surfaces, actions) |
+| `Cmd+Shift+F` | Search chat history |
+| `Alt+1..4` / `Alt+I` | Switch inspector tabs / open **Integrations** drawer |
+| `/` | Focus composer |
+| `?` or `Cmd+/` | Open keyboard shortcuts modal |
+| `Ctrl+Enter` | Interrupt active turn & send (`Enter` sends, `Shift+Enter` newline) |
+| `Escape` | Close modal or cancel active turn / `!` command |
 
 ### Surface UI tour
 
-New users see a non-blocking welcome prompt on first visit; replay the interactive 7-step spotlight tour anytime via `?` in the top bar or `Cmd+K` (`Ctrl+K`) → **Welcome to blyte tour**.
+New users see a non-blocking welcome prompt on first visit; replay the interactive 7-step spotlight tour anytime via the top-bar menu or `Cmd+K` (`Ctrl+K`) → **Welcome to blyte tour**.
 
 | Step | Component | What it does | Why it exists |
 |---|---|---|---|
 | 1 | **Composer & shell mode** | Chat with the model, attach files/screenshots, run `! <cmd>` (or `!! <cmd>` quietly), `Ctrl+Enter` to interrupt & send, `Escape` to stop active work | Keeps conversation, shell verification, and fast interrupts in one input |
 | 2 | **Context window, Model & Effort** | Click the context ring for tokens, cache hit %, TTFT, or `Reset context` while keeping scrollback; switch model & effort mid-session | Makes prompt health visible while trading speed vs. reasoning depth per turn |
 | 3 | **Design, Review & Activity** | Track delegated runs across `Runs`/`System`/`Data`, inspect Review diffstats with one-click Accept/Redo, and tail live logs | Runs execute in isolated sandboxed worktrees behind sealed gates with actionable reviews on top |
-| 4 | **Surface Switcher** | Run multiple repos side by side, jump to any surface waiting on you, and reload stale surfaces in one click | Coordinates multiple repositories without missing approvals or running outdated binaries |
-| 5 | **Integrations** | Connect MCP tools (Notion, Slack, custom) and configure Web Access | Keeps external tools isolated to the surface conversation, never exposed to offline worktree runs |
+| 4 | **Surface Switcher** | Run multiple repos side by side in one tab (`[`/`]`, `Cmd+J`), resume stopped surfaces via `Cmd+K`, and reload stale surfaces in one click | Coordinates multiple repositories without missing approvals or running outdated binaries |
+| 5 | **Integrations** | Connect MCP tools (Notion, Slack, custom) and toggle Web Access & Browser Automation | Keeps external tools isolated to the surface conversation, never exposed to offline worktree runs |
 | 6 | **YOLO & safety boundaries** | Opt-in auto-approval for direct user turns (commands, writes, MCP, publish, land) | Removes approval friction in trusted sessions while keeping sealed gates, landing checks, OS sandboxes, and `tell` isolation enforced |
-| 7 | **Keyboard shortcuts** | `Cmd+K` / `Ctrl+K` Command Palette, `Cmd+Shift+F` chat search, `Alt+1..4` view switching | Keeps navigation, history search, and session actions under your fingertips |
+| 7 | **Keyboard shortcuts** | `Cmd+K` Command Palette, `Cmd+Shift+F` chat search, `?` / `Cmd+/` shortcuts modal, `Alt+1..4` view switching | Keeps navigation, history search, and session actions under your fingertips |
 
 ## 5. Prompt, review, and land
 

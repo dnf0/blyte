@@ -2378,3 +2378,314 @@ fn network_action_captures_responses_failures_filters_caps_at_100_clears_and_red
     shared_browser.lock().unwrap().close().unwrap();
     server.join().unwrap();
 }
+
+#[test]
+fn wait_action_polls_until_matched_times_out_and_persists_screenshot_attachment() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock wait cdp");
+    let port = listener.local_addr().unwrap().port();
+    let poll_counts = Arc::new(Mutex::new(std::collections::HashMap::<String, usize>::new()));
+    let server_counts = Arc::clone(&poll_counts);
+    let png_b64 = base64_encode(ONE_BY_ONE_PNG);
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let (_, key) = read_http_upgrade_request(&mut stream);
+        send_http_upgrade_response(&mut stream, &key);
+
+        while let Some((op, _, payload)) = read_client_ws_frame(&mut stream) {
+            if op == 0x8 {
+                write_server_ws_frame(&mut stream, true, 0x8, &[0x03, 0xE8]);
+                break;
+            }
+            if op != 0x1 {
+                continue;
+            }
+            let msg: Value = serde_json::from_slice(&payload).unwrap();
+            let id = msg["id"].as_u64().unwrap();
+            let method = msg["method"].as_str().unwrap();
+            let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+
+            let resp = match method {
+                "Runtime.evaluate" => {
+                    let expr = params["expression"].as_str().unwrap_or("");
+                    if expr.contains("document.title") && expr.contains("location.href") {
+                        json!({
+                            "id": id,
+                            "result": {
+                                "result": {
+                                    "type": "object",
+                                    "value": {
+                                        "title": "Mock Wait App",
+                                        "url": "http://localhost:3000/wait-test"
+                                    }
+                                }
+                            }
+                        })
+                    } else if expr.contains("#ready") && expr.contains("Loaded!") {
+                        let count = {
+                            let mut map = server_counts.lock().unwrap();
+                            let entry = map.entry("both".to_string()).or_insert(0);
+                            *entry += 1;
+                            *entry
+                        };
+                        json!({
+                            "id": id,
+                            "result": { "result": { "type": "boolean", "value": count >= 2 } }
+                        })
+                    } else if expr.contains("#ready") {
+                        let count = {
+                            let mut map = server_counts.lock().unwrap();
+                            let entry = map.entry("selector".to_string()).or_insert(0);
+                            *entry += 1;
+                            *entry
+                        };
+                        json!({
+                            "id": id,
+                            "result": { "result": { "type": "boolean", "value": count >= 3 } }
+                        })
+                    } else if expr.contains("Welcome async") {
+                        let count = {
+                            let mut map = server_counts.lock().unwrap();
+                            let entry = map.entry("text".to_string()).or_insert(0);
+                            *entry += 1;
+                            *entry
+                        };
+                        json!({
+                            "id": id,
+                            "result": { "result": { "type": "boolean", "value": count >= 2 } }
+                        })
+                    } else if expr.contains("#never-appears") || expr.contains("Never here") {
+                        let mut map = server_counts.lock().unwrap();
+                        *map.entry("timeout".to_string()).or_insert(0) += 1;
+                        json!({
+                            "id": id,
+                            "result": { "result": { "type": "boolean", "value": false } }
+                        })
+                    } else {
+                        json!({
+                            "id": id,
+                            "result": { "result": { "type": "boolean", "value": true } }
+                        })
+                    }
+                }
+                "Page.captureScreenshot" => json!({
+                    "id": id,
+                    "result": { "data": png_b64 }
+                }),
+                _ => json!({ "id": id, "result": {} }),
+            };
+            write_server_ws_frame(&mut stream, true, 0x1, resp.to_string().as_bytes());
+        }
+    });
+
+    let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/wait-1");
+    let mut session = BrowserSession::connect_cdp(&ws_url).expect("connect wait cdp");
+
+    let missing_both = session
+        .wait(None, None, Some(200))
+        .expect_err("wait with neither target nor text must error");
+    assert!(
+        missing_both.contains("target") && missing_both.contains("text"),
+        "err={missing_both}"
+    );
+
+    let sel_res = session
+        .execute(BrowserAction::Wait {
+            target: Some("#ready".to_string()),
+            text: None,
+            timeout_ms: Some(2000),
+        })
+        .expect("wait for selector should succeed on 3rd poll");
+    assert!(
+        sel_res.text.contains("Matched selector `#ready` after"),
+        "text={}",
+        sel_res.text
+    );
+    assert!(
+        sel_res.text.contains("Mock Wait App"),
+        "text={}",
+        sel_res.text
+    );
+    assert!(
+        sel_res.text.contains("http://localhost:3000/wait-test"),
+        "text={}",
+        sel_res.text
+    );
+    assert_eq!(sel_res.title.as_deref(), Some("Mock Wait App"));
+    assert_eq!(
+        sel_res.url.as_deref(),
+        Some("http://localhost:3000/wait-test")
+    );
+    assert_eq!(*poll_counts.lock().unwrap().get("selector").unwrap(), 3);
+
+    let txt_res = session
+        .execute(BrowserAction::Wait {
+            target: None,
+            text: Some("Welcome async".to_string()),
+            timeout_ms: Some(2000),
+        })
+        .expect("wait for text should succeed on 2nd poll");
+    assert!(
+        txt_res
+            .text
+            .contains("Matched text \"Welcome async\" after"),
+        "text={}",
+        txt_res.text
+    );
+    assert_eq!(*poll_counts.lock().unwrap().get("text").unwrap(), 2);
+
+    let timeout_err = session
+        .execute(BrowserAction::Wait {
+            target: Some("#never-appears".to_string()),
+            text: Some("Never here".to_string()),
+            timeout_ms: Some(250),
+        })
+        .expect_err("wait must time out when condition never matches");
+    assert!(timeout_err.contains("timed out"), "err={timeout_err}");
+    assert!(timeout_err.contains("250ms"), "err={timeout_err}");
+    assert!(timeout_err.contains("#never-appears"), "err={timeout_err}");
+    assert!(timeout_err.contains("Never here"), "err={timeout_err}");
+    assert!(*poll_counts.lock().unwrap().get("timeout").unwrap() >= 2);
+
+    let attachments_dir = tempfile::tempdir().unwrap();
+    let pending_attachments = Arc::new(Mutex::new(Vec::new()));
+    let enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let shared_browser = Arc::new(Mutex::new(session));
+    let access = Arc::new(
+        blyte_cli::session::SurfaceBrowserToolAccess::new(
+            Arc::clone(&enabled),
+            Arc::clone(&shared_browser),
+        )
+        .with_attachment_sink(
+            Some(attachments_dir.path().to_path_buf()),
+            Arc::clone(&pending_attachments),
+        ),
+    );
+    let root = tempfile::tempdir().unwrap();
+    let prev_global = blyte_agent::tools::global_browser_tools().unwrap();
+    let prev_started = blyte_agent::tools::blyte_started_by();
+    blyte_agent::tools::set_global_browser_tools(None);
+    blyte_agent::tools::set_blyte_started_by(None);
+    {
+        let _guard = blyte_agent::tools::BrowserToolsGuard::enter(Some(access));
+        let spec = blyte_agent::tools::browser_tool_spec();
+        let actions = spec.parameters["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(actions.iter().any(|v| v.as_str() == Some("wait")));
+        assert!(spec.parameters["properties"].get("timeout_ms").is_some());
+
+        struct StubShell;
+        impl blyte_agent::shell::Shell for StubShell {
+            fn exec(
+                &self,
+                _command: &str,
+                _cwd: &Path,
+                _timeout: Duration,
+            ) -> Result<blyte_agent::shell::Output, String> {
+                Ok(blyte_agent::shell::Output {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+
+            fn describe(&self) -> String {
+                "stub".to_string()
+            }
+        }
+
+        let wait_both = blyte_agent::tools::execute_with_timeout_for_tool_mode(
+            root.path(),
+            &StubShell,
+            &blyte_agent::fs::LocalFs,
+            "browser",
+            &json!({
+                "action": "wait",
+                "target": "#ready",
+                "text": "Loaded!",
+                "timeout_ms": 2000
+            }),
+            Duration::from_secs(5),
+            blyte_agent::tools::ToolMode::Conversation,
+        );
+        assert!(!wait_both.is_error, "err={}", wait_both.content);
+        assert!(
+            wait_both
+                .content
+                .contains("Matched selector `#ready` and text \"Loaded!\" after"),
+            "content={}",
+            wait_both.content
+        );
+        assert_eq!(*poll_counts.lock().unwrap().get("both").unwrap(), 2);
+
+        let shot_outcome = blyte_agent::tools::execute_with_timeout_for_tool_mode(
+            root.path(),
+            &StubShell,
+            &blyte_agent::fs::LocalFs,
+            "browser",
+            &json!({ "action": "screenshot" }),
+            Duration::from_secs(5),
+            blyte_agent::tools::ToolMode::Conversation,
+        );
+        assert!(!shot_outcome.is_error, "err={}", shot_outcome.content);
+        assert_eq!(shot_outcome.images.len(), 1);
+    }
+    blyte_agent::tools::set_blyte_started_by(prev_started);
+    blyte_agent::tools::set_global_browser_tools(prev_global);
+
+    let saved = pending_attachments.lock().unwrap().clone();
+    assert_eq!(saved.len(), 1, "screenshot must persist one PNG attachment");
+    assert_eq!(saved[0].mime_type, "image/png");
+    assert!(saved[0].image);
+    assert_eq!(saved[0].size, ONE_BY_ONE_PNG.len() as u64);
+    let (loaded_meta, loaded_bytes) =
+        blyte_cli::attachments::load(attachments_dir.path(), &saved[0].id)
+            .expect("persisted screenshot attachment must load from session attachment store");
+    assert_eq!(loaded_meta, saved[0]);
+    assert_eq!(loaded_bytes, ONE_BY_ONE_PNG);
+
+    let with_att = blyte_cli::session::Entry {
+        seq: 10,
+        ts: 1700000000,
+        body: blyte_cli::session::EntryBody::ToolFinished {
+            name: "browser".to_string(),
+            summary: "Captured viewport PNG screenshot".to_string(),
+            is_error: false,
+            attachments: saved.clone(),
+        },
+    };
+    let wire_with_att = serde_json::to_value(&with_att).unwrap();
+    assert_eq!(wire_with_att["kind"], "tool_finished");
+    assert_eq!(wire_with_att["attachments"].as_array().unwrap().len(), 1);
+    let roundtrip_with_att: blyte_cli::session::Entry =
+        serde_json::from_value(wire_with_att).unwrap();
+    assert_eq!(roundtrip_with_att, with_att);
+
+    let legacy_json = json!({
+        "seq": 11,
+        "ts": 1700000001,
+        "kind": "tool_finished",
+        "name": "browser",
+        "summary": "Clicked e1",
+        "is_error": false
+    });
+    let legacy_entry: blyte_cli::session::Entry = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(
+        legacy_entry.body,
+        blyte_cli::session::EntryBody::ToolFinished {
+            name: "browser".to_string(),
+            summary: "Clicked e1".to_string(),
+            is_error: false,
+            attachments: Vec::new(),
+        }
+    );
+    let wire_without_att = serde_json::to_value(&legacy_entry).unwrap();
+    assert!(
+        wire_without_att.get("attachments").is_none(),
+        "empty attachments must be omitted from serialized tool_finished"
+    );
+
+    shared_browser.lock().unwrap().close().unwrap();
+    server.join().unwrap();
+}

@@ -16,7 +16,7 @@
 <h3 align="center">Talk to your repo. Ship verified PRs.</h3>
 
 <p align="center">
-  One local workstation for live-streaming chat, parallel sandboxed git worktrees, sealed test gates, MCP integrations, and human-approved merges.
+  One local workstation for live-streaming chat, parallel sandboxed git worktrees, sealed test gates, native browser &amp; MCP tools, and human-approved merges.
 </p>
 
 <p align="center">
@@ -67,11 +67,11 @@ Prefer the terminal? Run `blyte --terminal`. Pass `--open-in browser` to open in
   <tr>
     <td valign="top">
       <strong>Workstation Speed</strong><br/>
-      Live SSE streaming, <code>Cmd+K</code> palette, <code>Cmd+Shift+F</code> search, <code>!</code>/<code>!!</code> host shell, <code>Escape</code> cancel, Vertex explicit caching, live reload, and <code>/usage</code> USD spend.
+      0 ms single-tab multi-surface switching, live SSE streaming, keyboard-first workflow (<code>Cmd+K</code> palette &amp; resume, <code>[</code>/<code>]</code> cycle, <code>Cmd+J</code> jump to waiting, <code>?</code> shortcuts), <code>!</code>/<code>!!</code> host shell, <code>Escape</code> cancel, live reload, and <code>/usage</code> USD spend.
     </td>
     <td valign="top">
-      <strong>Native MCP Integrations</strong><br/>
-      One-click Notion and Slack presets, custom stdio/HTTP servers, OAuth 2.1 PKCE, and per-tool approval rules right from chat.
+      <strong>Native Browser &amp; MCP Integrations</strong><br/>
+      Built-in pure-Rust CDP <code>browser</code> automation (zero Node/Playwright, multimodal vision), one-click Notion and Slack MCP presets, OAuth 2.1 PKCE, and per-tool approvals right from chat.
     </td>
   </tr>
   <tr>

@@ -38,6 +38,7 @@ pub fn render_entry(entry: &Entry) -> Option<String> {
             name,
             summary,
             is_error,
+            ..
         } => {
             if *is_error {
                 Some(format!("  {name} failed: {summary}"))

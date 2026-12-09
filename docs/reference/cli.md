@@ -12,7 +12,7 @@ blyte --yolo --port 7070              # launch with YOLO auto-approvals on a fix
 blyte -g "cargo test" "Fix parser"    # headless single-shot run with sealed gate
 ```
 
-Bare `blyte` detaches the surface server, logs to `$XDG_STATE_HOME/blyte/surface/<id>.log` (default `~/.local/state/blyte/surface/<id>.log`), and opens a window unless `--no-open`. On a TTY without `--resume`, `--new`, or `--foreground`, it opens a pre-launch picker to open a running surface, resume a stopped one, or start fresh.
+Bare `blyte` detaches the surface server, logs to `$XDG_STATE_HOME/blyte/surface/<id>.log` (default `~/.local/state/blyte/surface/<id>.log`), and opens a window unless `--no-open`. On a TTY without `--resume`, `--new`, or `--foreground`, it opens a pre-launch picker to open a running surface, resume a stopped one, or start fresh. See [Surface keyboard shortcuts](../getting-started.md#surface-keyboard-shortcuts) for in-surface hotkeys (`[`/`]`, `Ctrl+Shift+↑/↓`, `Cmd+J`, `Cmd+Shift+O`, `Cmd+\`, `Cmd+.`, `Cmd+K`, `Cmd+Shift+F`, `/`, `?`/`Cmd+/`, `Ctrl+Enter`, `Escape`).
 
 ### Surface flags
 
@@ -125,7 +125,7 @@ blyte init --force                    # detect CI/project checks, verify on HEAD
 | `blyte reload [NAME]` | `--all` | Reload surface(s) onto installed binary keeping port, token, `--config`, and session (`409` if turn in flight) |
 | `blyte rebuild` | `--reload` | Run `cargo install --path crates/blyte-cli --locked --force`, verify `--version`, optionally reload stale surfaces |
 | `blyte stop [NAME]` | `--all`, `--force` | Stop running surface(s) cleanly (`409` / non-zero if turn in flight unless `--force`) |
-| `blyte tell [NAME] <MESSAGE>` | `--folder <PATH>`, `--from <LABEL>` (`terminal`) | Send a sandboxed, non-YOLO message to a running surface; with `--folder`, matches a running surface in `<PATH>` or starts a detached `--no-open` surface there |
+| `blyte tell [--folder <PATH>] [NAME] <MESSAGE>` | `--folder <PATH>`, `--from <LABEL>` (`terminal`) | Send a sandboxed, non-YOLO message to a running surface by name or folder; with `--folder`, delivers to a running surface in `<PATH>` or starts a detached `--no-open` surface there (in chat, `tell(folder=...)` asks before auto-starting unless YOLO and is refused on peer turns) |
 | `blyte dashboard` | `--port <N>` (`7171`), `--root <DIR>`…, `--runs-dir <DIR>`…, `--hours <N>` (`24`), `--open` | Serve local job dashboard (guards reused PIDs via ≤60 s start skew; recognizes `<id>.json` agy summaries) |
 
 ## blyte mcp
@@ -190,6 +190,7 @@ Omitted fields in higher layers never clobber lower layers (including booleans).
 | `publish` | `"auto"` | `"auto"` pushes combined branches & opens PRs without asking; `"ask"` prompts first |
 | `land_check` | `scripts/land.sh --check {pr}` if `scripts/land.sh` exists, else `gh pr checks {pr} --watch` | Shell command required before `land` merges a PR (`{pr}` expands to PR number; set `""` to disable landing) |
 | `web` | `true` | Enable surface-only `web_fetch` and `web_search` (never exposed to implementers or `tell` turns) |
+| `browser` | `true` | Enable surface-only pure-Rust CDP `browser` tool (`open`, `snapshot`, `click`, `type`, `press`, `scroll`, `eval`, `console`, `tabs`, `network`, `screenshot`, `close`; persistent profile `~/.local/state/blyte/browser-profile`; toggleable in **Integrations**; never exposed to implementers or `tell` turns) |
 | `include_default_process` | `true` | Include built-in `process.md` workflow prompt (`false` relies on tool reference + `AGENTS.md`) |
 | `yolo` | `false` | Start surface in YOLO mode (auto-approves direct user turns; never weakens `tell`, sandboxes, gates, or redaction) |
 | `[[surface.auth_checks]]` | `[]` | Custom CLI authentication health checks (see below) |
@@ -220,6 +221,7 @@ timeout_secs = 15
 | `BLYTE_CONFIG` | Explicit TOML config path (overridden by `--config`; empty disables; fails fast if missing) |
 | `BLYTE_MODEL` | Default for `--model` |
 | `BLYTE_OPEN_IN` | Default for `--open-in` on `blyte` and `blyte open` (`app` or `browser`) |
+| `BLYTE_BROWSER_BIN` | Override Chrome/Chromium executable path for the built-in `browser` tool |
 | `BLYTE_ENV_FILE` | Provider key file (default `~/.config/blyte/env`; empty disables) |
 | `BLYTE_STATE_DIR` | State directory for registry and surface logs (default `$XDG_STATE_HOME/blyte` or `~/.local/state/blyte`) |
 | `BLYTE_USAGE_LOG` | JSONL usage log path for `blyte cost` and `/usage` (default `$XDG_STATE_HOME/blyte/usage.jsonl` or `~/.local/state/blyte/usage.jsonl`; `off` disables) |
