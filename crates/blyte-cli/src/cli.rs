@@ -56,7 +56,7 @@ pub enum Command {
     Cost(CostArgs),
     /// Print Claude Code's status line with blyte costs
     Statusline(StatuslineArgs),
-    /// List a plan's tasks with their state and the command to dispatch each ready one
+    /// List a plan's tasks with their state, or execute pending tasks wave-by-wave with --run
     Plan(PlanArgs),
     /// List the surfaces running on this machine
     Surfaces {
@@ -575,8 +575,25 @@ pub struct PlanArgs {
     pub plan: PathBuf,
 
     /// Output task statuses as JSON
-    #[arg(long)]
+    #[arg(long, conflicts_with = "run")]
     pub json: bool,
+
+    /// Execute pending plan tasks wave-by-wave in parallel
+    #[arg(long)]
+    pub run: bool,
+
+    /// Maximum number of tasks to dispatch in parallel with --run (default 4)
+    #[arg(
+        long = "max-parallel",
+        default_value_t = 4,
+        value_name = "N",
+        value_parser = parse_positive_usize
+    )]
+    pub max_parallel: usize,
+
+    /// Print the execution wave plan and --base arguments without dispatching (requires --run)
+    #[arg(long = "dry-run", requires = "run")]
+    pub dry_run: bool,
 }
 
 #[derive(clap::Args, Debug, PartialEq, Clone)]
@@ -891,6 +908,16 @@ pub struct Cli {
     /// Explicit configuration file (highest file precedence; overrides BLYTE_CONFIG and repo blyte.toml)
     #[arg(long = "config", value_name = "PATH", global = true)]
     pub config: Option<PathBuf>,
+}
+
+fn parse_positive_usize(raw: &str) -> Result<usize, String> {
+    let n: usize = raw
+        .parse()
+        .map_err(|_| format!("invalid positive integer: `{raw}`"))?;
+    if n == 0 {
+        return Err("must be at least 1".to_string());
+    }
+    Ok(n)
 }
 
 fn parse_from_label(raw: &str) -> Result<String, String> {

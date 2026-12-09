@@ -635,3 +635,609 @@ Do B.
         );
     }
 }
+
+#[cfg(unix)]
+fn write_executable_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    write(path, body);
+    let mut perms = std::fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms).unwrap();
+}
+
+#[test]
+fn blyte_plan_run_dry_run_prints_waves_and_base_flags() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+
+    let plan_rel = "docs/plans/waves.md";
+    let plan_text = "\
+# Wave Plan
+
+### Task T1: foundation a
+Depends on: none
+
+Build A.
+
+### Task T2: foundation b
+Depends on: none
+
+Build B.
+
+### Task T3: dependent on a
+Depends on: T1
+
+Build C.
+
+### Task T4: dependent on b
+Depends on: T2
+
+Build D.
+";
+    write(&repo.join(plan_rel), plan_text);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_blyte"))
+        .args([
+            "plan",
+            "--run",
+            "--dry-run",
+            "--max-parallel",
+            "3",
+            plan_rel,
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("max-parallel=3"), "stdout:\n{stdout}");
+    assert!(stdout.contains("plan: wave 1: T1, T2"), "stdout:\n{stdout}");
+    assert!(stdout.contains("plan: wave 2: T3, T4"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("blyte dispatch T1 --plan docs/plans/waves.md --plan-task \"Task T1\"\n"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("blyte dispatch T2 --plan docs/plans/waves.md --plan-task \"Task T2\"\n"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "blyte dispatch T3 --plan docs/plans/waves.md --plan-task \"Task T3\" --base wip/T1"
+        ),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "blyte dispatch T4 --plan docs/plans/waves.md --plan-task \"Task T4\" --base wip/T2"
+        ),
+        "stdout:\n{stdout}"
+    );
+    assert!(!repo.join(".wt").exists());
+}
+
+#[test]
+fn blyte_plan_run_rejects_cycles_unknown_deps_and_unmerged_multi_parent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+
+    let cycle_plan = "docs/plans/cycle.md";
+    write(
+        &repo.join(cycle_plan),
+        "\
+# Cycle
+
+### Task A: one
+Depends on: B
+
+### Task B: two
+Depends on: A
+",
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_blyte"))
+        .args(["plan", "--run", cycle_plan])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("cycle"), "stderr:\n{stderr}");
+
+    let unknown_plan = "docs/plans/unknown.md";
+    write(
+        &repo.join(unknown_plan),
+        "\
+# Unknown
+
+### Task A: one
+Depends on: Z99
+",
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_blyte"))
+        .args(["plan", "--run", unknown_plan])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Z99"), "stderr:\n{stderr}");
+
+    let multi_parent_plan = "docs/plans/multi.md";
+    write(
+        &repo.join(multi_parent_plan),
+        "\
+# Multi Parent
+
+### Task T1: left
+Depends on: none
+
+### Task T2: right
+Depends on: none
+
+### Task T3: join
+Depends on: T1, T2
+",
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_blyte"))
+        .args(["plan", "--run", "--dry-run", multi_parent_plan])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("T3")
+            && stderr.contains("T1")
+            && stderr.contains("T2")
+            && stderr.contains("HEAD"),
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn blyte_plan_run_all_already_verified_exits_zero_without_dispatching() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+
+    let plan_rel = "docs/plans/done.md";
+    write(
+        &repo.join(plan_rel),
+        "\
+# Done
+
+### Task T1: one
+Depends on: none
+
+### Task T2: two
+Depends on: T1
+",
+    );
+    write(
+        &repo.join(".wt/T1.json"),
+        r#"{"id":"T1","outcome":"verified","seconds":5,"cost_usd":0.10}"#,
+    );
+    write(
+        &repo.join(".wt/T2.json"),
+        r#"{"id":"T2","outcome":"verified","seconds":7,"cost_usd":0.20}"#,
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_blyte"))
+        .args(["plan", "--run", plan_rel])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("all 2 tasks already verified"),
+        "stdout:\n{stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn blyte_plan_run_resumes_skipping_verified_wave_1_and_dispatches_wave_2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+
+    let plan_rel = "docs/plans/resume.md";
+    let plan_text = "\
+# Resume Plan
+
+### Task T1: wave 1 a
+Depends on: none
+
+Do T1.
+
+### Task T2: wave 1 b
+Depends on: none
+
+Do T2.
+
+### Task T3: wave 2 a
+Depends on: T1
+
+Do T3.
+
+### Task T4: wave 2 b
+Depends on: T2
+
+Do T4.
+";
+    write(&repo.join(plan_rel), plan_text);
+    write(
+        &repo.join(".wt/T1.json"),
+        r#"{"id":"T1","outcome":"verified","seconds":10,"cost_usd":0.30}"#,
+    );
+    write(
+        &repo.join(".wt/T2.json"),
+        r#"{"id":"T2","outcome":"verified","seconds":11,"cost_usd":0.35}"#,
+    );
+
+    let calls_dir = tmp.path().join("calls");
+    std::fs::create_dir_all(&calls_dir).unwrap();
+    let fake_bin = tmp.path().join("fake-blyte.sh");
+    write_executable_script(
+        &fake_bin,
+        &format!(
+            "#!/bin/sh\nset -e\nid=\"$2\"\nprintf '%s\\n' \"$*\" > \"{}/$id.args\"\nmkdir -p .wt\nprintf '{{\"id\":\"%s\",\"outcome\":\"verified\",\"seconds\":4,\"cost_usd\":0.15}}\\n' \"$id\" > \".wt/$id.json\"\n",
+            calls_dir.display()
+        ),
+    );
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = blyte_cli::plan_cmd::run_plan_dag(
+        &repo,
+        plan_rel,
+        plan_text,
+        blyte_cli::plan_cmd::PlanRunOptions {
+            max_parallel: 4,
+            dry_run: false,
+        },
+        &fake_bin,
+        &mut out,
+        &mut err,
+    );
+    let stdout = String::from_utf8(out).unwrap();
+    let stderr = String::from_utf8(err).unwrap();
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    assert!(!calls_dir.join("T1.args").exists());
+    assert!(!calls_dir.join("T2.args").exists());
+    let t3_args = std::fs::read_to_string(calls_dir.join("T3.args")).unwrap();
+    let t4_args = std::fs::read_to_string(calls_dir.join("T4.args")).unwrap();
+    assert_eq!(
+        t3_args.trim(),
+        "dispatch T3 --plan docs/plans/resume.md --plan-task Task T3 --base wip/T1"
+    );
+    assert_eq!(
+        t4_args.trim(),
+        "dispatch T4 --plan docs/plans/resume.md --plan-task Task T4 --base wip/T2"
+    );
+    assert!(
+        stdout.contains("plan: skipping already verified: T1, T2"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("plan: wave 1: dispatching T3, T4 in parallel"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("plan: T3 verified (4s, $0.15)"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("plan: 4 passed, 0 failed, 0 skipped"),
+        "stdout:\n{stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn blyte_plan_run_allows_multi_parent_when_all_parents_merged_into_head() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+
+    let plan_rel = "docs/plans/merged-multi.md";
+    let plan_text = "\
+# Merged Multi Parent
+
+### Task T1: left
+Depends on: none
+
+### Task T2: right
+Depends on: none
+
+### Task T3: join
+Depends on: T1, T2
+";
+    write(&repo.join(plan_rel), plan_text);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "add plan", "--no-gpg-sign"]);
+
+    for id in ["T1", "T2"] {
+        git(&repo, &["checkout", "-qb", &format!("wip/{id}")]);
+        write(&repo.join(format!("{id}.txt")), "done\n");
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", id, "--no-gpg-sign"]);
+        let sha = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "-q", "main"]);
+        git(
+            &repo,
+            &[
+                "merge",
+                "-q",
+                "--no-ff",
+                &format!("wip/{id}"),
+                "-m",
+                id,
+                "--no-gpg-sign",
+            ],
+        );
+        write(
+            &repo.join(format!(".wt/{id}.json")),
+            &serde_json::json!({
+                "id": id,
+                "outcome": "verified",
+                "commits": [{"sha": sha, "subject": id}],
+            })
+            .to_string(),
+        );
+    }
+
+    let calls_dir = tmp.path().join("calls");
+    std::fs::create_dir_all(&calls_dir).unwrap();
+    let fake_bin = tmp.path().join("fake-blyte.sh");
+    write_executable_script(
+        &fake_bin,
+        &format!(
+            "#!/bin/sh\nset -e\nid=\"$2\"\nprintf '%s\\n' \"$*\" > \"{}/$id.args\"\nmkdir -p .wt\nprintf '{{\"id\":\"%s\",\"outcome\":\"verified\",\"seconds\":3,\"cost_usd\":0.10}}\\n' \"$id\" > \".wt/$id.json\"\n",
+            calls_dir.display()
+        ),
+    );
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = blyte_cli::plan_cmd::run_plan_dag(
+        &repo,
+        plan_rel,
+        plan_text,
+        blyte_cli::plan_cmd::PlanRunOptions::default(),
+        &fake_bin,
+        &mut out,
+        &mut err,
+    );
+    let stdout = String::from_utf8(out).unwrap();
+    let stderr = String::from_utf8(err).unwrap();
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    assert!(!calls_dir.join("T1.args").exists());
+    assert!(!calls_dir.join("T2.args").exists());
+    let t3_args = std::fs::read_to_string(calls_dir.join("T3.args")).unwrap();
+    assert_eq!(
+        t3_args.trim(),
+        "dispatch T3 --plan docs/plans/merged-multi.md --plan-task Task T3"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn blyte_plan_run_failure_propagation_skips_dependents_and_lets_inflight_finish() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+
+    let plan_rel = "docs/plans/failure.md";
+    let plan_text = "\
+# Failure Plan
+
+### Task T1: fails fast
+Depends on: none
+
+Fail.
+
+### Task T2: succeeds slowly
+Depends on: none
+
+Succeed.
+
+### Task T3: depends on failed
+Depends on: T1
+
+Should skip.
+
+### Task T4: transitive dependent
+Depends on: T3
+
+Should also skip.
+";
+    write(&repo.join(plan_rel), plan_text);
+
+    let calls_dir = tmp.path().join("calls");
+    std::fs::create_dir_all(&calls_dir).unwrap();
+    let fake_bin = tmp.path().join("fake-blyte.sh");
+    write_executable_script(
+        &fake_bin,
+        &format!(
+            "#!/bin/sh\nset -e\nid=\"$2\"\nprintf '%s\\n' \"$*\" > \"{}/$id.args\"\nmkdir -p .wt\nif [ \"$id\" = \"T1\" ]; then\n  printf '{{\"id\":\"T1\",\"outcome\":\"gate_failed\",\"seconds\":2,\"cost_usd\":0.12}}\\n' > .wt/T1.json\n  exit 1\nfi\nsleep 0.2\nprintf '{{\"id\":\"%s\",\"outcome\":\"verified\",\"seconds\":5,\"cost_usd\":0.25}}\\n' \"$id\" > \".wt/$id.json\"\n",
+            calls_dir.display()
+        ),
+    );
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = blyte_cli::plan_cmd::run_plan_dag(
+        &repo,
+        plan_rel,
+        plan_text,
+        blyte_cli::plan_cmd::PlanRunOptions {
+            max_parallel: 4,
+            dry_run: false,
+        },
+        &fake_bin,
+        &mut out,
+        &mut err,
+    );
+    let stdout = String::from_utf8(out).unwrap();
+    let stderr = String::from_utf8(err).unwrap();
+    assert_eq!(code, 1, "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    assert!(calls_dir.join("T1.args").exists());
+    assert!(calls_dir.join("T2.args").exists());
+    assert!(!calls_dir.join("T3.args").exists());
+    assert!(!calls_dir.join("T4.args").exists());
+
+    assert!(
+        stdout.contains("plan: T1 gate_failed (2s, $0.12)"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("plan: T2 verified (5s, $0.25)"),
+        "stdout:\n{stdout}"
+    );
+    assert!(stdout.contains("plan: summary"), "stdout:\n{stdout}");
+    assert!(stdout.contains("T1    failed"), "stdout:\n{stdout}");
+    assert!(stdout.contains("T2    passed"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("T3    skipped  dependency T1 failed"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("T4    skipped  dependency T3 skipped"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("plan: 1 passed, 1 failed, 2 skipped"),
+        "stdout:\n{stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn blyte_plan_run_bounds_max_parallel_and_unblocks_immediately() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+
+    let plan_rel = "docs/plans/parallel.md";
+    let plan_text = "\
+# Parallel Plan
+
+### Task T1: fast root
+Depends on: none
+
+### Task T2: slow root
+Depends on: none
+
+### Task T3: child of T1
+Depends on: T1
+";
+    write(&repo.join(plan_rel), plan_text);
+
+    let events_file = tmp.path().join("events.log");
+    let fake_bin = tmp.path().join("fake-blyte.sh");
+    write_executable_script(
+        &fake_bin,
+        &format!(
+            "#!/bin/sh\nset -e\nid=\"$2\"\nprintf 'start %s\\n' \"$id\" >> \"{0}\"\nmkdir -p .wt\nif [ \"$id\" = \"T2\" ]; then\n  sleep 0.35\nelse\n  sleep 0.05\nfi\nprintf '{{\"id\":\"%s\",\"outcome\":\"verified\",\"seconds\":1,\"cost_usd\":0.05}}\\n' \"$id\" > \".wt/$id.json\"\nprintf 'end %s\\n' \"$id\" >> \"{0}\"\n",
+            events_file.display()
+        ),
+    );
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = blyte_cli::plan_cmd::run_plan_dag(
+        &repo,
+        plan_rel,
+        plan_text,
+        blyte_cli::plan_cmd::PlanRunOptions {
+            max_parallel: 4,
+            dry_run: false,
+        },
+        &fake_bin,
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
+    let events = std::fs::read_to_string(&events_file).unwrap();
+    let lines: Vec<&str> = events.lines().collect();
+    let start_t3 = lines.iter().position(|&l| l == "start T3").unwrap();
+    let end_t2 = lines.iter().position(|&l| l == "end T2").unwrap();
+    assert!(
+        start_t3 < end_t2,
+        "expected T3 to start as soon as T1 verified before slow T2 ended; events:\n{events}"
+    );
+
+    let repo2 = tmp.path().join("repo2");
+    init_repo(&repo2);
+    let cap_plan = "docs/plans/cap.md";
+    let cap_text = "\
+# Cap Plan
+
+### Task A: a
+Depends on: none
+
+### Task B: b
+Depends on: none
+
+### Task C: c
+Depends on: none
+
+### Task D: d
+Depends on: none
+";
+    write(&repo2.join(cap_plan), cap_text);
+
+    let active_dir = tmp.path().join("active");
+    std::fs::create_dir_all(&active_dir).unwrap();
+    let peak_log = tmp.path().join("peak.log");
+    let cap_bin = tmp.path().join("cap-blyte.sh");
+    write_executable_script(
+        &cap_bin,
+        &format!(
+            "#!/bin/sh\nset -e\nid=\"$2\"\ntouch \"{0}/$id\"\ncount=$(ls -1 \"{0}\" | wc -l | tr -d ' ')\nprintf '%s\\n' \"$count\" >> \"{1}\"\nsleep 0.1\nmkdir -p .wt\nprintf '{{\"id\":\"%s\",\"outcome\":\"verified\",\"seconds\":1}}\\n' \"$id\" > \".wt/$id.json\"\nrm -f \"{0}/$id\"\n",
+            active_dir.display(),
+            peak_log.display()
+        ),
+    );
+
+    let mut out2 = Vec::new();
+    let mut err2 = Vec::new();
+    let code2 = blyte_cli::plan_cmd::run_plan_dag(
+        &repo2,
+        cap_plan,
+        cap_text,
+        blyte_cli::plan_cmd::PlanRunOptions {
+            max_parallel: 2,
+            dry_run: false,
+        },
+        &cap_bin,
+        &mut out2,
+        &mut err2,
+    );
+    assert_eq!(code2, 0, "stderr={}", String::from_utf8_lossy(&err2));
+    let counts: Vec<usize> = std::fs::read_to_string(&peak_log)
+        .unwrap()
+        .lines()
+        .map(|l| l.trim().parse::<usize>().unwrap())
+        .collect();
+    assert_eq!(counts.len(), 4);
+    assert!(
+        counts.iter().all(|&c| c <= 2),
+        "max_parallel=2 exceeded: {counts:?}"
+    );
+}

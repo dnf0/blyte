@@ -182,7 +182,7 @@ fn main() {
                 std::process::exit(blyte_cli::statusline::run(&args));
             }
             blyte_cli::cli::Command::Plan(args) => {
-                std::process::exit(blyte_cli::plan_cmd::run(&args.plan, args.json));
+                std::process::exit(blyte_cli::plan_cmd::run_args(&args));
             }
             blyte_cli::cli::Command::Surfaces { json, stopped } => {
                 let mut out = std::io::stdout();
