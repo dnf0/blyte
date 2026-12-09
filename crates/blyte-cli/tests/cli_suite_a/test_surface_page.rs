@@ -24626,3 +24626,736 @@ global.ResizeObserver = class { observe() {} disconnect() {} };
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn api_url_rewrites_surface_scoped_routes_and_preserves_host_global_routes() {
+    let harness = r##"
+const assert = require("assert");
+
+assert.strictEqual(hostSurfaceId, null);
+assert.strictEqual(activeSurfaceId, null);
+assert.strictEqual(apiUrl("/api/session"), "/api/session");
+assert.strictEqual(apiUrl("/api/session/messages"), "/api/session/messages");
+assert.strictEqual(apiUrl("/api/session/stream?token=tok1"), "/api/session/stream?token=tok1");
+assert.strictEqual(apiUrl("/api/runs"), "/api/runs");
+assert.strictEqual(apiUrl("/api/mcp/servers"), "/api/mcp/servers");
+assert.strictEqual(apiUrl("/api/surfaces"), "/api/surfaces");
+
+hostSurfaceId = "surf-host";
+activeSurfaceId = "surf-host";
+assert.strictEqual(apiUrl("/api/session"), "/api/session");
+assert.strictEqual(apiUrl("/api/session/messages"), "/api/session/messages");
+assert.strictEqual(apiUrl("/api/session/stream?token=tok1"), "/api/session/stream?token=tok1");
+assert.strictEqual(apiUrl("/api/runs"), "/api/runs");
+assert.strictEqual(apiUrl("/api/mcp/servers"), "/api/mcp/servers");
+assert.strictEqual(apiUrl("/api/surfaces"), "/api/surfaces");
+
+activeSurfaceId = "surf-peer/2";
+const encoded = encodeURIComponent("surf-peer/2");
+assert.strictEqual(apiUrl("/api/session"), "/api/proxy/" + encoded + "/api/session");
+assert.strictEqual(apiUrl("/api/session/messages"), "/api/proxy/" + encoded + "/api/session/messages");
+assert.strictEqual(
+  apiUrl("/api/session/stream?token=tok1"),
+  "/api/proxy/" + encoded + "/api/session/stream?token=tok1"
+);
+assert.strictEqual(apiUrl("/api/runs"), "/api/proxy/" + encoded + "/api/runs");
+assert.strictEqual(apiUrl("/api/mcp/servers"), "/api/proxy/" + encoded + "/api/mcp/servers");
+
+assert.strictEqual(apiUrl("/api/surfaces"), "/api/surfaces");
+assert.strictEqual(apiUrl("/api/surfaces/start"), "/api/surfaces/start");
+assert.strictEqual(apiUrl("/api/surfaces/stop"), "/api/surfaces/stop");
+assert.strictEqual(apiUrl("/api/surfaces/reload-all"), "/api/surfaces/reload-all");
+assert.strictEqual(apiUrl("/api/open"), "/api/open");
+assert.strictEqual(apiUrl("/api/proxy/already/api/session"), "/api/proxy/already/api/session");
+
+surfaceToken = "host-secret-tok";
+assert.strictEqual(
+  buildSessionStreamUrl(),
+  "/api/proxy/" + encoded + "/api/session/stream?token=" + encodeURIComponent("host-secret-tok")
+);
+
+activeSurfaceId = "surf-host";
+assert.strictEqual(apiUrl("/api/session"), "/api/session");
+assert.strictEqual(
+  buildSessionStreamUrl(),
+  "/api/session/stream?token=" + encodeURIComponent("host-secret-tok")
+);
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn in_place_surface_switching_via_rail_shortcuts_and_back_to_host_avoids_page_reload() {
+    let harness = r##"
+const assert = require("assert");
+
+const elements = new Map();
+function makeEl(id) {
+  let _innerHTML = "";
+  const attrs = new Map();
+  const classes = new Set();
+  const listeners = new Map();
+  const children = [];
+  const el = {
+    id,
+    dataset: {},
+    style: {},
+    hidden: false,
+    disabled: false,
+    textContent: "",
+    value: "",
+    children,
+    scrollTop: 0,
+    scrollHeight: 0,
+    clientHeight: 200,
+    get innerHTML() { return _innerHTML; },
+    set innerHTML(v) {
+      _innerHTML = String(v);
+      children.length = 0;
+    },
+    classList: {
+      add(...cs) { cs.forEach(c => classes.add(c)); },
+      remove(...cs) { cs.forEach(c => classes.delete(c)); },
+      toggle(c, f) {
+        const next = f === undefined ? !classes.has(c) : Boolean(f);
+        if (next) classes.add(c); else classes.delete(c);
+        return next;
+      },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    removeAttribute(k) { attrs.delete(k); },
+    appendChild(child) { children.push(child); return child; },
+    removeChild(child) {
+      const idx = children.indexOf(child);
+      if (idx >= 0) children.splice(idx, 1);
+      return child;
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    focus() {},
+    addEventListener(t, fn) {
+      if (!listeners.has(t)) listeners.set(t, []);
+      listeners.get(t).push(fn);
+    },
+    dispatch(t, evt) {
+      for (const fn of listeners.get(t) || []) fn(evt);
+    },
+  };
+  return el;
+}
+function getEl(id) {
+  if (!elements.has(id)) elements.set(id, makeEl(id));
+  return elements.get(id);
+}
+
+const navHrefWrites = [];
+let reloadCount = 0;
+const replaceStateCalls = [];
+let currentHash = "";
+
+global.window = {
+  location: {
+    origin: "http://127.0.0.1:4100",
+    pathname: "/",
+    search: "",
+    get hash() { return currentHash; },
+    set hash(v) { currentHash = String(v); },
+    get href() { return "http://127.0.0.1:4100/" + currentHash; },
+    set href(v) { navHrefWrites.push(String(v)); },
+    reload() { reloadCount += 1; },
+  },
+  history: {
+    replaceState(_state, _title, url) {
+      replaceStateCalls.push(String(url));
+      const hashIdx = String(url).indexOf("#");
+      currentHash = hashIdx >= 0 ? String(url).slice(hashIdx) : "";
+    },
+  },
+  addEventListener() {},
+  removeEventListener() {},
+  innerWidth: 1440,
+  localStorage: { getItem() { return null; }, setItem() {} },
+};
+
+global.document = {
+  title: "",
+  visibilityState: "visible",
+  hidden: false,
+  body: makeEl("body"),
+  documentElement: makeEl("html"),
+  getElementById: getEl,
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  createElement(tag) {
+    const el = makeEl(tag + "-" + Math.random().toString(36).slice(2, 6));
+    el.tagName = tag.toUpperCase();
+    return el;
+  },
+  addEventListener() {},
+  hasFocus() { return true; },
+};
+
+const openedEventSources = [];
+global.EventSource = class FakeEventSource {
+  constructor(url) {
+    this.url = url;
+    this.readyState = 1;
+    this.closed = false;
+    this.listeners = new Map();
+    openedEventSources.push(this);
+  }
+  addEventListener(name, fn) {
+    if (!this.listeners.has(name)) this.listeners.set(name, []);
+    this.listeners.get(name).push(fn);
+  }
+  close() {
+    this.closed = true;
+    this.readyState = 2;
+  }
+};
+
+const fetchCalls = [];
+let releaseStaleSession = null;
+const staleSessionPromise = new Promise(resolve => { releaseStaleSession = resolve; });
+
+global.fetch = async (url, opts) => {
+  fetchCalls.push({ url, opts });
+  if (url === "/api/session" && fetchCalls.filter(c => c.url === "/api/session").length === 1) {
+    return await staleSessionPromise;
+  }
+  if (url === "/api/proxy/surf-b/api/session") {
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          session_id: "sess-b",
+          repo: "demo-b",
+          started_at: 1700000000,
+          effort_supported: true,
+          surface_id: "surf-b",
+          name: "beta-surface",
+          branch: "feat/beta",
+          model: "claude-opus-4-6",
+          effort: "high",
+          busy: false,
+          queued: 0,
+          last_seq: 5,
+          version: "0.137.1",
+          boot_id: "boot-b1",
+          stale: false,
+        };
+      },
+    };
+  }
+  if (url === "/api/session") {
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          session_id: "sess-a",
+          repo: "demo-a",
+          started_at: 1700000000,
+          effort_supported: true,
+          surface_id: "surf-a",
+          name: "alpha-surface",
+          branch: "main",
+          model: "claude-opus-4-6",
+          effort: "high",
+          busy: false,
+          queued: 0,
+          last_seq: 2,
+          version: "0.137.1",
+          boot_id: "boot-a1",
+          stale: false,
+        };
+      },
+    };
+  }
+  if (url.includes("/api/session/events?tail=120")) {
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          entries: [],
+          last_seq: 5,
+          has_more: false,
+          oldest_seq: null,
+        };
+      },
+    };
+  }
+  if (url.includes("/api/session/events?after=")) {
+    return new Promise((_resolve, reject) => {
+      if (opts && opts.signal) {
+        opts.signal.addEventListener("abort", () => reject(new Error("aborted")));
+      }
+    });
+  }
+  if (url.endsWith("/api/models")) {
+    return { ok: true, status: 200, async json() { return { models: [], unavailable: [] }; } };
+  }
+  if (url.endsWith("/api/runs")) {
+    return {
+      ok: true,
+      status: 200,
+      async json() { return { generated_at: 1, repo: "demo", running: [], runs: [], skipped: [] }; },
+    };
+  }
+  if (url.endsWith("/api/requests")) {
+    return { ok: true, status: 200, async json() { return []; } };
+  }
+  if (url.endsWith("/api/mcp/servers")) {
+    return { ok: true, status: 200, async json() { return { servers: [] }; } };
+  }
+  if (url.endsWith("/api/health/provider")) {
+    return { ok: true, status: 200, async json() { return { status: "healthy", provider: "anthropic" }; } };
+  }
+  if (url.endsWith("/api/session/seen")) {
+    return { ok: true, status: 200, async json() { return { ok: true }; } };
+  }
+  return { ok: true, status: 200, async json() { return {}; } };
+};
+
+(async () => {
+  surfaceToken = "host-tok-999";
+  pollingStopped = false;
+  bindEvents();
+
+  applySessionState({
+    surface_id: "surf-a",
+    name: "alpha-surface",
+    branch: "main",
+    model: "claude-opus-4-6",
+    effort: "high",
+    busy: false,
+    queued: 0,
+    last_seq: 2,
+    version: "0.137.1",
+    boot_id: "boot-a1",
+    stale: false,
+  }, true);
+
+  assert.strictEqual(hostSurfaceId, "surf-a");
+  assert.strictEqual(activeSurfaceId, "surf-a");
+
+  const initialSurfaces = [
+    { id: "surf-a", name: "alpha-surface", url: "http://127.0.0.1:4100/#token=a", state: "idle", current: true },
+    { id: "surf-b", name: "beta-surface", url: "http://127.0.0.1:4101/#token=b", state: "waiting", current: false },
+  ];
+  cachedRunningSurfaces = initialSurfaces.slice();
+  state.surfacesList = initialSurfaces.slice();
+  renderWorkspaceRail(state.surfacesList);
+
+  const railEl = getEl("workspace-rail-list");
+  assert.ok(railEl.innerHTML.includes('data-rail-surface-id="surf-b"'), "rail must emit data-rail-surface-id");
+
+  connectSessionStream();
+  assert.strictEqual(openedEventSources.length, 1);
+  assert.strictEqual(openedEventSources[0].url, "/api/session/stream?token=host-tok-999");
+
+  const staleRefresh = refreshSessionState();
+
+  getEl("conversation-thread").innerHTML = "<div class='old'>alpha-msg</div>";
+  getEl("activity-list").innerHTML = "<div class='old'>alpha-act</div>";
+  lastSeqSeen = 42;
+  initialEventsLoaded = true;
+  cancelledQueuedSeqs.add(7);
+
+  const genBefore = surfaceSwitchGeneration;
+  const fakeRailBtn = {
+    disabled: false,
+    dataset: {
+      railSurfaceUrl: "http://127.0.0.1:4101/#token=b",
+      railSurfaceId: "surf-b",
+    },
+  };
+  railEl.dispatch("click", {
+    target: {
+      closest(sel) {
+        return sel === "[data-rail-surface-url]" || sel === "[data-rail-surface-id]" ? fakeRailBtn : null;
+      },
+    },
+  });
+
+  assert.strictEqual(navHrefWrites.length, 0, "in-place switch must not touch window.location.href");
+  assert.strictEqual(reloadCount, 0, "in-place switch must not reload browser tab");
+  assert.strictEqual(surfaceSwitchGeneration, genBefore + 1, "generation must increment on switch");
+  assert.strictEqual(activeSurfaceId, "surf-b");
+  assert.strictEqual(openedEventSources[0].closed, true, "previous EventSource must be closed");
+  assert.strictEqual(openedEventSources.length, 2, "new proxied EventSource must be opened");
+  assert.strictEqual(
+    openedEventSources[1].url,
+    "/api/proxy/surf-b/api/session/stream?token=host-tok-999"
+  );
+  assert.strictEqual(currentHash, "#surface=surf-b");
+  assert.strictEqual(cancelledQueuedSeqs.size, 0);
+  assert.strictEqual(getEl("conversation-thread").innerHTML, "");
+  assert.strictEqual(getEl("activity-list").innerHTML, "");
+  assert.ok(
+    railEl.innerHTML.includes('is-active" role="listitem" aria-current="page" disabled data-surface-id="surf-b"'),
+    "rail must mark surf-b active: " + railEl.innerHTML
+  );
+
+  releaseStaleSession({
+    ok: true,
+    status: 200,
+    async json() {
+      return {
+        session_id: "sess-a",
+        repo: "demo-a",
+        started_at: 1700000000,
+        effort_supported: true,
+        surface_id: "surf-a",
+        name: "STALE-ALPHA",
+        branch: "main",
+        model: "claude-opus-4-6",
+        effort: "high",
+        busy: false,
+        queued: 0,
+        last_seq: 999,
+      };
+    },
+  });
+  await staleRefresh;
+  await new Promise(r => setTimeout(r, 20));
+
+  assert.strictEqual(sessionState.name, "beta-surface", "stale response from old generation must be discarded");
+  assert.strictEqual(document.title, "beta-surface - blyte");
+
+  const sessionProxyCall = fetchCalls.find(c => c.url === "/api/proxy/surf-b/api/session");
+  assert.ok(sessionProxyCall, "must fetch /api/proxy/surf-b/api/session");
+  assert.strictEqual(sessionProxyCall.opts.headers["Authorization"], "Bearer host-tok-999");
+  assert.strictEqual(sessionProxyCall.opts.headers["X-Blyte-Token"], "host-tok-999");
+
+  const eventsProxyCall = fetchCalls.find(c => c.url === "/api/proxy/surf-b/api/session/events?tail=120");
+  assert.ok(eventsProxyCall, "must fetch /api/proxy/surf-b/api/session/events?tail=120");
+
+  const modelsProxyCall = fetchCalls.find(c => c.url === "/api/proxy/surf-b/api/models");
+  assert.ok(modelsProxyCall, "must fetch /api/proxy/surf-b/api/models");
+  const runsProxyCall = fetchCalls.find(c => c.url === "/api/proxy/surf-b/api/runs");
+  assert.ok(runsProxyCall, "must fetch /api/proxy/surf-b/api/runs");
+  const mcpProxyCall = fetchCalls.find(c => c.url === "/api/proxy/surf-b/api/mcp/servers");
+  assert.ok(mcpProxyCall, "must fetch /api/proxy/surf-b/api/mcp/servers");
+
+  const fetchCountBeforeReturn = fetchCalls.length;
+  const fakeHostBtn = {
+    disabled: false,
+    dataset: {
+      railSurfaceUrl: "http://127.0.0.1:4100/#token=a",
+      railSurfaceId: "surf-a",
+    },
+  };
+  railEl.dispatch("click", {
+    target: {
+      closest(sel) {
+        return sel === "[data-rail-surface-url]" || sel === "[data-rail-surface-id]" ? fakeHostBtn : null;
+      },
+    },
+  });
+  await new Promise(r => setTimeout(r, 20));
+
+  assert.strictEqual(navHrefWrites.length, 0, "returning to host must not reload page");
+  assert.strictEqual(reloadCount, 0);
+  assert.strictEqual(activeSurfaceId, "surf-a");
+  assert.strictEqual(currentHash, "", "returning to host must clear surface hash param");
+  assert.strictEqual(openedEventSources[1].closed, true);
+  assert.strictEqual(openedEventSources[2].url, "/api/session/stream?token=host-tok-999");
+
+  const afterReturnCalls = fetchCalls.slice(fetchCountBeforeReturn);
+  assert.ok(
+    afterReturnCalls.some(c => c.url === "/api/session"),
+    "returning to host must restore direct /api/session"
+  );
+  assert.ok(
+    afterReturnCalls.some(c => c.url === "/api/session/events?tail=120"),
+    "returning to host must restore direct /api/session/events?tail=120"
+  );
+  assert.ok(
+    afterReturnCalls.every(c => !c.url.startsWith("/api/proxy/")),
+    "returning to host must not call /api/proxy/*"
+  );
+
+  navigateToSurface("http://127.0.0.1:4199/#token=solo");
+  assert.strictEqual(navHrefWrites.length, 1, "1-arg navigateToSurface must preserve full navigation fallback");
+  assert.strictEqual(navHrefWrites[0], "http://127.0.0.1:4199/#token=solo");
+
+  stopAllPolling();
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn proxied_surface_close_and_reload_handle_host_vs_active_edge_cases() {
+    let harness = r##"
+const assert = require("assert");
+
+const elements = new Map();
+function makeEl(id) {
+  let _innerHTML = "";
+  const attrs = new Map();
+  const classes = new Set();
+  const el = {
+    id,
+    dataset: {},
+    style: {},
+    hidden: false,
+    disabled: false,
+    textContent: "",
+    value: "",
+    children: [],
+    get innerHTML() { return _innerHTML; },
+    set innerHTML(v) { _innerHTML = String(v); },
+    classList: {
+      add(...cs) { cs.forEach(c => classes.add(c)); },
+      remove(...cs) { cs.forEach(c => classes.delete(c)); },
+      toggle(c, f) {
+        const next = f === undefined ? !classes.has(c) : Boolean(f);
+        if (next) classes.add(c); else classes.delete(c);
+        return next;
+      },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    removeAttribute(k) { attrs.delete(k); },
+    appendChild(child) { this.children.push(child); return child; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    focus() {},
+    addEventListener() {},
+  };
+  return el;
+}
+function getEl(id) {
+  if (!elements.has(id)) elements.set(id, makeEl(id));
+  return elements.get(id);
+}
+
+const navHrefWrites = [];
+let reloadCount = 0;
+global.window = {
+  location: {
+    origin: "http://127.0.0.1:4100",
+    pathname: "/",
+    search: "",
+    hash: "",
+    get href() { return "http://127.0.0.1:4100/" + this.hash; },
+    set href(v) { navHrefWrites.push(String(v)); },
+    reload() { reloadCount += 1; },
+  },
+  history: {
+    replaceState(_s, _t, url) {
+      const idx = String(url).indexOf("#");
+      global.window.location.hash = idx >= 0 ? String(url).slice(idx) : "";
+    },
+  },
+  addEventListener() {},
+  innerWidth: 1440,
+  localStorage: { getItem() { return null; }, setItem() {} },
+};
+global.document = {
+  title: "",
+  visibilityState: "visible",
+  hidden: false,
+  body: makeEl("body"),
+  documentElement: makeEl("html"),
+  getElementById: getEl,
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  createElement(tag) {
+    const el = makeEl(tag);
+    el.tagName = tag.toUpperCase();
+    return el;
+  },
+  addEventListener() {},
+  hasFocus() { return true; },
+};
+
+const origSetTimeout = global.setTimeout;
+global.setTimeout = (fn, ms) => origSetTimeout(fn, Math.min(ms || 0, 5));
+
+(async () => {
+  surfaceToken = "host-tok-edge";
+  pollingStopped = false;
+  hostSurfaceId = "surf-host";
+  activeSurfaceId = "surf-peer";
+  knownBootId = "peer-boot-1";
+  knownVersion = "0.137.1";
+
+  const surfaces = [
+    { id: "surf-host", name: "host-app", url: "http://127.0.0.1:4100/#token=h", state: "idle", current: false },
+    { id: "surf-peer", name: "peer-app", url: "http://127.0.0.1:4101/#token=p", state: "idle", current: true },
+  ];
+  cachedRunningSurfaces = surfaces.slice();
+  state.surfacesList = surfaces.slice();
+
+  const reloadCalls = [];
+  let peerBootPoll = 0;
+  global.fetch = async (url, opts) => {
+    reloadCalls.push({ url, opts });
+    if (url === "/api/proxy/surf-peer/api/reload") {
+      return { ok: true, status: 200, async json() { return { reloading: true }; } };
+    }
+    if (url === "/api/proxy/surf-peer/api/session") {
+      peerBootPoll += 1;
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            session_id: "sess-peer",
+            repo: "demo-peer",
+            started_at: 1700000000,
+            effort_supported: true,
+            surface_id: "surf-peer",
+            name: "peer-app",
+            branch: "main",
+            model: "claude-opus-4-6",
+            effort: "high",
+            busy: false,
+            queued: 0,
+            last_seq: 0,
+            version: "0.137.1",
+            boot_id: peerBootPoll >= 2 ? "peer-boot-2" : "peer-boot-1",
+            stale: false,
+          };
+        },
+      };
+    }
+    if (url.includes("/api/session/events?tail=120")) {
+      return { ok: true, status: 200, async json() { return { entries: [], last_seq: 0, has_more: false, oldest_seq: null }; } };
+    }
+    if (url.includes("/api/session/events?after=")) {
+      return new Promise((_r, reject) => {
+        if (opts && opts.signal) opts.signal.addEventListener("abort", () => reject(new Error("aborted")));
+      });
+    }
+    if (url === "/api/surfaces") {
+      return { ok: true, status: 200, async json() { return { surfaces, stopped: [], folders: [] }; } };
+    }
+    if (url.endsWith("/api/runs")) {
+      return { ok: true, status: 200, async json() { return { generated_at: 1, repo: "demo", running: [], runs: [], skipped: [] }; } };
+    }
+    if (url.endsWith("/api/requests")) {
+      return { ok: true, status: 200, async json() { return []; } };
+    }
+    if (url.endsWith("/api/models")) {
+      return { ok: true, status: 200, async json() { return { models: [], unavailable: [] }; } };
+    }
+    if (url.endsWith("/api/mcp/servers")) {
+      return { ok: true, status: 200, async json() { return { servers: [] }; } };
+    }
+    if (url.endsWith("/api/health/provider")) {
+      return { ok: true, status: 200, async json() { return { status: "healthy", provider: "anthropic" }; } };
+    }
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+
+  const genBeforeReload = surfaceSwitchGeneration;
+  await handleSurfaceReload();
+  await new Promise(r => origSetTimeout(r, 25));
+
+  assert.strictEqual(reloadCount, 0, "reloading a proxied surface must not reload the host tab");
+  assert.strictEqual(navHrefWrites.length, 0);
+  assert.ok(
+    reloadCalls.some(c => c.url === "/api/proxy/surf-peer/api/reload"),
+    "must POST /api/proxy/surf-peer/api/reload"
+  );
+  assert.ok(surfaceSwitchGeneration > genBeforeReload, "must re-fetch proxied surface in-place after boot_id change");
+  assert.strictEqual(activeSurfaceId, "surf-peer");
+
+  const closeCalls = [];
+  global.fetch = async (url, opts) => {
+    closeCalls.push({ url, opts });
+    if (url === "/api/surfaces/stop") {
+      return { ok: true, status: 200, async json() { return { stopped: true, id: "surf-peer" }; } };
+    }
+    if (url === "/api/stop") {
+      return { ok: true, status: 200, async json() { return { stopped: true }; } };
+    }
+    if (url === "/api/session") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            session_id: "sess-host",
+            repo: "demo-host",
+            started_at: 1700000000,
+            effort_supported: true,
+            surface_id: "surf-host",
+            name: "host-app",
+            branch: "main",
+            model: "claude-opus-4-6",
+            effort: "high",
+            busy: false,
+            queued: 0,
+            last_seq: 0,
+            version: "0.137.1",
+            boot_id: "host-boot-1",
+            stale: false,
+          };
+        },
+      };
+    }
+    if (url.includes("/api/session/events?tail=120")) {
+      return { ok: true, status: 200, async json() { return { entries: [], last_seq: 0, has_more: false, oldest_seq: null }; } };
+    }
+    if (url.includes("/api/session/events?after=")) {
+      return new Promise((_r, reject) => {
+        if (opts && opts.signal) opts.signal.addEventListener("abort", () => reject(new Error("aborted")));
+      });
+    }
+    if (url === "/api/surfaces") {
+      return { ok: true, status: 200, async json() { return { surfaces: [surfaces[0]], stopped: [], folders: [] }; } };
+    }
+    if (url.endsWith("/api/runs")) {
+      return { ok: true, status: 200, async json() { return { generated_at: 1, repo: "demo", running: [], runs: [], skipped: [] }; } };
+    }
+    if (url.endsWith("/api/requests")) {
+      return { ok: true, status: 200, async json() { return []; } };
+    }
+    if (url.endsWith("/api/models")) {
+      return { ok: true, status: 200, async json() { return { models: [], unavailable: [] }; } };
+    }
+    if (url.endsWith("/api/mcp/servers")) {
+      return { ok: true, status: 200, async json() { return { servers: [] }; } };
+    }
+    if (url.endsWith("/api/health/provider")) {
+      return { ok: true, status: 200, async json() { return { status: "healthy", provider: "anthropic" }; } };
+    }
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+
+  await stopCurrentSurface("surf-peer", "peer-app", makeEl("stop"), makeEl("err"), false, surfaces);
+  await new Promise(r => origSetTimeout(r, 20));
+
+  assert.strictEqual(navHrefWrites.length, 0, "closing active non-host surface must switch in-place back to host");
+  assert.strictEqual(activeSurfaceId, "surf-host");
+  assert.ok(closeCalls.some(c => c.url === "/api/surfaces/stop"));
+
+  const twoSurfaces = [
+    { id: "surf-host", name: "host-app", url: "http://127.0.0.1:4100/#token=h", state: "idle", current: true },
+    { id: "surf-other", name: "other-app", url: "http://127.0.0.1:4102/#token=o", state: "idle", current: false },
+  ];
+  await stopCurrentSurface("surf-host", "host-app", makeEl("stop2"), makeEl("err2"), false, twoSurfaces);
+  assert.strictEqual(navHrefWrites.length, 1, "closing host surface itself must fall back to full navigation");
+  assert.strictEqual(navHrefWrites[0], "http://127.0.0.1:4102/#token=o");
+
+  stopAllPolling();
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}

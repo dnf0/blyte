@@ -62,7 +62,7 @@
         : cachedRunningSurfaces;
       if (Array.isArray(running)) {
         const current = running.find(
-          r => isPlainObject(r) && r.current && typeof r.root === "string" && r.root.trim().length > 0
+          r => isPlainObject(r) && isActiveSurfaceEntry(r) && typeof r.root === "string" && r.root.trim().length > 0
         );
         if (current) {
           return current.root.trim();
@@ -294,7 +294,7 @@
       if (entries.length < 2) {
         return false;
       }
-      const currentIdx = entries.findIndex(s => s.current);
+      const currentIdx = entries.findIndex(s => isActiveSurfaceEntry(s));
       let nextIdx;
       if (currentIdx === -1) {
         nextIdx = delta < 0 ? entries.length - 1 : 0;
@@ -302,10 +302,11 @@
         nextIdx = ((currentIdx + delta) % entries.length + entries.length) % entries.length;
       }
       const target = entries[nextIdx];
-      if (!target || target.current || typeof target.url !== "string" || !target.url.trim()) {
+      if (!target || isActiveSurfaceEntry(target) || typeof target.url !== "string" || !target.url.trim()) {
         return false;
       }
-      navigateToSurface(target.url);
+      const targetId = typeof target.id === "string" && target.id ? target.id : undefined;
+      navigateToSurface(target.url, targetId);
       return true;
     }
 
@@ -314,11 +315,11 @@
         ? getRunningSurfacesInRailOrder()
         : [];
       if (list.length > 0) {
-        const currentIdx = list.findIndex(s => s.current);
+        const currentIdx = list.findIndex(s => isActiveSurfaceEntry(s));
         const start = currentIdx >= 0 ? currentIdx + 1 : 0;
         for (let offset = 0; offset < list.length; offset++) {
           const candidate = list[(start + offset) % list.length];
-          if (!candidate || candidate.current) continue;
+          if (!candidate || isActiveSurfaceEntry(candidate)) continue;
           if (typeof candidate.url !== "string" || !candidate.url.trim()) continue;
           if (!isSurfaceWaitingForJump(candidate)) continue;
           if (commandPaletteOpen) {
@@ -327,7 +328,8 @@
           if (shortcutsModalOpen) {
             closeShortcutsModal(false);
           }
-          navigateToSurface(candidate.url);
+          const targetId = typeof candidate.id === "string" && candidate.id ? candidate.id : undefined;
+          navigateToSurface(candidate.url, targetId);
           return true;
         }
       }
@@ -857,12 +859,13 @@
       }
 
       for (const s of cachedRunningSurfaces) {
-        if (!isPlainObject(s) || s.current) continue;
+        if (!isPlainObject(s) || isActiveSurfaceEntry(s)) continue;
         if (typeof s.url !== "string" || !s.url) continue;
         const name = typeof s.name === "string" && s.name ? s.name : s.url;
         const branch = typeof s.branch === "string" ? s.branch : "";
         const state = typeof s.state === "string" ? s.state : "";
         const targetUrl = s.url;
+        const targetId = typeof s.id === "string" && s.id ? s.id : undefined;
         items.push({
           id: "surface-" + name,
           group: "Running Surfaces",
@@ -873,7 +876,7 @@
           keywords: "surface switch " + name + " " + branch + " " + state,
           disabled: false,
           hint: "",
-          run: () => navigateToSurface(targetUrl)
+          run: () => navigateToSurface(targetUrl, targetId)
         });
       }
 
@@ -1617,6 +1620,7 @@
       if (providerReauthStarting || (providerHealthState && providerHealthState.reauth_in_progress)) {
         return false;
       }
+      const reqGen = surfaceSwitchGeneration;
       const provider = providerHealthState && typeof providerHealthState.provider === "string"
         ? providerHealthState.provider.trim()
         : "";
@@ -1628,15 +1632,14 @@
         });
       }
       renderProviderHealthBanner();
-      const headers = { "Content-Type": "application/json" };
-      headers[TOKEN_HEADER] = surfaceToken;
       const body = provider ? { provider } : {};
       try {
-        const res = await fetch("/api/health/provider/reauth", {
+        const res = await authFetch("/api/health/provider/reauth", {
           method: "POST",
-          headers,
+          headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body)
         });
+        if (reqGen !== surfaceSwitchGeneration) return false;
         if (res.status === 409) {
           scheduleProviderReauthPoll();
           return true;
@@ -1650,6 +1653,7 @@
             }
           } catch (_err) {
           }
+          if (reqGen !== surfaceSwitchGeneration) return false;
           if (providerHealthState) {
             providerHealthState = Object.assign({}, providerHealthState, {
               reauth_in_progress: false,
@@ -1662,6 +1666,7 @@
         scheduleProviderReauthPoll();
         return true;
       } catch (_err) {
+        if (reqGen !== surfaceSwitchGeneration) return false;
         if (providerHealthState) {
           providerHealthState = Object.assign({}, providerHealthState, {
             reauth_in_progress: false,
@@ -1671,8 +1676,10 @@
         stopProviderReauthPolling();
         return false;
       } finally {
-        providerReauthStarting = false;
-        renderProviderHealthBanner();
+        if (reqGen === surfaceSwitchGeneration) {
+          providerReauthStarting = false;
+          renderProviderHealthBanner();
+        }
       }
     }
 
@@ -1710,17 +1717,17 @@
       if (pollingStopped || !surfaceToken || typeof fetch !== "function") {
         return null;
       }
-      if (providerHealthInFlight) {
+      const reqGen = surfaceSwitchGeneration;
+      if (providerHealthInFlight && providerHealthGeneration === reqGen) {
         return providerHealthState;
       }
       providerHealthInFlight = true;
+      providerHealthGeneration = reqGen;
       providerHealthLastCheckedAt = Date.now();
       renderProviderHealthBanner();
       const url = force ? "/api/health/provider?force=1" : "/api/health/provider";
-      const headers = {};
-      headers[TOKEN_HEADER] = surfaceToken;
       const reportCheckError = (errMsg) => {
-        if (!force) return;
+        if (!force || reqGen !== surfaceSwitchGeneration) return;
         if (providerHealthState && providerHealthState.status !== "healthy") {
           providerHealthState = Object.assign({}, providerHealthState, {
             reauth_error: errMsg
@@ -1731,7 +1738,10 @@
         }
       };
       try {
-        const res = await fetch(url, { headers });
+        const res = await authFetch(url);
+        if (reqGen !== surfaceSwitchGeneration || pollingStopped) {
+          return providerHealthState;
+        }
         if (res.status === 403) {
           clearSurfaceToken();
           reportCheckError("Provider health check failed: missing or invalid surface token");
@@ -1739,6 +1749,7 @@
         }
         if (!res.ok) {
           const errMsg = await parseErrorPayload(res, url);
+          if (reqGen !== surfaceSwitchGeneration) return providerHealthState;
           reportCheckError(errMsg);
           return providerHealthState;
         }
@@ -1746,9 +1757,11 @@
         try {
           data = await res.json();
         } catch (err) {
+          if (reqGen !== surfaceSwitchGeneration) return providerHealthState;
           reportCheckError(url + " returned invalid JSON: " + (err && err.message ? err.message : String(err)));
           return providerHealthState;
         }
+        if (reqGen !== surfaceSwitchGeneration) return providerHealthState;
         if (!isPlainObject(data) || typeof data.status !== "string") {
           reportCheckError(url + " returned an unexpected response");
           return providerHealthState;
@@ -1776,10 +1789,15 @@
         }
         return providerHealthState;
       } catch (err) {
-        reportCheckError("Provider health check failed: " + (err && err.message ? err.message : String(err)));
+        if (reqGen === surfaceSwitchGeneration) {
+          reportCheckError("Provider health check failed: " + (err && err.message ? err.message : String(err)));
+        }
         return providerHealthState;
       } finally {
-        providerHealthInFlight = false;
-        renderProviderHealthBanner();
+        if (providerHealthGeneration === reqGen) {
+          providerHealthInFlight = false;
+          providerHealthGeneration = null;
+          renderProviderHealthBanner();
+        }
       }
     }

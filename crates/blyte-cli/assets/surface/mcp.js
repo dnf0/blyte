@@ -896,22 +896,21 @@
     }
 
     async function fetchMcpServers() {
-      if (mcpFetchInFlight || pollingStopped || typeof fetch !== "function") return;
+      const reqGen = surfaceSwitchGeneration;
+      if ((mcpFetchInFlight && mcpFetchGeneration === reqGen) || pollingStopped || typeof fetch !== "function") return;
       mcpFetchInFlight = true;
+      mcpFetchGeneration = reqGen;
       try {
-        const headers = {};
-        if (surfaceToken) {
-          headers[TOKEN_HEADER] = surfaceToken;
-        }
         let res;
         try {
-          res = await fetch("/api/mcp/servers", { headers });
+          res = await authFetch("/api/mcp/servers");
         } catch (err) {
-          if (mcpPanelOpen) {
+          if (reqGen === surfaceSwitchGeneration && mcpPanelOpen) {
             setMcpError("Failed to load integrations: " + (err && err.message ? err.message : String(err)));
           }
           return;
         }
+        if (reqGen !== surfaceSwitchGeneration || pollingStopped) return;
         if (res.status === 403) {
           stopAllPolling();
           clearSurfaceToken();
@@ -919,7 +918,10 @@
         }
         if (!res.ok) {
           if (mcpPanelOpen) {
-            setMcpError(await parseErrorPayload(res, "/api/mcp/servers"));
+            const errMsg = await parseErrorPayload(res, "/api/mcp/servers");
+            if (reqGen === surfaceSwitchGeneration) {
+              setMcpError(errMsg);
+            }
           }
           return;
         }
@@ -927,11 +929,12 @@
         try {
           data = await res.json();
         } catch (err) {
-          if (mcpPanelOpen) {
+          if (reqGen === surfaceSwitchGeneration && mcpPanelOpen) {
             setMcpError("/api/mcp/servers returned invalid JSON: " + (err && err.message ? err.message : String(err)));
           }
           return;
         }
+        if (reqGen !== surfaceSwitchGeneration) return;
         if (!isPlainObject(data) || !Array.isArray(data.servers)) {
           if (mcpPanelOpen) {
             setMcpError("/api/mcp/servers returned invalid payload");
@@ -950,7 +953,10 @@
         renderIntegrationsPanel();
         syncMcpPolling();
       } finally {
-        mcpFetchInFlight = false;
+        if (mcpFetchGeneration === reqGen) {
+          mcpFetchInFlight = false;
+          mcpFetchGeneration = null;
+        }
       }
     }
 
