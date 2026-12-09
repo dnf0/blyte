@@ -4320,6 +4320,35 @@ fn parse_optional_bool(args: &serde_json::Value, field: &str) -> Result<Option<b
     }
 }
 
+fn parse_optional_tab_target(args: &serde_json::Value) -> Result<Option<String>, String> {
+    let raw = match args.get("tab") {
+        Some(v) if !v.is_null() => Some(("tab", v)),
+        _ => match args.get("target") {
+            Some(v) if !v.is_null() => Some(("target", v)),
+            _ => None,
+        },
+    };
+    match raw {
+        None => Ok(None),
+        Some((field, serde_json::Value::String(s))) => {
+            if s.trim().is_empty() {
+                Err(format!("browser field `{field}` must not be empty"))
+            } else {
+                Ok(Some(s.clone()))
+            }
+        }
+        Some((field, serde_json::Value::Number(n))) => match n.as_u64() {
+            Some(idx) => Ok(Some(idx.to_string())),
+            None => Err(format!(
+                "browser field `{field}` must be a non-negative integer or string"
+            )),
+        },
+        Some((field, _)) => Err(format!(
+            "browser field `{field}` must be a string or integer"
+        )),
+    }
+}
+
 fn parse_required_non_empty_str(args: &serde_json::Value, field: &str) -> Result<String, String> {
     match args.get(field).and_then(|v| v.as_str()) {
         Some(s) if !s.trim().is_empty() => Ok(s.to_string()),
@@ -4408,13 +4437,22 @@ fn parse_browser_tool_action(
             let clear = parse_optional_bool(args, "clear")?;
             Ok(crate::browser::BrowserAction::Console { clear })
         }
+        "network" => {
+            let failed_only = parse_optional_bool(args, "failed_only")?;
+            let clear = parse_optional_bool(args, "clear")?;
+            Ok(crate::browser::BrowserAction::Network { failed_only, clear })
+        }
+        "tabs" => {
+            let target = parse_optional_tab_target(args)?;
+            Ok(crate::browser::BrowserAction::Tabs { target })
+        }
         "screenshot" => {
             let full_page = parse_optional_bool(args, "full_page")?;
             Ok(crate::browser::BrowserAction::Screenshot { full_page })
         }
         "close" => Ok(crate::browser::BrowserAction::Close),
         other => Err(format!(
-            "unknown browser action `{other}`; expected one of open, snapshot, click, type, press, scroll, eval, console, screenshot, close"
+            "unknown browser action `{other}`; expected one of open, snapshot, click, type, press, scroll, eval, console, network, tabs, screenshot, close"
         )),
     }
 }
