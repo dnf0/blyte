@@ -1165,6 +1165,13 @@
         return true;
       }
       if (surfaceSwitcherOpen) {
+        if (typeof folderCompleteOpen !== "undefined" && folderCompleteOpen) {
+          preventEventDefault(e);
+          if (typeof closeFolderCompletions === "function") {
+            closeFolderCompletions();
+          }
+          return true;
+        }
         preventEventDefault(e);
         closeSurfaceSwitcher();
         const btn = typeof document !== "undefined" ? document.getElementById("surface-switcher") : null;

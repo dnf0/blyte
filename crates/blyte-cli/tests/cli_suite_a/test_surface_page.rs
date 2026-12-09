@@ -26633,3 +26633,275 @@ assert.ok(branchEl.innerHTML.includes(">*</span>"), branchEl.innerHTML);
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn surface_switcher_folder_tab_completion_spellcheck_and_navigation() {
+    let html = load_surface_html();
+    assert!(
+        html.contains(".surface-switcher-completions {")
+            && html.contains(".surface-switcher-complete-item {")
+            && html.contains(".surface-switcher-complete-item.is-active {"),
+        "surface CSS must style folder completion dropdown and active item"
+    );
+
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  function makeDomEl(tag) {
+    const attrs = new Map();
+    const listeners = new Map();
+    const el = {
+      tagName: String(tag || "div").toUpperCase(),
+      id: "",
+      type: "",
+      className: "",
+      value: "",
+      hidden: false,
+      disabled: false,
+      spellcheck: true,
+      dataset: {},
+      children: [],
+      focusCount: 0,
+      selectionRange: null,
+      _text: "",
+      get textContent() { return this._text; },
+      set textContent(v) {
+        this._text = String(v);
+        if (this._text === "") this.children = [];
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      removeAttribute(k) { attrs.delete(k); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      appendChild(child) { this.children.push(child); return child; },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      focus() {
+        this.focusCount += 1;
+        global.document.activeElement = this;
+      },
+      setSelectionRange(start, end) {
+        this.selectionRange = [start, end];
+      },
+      scrollIntoView() {},
+      listeners,
+    };
+    return el;
+  }
+
+  function collectNodes(root, out = []) {
+    for (const child of root.children) {
+      out.push(child);
+      collectNodes(child, out);
+    }
+    return out;
+  }
+
+  function fireKeydown(el, props) {
+    let prevented = false;
+    let stopped = false;
+    const ev = Object.assign({
+      preventDefault() { prevented = true; },
+      stopPropagation() { stopped = true; },
+    }, props);
+    for (const fn of (el.listeners.get("keydown") || [])) {
+      fn(ev);
+    }
+    return { prevented, stopped };
+  }
+
+  const runningSurface = {
+    id: "surf-host",
+    name: "host-repo",
+    root: "/tmp/host-repo",
+    branch: "main",
+    doing: "",
+    state: "idle",
+    current: true,
+    url: "http://127.0.0.1:4100/",
+  };
+
+  const pageElements = {
+    "surface-switcher": makeDomEl("button"),
+    "surface-switcher-list": makeDomEl("div"),
+    "lost-server": makeDomEl("div"),
+    "surface-stopped": makeDomEl("div"),
+  };
+
+  global.document = {
+    activeElement: null,
+    createElement(tag) { return makeDomEl(tag); },
+    getElementById(id) { return pageElements[id] || null; },
+  };
+  global.window = {
+    location: {
+      origin: "http://127.0.0.1:4100",
+      href: "http://127.0.0.1:4100/",
+      reload() {},
+    },
+  };
+
+  hostSurfaceId = "surf-host";
+  activeSurfaceId = "surf-peer";
+  assert.strictEqual(
+    apiUrl("/api/folders/complete?prefix=%2Ftmp%2F"),
+    "/api/folders/complete?prefix=%2Ftmp%2F"
+  );
+
+  surfaceToken = "tok-folder-complete";
+  surfaceSwitcherOpen = true;
+  const container = pageElements["surface-switcher-list"];
+  renderSurfaceList(container, [runningSurface], [], []);
+  const nodes = collectNodes(container);
+
+  const folderInput = nodes.find(n => n.id === "surface-start-folder");
+  const completeList = nodes.find(n => n.id === "surface-start-completions");
+  assert.ok(folderInput && completeList);
+  assert.strictEqual(folderInput.getAttribute("spellcheck"), "false");
+  assert.strictEqual(folderInput.spellcheck, false);
+  assert.strictEqual(folderInput.getAttribute("autocomplete"), "off");
+  assert.strictEqual(completeList.hidden, true);
+
+  const fetchCalls = [];
+  const fixtures = {
+    "/Users/dev/r": {
+      matches: ["/Users/dev/repos/"],
+      common_prefix: "/Users/dev/repos/",
+    },
+    "/Users/dev/repos/": {
+      matches: [
+        "/Users/dev/repos/blyte/",
+        "/Users/dev/repos/example-services/",
+        "/Users/dev/repos/zeta-app/",
+      ],
+      common_prefix: "/Users/dev/repos/",
+    },
+    "/Users/dev/repos/b": {
+      matches: [
+        "/Users/dev/repos/bl-alpha/",
+        "/Users/dev/repos/bl-beta/",
+      ],
+      common_prefix: "/Users/dev/repos/bl-",
+    },
+    "/Users/dev/repos/bl-alpha/": {
+      matches: ["/Users/dev/repos/bl-alpha/crates/"],
+      common_prefix: "/Users/dev/repos/bl-alpha/crates/",
+    },
+    "/Users/dev/repos/example-services/": {
+      matches: ["/Users/dev/repos/example-services/api/"],
+      common_prefix: "/Users/dev/repos/example-services/api/",
+    },
+    "/Users/dev/repos/zeta-app/": {
+      matches: [],
+      common_prefix: null,
+    },
+  };
+
+  global.fetch = async (url, opts) => {
+    fetchCalls.push({ url, opts });
+    if (url.startsWith("/api/folders/complete?prefix=")) {
+      const prefix = decodeURIComponent(url.slice("/api/folders/complete?prefix=".length));
+      const body = fixtures[prefix] || { matches: [], common_prefix: null };
+      return {
+        ok: true,
+        status: 200,
+        async json() { return body; },
+      };
+    }
+    throw new Error("unexpected fetch: " + url);
+  };
+
+  folderInput.focus();
+  folderInput.value = "/Users/dev/r";
+  const tabSingle = fireKeydown(folderInput, { key: "Tab" });
+  assert.strictEqual(tabSingle.prevented, true, "Tab must preventDefault to keep focus");
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  assert.strictEqual(global.document.activeElement, folderInput, "focus must stay on folder input");
+  assert.strictEqual(folderInput.value, "/Users/dev/repos/");
+  assert.strictEqual(fetchCalls.length, 2);
+  assert.strictEqual(
+    fetchCalls[0].url,
+    "/api/folders/complete?prefix=" + encodeURIComponent("/Users/dev/r")
+  );
+  assert.strictEqual(fetchCalls[0].opts.headers["X-Blyte-Token"], "tok-folder-complete");
+  assert.strictEqual(
+    fetchCalls[1].url,
+    "/api/folders/complete?prefix=" + encodeURIComponent("/Users/dev/repos/")
+  );
+  assert.strictEqual(completeList.hidden, false);
+  assert.deepStrictEqual(
+    completeList.children.map(c => c.textContent),
+    ["blyte/", "example-services/", "zeta-app/"]
+  );
+
+  const down1 = fireKeydown(folderInput, { key: "ArrowDown" });
+  assert.strictEqual(down1.prevented, true);
+  assert.strictEqual(completeList.children[0].getAttribute("aria-selected"), "true");
+  const down2 = fireKeydown(folderInput, { key: "ArrowDown" });
+  assert.strictEqual(down2.prevented, true);
+  assert.strictEqual(completeList.children[1].getAttribute("aria-selected"), "true");
+
+  const tabHighlighted = fireKeydown(folderInput, { key: "Tab" });
+  assert.strictEqual(tabHighlighted.prevented, true);
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(folderInput.value, "/Users/dev/repos/example-services/");
+  assert.strictEqual(global.document.activeElement, folderInput);
+  assert.deepStrictEqual(
+    completeList.children.map(c => c.textContent),
+    ["api/"]
+  );
+
+  const esc = fireKeydown(folderInput, { key: "Escape" });
+  assert.strictEqual(esc.prevented, true);
+  assert.strictEqual(esc.stopped, true, "Escape must stop propagation while closing completions");
+  assert.strictEqual(completeList.hidden, true);
+  assert.strictEqual(surfaceSwitcherOpen, true, "Escape must not close surface switcher");
+
+  folderInput.value = "/Users/dev/repos/b";
+  const tabCommon = fireKeydown(folderInput, { key: "Tab" });
+  assert.strictEqual(tabCommon.prevented, true);
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(folderInput.value, "/Users/dev/repos/bl-");
+  assert.strictEqual(completeList.hidden, false);
+  assert.deepStrictEqual(
+    completeList.children.map(c => c.textContent),
+    ["bl-alpha/", "bl-beta/"]
+  );
+
+  let clickPrevented = false;
+  let clickStopped = false;
+  completeList.children[0].listeners.get("click")[0]({
+    preventDefault() { clickPrevented = true; },
+    stopPropagation() { clickStopped = true; },
+  });
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(clickPrevented, true);
+  assert.strictEqual(clickStopped, true);
+  assert.strictEqual(folderInput.value, "/Users/dev/repos/bl-alpha/");
+  assert.deepStrictEqual(
+    completeList.children.map(c => c.textContent),
+    ["crates/"]
+  );
+
+  folderInput.value = "/Users/dev/repos/";
+  fireKeydown(folderInput, { key: "Tab" });
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(completeList.hidden, false);
+  fireKeydown(folderInput, { key: "ArrowUp" });
+  assert.strictEqual(completeList.children[2].getAttribute("aria-selected"), "true");
+  const enterSelected = fireKeydown(folderInput, { key: "Enter" });
+  assert.strictEqual(enterSelected.prevented, true);
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(folderInput.value, "/Users/dev/repos/zeta-app/");
+  assert.strictEqual(completeList.hidden, true);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}

@@ -10603,3 +10603,136 @@ fn api_files_errors_when_git_ls_files_fails_in_repository() {
         "expected git ls-files error naming repo path, got: {err}"
     );
 }
+
+#[test]
+fn api_folders_complete_auth_matching_common_prefix_dotfiles_and_missing_parent() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("complete-host-repo");
+    init_git_repo(&repo);
+    let (surface, _) = make_surface(repo, Vec::new());
+    let t = 1_700_005_000u64;
+
+    let workspace = d.path().join("dirs");
+    std::fs::create_dir_all(workspace.join("alpha-one")).unwrap();
+    std::fs::create_dir_all(workspace.join("alpha-two")).unwrap();
+    std::fs::create_dir_all(workspace.join("beta")).unwrap();
+    std::fs::create_dir_all(workspace.join(".hidden-dir")).unwrap();
+    std::fs::create_dir_all(workspace.join(".ssh")).unwrap();
+    std::fs::create_dir_all(workspace.join(".aws")).unwrap();
+    std::fs::create_dir_all(workspace.join(".gnupg")).unwrap();
+    write_file(&workspace.join("alpha-file.txt"), "not a directory\n");
+    write_file(&workspace.join("readme.md"), "file\n");
+
+    let workspace_slash = format!("{}/", workspace.display());
+
+    let unauth = route(
+        &surface,
+        &get_headers(
+            "/api/folders/complete",
+            vec![("prefix", workspace_slash.as_str())],
+            vec![],
+        ),
+        t,
+    );
+    assert_eq!(unauth.status, 403);
+    assert!(parse_json(&unauth)["error"].is_string());
+
+    let bad_tok = route(
+        &surface,
+        &get_headers(
+            "/api/folders/complete",
+            vec![("prefix", workspace_slash.as_str())],
+            vec![(TOKEN_HEADER, "bad-token")],
+        ),
+        t,
+    );
+    assert_eq!(bad_tok.status, 403);
+
+    let post_resp = route(
+        &surface,
+        &post_json(&surface, "/api/folders/complete", &serde_json::json!({})),
+        t,
+    );
+    assert_eq!(post_resp.status, 405);
+
+    let list_all = route(
+        &surface,
+        &get(
+            &surface,
+            "/api/folders/complete",
+            vec![("prefix", workspace_slash.as_str())],
+        ),
+        t,
+    );
+    assert_eq!(list_all.status, 200);
+    let list_val = parse_json(&list_all);
+    assert_eq!(
+        list_val["matches"],
+        serde_json::json!([
+            format!("{workspace_slash}alpha-one/"),
+            format!("{workspace_slash}alpha-two/"),
+            format!("{workspace_slash}beta/"),
+        ])
+    );
+    assert_eq!(list_val["common_prefix"], workspace_slash);
+
+    let alpha_prefix = format!("{workspace_slash}al");
+    let alpha_resp = route(
+        &surface,
+        &get(
+            &surface,
+            "/api/folders/complete",
+            vec![("prefix", alpha_prefix.as_str())],
+        ),
+        t,
+    );
+    assert_eq!(alpha_resp.status, 200);
+    let alpha_val = parse_json(&alpha_resp);
+    assert_eq!(
+        alpha_val["matches"],
+        serde_json::json!([
+            format!("{workspace_slash}alpha-one/"),
+            format!("{workspace_slash}alpha-two/"),
+        ])
+    );
+    assert_eq!(
+        alpha_val["common_prefix"],
+        format!("{workspace_slash}alpha-")
+    );
+
+    let dot_prefix = format!("{workspace_slash}.");
+    let dot_resp = route(
+        &surface,
+        &get(
+            &surface,
+            "/api/folders/complete",
+            vec![("prefix", dot_prefix.as_str())],
+        ),
+        t,
+    );
+    assert_eq!(dot_resp.status, 200);
+    let dot_val = parse_json(&dot_resp);
+    assert_eq!(
+        dot_val["matches"],
+        serde_json::json!([format!("{workspace_slash}.hidden-dir/")])
+    );
+    assert_eq!(
+        dot_val["common_prefix"],
+        format!("{workspace_slash}.hidden-dir/")
+    );
+
+    let missing_prefix = format!("{}/does-not-exist/sub", d.path().display());
+    let missing_resp = route(
+        &surface,
+        &get(
+            &surface,
+            "/api/folders/complete",
+            vec![("prefix", missing_prefix.as_str())],
+        ),
+        t,
+    );
+    assert_eq!(missing_resp.status, 200);
+    let missing_val = parse_json(&missing_resp);
+    assert_eq!(missing_val["matches"], serde_json::json!([]));
+    assert_eq!(missing_val["common_prefix"], serde_json::Value::Null);
+}
