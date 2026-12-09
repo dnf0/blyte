@@ -1241,3 +1241,45 @@ Depends on: none
         "max_parallel=2 exceeded: {counts:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn blyte_plan_run_fails_loudly_when_current_dir_is_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_repo(&repo);
+    let plan_rel = "docs/plans/p.md";
+    write(
+        &repo.join(plan_rel),
+        "# Plan\n\n### Task T1: one\nDepends on: none\n",
+    );
+    let gone = tmp.path().join("gone");
+    std::fs::create_dir_all(&gone).unwrap();
+
+    let out = Command::new("sh")
+        .args([
+            "-c",
+            "rmdir \"$1\" && exec \"$2\" plan --run \"$3\"",
+            "sh",
+            gone.to_str().unwrap(),
+            env!("CARGO_BIN_EXE_blyte"),
+            repo.join(plan_rel).to_str().unwrap(),
+        ])
+        .current_dir(&gone)
+        .env_remove(blyte_cli::config::CONFIG_ENV)
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("current working directory"),
+        "expected error naming current working directory, got:\n{stderr}"
+    );
+}

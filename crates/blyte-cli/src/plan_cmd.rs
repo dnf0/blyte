@@ -1387,7 +1387,13 @@ pub fn run_args(args: &crate::cli::PlanArgs) -> i32 {
         return run(&args.plan, args.json);
     }
 
-    let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let current_dir = match std::env::current_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("error: cannot determine current working directory: {e}");
+            return 2;
+        }
+    };
     let root = match crate::clean::find_repo_root() {
         Ok(r) => r,
         Err(e) => {
