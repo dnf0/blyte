@@ -803,12 +803,14 @@
       stopRunLogPolling();
       runLogRequestSeq += 1;
       stopProviderReauthPolling();
-      if (activeSurfaceAbortController && typeof activeSurfaceAbortController.abort === "function") {
-        try {
-          activeSurfaceAbortController.abort();
-        } catch (_) {}
+      if (activeSurfaceAbortController) {
+        const controller = activeSurfaceAbortController;
+        activeSurfaceAbortController = null;
+        if (typeof controller.abort !== "function") {
+          throw new Error("activeSurfaceAbortController is missing abort()");
+        }
+        controller.abort();
       }
-      activeSurfaceAbortController = null;
       disconnectSessionStream();
       cancelStreamingDraftFrame();
       cancelStreamingShellFrame();
@@ -2227,12 +2229,14 @@
     }
 
     function resetPerSurfaceStateForSwitch() {
-      if (activeSurfaceAbortController && typeof activeSurfaceAbortController.abort === "function") {
-        try {
-          activeSurfaceAbortController.abort();
-        } catch (_) {}
-      }
+      const prevAbortController = activeSurfaceAbortController;
       activeSurfaceAbortController = typeof AbortController === "function" ? new AbortController() : null;
+      if (prevAbortController) {
+        if (typeof prevAbortController.abort !== "function") {
+          throw new Error("activeSurfaceAbortController is missing abort()");
+        }
+        prevAbortController.abort();
+      }
 
       if (typeof disconnectSessionStream === "function") {
         disconnectSessionStream();
@@ -2908,12 +2912,14 @@
       if (!forceHost && isViewingProxiedSurface()) {
         const targetId = activeSurfaceId;
         const reqGen = surfaceSwitchGeneration;
-        if (activeSurfaceAbortController && typeof activeSurfaceAbortController.abort === "function") {
-          try {
-            activeSurfaceAbortController.abort();
-          } catch (_) {}
-        }
+        const prevAbortController = activeSurfaceAbortController;
         activeSurfaceAbortController = typeof AbortController === "function" ? new AbortController() : null;
+        if (prevAbortController) {
+          if (typeof prevAbortController.abort !== "function") {
+            throw new Error("activeSurfaceAbortController is missing abort()");
+          }
+          prevAbortController.abort();
+        }
         if (typeof disconnectSessionStream === "function") {
           disconnectSessionStream();
         }

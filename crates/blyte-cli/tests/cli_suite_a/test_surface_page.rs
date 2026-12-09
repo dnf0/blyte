@@ -25359,3 +25359,72 @@ global.setTimeout = (fn, ms) => origSetTimeout(fn, Math.min(ms || 0, 5));
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn abort_controller_errors_propagate_loudly_without_silent_fallback() {
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  activeSurfaceAbortController = {
+    abort() {
+      throw new Error("stopAllPolling abort boom");
+    },
+  };
+  assert.throws(
+    () => stopAllPolling(),
+    /stopAllPolling abort boom/,
+    "stopAllPolling must not swallow activeSurfaceAbortController.abort() errors"
+  );
+
+  activeSurfaceAbortController = {};
+  assert.throws(
+    () => stopAllPolling(),
+    /activeSurfaceAbortController is missing abort\(\)/,
+    "stopAllPolling must fail loudly when activeSurfaceAbortController is missing abort()"
+  );
+
+  activeSurfaceAbortController = {
+    abort() {
+      throw new Error("resetPerSurfaceStateForSwitch abort boom");
+    },
+  };
+  assert.throws(
+    () => resetPerSurfaceStateForSwitch(),
+    /resetPerSurfaceStateForSwitch abort boom/,
+    "resetPerSurfaceStateForSwitch must not swallow activeSurfaceAbortController.abort() errors"
+  );
+
+  activeSurfaceAbortController = {};
+  assert.throws(
+    () => resetPerSurfaceStateForSwitch(),
+    /activeSurfaceAbortController is missing abort\(\)/,
+    "resetPerSurfaceStateForSwitch must fail loudly when activeSurfaceAbortController is missing abort()"
+  );
+
+  hostSurfaceId = "surf-host";
+  activeSurfaceId = "surf-peer";
+  activeSurfaceAbortController = {
+    abort() {
+      throw new Error("waitForReloadAndRefresh abort boom");
+    },
+  };
+  await assert.rejects(
+    () => waitForReloadAndRefresh("boot-1", "0.137.1"),
+    /waitForReloadAndRefresh abort boom/,
+    "waitForReloadAndRefresh must not swallow activeSurfaceAbortController.abort() errors"
+  );
+
+  activeSurfaceAbortController = {};
+  await assert.rejects(
+    () => waitForReloadAndRefresh("boot-1", "0.137.1"),
+    /activeSurfaceAbortController is missing abort\(\)/,
+    "waitForReloadAndRefresh must fail loudly when activeSurfaceAbortController is missing abort()"
+  );
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
