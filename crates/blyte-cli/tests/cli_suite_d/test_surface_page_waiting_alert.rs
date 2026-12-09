@@ -42,190 +42,56 @@ fn run_surface_script(harness: &str) {
 }
 
 #[test]
-fn waiting_surfaces_filters_and_orders() {
-    let harness = r#"
-const assert = require("node:assert");
-
-const input = [
-  null,
-  undefined,
-  "not-an-object",
-  42,
-  ["array"],
-  { name: "self-approval", state: "approval", current: true },
-  { name: "self-replied", state: "replied", current: true },
-  { name: "idle-one", state: "idle", current: false },
-  { name: "working-one", state: "working", current: false },
-  { name: "unknown-state", state: "other", current: false },
-  { name: "b", state: "replied", current: false },
-  { name: "c", state: "approval", current: false },
-  { name: "a", state: "replied", current: false },
-];
-
-const result = waitingSurfaces(input);
-assert.deepStrictEqual(
-  result.map(s => s.name),
-  ["c", "a", "b"]
-);
-assert.deepStrictEqual(waitingSurfaces(null), []);
-assert.deepStrictEqual(waitingSurfaces(undefined), []);
-"#;
-    run_surface_script(harness);
+fn top_bar_omits_duplicate_waiting_alert_pill_and_keeps_switcher_dot() {
+    let html = load_surface_html();
+    assert!(
+        !html.contains(r#"id="surface-waiting-alert""#),
+        "duplicate #surface-waiting-alert pill must be removed from top bar"
+    );
+    assert!(
+        !html.contains(".surface-waiting-alert {"),
+        "removed .surface-waiting-alert CSS must not remain"
+    );
+    assert!(
+        html.contains(r#"id="surface-switcher-dot""#),
+        "#surface-switcher-dot must remain inside #surface-switcher"
+    );
 }
 
 #[test]
-fn format_waiting_alert_empty_single_and_multiple() {
+fn switcher_waiting_dot_reflects_other_waiting_surfaces() {
     let harness = r#"
 const assert = require("node:assert");
 
-assert.strictEqual(formatWaitingAlert([]), "");
-assert.strictEqual(
-  formatWaitingAlert([{ name: "alpha", state: "approval" }]),
-  "alpha needs your approval"
-);
-assert.strictEqual(
-  formatWaitingAlert([{ name: "alpha", state: "replied" }]),
-  "alpha replied"
-);
-assert.strictEqual(
-  formatWaitingAlert([
-    { name: "alpha", state: "approval" },
-    { name: "notes", state: "replied" },
-  ]),
-  "2 waiting: alpha (approval), notes (replied)"
-);
-assert.strictEqual(
-  formatWaitingAlert([{ name: "other", state: "working" }]),
-  ""
-);
-"#;
-    run_surface_script(harness);
-}
-
-#[test]
-fn waiting_alert_target_handles_single_missing_and_multiple() {
-    let harness = r#"
-const assert = require("node:assert");
-
-assert.strictEqual(
-  waitingAlertTarget([
-    { name: "alpha", state: "approval", url: "http://127.0.0.1:1/#token=x" },
-  ]),
-  "http://127.0.0.1:1/#token=x"
-);
-assert.strictEqual(
-  waitingAlertTarget([
-    { name: "alpha", state: "approval", url: null },
-  ]),
-  null
-);
-assert.strictEqual(
-  waitingAlertTarget([
-    { name: "alpha", state: "approval", url: "" },
-  ]),
-  null
-);
-assert.strictEqual(
-  waitingAlertTarget([
-    { name: "alpha", state: "approval", url: "http://127.0.0.1:1/#token=x" },
-    { name: "notes", state: "replied", url: "http://127.0.0.1:2/#token=y" },
-  ]),
-  null
-);
-assert.strictEqual(waitingAlertTarget([]), null);
-"#;
-    run_surface_script(harness);
-}
-
-#[test]
-fn update_switcher_waiting_alert_and_click_behavior() {
-    let harness = r#"
-const assert = require("node:assert");
-
-updateSwitcherWaitingAlert([{ name: "alpha", state: "approval", current: false, url: "http://127.0.0.1:1/#token=x" }]);
-
-const alertEl = {
-  id: "surface-waiting-alert",
-  textContent: "",
-  title: "",
-  hidden: true,
-};
-const switcherBtn = {
-  id: "surface-switcher",
+const dotEl = {
+  id: "surface-switcher-dot",
   attrs: {},
+  hidden: true,
   setAttribute(k, v) { this.attrs[k] = String(v); },
   getAttribute(k) { return this.attrs[k]; },
-};
-const switcherList = {
-  id: "surface-switcher-list",
-  innerHTML: "",
-  hidden: true,
 };
 
 global.document = {
   getElementById(id) {
-    if (id === "surface-waiting-alert") return alertEl;
-    if (id === "surface-switcher") return switcherBtn;
-    if (id === "surface-switcher-list") return switcherList;
+    if (id === "surface-switcher-dot") return dotEl;
     return null;
   },
 };
 
-updateSwitcherWaitingAlert([
-  { name: "alpha", state: "approval", current: false, url: "http://127.0.0.1:1/#token=x" },
+updateSwitcherWaitingDot([
+  { id: "self", name: "self", state: "replied", current: true },
+  { id: "other", name: "other", state: "idle", current: false },
 ]);
-assert.strictEqual(alertEl.textContent, "alpha needs your approval");
-assert.strictEqual(alertEl.title, "alpha needs your approval");
-assert.strictEqual(alertEl.hidden, false);
+assert.strictEqual(dotEl.hidden, true);
+assert.strictEqual(dotEl.getAttribute("data-attention-count"), "0");
 
-let assignedUrl = null;
-global.window = {
-  location: {
-    assign(url) { assignedUrl = url; },
-  },
-};
-handleWaitingAlertClick();
-assert.strictEqual(assignedUrl, "http://127.0.0.1:1/#token=x");
-assert.strictEqual(switcherList.hidden, true);
-
-assignedUrl = null;
-global.fetch = () => new Promise(() => {});
-updateSwitcherWaitingAlert([
-  { name: "alpha", state: "approval", current: false, url: null },
+updateSwitcherWaitingDot([
+  { id: "self", name: "self", state: "idle", current: true },
+  { id: "alpha", name: "alpha", state: "approval", current: false },
+  { id: "beta", name: "beta", state: "replied", current: false },
 ]);
-handleWaitingAlertClick();
-assert.strictEqual(assignedUrl, null);
-assert.strictEqual(switcherList.hidden, false);
-assert.strictEqual(switcherBtn.getAttribute("aria-expanded"), "true");
-closeSurfaceSwitcher();
-assert.strictEqual(switcherList.hidden, true);
-
-updateSwitcherWaitingAlert([
-  { name: "self", state: "approval", current: true, url: "http://127.0.0.1:9/#token=z" },
-]);
-assert.strictEqual(alertEl.hidden, true);
-assert.strictEqual(alertEl.textContent, "");
-assert.strictEqual(alertEl.title, "");
+assert.strictEqual(dotEl.hidden, false);
+assert.strictEqual(dotEl.getAttribute("data-attention-count"), "2");
 "#;
     run_surface_script(harness);
-}
-
-#[test]
-fn page_html_places_waiting_alert_immediately_after_switcher_button() {
-    let html = load_surface_html();
-    let switcher_start = html
-        .find(r#"<button id="surface-switcher""#)
-        .expect("surface page must contain #surface-switcher button");
-    let after_switcher = &html[switcher_start..];
-    let switcher_close_offset = after_switcher
-        .find("</button>")
-        .expect("#surface-switcher button must have a closing tag");
-    let after_close = after_switcher[switcher_close_offset + "</button>".len()..].trim_start();
-    assert!(
-        after_close.starts_with(
-            r#"<button id="surface-waiting-alert" class="surface-waiting-alert" type="button" hidden></button>"#
-        ),
-        "expected #surface-waiting-alert button immediately after #surface-switcher closing tag, found: {:?}",
-        &after_close[..after_close.len().min(120)]
-    );
 }

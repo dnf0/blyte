@@ -66,7 +66,6 @@
     const surfaceStopStates = new Map();
     let reloadAllStaleInFlight = false;
     let reloadAllStaleSummary = "";
-    let latestWaitingSurfaces = [];
     let cachedRunningSurfaces = [];
     let cachedSurfacesUpdatedAt = 0;
     let commandPaletteOpen = false;
@@ -1231,16 +1230,6 @@
     }
 
     function updateHeaderCounters(state) {
-      const reviewEl = document.getElementById("review-pill");
-      if (reviewEl) {
-        const reviewCount = state.undecidedArrived.length;
-        reviewEl.hidden = reviewCount === 0;
-        const valEl = typeof reviewEl.querySelector === "function" ? reviewEl.querySelector(".metric-val") : null;
-        if (valEl) {
-          valEl.textContent = reviewCount > 0 ? reviewCount + " to review" : "";
-        }
-      }
-
       const runningEl = document.getElementById("running-pill");
       if (runningEl) {
         const runningCount = state.inProgress.length;
@@ -1346,12 +1335,9 @@
       }
     }
 
-    function stateBadgeLabel(state, runningCount) {
+    function stateBadgeLabel(state) {
       if (state === "working") {
         return "working";
-      }
-      if (state === "idle" && runningCount > 0) {
-        return runningCount === 1 ? "1 run working" : runningCount + " runs working";
       }
       return "";
     }
@@ -1363,17 +1349,13 @@
       return "idle";
     }
 
-    function currentRunningRunsCount() {
-      return liveRuns && Array.isArray(liveRuns.running) ? liveRuns.running.length : 0;
-    }
-
     function updateWorkingState() {
       if (typeof document === "undefined") return;
       const workingEl = document.getElementById("working-indicator");
       if (workingEl) {
         const label = cancelActiveInFlight
           ? "stopping\u2026"
-          : stateBadgeLabel(currentSurfaceState(), currentRunningRunsCount());
+          : stateBadgeLabel(currentSurfaceState());
         workingEl.textContent = label || "working";
         workingEl.hidden = !label;
       }
@@ -1398,84 +1380,6 @@
       dotEl.setAttribute("aria-label", "another surface is waiting on you");
       dotEl.setAttribute("data-attention-count", String(otherAttentionCount));
       dotEl.hidden = otherAttentionCount === 0;
-    }
-
-    function waitingSurfaces(surfaces) {
-      if (!Array.isArray(surfaces)) return [];
-      return surfaces
-        .filter(s => isPlainObject(s) && !isActiveSurfaceEntry(s) && isSurfaceWaiting(s))
-        .sort((a, b) => {
-          const aRank = a.state === "approval" ? 0 : 1;
-          const bRank = b.state === "approval" ? 0 : 1;
-          if (aRank !== bRank) return aRank - bRank;
-          const aName = typeof a.name === "string" ? a.name : "";
-          const bName = typeof b.name === "string" ? b.name : "";
-          if (aName < bName) return -1;
-          if (aName > bName) return 1;
-          return 0;
-        });
-    }
-
-    function formatWaitingAlert(waiting) {
-      if (!Array.isArray(waiting)) return "";
-      const list = waiting.filter(s => isPlainObject(s) && isSurfaceWaiting(s));
-      if (list.length === 0) return "";
-      if (list.length === 1) {
-        const s = list[0];
-        const name = typeof s.name === "string" ? s.name : "";
-        return s.state === "approval"
-          ? name + " needs your approval"
-          : name + " replied";
-      }
-      return (
-        list.length +
-        " waiting: " +
-        list
-          .map(s => (typeof s.name === "string" ? s.name : "") + " (" + s.state + ")")
-          .join(", ")
-      );
-    }
-
-    function waitingAlertTarget(waiting) {
-      if (!Array.isArray(waiting) || waiting.length !== 1) return null;
-      const entry = waiting[0];
-      if (!isPlainObject(entry)) return null;
-      if (typeof entry.url !== "string" || entry.url.length === 0) return null;
-      return entry.url;
-    }
-
-    function updateSwitcherWaitingAlert(surfaces) {
-      latestWaitingSurfaces = waitingSurfaces(surfaces);
-      if (typeof document === "undefined") return;
-      const alertEl = document.getElementById("surface-waiting-alert");
-      if (!alertEl) return;
-      const text = formatWaitingAlert(latestWaitingSurfaces);
-      alertEl.textContent = text;
-      alertEl.title = text;
-      alertEl.hidden = !text;
-    }
-
-    function handleWaitingAlertClick() {
-      const target = waitingAlertTarget(latestWaitingSurfaces);
-      if (typeof target === "string") {
-        const entry = Array.isArray(latestWaitingSurfaces) && latestWaitingSurfaces.length === 1
-          ? latestWaitingSurfaces[0]
-          : null;
-        const targetId = entry && typeof entry.id === "string" && entry.id ? entry.id : undefined;
-        if (targetId && hostSurfaceId) {
-          navigateToSurface(target, targetId);
-          return;
-        }
-        if (typeof window !== "undefined" && window.location && typeof window.location.assign === "function") {
-          window.location.assign(target);
-        }
-        return;
-      }
-      if (surfaceSwitcherOpen) {
-        closeSurfaceSwitcher();
-      } else {
-        openSurfaceSwitcher();
-      }
     }
 
     function validateSurfaces(data) {
@@ -2584,7 +2488,6 @@
 
       renderWorkspaceRail(state.surfacesList);
       updateSwitcherWaitingDot(runningList);
-      updateSwitcherWaitingAlert(runningList);
       if (commandPaletteOpen && typeof renderCommandPalette === "function") {
         renderCommandPalette();
       }
@@ -2754,7 +2657,6 @@
         renderCommandPalette();
       }
       updateSwitcherWaitingDot(normalizedSurfaces);
-      updateSwitcherWaitingAlert(normalizedSurfaces);
       if (typeof processCrossSurfaceAttention === "function") {
         processCrossSurfaceAttention(normalizedSurfaces);
       }
@@ -2831,7 +2733,6 @@
         renderCommandPalette();
       }
       updateSwitcherWaitingDot(normalizedSurfaces);
-      updateSwitcherWaitingAlert(normalizedSurfaces);
       if (typeof processCrossSurfaceAttention === "function") {
         processCrossSurfaceAttention(normalizedSurfaces);
       }

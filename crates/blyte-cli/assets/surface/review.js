@@ -1218,7 +1218,6 @@
           }
         }
         renderAll(false);
-        updateWorkingState();
         if (typeof checkCurrentSurfaceRunsAttention === "function") {
           checkCurrentSurfaceRunsAttention(liveRuns.runs);
         }

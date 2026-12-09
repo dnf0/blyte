@@ -541,23 +541,6 @@
         });
       }
 
-      const reviewPillEl = document.getElementById("review-pill");
-      if (reviewPillEl) {
-        reviewPillEl.addEventListener("click", () => {
-          expandInspectorPane();
-          setNarrowPane("chat");
-          switchMode("review", null);
-          const queueEl = document.getElementById("queue");
-          if (queueEl) {
-            queueEl.scrollTop = 0;
-          }
-          const reviewWrapEl = document.getElementById("review-wrap");
-          if (reviewWrapEl) {
-            reviewWrapEl.scrollTop = 0;
-          }
-        });
-      }
-
       const runningPillEl = document.getElementById("running-pill");
       if (runningPillEl) {
         runningPillEl.addEventListener("click", () => {
@@ -761,11 +744,6 @@
             openSurfaceSwitcher();
           }
         });
-      }
-
-      const waitingAlertBtn = document.getElementById("surface-waiting-alert");
-      if (waitingAlertBtn) {
-        waitingAlertBtn.addEventListener("click", handleWaitingAlertClick);
       }
 
       const switcherList = document.getElementById("surface-switcher-list");
