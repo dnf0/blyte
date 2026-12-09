@@ -1,3 +1,9 @@
+## v0.138.0 (2026-12-09)
+
+### Feat
+
+- **surface,browser**: add same-origin surface proxy, Cmd+K resume stopped surfaces, and browser tabs/network actions (#706)
+
 ## v0.137.1 (2026-12-09)
 
 ### Fix
