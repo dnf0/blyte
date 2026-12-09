@@ -6015,8 +6015,9 @@ fn session_shell_background_and_kill_http_sse_flow() {
     );
     assert!(sse_head.starts_with("HTTP/1.1 200"));
 
+    let pad = ".".repeat(512);
     let shell_body = serde_json::json!({
-        "command": "printf 'bg-line-1\\n'; sleep 0.25; printf 'bg-line-2\\n'; sleep 30",
+        "command": format!("printf 'bg-line-1\\n'; sleep 0.25; printf 'bg-line-2\\n{pad}\\n'; sleep 30"),
         "quiet": true,
     })
     .to_string();
