@@ -1,3 +1,9 @@
+## v0.140.0 (2026-12-09)
+
+### Feat
+
+- **surface**: confirm and create missing folders from Start in folder (#712)
+
 ## v0.139.0 (2026-12-09)
 
 ### Feat
