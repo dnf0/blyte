@@ -2114,7 +2114,7 @@ fn classify_porcelain_status(x: char, y: char) -> (&'static str, bool) {
     (status, staged)
 }
 
-fn parse_git_numstat_z(stdout: &[u8]) -> HashMap<String, (u64, u64)> {
+fn parse_git_numstat_z(stdout: &[u8]) -> Result<HashMap<String, (u64, u64)>, String> {
     let mut stats = HashMap::new();
     let mut parts = stdout.split(|&b| b == 0);
     while let Some(raw) = parts.next() {
@@ -2132,8 +2132,6 @@ fn parse_git_numstat_z(stdout: &[u8]) -> HashMap<String, (u64, u64)> {
         let Some(path_field) = fields.next() else {
             continue;
         };
-        let ins = ins_str.parse::<u64>().unwrap_or(0);
-        let del = del_str.parse::<u64>().unwrap_or(0);
         let path = if path_field.is_empty() {
             let _old_path = parts.next();
             let Some(new_raw) = parts.next() else {
@@ -2143,11 +2141,32 @@ fn parse_git_numstat_z(stdout: &[u8]) -> HashMap<String, (u64, u64)> {
         } else {
             path_field.replace('\\', "/")
         };
+        let path_label = if path.is_empty() {
+            "<empty path>"
+        } else {
+            &path
+        };
+        let (ins, del) = match (ins_str, del_str) {
+            ("-", "-") => (0, 0),
+            _ => {
+                let ins = ins_str.parse::<u64>().map_err(|e| {
+                    format!(
+                        "invalid git diff --numstat insertions count {ins_str:?} for {path_label}: {e}"
+                    )
+                })?;
+                let del = del_str.parse::<u64>().map_err(|e| {
+                    format!(
+                        "invalid git diff --numstat deletions count {del_str:?} for {path_label}: {e}"
+                    )
+                })?;
+                (ins, del)
+            }
+        };
         if !path.is_empty() {
             stats.insert(path, (ins, del));
         }
     }
-    stats
+    Ok(stats)
 }
 
 fn git_numstat_map(root: &Path) -> Result<HashMap<String, (u64, u64)>, String> {
@@ -2170,7 +2189,7 @@ fn git_numstat_map(root: &Path) -> Result<HashMap<String, (u64, u64)>, String> {
             )
         })?;
     if out.status.success() {
-        return Ok(parse_git_numstat_z(&out.stdout));
+        return parse_git_numstat_z(&out.stdout);
     }
     let cached = Command::new("git")
         .args([
@@ -2191,7 +2210,7 @@ fn git_numstat_map(root: &Path) -> Result<HashMap<String, (u64, u64)>, String> {
             )
         })?;
     if cached.status.success() {
-        return Ok(parse_git_numstat_z(&cached.stdout));
+        return parse_git_numstat_z(&cached.stdout);
     }
     Ok(HashMap::new())
 }
@@ -8772,5 +8791,54 @@ mod tests {
         let no_home = complete_folders_with_home("~/repos/", None);
         assert!(no_home.matches.is_empty());
         assert_eq!(no_home.common_prefix, None);
+    }
+
+    #[test]
+    fn parse_git_numstat_z_handles_binary_explicitly_and_errors_on_malformed_counts() {
+        let valid = b"12\t3\tsrc/lib.rs\x00-\t-\tassets/logo.png\x004\t1\t\x00old.rs\x00new.rs\x00";
+        let parsed = parse_git_numstat_z(valid).unwrap();
+        assert_eq!(parsed.get("src/lib.rs"), Some(&(12, 3)));
+        assert_eq!(parsed.get("assets/logo.png"), Some(&(0, 0)));
+        assert_eq!(parsed.get("new.rs"), Some(&(4, 1)));
+
+        let bad_ins = parse_git_numstat_z(b"abc\t2\tsrc/main.rs\0").unwrap_err();
+        assert!(
+            bad_ins.contains("insertions")
+                && bad_ins.contains("abc")
+                && bad_ins.contains("src/main.rs"),
+            "unexpected insertions error: {bad_ins}"
+        );
+
+        let mismatched_ins = parse_git_numstat_z(b"-\t2\tsrc/main.rs\0").unwrap_err();
+        assert!(
+            mismatched_ins.contains("insertions")
+                && mismatched_ins.contains("\"-\"")
+                && mismatched_ins.contains("src/main.rs"),
+            "unexpected mismatched insertions error: {mismatched_ins}"
+        );
+
+        let bad_del = parse_git_numstat_z(b"5\txyz\tsrc/serve.rs\0").unwrap_err();
+        assert!(
+            bad_del.contains("deletions")
+                && bad_del.contains("xyz")
+                && bad_del.contains("src/serve.rs"),
+            "unexpected deletions error: {bad_del}"
+        );
+
+        let mismatched_del = parse_git_numstat_z(b"5\t-\tsrc/serve.rs\0").unwrap_err();
+        assert!(
+            mismatched_del.contains("deletions")
+                && mismatched_del.contains("\"-\"")
+                && mismatched_del.contains("src/serve.rs"),
+            "unexpected mismatched deletions error: {mismatched_del}"
+        );
+
+        let bad_rename = parse_git_numstat_z(b"bad\t0\t\0old.rs\0renamed.rs\0").unwrap_err();
+        assert!(
+            bad_rename.contains("insertions")
+                && bad_rename.contains("bad")
+                && bad_rename.contains("renamed.rs"),
+            "unexpected rename error: {bad_rename}"
+        );
     }
 }
