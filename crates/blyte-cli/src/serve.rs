@@ -30,6 +30,13 @@ pub const OPEN_CODE_TTL_SECS: u64 = 60;
 pub const MAX_OPEN_CODES: usize = 16;
 pub const PROVIDER_HEALTH_CACHE_TTL_SECS: u64 = 60;
 pub const PROVIDER_REAUTH_TIMEOUT_SECS: u64 = 300;
+pub const FILES_CACHE_TTL_SECS: u64 = 5;
+pub const GIT_STATUS_CACHE_TTL_SECS: u64 = 3;
+const FILES_DEFAULT_LIMIT: usize = 12;
+const FILES_MIN_LIMIT: usize = 1;
+const FILES_MAX_LIMIT: usize = 50;
+const FILES_WALK_MAX_PATHS: usize = 10_000;
+const FILES_WALK_EXCLUDED_DIRS: &[&str] = &[".git", ".wt", "target", "node_modules"];
 
 /// Hook allowing callers and tests to override provider health probing for a surface.
 pub type ProviderHealthChecker =
@@ -373,6 +380,25 @@ fn git_marker_fingerprint(root: &Path) -> Option<GitMarkerFingerprint> {
 
 type CachedRepoState = Option<(Option<GitMarkerFingerprint>, bool)>;
 
+#[derive(Clone, Debug)]
+struct CachedWorkspaceFiles {
+    checked_at: u64,
+    files: Arc<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct GitRepoStatus {
+    branch: Option<String>,
+    dirty: bool,
+}
+
+#[derive(Clone, Debug)]
+struct CachedGitStatus {
+    repository: bool,
+    checked_at: u64,
+    status: GitRepoStatus,
+}
+
 #[derive(Default)]
 pub struct OpenCodes {
     entries: Mutex<VecDeque<OpenCodeEntry>>,
@@ -387,6 +413,8 @@ pub struct OpenCodes {
     custom_auth_login_runner: Mutex<Option<CustomAuthLoginRunner>>,
     custom_auth_user_path: Mutex<Option<Option<PathBuf>>>,
     surface_control_ops: Mutex<Option<SurfaceControlOps>>,
+    files_cache: Mutex<Option<CachedWorkspaceFiles>>,
+    git_status_cache: Mutex<Option<CachedGitStatus>>,
 }
 
 impl OpenCodes {
@@ -404,6 +432,8 @@ impl OpenCodes {
             custom_auth_login_runner: Mutex::new(None),
             custom_auth_user_path: Mutex::new(None),
             surface_control_ops: Mutex::new(None),
+            files_cache: Mutex::new(None),
+            git_status_cache: Mutex::new(None),
         }
     }
 
@@ -1516,12 +1546,282 @@ fn health_response(surface: &Surface) -> Response {
     )
 }
 
-fn session_response(surface: &Surface) -> Response {
+fn probe_git_branch(root: &Path) -> Option<String> {
+    if let Ok(out) = Command::new("git")
+        .args(["symbolic-ref", "--short", "-q", "HEAD"])
+        .env("LC_ALL", "C")
+        .current_dir(root)
+        .output()
+    {
+        if out.status.success() {
+            let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !branch.is_empty() {
+                return Some(branch);
+            }
+        }
+    }
+    if let Ok(out) = Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .env("LC_ALL", "C")
+        .current_dir(root)
+        .output()
+    {
+        if out.status.success() {
+            let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !sha.is_empty() {
+                return Some(sha);
+            }
+        }
+    }
+    None
+}
+
+fn probe_git_dirty(root: &Path) -> bool {
+    match Command::new("git")
+        .args(["status", "--porcelain"])
+        .env("LC_ALL", "C")
+        .current_dir(root)
+        .output()
+    {
+        Ok(out) if out.status.success() => !out.stdout.iter().all(|b| b.is_ascii_whitespace()),
+        _ => false,
+    }
+}
+
+fn git_status_cached(surface: &Surface, repository: bool, now: u64) -> GitRepoStatus {
+    if !repository {
+        if let Ok(mut guard) = surface.open_codes.git_status_cache.lock() {
+            *guard = Some(CachedGitStatus {
+                repository: false,
+                checked_at: now,
+                status: GitRepoStatus::default(),
+            });
+        }
+        return GitRepoStatus::default();
+    }
+    if let Ok(guard) = surface.open_codes.git_status_cache.lock() {
+        if let Some(cached) = guard.as_ref() {
+            if cached.repository
+                && now >= cached.checked_at
+                && now - cached.checked_at < GIT_STATUS_CACHE_TTL_SECS
+            {
+                return cached.status.clone();
+            }
+        }
+    }
+    let status = GitRepoStatus {
+        branch: probe_git_branch(&surface.root),
+        dirty: probe_git_dirty(&surface.root),
+    };
+    if let Ok(mut guard) = surface.open_codes.git_status_cache.lock() {
+        *guard = Some(CachedGitStatus {
+            repository: true,
+            checked_at: now,
+            status: status.clone(),
+        });
+    }
+    status
+}
+
+fn is_excluded_workspace_path(path: &str) -> bool {
+    path.is_empty()
+        || path
+            .split('/')
+            .any(|segment| segment == ".git" || segment == ".wt")
+}
+
+fn git_list_workspace_files(root: &Path) -> Option<Vec<String>> {
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])
+        .env("LC_ALL", "C")
+        .current_dir(root)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut files = Vec::new();
+    for entry in out.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let path = String::from_utf8_lossy(entry).replace('\\', "/");
+        if is_excluded_workspace_path(&path) {
+            continue;
+        }
+        files.push(path);
+    }
+    files.sort();
+    files.dedup();
+    Some(files)
+}
+
+fn walk_workspace_files(root: &Path) -> Vec<String> {
+    let mut walk = ignore::WalkBuilder::new(root);
+    walk.require_git(false);
+    walk.parents(false);
+    walk.hidden(false);
+    walk.sort_by_file_path(|a, b| a.cmp(b));
+    walk.filter_entry(|entry| {
+        if entry.depth() == 0 {
+            return true;
+        }
+        if let Some(name) = entry.file_name().to_str() {
+            if name == ".git" {
+                return false;
+            }
+            if entry.file_type().is_some_and(|t| t.is_dir())
+                && FILES_WALK_EXCLUDED_DIRS.contains(&name)
+            {
+                return false;
+            }
+        }
+        true
+    });
+
+    let mut files = Vec::new();
+    for entry in walk.build() {
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if is_excluded_workspace_path(&rel_str) {
+            continue;
+        }
+        files.push(rel_str);
+        if files.len() >= FILES_WALK_MAX_PATHS {
+            break;
+        }
+    }
+    files.sort();
+    files.dedup();
+    files
+}
+
+fn workspace_files_cached(surface: &Surface, now: u64) -> Arc<Vec<String>> {
+    if let Ok(guard) = surface.open_codes.files_cache.lock() {
+        if let Some(cached) = guard.as_ref() {
+            if now >= cached.checked_at && now - cached.checked_at < FILES_CACHE_TTL_SECS {
+                return Arc::clone(&cached.files);
+            }
+        }
+    }
+    let files = if surface.is_repository_cached().unwrap_or(false) {
+        git_list_workspace_files(&surface.root)
+            .unwrap_or_else(|| walk_workspace_files(&surface.root))
+    } else {
+        walk_workspace_files(&surface.root)
+    };
+    let arc = Arc::new(files);
+    if let Ok(mut guard) = surface.open_codes.files_cache.lock() {
+        *guard = Some(CachedWorkspaceFiles {
+            checked_at: now,
+            files: Arc::clone(&arc),
+        });
+    }
+    arc
+}
+
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut hay = haystack.chars();
+    for nc in needle.chars() {
+        if !hay.any(|hc| hc == nc) {
+            return false;
+        }
+    }
+    true
+}
+
+fn file_match_rank(path: &str, q_lower: &str) -> Option<u8> {
+    let basename = path.rsplit('/').next().unwrap_or(path);
+    let base_lower = basename.to_lowercase();
+    if base_lower == q_lower {
+        return Some(0);
+    }
+    if base_lower.starts_with(q_lower) {
+        return Some(1);
+    }
+    if base_lower.contains(q_lower) {
+        return Some(2);
+    }
+    let path_lower = path.to_lowercase();
+    if path_lower.contains(q_lower) {
+        return Some(3);
+    }
+    if is_subsequence(q_lower, &path_lower) {
+        return Some(4);
+    }
+    None
+}
+
+fn filter_and_rank_files(all_files: &[String], query: &str, limit: usize) -> (Vec<String>, usize) {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        let total = all_files.len();
+        let files = all_files.iter().take(limit).cloned().collect();
+        return (files, total);
+    }
+    let q_lower = trimmed.to_lowercase();
+    let mut ranked: Vec<(u8, usize, &str)> = all_files
+        .iter()
+        .filter_map(|path| {
+            file_match_rank(path, &q_lower).map(|tier| (tier, path.len(), path.as_str()))
+        })
+        .collect();
+    let total = ranked.len();
+    ranked.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(b.2)));
+    let files = ranked
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, path)| path.to_string())
+        .collect();
+    (files, total)
+}
+
+fn handle_files(surface: &Surface, req: &Request, now: u64) -> Response {
+    let limit = match req.query_value("limit") {
+        None | Some("") => FILES_DEFAULT_LIMIT,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(v) => v.clamp(FILES_MIN_LIMIT, FILES_MAX_LIMIT),
+            Err(_) => {
+                return json_error(
+                    400,
+                    format!("query parameter limit must be a non-negative integer, got '{raw}'"),
+                );
+            }
+        },
+    };
+    let query = req.query_value("q").unwrap_or("");
+    let all_files = workspace_files_cached(surface, now);
+    let (files, total) = filter_and_rank_files(&all_files, query, limit);
+    Response::json(
+        200,
+        &serde_json::json!({
+            "files": files,
+            "total": total,
+        }),
+    )
+}
+
+fn session_response(surface: &Surface, now: u64) -> Response {
     let info = surface.session.info();
     let repository = match surface.is_repository_cached() {
         Ok(v) => v,
         Err(e) => return json_error(500, e),
     };
+    let git_status = git_status_cached(surface, repository, now);
     let stale = match surface.runtime.is_stale() {
         Ok(v) => v,
         Err(e) => return json_error(500, e),
@@ -1556,6 +1856,8 @@ fn session_response(surface: &Surface) -> Response {
             "surface_name": surface.surface_name,
             "repo": surface.repo,
             "repository": repository,
+            "git_branch": git_status.branch,
+            "git_dirty": git_status.dirty,
             "started_at": surface.started_at,
             "version": surface.runtime.version,
             "boot_id": surface.runtime.boot_id,
@@ -2214,7 +2516,7 @@ fn handle_models(surface: &Surface) -> Response {
     }
 }
 
-fn handle_post_model(surface: &Surface, req: &Request) -> Response {
+fn handle_post_model(surface: &Surface, req: &Request, now: u64) -> Response {
     let obj = match parse_json_object(&req.body) {
         Ok(o) => o,
         Err(resp) => return resp,
@@ -2272,10 +2574,10 @@ fn handle_post_model(surface: &Surface, req: &Request) -> Response {
             return json_error(400, e);
         }
     }
-    session_response(surface)
+    session_response(surface, now)
 }
 
-fn handle_post_effort(surface: &Surface, req: &Request) -> Response {
+fn handle_post_effort(surface: &Surface, req: &Request, now: u64) -> Response {
     let obj = match parse_json_object(&req.body) {
         Ok(o) => o,
         Err(resp) => return resp,
@@ -2289,7 +2591,7 @@ fn handle_post_effort(surface: &Surface, req: &Request) -> Response {
     if let Err(e) = surface.session.set_effort(effort.as_deref()) {
         return json_error(400, e);
     }
-    session_response(surface)
+    session_response(surface, now)
 }
 
 fn handle_post_seen(surface: &Surface) -> Response {
@@ -4505,6 +4807,7 @@ enum ApiGetHandler {
     Runs,
     Requests,
     Map,
+    Files,
     RunDiff,
     RunLog,
     Usage,
@@ -4519,6 +4822,7 @@ const API_GET_ROUTES: &[(&str, ApiGetHandler)] = &[
     ("/api/runs", ApiGetHandler::Runs),
     ("/api/requests", ApiGetHandler::Requests),
     ("/api/map", ApiGetHandler::Map),
+    ("/api/files", ApiGetHandler::Files),
     ("/api/runs/{id}/diff", ApiGetHandler::RunDiff),
     ("/api/runs/{id}/log", ApiGetHandler::RunLog),
     ("/api/usage", ApiGetHandler::Usage),
@@ -4926,13 +5230,14 @@ fn route_inner(
                 return method_not_allowed(req);
             }
             return match handler {
-                ApiGetHandler::Session => session_response(surface),
+                ApiGetHandler::Session => session_response(surface, now),
                 ApiGetHandler::Events => handle_events(surface, req),
                 ApiGetHandler::Stream => handle_session_stream_buffered(surface),
                 ApiGetHandler::Models => handle_models(surface),
                 ApiGetHandler::Runs => handle_runs(surface, now),
                 ApiGetHandler::Requests => handle_requests(surface),
                 ApiGetHandler::Map => handle_map(surface),
+                ApiGetHandler::Files => handle_files(surface, req, now),
                 ApiGetHandler::RunDiff => handle_run_diff(surface, id.unwrap_or("")),
                 ApiGetHandler::RunLog => handle_run_log(surface, id.unwrap_or(""), req, now),
                 ApiGetHandler::Usage => handle_usage(req, now),
@@ -5036,13 +5341,13 @@ fn route_inner(
             if req.method != "POST" {
                 return method_not_allowed(req);
             }
-            handle_post_model(surface, req)
+            handle_post_model(surface, req, now)
         }
         "/api/session/effort" => {
             if req.method != "POST" {
                 return method_not_allowed(req);
             }
-            handle_post_effort(surface, req)
+            handle_post_effort(surface, req, now)
         }
         "/api/session/seen" => {
             if req.method != "POST" {

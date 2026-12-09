@@ -364,6 +364,8 @@ fn session_info_shape() {
         "surface_name",
         "repo",
         "repository",
+        "git_branch",
+        "git_dirty",
         "started_at",
         "model",
         "effort",
@@ -436,6 +438,12 @@ fn session_info_shape() {
     assert_eq!(obj.get("surface_name").unwrap(), "demo-repo");
     assert_eq!(obj.get("repo").unwrap(), "demo-repo");
     assert_eq!(obj.get("repository").unwrap(), true);
+    assert!(obj
+        .get("git_branch")
+        .unwrap()
+        .as_str()
+        .is_some_and(|b| !b.is_empty()));
+    assert_eq!(obj.get("git_dirty").unwrap(), false);
     assert_eq!(obj.get("started_at").unwrap(), 1_700_000_000);
     assert_eq!(obj.get("model").unwrap(), "gemini-4-neon");
     assert_eq!(obj.get("effort").unwrap(), &serde_json::Value::Null);
@@ -10251,4 +10259,323 @@ fn post_surfaces_start_creates_missing_folder_and_refuses_protected_dirs() {
     drop(rx);
     let _ = stdout_handle.join();
     let _ = stderr_handle.join();
+}
+
+#[test]
+fn api_files_requires_auth_lists_tracked_and_untracked_ranks_and_limits() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("files-repo");
+    init_repo_with_commit(&repo);
+
+    write_file(&repo.join(".gitignore"), "ignored.log\nbuild/\n");
+    write_file(&repo.join("src/serve.rs"), "pub fn run() {}\n");
+    write_file(
+        &repo.join("crates/deep/src/serve.rs"),
+        "pub fn deep_run() {}\n",
+    );
+    write_file(&repo.join("src/serve.rs.bak"), "backup\n");
+    write_file(&repo.join("src/my_serve.rs"), "helper\n");
+    write_file(&repo.join("serve.rs/nested.txt"), "nested\n");
+    write_file(&repo.join("s/e/r/v/e/file.rs"), "fuzzy\n");
+    write_file(&repo.join("docs/guide.md"), "# Guide\n");
+    write_file(&repo.join("alpha.txt"), "a\n");
+    write_file(&repo.join("beta.txt"), "b\n");
+    write_file(&repo.join("gamma.txt"), "g\n");
+    write_file(&repo.join("delta.txt"), "d\n");
+    write_file(&repo.join("epsilon.txt"), "e\n");
+    write_file(&repo.join("zeta.txt"), "z\n");
+
+    assert!(Command::new("git")
+        .args([
+            "add",
+            ".gitignore",
+            "src",
+            "crates",
+            "serve.rs",
+            "s",
+            "docs",
+            "alpha.txt",
+            "beta.txt",
+            "gamma.txt",
+            "delta.txt",
+            "epsilon.txt",
+            "zeta.txt"
+        ])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["commit", "-q", "-m", "add workspace files"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+
+    write_file(&repo.join("untracked_notes.md"), "untracked\n");
+    write_file(&repo.join("ignored.log"), "secret\n");
+    write_file(&repo.join("build/output.bin"), "bin\n");
+    write_file(&repo.join(".wt/T1.json"), "{}\n");
+
+    let (surface, _) = make_surface(repo.clone(), Vec::new());
+    let t = 1_700_001_000u64;
+
+    let unauth = route(&surface, &get_headers("/api/files", vec![], vec![]), t);
+    assert_eq!(unauth.status, 403);
+    assert!(parse_json(&unauth)["error"].is_string());
+
+    let wrong_token = route(
+        &surface,
+        &get_headers("/api/files", vec![], vec![(TOKEN_HEADER, "wrong-token")]),
+        t,
+    );
+    assert_eq!(wrong_token.status, 403);
+
+    let post_resp = route(
+        &surface,
+        &post_json(&surface, "/api/files", &serde_json::json!({})),
+        t,
+    );
+    assert_eq!(post_resp.status, 405);
+
+    let default_resp = route(&surface, &get(&surface, "/api/files", vec![]), t);
+    assert_eq!(default_resp.status, 200);
+    let default_val = parse_json(&default_resp);
+    let default_files: Vec<String> = default_val["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    let default_total = default_val["total"].as_u64().unwrap() as usize;
+    assert_eq!(default_files.len(), 12);
+    assert_eq!(default_total, 16);
+
+    let all_resp = route(
+        &surface,
+        &get(&surface, "/api/files", vec![("limit", "50")]),
+        t,
+    );
+    assert_eq!(all_resp.status, 200);
+    let all_val = parse_json(&all_resp);
+    let all_files: Vec<String> = all_val["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(all_files.len(), 16);
+    assert!(all_files.contains(&"README.md".to_string()));
+    assert!(all_files.contains(&"untracked_notes.md".to_string()));
+    assert!(!all_files.iter().any(|p| p.contains("ignored.log")));
+    assert!(!all_files.iter().any(|p| p.starts_with("build/")));
+    assert!(!all_files.iter().any(|p| p.starts_with(".wt/")));
+    assert!(!all_files.iter().any(|p| p.starts_with(".git/")));
+
+    let ranked_resp = route(
+        &surface,
+        &get(
+            &surface,
+            "/api/files",
+            vec![("q", "SERVE.RS"), ("limit", "10")],
+        ),
+        t,
+    );
+    assert_eq!(ranked_resp.status, 200);
+    let ranked_val = parse_json(&ranked_resp);
+    let ranked_files: Vec<String> = ranked_val["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        ranked_files,
+        vec![
+            "src/serve.rs",
+            "crates/deep/src/serve.rs",
+            "src/serve.rs.bak",
+            "src/my_serve.rs",
+            "serve.rs/nested.txt",
+            "s/e/r/v/e/file.rs",
+        ]
+    );
+    assert_eq!(ranked_val["total"], 6);
+
+    let limited_resp = route(
+        &surface,
+        &get(
+            &surface,
+            "/api/files",
+            vec![("q", "serve.rs"), ("limit", "2")],
+        ),
+        t,
+    );
+    assert_eq!(limited_resp.status, 200);
+    let limited_val = parse_json(&limited_resp);
+    assert_eq!(
+        limited_val["files"],
+        serde_json::json!(["src/serve.rs", "crates/deep/src/serve.rs"])
+    );
+    assert_eq!(limited_val["total"], 6);
+
+    let clamped_min = route(
+        &surface,
+        &get(&surface, "/api/files", vec![("limit", "0")]),
+        t,
+    );
+    assert_eq!(clamped_min.status, 200);
+    assert_eq!(
+        parse_json(&clamped_min)["files"].as_array().unwrap().len(),
+        1
+    );
+
+    let bad_limit = route(
+        &surface,
+        &get(&surface, "/api/files", vec![("limit", "nope")]),
+        t,
+    );
+    assert_eq!(bad_limit.status, 400);
+
+    let fuzzy_resp = route(
+        &surface,
+        &get(&surface, "/api/files", vec![("q", "dgm")]),
+        t,
+    );
+    assert_eq!(fuzzy_resp.status, 200);
+    let fuzzy_files: Vec<String> = parse_json(&fuzzy_resp)["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        fuzzy_files.contains(&"docs/guide.md".to_string()),
+        "expected fuzzy match for docs/guide.md, got: {fuzzy_files:?}"
+    );
+
+    write_file(&repo.join("fresh_after_cache.rs"), "fn fresh() {}\n");
+    let still_cached = route(
+        &surface,
+        &get(&surface, "/api/files", vec![("q", "fresh_after_cache")]),
+        t + 1,
+    );
+    assert_eq!(still_cached.status, 200);
+    assert_eq!(parse_json(&still_cached)["total"], 0);
+
+    let after_ttl = route(
+        &surface,
+        &get(&surface, "/api/files", vec![("q", "fresh_after_cache")]),
+        t + blyte_cli::serve::FILES_CACHE_TTL_SECS,
+    );
+    assert_eq!(after_ttl.status, 200);
+    assert_eq!(
+        parse_json(&after_ttl)["files"],
+        serde_json::json!(["fresh_after_cache.rs"])
+    );
+}
+
+#[test]
+fn api_files_non_git_folder_walks_and_skips_excluded_dirs() {
+    let d = tempfile::tempdir().unwrap();
+    let folder = d.path().join("plain-workspace");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    write_file(&folder.join("notes.md"), "hello\n");
+    write_file(&folder.join("src/main.rs"), "fn main() {}\n");
+    write_file(&folder.join(".wt/run.json"), "{}\n");
+    write_file(&folder.join("target/debug/app"), "bin\n");
+    write_file(&folder.join("node_modules/pkg/index.js"), "export {};\n");
+
+    let (surface, _) = make_surface(folder, Vec::new());
+    let resp = route(
+        &surface,
+        &get(&surface, "/api/files", vec![("limit", "50")]),
+        1_700_002_000,
+    );
+    assert_eq!(resp.status, 200);
+    let val = parse_json(&resp);
+    assert_eq!(val["files"], serde_json::json!(["notes.md", "src/main.rs"]));
+    assert_eq!(val["total"], 2);
+}
+
+#[test]
+fn session_git_branch_and_dirty_status() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("git-status-repo");
+    init_repo_with_commit(&repo);
+    assert!(Command::new("git")
+        .args(["checkout", "-q", "-b", "feat/top-bar"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+
+    let (surface, _) = make_surface(repo.clone(), Vec::new());
+    let t = 1_700_003_000u64;
+
+    let clean_resp = route(&surface, &get(&surface, "/api/session", vec![]), t);
+    assert_eq!(clean_resp.status, 200);
+    let clean_val = parse_json(&clean_resp);
+    assert_eq!(clean_val["repository"], true);
+    assert_eq!(clean_val["git_branch"], "feat/top-bar");
+    assert_eq!(clean_val["git_dirty"], false);
+
+    write_file(&repo.join("README.md"), "hello\nuncommitted change\n");
+
+    let cached_resp = route(&surface, &get(&surface, "/api/session", vec![]), t + 1);
+    assert_eq!(cached_resp.status, 200);
+    assert_eq!(parse_json(&cached_resp)["git_dirty"], false);
+
+    let t_dirty = t + blyte_cli::serve::GIT_STATUS_CACHE_TTL_SECS;
+    let dirty_resp = route(&surface, &get(&surface, "/api/session", vec![]), t_dirty);
+    assert_eq!(dirty_resp.status, 200);
+    let dirty_val = parse_json(&dirty_resp);
+    assert_eq!(dirty_val["git_branch"], "feat/top-bar");
+    assert_eq!(dirty_val["git_dirty"], true);
+
+    assert!(Command::new("git")
+        .args(["checkout", "-q", "--", "README.md"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["checkout", "-q", "--detach", "HEAD"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    let expected_short_sha = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "--short", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let t_detached = t_dirty + blyte_cli::serve::GIT_STATUS_CACHE_TTL_SECS;
+    let detached_resp = route(&surface, &get(&surface, "/api/session", vec![]), t_detached);
+    assert_eq!(detached_resp.status, 200);
+    let detached_val = parse_json(&detached_resp);
+    assert_eq!(detached_val["git_branch"], expected_short_sha);
+    assert_eq!(detached_val["git_dirty"], false);
+
+    let plain_dir = d.path().join("non-git-folder");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    let (plain_surface, _) = make_surface(plain_dir, Vec::new());
+    let plain_resp = route(
+        &plain_surface,
+        &get(&plain_surface, "/api/session", vec![]),
+        t,
+    );
+    assert_eq!(plain_resp.status, 200);
+    let plain_val = parse_json(&plain_resp);
+    assert_eq!(plain_val["repository"], false);
+    assert_eq!(plain_val["git_branch"], serde_json::Value::Null);
+    assert_eq!(plain_val["git_dirty"], false);
 }
