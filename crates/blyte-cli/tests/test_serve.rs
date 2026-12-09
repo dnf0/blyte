@@ -9435,3 +9435,537 @@ fn surface_root_links_hashed_immutable_gzipped_static_assets() {
     let wire_js = String::from_utf8(wire_decoded).unwrap();
     assert!(wire_js.contains("function applyLogEntries("));
 }
+
+#[test]
+fn surface_proxy_enforces_host_auth_and_registry_boundaries() {
+    let _reg_dir = test_registry_dir();
+    let d = tempfile::tempdir().unwrap();
+    let host_repo = d.path().join("proxy-host-repo");
+    let target_repo = d.path().join("proxy-target-repo");
+    init_git_repo(&host_repo);
+    init_git_repo(&target_repo);
+
+    let host = start_stoppable_surface_with_args(
+        &host_repo,
+        SurfaceArgs {
+            no_open: true,
+            ..SurfaceArgs::default()
+        },
+        None,
+    );
+    let target = start_stoppable_surface_with_args(
+        &target_repo,
+        SurfaceArgs {
+            no_open: true,
+            ..SurfaceArgs::default()
+        },
+        None,
+    );
+
+    let target_session_raw = send_http(
+        target.port,
+        &format!(
+            "GET /api/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}: {}\r\nConnection: close\r\n\r\n",
+            target.port, TOKEN_HEADER, target.token
+        ),
+    );
+    let target_session = http_json_body(&target_session_raw);
+    let target_id = target_session["surface_id"].as_str().unwrap().to_string();
+    assert_ne!(host.token, target.token);
+
+    let bad_token = flip_last_hex_char(&host.token);
+    for raw_req in [
+        format!(
+            "GET /api/proxy/{target_id}/api/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            host.port
+        ),
+        format!(
+            "GET /api/proxy/{target_id}/api/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {bad_token}\r\nConnection: close\r\n\r\n",
+            host.port
+        ),
+        format!(
+            "GET /api/proxy/{target_id}/api/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{TOKEN_HEADER}: {bad_token}\r\nConnection: close\r\n\r\n",
+            host.port
+        ),
+        format!(
+            "GET /api/proxy/{target_id}/api/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            host.port, target.token
+        ),
+        format!(
+            "GET /api/proxy/{target_id}/api/session?token={} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            host.token, host.port
+        ),
+        format!(
+            "GET /api/proxy/{target_id}/api/session/stream HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            host.port
+        ),
+        format!(
+            "GET /api/proxy/{target_id}/api/session/stream?token={bad_token} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            host.port
+        ),
+        format!(
+            "GET /api/proxy/s000000000000ffff/api/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            host.port
+        ),
+    ] {
+        let resp = send_http(host.port, &raw_req);
+        let (status, body) = parse_http_status_and_body(&resp);
+        assert_eq!(status, 403, "expected 403 for {raw_req:?}, got: {resp}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(json["error"].is_string(), "expected JSON error: {body}");
+    }
+
+    for unknown_id in ["s000000000000ffff", "unknown-surface", "127.0.0.1:9999"] {
+        let resp = send_http(
+            host.port,
+            &format!(
+                "GET /api/proxy/{unknown_id}/api/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+                host.port, host.token
+            ),
+        );
+        let (status, body) = parse_http_status_and_body(&resp);
+        assert_eq!(
+            status, 404,
+            "expected 404 for unknown surface {unknown_id:?}, got: {resp}"
+        );
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(json["error"].is_string(), "expected JSON error: {body}");
+    }
+
+    let nested_resp = send_http(
+        host.port,
+        &format!(
+            "GET /api/proxy/{target_id}/api/proxy/{target_id}/api/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            host.port, host.token
+        ),
+    );
+    let (nested_status, nested_body) = parse_http_status_and_body(&nested_resp);
+    assert_eq!(nested_status, 400, "got: {nested_resp}");
+    let nested_json: serde_json::Value = serde_json::from_str(&nested_body).unwrap();
+    assert!(nested_json["error"].is_string());
+
+    let proxied_get_bearer = send_http(
+        host.port,
+        &format!(
+            "GET /api/proxy/{target_id}/api/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            host.port, host.token
+        ),
+    );
+    let (get_status, get_body) = parse_http_status_and_body(&proxied_get_bearer);
+    assert_eq!(get_status, 200, "got: {proxied_get_bearer}");
+    let get_json: serde_json::Value = serde_json::from_str(&get_body).unwrap();
+    assert_eq!(get_json["surface_id"], target_id);
+    assert_eq!(get_json["surface_name"], target.name);
+    assert_eq!(get_json["repo"], "proxy-target-repo");
+
+    let proxied_get_header = send_http(
+        host.port,
+        &format!(
+            "GET /api/proxy/{target_id}/api/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{TOKEN_HEADER}: {}\r\nConnection: close\r\n\r\n",
+            host.port, host.token
+        ),
+    );
+    let (get_hdr_status, get_hdr_body) = parse_http_status_and_body(&proxied_get_header);
+    assert_eq!(get_hdr_status, 200, "got: {proxied_get_header}");
+    let get_hdr_json: serde_json::Value = serde_json::from_str(&get_hdr_body).unwrap();
+    assert_eq!(get_hdr_json["surface_id"], target_id);
+
+    let effort_payload = r#"{"effort":"high"}"#;
+    let proxied_post = send_http(
+        host.port,
+        &format!(
+            "POST /api/proxy/{target_id}/api/session/effort HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            host.port,
+            host.port,
+            host.token,
+            effort_payload.len(),
+            effort_payload
+        ),
+    );
+    let (post_status, post_body) = parse_http_status_and_body(&proxied_post);
+    assert_eq!(post_status, 200, "got: {proxied_post}");
+    let post_json: serde_json::Value = serde_json::from_str(&post_body).unwrap();
+    assert_eq!(post_json["effort"], "high");
+
+    let target_after = http_json_body(&send_http(
+        target.port,
+        &format!(
+            "GET /api/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{TOKEN_HEADER}: {}\r\nConnection: close\r\n\r\n",
+            target.port, target.token
+        ),
+    ));
+    assert_eq!(target_after["effort"], "high");
+
+    let host_after = http_json_body(&send_http(
+        host.port,
+        &format!(
+            "GET /api/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{TOKEN_HEADER}: {}\r\nConnection: close\r\n\r\n",
+            host.port, host.token
+        ),
+    ));
+    assert!(host_after["effort"].is_null());
+
+    let proxied_events = send_http(
+        host.port,
+        &format!(
+            "GET /api/proxy/{target_id}/api/session/events?after=0&wait_ms=0&token=ignored HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            host.port, host.token
+        ),
+    );
+    let (ev_status, ev_body) = parse_http_status_and_body(&proxied_events);
+    assert_eq!(ev_status, 200, "got: {proxied_events}");
+    let ev_json: serde_json::Value = serde_json::from_str(&ev_body).unwrap();
+    assert!(ev_json["entries"].is_array());
+
+    let proxied_delete = send_http(
+        host.port,
+        &format!(
+            "DELETE /api/proxy/{target_id}/api/session/queue/999 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            host.port, host.port, host.token
+        ),
+    );
+    let (del_status, del_body) = parse_http_status_and_body(&proxied_delete);
+    assert_eq!(del_status, 409, "got: {proxied_delete}");
+    let del_json: serde_json::Value = serde_json::from_str(&del_body).unwrap();
+    assert_eq!(del_json["cancelled"], false);
+
+    host.stop.store(true, Ordering::Relaxed);
+    target.stop.store(true, Ordering::Relaxed);
+    assert_eq!(host.handle.join().unwrap(), 0);
+    assert_eq!(target.handle.join().unwrap(), 0);
+}
+
+#[test]
+fn surface_proxy_streams_live_sse_events_incrementally() {
+    let _reg_dir = test_registry_dir();
+    let d = tempfile::tempdir().unwrap();
+    let host_repo = d.path().join("proxy-sse-host-repo");
+    let target_repo = d.path().join("proxy-sse-target-repo");
+    init_git_repo(&host_repo);
+    init_git_repo(&target_repo);
+
+    let turn1_mid = Arc::new((Mutex::new(false), Condvar::new()));
+    let turn1_release = Arc::new((Mutex::new(false), Condvar::new()));
+    let turn2_mid = Arc::new((Mutex::new(false), Condvar::new()));
+    let runner = LiveStreamTestRunner {
+        turn_index: 0,
+        turn1_mid: Arc::clone(&turn1_mid),
+        turn1_release: Arc::clone(&turn1_release),
+        turn2_mid: Arc::clone(&turn2_mid),
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+
+    let host = start_stoppable_surface_with_args(
+        &host_repo,
+        SurfaceArgs {
+            no_open: true,
+            ..SurfaceArgs::default()
+        },
+        None,
+    );
+    let target = start_stoppable_surface_with_runner(
+        &target_repo,
+        SurfaceArgs {
+            no_open: true,
+            ..SurfaceArgs::default()
+        },
+        Box::new(runner),
+    );
+
+    let target_session = http_json_body(&send_http(
+        target.port,
+        &format!(
+            "GET /api/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{TOKEN_HEADER}: {}\r\nConnection: close\r\n\r\n",
+            target.port, target.token
+        ),
+    ));
+    let target_id = target_session["surface_id"].as_str().unwrap().to_string();
+
+    let (mut sse_query, headers_query) = open_sse_stream(
+        host.port,
+        &format!(
+            "GET /api/proxy/{target_id}/api/session/stream?token={} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            host.token, host.port
+        ),
+    );
+    assert!(
+        headers_query.starts_with("HTTP/1.1 200"),
+        "expected 200 SSE headers, got: {headers_query}"
+    );
+    assert!(
+        headers_query
+            .to_ascii_lowercase()
+            .contains("content-type: text/event-stream"),
+        "missing text/event-stream header: {headers_query}"
+    );
+    assert!(
+        headers_query
+            .to_ascii_lowercase()
+            .contains("cache-control: no-cache"),
+        "missing Cache-Control: no-cache header: {headers_query}"
+    );
+
+    let (mut sse_bearer, headers_bearer) = open_sse_stream(
+        host.port,
+        &format!(
+            "GET /api/proxy/{target_id}/api/session/stream HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n\r\n",
+            host.port, host.token
+        ),
+    );
+    assert!(
+        headers_bearer.starts_with("HTTP/1.1 200"),
+        "expected 200 SSE headers via Bearer, got: {headers_bearer}"
+    );
+
+    let msg_body = r#"{"text":"stream over proxy"}"#;
+    let post_resp = send_http(
+        host.port,
+        &format!(
+            "POST /api/proxy/{target_id}/api/session/messages HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            host.port,
+            host.port,
+            host.token,
+            msg_body.len(),
+            msg_body
+        ),
+    );
+    let (post_status, _) = parse_http_status_and_body(&post_resp);
+    assert_eq!(post_status, 200, "proxied POST failed: {post_resp}");
+
+    {
+        let (lock, cv) = &*turn1_mid;
+        let mut mid = lock.lock().unwrap();
+        while !*mid {
+            mid = cv.wait(mid).unwrap();
+        }
+    }
+
+    let (ev_start, start_data) = read_sse_event(&mut sse_query);
+    assert_eq!(ev_start, "turn_start");
+    let turn_id = start_data["turn_id"].as_u64().unwrap();
+
+    let mut saw_live_delta = false;
+    for _ in 0..8 {
+        let (ev, data) = read_sse_event(&mut sse_query);
+        assert_eq!(ev, "text_delta");
+        assert_eq!(data["turn_id"], turn_id);
+        if data["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("[redacted github token]")
+        {
+            saw_live_delta = true;
+            break;
+        }
+    }
+    assert!(
+        saw_live_delta,
+        "expected incremental text_delta through proxy before turn completed"
+    );
+
+    let (bearer_start, bearer_start_data) = read_sse_event(&mut sse_bearer);
+    assert_eq!(bearer_start, "turn_start");
+    assert_eq!(bearer_start_data["turn_id"], turn_id);
+
+    {
+        let (lock, cv) = &*turn1_release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    let (tool_ev, tool_data) = read_sse_event(&mut sse_query);
+    assert_eq!(tool_ev, "tool_start");
+    assert_eq!(tool_data["tool"], "read");
+
+    let (end_ev, end_data) = read_sse_event(&mut sse_query);
+    assert_eq!(end_ev, "turn_end");
+    assert_eq!(end_data["turn_id"], turn_id);
+
+    drop(sse_query);
+    drop(sse_bearer);
+
+    host.stop.store(true, Ordering::Relaxed);
+    target.stop.store(true, Ordering::Relaxed);
+    assert_eq!(host.handle.join().unwrap(), 0);
+    assert_eq!(target.handle.join().unwrap(), 0);
+}
+
+#[test]
+fn surface_proxy_forwards_target_headers_strips_host_token_and_returns_502_when_unreachable() {
+    ensure_isolated_state_home();
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("proxy-mock-host-repo");
+    init_git_repo(&repo);
+    let (host_surface, _) = make_surface(repo.clone(), Vec::new());
+
+    let target_id = "s00000000000000bb".to_string();
+    let target_token = generate_token().unwrap();
+    let target_token_path = surface_token_path_for_id(&target_id).unwrap();
+    write_file(&target_token_path, &target_token);
+
+    let mock_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    let captured_raw = Arc::new(Mutex::new(String::new()));
+    let captured_bg = Arc::clone(&captured_raw);
+
+    let mock_handle = std::thread::spawn(move || {
+        let (mut stream, _) = mock_listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let head_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            let n = stream.read(&mut tmp).unwrap();
+            assert!(n > 0);
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let head_str = std::str::from_utf8(&buf[..head_end]).unwrap();
+        let content_len = head_str
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.eq_ignore_ascii_case("content-length") {
+                    v.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while buf.len() < head_end + 4 + content_len {
+            let n = stream.read(&mut tmp).unwrap();
+            assert!(n > 0);
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        *captured_bg.lock().unwrap() = String::from_utf8(buf).unwrap();
+        let body = r#"{"ok":true,"echo":"upstream"}"#;
+        let resp = format!(
+            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+        stream.flush().unwrap();
+    });
+
+    let entry = RegistryEntry {
+        id: target_id.clone(),
+        name: "mock-peer".to_string(),
+        root: repo,
+        branch: Some("main".to_string()),
+        pid: std::process::id(),
+        port: mock_port,
+        started_at: 1_700_000_000,
+        doing: String::new(),
+        state: SurfaceState::Idle,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
+    };
+    let entry_clone = entry.clone();
+    host_surface.set_surface_control_ops(blyte_cli::serve::SurfaceControlOps {
+        list_live: Arc::new(move || Ok(vec![entry_clone.clone()])),
+        is_stale: Arc::new(|_| Ok(false)),
+        stop_peer: Arc::new(|_, _| blyte_cli::serve::PeerStopOutcome::Stopped),
+        reload_peer: Arc::new(|_| blyte_cli::serve::PeerReloadOutcome::Reloaded),
+    });
+
+    let req = Request {
+        method: "POST".to_string(),
+        path: format!("/api/proxy/{target_id}/api/custom/endpoint"),
+        query: vec![
+            ("token".to_string(), host_surface.token.clone()),
+            ("foo".to_string(), "bar baz".to_string()),
+        ],
+        headers: vec![
+            (
+                "Authorization".to_string(),
+                format!("Bearer {}", host_surface.token),
+            ),
+            ("Content-Type".to_string(), "application/json".to_string()),
+        ],
+        body: br#"{"hello":"world"}"#.to_vec(),
+    };
+    let resp = route(&host_surface, &req, 1_700_000_700);
+    mock_handle.join().unwrap();
+
+    assert_eq!(resp.status, 201);
+    assert_eq!(resp.content_type, "application/json");
+    assert_eq!(
+        parse_json(&resp),
+        serde_json::json!({ "ok": true, "echo": "upstream" })
+    );
+
+    let forwarded = captured_raw.lock().unwrap().clone();
+    let first_line = forwarded.lines().next().unwrap();
+    assert_eq!(
+        first_line,
+        "POST /api/custom/endpoint?foo=bar%20baz HTTP/1.1"
+    );
+    assert!(
+        forwarded.contains(&format!("Authorization: Bearer {target_token}\r\n")),
+        "missing target bearer token in forwarded request: {forwarded}"
+    );
+    assert!(
+        !forwarded.contains(&host_surface.token),
+        "host surface token must not leak to upstream: {forwarded}"
+    );
+    assert!(
+        forwarded.contains("Content-Type: application/json\r\n"),
+        "missing forwarded Content-Type: {forwarded}"
+    );
+    assert!(
+        forwarded.ends_with(r#"{"hello":"world"}"#),
+        "missing forwarded body: {forwarded}"
+    );
+
+    let unreachable_resp = route(
+        &host_surface,
+        &get_headers(
+            &format!("/api/proxy/{target_id}/api/session"),
+            vec![],
+            vec![("Authorization", &format!("Bearer {}", host_surface.token))],
+        ),
+        1_700_000_701,
+    );
+    assert_eq!(unreachable_resp.status, 502);
+    assert_eq!(unreachable_resp.content_type, "application/json");
+    assert!(parse_json(&unreachable_resp)["error"].is_string());
+
+    let host_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host_port = host_listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let host_arc = Arc::new(host_surface);
+    let host_bg = Arc::clone(&host_arc);
+    let server_thread = std::thread::spawn(move || {
+        blyte_cli::http::serve_until(
+            host_listener,
+            move || stop_bg.load(Ordering::Acquire),
+            move |r| route(&host_bg, r, 1_700_000_702),
+        )
+        .unwrap();
+    });
+
+    let wire_502 = send_http(
+        host_port,
+        &format!(
+            "GET /api/proxy/{target_id}/api/session HTTP/1.1\r\nHost: 127.0.0.1:{host_port}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            host_arc.token
+        ),
+    );
+    stop.store(true, Ordering::Release);
+    server_thread.join().unwrap();
+
+    assert!(
+        wire_502.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+        "expected HTTP/1.1 502 Bad Gateway on wire, got: {wire_502}"
+    );
+    let (wire_status, wire_body) = parse_http_status_and_body(&wire_502);
+    assert_eq!(wire_status, 502);
+    let wire_json: serde_json::Value = serde_json::from_str(&wire_body).unwrap();
+    assert!(wire_json["error"].is_string());
+
+    let _ = std::fs::remove_file(&target_token_path);
+}

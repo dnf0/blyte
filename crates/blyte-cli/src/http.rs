@@ -1,8 +1,8 @@
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -12,6 +12,13 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 const KEEP_ALIVE_MAX_REQUESTS: usize = 1000;
 const ACCEPT_POLL_TIMEOUT_MS: i32 = 100;
+const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const PROXY_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const PROXY_READ_TIMEOUT: Duration = Duration::from_secs(35);
+const PROXY_SSE_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+const PROXY_SSE_POLL_SLICE: Duration = Duration::from_millis(100);
+const PROXY_MAX_HEADER_BYTES: usize = 64 * 1024;
+const PROXY_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Request {
@@ -641,7 +648,9 @@ fn read_request(
         }
     }
 
-    let is_attachment_upload = method == "POST" && path == ATTACHMENT_UPLOAD_PATH;
+    let is_attachment_upload = method == "POST"
+        && (path == ATTACHMENT_UPLOAD_PATH
+            || (path.starts_with("/api/proxy/") && path.ends_with("/api/session/attachments")));
     let upload_name = if is_attachment_upload {
         query
             .iter()
@@ -967,14 +976,21 @@ fn reason_phrase(status: u16) -> Option<&'static str> {
         204 => Some("No Content"),
         304 => Some("Not Modified"),
         400 => Some("Bad Request"),
+        401 => Some("Unauthorized"),
         403 => Some("Forbidden"),
         404 => Some("Not Found"),
         405 => Some("Method Not Allowed"),
+        408 => Some("Request Timeout"),
         409 => Some("Conflict"),
         411 => Some("Length Required"),
         413 => Some("Payload Too Large"),
+        415 => Some("Unsupported Media Type"),
         422 => Some("Unprocessable Entity"),
+        429 => Some("Too Many Requests"),
         500 => Some("Internal Server Error"),
+        502 => Some("Bad Gateway"),
+        503 => Some("Service Unavailable"),
+        504 => Some("Gateway Timeout"),
         _ => None,
     }
 }
@@ -994,25 +1010,32 @@ fn write_response(
         .headers
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case("cache-control"));
+    let has_content_type = response
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-type"));
     let mut header = if keep_alive {
         format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: keep-alive\r\nKeep-Alive: timeout={}, max={}\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: keep-alive\r\nKeep-Alive: timeout={}, max={}\r\n",
             response.status,
             reason,
-            response.content_type,
             response.body.len(),
             keep_alive_idle_timeout.as_secs(),
             KEEP_ALIVE_MAX_REQUESTS
         )
     } else {
         format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
             response.status,
             reason,
-            response.content_type,
             response.body.len()
         )
     };
+    if !has_content_type {
+        header.push_str("Content-Type: ");
+        header.push_str(response.content_type);
+        header.push_str("\r\n");
+    }
     if !has_cache_control {
         header.push_str("Cache-Control: no-store\r\n");
     }
@@ -1030,4 +1053,557 @@ fn write_response(
         let _ = stream.shutdown(Shutdown::Write);
     }
     ok
+}
+
+struct UpstreamHead {
+    status: u16,
+    content_type: String,
+    content_length: Option<usize>,
+    chunked: bool,
+    body_prefix: Vec<u8>,
+}
+
+/// Forwards a buffered HTTP request strictly to `127.0.0.1:<port>` and returns the upstream response.
+pub fn proxy_loopback_buffered(
+    port: u16,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<Response, String> {
+    let mut upstream = connect_loopback(port)?;
+    send_upstream_request(&mut upstream, port, method, target, headers, body)?;
+    let deadline = Instant::now() + PROXY_READ_TIMEOUT;
+    let head = read_upstream_head(&mut upstream, deadline)?;
+    let resp_body = read_upstream_body(&mut upstream, &head, deadline, PROXY_MAX_RESPONSE_BYTES)?;
+    Ok(upstream_to_response(
+        head.status,
+        &head.content_type,
+        resp_body,
+    ))
+}
+
+/// Forwards an SSE `GET` request strictly to `127.0.0.1:<port>` and streams chunks incrementally.
+pub fn proxy_loopback_sse(
+    port: u16,
+    target: &str,
+    headers: &[(&str, &str)],
+) -> Result<HandledResponse, String> {
+    let mut upstream = connect_loopback(port)?;
+    send_upstream_request(&mut upstream, port, "GET", target, headers, &[])?;
+    let deadline = Instant::now() + PROXY_SSE_HEAD_TIMEOUT;
+    let head = read_upstream_head(&mut upstream, deadline)?;
+    if head.status != 200 {
+        let resp_body =
+            read_upstream_body(&mut upstream, &head, deadline, PROXY_MAX_RESPONSE_BYTES)?;
+        return Ok(HandledResponse::Buffered(upstream_to_response(
+            head.status,
+            &head.content_type,
+            resp_body,
+        )));
+    }
+    let body_prefix = head.body_prefix;
+    let chunked = head.chunked;
+    Ok(HandledResponse::Sse(Box::new(
+        move |client_stream, stopping| {
+            stream_upstream_sse(upstream, body_prefix, chunked, client_stream, stopping);
+        },
+    )))
+}
+
+fn connect_loopback(port: u16) -> Result<TcpStream, String> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let stream = TcpStream::connect_timeout(&addr, PROXY_CONNECT_TIMEOUT).map_err(|err| {
+        if err.kind() == ErrorKind::ConnectionRefused {
+            format!("upstream surface refused connection on 127.0.0.1:{port}")
+        } else {
+            format!("failed to connect to upstream surface on 127.0.0.1:{port}: {err}")
+        }
+    })?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+fn send_upstream_request(
+    stream: &mut TcpStream,
+    port: u16,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<(), String> {
+    let _ = stream.set_write_timeout(Some(PROXY_WRITE_TIMEOUT));
+    let mut head =
+        format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    if method == "POST" || !body.is_empty() {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    head.push_str("\r\n");
+    stream
+        .write_all(head.as_bytes())
+        .map_err(|err| format!("failed to send request headers to upstream surface: {err}"))?;
+    if !body.is_empty() {
+        stream
+            .write_all(body)
+            .map_err(|err| format!("failed to send request body to upstream surface: {err}"))?;
+    }
+    stream
+        .flush()
+        .map_err(|err| format!("failed to flush request to upstream surface: {err}"))?;
+    Ok(())
+}
+
+fn read_upstream_head(stream: &mut TcpStream, deadline: Instant) -> Result<UpstreamHead, String> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            if pos > PROXY_MAX_HEADER_BYTES {
+                return Err("upstream surface response headers exceed 64 KiB".to_string());
+            }
+            break pos;
+        }
+        if buf.len() >= PROXY_MAX_HEADER_BYTES + 4 {
+            return Err("upstream surface response headers exceed 64 KiB".to_string());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("timed out waiting for upstream surface response headers".to_string());
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut tmp) {
+            Ok(0) => {
+                return Err("upstream surface closed connection before sending headers".to_string());
+            }
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err)
+                if err.kind() == ErrorKind::TimedOut || err.kind() == ErrorKind::WouldBlock =>
+            {
+                return Err("timed out waiting for upstream surface response headers".to_string());
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed reading upstream surface response headers: {err}"
+                ));
+            }
+        }
+    };
+
+    let head = std::str::from_utf8(&buf[..head_end])
+        .map_err(|_| "upstream surface returned non-UTF-8 response headers".to_string())?;
+    let body_prefix = buf[head_end + 4..].to_vec();
+
+    let mut lines = head.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "upstream surface returned empty response".to_string())?;
+    let status = parse_upstream_status(status_line)?;
+
+    let mut content_type = String::new();
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("content-type") && content_type.is_empty() {
+            if !value.contains(['\r', '\n']) {
+                content_type = value.to_string();
+            }
+        } else if name.eq_ignore_ascii_case("content-length") {
+            let parsed = value
+                .parse::<usize>()
+                .map_err(|_| "upstream surface returned invalid Content-Length".to_string())?;
+            if let Some(prev) = content_length {
+                if prev != parsed {
+                    return Err(
+                        "upstream surface returned conflicting Content-Length headers".to_string(),
+                    );
+                }
+            }
+            content_length = Some(parsed);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            for token in value.split(',') {
+                if token.trim().eq_ignore_ascii_case("chunked") {
+                    chunked = true;
+                }
+            }
+        }
+    }
+
+    Ok(UpstreamHead {
+        status,
+        content_type,
+        content_length,
+        chunked,
+        body_prefix,
+    })
+}
+
+fn parse_upstream_status(status_line: &str) -> Result<u16, String> {
+    let rest = status_line
+        .strip_prefix("HTTP/1.1 ")
+        .or_else(|| status_line.strip_prefix("HTTP/1.0 "))
+        .ok_or_else(|| format!("upstream surface returned invalid status line: {status_line}"))?;
+    let code_str = rest.split_whitespace().next().unwrap_or("");
+    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "upstream surface returned invalid status code: {status_line}"
+        ));
+    }
+    let code = code_str
+        .parse::<u16>()
+        .map_err(|_| format!("upstream surface returned invalid status code: {status_line}"))?;
+    if !(100..=599).contains(&code) {
+        return Err(format!(
+            "upstream surface returned out-of-range status code: {code}"
+        ));
+    }
+    Ok(code)
+}
+
+fn read_upstream_body(
+    stream: &mut TcpStream,
+    head: &UpstreamHead,
+    deadline: Instant,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if head.status == 204 || head.status == 304 {
+        return Ok(Vec::new());
+    }
+    if head.chunked {
+        return read_chunked_body(stream, &head.body_prefix, deadline, max_bytes);
+    }
+    if let Some(expected_len) = head.content_length {
+        if expected_len > max_bytes {
+            return Err("upstream surface response body exceeds size limit".to_string());
+        }
+        let mut body = Vec::with_capacity(expected_len);
+        let initial = head.body_prefix.len().min(expected_len);
+        body.extend_from_slice(&head.body_prefix[..initial]);
+        let mut tmp = [0u8; 8192];
+        while body.len() < expected_len {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("timed out reading upstream surface response body".to_string());
+            }
+            let _ = stream.set_read_timeout(Some(remaining));
+            let want = (expected_len - body.len()).min(tmp.len());
+            match stream.read(&mut tmp[..want]) {
+                Ok(0) => {
+                    return Err(
+                        "upstream surface closed connection before sending full response body"
+                            .to_string(),
+                    );
+                }
+                Ok(n) => body.extend_from_slice(&tmp[..n]),
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err)
+                    if err.kind() == ErrorKind::TimedOut || err.kind() == ErrorKind::WouldBlock =>
+                {
+                    return Err("timed out reading upstream surface response body".to_string());
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "failed reading upstream surface response body: {err}"
+                    ));
+                }
+            }
+        }
+        return Ok(body);
+    }
+
+    if head.body_prefix.len() > max_bytes {
+        return Err("upstream surface response body exceeds size limit".to_string());
+    }
+    let mut body = head.body_prefix.clone();
+    let mut tmp = [0u8; 8192];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("timed out reading upstream surface response body".to_string());
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut tmp) {
+            Ok(0) => return Ok(body),
+            Ok(n) => {
+                if body.len().saturating_add(n) > max_bytes {
+                    return Err("upstream surface response body exceeds size limit".to_string());
+                }
+                body.extend_from_slice(&tmp[..n]);
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err)
+                if err.kind() == ErrorKind::TimedOut || err.kind() == ErrorKind::WouldBlock =>
+            {
+                return Err("timed out reading upstream surface response body".to_string());
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed reading upstream surface response body: {err}"
+                ));
+            }
+        }
+    }
+}
+
+fn find_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(2).position(|window| window == b"\r\n")
+}
+
+fn parse_chunk_size(line: &[u8]) -> Result<usize, String> {
+    let text = std::str::from_utf8(line)
+        .map_err(|_| "upstream surface returned non-UTF-8 chunk size".to_string())?;
+    let hex = text.split(';').next().unwrap_or("").trim();
+    if hex.is_empty() {
+        return Err("upstream surface returned empty chunk size".to_string());
+    }
+    usize::from_str_radix(hex, 16)
+        .map_err(|_| format!("upstream surface returned invalid chunk size: {hex}"))
+}
+
+fn read_chunked_body(
+    stream: &mut TcpStream,
+    prefix: &[u8],
+    deadline: Instant,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut pending = prefix.to_vec();
+    let mut out = Vec::new();
+    let mut tmp = [0u8; 8192];
+
+    let mut fill = |pending: &mut Vec<u8>| -> Result<(), String> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("timed out reading chunked upstream surface response".to_string());
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => {
+                    return Err(
+                        "upstream surface closed connection mid-chunked response".to_string()
+                    );
+                }
+                Ok(n) => {
+                    pending.extend_from_slice(&tmp[..n]);
+                    return Ok(());
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err)
+                    if err.kind() == ErrorKind::TimedOut || err.kind() == ErrorKind::WouldBlock =>
+                {
+                    return Err("timed out reading chunked upstream surface response".to_string());
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "failed reading chunked upstream surface response: {err}"
+                    ));
+                }
+            }
+        }
+    };
+
+    loop {
+        let line_end = loop {
+            if let Some(pos) = find_crlf(&pending) {
+                break pos;
+            }
+            if pending.len() > 4096 {
+                return Err("upstream surface chunk header line too long".to_string());
+            }
+            fill(&mut pending)?;
+        };
+        let chunk_len = parse_chunk_size(&pending[..line_end])?;
+        pending.drain(..line_end + 2);
+        if chunk_len == 0 {
+            return Ok(out);
+        }
+        if out.len().saturating_add(chunk_len) > max_bytes {
+            return Err("upstream surface response body exceeds size limit".to_string());
+        }
+        let needed = chunk_len + 2;
+        while pending.len() < needed {
+            fill(&mut pending)?;
+        }
+        if &pending[chunk_len..chunk_len + 2] != b"\r\n" {
+            return Err("upstream surface chunk missing trailing CRLF".to_string());
+        }
+        out.extend_from_slice(&pending[..chunk_len]);
+        pending.drain(..needed);
+    }
+}
+
+fn stream_upstream_sse(
+    mut upstream: TcpStream,
+    initial_bytes: Vec<u8>,
+    chunked: bool,
+    client_stream: &mut TcpStream,
+    stopping: &AtomicBool,
+) {
+    let _ = upstream.set_read_timeout(Some(PROXY_SSE_POLL_SLICE));
+    let _ = client_stream.set_write_timeout(Some(Duration::from_secs(5)));
+    if !chunked {
+        if !initial_bytes.is_empty()
+            && (client_stream.write_all(&initial_bytes).is_err() || client_stream.flush().is_err())
+        {
+            let _ = upstream.shutdown(Shutdown::Both);
+            return;
+        }
+        let mut buf = [0u8; 4096];
+        loop {
+            if stopping.load(Ordering::Acquire) || is_peer_closed(client_stream) {
+                break;
+            }
+            match upstream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if client_stream.write_all(&buf[..n]).is_err() || client_stream.flush().is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err)
+                    if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+    } else {
+        stream_chunked_upstream(&mut upstream, initial_bytes, client_stream, stopping);
+    }
+    let _ = upstream.shutdown(Shutdown::Both);
+}
+
+fn read_more_upstream_sse(
+    upstream: &mut TcpStream,
+    pending: &mut Vec<u8>,
+    client_stream: &TcpStream,
+    stopping: &AtomicBool,
+) -> bool {
+    let mut tmp = [0u8; 4096];
+    loop {
+        if stopping.load(Ordering::Acquire) || is_peer_closed(client_stream) {
+            return false;
+        }
+        match upstream.read(&mut tmp) {
+            Ok(0) => return false,
+            Ok(n) => {
+                pending.extend_from_slice(&tmp[..n]);
+                return true;
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err)
+                if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+fn stream_chunked_upstream(
+    upstream: &mut TcpStream,
+    mut pending: Vec<u8>,
+    client_stream: &mut TcpStream,
+    stopping: &AtomicBool,
+) {
+    loop {
+        let line_end = loop {
+            if let Some(pos) = find_crlf(&pending) {
+                break pos;
+            }
+            if pending.len() > 4096
+                || !read_more_upstream_sse(upstream, &mut pending, client_stream, stopping)
+            {
+                return;
+            }
+        };
+        let Ok(chunk_len) = parse_chunk_size(&pending[..line_end]) else {
+            return;
+        };
+        pending.drain(..line_end + 2);
+        if chunk_len == 0 {
+            return;
+        }
+        let mut remaining = chunk_len;
+        while remaining > 0 {
+            if pending.is_empty()
+                && !read_more_upstream_sse(upstream, &mut pending, client_stream, stopping)
+            {
+                return;
+            }
+            let take = remaining.min(pending.len());
+            if client_stream.write_all(&pending[..take]).is_err() || client_stream.flush().is_err()
+            {
+                return;
+            }
+            pending.drain(..take);
+            remaining -= take;
+        }
+        while pending.len() < 2 {
+            if !read_more_upstream_sse(upstream, &mut pending, client_stream, stopping) {
+                return;
+            }
+        }
+        if &pending[..2] != b"\r\n" {
+            return;
+        }
+        pending.drain(..2);
+    }
+}
+
+fn upstream_to_response(status: u16, content_type: &str, body: Vec<u8>) -> Response {
+    let trimmed = content_type.trim();
+    match trimmed {
+        "application/json" => Response::bytes(status, "application/json", body),
+        "text/plain; charset=utf-8" => Response::bytes(status, "text/plain; charset=utf-8", body),
+        "text/plain" => Response::bytes(status, "text/plain", body),
+        "text/html; charset=utf-8" => Response::bytes(status, "text/html; charset=utf-8", body),
+        "text/css; charset=utf-8" => Response::bytes(status, "text/css; charset=utf-8", body),
+        "application/javascript; charset=utf-8" => {
+            Response::bytes(status, "application/javascript; charset=utf-8", body)
+        }
+        "text/event-stream" => Response::bytes(status, "text/event-stream", body),
+        "image/png" => Response::bytes(status, "image/png", body),
+        "image/jpeg" => Response::bytes(status, "image/jpeg", body),
+        "image/gif" => Response::bytes(status, "image/gif", body),
+        "image/webp" => Response::bytes(status, "image/webp", body),
+        "image/svg+xml" => Response::bytes(status, "image/svg+xml", body),
+        "application/pdf" => Response::bytes(status, "application/pdf", body),
+        "application/octet-stream" | "" => {
+            Response::bytes(status, "application/octet-stream", body)
+        }
+        other => {
+            let static_ct = if other.to_ascii_lowercase().starts_with("application/json") {
+                "application/json"
+            } else if other.to_ascii_lowercase().starts_with("text/plain") {
+                "text/plain; charset=utf-8"
+            } else if other.to_ascii_lowercase().starts_with("text/html") {
+                "text/html; charset=utf-8"
+            } else if other.to_ascii_lowercase().starts_with("text/event-stream") {
+                "text/event-stream"
+            } else {
+                "application/octet-stream"
+            };
+            let mut resp = Response::bytes(status, static_ct, body);
+            if !other.contains(['\r', '\n']) {
+                resp = resp.with_header("Content-Type", other.to_string());
+            }
+            resp
+        }
+    }
 }
