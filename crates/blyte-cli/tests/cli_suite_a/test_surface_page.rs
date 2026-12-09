@@ -24309,3 +24309,320 @@ global.fetch = async (url, opts) => {
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn command_palette_lists_filters_and_resumes_recent_stopped_surfaces() {
+    let harness = r##"
+const assert = require("node:assert");
+
+function makeEl(id, tag = "DIV") {
+  const listeners = {};
+  const classes = new Set();
+  const attrs = {};
+  const el = {
+    id,
+    tagName: tag,
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    hidden:
+      id === "palette-backdrop" ||
+      id === "command-palette" ||
+      id === "status-toast" ||
+      id === "surface-switcher-list" ||
+      id === "workspace-rail",
+    disabled: false,
+    dataset: {},
+    style: {},
+    focusCount: 0,
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      toggle(c, on) {
+        if (on === undefined) {
+          if (classes.has(c)) classes.delete(c);
+          else classes.add(c);
+        } else if (on) classes.add(c);
+        else classes.delete(c);
+      },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : ""; },
+    removeAttribute(k) { delete attrs[k]; },
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    dispatch(type, evt) { for (const fn of listeners[type] || []) fn(evt || { target: el, preventDefault() {} }); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    focus() { el.focusCount += 1; global.document.activeElement = el; },
+    closest() { return null; },
+    contains() { return false; },
+    appendChild() {},
+    replaceChildren() {},
+    scrollIntoView() {},
+  };
+  return el;
+}
+
+const elements = {};
+function getEl(id, tag) {
+  if (!elements[id]) {
+    elements[id] = makeEl(id, tag || (id === "palette-input" ? "INPUT" : "DIV"));
+  }
+  return elements[id];
+}
+
+const docListeners = {};
+const navUrls = [];
+global.document = {
+  title: "",
+  visibilityState: "visible",
+  body: makeEl("body", "BODY"),
+  activeElement: null,
+  documentElement: { style: { setProperty() {} } },
+  getElementById(id) { return getEl(id); },
+  createElement(tag) { return makeEl("", tag); },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  addEventListener(type, fn) { (docListeners[type] = docListeners[type] || []).push(fn); },
+  dispatch(type, evt) { for (const fn of docListeners[type] || []) fn(evt); },
+};
+
+Object.defineProperty(global, "navigator", {
+  configurable: true,
+  value: { platform: "MacIntel", userAgent: "" },
+});
+
+const storageMap = new Map();
+global.localStorage = {
+  getItem(k) { return storageMap.has(k) ? storageMap.get(k) : null; },
+  setItem(k, v) { storageMap.set(k, String(v)); },
+  removeItem(k) { storageMap.delete(k); },
+};
+
+let currentHref = "http://127.0.0.1:4100/";
+global.window = {
+  location: {
+    search: "",
+    hash: "",
+    pathname: "/",
+    origin: "http://127.0.0.1:4100",
+    get href() { return currentHref; },
+    set href(url) { currentHref = String(url); navUrls.push(String(url)); },
+    assign(url) { currentHref = String(url); navUrls.push(String(url)); },
+    reload() {},
+  },
+  history: { replaceState() {} },
+  sessionStorage: {
+    getItem() { return null; },
+    setItem() {},
+    removeItem() {},
+  },
+  addEventListener() {},
+  requestAnimationFrame(fn) { fn(); return 1; },
+  cancelAnimationFrame() {},
+};
+global.CSS = { escape(s) { return String(s); } };
+global.ResizeObserver = class { observe() {} disconnect() {} };
+
+(async () => {
+  surfaceToken = "tok-resume-palette";
+  pollingStopped = false;
+  sessionState = { repo: "/Users/dev/repos/core", model: "claude", busy: false };
+
+  const stoppedList = [
+    { id: "surf-running-1", name: "already-running", last_used: 1700009999, last_message: "skip me", root: "/Users/dev/repos/core" },
+    { id: "surf-old-11", name: "oldest-dropped", last_used: 1700000001, last_message: "too old", root: "/Users/dev/repos/archive" },
+    { id: "surf-pay", name: "payments-fox", last_used: 1700000500, last_message: "fix stripe webhook", root: "/Users/dev/repos/payments-api" },
+    { id: "surf-amber", name: "amber-fox", last_used: 1700000490, last_message: "refactor auth" },
+    { id: "surf-xss", name: "<b>bad-name</b>", last_used: 1700000480, last_message: null, root: "/tmp/<script>x</script>" },
+  ];
+  for (let i = 1; i <= 8; i++) {
+    stoppedList.push({
+      id: "surf-extra-" + i,
+      name: "extra-repo-" + i,
+      last_used: 1700000100 + i,
+      last_message: "msg " + i,
+      root: "/Users/dev/repos/extra-" + i,
+    });
+  }
+
+  let surfacesFetchCount = 0;
+  const startRequests = [];
+  let startResponder = null;
+
+  global.fetch = async (url, opts) => {
+    const s = String(url);
+    if (s === "/api/surfaces") {
+      surfacesFetchCount += 1;
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            surfaces: [
+              { id: "surf-running-1", name: "core-main", root: "/Users/dev/repos/core", doing: "", branch: "main", url: "http://127.0.0.1:4100/", error: null, current: true, state: "idle" },
+              { id: "surf-running-2", name: "peer-web", root: "/Users/dev/repos/web", doing: "", branch: "main", url: "http://127.0.0.1:4101/", error: null, current: false, state: "idle" },
+            ],
+            stopped: stoppedList,
+            folders: ["/Users/dev/repos/core", "/Users/dev/repos/payments-api"],
+          };
+        },
+      };
+    }
+    if (s === "/api/surfaces/start") {
+      startRequests.push({
+        method: opts && opts.method,
+        headers: opts && opts.headers,
+        body: opts && opts.body ? JSON.parse(opts.body) : null,
+      });
+      if (typeof startResponder === "function") {
+        return await startResponder();
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { name: "payments-fox", url: "http://127.0.0.1:4199/#open=code123" };
+        },
+      };
+    }
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+
+  bindEvents();
+
+  assert.strictEqual(cachedStoppedSurfacesLoaded, false);
+  openCommandPalette();
+  assert.strictEqual(commandPaletteOpen, true);
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.strictEqual(surfacesFetchCount, 1, "opening Cmd+K before stopped surfaces load must fetch /api/surfaces");
+  assert.strictEqual(cachedStoppedSurfacesLoaded, true);
+
+  const resumeItems = commandPaletteItems.filter(item => item.group === "Resume surface");
+  assert.strictEqual(resumeItems.length, 10, "Resume surface section must cap at 10 recent stopped surfaces");
+  assert.strictEqual(resumeItems[0].title, "payments-fox", "most recently used stopped surface must come first");
+  assert.strictEqual(resumeItems[0].sub, "/Users/dev/repos/payments-api");
+  assert.strictEqual(resumeItems[0].badge, "Stopped");
+  assert.strictEqual(resumeItems[1].title, "amber-fox");
+  assert.strictEqual(resumeItems[1].sub, "/Users/dev/repos/core", "stopped surface without own root must fall back to current surface root");
+  assert.strictEqual(resumeItems[1].badge, "Stopped");
+  assert.ok(!resumeItems.some(i => i.title === "already-running"), "running surface id must be excluded from Resume surface");
+  assert.ok(!resumeItems.some(i => i.title === "oldest-dropped"), "entries beyond 10 most recent must be omitted");
+
+  const listHtml = getEl("palette-list").innerHTML;
+  assert.ok(listHtml.includes("Resume surface"), "palette HTML must render Resume surface group heading");
+  assert.ok(listHtml.includes("Stopped"), "palette HTML must render Stopped badge");
+  assert.ok(
+    listHtml.includes("&lt;b&gt;bad-name&lt;/b&gt;") && !listHtml.includes("<b>bad-name</b>"),
+    "stopped surface name must be HTML-escaped"
+  );
+  assert.ok(
+    listHtml.includes("/tmp/&lt;script&gt;x&lt;/script&gt;") && !listHtml.includes("<script>x</script>"),
+    "stopped surface folder hint must be HTML-escaped"
+  );
+
+  const inputEl = getEl("palette-input");
+  inputEl.value = "amber-fox";
+  inputEl.dispatch("input");
+  assert.strictEqual(commandPaletteItems.length, 1, "filtering by stopped surface name must match cleanly");
+  assert.strictEqual(commandPaletteItems[0].group, "Resume surface");
+  assert.strictEqual(commandPaletteItems[0].title, "amber-fox");
+
+  inputEl.value = "payments-api";
+  inputEl.dispatch("input");
+  assert.strictEqual(commandPaletteItems.length, 1, "filtering by folder path must match cleanly");
+  assert.strictEqual(commandPaletteItems[0].group, "Resume surface");
+  assert.strictEqual(commandPaletteItems[0].title, "payments-fox");
+
+  setWorkspaceRailOpen(true);
+  setInspectorCollapsed(true);
+
+  let resolveStart = null;
+  startResponder = () => new Promise((resolve) => { resolveStart = resolve; });
+
+  global.document.dispatch("keydown", { key: "Enter", preventDefault() {} });
+  assert.strictEqual(commandPaletteOpen, false, "selecting a stopped surface must close the palette");
+  assert.strictEqual(getEl("palette-backdrop").hidden, true);
+  assert.strictEqual(getEl("status-toast").hidden, false, "resuming must show status toast");
+  assert.strictEqual(getEl("status-toast").textContent, "Resuming payments-fox...");
+  assert.strictEqual(startRequests.length, 1);
+  assert.strictEqual(startRequests[0].method, "POST");
+  assert.strictEqual(startRequests[0].headers[TOKEN_HEADER], "tok-resume-palette");
+  assert.deepStrictEqual(startRequests[0].body, {
+    folder: "/Users/dev/repos/payments-api",
+    resume: "surf-pay",
+  });
+
+  const inFlightResumeItem = buildCommandPaletteItems().find(i => i.id === "resume-surface-surf-amber");
+  assert.strictEqual(inFlightResumeItem.disabled, true, "resume items must be disabled while another resume is in flight");
+  assert.strictEqual(inFlightResumeItem.hint, "Resuming...");
+
+  resolveStart({
+    ok: true,
+    status: 200,
+    async json() {
+      return { name: "payments-fox", url: "http://127.0.0.1:4199/#open=code123" };
+    },
+  });
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.strictEqual(paletteResumeInFlight, false);
+  assert.strictEqual(navUrls.length, 1, "successful resume must navigate via navigateToSurface");
+  assert.strictEqual(
+    navUrls[0],
+    "http://127.0.0.1:4199/#open=code123&rail=1&inspector=1",
+    "navigation must preserve workspace rail and inspector state"
+  );
+
+  startResponder = async () => ({
+    ok: false,
+    status: 500,
+    async text() {
+      return JSON.stringify({ error: "folder /Users/dev/repos/core failed to start" });
+    },
+  });
+  openCommandPalette();
+  inputEl.value = "amber-fox";
+  inputEl.dispatch("input");
+  global.document.dispatch("keydown", { key: "Enter", preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.strictEqual(paletteResumeInFlight, false, "failed resume must clear in-flight guard");
+  assert.strictEqual(navUrls.length, 1, "failed resume must not navigate");
+  assert.strictEqual(getEl("status-toast").hidden, false);
+  assert.ok(
+    getEl("status-toast").textContent.includes("Failed to resume amber-fox") &&
+      getEl("status-toast").textContent.includes("failed to start"),
+    "failed resume must surface error in status toast: " + getEl("status-toast").textContent
+  );
+
+  const countBeforeValidate = cachedStoppedSurfaces.length;
+  assert.strictEqual(
+    validateSurfaces({
+      surfaces: [],
+      stopped: [{ id: "temp", name: "temp", last_used: 1, last_message: null }],
+      folders: [],
+    }),
+    null
+  );
+  assert.strictEqual(
+    cachedStoppedSurfaces.length,
+    countBeforeValidate,
+    "direct validateSurfaces call must not mutate cachedStoppedSurfaces"
+  );
+
+  surfaceToken = null;
+  const noTokenItem = buildCommandPaletteItems().find(i => i.group === "Resume surface");
+  assert.strictEqual(noTokenItem.disabled, true);
+  assert.strictEqual(noTokenItem.hint, "Token required");
+
+  stopAllPolling();
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
