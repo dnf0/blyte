@@ -19608,6 +19608,379 @@ const assert = require("assert");
 }
 
 #[test]
+fn streaming_shell_background_button_ctrl_b_shortcut_and_kill_controls() {
+    let harness = r##"
+const assert = require("node:assert");
+
+(async () => {
+  function makeNode(tag, initialHtml) {
+    const attrs = new Map();
+    const listeners = new Map();
+    let html = initialHtml || "";
+    const node = {
+      tagName: String(tag || "div").toUpperCase(),
+      id: "",
+      className: "",
+      hidden: false,
+      disabled: false,
+      dataset: {},
+      style: {},
+      children: [],
+      parentNode: null,
+      scrollHeight: 400,
+      scrollTop: 400,
+      clientHeight: 200,
+      get innerHTML() { return html; },
+      set innerHTML(v) { html = String(v); },
+      get textContent() { return html.replace(/<[^>]+>/g, ""); },
+      set textContent(v) { html = String(v); },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(child) {
+        if (child.parentNode && child.parentNode !== node) {
+          child.remove();
+        }
+        const idx = node.children.indexOf(child);
+        if (idx !== -1) node.children.splice(idx, 1);
+        child.parentNode = node;
+        node.children.push(child);
+        return child;
+      },
+      insertBefore(child, ref) {
+        if (child.parentNode && child.parentNode !== node) {
+          child.remove();
+        }
+        const idx = node.children.indexOf(child);
+        if (idx !== -1) node.children.splice(idx, 1);
+        child.parentNode = node;
+        const refIdx = node.children.indexOf(ref);
+        if (refIdx === -1) node.children.push(child);
+        else node.children.splice(refIdx, 0, child);
+        return child;
+      },
+      removeChild(child) {
+        const idx = node.children.indexOf(child);
+        if (idx !== -1) node.children.splice(idx, 1);
+        if (child.parentNode === node) child.parentNode = null;
+        return child;
+      },
+      remove() {
+        if (node.parentNode) node.parentNode.removeChild(node);
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      querySelector(sel) {
+        if (sel === '[data-streaming-shell="1"]') {
+          return node.children.find(c => c.getAttribute("data-streaming-shell") === "1") || null;
+        }
+        if (sel === '[data-background-shell="1"]') {
+          return node.children.find(c => c.getAttribute("data-background-shell") === "1") || null;
+        }
+        if (sel === ".thread-empty") {
+          return node.children.find(c => c.className.includes("thread-empty")) || null;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === '[data-streaming-shell="1"]') {
+          return node.children.filter(c => c.getAttribute("data-streaming-shell") === "1");
+        }
+        if (sel === '[data-background-shell="1"]') {
+          return node.children.filter(c => c.getAttribute("data-background-shell") === "1");
+        }
+        if (sel === ".entry-shell") {
+          return node.children.filter(c => c.className.includes("entry-shell"));
+        }
+        return [];
+      },
+    };
+    return node;
+  }
+
+  const elements = Object.create(null);
+  function getEl(id) {
+    if (!elements[id]) {
+      elements[id] = makeNode("div");
+      elements[id].id = id;
+    }
+    return elements[id];
+  }
+
+  global.window = {
+    addEventListener() {},
+    location: { hash: "", pathname: "/", search: "" },
+  };
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    createElement(tag) {
+      if (tag === "template") {
+        let raw = "";
+        return {
+          set innerHTML(v) { raw = String(v); },
+          get innerHTML() { return raw; },
+          get content() { return { firstElementChild: makeNode("div", raw) }; },
+        };
+      }
+      return makeNode(tag);
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+
+  const rafs = [];
+  global.requestAnimationFrame = (cb) => {
+    rafs.push(cb);
+    return rafs.length;
+  };
+  global.cancelAnimationFrame = () => {};
+  function flushRaf() {
+    while (rafs.length > 0) rafs.shift()();
+  }
+
+  class MockEventSource {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.listeners = new Map();
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    emit(type, payload) {
+      const ev = payload === undefined ? {} : { data: JSON.stringify(payload) };
+      for (const fn of this.listeners.get(type) || []) fn(ev);
+    }
+    close() { this.readyState = 2; }
+  }
+  global.EventSource = MockEventSource;
+
+  const fetchCalls = [];
+  let nextBgJobId = "sh-11";
+  global.fetch = async (url, opts) => {
+    fetchCalls.push({ url, opts: opts || {} });
+    if (url === "/api/session/shell/background") {
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { ok: true, job_id: nextBgJobId }; },
+      };
+    }
+    if (url.startsWith("/api/session/shell/") && url.endsWith("/kill")) {
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { ok: true }; },
+      };
+    }
+    if (url.startsWith("/api/session/events")) {
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { entries: [], last_seq: 10 }; },
+      };
+    }
+    if (url === "/api/session") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            session_id: "s-bg-test",
+            surface_name: "demo",
+            repo: "demo",
+            repository: true,
+            started_at: 1700000000,
+            model: "m1",
+            effort: null,
+            effort_supported: false,
+            busy: false,
+            queued: 0,
+            last_seq: 10,
+            streaming_draft: null,
+            streaming_shell: null,
+            background_shells: [],
+          };
+        },
+      };
+    }
+    throw new Error("unexpected fetch: " + url);
+  };
+
+  try {
+    surfaceToken = "tok-bg-test";
+    pollingStopped = false;
+    sessionBusy = false;
+    shellInFlight = false;
+    commandPaletteOpen = false;
+    shortcutsModalOpen = false;
+
+    const es = connectSessionStream();
+    const threadEl = getEl("conversation-thread");
+
+    es.emit("shell_start", { id: 11, job_id: "sh-11", command: "sleep 30", quiet: false });
+    let fgCards = threadEl.querySelectorAll('[data-streaming-shell="1"]');
+    assert.strictEqual(fgCards.length, 1);
+    assert.strictEqual(fgCards[0].id, "streaming-shell-card");
+    assert.ok(fgCards[0].innerHTML.includes("Running\u2026"), fgCards[0].innerHTML);
+    assert.ok(fgCards[0].innerHTML.includes("data-shell-background"), fgCards[0].innerHTML);
+    assert.ok(
+      fgCards[0].innerHTML.includes('title="Move to background so you can keep chatting (Ctrl+B)"'),
+      fgCards[0].innerHTML
+    );
+
+    const bgBtnTarget = {
+      disabled: false,
+      closest(sel) { return sel === "[data-shell-background]" ? this : null; },
+    };
+    const handledBgClick = handleShellCardClick({
+      target: bgBtnTarget,
+      preventDefault() {},
+      stopPropagation() {},
+    });
+    assert.strictEqual(handledBgClick, true, "clicking data-shell-background must be handled");
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+
+    assert.ok(
+      fetchCalls.some(c => c.url === "/api/session/shell/background" && c.opts.method === "POST"),
+      "Background button must POST /api/session/shell/background"
+    );
+    assert.strictEqual(state.streamingShell, null, "foreground streamingShell must clear once backgrounded");
+    assert.strictEqual(threadEl.querySelectorAll('[data-streaming-shell="1"]').length, 0);
+    let bgCards = threadEl.querySelectorAll('[data-background-shell="1"]');
+    assert.strictEqual(bgCards.length, 1, "card must stay in #conversation-thread as background shell");
+    assert.strictEqual(bgCards[0].getAttribute("data-shell-job-id"), "sh-11");
+    assert.ok(bgCards[0].innerHTML.includes("Background"), bgCards[0].innerHTML);
+    assert.ok(bgCards[0].innerHTML.includes('data-shell-kill="sh-11"'), bgCards[0].innerHTML);
+
+    es.emit("shell_delta", { id: 11, job_id: "sh-11", chunk: "still streaming\n" });
+    flushRaf();
+    assert.ok(bgCards[0].innerHTML.includes("still streaming"), bgCards[0].innerHTML);
+
+    const killBtnTarget = {
+      disabled: false,
+      dataset: { shellKill: "sh-11" },
+      getAttribute(k) { return k === "data-shell-kill" ? "sh-11" : null; },
+      closest(sel) { return sel === "[data-shell-kill]" ? this : null; },
+    };
+    const handledKillClick = handleShellCardClick({
+      target: killBtnTarget,
+      preventDefault() {},
+      stopPropagation() {},
+    });
+    assert.strictEqual(handledKillClick, true, "clicking data-shell-kill must be handled");
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+
+    assert.ok(
+      fetchCalls.some(c => c.url === "/api/session/shell/sh-11/kill" && c.opts.method === "POST"),
+      "Kill button must POST /api/session/shell/<job_id>/kill"
+    );
+
+    es.emit("shell_end", { id: 11, job_id: "sh-11", exit_code: 130 });
+    assert.strictEqual(state.backgroundShells.size, 0);
+    assert.strictEqual(threadEl.querySelectorAll('[data-background-shell="1"]').length, 0);
+
+    nextBgJobId = "sh-12";
+    es.emit("shell_start", { id: 12, job_id: "sh-12", command: "tail -f log", quiet: true });
+    assert.strictEqual(threadEl.querySelectorAll('[data-streaming-shell="1"]').length, 1);
+
+    commandPaletteOpen = true;
+    let preventedWhileModal = false;
+    handleGlobalKeydown({
+      key: "b",
+      code: "KeyB",
+      ctrlKey: true,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      target: { tagName: "TEXTAREA" },
+      preventDefault() { preventedWhileModal = true; },
+    });
+    assert.strictEqual(preventedWhileModal, false, "Ctrl+B must not fire while command palette is open");
+    commandPaletteOpen = false;
+
+    const bgCallsBeforeCtrlB = fetchCalls.filter(c => c.url === "/api/session/shell/background").length;
+    let ctrlBPrevented = false;
+    handleGlobalKeydown({
+      key: "b",
+      code: "KeyB",
+      ctrlKey: true,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      target: { tagName: "TEXTAREA" },
+      preventDefault() { ctrlBPrevented = true; },
+    });
+    assert.strictEqual(ctrlBPrevented, true, "Ctrl+B must handle active foreground shell");
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    const bgCallsAfterCtrlB = fetchCalls.filter(c => c.url === "/api/session/shell/background").length;
+    assert.strictEqual(bgCallsAfterCtrlB, bgCallsBeforeCtrlB + 1, "Ctrl+B must POST /api/session/shell/background");
+    bgCards = threadEl.querySelectorAll('[data-background-shell="1"]');
+    assert.strictEqual(bgCards.length, 1);
+    assert.strictEqual(bgCards[0].getAttribute("data-shell-job-id"), "sh-12");
+    assert.ok(bgCards[0].innerHTML.includes('data-shell-kill="sh-12"'), bgCards[0].innerHTML);
+
+    const sessionPayload = {
+      session_id: "s-bg-test",
+      surface_name: "demo",
+      repo: "demo",
+      repository: true,
+      started_at: 1700000000,
+      model: "m1",
+      effort: null,
+      effort_supported: false,
+      busy: false,
+      queued: 0,
+      last_seq: 10,
+      streaming_draft: null,
+      streaming_shell: null,
+      background_shells: [
+        { id: 20, job_id: "sh-20", command: "npm run dev", output: "ready\n", quiet: true },
+      ],
+    };
+    assert.strictEqual(validateSession(sessionPayload, "/api/session"), null);
+    assert.ok(
+      validateSession(Object.assign({}, sessionPayload, { background_shells: "bad" }), "/api/session"),
+      "non-array background_shells must fail validateSession"
+    );
+    applySessionState(sessionPayload, true);
+    bgCards = threadEl.querySelectorAll('[data-background-shell="1"]');
+    assert.strictEqual(bgCards.length, 1);
+    assert.strictEqual(bgCards[0].getAttribute("data-shell-job-id"), "sh-20");
+    assert.ok(bgCards[0].innerHTML.includes("npm run dev"), bgCards[0].innerHTML);
+    assert.ok(bgCards[0].innerHTML.includes('data-shell-kill="sh-20"'), bgCards[0].innerHTML);
+
+    const sections = buildShortcutsSections();
+    const chatSection = sections.find(s => s.title === "Chat & Actions");
+    assert.ok(chatSection, "Chat & Actions shortcuts section must exist");
+    assert.ok(
+      chatSection.items.some(item => item.keys.includes("Ctrl+B") && item.description === "Background running ! command"),
+      "Chat & Actions must list Ctrl+B for Background running ! command"
+    );
+  } finally {
+    disconnectSessionStream();
+    clearAllBackgroundShells();
+    clearStreamingShell();
+    delete global.EventSource;
+    delete global.requestAnimationFrame;
+    delete global.cancelAnimationFrame;
+  }
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
 fn system_and_data_map_refresh_retry_and_decision_invalidation() {
     let html = load_surface_html();
     assert!(

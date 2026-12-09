@@ -1472,23 +1472,32 @@ fn handle_post_shell(
             "cannot run a shell command while reload is in progress",
         );
     }
-    match surface.session.submit_shell(
+    match surface.session.submit_shell_with_background(
         surface.root.clone(),
         command,
         Some(Arc::clone(&surface.mcp)),
         wake_model,
         interrupt,
     ) {
-        Ok(crate::session::ShellSubmission::Completed(result)) => {
+        Ok(crate::session::ShellSubmitOutcome::Completed(result)) => {
             match serde_json::to_value(&result) {
                 Ok(value) => Response::json(200, &value),
                 Err(err) => json_error(500, format!("failed to serialize shell result: {err}")),
             }
         }
-        Ok(crate::session::ShellSubmission::Queued(queued)) => {
+        Ok(crate::session::ShellSubmitOutcome::Queued(queued)) => {
             match serde_json::to_value(&queued) {
                 Ok(value) => Response::json(202, &value),
                 Err(err) => json_error(500, format!("failed to serialize queued shell: {err}")),
+            }
+        }
+        Ok(crate::session::ShellSubmitOutcome::Backgrounded(bg)) => {
+            match serde_json::to_value(&bg) {
+                Ok(value) => Response::json(202, &value),
+                Err(err) => json_error(
+                    500,
+                    format!("failed to serialize backgrounded shell: {err}"),
+                ),
             }
         }
         Err(crate::session::ShellRunError::EmptyCommand) => {
@@ -1496,6 +1505,26 @@ fn handle_post_shell(
         }
         Err(crate::session::ShellRunError::Conflict(reason)) => json_error(409, reason),
         Err(crate::session::ShellRunError::Failed(reason)) => json_error(500, reason),
+    }
+}
+
+fn handle_post_shell_background(surface: &Surface) -> Response {
+    match surface.session.background_active_shell() {
+        Ok(job_id) => Response::json(
+            200,
+            &serde_json::json!({
+                "ok": true,
+                "job_id": job_id,
+            }),
+        ),
+        Err(reason) => json_error(409, reason),
+    }
+}
+
+fn handle_post_shell_kill(surface: &Surface, job_id: &str) -> Response {
+    match surface.session.kill_background_shell(job_id) {
+        Ok(()) => Response::json(200, &serde_json::json!({ "ok": true })),
+        Err(reason) => json_error(404, reason),
     }
 }
 
@@ -2709,6 +2738,10 @@ fn session_response(surface: &Surface, now: u64) -> Response {
         Ok(shell) => shell,
         Err(err) => return json_error(500, err),
     };
+    let background_shells = match surface.session.background_shells() {
+        Ok(shells) => shells,
+        Err(err) => return json_error(500, err),
+    };
     let web_enabled = match surface.session.web_enabled() {
         Ok(v) => v,
         Err(err) => return json_error(500, err),
@@ -2744,6 +2777,7 @@ fn session_response(surface: &Surface, now: u64) -> Response {
             "context": context_json(surface),
             "streaming_draft": streaming_draft,
             "streaming_shell": streaming_shell,
+            "background_shells": background_shells,
         }),
     )
 }
@@ -2781,25 +2815,51 @@ fn format_stream_event(event: &StreamEvent) -> Result<String, String> {
         StreamEvent::TurnEnd { turn_id } => {
             format_sse_frame("turn_end", &serde_json::json!({ "turn_id": turn_id }))
         }
-        StreamEvent::ShellStart { id, command, quiet } => format_sse_frame(
+        StreamEvent::ShellStart {
+            id,
+            job_id,
+            command,
+            quiet,
+        } => format_sse_frame(
             "shell_start",
             &serde_json::json!({
                 "id": id,
+                "job_id": job_id,
                 "command": command,
                 "quiet": quiet,
             }),
         ),
-        StreamEvent::ShellDelta { id, chunk } => format_sse_frame(
+        StreamEvent::ShellDelta { id, job_id, chunk } => format_sse_frame(
             "shell_delta",
             &serde_json::json!({
                 "id": id,
+                "job_id": job_id,
                 "chunk": chunk,
             }),
         ),
-        StreamEvent::ShellEnd { id, exit_code } => format_sse_frame(
+        StreamEvent::ShellBackgrounded {
+            id,
+            job_id,
+            command,
+            quiet,
+        } => format_sse_frame(
+            "shell_backgrounded",
+            &serde_json::json!({
+                "id": id,
+                "job_id": job_id,
+                "command": command,
+                "quiet": quiet,
+            }),
+        ),
+        StreamEvent::ShellEnd {
+            id,
+            job_id,
+            exit_code,
+        } => format_sse_frame(
             "shell_end",
             &serde_json::json!({
                 "id": id,
+                "job_id": job_id,
                 "exit_code": exit_code,
             }),
         ),
@@ -2842,6 +2902,7 @@ fn format_snapshot_frames(snapshot: &StreamSnapshot) -> Result<String, String> {
             "shell_start",
             &serde_json::json!({
                 "id": shell.id,
+                "job_id": shell.job_id,
                 "command": shell.command,
                 "quiet": shell.quiet,
             }),
@@ -2851,6 +2912,37 @@ fn format_snapshot_frames(snapshot: &StreamSnapshot) -> Result<String, String> {
                 "shell_delta",
                 &serde_json::json!({
                     "id": shell.id,
+                    "job_id": shell.job_id,
+                    "chunk": shell.output,
+                }),
+            )?);
+        }
+    }
+    for shell in &snapshot.background_shells {
+        out.push_str(&format_sse_frame(
+            "shell_start",
+            &serde_json::json!({
+                "id": shell.id,
+                "job_id": shell.job_id,
+                "command": shell.command,
+                "quiet": shell.quiet,
+            }),
+        )?);
+        out.push_str(&format_sse_frame(
+            "shell_backgrounded",
+            &serde_json::json!({
+                "id": shell.id,
+                "job_id": shell.job_id,
+                "command": shell.command,
+                "quiet": shell.quiet,
+            }),
+        )?);
+        if !shell.output.is_empty() {
+            out.push_str(&format_sse_frame(
+                "shell_delta",
+                &serde_json::json!({
+                    "id": shell.id,
+                    "job_id": shell.job_id,
                     "chunk": shell.output,
                 }),
             )?);
@@ -2907,7 +2999,15 @@ fn handle_session_stream_buffered(surface: &Surface) -> Response {
         Ok(v) => v,
         Err(err) => return json_error(500, err),
     };
-    let snapshot = StreamSnapshot { draft, shell };
+    let background_shells = match surface.session.background_shells() {
+        Ok(v) => v,
+        Err(err) => return json_error(500, err),
+    };
+    let snapshot = StreamSnapshot {
+        draft,
+        shell,
+        background_shells,
+    };
     let body = match format_snapshot_frames(&snapshot) {
         Ok(v) => v,
         Err(err) => return json_error(500, err),
@@ -6191,6 +6291,12 @@ fn route_inner(
             }
             handle_post_shell(surface, req, reload_trigger)
         }
+        "/api/session/shell/background" => {
+            if req.method != "POST" {
+                return method_not_allowed(req);
+            }
+            handle_post_shell_background(surface)
+        }
         "/api/session/clear" => {
             if req.method != "POST" {
                 return method_not_allowed(req);
@@ -6318,6 +6424,21 @@ fn route_inner(
                                 "logout" => handle_mcp_logout_server(surface, name),
                                 _ => json_error(404, "not found"),
                             };
+                        }
+                    }
+                }
+            }
+            if let Some(rest) = path.strip_prefix("/api/session/shell/") {
+                if let Some(raw_job_id) = rest.strip_suffix("/kill") {
+                    if !raw_job_id.is_empty() && !raw_job_id.contains('/') {
+                        let Some(job_id) = percent_decode_path_segment(raw_job_id) else {
+                            return json_error(400, "invalid percent-encoded job_id");
+                        };
+                        if !job_id.is_empty() {
+                            if req.method != "POST" {
+                                return method_not_allowed(req);
+                            }
+                            return handle_post_shell_kill(surface, &job_id);
                         }
                     }
                 }

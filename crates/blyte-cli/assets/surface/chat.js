@@ -1002,6 +1002,30 @@
         return true;
       }
       if (!e || !e.target || typeof e.target.closest !== "function") return false;
+      const bgBtn = e.target.closest("[data-shell-background]");
+      if (bgBtn) {
+        if (typeof e.preventDefault === "function") e.preventDefault();
+        if (typeof e.stopPropagation === "function") e.stopPropagation();
+        if (!bgBtn.disabled) {
+          backgroundActiveShell();
+        }
+        return true;
+      }
+      const killBtn = e.target.closest("[data-shell-kill]");
+      if (killBtn) {
+        if (typeof e.preventDefault === "function") e.preventDefault();
+        if (typeof e.stopPropagation === "function") e.stopPropagation();
+        if (!killBtn.disabled) {
+          const jobId =
+            (killBtn.dataset && typeof killBtn.dataset.shellKill === "string" && killBtn.dataset.shellKill)
+              ? killBtn.dataset.shellKill
+              : (typeof killBtn.getAttribute === "function" ? killBtn.getAttribute("data-shell-kill") : "");
+          if (jobId) {
+            killBackgroundShell(jobId, killBtn);
+          }
+        }
+        return true;
+      }
       const copyCmdBtn = e.target.closest("[data-shell-copy-cmd]");
       if (copyCmdBtn) {
         const card = typeof copyCmdBtn.closest === "function" ? copyCmdBtn.closest(".entry-shell") : null;
@@ -2880,8 +2904,16 @@
       );
     }
 
+    function isBackgroundShellNode(node) {
+      return Boolean(
+        node &&
+        typeof node.getAttribute === "function" &&
+        node.getAttribute("data-background-shell") === "1"
+      );
+    }
+
     function isEphemeralStreamNode(node) {
-      return isStreamingDraftNode(node) || isStreamingShellNode(node);
+      return isStreamingDraftNode(node) || isStreamingShellNode(node) || isBackgroundShellNode(node);
     }
 
     function detachNodeFromParent(node, fallbackParent) {
@@ -3328,14 +3360,81 @@
     function clearStreamingShell() {
       state.streamingShell = null;
       streamingShellLastRenderAt = 0;
+      backgroundActiveShellInFlight = false;
       cancelStreamingShellFrame();
       removeStreamingShellCard();
+    }
+
+    function cancelBackgroundShellFrame() {
+      if (backgroundShellThrottleTimer !== null) {
+        clearTimeout(backgroundShellThrottleTimer);
+        backgroundShellThrottleTimer = null;
+      }
+      if (backgroundShellFrameId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(backgroundShellFrameId);
+      }
+      backgroundShellFrameId = null;
+      backgroundShellPendingRender = false;
+    }
+
+    function removeBackgroundShellCard(jobId) {
+      const threadEl = typeof document !== "undefined"
+        ? document.getElementById("conversation-thread")
+        : null;
+      const el = backgroundShellEls.get(jobId);
+      if (el) {
+        detachNodeFromParent(el, threadEl);
+        backgroundShellEls.delete(jobId);
+      }
+      backgroundShellRenderedKeys.delete(jobId);
+      backgroundShellRenderedOutputs.delete(jobId);
+      if (threadEl && typeof threadEl.querySelectorAll === "function") {
+        for (const node of threadEl.querySelectorAll('[data-background-shell="1"]')) {
+          if (typeof node.getAttribute === "function" && node.getAttribute("data-shell-job-id") === jobId) {
+            detachNodeFromParent(node, threadEl);
+          }
+        }
+      }
+    }
+
+    function clearAllBackgroundShells() {
+      const threadEl = typeof document !== "undefined"
+        ? document.getElementById("conversation-thread")
+        : null;
+      for (const el of backgroundShellEls.values()) {
+        detachNodeFromParent(el, threadEl);
+      }
+      backgroundShellEls.clear();
+      backgroundShellRenderedKeys.clear();
+      backgroundShellRenderedOutputs.clear();
+      state.backgroundShells.clear();
+      killBackgroundShellInFlight.clear();
+      backgroundShellLastRenderAt = 0;
+      cancelBackgroundShellFrame();
+      if (threadEl && typeof threadEl.querySelectorAll === "function") {
+        for (const node of threadEl.querySelectorAll('[data-background-shell="1"]')) {
+          detachNodeFromParent(node, threadEl);
+        }
+      }
+      if (threadEl && Array.isArray(threadEl.children)) {
+        for (let i = threadEl.children.length - 1; i >= 0; i--) {
+          if (isBackgroundShellNode(threadEl.children[i])) {
+            detachNodeFromParent(threadEl.children[i], threadEl);
+          }
+        }
+      }
     }
 
     function renderStreamingShellInnerHtml(shell) {
       const quietPill = shell.quiet
         ? '<span class="shell-exit-pill shell-exit-quiet">quiet</span>'
         : "";
+      const bgDisabled = !surfaceToken || backgroundActiveShellInFlight;
+      const bgLabel = backgroundActiveShellInFlight ? "Moving\u2026" : "Background";
+      const bgBtn =
+        '<button type="button" class="shell-action-btn shell-bg-btn" data-shell-background="1"' +
+        ' title="Move to background so you can keep chatting (Ctrl+B)"' +
+        (bgDisabled ? " disabled" : "") + ">" + bgLabel + "</button>";
       const outputHtml = shell.output.length > 0
         ? '<pre class="shell-output shell-output-live">' + escapeHtml(shell.output) + '</pre>'
         : '<pre class="shell-output shell-output-live" hidden></pre>';
@@ -3345,6 +3444,35 @@
           '<span class="shell-meta">' +
             quietPill +
             '<span class="shell-exit-pill shell-exit-running">Running\u2026</span>' +
+            bgBtn +
+          '</span>' +
+        '</div>' +
+        outputHtml
+      );
+    }
+
+    function renderBackgroundShellInnerHtml(shell) {
+      const quietPill = shell.quiet
+        ? '<span class="shell-exit-pill shell-exit-quiet">quiet</span>'
+        : "";
+      const killing = killBackgroundShellInFlight.has(shell.jobId);
+      const killDisabled = !surfaceToken || killing;
+      const killLabel = killing ? "Killing\u2026" : "Kill";
+      const killBtn =
+        '<button type="button" class="shell-action-btn shell-kill-btn" data-shell-kill="' +
+        escapeHtml(shell.jobId) +
+        '" title="Terminate background shell command"' +
+        (killDisabled ? " disabled" : "") + ">" + killLabel + "</button>";
+      const outputHtml = shell.output.length > 0
+        ? '<pre class="shell-output shell-output-live">' + escapeHtml(shell.output) + '</pre>'
+        : '<pre class="shell-output shell-output-live" hidden></pre>';
+      return (
+        '<div class="shell-header">' +
+          '<span class="shell-cmd">' + escapeHtml(shell.command) + '</span>' +
+          '<span class="shell-meta">' +
+            quietPill +
+            '<span class="shell-exit-pill shell-exit-background">Background</span>' +
+            killBtn +
           '</span>' +
         '</div>' +
         outputHtml
@@ -3371,6 +3499,7 @@
         return null;
       }
       const el = document.createElement("div");
+      el.id = "streaming-shell-card";
       el.className = "entry entry-shell shell-running shell-streaming";
       if (typeof el.setAttribute === "function") {
         el.setAttribute("data-streaming-shell", "1");
@@ -3379,7 +3508,38 @@
       return el;
     }
 
-    function updateStreamingShellLiveOutput(preEl, output) {
+    function ensureBackgroundShellElement(threadEl, jobId) {
+      if (!threadEl || !jobId) return null;
+      const cached = backgroundShellEls.get(jobId);
+      if (cached) {
+        const inThread = cached.parentNode === threadEl ||
+          (threadEl.children && Array.prototype.indexOf.call(threadEl.children, cached) !== -1);
+        if (inThread) {
+          return cached;
+        }
+      }
+      if (typeof threadEl.querySelectorAll === "function") {
+        for (const node of threadEl.querySelectorAll('[data-background-shell="1"]')) {
+          if (typeof node.getAttribute === "function" && node.getAttribute("data-shell-job-id") === jobId) {
+            backgroundShellEls.set(jobId, node);
+            return node;
+          }
+        }
+      }
+      if (typeof document === "undefined" || typeof document.createElement !== "function") {
+        return null;
+      }
+      const el = document.createElement("div");
+      el.className = "entry entry-shell shell-background shell-streaming";
+      if (typeof el.setAttribute === "function") {
+        el.setAttribute("data-background-shell", "1");
+        el.setAttribute("data-shell-job-id", jobId);
+      }
+      backgroundShellEls.set(jobId, el);
+      return el;
+    }
+
+    function updateShellLiveOutputIncremental(preEl, prevOutput, output) {
       if (!preEl) return;
       if (output.length === 0) {
         preEl.hidden = true;
@@ -3387,11 +3547,11 @@
         return;
       }
       preEl.hidden = false;
-      if (output === streamingShellRenderedOutput) {
+      if (output === prevOutput) {
         return;
       }
-      if (streamingShellRenderedOutput.length > 0 && output.startsWith(streamingShellRenderedOutput)) {
-        const delta = output.slice(streamingShellRenderedOutput.length);
+      if (prevOutput.length > 0 && output.startsWith(prevOutput)) {
+        const delta = output.slice(prevOutput.length);
         if (
           preEl.firstChild &&
           preEl.firstChild.nodeType === 3 &&
@@ -3406,6 +3566,10 @@
       } else {
         preEl.textContent = output;
       }
+    }
+
+    function updateStreamingShellLiveOutput(preEl, output) {
+      updateShellLiveOutputIncremental(preEl, streamingShellRenderedOutput, output);
     }
 
     function renderStreamingShellNow() {
@@ -3441,6 +3605,7 @@
         prevPreScrollTop = prevPre.scrollTop;
         prevPreAtBottom = prevPre.scrollHeight - prevPre.scrollTop - prevPre.clientHeight < 40;
       }
+      el.id = "streaming-shell-card";
       if (typeof el.setAttribute === "function") {
         el.setAttribute("data-streaming-shell", "1");
         if (shell.id !== null && shell.id !== undefined) {
@@ -3448,11 +3613,20 @@
         } else if (typeof el.removeAttribute === "function") {
           el.removeAttribute("data-shell-id");
         }
+        if (shell.jobId) {
+          el.setAttribute("data-shell-job-id", String(shell.jobId));
+        } else if (typeof el.removeAttribute === "function") {
+          el.removeAttribute("data-shell-job-id");
+        }
       }
       const headerKey =
         String(shell.id === null || shell.id === undefined ? "" : shell.id) +
         "\0" +
+        String(shell.jobId || "") +
+        "\0" +
         (shell.quiet ? "1" : "0") +
+        "\0" +
+        (backgroundActiveShellInFlight ? "1" : "0") +
         "\0" +
         shell.command;
       if (streamingShellRenderedKey === headerKey && prevPre) {
@@ -3482,6 +3656,380 @@
         updateChatJumpLatestFromScroll(threadEl);
       } else {
         markChatJumpLatestUnreadIfVisible();
+      }
+    }
+
+    function renderBackgroundShellNow(jobId) {
+      if (typeof document === "undefined") return;
+      const shell = state.backgroundShells.get(jobId);
+      if (!shell) {
+        removeBackgroundShellCard(jobId);
+        return;
+      }
+      const threadEl = document.getElementById("conversation-thread");
+      if (!threadEl) return;
+      const atBottom = isNearThreadBottom(threadEl);
+      if (typeof threadEl.querySelector === "function") {
+        const emptyEl = threadEl.querySelector(".thread-empty");
+        if (emptyEl) {
+          detachNodeFromParent(emptyEl, threadEl);
+        }
+      }
+      const el = ensureBackgroundShellElement(threadEl, jobId);
+      if (!el) return;
+      let prevPreAtBottom = true;
+      let prevPreScrollTop = 0;
+      const prevPre = typeof el.querySelector === "function"
+        ? el.querySelector(".shell-output-live")
+        : null;
+      if (
+        prevPre &&
+        typeof prevPre.scrollHeight === "number" &&
+        typeof prevPre.scrollTop === "number" &&
+        typeof prevPre.clientHeight === "number"
+      ) {
+        prevPreScrollTop = prevPre.scrollTop;
+        prevPreAtBottom = prevPre.scrollHeight - prevPre.scrollTop - prevPre.clientHeight < 40;
+      }
+      el.className = "entry entry-shell shell-background shell-streaming";
+      if (typeof el.removeAttribute === "function") {
+        el.removeAttribute("data-streaming-shell");
+      }
+      if (el.id === "streaming-shell-card") {
+        el.id = "";
+      }
+      if (typeof el.setAttribute === "function") {
+        el.setAttribute("data-background-shell", "1");
+        el.setAttribute("data-shell-job-id", shell.jobId);
+        if (shell.id !== null && shell.id !== undefined) {
+          el.setAttribute("data-shell-id", String(shell.id));
+        }
+      }
+      const killing = killBackgroundShellInFlight.has(shell.jobId);
+      const headerKey =
+        String(shell.id === null || shell.id === undefined ? "" : shell.id) +
+        "\0" +
+        shell.jobId +
+        "\0" +
+        (shell.quiet ? "1" : "0") +
+        "\0" +
+        (killing ? "1" : "0") +
+        "\0" +
+        shell.command;
+      const prevRenderedKey = backgroundShellRenderedKeys.get(jobId);
+      const prevRenderedOutput = backgroundShellRenderedOutputs.get(jobId) || "";
+      if (prevRenderedKey === headerKey && prevPre) {
+        updateShellLiveOutputIncremental(prevPre, prevRenderedOutput, shell.output);
+        backgroundShellRenderedOutputs.set(jobId, shell.output);
+      } else {
+        el.innerHTML = renderBackgroundShellInnerHtml(shell);
+        backgroundShellRenderedKeys.set(jobId, headerKey);
+        backgroundShellRenderedOutputs.set(jobId, shell.output);
+      }
+      const children = threadEl.children;
+      const inThread = el.parentNode === threadEl ||
+        Boolean(children && Array.prototype.indexOf.call(children, el) !== -1);
+      if (!inThread && typeof threadEl.appendChild === "function") {
+        threadEl.appendChild(el);
+      }
+      if (typeof el.querySelector === "function") {
+        const nextPre = el.querySelector(".shell-output-live");
+        if (nextPre && typeof nextPre.scrollHeight === "number") {
+          nextPre.scrollTop = prevPreAtBottom ? nextPre.scrollHeight : prevPreScrollTop;
+        }
+      }
+      if (atBottom) {
+        threadEl.scrollTop = threadEl.scrollHeight;
+        updateChatJumpLatestFromScroll(threadEl);
+      }
+    }
+
+    function renderAllBackgroundShellsNow() {
+      for (const jobId of state.backgroundShells.keys()) {
+        renderBackgroundShellNow(jobId);
+      }
+    }
+
+    function scheduleBackgroundShellFrameNow() {
+      if (typeof requestAnimationFrame === "function") {
+        backgroundShellFrameId = requestAnimationFrame(() => {
+          backgroundShellFrameId = null;
+          backgroundShellPendingRender = false;
+          backgroundShellLastRenderAt = Date.now();
+          renderAllBackgroundShellsNow();
+        });
+      } else {
+        Promise.resolve().then(() => {
+          if (!backgroundShellPendingRender) return;
+          backgroundShellPendingRender = false;
+          backgroundShellLastRenderAt = Date.now();
+          renderAllBackgroundShellsNow();
+        });
+      }
+    }
+
+    function scheduleBackgroundShellRender() {
+      if (backgroundShellPendingRender) return;
+      backgroundShellPendingRender = true;
+      const now = Date.now();
+      const elapsed = backgroundShellLastRenderAt > 0 ? now - backgroundShellLastRenderAt : STREAMING_SHELL_RENDER_INTERVAL_MS;
+      if (elapsed >= STREAMING_SHELL_RENDER_INTERVAL_MS || typeof setTimeout !== "function") {
+        scheduleBackgroundShellFrameNow();
+      } else {
+        const waitMs = Math.max(1, STREAMING_SHELL_RENDER_INTERVAL_MS - elapsed);
+        backgroundShellThrottleTimer = setTimeout(() => {
+          backgroundShellThrottleTimer = null;
+          if (!backgroundShellPendingRender) return;
+          scheduleBackgroundShellFrameNow();
+        }, waitMs);
+      }
+    }
+
+    function findBackgroundShellByPayload(payload) {
+      if (!isPlainObject(payload)) return null;
+      if (typeof payload.job_id === "string" && payload.job_id && state.backgroundShells.has(payload.job_id)) {
+        return state.backgroundShells.get(payload.job_id);
+      }
+      if (typeof payload.id === "number" && Number.isFinite(payload.id)) {
+        for (const bg of state.backgroundShells.values()) {
+          if (bg.id === payload.id) return bg;
+        }
+      }
+      return null;
+    }
+
+    function transitionStreamingShellToBackground(jobId, payload) {
+      const p = isPlainObject(payload) ? payload : {};
+      const resolvedJobId =
+        (typeof jobId === "string" && jobId)
+          ? jobId
+          : ((typeof p.job_id === "string" && p.job_id)
+            ? p.job_id
+            : (state.streamingShell && state.streamingShell.jobId
+              ? state.streamingShell.jobId
+              : (typeof p.id === "number" && Number.isFinite(p.id) ? "sh-" + String(p.id) : null)));
+      if (!resolvedJobId) return;
+
+      const fg = state.streamingShell;
+      const fgMatches = Boolean(
+        fg &&
+        (
+          (fg.jobId && fg.jobId === resolvedJobId) ||
+          (typeof p.id === "number" && Number.isFinite(p.id) && fg.id === p.id) ||
+          (!fg.jobId && typeof p.id !== "number")
+        )
+      );
+
+      if (state.backgroundShells.has(resolvedJobId)) {
+        const existing = state.backgroundShells.get(resolvedJobId);
+        if (!existing.command && typeof p.command === "string" && p.command) {
+          existing.command = p.command;
+        }
+        if (existing.id === null && typeof p.id === "number" && Number.isFinite(p.id)) {
+          existing.id = p.id;
+        }
+        if (fgMatches) {
+          clearStreamingShell();
+        }
+        renderBackgroundShellNow(resolvedJobId);
+        updateWorkingState();
+        updateComposerMode();
+        return;
+      }
+
+      if (fgMatches) {
+        const bgShell = {
+          id: fg.id !== null ? fg.id : (typeof p.id === "number" && Number.isFinite(p.id) ? p.id : null),
+          jobId: resolvedJobId,
+          command: fg.command || (typeof p.command === "string" ? p.command : ""),
+          output: fg.output || "",
+          quiet: typeof fg.quiet === "boolean" ? fg.quiet : Boolean(p.quiet),
+        };
+        const reusedEl = streamingShellEl;
+        streamingShellEl = null;
+        streamingShellRenderedKey = null;
+        streamingShellRenderedOutput = "";
+        state.streamingShell = null;
+        streamingShellLastRenderAt = 0;
+        backgroundActiveShellInFlight = false;
+        cancelStreamingShellFrame();
+        if (reusedEl) {
+          backgroundShellEls.set(resolvedJobId, reusedEl);
+          backgroundShellRenderedKeys.delete(resolvedJobId);
+          backgroundShellRenderedOutputs.delete(resolvedJobId);
+        }
+        state.backgroundShells.set(resolvedJobId, bgShell);
+        renderBackgroundShellNow(resolvedJobId);
+      } else {
+        const bgShell = {
+          id: typeof p.id === "number" && Number.isFinite(p.id) ? p.id : null,
+          jobId: resolvedJobId,
+          command: typeof p.command === "string" ? p.command : "",
+          output: typeof p.output === "string" ? capStreamingShellOutput(p.output) : "",
+          quiet: Boolean(p.quiet),
+        };
+        state.backgroundShells.set(resolvedJobId, bgShell);
+        renderBackgroundShellNow(resolvedJobId);
+      }
+      updateWorkingState();
+      updateComposerMode();
+    }
+
+    function syncBackgroundShellsFromSession(rawList) {
+      if (!Array.isArray(rawList)) return;
+      const nextIds = new Set();
+      for (const raw of rawList) {
+        if (!isPlainObject(raw) || typeof raw.command !== "string" || typeof raw.output !== "string") {
+          continue;
+        }
+        const id = typeof raw.id === "number" && Number.isFinite(raw.id) ? raw.id : null;
+        const jobId = (typeof raw.job_id === "string" && raw.job_id)
+          ? raw.job_id
+          : (id !== null ? "sh-" + String(id) : null);
+        if (!jobId) continue;
+        nextIds.add(jobId);
+        const quiet = Boolean(raw.quiet);
+        const cappedOutput = capStreamingShellOutput(raw.output);
+        if (
+          state.streamingShell &&
+          ((state.streamingShell.jobId && state.streamingShell.jobId === jobId) ||
+            (id !== null && state.streamingShell.id === id))
+        ) {
+          transitionStreamingShellToBackground(jobId, raw);
+        }
+        const existing = state.backgroundShells.get(jobId);
+        if (existing && existing.output.length > cappedOutput.length) {
+          if (!existing.command && raw.command) {
+            existing.command = raw.command;
+            renderBackgroundShellNow(jobId);
+          }
+          continue;
+        }
+        state.backgroundShells.set(jobId, {
+          id,
+          jobId,
+          command: raw.command,
+          output: cappedOutput,
+          quiet,
+        });
+        renderBackgroundShellNow(jobId);
+      }
+      for (const existingJobId of Array.from(state.backgroundShells.keys())) {
+        if (!nextIds.has(existingJobId)) {
+          state.backgroundShells.delete(existingJobId);
+          killBackgroundShellInFlight.delete(existingJobId);
+          removeBackgroundShellCard(existingJobId);
+        }
+      }
+    }
+
+    function canBackgroundActiveShell() {
+      return Boolean(state.streamingShell && !backgroundActiveShellInFlight && surfaceToken);
+    }
+
+    async function backgroundActiveShell() {
+      if (!state.streamingShell || backgroundActiveShellInFlight || !surfaceToken || typeof fetch !== "function") {
+        return false;
+      }
+      const reqGen = surfaceSwitchGeneration;
+      backgroundActiveShellInFlight = true;
+      renderStreamingShellNow();
+      try {
+        const res = await authFetch("/api/session/shell/background", {
+          method: "POST",
+        });
+        if (reqGen !== surfaceSwitchGeneration || !res) {
+          return false;
+        }
+        if (res.status === 403) {
+          clearSurfaceToken();
+          return false;
+        }
+        if (!res.ok) {
+          const errMsg = await parseErrorPayload(res, "/api/session/shell/background");
+          if (reqGen !== surfaceSwitchGeneration) return false;
+          if (res.status !== 409 && typeof showStatusToast === "function") {
+            showStatusToast(errMsg);
+          }
+          return false;
+        }
+        let data = null;
+        if (typeof res.json === "function") {
+          try {
+            data = await res.json();
+          } catch (_) {
+            data = null;
+          }
+        }
+        if (reqGen !== surfaceSwitchGeneration) return false;
+        const jobId = isPlainObject(data) && typeof data.job_id === "string" && data.job_id
+          ? data.job_id
+          : (state.streamingShell && state.streamingShell.jobId ? state.streamingShell.jobId : null);
+        if (jobId) {
+          transitionStreamingShellToBackground(jobId, { job_id: jobId });
+        }
+        return true;
+      } catch (err) {
+        if (reqGen === surfaceSwitchGeneration && typeof showStatusToast === "function") {
+          showStatusToast("Failed to background shell command: " + (err && err.message ? err.message : String(err)));
+        }
+        return false;
+      } finally {
+        if (reqGen === surfaceSwitchGeneration) {
+          backgroundActiveShellInFlight = false;
+          if (state.streamingShell) {
+            renderStreamingShellNow();
+          }
+        }
+      }
+    }
+
+    async function killBackgroundShell(jobId, _btnEl) {
+      if (!jobId || killBackgroundShellInFlight.has(jobId) || !surfaceToken || typeof fetch !== "function") {
+        return false;
+      }
+      const reqGen = surfaceSwitchGeneration;
+      killBackgroundShellInFlight.add(jobId);
+      renderBackgroundShellNow(jobId);
+      const route = "/api/session/shell/" + encodeURIComponent(jobId) + "/kill";
+      try {
+        const res = await authFetch(route, {
+          method: "POST",
+        });
+        if (reqGen !== surfaceSwitchGeneration || !res) {
+          return false;
+        }
+        if (res.status === 403) {
+          clearSurfaceToken();
+          return false;
+        }
+        if (res.status === 404) {
+          state.backgroundShells.delete(jobId);
+          killBackgroundShellInFlight.delete(jobId);
+          removeBackgroundShellCard(jobId);
+          refreshAfterTurnEnd();
+          return false;
+        }
+        if (!res.ok) {
+          const errMsg = await parseErrorPayload(res, route);
+          if (reqGen !== surfaceSwitchGeneration) return false;
+          killBackgroundShellInFlight.delete(jobId);
+          renderBackgroundShellNow(jobId);
+          if (typeof showStatusToast === "function") {
+            showStatusToast(errMsg);
+          }
+          return false;
+        }
+        return true;
+      } catch (err) {
+        if (reqGen === surfaceSwitchGeneration) {
+          killBackgroundShellInFlight.delete(jobId);
+          renderBackgroundShellNow(jobId);
+          if (typeof showStatusToast === "function") {
+            showStatusToast("Failed to kill background shell: " + (err && err.message ? err.message : String(err)));
+          }
+        }
+        return false;
       }
     }
 
@@ -3529,6 +4077,9 @@
         const id = typeof rawShell.id === "number" && Number.isFinite(rawShell.id)
           ? rawShell.id
           : null;
+        const jobId = typeof rawShell.job_id === "string" && rawShell.job_id
+          ? rawShell.job_id
+          : (id !== null ? "sh-" + String(id) : null);
         const quiet = Boolean(rawShell.quiet);
         const cappedOutput = capStreamingShellOutput(rawShell.output);
         if (
@@ -3541,12 +4092,16 @@
             state.streamingShell.command = rawShell.command;
             scheduleStreamingShellRender();
           }
+          if (!state.streamingShell.jobId && jobId) {
+            state.streamingShell.jobId = jobId;
+          }
           return;
         }
         removePendingShellCard();
         removeQueuedShellCard(rawShell.command);
         state.streamingShell = {
           id,
+          jobId,
           command: rawShell.command,
           output: cappedOutput,
           quiet,
@@ -3564,50 +4119,93 @@
       const id = typeof payload.id === "number" && Number.isFinite(payload.id)
         ? payload.id
         : null;
+      const jobId = typeof payload.job_id === "string" && payload.job_id
+        ? payload.job_id
+        : (id !== null ? "sh-" + String(id) : null);
       const quiet = Boolean(payload.quiet);
       removePendingShellCard();
       removeQueuedShellCard(payload.command);
       state.streamingShell = {
         id,
+        jobId,
         command: payload.command,
         output: "",
         quiet,
       };
       streamingShellLastRenderAt = 0;
+      backgroundActiveShellInFlight = false;
       cancelStreamingShellFrame();
       renderStreamingShellNow();
     }
 
+    function handleStreamShellBackgrounded(payload) {
+      if (!isPlainObject(payload)) return;
+      transitionStreamingShellToBackground(payload.job_id, payload);
+    }
+
     function handleStreamShellDelta(payload) {
       if (!isPlainObject(payload) || typeof payload.chunk !== "string" || payload.chunk.length === 0) return;
+      const bg = findBackgroundShellByPayload(payload);
+      if (bg) {
+        bg.output = capStreamingShellOutput(bg.output + payload.chunk);
+        scheduleBackgroundShellRender();
+        return;
+      }
       const id = typeof payload.id === "number" && Number.isFinite(payload.id)
         ? payload.id
         : (state.streamingShell ? state.streamingShell.id : null);
+      const jobId = typeof payload.job_id === "string" && payload.job_id
+        ? payload.job_id
+        : (state.streamingShell && state.streamingShell.jobId
+          ? state.streamingShell.jobId
+          : (id !== null ? "sh-" + String(id) : null));
       if (
         !state.streamingShell ||
         (id !== null && state.streamingShell.id !== null && state.streamingShell.id !== id)
       ) {
         state.streamingShell = {
           id,
+          jobId,
           command: "",
           output: "",
           quiet: false,
         };
         streamingShellLastRenderAt = 0;
-      } else if (id !== null && state.streamingShell.id === null) {
-        state.streamingShell.id = id;
+      } else {
+        if (id !== null && state.streamingShell.id === null) {
+          state.streamingShell.id = id;
+        }
+        if (jobId && !state.streamingShell.jobId) {
+          state.streamingShell.jobId = jobId;
+        }
       }
       state.streamingShell.output = capStreamingShellOutput(state.streamingShell.output + payload.chunk);
       scheduleStreamingShellRender();
     }
 
     function handleStreamShellEnd(payload) {
+      const bg = findBackgroundShellByPayload(payload);
+      if (bg) {
+        state.backgroundShells.delete(bg.jobId);
+        killBackgroundShellInFlight.delete(bg.jobId);
+        removeBackgroundShellCard(bg.jobId);
+        refreshAfterTurnEnd();
+        return;
+      }
       const id = isPlainObject(payload) && typeof payload.id === "number" && Number.isFinite(payload.id)
         ? payload.id
         : null;
+      const jobId = isPlainObject(payload) && typeof payload.job_id === "string" && payload.job_id
+        ? payload.job_id
+        : null;
       if (
         state.streamingShell &&
-        (id === null || state.streamingShell.id === null || state.streamingShell.id === id)
+        (
+          (jobId !== null && state.streamingShell.jobId !== null && state.streamingShell.jobId === jobId) ||
+          id === null ||
+          state.streamingShell.id === null ||
+          state.streamingShell.id === id
+        )
       ) {
         clearStreamingShell();
       }
@@ -3843,6 +4441,10 @@
       bindListener("shell_delta", (event) => {
         if (sessionStreamSource !== es || streamGen !== surfaceSwitchGeneration) return;
         handleStreamShellDelta(parseSseJson(event));
+      });
+      bindListener("shell_backgrounded", (event) => {
+        if (sessionStreamSource !== es || streamGen !== surfaceSwitchGeneration) return;
+        handleStreamShellBackgrounded(parseSseJson(event));
       });
       bindListener("shell_end", (event) => {
         if (sessionStreamSource !== es || streamGen !== surfaceSwitchGeneration) return;
@@ -4254,7 +4856,7 @@
           mergePersistedShellHistoryIntoComposer();
         }
         if (isPlainObject(entry) && entry.kind === "shell_command" && entry.queued !== true && !isPrepend) {
-          if (!isReplay && state.streamingShell) {
+          if (!isReplay && state.streamingShell && state.streamingShell.command === entry.command) {
             clearStreamingShell();
           }
           removePendingShellCard();
@@ -6576,6 +7178,21 @@
             return;
           }
           const historyText = (quiet ? "!! " : "! ") + command;
+          if (isPlainObject(data) && data.backgrounded === true) {
+            removePendingShellCard();
+            if (typeof data.job_id === "string" && data.job_id) {
+              transitionStreamingShellToBackground(data.job_id, {
+                job_id: data.job_id,
+                command: typeof data.command === "string" ? data.command : command,
+                quiet: typeof data.quiet === "boolean" ? data.quiet : quiet,
+              });
+            }
+            pushComposerHistory(historyText);
+            recordShellHistoryCommand(historyText);
+            resetComposerHistoryNavigation(true);
+            setComposerError("");
+            return;
+          }
           if (res.status === 202 || (isPlainObject(data) && data.queued === true)) {
             removePendingShellCard();
             const queuedSeq = isPlainObject(data) && typeof data.seq === "number" && Number.isFinite(data.seq)

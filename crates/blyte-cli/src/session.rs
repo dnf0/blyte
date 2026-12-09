@@ -1071,10 +1071,30 @@ pub struct QueuedShellCommand {
     pub quiet: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct BackgroundedShellCommand {
+    pub backgrounded: bool,
+    pub job_id: String,
+    pub command: String,
+    pub quiet: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShellSubmission {
     Completed(ShellCommandResult),
     Queued(QueuedShellCommand),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShellSubmitOutcome {
+    Completed(ShellCommandResult),
+    Queued(QueuedShellCommand),
+    Backgrounded(BackgroundedShellCommand),
+}
+
+enum ShellReply {
+    Completed(ShellCommandResult),
+    Backgrounded(BackgroundedShellCommand),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1109,16 +1129,21 @@ pub struct StreamingDraft {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct StreamingShell {
     pub id: u64,
+    pub job_id: String,
     pub command: String,
     pub output: String,
     pub quiet: bool,
 }
+
+/// Alias for [`StreamingShell`] exposed in session and SSE snapshots.
+pub type StreamingShellSnapshot = StreamingShell;
 
 /// Snapshot of active streaming state captured atomically on SSE subscription.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamSnapshot {
     pub draft: Option<StreamingDraft>,
     pub shell: Option<StreamingShell>,
+    pub background_shells: Vec<StreamingShell>,
 }
 
 /// Live streaming events broadcast to connected SSE subscribers during an active turn or shell command.
@@ -1141,15 +1166,24 @@ pub enum StreamEvent {
     },
     ShellStart {
         id: u64,
+        job_id: String,
         command: String,
         quiet: bool,
     },
     ShellDelta {
         id: u64,
+        job_id: String,
         chunk: String,
+    },
+    ShellBackgrounded {
+        id: u64,
+        job_id: String,
+        command: String,
+        quiet: bool,
     },
     ShellEnd {
         id: u64,
+        job_id: String,
         exit_code: i32,
     },
 }
@@ -1177,6 +1211,7 @@ struct StreamHub {
     next_sub_id: u64,
     draft: StreamingDraft,
     shell: Option<StreamingShell>,
+    background_shells: Vec<StreamingShell>,
     closed: bool,
     subscribers: Vec<(u64, SyncSender<StreamEvent>)>,
 }
@@ -1195,6 +1230,7 @@ impl StreamHub {
                 active: false,
             },
             shell: None,
+            background_shells: Vec::new(),
             closed: false,
             subscribers: Vec::new(),
         }
@@ -2040,7 +2076,37 @@ struct PendingShellRequest {
     mcp: Option<Arc<crate::mcp::McpManager>>,
     wake_model: bool,
     cancel: Arc<std::sync::atomic::AtomicBool>,
-    reply: Option<std::sync::mpsc::Sender<Result<ShellCommandResult, ShellRunError>>>,
+    reply: Option<std::sync::mpsc::Sender<Result<ShellReply, ShellRunError>>>,
+}
+
+enum ShellCompletionState {
+    Running,
+    Detached,
+    Finished(Result<DirectShellOutput, String>),
+}
+
+struct ActiveShellHandle {
+    shell_id: u64,
+    job_id: String,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    detached: Arc<std::sync::atomic::AtomicBool>,
+    pid: Arc<std::sync::atomic::AtomicU32>,
+    wait_pair: Arc<(Mutex<ShellCompletionState>, Condvar)>,
+}
+
+struct BackgroundShellHandle {
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    pid: Arc<std::sync::atomic::AtomicU32>,
+}
+
+struct PendingShellRecord {
+    root: PathBuf,
+    command: String,
+    exit_code: i32,
+    output: String,
+    truncated: bool,
+    timed_out: bool,
+    mcp: Option<Arc<crate::mcp::McpManager>>,
 }
 
 struct PendingClearRequest {
@@ -2455,6 +2521,9 @@ struct SessionState {
     busy: bool,
     current_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     current_shell_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    current_shell: Option<ActiveShellHandle>,
+    background_shells: HashMap<String, BackgroundShellHandle>,
+    pending_shell_records: VecDeque<PendingShellRecord>,
     reloading: bool,
     closed: bool,
     approvals: HashMap<String, ApprovalRecord>,
@@ -2743,6 +2812,9 @@ impl Shared {
                 busy: false,
                 current_cancel: None,
                 current_shell_cancel: None,
+                current_shell: None,
+                background_shells: HashMap::new(),
+                pending_shell_records: VecDeque::new(),
                 reloading: false,
                 closed: false,
                 approvals: HashMap::new(),
@@ -2883,6 +2955,9 @@ impl Shared {
             busy: false,
             current_cancel: None,
             current_shell_cancel: None,
+            current_shell: None,
+            background_shells: HashMap::new(),
+            pending_shell_records: VecDeque::new(),
             reloading: false,
             closed: false,
             approvals: HashMap::new(),
@@ -3041,18 +3116,74 @@ impl Shared {
         Ok(())
     }
 
+    #[cfg(test)]
     fn stream_start_shell(&self, command: String, quiet: bool) -> Result<u64, String> {
+        let (id, job_id) = self.stream_reserve_shell_id()?;
+        self.stream_start_shell_with_id(id, job_id, command, quiet, false)?;
+        Ok(id)
+    }
+
+    fn stream_reserve_shell_id(&self) -> Result<(u64, String), String> {
         let mut hub = self.lock_stream_hub()?;
         hub.next_shell_id += 1;
         let id = hub.next_shell_id;
-        hub.shell = Some(StreamingShell {
+        Ok((id, format!("sh-{id}")))
+    }
+
+    fn stream_start_shell_with_id(
+        &self,
+        id: u64,
+        job_id: String,
+        command: String,
+        quiet: bool,
+        already_detached: bool,
+    ) -> Result<(), String> {
+        let mut hub = self.lock_stream_hub()?;
+        let entry = StreamingShell {
             id,
+            job_id: job_id.clone(),
             command: command.clone(),
             output: String::new(),
             quiet,
+        };
+        hub.broadcast(StreamEvent::ShellStart {
+            id,
+            job_id: job_id.clone(),
+            command: command.clone(),
+            quiet,
         });
-        hub.broadcast(StreamEvent::ShellStart { id, command, quiet });
-        Ok(id)
+        if already_detached {
+            hub.background_shells.push(entry);
+            hub.broadcast(StreamEvent::ShellBackgrounded {
+                id,
+                job_id,
+                command,
+                quiet,
+            });
+        } else {
+            hub.shell = Some(entry);
+        }
+        Ok(())
+    }
+
+    fn stream_background_shell(&self, id: u64) -> Result<(), String> {
+        let mut hub = self.lock_stream_hub()?;
+        if !hub.shell.as_ref().is_some_and(|s| s.id == id) {
+            return Ok(());
+        }
+        if let Some(shell) = hub.shell.take() {
+            let job_id = shell.job_id.clone();
+            let command = shell.command.clone();
+            let quiet = shell.quiet;
+            hub.background_shells.push(shell);
+            hub.broadcast(StreamEvent::ShellBackgrounded {
+                id,
+                job_id,
+                command,
+                quiet,
+            });
+        }
+        Ok(())
     }
 
     fn stream_shell_delta(&self, id: u64, chunk: String) -> Result<(), String> {
@@ -3060,24 +3191,48 @@ impl Shared {
             return Ok(());
         }
         let mut hub = self.lock_stream_hub()?;
-        let Some(ref mut shell) = hub.shell else {
-            return Ok(());
-        };
-        if shell.id != id {
-            return Ok(());
+        let job_id = if let Some(ref mut shell) = hub.shell {
+            if shell.id == id {
+                append_bounded_snapshot(&mut shell.output, &chunk, STREAMING_SHELL_MAX_BYTES);
+                Some(shell.job_id.clone())
+            } else {
+                None
+            }
+        } else {
+            None
         }
-        append_bounded_snapshot(&mut shell.output, &chunk, STREAMING_SHELL_MAX_BYTES);
-        hub.broadcast(StreamEvent::ShellDelta { id, chunk });
+        .or_else(|| {
+            hub.background_shells
+                .iter_mut()
+                .find(|s| s.id == id)
+                .map(|shell| {
+                    append_bounded_snapshot(&mut shell.output, &chunk, STREAMING_SHELL_MAX_BYTES);
+                    shell.job_id.clone()
+                })
+        });
+        if let Some(job_id) = job_id {
+            hub.broadcast(StreamEvent::ShellDelta { id, job_id, chunk });
+        }
         Ok(())
     }
 
     fn stream_end_shell(&self, id: u64, exit_code: i32) -> Result<(), String> {
         let mut hub = self.lock_stream_hub()?;
-        if !hub.shell.as_ref().is_some_and(|s| s.id == id) {
-            return Ok(());
+        let job_id = if hub.shell.as_ref().is_some_and(|s| s.id == id) {
+            hub.shell.take().map(|s| s.job_id)
+        } else {
+            hub.background_shells
+                .iter()
+                .position(|s| s.id == id)
+                .map(|idx| hub.background_shells.remove(idx).job_id)
+        };
+        if let Some(job_id) = job_id {
+            hub.broadcast(StreamEvent::ShellEnd {
+                id,
+                job_id,
+                exit_code,
+            });
         }
-        hub.shell = None;
-        hub.broadcast(StreamEvent::ShellEnd { id, exit_code });
         Ok(())
     }
 
@@ -3093,6 +3248,15 @@ impl Shared {
         if let Some(shell) = hub.shell.take() {
             hub.broadcast(StreamEvent::ShellEnd {
                 id: shell.id,
+                job_id: shell.job_id,
+                exit_code: 130,
+            });
+        }
+        let bg_shells = std::mem::take(&mut hub.background_shells);
+        for shell in bg_shells {
+            hub.broadcast(StreamEvent::ShellEnd {
+                id: shell.id,
+                job_id: shell.job_id,
                 exit_code: 130,
             });
         }
@@ -3108,10 +3272,27 @@ struct SessionGuard {
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        {
+        let to_kill: Vec<(Arc<std::sync::atomic::AtomicBool>, u32)> = {
             let mut state = self.shared.lock_state();
             state.closed = true;
             state.deny_all_pending();
+            let mut handles = Vec::new();
+            if let Some(active) = state.current_shell.take() {
+                handles.push((
+                    Arc::clone(&active.cancel),
+                    active.pid.load(std::sync::atomic::Ordering::SeqCst),
+                ));
+            }
+            for (_, bg) in state.background_shells.drain() {
+                handles.push((bg.cancel, bg.pid.load(std::sync::atomic::Ordering::SeqCst)));
+            }
+            handles
+        };
+        for (cancel, pid) in to_kill {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            if pid != 0 {
+                kill_process_group(pid);
+            }
         }
         let close_browser_result = self.shared.close_browser();
         let close_result = self.shared.close_streams();
@@ -3695,6 +3876,82 @@ impl Session {
         Ok(hub.shell.clone())
     }
 
+    /// Returns snapshots of all currently running backgrounded host shell commands.
+    pub fn background_shells(&self) -> Result<Vec<StreamingShell>, String> {
+        let hub = self.guard.shared.lock_stream_hub()?;
+        Ok(hub.background_shells.clone())
+    }
+
+    /// Moves the currently running foreground `!` / `!!` shell command into the background,
+    /// immediately unblocking the turn worker while keeping live output streaming.
+    pub fn background_active_shell(&self) -> Result<String, String> {
+        let (shell_id, job_id) = {
+            let mut state = self.guard.shared.lock_state();
+            if state.closed {
+                return Err("session is closed".to_string());
+            }
+            let Some(handle) = state.current_shell.take() else {
+                return Err("no foreground shell command is currently running".to_string());
+            };
+            {
+                let mut comp = handle
+                    .wait_pair
+                    .0
+                    .lock()
+                    .map_err(|_| "shell completion mutex is poisoned".to_string())?;
+                if !matches!(*comp, ShellCompletionState::Running) {
+                    return Err("no foreground shell command is currently running".to_string());
+                }
+                handle
+                    .detached
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                *comp = ShellCompletionState::Detached;
+                handle.wait_pair.1.notify_all();
+            }
+            state.current_shell_cancel = None;
+            state.background_shells.insert(
+                handle.job_id.clone(),
+                BackgroundShellHandle {
+                    cancel: Arc::clone(&handle.cancel),
+                    pid: Arc::clone(&handle.pid),
+                },
+            );
+            if !state.pending_shells.is_empty() || state.has_runnable_message() {
+                state.surface_state = SurfaceState::Working;
+                state.current_doing = None;
+            } else {
+                state.surface_state = SurfaceState::Idle;
+                state.set_unread_reply(false);
+                state.current_doing = None;
+                state.busy = false;
+            }
+            (handle.shell_id, handle.job_id)
+        };
+        self.guard.shared.stream_background_shell(shell_id)?;
+        sync_activity_hook(&self.guard.shared);
+        Ok(job_id)
+    }
+
+    /// Terminates a backgrounded host shell command's process group cleanly.
+    pub fn kill_background_shell(&self, job_id: &str) -> Result<(), String> {
+        let (cancel, pid) = {
+            let mut state = self.guard.shared.lock_state();
+            if state.closed {
+                return Err("session is closed".to_string());
+            }
+            let Some(bg) = state.background_shells.remove(job_id) else {
+                return Err(format!("background shell '{job_id}' not found"));
+            };
+            let pid = bg.pid.load(std::sync::atomic::Ordering::SeqCst);
+            (bg.cancel, pid)
+        };
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        if pid != 0 {
+            kill_process_group(pid);
+        }
+        Ok(())
+    }
+
     /// Subscribes to live streaming events and atomically returns any currently active draft
     /// snapshot so mid-turn reconnects catch up immediately without missing subsequent deltas.
     pub fn subscribe_stream(&self) -> Result<(Option<StreamingDraft>, StreamSubscription), String> {
@@ -3711,6 +3968,7 @@ impl Session {
         let snapshot = StreamSnapshot {
             draft: hub.draft.active.then(|| hub.draft.clone()),
             shell: hub.shell.clone(),
+            background_shells: hub.background_shells.clone(),
         };
         hub.next_sub_id += 1;
         let id = hub.next_sub_id;
@@ -3862,8 +4120,15 @@ impl Session {
             });
             self.guard.shared.work_cv.notify_one();
         }
-        rx.recv()
-            .map_err(|_| ShellRunError::Failed("session worker stopped".to_string()))?
+        match rx
+            .recv()
+            .map_err(|_| ShellRunError::Failed("session worker stopped".to_string()))??
+        {
+            ShellReply::Completed(res) => Ok(res),
+            ShellReply::Backgrounded(_) => Err(ShellRunError::Conflict(
+                "shell command was moved to the background".to_string(),
+            )),
+        }
     }
 
     pub fn submit_shell(
@@ -3886,6 +4151,46 @@ impl Session {
         wake_model: bool,
         interrupt: bool,
     ) -> Result<ShellSubmission, ShellRunError> {
+        match self.submit_shell_with_background_and_timeout(
+            root, command, timeout, mcp, wake_model, interrupt,
+        )? {
+            ShellSubmitOutcome::Completed(res) => Ok(ShellSubmission::Completed(res)),
+            ShellSubmitOutcome::Queued(queued) => Ok(ShellSubmission::Queued(queued)),
+            ShellSubmitOutcome::Backgrounded(_) => Err(ShellRunError::Conflict(
+                "shell command was moved to the background".to_string(),
+            )),
+        }
+    }
+
+    /// Submits a `!` / `!!` host shell command, returning completion, queued status, or
+    /// backgrounded metadata if detached while running.
+    pub fn submit_shell_with_background(
+        &self,
+        root: PathBuf,
+        command: &str,
+        mcp: Option<Arc<crate::mcp::McpManager>>,
+        wake_model: bool,
+        interrupt: bool,
+    ) -> Result<ShellSubmitOutcome, ShellRunError> {
+        self.submit_shell_with_background_and_timeout(
+            root,
+            command,
+            SHELL_TIMEOUT,
+            mcp,
+            wake_model,
+            interrupt,
+        )
+    }
+
+    fn submit_shell_with_background_and_timeout(
+        &self,
+        root: PathBuf,
+        command: &str,
+        timeout: Duration,
+        mcp: Option<Arc<crate::mcp::McpManager>>,
+        wake_model: bool,
+        interrupt: bool,
+    ) -> Result<ShellSubmitOutcome, ShellRunError> {
         let trimmed = command.trim();
         if trimmed.is_empty() {
             return Err(ShellRunError::EmptyCommand);
@@ -3959,11 +4264,14 @@ impl Session {
         }
         self.guard.shared.work_cv.notify_one();
         match rx_opt {
-            Some(rx) => rx
+            Some(rx) => match rx
                 .recv()
-                .map_err(|_| ShellRunError::Failed("session worker stopped".to_string()))?
-                .map(ShellSubmission::Completed),
-            None => Ok(ShellSubmission::Queued(QueuedShellCommand {
+                .map_err(|_| ShellRunError::Failed("session worker stopped".to_string()))??
+            {
+                ShellReply::Completed(res) => Ok(ShellSubmitOutcome::Completed(res)),
+                ShellReply::Backgrounded(bg) => Ok(ShellSubmitOutcome::Backgrounded(bg)),
+            },
+            None => Ok(ShellSubmitOutcome::Queued(QueuedShellCommand {
                 seq: queued_seq.unwrap_or(0),
                 queued: true,
                 command: trimmed.to_string(),
@@ -4755,9 +5063,131 @@ enum WorkerJob {
         req: PendingShellRequest,
         effective_model: String,
     },
+    RecordShell {
+        rec: PendingShellRecord,
+        effective_model: String,
+    },
     Clear {
         req: PendingClearRequest,
     },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_background_shell(
+    shared: &Arc<Shared>,
+    shell_id: Option<u64>,
+    job_id: Option<&str>,
+    root: &Path,
+    command: &str,
+    mcp: Option<Arc<crate::mcp::McpManager>>,
+    wake_model: bool,
+    exec: Result<DirectShellOutput, String>,
+) {
+    let closed = {
+        let mut state = shared.lock_state();
+        if let Some(jid) = job_id {
+            state.background_shells.remove(jid);
+        }
+        state.closed
+    };
+    if closed {
+        if let Some(id) = shell_id {
+            let _ = shared.stream_end_shell(id, 130);
+        }
+        return;
+    }
+    match exec {
+        Ok(out) => {
+            let (redacted_command, redacted_output) =
+                match redact_shell_strings(root, command, &out.output, mcp.as_deref()) {
+                    Ok(redacted) => redacted,
+                    Err(err) => {
+                        {
+                            let mut state = shared.lock_state();
+                            state.push_entry(EntryBody::Error {
+                                message: format!("blyte: could not redact shell output: {err}"),
+                            });
+                        }
+                        if let Some(id) = shell_id {
+                            let _ = shared.stream_end_shell(id, out.exit_code);
+                        }
+                        shared.log_cv.notify_all();
+                        return;
+                    }
+                };
+            let will_wake = wake_model && !out.cancelled;
+            let followup = if will_wake {
+                Some(shell_followup_prompt(
+                    &redacted_command,
+                    out.exit_code,
+                    &redacted_output,
+                    out.truncated,
+                    out.timed_out,
+                ))
+            } else {
+                None
+            };
+            {
+                let mut state = shared.lock_state();
+                if state.closed {
+                    return;
+                }
+                state.push_entry(EntryBody::ShellCommand {
+                    command: redacted_command,
+                    exit_code: out.exit_code,
+                    output: redacted_output,
+                    duration_ms: out.duration_ms,
+                    truncated: out.truncated,
+                    timed_out: out.timed_out,
+                });
+                if let Some(prompt) = followup {
+                    let request_id = state.next_request_id();
+                    state.queue.push_back(QueuedMessage {
+                        seq: None,
+                        request_id,
+                        prompt,
+                        reports: Vec::new(),
+                        attachments: Vec::new(),
+                        pastes: Vec::new(),
+                        peer: None,
+                    });
+                } else {
+                    state.pending_shell_records.push_back(PendingShellRecord {
+                        root: root.to_path_buf(),
+                        command: command.to_string(),
+                        exit_code: out.exit_code,
+                        output: out.output,
+                        truncated: out.truncated,
+                        timed_out: out.timed_out,
+                        mcp,
+                    });
+                }
+            }
+            if let Some(id) = shell_id {
+                if let Err(message) = shared.stream_end_shell(id, out.exit_code) {
+                    let mut state = shared.lock_state();
+                    state.push_entry(EntryBody::Error { message });
+                }
+            }
+            sync_activity_hook(shared);
+            shared.log_cv.notify_all();
+            shared.work_cv.notify_one();
+        }
+        Err(err) => {
+            {
+                let mut state = shared.lock_state();
+                if !state.closed {
+                    state.push_entry(EntryBody::Error {
+                        message: format!("blyte: shell command `{command}` failed: {err}"),
+                    });
+                }
+            }
+            if let Some(id) = shell_id {
+                let _ = shared.stream_end_shell(id, 1);
+            }
+            shared.log_cv.notify_all();
+        }
+    }
 }
 
 fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
@@ -4767,6 +5197,13 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
             loop {
                 if state.closed {
                     return;
+                }
+                if let Some(rec) = state.pending_shell_records.pop_front() {
+                    let effective_model = state.effective_model();
+                    break WorkerJob::RecordShell {
+                        rec,
+                        effective_model,
+                    };
                 }
                 if let Some(req) = state.pending_clear.take() {
                     break WorkerJob::Clear { req };
@@ -4814,6 +5251,42 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
         };
 
         let (msg, effective_model, started, cancel) = match job {
+            WorkerJob::RecordShell {
+                rec,
+                effective_model,
+            } => {
+                let record = ShellCommandRecord {
+                    root: &rec.root,
+                    command: &rec.command,
+                    exit_code: rec.exit_code,
+                    output: &rec.output,
+                    truncated: rec.truncated,
+                    timed_out: rec.timed_out,
+                    model: &effective_model,
+                    mcp: rec.mcp.as_deref(),
+                };
+                let record_res =
+                    catch_unwind(AssertUnwindSafe(|| runner.record_shell_command(&record)));
+                let stats = runner.context_stats();
+                {
+                    let mut state = shared.lock_state();
+                    state.context_stats = stats;
+                    let err_msg = match record_res {
+                        Ok(Ok(())) => None,
+                        Ok(Err(err)) => Some(err),
+                        Err(payload) => Some(panic_message(payload)),
+                    };
+                    if let Some(err) = err_msg {
+                        state.push_entry(EntryBody::Error {
+                            message: format!(
+                                "blyte: could not add shell output to conversation context: {err}"
+                            ),
+                        });
+                        shared.log_cv.notify_all();
+                    }
+                }
+                continue;
+            }
             WorkerJob::Clear { req } => {
                 let clear_outcome = catch_unwind(AssertUnwindSafe(|| runner.clear_context()));
                 let stats = runner.context_stats();
@@ -4845,26 +5318,146 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
             } => {
                 sync_activity_hook(&shared);
                 let live_redactor = blyte_agent::redact::Redactor::for_root(&req.root).ok();
-                let shell_id = if let Some(ref redactor) = live_redactor {
+                let reserved = if live_redactor.is_some() {
+                    shared.stream_reserve_shell_id().ok()
+                } else {
+                    None
+                };
+                let shell_id = reserved.as_ref().map(|(id, _)| *id);
+                let job_id = reserved.as_ref().map(|(_, jid)| jid.clone());
+                let safe_cmd_for_stream = live_redactor.as_ref().map(|redactor| {
                     let mut safe_cmd = redactor.apply(&req.command);
                     if let Some(ref mcp) = req.mcp {
                         safe_cmd = mcp.redact_text(&safe_cmd, &req.root);
                     }
-                    shared.stream_start_shell(safe_cmd, !req.wake_model).ok()
-                } else {
-                    None
-                };
-                let mut live_stream = live_redactor.as_ref().zip(shell_id).map(|(redactor, id)| {
-                    ShellLiveStream::new(&shared, id, &req.root, redactor, req.mcp.as_deref())
+                    safe_cmd
                 });
-                let exec = execute_direct_shell_command(
-                    &req.root,
-                    &req.command,
-                    req.timeout,
-                    SHELL_MAX_OUTPUT_BYTES,
-                    &req.cancel,
-                    live_stream.as_mut(),
-                );
+                let detached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let pid_slot = Arc::new(std::sync::atomic::AtomicU32::new(0));
+                let wait_pair =
+                    Arc::new((Mutex::new(ShellCompletionState::Running), Condvar::new()));
+                if let (Some(id), Some(ref jid)) = (shell_id, &job_id) {
+                    let mut state = shared.lock_state();
+                    state.current_shell = Some(ActiveShellHandle {
+                        shell_id: id,
+                        job_id: jid.clone(),
+                        cancel: Arc::clone(&req.cancel),
+                        detached: Arc::clone(&detached),
+                        pid: Arc::clone(&pid_slot),
+                        wait_pair: Arc::clone(&wait_pair),
+                    });
+                }
+                if let (Some(id), Some(ref jid), Some(ref safe_cmd)) =
+                    (shell_id, &job_id, &safe_cmd_for_stream)
+                {
+                    let already_detached = detached.load(std::sync::atomic::Ordering::SeqCst);
+                    let _ = shared.stream_start_shell_with_id(
+                        id,
+                        jid.clone(),
+                        safe_cmd.clone(),
+                        !req.wake_model,
+                        already_detached,
+                    );
+                }
+
+                let mon_shared = Arc::clone(&shared);
+                let mon_root = req.root.clone();
+                let mon_command = req.command.clone();
+                let mon_timeout = req.timeout;
+                let mon_mcp = req.mcp.clone();
+                let mon_wake = req.wake_model;
+                let mon_cancel = Arc::clone(&req.cancel);
+                let mon_pid = Arc::clone(&pid_slot);
+                let mon_job_id = job_id.clone();
+                let mon_wait_pair = Arc::clone(&wait_pair);
+
+                let spawn_res = std::thread::Builder::new()
+                    .name("blyte-shell-monitor".to_string())
+                    .spawn(move || {
+                        let mut live_stream =
+                            live_redactor.as_ref().zip(shell_id).map(|(redactor, id)| {
+                                ShellLiveStream::new(
+                                    &mon_shared,
+                                    id,
+                                    &mon_root,
+                                    redactor,
+                                    mon_mcp.as_deref(),
+                                )
+                            });
+                        let exec = execute_direct_shell_command(
+                            &mon_root,
+                            &mon_command,
+                            mon_timeout,
+                            SHELL_MAX_OUTPUT_BYTES,
+                            &mon_cancel,
+                            Some(&mon_pid),
+                            live_stream.as_mut(),
+                        );
+                        let detached_exec = {
+                            let mut guard =
+                                mon_wait_pair.0.lock().unwrap_or_else(|e| e.into_inner());
+                            if matches!(*guard, ShellCompletionState::Detached) {
+                                Some(exec)
+                            } else {
+                                *guard = ShellCompletionState::Finished(exec);
+                                mon_wait_pair.1.notify_all();
+                                None
+                            }
+                        };
+                        if let Some(exec) = detached_exec {
+                            finish_background_shell(
+                                &mon_shared,
+                                shell_id,
+                                mon_job_id.as_deref(),
+                                &mon_root,
+                                &mon_command,
+                                mon_mcp,
+                                mon_wake,
+                                exec,
+                            );
+                        }
+                    });
+
+                let exec = match spawn_res {
+                    Err(e) => Err(format!("failed to spawn shell monitor thread: {e}")),
+                    Ok(_) => {
+                        let outcome = {
+                            let mut guard = wait_pair.0.lock().unwrap_or_else(|e| e.into_inner());
+                            while matches!(*guard, ShellCompletionState::Running) {
+                                guard = wait_pair.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                            if matches!(*guard, ShellCompletionState::Detached) {
+                                ShellCompletionState::Detached
+                            } else {
+                                std::mem::replace(&mut *guard, ShellCompletionState::Running)
+                            }
+                        };
+                        match outcome {
+                            ShellCompletionState::Detached => {
+                                if let Some(reply) = req.reply {
+                                    let _ = reply.send(Ok(ShellReply::Backgrounded(
+                                        BackgroundedShellCommand {
+                                            backgrounded: true,
+                                            job_id: job_id.unwrap_or_default(),
+                                            command: safe_cmd_for_stream
+                                                .unwrap_or_else(|| req.command.clone()),
+                                            quiet: !req.wake_model,
+                                        },
+                                    )));
+                                }
+                                continue;
+                            }
+                            ShellCompletionState::Finished(res) => res,
+                            ShellCompletionState::Running => {
+                                Err("shell monitor exited without result".to_string())
+                            }
+                        }
+                    }
+                };
+                {
+                    let mut state = shared.lock_state();
+                    state.current_shell = None;
+                }
                 let response = match exec {
                     Ok(out) => {
                         let (redacted_command, redacted_output) = match redact_shell_strings(
@@ -5004,7 +5597,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                         }
                         sync_activity_hook(&shared);
                         shared.log_cv.notify_all();
-                        Ok(ShellCommandResult {
+                        Ok(ShellReply::Completed(ShellCommandResult {
                             seq,
                             command: redacted_command,
                             exit_code: out.exit_code,
@@ -5012,7 +5605,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                             duration_ms: out.duration_ms,
                             truncated: out.truncated,
                             timed_out: out.timed_out,
-                        })
+                        }))
                     }
                     Err(err) => {
                         {
@@ -5647,6 +6240,7 @@ fn execute_direct_shell_command(
     timeout: Duration,
     max_output_bytes: usize,
     cancel: &std::sync::atomic::AtomicBool,
+    pid_slot: Option<&std::sync::atomic::AtomicU32>,
     mut live_stream: Option<&mut ShellLiveStream<'_>>,
 ) -> Result<DirectShellOutput, String> {
     if cancel.load(std::sync::atomic::Ordering::SeqCst) {
@@ -5684,6 +6278,22 @@ fn execute_direct_shell_command(
         .spawn()
         .map_err(|e| format!("failed to spawn shell command: {e}"))?;
     let pid = child.id();
+    if let Some(slot) = pid_slot {
+        slot.store(pid, std::sync::atomic::Ordering::SeqCst);
+    }
+    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        kill_process_group(pid);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(DirectShellOutput {
+            exit_code: 130,
+            output: "[cancelled]".to_string(),
+            duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            truncated: false,
+            timed_out: false,
+            cancelled: true,
+        });
+    }
 
     let sink = Arc::new(Mutex::new(BoundedBuffer::new(max_output_bytes)));
     let live_queue = live_stream
@@ -5721,7 +6331,13 @@ fn execute_direct_shell_command(
             break 130;
         }
         match child.try_wait() {
-            Ok(Some(status)) => break status_exit_code(&status),
+            Ok(Some(status)) => {
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    cancelled = true;
+                    break 130;
+                }
+                break status_exit_code(&status);
+            }
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {

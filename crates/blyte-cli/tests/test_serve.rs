@@ -377,6 +377,7 @@ fn session_info_shape() {
         "state",
         "streaming_draft",
         "streaming_shell",
+        "background_shells",
         "version",
         "boot_id",
         "stale",
@@ -394,6 +395,10 @@ fn session_info_shape() {
     assert_eq!(
         obj.get("streaming_shell").unwrap(),
         &serde_json::Value::Null
+    );
+    assert_eq!(
+        obj.get("background_shells").unwrap(),
+        &serde_json::json!([])
     );
     let ctx = obj.get("context").unwrap().as_object().unwrap();
     let ctx_keys: BTreeSet<&str> = ctx.keys().map(String::as_str).collect();
@@ -5947,6 +5952,226 @@ fn session_stream_sse_streams_redacted_shell_chunks_snapshot_and_cancel() {
         ),
     ));
     assert!(session_after_cancel["streaming_shell"].is_null());
+
+    running.stop.store(true, Ordering::Relaxed);
+    assert_eq!(running.handle.join().unwrap(), 0);
+}
+
+#[test]
+fn session_shell_background_and_kill_http_sse_flow() {
+    let _reg_dir = test_registry_dir();
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("sse-shell-bg-repo");
+    init_git_repo(&repo);
+
+    let running = start_stoppable_surface_with_args(
+        &repo,
+        SurfaceArgs {
+            no_open: true,
+            ..SurfaceArgs::default()
+        },
+        None,
+    );
+
+    let unauth_bg = send_http(
+        running.port,
+        &format!(
+            "POST /api/session/shell/background HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            running.port, running.port
+        ),
+    );
+    assert!(unauth_bg.starts_with("HTTP/1.1 403"));
+
+    let idle_bg = send_http(
+        running.port,
+        &format!(
+            "POST /api/session/shell/background HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\n{}: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            running.port, running.port, TOKEN_HEADER, running.token
+        ),
+    );
+    assert!(
+        idle_bg.starts_with("HTTP/1.1 409"),
+        "expected 409 when no foreground shell is running: {idle_bg}"
+    );
+
+    let missing_kill = send_http(
+        running.port,
+        &format!(
+            "POST /api/session/shell/sh-404/kill HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\n{}: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            running.port, running.port, TOKEN_HEADER, running.token
+        ),
+    );
+    assert!(
+        missing_kill.starts_with("HTTP/1.1 404"),
+        "expected 404 when killing unknown background job: {missing_kill}"
+    );
+
+    let (mut sse, sse_head) = open_sse_stream(
+        running.port,
+        &format!(
+            "GET /api/session/stream?token={} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n\r\n",
+            running.token, running.port
+        ),
+    );
+    assert!(sse_head.starts_with("HTTP/1.1 200"));
+
+    let script_path = repo.join("bg_live.py");
+    let py = [
+        "import sys, time",
+        "sys.stdout.write('bg-line-1\\n')",
+        "sys.stdout.flush()",
+        "time.sleep(0.25)",
+        "sys.stdout.write('bg-line-2\\n')",
+        "sys.stdout.flush()",
+        "time.sleep(30)",
+    ]
+    .join("\n");
+    std::fs::write(&script_path, py).unwrap();
+
+    let shell_body = serde_json::json!({
+        "command": "python3 -u bg_live.py",
+        "quiet": true,
+    })
+    .to_string();
+    let port = running.port;
+    let token = running.token.clone();
+    let shell_handle = std::thread::spawn(move || {
+        send_http(
+            port,
+            &format!(
+                "POST /api/shell HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n{TOKEN_HEADER}: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{shell_body}",
+                shell_body.len()
+            ),
+        )
+    });
+
+    let (start_ev, start_data) = read_sse_event(&mut sse);
+    assert_eq!(start_ev, "shell_start");
+    let shell_id = start_data["id"].as_u64().unwrap();
+    let job_id = start_data["job_id"]
+        .as_str()
+        .expect("shell_start must include job_id")
+        .to_string();
+
+    let bg_resp = send_http(
+        running.port,
+        &format!(
+            "POST /api/session/shell/background HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\n{}: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            running.port, running.port, TOKEN_HEADER, running.token
+        ),
+    );
+    assert!(
+        bg_resp.starts_with("HTTP/1.1 200"),
+        "POST /api/session/shell/background failed: {bg_resp}"
+    );
+    let bg_json = http_json_body(&bg_resp);
+    assert_eq!(bg_json["ok"], true);
+    assert_eq!(bg_json["job_id"], job_id);
+
+    let post_shell_raw = shell_handle.join().unwrap();
+    assert!(
+        post_shell_raw.starts_with("HTTP/1.1 202"),
+        "POST /api/shell must unblock with 202 when backgrounded: {post_shell_raw}"
+    );
+    let post_shell_json = http_json_body(&post_shell_raw);
+    assert_eq!(post_shell_json["backgrounded"], true);
+    assert_eq!(post_shell_json["job_id"], job_id);
+
+    let mut saw_bg_ev = false;
+    let mut saw_line_2 = false;
+    for _ in 0..12 {
+        let (ev_name, ev_data) = read_sse_event(&mut sse);
+        if ev_name == "shell_backgrounded" {
+            assert_eq!(ev_data["id"], shell_id);
+            assert_eq!(ev_data["job_id"], job_id);
+            saw_bg_ev = true;
+        } else if ev_name == "shell_delta" {
+            assert_eq!(ev_data["job_id"], job_id);
+            if ev_data["chunk"]
+                .as_str()
+                .unwrap_or("")
+                .contains("bg-line-2")
+            {
+                saw_line_2 = true;
+            }
+        }
+        if saw_bg_ev && saw_line_2 {
+            break;
+        }
+    }
+    assert!(saw_bg_ev, "expected shell_backgrounded SSE event");
+    assert!(
+        saw_line_2,
+        "expected live shell_delta while shell is running in background"
+    );
+
+    let session_mid = http_json_body(&send_http(
+        running.port,
+        &format!(
+            "GET /api/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}: {}\r\nConnection: close\r\n\r\n",
+            running.port, TOKEN_HEADER, running.token
+        ),
+    ));
+    assert_eq!(session_mid["busy"], false);
+    assert!(session_mid["streaming_shell"].is_null());
+    let bg_list = session_mid["background_shells"].as_array().unwrap();
+    assert_eq!(bg_list.len(), 1);
+    assert_eq!(bg_list[0]["job_id"], job_id);
+    assert!(bg_list[0]["output"].as_str().unwrap().contains("bg-line-2"));
+
+    let fg_body = serde_json::json!({
+        "command": "echo foreground-unblocked",
+        "quiet": true,
+    })
+    .to_string();
+    let fg_resp = send_http(
+        running.port,
+        &format!(
+            "POST /api/shell HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\n{}: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            running.port, running.port, TOKEN_HEADER, running.token, fg_body.len(), fg_body
+        ),
+    );
+    assert!(
+        fg_resp.starts_with("HTTP/1.1 200"),
+        "new foreground shell must complete while background shell sleeps: {fg_resp}"
+    );
+    assert!(http_json_body(&fg_resp)["output"]
+        .as_str()
+        .unwrap()
+        .contains("foreground-unblocked"));
+
+    let kill_resp = send_http(
+        running.port,
+        &format!(
+            "POST /api/session/shell/{}/kill HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\n{}: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            job_id, running.port, running.port, TOKEN_HEADER, running.token
+        ),
+    );
+    assert!(
+        kill_resp.starts_with("HTTP/1.1 200"),
+        "POST /api/session/shell/<job_id>/kill failed: {kill_resp}"
+    );
+    assert_eq!(http_json_body(&kill_resp)["ok"], true);
+
+    let mut saw_bg_end = false;
+    for _ in 0..16 {
+        let (ev_name, ev_data) = read_sse_event(&mut sse);
+        if ev_name == "shell_end" && ev_data["job_id"] == job_id {
+            assert_eq!(ev_data["exit_code"], 130);
+            saw_bg_end = true;
+            break;
+        }
+    }
+    assert!(saw_bg_end, "expected shell_end for killed background job");
+
+    let session_done = http_json_body(&send_http(
+        running.port,
+        &format!(
+            "GET /api/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}: {}\r\nConnection: close\r\n\r\n",
+            running.port, TOKEN_HEADER, running.token
+        ),
+    ));
+    assert_eq!(session_done["background_shells"], serde_json::json!([]));
 
     running.stop.store(true, Ordering::Relaxed);
     assert_eq!(running.handle.join().unwrap(), 0);
