@@ -23707,3 +23707,533 @@ global.fetch = async (url, opts) => {
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn multi_surface_shortcuts_composer_focus_and_shortcuts_cheat_sheet_modal() {
+    let html = load_surface_html();
+    for needle in [
+        "id=\"shortcuts-backdrop\"",
+        "id=\"shortcuts-modal\"",
+        "role=\"dialog\"",
+        "aria-modal=\"true\"",
+        "aria-label=\"Keyboard shortcuts\"",
+        "id=\"shortcuts-close\"",
+        "id=\"shortcuts-btn\"",
+    ] {
+        assert!(html.contains(needle), "surface HTML must contain {needle}");
+    }
+
+    let harness = r##"
+const assert = require("node:assert");
+
+function makeEl(id, tag) {
+  const attrs = new Map();
+  const classes = new Set();
+  const listeners = new Map();
+  const el = {
+    id: id || "",
+    tagName: String(tag || "div").toUpperCase(),
+    type: "",
+    className: "",
+    _innerHTML: "",
+    get innerHTML() { return el._innerHTML; },
+    set innerHTML(v) {
+      el._innerHTML = String(v);
+      el.children.length = 0;
+    },
+    _textContent: "",
+    get textContent() { return el._textContent; },
+    set textContent(v) {
+      el._textContent = String(v);
+      el.children.length = 0;
+    },
+    hidden: false,
+    disabled: false,
+    value: "",
+    title: "",
+    focused: false,
+    focusCount: 0,
+    dataset: {},
+    style: {},
+    children: [],
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      toggle(c, f) {
+        const on = f === undefined ? !classes.has(c) : Boolean(f);
+        if (on) classes.add(c); else classes.delete(c);
+        return on;
+      },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute(k, v) {
+      attrs.set(k, String(v));
+      if (k === "id") el.id = String(v);
+    },
+    getAttribute(k) {
+      if (k === "id" && el.id) return el.id;
+      return attrs.has(k) ? attrs.get(k) : null;
+    },
+    removeAttribute(k) { attrs.delete(k); },
+    addEventListener(t, fn) {
+      if (!listeners.has(t)) listeners.set(t, []);
+      listeners.get(t).push(fn);
+    },
+    dispatch(t, evt) {
+      const e = Object.assign(
+        {
+          target: el,
+          defaultPrevented: false,
+          preventDefault() { this.defaultPrevented = true; },
+          stopPropagation() {},
+        },
+        evt || {}
+      );
+      for (const fn of listeners.get(t) || []) fn(e);
+      return e;
+    },
+    appendChild(child) {
+      el.children.push(child);
+      return child;
+    },
+    contains(other) {
+      if (other === el) return true;
+      return el.children.some(c => c === other || (typeof c.contains === "function" && c.contains(other)));
+    },
+    focus() {
+      el.focused = true;
+      el.focusCount += 1;
+      global.document.activeElement = el;
+    },
+    scrollIntoView() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+  };
+  return el;
+}
+
+const els = Object.create(null);
+function getEl(id, tag) {
+  if (!els[id]) {
+    const inferredTag = tag || (id === "conversation-input" ? "TEXTAREA" : "DIV");
+    const node = makeEl(id, inferredTag);
+    if (
+      id === "shortcuts-backdrop" ||
+      id === "shortcuts-modal" ||
+      id === "palette-backdrop" ||
+      id === "command-palette" ||
+      id === "surface-switcher-list" ||
+      id === "more-menu-popover" ||
+      id === "status-toast"
+    ) {
+      node.hidden = true;
+    }
+    els[id] = node;
+  }
+  return els[id];
+}
+
+function findChildById(node, targetId) {
+  if (!node) return null;
+  if (node.id === targetId) return node;
+  for (const child of node.children || []) {
+    const found = findChildById(child, targetId);
+    if (found) return found;
+  }
+  return null;
+}
+
+const docListeners = new Map();
+const localMap = new Map();
+let currentPlatform = "MacIntel";
+
+Object.defineProperty(global, "navigator", {
+  configurable: true,
+  value: {
+    get platform() { return currentPlatform; },
+    get userAgent() { return currentPlatform; },
+  },
+});
+
+const navHrefs = [];
+global.window = {
+  location: {
+    origin: "http://127.0.0.1:4100",
+    _href: "http://127.0.0.1:4100/",
+    get href() { return this._href; },
+    set href(v) {
+      this._href = String(v);
+      navHrefs.push(String(v));
+    },
+    pathname: "/",
+    search: "",
+    hash: "",
+    reload() {},
+  },
+  history: { replaceState() {} },
+  localStorage: {
+    getItem(k) { return localMap.has(k) ? localMap.get(k) : null; },
+    setItem(k, v) { localMap.set(k, String(v)); },
+    removeItem(k) { localMap.delete(k); },
+  },
+  addEventListener() {},
+  setTimeout,
+  clearTimeout,
+};
+global.localStorage = global.window.localStorage;
+
+const bodyEl = makeEl("body", "BODY");
+global.document = {
+  title: "",
+  visibilityState: "visible",
+  activeElement: bodyEl,
+  body: bodyEl,
+  getElementById(id) {
+    if (id === "surface-start-folder") {
+      return findChildById(getEl("surface-switcher-list"), "surface-start-folder");
+    }
+    return getEl(id);
+  },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  createElement(tag) { return makeEl("", tag); },
+  addEventListener(t, fn) {
+    if (!docListeners.has(t)) docListeners.set(t, []);
+    docListeners.get(t).push(fn);
+  },
+  dispatch(t, evt) {
+    const e = Object.assign(
+      {
+        target: bodyEl,
+        defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() {},
+      },
+      evt || {}
+    );
+    for (const fn of docListeners.get(t) || []) fn(e);
+    return e;
+  },
+};
+
+const sampleSurfaces = [
+  { id: "s1", name: "alpha", root: "/repo/alpha", branch: "main", state: "idle", doing: "", current: true, url: "http://127.0.0.1:4100/#token=a", error: null },
+  { id: "s2", name: "beta", root: "/repo/beta", branch: "main", state: "idle", doing: "", current: false, url: "http://127.0.0.1:4101/#token=b", error: null },
+  { id: "s3", name: "gamma", root: "/repo/gamma", branch: "main", state: "approval", doing: "waiting", current: false, url: "http://127.0.0.1:4102/#token=g", error: null },
+];
+
+const cancelCalls = [];
+let surfacesResponse = { surfaces: sampleSurfaces, stopped: [], folders: ["/repo/alpha", "/repo/delta"] };
+global.fetch = async (url, opts) => {
+  if (String(url) === "/api/session/cancel") {
+    cancelCalls.push({ url, opts });
+    return { ok: true, status: 200, async json() { return { cancelled: true }; } };
+  }
+  if (String(url) === "/api/surfaces") {
+    return { ok: true, status: 200, async json() { return surfacesResponse; } };
+  }
+  return { ok: true, status: 200, async json() { return {}; } };
+};
+
+(async () => {
+  surfaceToken = "tok-shortcuts";
+  bindEvents();
+
+  setWorkspaceRailOpen(true);
+  state.surfacesList = sampleSurfaces.map(s => Object.assign({}, s));
+  cachedRunningSurfaces = state.surfacesList.slice();
+
+  const composer = getEl("conversation-input", "TEXTAREA");
+  composer.focus();
+  const downFromFirst = global.document.dispatch("keydown", {
+    key: "ArrowDown",
+    code: "ArrowDown",
+    altKey: true,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    target: composer,
+  });
+  assert.strictEqual(downFromFirst.defaultPrevented, true, "Alt+ArrowDown must cycle even when composer is focused");
+  assert.strictEqual(
+    navHrefs[navHrefs.length - 1],
+    "http://127.0.0.1:4101/#token=b&rail=1",
+    "Alt+ArrowDown from first surface must navigate to second surface while preserving rail state"
+  );
+
+  const upWrapFromFirst = global.document.dispatch("keydown", {
+    key: "ArrowUp",
+    code: "ArrowUp",
+    altKey: true,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    target: composer,
+  });
+  assert.strictEqual(upWrapFromFirst.defaultPrevented, true);
+  assert.strictEqual(
+    navHrefs[navHrefs.length - 1],
+    "http://127.0.0.1:4102/#token=g&rail=1",
+    "Alt+ArrowUp from first surface must wrap cleanly to last surface"
+  );
+
+  state.surfacesList = sampleSurfaces.map((s, idx) => Object.assign({}, s, { current: idx === 2 }));
+  cachedRunningSurfaces = state.surfacesList.slice();
+  const downWrapFromLast = global.document.dispatch("keydown", {
+    key: "ArrowDown",
+    code: "ArrowDown",
+    altKey: true,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    target: bodyEl,
+  });
+  assert.strictEqual(downWrapFromLast.defaultPrevented, true);
+  assert.strictEqual(
+    navHrefs[navHrefs.length - 1],
+    "http://127.0.0.1:4100/#token=a&rail=1",
+    "Alt+ArrowDown from last surface must wrap cleanly to first surface"
+  );
+
+  const countBeforeSingle = navHrefs.length;
+  state.surfacesList = [Object.assign({}, sampleSurfaces[0], { current: true })];
+  cachedRunningSurfaces = state.surfacesList.slice();
+  const singleEvt = global.document.dispatch("keydown", {
+    key: "ArrowDown",
+    code: "ArrowDown",
+    altKey: true,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    target: bodyEl,
+  });
+  assert.strictEqual(singleEvt.defaultPrevented, false);
+  assert.strictEqual(navHrefs.length, countBeforeSingle, "Alt+ArrowDown with < 2 surfaces must do nothing cleanly");
+
+  state.surfacesList = sampleSurfaces.map(s => Object.assign({}, s));
+  cachedRunningSurfaces = state.surfacesList.slice();
+  const cmdJ = global.document.dispatch("keydown", {
+    key: "j",
+    code: "KeyJ",
+    metaKey: true,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    target: composer,
+  });
+  assert.strictEqual(cmdJ.defaultPrevented, true);
+  assert.strictEqual(
+    navHrefs[navHrefs.length - 1],
+    "http://127.0.0.1:4102/#token=g&rail=1",
+    "Cmd+J must skip idle beta and jump directly to waiting gamma"
+  );
+
+  const countBeforeNoWaiting = navHrefs.length;
+  state.surfacesList = [
+    { id: "s1", name: "alpha", root: "/repo/alpha", branch: "main", state: "approval", doing: "", current: true, url: "http://127.0.0.1:4100/#token=a", error: null },
+    { id: "s2", name: "beta", root: "/repo/beta", branch: "main", state: "idle", doing: "", current: false, url: "http://127.0.0.1:4101/#token=b", error: null },
+    { id: "s3", name: "gamma", root: "/repo/gamma", branch: "main", state: "working", doing: "running", current: false, url: "http://127.0.0.1:4102/#token=g", error: null },
+  ];
+  cachedRunningSurfaces = state.surfacesList.slice();
+  const cmdJNone = global.document.dispatch("keydown", {
+    key: "j",
+    code: "KeyJ",
+    metaKey: true,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    target: bodyEl,
+  });
+  assert.strictEqual(cmdJNone.defaultPrevented, true);
+  assert.strictEqual(navHrefs.length, countBeforeNoWaiting, "Cmd+J must not navigate when only current or idle/working surfaces exist");
+  assert.strictEqual(getEl("status-toast").hidden, false);
+  assert.ok(getEl("status-toast").textContent.includes("No other surface is waiting"));
+
+  state.surfacesList = [
+    { id: "s1", name: "alpha", root: "/repo/alpha", branch: "main", state: "idle", doing: "", current: true, url: "http://127.0.0.1:4100/#token=a", error: null },
+    { id: "s2", name: "beta", root: "/repo/beta", branch: "main", state: "unread_reply", doing: "", current: false, url: "http://127.0.0.1:4101/#token=b", error: null },
+  ];
+  cachedRunningSurfaces = state.surfacesList.slice();
+  currentPlatform = "Linux x86_64";
+  const ctrlJ = global.document.dispatch("keydown", {
+    key: "j",
+    code: "KeyJ",
+    metaKey: false,
+    ctrlKey: true,
+    altKey: false,
+    shiftKey: false,
+    target: bodyEl,
+  });
+  assert.strictEqual(ctrlJ.defaultPrevented, true);
+  assert.strictEqual(
+    navHrefs[navHrefs.length - 1],
+    "http://127.0.0.1:4101/#token=b&rail=1",
+    "Ctrl+J on non-macOS must jump to non-current waiting surface"
+  );
+
+  currentPlatform = "MacIntel";
+  state.surfacesList = sampleSurfaces.map(s => Object.assign({}, s));
+  cachedRunningSurfaces = state.surfacesList.slice();
+  const cmdShiftO = global.document.dispatch("keydown", {
+    key: "O",
+    code: "KeyO",
+    metaKey: true,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: true,
+    target: bodyEl,
+  });
+  assert.strictEqual(cmdShiftO.defaultPrevented, true);
+  assert.strictEqual(surfaceSwitcherOpen, true, "Cmd+Shift+O must open surface switcher");
+  assert.strictEqual(getEl("surface-switcher-list").hidden, false);
+  const startInputImmediate = global.document.getElementById("surface-start-folder");
+  assert.ok(startInputImmediate, "Cmd+Shift+O must render #surface-start-folder");
+  assert.strictEqual(global.document.activeElement, startInputImmediate, "Cmd+Shift+O must immediately focus #surface-start-folder");
+  await new Promise(r => setImmediate(r));
+  const startInputAfterFetch = global.document.getElementById("surface-start-folder");
+  assert.ok(startInputAfterFetch);
+  assert.strictEqual(
+    global.document.activeElement,
+    startInputAfterFetch,
+    "#surface-start-folder must remain focused after /api/surfaces resolves"
+  );
+  closeSurfaceSwitcher();
+  global.document.activeElement = bodyEl;
+
+  composer.focused = false;
+  composer.focusCount = 0;
+  const slashOutside = global.document.dispatch("keydown", {
+    key: "/",
+    code: "Slash",
+    metaKey: false,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    target: bodyEl,
+  });
+  assert.strictEqual(slashOutside.defaultPrevented, true, "plain / outside inputs must prevent default");
+  assert.strictEqual(composer.focused, true, "plain / outside inputs must focus #conversation-input");
+  assert.strictEqual(global.document.activeElement, composer);
+
+  const focusCountBeforeInside = composer.focusCount;
+  const slashInside = global.document.dispatch("keydown", {
+    key: "/",
+    code: "Slash",
+    metaKey: false,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    target: composer,
+  });
+  assert.strictEqual(slashInside.defaultPrevented, false, "/ inside composer must not hijack typing");
+  assert.strictEqual(composer.focusCount, focusCountBeforeInside);
+
+  assert.strictEqual(getEl("shortcuts-modal").hidden, true);
+  const qInsideComposer = global.document.dispatch("keydown", {
+    key: "?",
+    code: "Slash",
+    metaKey: false,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: true,
+    target: composer,
+  });
+  assert.strictEqual(qInsideComposer.defaultPrevented, false, "? inside composer must not open shortcuts modal");
+  assert.strictEqual(shortcutsModalOpen, false);
+
+  global.document.activeElement = bodyEl;
+  const qOutside = global.document.dispatch("keydown", {
+    key: "?",
+    code: "Slash",
+    metaKey: false,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: true,
+    target: bodyEl,
+  });
+  assert.strictEqual(qOutside.defaultPrevented, true);
+  assert.strictEqual(shortcutsModalOpen, true, "? outside inputs must open #shortcuts-modal");
+  assert.strictEqual(getEl("shortcuts-modal").hidden, false);
+  assert.strictEqual(getEl("shortcuts-backdrop").hidden, false);
+  const macModalHtml = getEl("shortcuts-modal-body").innerHTML;
+  assert.ok(macModalHtml.includes("Surfaces") && macModalHtml.includes("Navigation &amp; Layout") && macModalHtml.includes("Chat &amp; Actions"));
+  assert.ok(macModalHtml.includes("Cmd+J") && macModalHtml.includes("Cmd+Shift+O") && macModalHtml.includes("Cmd+/"));
+
+  sessionBusy = true;
+  sessionState = { busy: true };
+  const escClose = global.document.dispatch("keydown", {
+    key: "Escape",
+    code: "Escape",
+    target: bodyEl,
+  });
+  assert.strictEqual(escClose.defaultPrevented, true, "Escape must handle open #shortcuts-modal");
+  assert.strictEqual(shortcutsModalOpen, false, "Escape must close #shortcuts-modal");
+  assert.strictEqual(getEl("shortcuts-modal").hidden, true);
+  assert.strictEqual(getEl("shortcuts-backdrop").hidden, true);
+  assert.strictEqual(cancelCalls.length, 0, "Escape closing #shortcuts-modal must NOT trigger /api/session/cancel");
+
+  const cmdSlashOpen = global.document.dispatch("keydown", {
+    key: "/",
+    code: "Slash",
+    metaKey: true,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    target: composer,
+  });
+  assert.strictEqual(cmdSlashOpen.defaultPrevented, true);
+  assert.strictEqual(shortcutsModalOpen, true, "Cmd+/ must open #shortcuts-modal on macOS");
+  assert.strictEqual(getEl("shortcuts-modal").hidden, false);
+
+  const cmdSlashClose = global.document.dispatch("keydown", {
+    key: "/",
+    code: "Slash",
+    metaKey: true,
+    ctrlKey: false,
+    altKey: false,
+    shiftKey: false,
+    target: bodyEl,
+  });
+  assert.strictEqual(cmdSlashClose.defaultPrevented, true);
+  assert.strictEqual(shortcutsModalOpen, false, "Cmd+/ again must toggle #shortcuts-modal closed");
+
+  currentPlatform = "Linux x86_64";
+  const ctrlSlashOpen = global.document.dispatch("keydown", {
+    key: "/",
+    code: "Slash",
+    metaKey: false,
+    ctrlKey: true,
+    altKey: false,
+    shiftKey: false,
+    target: bodyEl,
+  });
+  assert.strictEqual(ctrlSlashOpen.defaultPrevented, true);
+  assert.strictEqual(shortcutsModalOpen, true, "Ctrl+/ must open #shortcuts-modal on non-macOS");
+  const linuxModalHtml = getEl("shortcuts-modal-body").innerHTML;
+  assert.ok(linuxModalHtml.includes("Ctrl+J") && linuxModalHtml.includes("Ctrl+Shift+O") && linuxModalHtml.includes("Ctrl+/"));
+  assert.ok(!linuxModalHtml.includes("Cmd+"));
+
+  getEl("shortcuts-close").dispatch("click");
+  assert.strictEqual(shortcutsModalOpen, false, "Close button must close #shortcuts-modal");
+
+  openMoreMenu();
+  getEl("shortcuts-btn").dispatch("click");
+  assert.strictEqual(moreMenuOpen, false, "clicking #shortcuts-btn must close #more-menu-popover");
+  assert.strictEqual(shortcutsModalOpen, true, "clicking #shortcuts-btn must open #shortcuts-modal");
+  getEl("shortcuts-backdrop").dispatch("click", { target: getEl("shortcuts-backdrop") });
+  assert.strictEqual(shortcutsModalOpen, false, "clicking backdrop must close #shortcuts-modal");
+
+  const shortcutsCmd = buildCommandPaletteItems().find(i => i.title === "Keyboard shortcuts");
+  assert.ok(shortcutsCmd, "Command Palette must include 'Keyboard shortcuts'");
+  shortcutsCmd.run();
+  assert.strictEqual(shortcutsModalOpen, true, "Command Palette 'Keyboard shortcuts' item must open #shortcuts-modal");
+
+  stopAllPolling();
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}

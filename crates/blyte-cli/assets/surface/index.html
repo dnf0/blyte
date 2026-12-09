@@ -127,6 +127,7 @@
                 </svg>
                 <span class="more-menu-item-label">Desktop notifications (when away)</span>
               </button>
+              <button id="shortcuts-btn" class="more-menu-item shortcuts-btn" type="button" role="menuitem" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)" aria-expanded="false" aria-controls="shortcuts-modal">Keyboard shortcuts</button>
               <button id="tour-btn" class="more-menu-item tour-btn" type="button" role="menuitem" aria-label="Welcome tour" title="Welcome to blyte tour" aria-expanded="false" aria-controls="tour-popover">Welcome to blyte tour</button>
             </div>
           </div>
@@ -410,6 +411,16 @@
           <span class="palette-esc-hint mono">Esc</span>
         </div>
         <div id="palette-list" class="palette-list" role="listbox" aria-label="Commands"></div>
+      </div>
+    </div>
+
+    <div id="shortcuts-backdrop" class="shortcuts-backdrop" hidden>
+      <div id="shortcuts-modal" class="shortcuts-modal" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts" hidden>
+        <div class="shortcuts-modal-head">
+          <h2 class="shortcuts-modal-title">Keyboard shortcuts</h2>
+          <button id="shortcuts-close" class="btn btn-ghost shortcuts-close-btn" type="button" aria-label="Close keyboard shortcuts">Close</button>
+        </div>
+        <div id="shortcuts-modal-body" class="shortcuts-modal-body"></div>
       </div>
     </div>
     </div>

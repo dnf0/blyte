@@ -66,6 +66,8 @@
     let commandPaletteActiveIndex = 0;
     let commandPaletteItems = [];
     let commandPaletteReturnFocus = null;
+    let shortcutsModalOpen = false;
+    let shortcutsModalReturnFocus = null;
     let chatSearchOpen = false;
     let chatSearchQuery = "";
     let chatSearchMatches = [];
@@ -2074,17 +2076,46 @@
       }
     }
 
-    async function openSurfaceSwitcher() {
+    function getRunningSurfacesInRailOrder() {
+      const sourceList = Array.isArray(state.surfacesList) && state.surfacesList.length > 0
+        ? state.surfacesList
+        : cachedRunningSurfaces;
+      return Array.isArray(sourceList) ? sourceList.filter(s => isPlainObject(s)) : [];
+    }
+
+    function focusSurfaceStartFolderInput() {
+      const input = (surfaceStartControls && surfaceStartControls.inputEl) ||
+        (typeof document !== "undefined" ? document.getElementById("surface-start-folder") : null);
+      if (input && typeof input.focus === "function") {
+        if (typeof input.scrollIntoView === "function") {
+          input.scrollIntoView({ block: "nearest" });
+        }
+        input.focus();
+        return true;
+      }
+      return false;
+    }
+
+    async function openSurfaceSwitcher(options) {
       if (typeof document === "undefined") return;
       const btn = document.getElementById("surface-switcher");
       const list = document.getElementById("surface-switcher-list");
       if (!btn || !list) return;
+      const focusStartFolder = Boolean(options && options.focusStartFolder);
       surfaceSwitcherOpen = true;
       const reqId = ++surfaceSwitcherReqId;
       btn.setAttribute("aria-expanded", "true");
       surfaceStartControls = null;
-      list.innerHTML = '<div class="surface-switcher-loading">Loading surfaces...</div>';
       list.hidden = false;
+      if (focusStartFolder) {
+        renderSurfaceList(list, getRunningSurfacesInRailOrder(), [], []);
+        focusSurfaceStartFolderInput();
+      } else {
+        list.innerHTML = '<div class="surface-switcher-loading">Loading surfaces...</div>';
+      }
+      if (typeof fetch !== "function") {
+        return;
+      }
       const headers = {};
       if (surfaceToken) {
         headers[TOKEN_HEADER] = surfaceToken;
@@ -2094,9 +2125,11 @@
         res = await fetch("/api/surfaces", { headers });
       } catch (err) {
         if (!surfaceSwitcherOpen || reqId !== surfaceSwitcherReqId) return;
-        list.innerHTML = renderSurfaceListError(
-          "/api/surfaces failed: " + (err && err.message ? err.message : String(err))
-        );
+        if (!focusStartFolder) {
+          list.innerHTML = renderSurfaceListError(
+            "/api/surfaces failed: " + (err && err.message ? err.message : String(err))
+          );
+        }
         return;
       }
       if (!surfaceSwitcherOpen || reqId !== surfaceSwitcherReqId) return;
@@ -2107,7 +2140,9 @@
       if (!res.ok) {
         const errMsg = await parseErrorPayload(res, "/api/surfaces");
         if (!surfaceSwitcherOpen || reqId !== surfaceSwitcherReqId) return;
-        list.innerHTML = renderSurfaceListError(errMsg);
+        if (!focusStartFolder) {
+          list.innerHTML = renderSurfaceListError(errMsg);
+        }
         return;
       }
       let data;
@@ -2115,15 +2150,19 @@
         data = await res.json();
       } catch (err) {
         if (!surfaceSwitcherOpen || reqId !== surfaceSwitcherReqId) return;
-        list.innerHTML = renderSurfaceListError(
-          "/api/surfaces returned invalid JSON: " + (err && err.message ? err.message : String(err))
-        );
+        if (!focusStartFolder) {
+          list.innerHTML = renderSurfaceListError(
+            "/api/surfaces returned invalid JSON: " + (err && err.message ? err.message : String(err))
+          );
+        }
         return;
       }
       if (!surfaceSwitcherOpen || reqId !== surfaceSwitcherReqId) return;
       const err = validateSurfaces(data);
       if (err) {
-        list.innerHTML = renderSurfaceListError(err);
+        if (!focusStartFolder) {
+          list.innerHTML = renderSurfaceListError(err);
+        }
         return;
       }
       cachedRunningSurfaces = Array.isArray(data.surfaces) ? data.surfaces.slice() : [];
@@ -2143,7 +2182,18 @@
       if (currentSurface && syncSurfaceRuntime(currentSurface)) {
         return;
       }
+      if (
+        focusStartFolder &&
+        surfaceStartFolderValue.length > 0 &&
+        document.activeElement &&
+        document.activeElement.id === "surface-start-folder"
+      ) {
+        return;
+      }
       renderSurfaceList(list, data.surfaces, data.stopped, data.folders);
+      if (focusStartFolder) {
+        focusSurfaceStartFolderInput();
+      }
     }
 
     async function refreshSurfacesInBackground(options) {
