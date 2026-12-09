@@ -2260,6 +2260,8 @@ fn every_api_get_rejects_a_missing_or_wrong_token() {
         let path = pattern.replace("{id}", "T1");
         let query = if pattern == "/api/session/events" {
             vec![("after", "0"), ("wait_ms", "0")]
+        } else if pattern == "/api/git/diff" {
+            vec![("path", "README.md")]
         } else {
             vec![]
         };
@@ -10735,4 +10737,434 @@ fn api_folders_complete_auth_matching_common_prefix_dotfiles_and_missing_parent(
     let missing_val = parse_json(&missing_resp);
     assert_eq!(missing_val["matches"], serde_json::json!([]));
     assert_eq!(missing_val["common_prefix"], serde_json::Value::Null);
+}
+
+#[test]
+fn api_git_changes_auth_status_numstat_unborn_head_wt_exclusion_truncation_and_non_git() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("changes-repo");
+    init_repo_with_commit(&repo);
+    assert!(Command::new("git")
+        .args(["checkout", "-q", "-b", "feat/inspector-changes"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    write_file(&repo.join("keep.txt"), "one\ntwo\nthree\n");
+    write_file(&repo.join("old.txt"), "alpha\nbeta\n");
+    write_file(&repo.join("drop.txt"), "gone\n");
+    assert!(Command::new("git")
+        .args(["add", "keep.txt", "old.txt", "drop.txt"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["commit", "-q", "-m", "seed"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+
+    write_file(&repo.join("keep.txt"), "one\nTWO\nthree\nfour\n");
+    write_file(&repo.join("staged_new.txt"), "a\nb\nc\n");
+    assert!(Command::new("git")
+        .args(["add", "staged_new.txt"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["mv", "old.txt", "renamed.txt"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["rm", "-q", "drop.txt"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    write_file(&repo.join("notes/untracked.txt"), "hello\nworld\n");
+    write_file(&repo.join(".wt/internal.log"), "should be ignored\n");
+
+    let (surface, _) = make_surface(repo.clone(), Vec::new());
+    let t = 1_700_006_000u64;
+
+    let unauth = route(
+        &surface,
+        &get_headers("/api/git/changes", vec![], vec![]),
+        t,
+    );
+    assert_eq!(unauth.status, 403);
+    assert!(parse_json(&unauth)["error"].is_string());
+
+    let wrong = flip_last_hex_char(&surface.token);
+    let bad_tok = route(
+        &surface,
+        &get_headers(
+            "/api/git/changes",
+            vec![],
+            vec![(TOKEN_HEADER, wrong.as_str())],
+        ),
+        t,
+    );
+    assert_eq!(bad_tok.status, 403);
+
+    let post_resp = route(
+        &surface,
+        &post_json(&surface, "/api/git/changes", &serde_json::json!({})),
+        t,
+    );
+    assert_eq!(post_resp.status, 405);
+
+    let resp = route(&surface, &get(&surface, "/api/git/changes", vec![]), t);
+    assert_eq!(resp.status, 200);
+    let val = parse_json(&resp);
+    assert_eq!(val["is_git"], true);
+    assert_eq!(val["branch"], "feat/inspector-changes");
+    assert_eq!(val["truncated"], false);
+
+    let files = val["files"].as_array().unwrap();
+    let by_path = |p: &str| {
+        files
+            .iter()
+            .find(|f| f["path"].as_str() == Some(p))
+            .unwrap_or_else(|| panic!("missing {p} in {files:?}"))
+    };
+
+    assert!(
+        !files
+            .iter()
+            .any(|f| f["path"].as_str().is_some_and(|p| p.starts_with(".wt/"))),
+        "untracked .wt/ entries must be excluded: {files:?}"
+    );
+
+    let keep = by_path("keep.txt");
+    assert_eq!(keep["status"], "M");
+    assert_eq!(keep["staged"], false);
+    assert_eq!(keep["insertions"], 2);
+    assert_eq!(keep["deletions"], 1);
+
+    let staged_new = by_path("staged_new.txt");
+    assert_eq!(staged_new["status"], "A");
+    assert_eq!(staged_new["staged"], true);
+    assert_eq!(staged_new["insertions"], 3);
+    assert_eq!(staged_new["deletions"], 0);
+
+    let dropped = by_path("drop.txt");
+    assert_eq!(dropped["status"], "D");
+    assert_eq!(dropped["staged"], true);
+    assert_eq!(dropped["insertions"], 0);
+    assert_eq!(dropped["deletions"], 1);
+
+    let renamed = by_path("renamed.txt");
+    assert_eq!(renamed["status"], "R");
+    assert_eq!(renamed["staged"], true);
+
+    let untracked = by_path("notes/untracked.txt");
+    assert_eq!(untracked["status"], "?");
+    assert_eq!(untracked["staged"], false);
+    assert_eq!(untracked["insertions"], 2);
+    assert_eq!(untracked["deletions"], 0);
+
+    let unborn = d.path().join("unborn-repo");
+    init_git_repo(&unborn);
+    write_file(&unborn.join("first.txt"), "alpha\nbeta\n");
+    write_file(&unborn.join("loose.txt"), "gamma\n");
+    assert!(Command::new("git")
+        .args(["add", "first.txt"])
+        .current_dir(&unborn)
+        .status()
+        .unwrap()
+        .success());
+    let (unborn_surface, _) = make_surface(unborn, Vec::new());
+    let unborn_resp = route(
+        &unborn_surface,
+        &get(&unborn_surface, "/api/git/changes", vec![]),
+        t,
+    );
+    assert_eq!(unborn_resp.status, 200);
+    let unborn_val = parse_json(&unborn_resp);
+    assert_eq!(unborn_val["is_git"], true);
+    assert_eq!(unborn_val["truncated"], false);
+    let unborn_files = unborn_val["files"].as_array().unwrap();
+    let first = unborn_files
+        .iter()
+        .find(|f| f["path"] == "first.txt")
+        .unwrap();
+    assert_eq!(first["status"], "A");
+    assert_eq!(first["staged"], true);
+    assert_eq!(first["insertions"], 2);
+    assert_eq!(first["deletions"], 0);
+    let loose = unborn_files
+        .iter()
+        .find(|f| f["path"] == "loose.txt")
+        .unwrap();
+    assert_eq!(loose["status"], "?");
+    assert_eq!(loose["staged"], false);
+    assert_eq!(loose["insertions"], 1);
+    assert_eq!(loose["deletions"], 0);
+
+    let many_repo = d.path().join("many-files-repo");
+    init_repo_with_commit(&many_repo);
+    for idx in 0..205 {
+        write_file(&many_repo.join(format!("f_{idx:03}.txt")), "x\n");
+    }
+    let (many_surface, _) = make_surface(many_repo, Vec::new());
+    let many_resp = route(
+        &many_surface,
+        &get(&many_surface, "/api/git/changes", vec![]),
+        t,
+    );
+    assert_eq!(many_resp.status, 200);
+    let many_val = parse_json(&many_resp);
+    assert_eq!(many_val["is_git"], true);
+    assert_eq!(many_val["truncated"], true);
+    assert_eq!(many_val["files"].as_array().unwrap().len(), 200);
+
+    let plain_dir = d.path().join("non-git-changes");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    let (plain_surface, _) = make_surface(plain_dir, Vec::new());
+    let plain_resp = route(
+        &plain_surface,
+        &get(&plain_surface, "/api/git/changes", vec![]),
+        t,
+    );
+    assert_eq!(plain_resp.status, 200);
+    assert_eq!(
+        parse_json(&plain_resp),
+        serde_json::json!({
+            "is_git": false,
+            "branch": serde_json::Value::Null,
+            "files": [],
+            "truncated": false,
+        })
+    );
+}
+
+#[test]
+fn api_git_diff_auth_validation_tracked_untracked_binary_cap_and_redaction() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("diff-repo");
+    init_repo_with_commit(&repo);
+    let env_secret = "super-secret-env-token-9876543210";
+    let github_secret = format!("{}_{}", "ghp", "1234567890abcdef1234567890abcdef1234");
+    write_file(&repo.join(".env"), &format!("APP_SECRET={env_secret}\n"));
+    write_file(
+        &repo.join("README.md"),
+        &format!("hello\nchanged line\nkey={github_secret}\nenv={env_secret}\n"),
+    );
+    write_file(
+        &repo.join("sub/new_file.txt"),
+        &format!("first line\nsecond line with {env_secret}\n"),
+    );
+    std::fs::write(
+        repo.join("blob.bin"),
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+    )
+    .unwrap();
+
+    let (surface, _) = make_surface(repo.clone(), Vec::new());
+    let t = 1_700_006_100u64;
+
+    let unauth = route(
+        &surface,
+        &get_headers("/api/git/diff", vec![("path", "README.md")], vec![]),
+        t,
+    );
+    assert_eq!(unauth.status, 403);
+    assert!(parse_json(&unauth)["error"].is_string());
+
+    let wrong = flip_last_hex_char(&surface.token);
+    let bad_tok = route(
+        &surface,
+        &get_headers(
+            "/api/git/diff",
+            vec![("path", "README.md")],
+            vec![(TOKEN_HEADER, wrong.as_str())],
+        ),
+        t,
+    );
+    assert_eq!(bad_tok.status, 403);
+
+    let post_resp = route(
+        &surface,
+        &post_json(&surface, "/api/git/diff", &serde_json::json!({})),
+        t,
+    );
+    assert_eq!(post_resp.status, 405);
+
+    let missing_path = route(&surface, &get(&surface, "/api/git/diff", vec![]), t);
+    assert_eq!(missing_path.status, 400);
+
+    for bad_path in [
+        "",
+        "../outside.txt",
+        "sub/../../outside.txt",
+        "/etc/passwd",
+        "bad\0name.txt",
+    ] {
+        let resp = route(
+            &surface,
+            &get(&surface, "/api/git/diff", vec![("path", bad_path)]),
+            t,
+        );
+        assert_eq!(
+            resp.status, 400,
+            "expected 400 for invalid path {bad_path:?}, got {}",
+            resp.status
+        );
+        assert!(parse_json(&resp)["error"].is_string());
+    }
+
+    let tracked_resp = route(
+        &surface,
+        &get(&surface, "/api/git/diff", vec![("path", "README.md")]),
+        t,
+    );
+    assert_eq!(tracked_resp.status, 200);
+    let tracked_val = parse_json(&tracked_resp);
+    assert_eq!(tracked_val["path"], "README.md");
+    assert_eq!(tracked_val["truncated"], false);
+    let tracked_diff = tracked_val["diff"].as_str().unwrap();
+    assert!(tracked_diff.contains("+++ b/README.md"), "{tracked_diff}");
+    assert!(tracked_diff.contains("+changed line"), "{tracked_diff}");
+    assert!(
+        !tracked_diff.contains(&github_secret),
+        "GitHub token must be redacted in tracked diff: {tracked_diff}"
+    );
+    assert!(
+        !tracked_diff.contains(env_secret),
+        ".env secret must be redacted in tracked diff: {tracked_diff}"
+    );
+
+    let untracked_resp = route(
+        &surface,
+        &get(
+            &surface,
+            "/api/git/diff",
+            vec![("path", "sub/new_file.txt")],
+        ),
+        t,
+    );
+    assert_eq!(untracked_resp.status, 200);
+    let untracked_val = parse_json(&untracked_resp);
+    assert_eq!(untracked_val["path"], "sub/new_file.txt");
+    assert_eq!(untracked_val["truncated"], false);
+    let untracked_diff = untracked_val["diff"].as_str().unwrap();
+    assert!(
+        untracked_diff.starts_with("--- /dev/null\n+++ b/sub/new_file.txt\n@@ -0,0 +1,2 @@\n"),
+        "unexpected untracked diff header: {untracked_diff}"
+    );
+    assert!(untracked_diff.contains("+first line\n"), "{untracked_diff}");
+    assert!(
+        !untracked_diff.contains(env_secret),
+        ".env secret must be redacted in untracked diff: {untracked_diff}"
+    );
+
+    let bin_resp = route(
+        &surface,
+        &get(&surface, "/api/git/diff", vec![("path", "blob.bin")]),
+        t,
+    );
+    assert_eq!(bin_resp.status, 200);
+    let bin_val = parse_json(&bin_resp);
+    assert_eq!(bin_val["path"], "blob.bin");
+    assert_eq!(bin_val["truncated"], false);
+    let bin_diff = bin_val["diff"].as_str().unwrap();
+    assert!(
+        bin_diff.contains("Binary file"),
+        "expected Binary file notice, got: {bin_diff}"
+    );
+
+    let large_line = "x".repeat(200);
+    let large_content = format!("{}\n", vec![large_line.as_str(); 800].join("\n"));
+    write_file(&repo.join("README.md"), &large_content);
+    let capped_resp = route(
+        &surface,
+        &get(&surface, "/api/git/diff", vec![("path", "README.md")]),
+        t,
+    );
+    assert_eq!(capped_resp.status, 200);
+    let capped_val = parse_json(&capped_resp);
+    assert_eq!(capped_val["truncated"], true);
+    assert!(capped_val["diff"].as_str().unwrap().len() <= 128 * 1024);
+
+    let large_untracked = format!("{}\n", vec![large_line.as_str(); 400].join("\n"));
+    write_file(&repo.join("huge_new.txt"), &large_untracked);
+    let huge_resp = route(
+        &surface,
+        &get(&surface, "/api/git/diff", vec![("path", "huge_new.txt")]),
+        t,
+    );
+    assert_eq!(huge_resp.status, 200);
+    let huge_val = parse_json(&huge_resp);
+    assert_eq!(huge_val["truncated"], true);
+    assert!(huge_val["diff"]
+        .as_str()
+        .unwrap()
+        .starts_with("--- /dev/null\n+++ b/huge_new.txt\n"));
+
+    let unborn = d.path().join("unborn-diff-repo");
+    init_git_repo(&unborn);
+    write_file(&unborn.join("staged.rs"), "fn main() {}\n");
+    assert!(Command::new("git")
+        .args(["add", "staged.rs"])
+        .current_dir(&unborn)
+        .status()
+        .unwrap()
+        .success());
+    let (unborn_surface, _) = make_surface(unborn, Vec::new());
+    let unborn_diff_resp = route(
+        &unborn_surface,
+        &get(
+            &unborn_surface,
+            "/api/git/diff",
+            vec![("path", "staged.rs")],
+        ),
+        t,
+    );
+    assert_eq!(unborn_diff_resp.status, 200);
+    let unborn_diff_val = parse_json(&unborn_diff_resp);
+    assert!(
+        unborn_diff_val["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+fn main() {}"),
+        "got: {unborn_diff_val}"
+    );
+
+    let plain_dir = d.path().join("non-git-diff");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    let (plain_surface, _) = make_surface(plain_dir, Vec::new());
+    let plain_resp = route(
+        &plain_surface,
+        &get(&plain_surface, "/api/git/diff", vec![("path", "README.md")]),
+        t,
+    );
+    assert_eq!(plain_resp.status, 200);
+    assert_eq!(
+        parse_json(&plain_resp),
+        serde_json::json!({
+            "path": "README.md",
+            "diff": "",
+            "truncated": false,
+        })
+    );
+
+    #[cfg(unix)]
+    {
+        let outside = d.path().join("outside-secret.txt");
+        write_file(&outside, "must not escape\n");
+        std::os::unix::fs::symlink(&outside, repo.join("escape_link.txt")).unwrap();
+        let escape_resp = route(
+            &surface,
+            &get(&surface, "/api/git/diff", vec![("path", "escape_link.txt")]),
+            t,
+        );
+        assert_eq!(escape_resp.status, 400);
+        assert!(parse_json(&escape_resp)["error"].is_string());
+    }
 }

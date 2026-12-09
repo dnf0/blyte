@@ -1,5 +1,5 @@
 use serde::Serialize;
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
@@ -38,6 +38,10 @@ const FILES_MAX_LIMIT: usize = 50;
 const FILES_WALK_MAX_PATHS: usize = 10_000;
 const FILES_WALK_EXCLUDED_DIRS: &[&str] = &[".git", ".wt", "target", "node_modules"];
 const FOLDER_COMPLETE_MAX_MATCHES: usize = 30;
+const GIT_CHANGES_MAX_FILES: usize = 200;
+const GIT_DIFF_UNTRACKED_MAX_BYTES: usize = 64 * 1024;
+const GIT_DIFF_MAX_BYTES: usize = 128 * 1024;
+const GIT_DIFF_REDACT_LOOKAHEAD_BYTES: usize = 4 * 1024;
 const PROTECTED_CREDENTIAL_DIR_NAMES: &[&str] =
     &[".ssh", ".aws", ".azure", ".gnupg", ".kube", ".codex"];
 
@@ -2080,6 +2084,583 @@ fn handle_folders_complete(req: &Request) -> Response {
         &serde_json::json!({
             "matches": result.matches,
             "common_prefix": result.common_prefix,
+        }),
+    )
+}
+
+#[derive(Serialize)]
+struct GitChangeEntry {
+    path: String,
+    status: &'static str,
+    staged: bool,
+    insertions: u64,
+    deletions: u64,
+}
+
+fn classify_porcelain_status(x: char, y: char) -> (&'static str, bool) {
+    if x == '?' && y == '?' {
+        return ("?", false);
+    }
+    let staged = x != ' ' && x != '?' && x != '!';
+    let status = if y == 'D' || (x == 'D' && y == ' ') {
+        "D"
+    } else if x == 'R' || y == 'R' {
+        "R"
+    } else if x == 'A' || x == 'C' || y == 'A' {
+        "A"
+    } else {
+        "M"
+    };
+    (status, staged)
+}
+
+fn parse_git_numstat_z(stdout: &[u8]) -> HashMap<String, (u64, u64)> {
+    let mut stats = HashMap::new();
+    let mut parts = stdout.split(|&b| b == 0);
+    while let Some(raw) = parts.next() {
+        if raw.is_empty() {
+            continue;
+        }
+        let entry = String::from_utf8_lossy(raw);
+        let mut fields = entry.splitn(3, '\t');
+        let Some(ins_str) = fields.next() else {
+            continue;
+        };
+        let Some(del_str) = fields.next() else {
+            continue;
+        };
+        let Some(path_field) = fields.next() else {
+            continue;
+        };
+        let ins = ins_str.parse::<u64>().unwrap_or(0);
+        let del = del_str.parse::<u64>().unwrap_or(0);
+        let path = if path_field.is_empty() {
+            let _old_path = parts.next();
+            let Some(new_raw) = parts.next() else {
+                break;
+            };
+            String::from_utf8_lossy(new_raw).replace('\\', "/")
+        } else {
+            path_field.replace('\\', "/")
+        };
+        if !path.is_empty() {
+            stats.insert(path, (ins, del));
+        }
+    }
+    stats
+}
+
+fn git_numstat_map(root: &Path) -> Result<HashMap<String, (u64, u64)>, String> {
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--numstat",
+            "-z",
+            "HEAD",
+        ])
+        .env("LC_ALL", "C")
+        .current_dir(root)
+        .output()
+        .map_err(|e| {
+            format!(
+                "failed to run git diff --numstat in {}: {e}",
+                root.display()
+            )
+        })?;
+    if out.status.success() {
+        return Ok(parse_git_numstat_z(&out.stdout));
+    }
+    let cached = Command::new("git")
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--numstat",
+            "-z",
+            "--cached",
+        ])
+        .env("LC_ALL", "C")
+        .current_dir(root)
+        .output()
+        .map_err(|e| {
+            format!(
+                "failed to run git diff --numstat --cached in {}: {e}",
+                root.display()
+            )
+        })?;
+    if cached.status.success() {
+        return Ok(parse_git_numstat_z(&cached.stdout));
+    }
+    Ok(HashMap::new())
+}
+
+fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
+    if bytes.is_empty() {
+        return bytes;
+    }
+    let mut start = bytes.len() - 1;
+    let floor = bytes.len().saturating_sub(4);
+    while start > floor && (bytes[start] & 0xC0) == 0x80 {
+        start -= 1;
+    }
+    match std::str::from_utf8(&bytes[start..]) {
+        Err(err) if err.error_len().is_none() => &bytes[..start],
+        _ => bytes,
+    }
+}
+
+fn read_safe_untracked_bytes(
+    root: &Path,
+    rel_path: &str,
+    max_bytes: usize,
+) -> Result<Option<(Vec<u8>, bool)>, String> {
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return Ok(None);
+    };
+    let candidate = root.join(rel_path);
+    let canon_file = match std::fs::canonicalize(&candidate) {
+        Ok(p) => p,
+        Err(_) => return Ok(None),
+    };
+    if !canon_file.starts_with(&canon_root) {
+        return Err("path resolves outside repository root".to_string());
+    }
+    let Ok(meta) = std::fs::metadata(&canon_file) else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let Ok(file) = std::fs::File::open(&canon_file) else {
+        return Ok(None);
+    };
+    let mut buf = Vec::new();
+    if file
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let truncated = buf.len() > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes);
+    }
+    Ok(Some((buf, truncated)))
+}
+
+fn count_untracked_file_lines(root: &Path, rel_path: &str) -> u64 {
+    let Ok(Some((buf, truncated))) =
+        read_safe_untracked_bytes(root, rel_path, GIT_DIFF_UNTRACKED_MAX_BYTES)
+    else {
+        return 0;
+    };
+    if buf.is_empty() || buf.contains(&0) {
+        return 0;
+    }
+    let slice = if truncated {
+        trim_incomplete_utf8_tail(&buf)
+    } else {
+        buf.as_slice()
+    };
+    let text = String::from_utf8_lossy(slice);
+    text.lines().count() as u64
+}
+
+fn handle_git_changes(surface: &Surface) -> Response {
+    let is_repo = match surface.is_repository_cached() {
+        Ok(v) => v,
+        Err(e) => return json_error(500, e),
+    };
+    if !is_repo {
+        return Response::json(
+            200,
+            &serde_json::json!({
+                "is_git": false,
+                "branch": serde_json::Value::Null,
+                "files": [],
+                "truncated": false,
+            }),
+        );
+    }
+    let out = match Command::new("git")
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "status",
+            "--porcelain=v1",
+            "-uall",
+            "-z",
+        ])
+        .env("LC_ALL", "C")
+        .current_dir(&surface.root)
+        .output()
+    {
+        Ok(out) => out,
+        Err(e) => {
+            return json_error(
+                500,
+                format!(
+                    "failed to run git status in {}: {e}",
+                    surface.root.display()
+                ),
+            );
+        }
+    };
+    if !out.status.success() {
+        let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let msg = if detail.is_empty() {
+            format!(
+                "git status failed in {} with status {}",
+                surface.root.display(),
+                out.status
+            )
+        } else {
+            format!("git status failed in {}: {detail}", surface.root.display())
+        };
+        return json_error(500, msg);
+    }
+
+    let mut raw_entries: Vec<(String, &'static str, bool)> = Vec::new();
+    let mut truncated = false;
+    let mut parts = out.stdout.split(|&b| b == 0);
+    while let Some(raw) = parts.next() {
+        if raw.len() < 4 || raw[2] != b' ' {
+            continue;
+        }
+        let x = raw[0] as char;
+        let y = raw[1] as char;
+        if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+            let _orig_path = parts.next();
+        }
+        if x == '!' && y == '!' {
+            continue;
+        }
+        let path = String::from_utf8_lossy(&raw[3..]).replace('\\', "/");
+        if path.is_empty() {
+            continue;
+        }
+        let is_untracked = x == '?' && y == '?';
+        if is_untracked && is_excluded_workspace_path(&path) {
+            continue;
+        }
+        if raw_entries.len() >= GIT_CHANGES_MAX_FILES {
+            truncated = true;
+            break;
+        }
+        let (status, staged) = classify_porcelain_status(x, y);
+        raw_entries.push((path, status, staged));
+    }
+
+    let has_tracked = raw_entries.iter().any(|(_, status, _)| *status != "?");
+    let numstat = if has_tracked {
+        match git_numstat_map(&surface.root) {
+            Ok(map) => map,
+            Err(e) => return json_error(500, e),
+        }
+    } else {
+        HashMap::new()
+    };
+
+    let files: Vec<GitChangeEntry> = raw_entries
+        .into_iter()
+        .map(|(path, status, staged)| {
+            let (insertions, deletions) = if status == "?" {
+                (count_untracked_file_lines(&surface.root, &path), 0)
+            } else {
+                numstat.get(&path).copied().unwrap_or((0, 0))
+            };
+            GitChangeEntry {
+                path,
+                status,
+                staged,
+                insertions,
+                deletions,
+            }
+        })
+        .collect();
+
+    let branch = probe_git_branch(&surface.root);
+    Response::json(
+        200,
+        &serde_json::json!({
+            "is_git": true,
+            "branch": branch,
+            "files": files,
+            "truncated": truncated,
+        }),
+    )
+}
+
+fn validate_git_diff_path(raw: Option<&str>) -> Result<&str, Response> {
+    let Some(path) = raw else {
+        return Err(json_error(400, "missing required query parameter: path"));
+    };
+    if path.is_empty() {
+        return Err(json_error(400, "query parameter path must not be empty"));
+    }
+    if path.contains('\0') {
+        return Err(json_error(
+            400,
+            "query parameter path must not contain NUL bytes",
+        ));
+    }
+    if path.starts_with('/') || path.starts_with('\\') {
+        return Err(json_error(400, "query parameter path must be relative"));
+    }
+    if path.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(json_error(
+            400,
+            "query parameter path must not contain '..' components",
+        ));
+    }
+    let parsed = Path::new(path);
+    if parsed.is_absolute()
+        || parsed.components().any(|comp| {
+            matches!(
+                comp,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(json_error(
+            400,
+            "query parameter path must be a safe relative path",
+        ));
+    }
+    Ok(path)
+}
+
+fn is_untracked_git_path(root: &Path, rel_path: &str) -> bool {
+    if is_excluded_workspace_path(rel_path) {
+        return false;
+    }
+    let Ok(out) = Command::new("git")
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "status",
+            "--porcelain=v1",
+            "-uall",
+            "-z",
+            "--",
+            rel_path,
+        ])
+        .env("LC_ALL", "C")
+        .current_dir(root)
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let mut parts = out.stdout.split(|&b| b == 0);
+    while let Some(raw) = parts.next() {
+        if raw.len() < 4 || raw[2] != b' ' {
+            continue;
+        }
+        let x = raw[0] as char;
+        let y = raw[1] as char;
+        if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+            let _orig = parts.next();
+        }
+        if x == '?' && y == '?' {
+            let entry_path = String::from_utf8_lossy(&raw[3..]).replace('\\', "/");
+            if entry_path == rel_path {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn format_untracked_file_diff(root: &Path, rel_path: &str) -> Result<(String, bool), Response> {
+    let bytes_opt = read_safe_untracked_bytes(root, rel_path, GIT_DIFF_UNTRACKED_MAX_BYTES)
+        .map_err(|msg| json_error(400, msg))?;
+    let Some((buf, file_truncated)) = bytes_opt else {
+        return Ok((String::new(), false));
+    };
+    if buf.contains(&0) {
+        return Ok((
+            format!("--- /dev/null\n+++ b/{rel_path}\nBinary file {rel_path} differs\n"),
+            false,
+        ));
+    }
+    let slice = if file_truncated {
+        trim_incomplete_utf8_tail(&buf)
+    } else {
+        buf.as_slice()
+    };
+    let text = String::from_utf8_lossy(slice);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = format!("--- /dev/null\n+++ b/{rel_path}\n");
+    if !lines.is_empty() {
+        out.push_str(&format!("@@ -0,0 +1,{} @@\n", lines.len()));
+        for line in lines {
+            out.push('+');
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    Ok((out, file_truncated))
+}
+
+fn floor_utf8_boundary(s: &str, max_bytes: usize) -> usize {
+    if s.len() <= max_bytes {
+        return s.len();
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn redact_git_diff_text(surface: &Surface, raw: &str) -> String {
+    let mut text = surface.mcp.redact_text(raw, &surface.root);
+    if !surface.token.is_empty() {
+        text = text.replace(&surface.token, "[redacted]");
+    }
+    if !surface.message_credential.is_empty() {
+        text = text.replace(&surface.message_credential, "[redacted]");
+    }
+    text
+}
+
+fn redact_and_cap_git_diff(
+    surface: &Surface,
+    raw: &str,
+    already_truncated: bool,
+) -> (String, bool) {
+    let mut truncated = already_truncated;
+    let max_input = GIT_DIFF_MAX_BYTES + GIT_DIFF_REDACT_LOOKAHEAD_BYTES;
+    let redact_input = if raw.len() > max_input {
+        truncated = true;
+        &raw[..floor_utf8_boundary(raw, max_input)]
+    } else {
+        raw
+    };
+    let mut redacted = redact_git_diff_text(surface, redact_input);
+    if redacted.len() > GIT_DIFF_MAX_BYTES {
+        truncated = true;
+        let cut = floor_utf8_boundary(&redacted, GIT_DIFF_MAX_BYTES);
+        redacted.truncate(cut);
+    }
+    (redacted, truncated)
+}
+
+fn handle_git_diff(surface: &Surface, req: &Request) -> Response {
+    let rel_path = match validate_git_diff_path(req.query_value("path")) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let is_repo = match surface.is_repository_cached() {
+        Ok(v) => v,
+        Err(e) => return json_error(500, e),
+    };
+    if !is_repo {
+        return Response::json(
+            200,
+            &serde_json::json!({
+                "path": rel_path,
+                "diff": "",
+                "truncated": false,
+            }),
+        );
+    }
+
+    let diff_out = match Command::new("git")
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-color",
+            "HEAD",
+            "--",
+            rel_path,
+        ])
+        .env("LC_ALL", "C")
+        .current_dir(&surface.root)
+        .output()
+    {
+        Ok(out) if out.status.success() => out.stdout,
+        Ok(_) => match Command::new("git")
+            .args([
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--no-color",
+                "--cached",
+                "--",
+                rel_path,
+            ])
+            .env("LC_ALL", "C")
+            .current_dir(&surface.root)
+            .output()
+        {
+            Ok(cached) if cached.status.success() => cached.stdout,
+            Ok(cached) => {
+                let detail = String::from_utf8_lossy(&cached.stderr).trim().to_string();
+                let msg = if detail.is_empty() {
+                    format!(
+                        "git diff failed in {} with status {}",
+                        surface.root.display(),
+                        cached.status
+                    )
+                } else {
+                    format!("git diff failed in {}: {detail}", surface.root.display())
+                };
+                return json_error(500, msg);
+            }
+            Err(e) => {
+                return json_error(
+                    500,
+                    format!("failed to run git diff in {}: {e}", surface.root.display()),
+                );
+            }
+        },
+        Err(e) => {
+            return json_error(
+                500,
+                format!("failed to run git diff in {}: {e}", surface.root.display()),
+            );
+        }
+    };
+
+    let (raw_diff, pre_truncated) = if !diff_out.is_empty() {
+        let max_raw = GIT_DIFF_MAX_BYTES + GIT_DIFF_REDACT_LOOKAHEAD_BYTES;
+        if diff_out.len() > max_raw {
+            let trimmed = trim_incomplete_utf8_tail(&diff_out[..max_raw]);
+            (String::from_utf8_lossy(trimmed).into_owned(), true)
+        } else {
+            (String::from_utf8_lossy(&diff_out).into_owned(), false)
+        }
+    } else if is_untracked_git_path(&surface.root, rel_path) {
+        match format_untracked_file_diff(&surface.root, rel_path) {
+            Ok(pair) => pair,
+            Err(resp) => return resp,
+        }
+    } else {
+        (String::new(), false)
+    };
+
+    let (diff, truncated) = if raw_diff.is_empty() {
+        (String::new(), pre_truncated)
+    } else {
+        redact_and_cap_git_diff(surface, &raw_diff, pre_truncated)
+    };
+
+    Response::json(
+        200,
+        &serde_json::json!({
+            "path": rel_path,
+            "diff": diff,
+            "truncated": truncated,
         }),
     )
 }
@@ -5078,6 +5659,8 @@ enum ApiGetHandler {
     Map,
     Files,
     FoldersComplete,
+    GitChanges,
+    GitDiff,
     RunDiff,
     RunLog,
     Usage,
@@ -5094,6 +5677,8 @@ const API_GET_ROUTES: &[(&str, ApiGetHandler)] = &[
     ("/api/map", ApiGetHandler::Map),
     ("/api/files", ApiGetHandler::Files),
     ("/api/folders/complete", ApiGetHandler::FoldersComplete),
+    ("/api/git/changes", ApiGetHandler::GitChanges),
+    ("/api/git/diff", ApiGetHandler::GitDiff),
     ("/api/runs/{id}/diff", ApiGetHandler::RunDiff),
     ("/api/runs/{id}/log", ApiGetHandler::RunLog),
     ("/api/usage", ApiGetHandler::Usage),
@@ -5510,6 +6095,8 @@ fn route_inner(
                 ApiGetHandler::Map => handle_map(surface),
                 ApiGetHandler::Files => handle_files(surface, req, now),
                 ApiGetHandler::FoldersComplete => handle_folders_complete(req),
+                ApiGetHandler::GitChanges => handle_git_changes(surface),
+                ApiGetHandler::GitDiff => handle_git_diff(surface, req),
                 ApiGetHandler::RunDiff => handle_run_diff(surface, id.unwrap_or("")),
                 ApiGetHandler::RunLog => handle_run_log(surface, id.unwrap_or(""), req, now),
                 ApiGetHandler::Usage => handle_usage(req, now),
