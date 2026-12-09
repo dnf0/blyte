@@ -1,3 +1,9 @@
+## v0.143.0 (2026-12-09)
+
+### Feat
+
+- **prompt**: bias surfaces to start clear work immediately and dispatch independent tasks in parallel by default (#719)
+
 ## v0.142.0 (2026-12-09)
 
 ### Feat
