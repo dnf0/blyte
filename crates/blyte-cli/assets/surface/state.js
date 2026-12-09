@@ -62,6 +62,15 @@
     let surfaceStartConfirmFolder = null;
     let surfaceStartConfirmPath = "";
     let surfaceStartControls = null;
+    const FOLDER_COMPLETE_DEBOUNCE_MS = 80;
+    let folderCompleteReqId = 0;
+    let folderCompleteDebounceTimer = null;
+    let folderCompleteMatches = [];
+    let folderCompleteCommonPrefix = null;
+    let folderCompleteActiveIndex = -1;
+    let folderCompleteOpen = false;
+    let folderCompleteQuery = "";
+    let folderCompleteExplicitSelection = false;
     let surfaceStopConfirming = false;
     const surfaceStopStates = new Map();
     let reloadAllStaleInFlight = false;
@@ -608,6 +617,7 @@
       if (!pathname.startsWith("/api/")) return true;
       if (pathname === "/api/open") return true;
       if (pathname === "/api/surfaces" || pathname.startsWith("/api/surfaces/")) return true;
+      if (pathname === "/api/folders" || pathname.startsWith("/api/folders/")) return true;
       if (pathname.startsWith("/api/proxy/")) return true;
       return false;
     }
@@ -817,6 +827,9 @@
       cancelStreamingShellFrame();
       if (typeof closeAtFilePopover === "function") {
         closeAtFilePopover();
+      }
+      if (typeof closeFolderCompletions === "function") {
+        closeFolderCompletions();
       }
       if (typeof dismissAttentionToast === "function") {
         dismissAttentionToast();
@@ -1658,6 +1671,268 @@
       surfaceStartConfirmPath = "";
     }
 
+    function formatFolderCompleteLabel(fullPath) {
+      if (typeof fullPath !== "string" || !fullPath) return "";
+      if (fullPath === "~/" || fullPath === "/") return fullPath;
+      const trimmed = fullPath.endsWith("/") ? fullPath.slice(0, -1) : fullPath;
+      const lastSlash = trimmed.lastIndexOf("/");
+      const seg = lastSlash >= 0 ? trimmed.slice(lastSlash + 1) : trimmed;
+      return seg ? seg + "/" : fullPath;
+    }
+
+    function clearFolderCompleteTimer() {
+      if (folderCompleteDebounceTimer !== null) {
+        clearTimeout(folderCompleteDebounceTimer);
+        folderCompleteDebounceTimer = null;
+      }
+    }
+
+    function shouldFetchFolderCompletions(prefix) {
+      if (typeof prefix !== "string" || prefix.length === 0) return false;
+      return prefix.startsWith("/") || prefix === "~" || prefix.startsWith("~/");
+    }
+
+    function setFolderInputValueAndFocus(inputEl, nextValue) {
+      inputEl.value = nextValue;
+      surfaceStartFolderValue = nextValue;
+      if (surfaceStartConfirmFolder !== null) {
+        clearSurfaceStartConfirm();
+        syncSurfaceStartControls();
+      }
+      if (typeof inputEl.focus === "function") {
+        inputEl.focus();
+      }
+      if (typeof inputEl.setSelectionRange === "function") {
+        try {
+          inputEl.setSelectionRange(nextValue.length, nextValue.length);
+        } catch (_) {
+        }
+      }
+    }
+
+    function renderFolderCompletions() {
+      const listEl = surfaceStartControls && surfaceStartControls.completeListEl;
+      const inputEl = surfaceStartControls && surfaceStartControls.inputEl;
+      if (!listEl) return;
+      listEl.textContent = "";
+      if (!folderCompleteOpen || folderCompleteMatches.length === 0) {
+        listEl.hidden = true;
+        return;
+      }
+      for (let i = 0; i < folderCompleteMatches.length; i++) {
+        const match = folderCompleteMatches[i];
+        const isActive = i === folderCompleteActiveIndex;
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = isActive
+          ? "surface-switcher-complete-item mono is-active"
+          : "surface-switcher-complete-item mono";
+        item.setAttribute("role", "option");
+        item.setAttribute("aria-selected", isActive ? "true" : "false");
+        item.setAttribute("data-folder-match", match);
+        item.setAttribute("data-folder-index", String(i));
+        item.setAttribute("title", match);
+        item.textContent = formatFolderCompleteLabel(match);
+        if (item.dataset) {
+          item.dataset.folderMatch = match;
+          item.dataset.folderIndex = String(i);
+        }
+        item.addEventListener("mousedown", (e) => {
+          if (e && typeof e.preventDefault === "function") {
+            e.preventDefault();
+          }
+        });
+        item.addEventListener("click", (e) => {
+          if (e && typeof e.preventDefault === "function") {
+            e.preventDefault();
+          }
+          if (e && typeof e.stopPropagation === "function") {
+            e.stopPropagation();
+          }
+          if (inputEl) {
+            applyFolderCompletion(inputEl, match, true);
+          }
+        });
+        listEl.appendChild(item);
+        if (isActive && typeof item.scrollIntoView === "function") {
+          item.scrollIntoView({ block: "nearest" });
+        }
+      }
+      listEl.hidden = false;
+    }
+
+    function closeFolderCompletions() {
+      clearFolderCompleteTimer();
+      folderCompleteReqId += 1;
+      folderCompleteMatches = [];
+      folderCompleteCommonPrefix = null;
+      folderCompleteActiveIndex = -1;
+      folderCompleteOpen = false;
+      folderCompleteQuery = "";
+      folderCompleteExplicitSelection = false;
+      renderFolderCompletions();
+    }
+
+    function applyFolderCompletion(inputEl, filledPath, refreshNextLevel) {
+      clearFolderCompleteTimer();
+      setFolderInputValueAndFocus(inputEl, filledPath);
+      folderCompleteActiveIndex = -1;
+      folderCompleteExplicitSelection = false;
+      if (refreshNextLevel) {
+        folderCompleteMatches = [];
+        folderCompleteCommonPrefix = null;
+        folderCompleteOpen = false;
+        folderCompleteQuery = "";
+        renderFolderCompletions();
+        fetchFolderCompletions(inputEl, filledPath, "type");
+      } else {
+        folderCompleteQuery = filledPath;
+        renderFolderCompletions();
+      }
+    }
+
+    async function fetchFolderCompletions(inputEl, prefix, mode) {
+      if (!inputEl || !shouldFetchFolderCompletions(prefix) || typeof fetch !== "function") {
+        closeFolderCompletions();
+        return;
+      }
+      const reqId = ++folderCompleteReqId;
+      const url = "/api/folders/complete?prefix=" + encodeURIComponent(prefix);
+      let res;
+      try {
+        res = await authFetch(url);
+      } catch (_) {
+        if (reqId === folderCompleteReqId) {
+          closeFolderCompletions();
+        }
+        return;
+      }
+      if (
+        reqId !== folderCompleteReqId ||
+        !surfaceStartControls ||
+        surfaceStartControls.inputEl !== inputEl ||
+        inputEl.value !== prefix
+      ) {
+        return;
+      }
+      if (!res || !res.ok) {
+        folderCompleteMatches = [];
+        folderCompleteCommonPrefix = null;
+        folderCompleteActiveIndex = -1;
+        folderCompleteExplicitSelection = false;
+        folderCompleteOpen = false;
+        folderCompleteQuery = "";
+        renderFolderCompletions();
+        return;
+      }
+      let data;
+      try {
+        data = await res.json();
+      } catch (_) {
+        if (reqId === folderCompleteReqId) {
+          closeFolderCompletions();
+        }
+        return;
+      }
+      if (
+        reqId !== folderCompleteReqId ||
+        !surfaceStartControls ||
+        surfaceStartControls.inputEl !== inputEl ||
+        inputEl.value !== prefix
+      ) {
+        return;
+      }
+      const matches = isPlainObject(data) && Array.isArray(data.matches)
+        ? data.matches.filter(m => typeof m === "string" && m.length > 0)
+        : [];
+      const commonPrefix = isPlainObject(data) && typeof data.common_prefix === "string"
+        ? data.common_prefix
+        : null;
+      folderCompleteMatches = matches;
+      folderCompleteCommonPrefix = commonPrefix;
+      folderCompleteQuery = prefix;
+      folderCompleteActiveIndex = -1;
+      folderCompleteExplicitSelection = false;
+
+      if (matches.length === 0) {
+        folderCompleteOpen = false;
+        renderFolderCompletions();
+        return;
+      }
+
+      if (mode === "tab") {
+        if (matches.length === 1) {
+          applyFolderCompletion(inputEl, matches[0], true);
+          return;
+        }
+        if (typeof commonPrefix === "string" && commonPrefix.length > prefix.length) {
+          folderCompleteOpen = true;
+          applyFolderCompletion(inputEl, commonPrefix, false);
+          return;
+        }
+      }
+
+      folderCompleteOpen = true;
+      renderFolderCompletions();
+    }
+
+    function scheduleFolderCompletions(inputEl) {
+      clearFolderCompleteTimer();
+      folderCompleteActiveIndex = -1;
+      folderCompleteExplicitSelection = false;
+      const value = inputEl ? inputEl.value : "";
+      if (!shouldFetchFolderCompletions(value)) {
+        closeFolderCompletions();
+        return;
+      }
+      folderCompleteDebounceTimer = setTimeout(() => {
+        folderCompleteDebounceTimer = null;
+        if (!surfaceStartControls || surfaceStartControls.inputEl !== inputEl) return;
+        fetchFolderCompletions(inputEl, inputEl.value, "type");
+      }, FOLDER_COMPLETE_DEBOUNCE_MS);
+    }
+
+    function handleFolderInputTab(inputEl, shiftKey) {
+      const currentValue = inputEl ? inputEl.value : "";
+      if (!shouldFetchFolderCompletions(currentValue)) {
+        closeFolderCompletions();
+        return;
+      }
+      if (folderCompleteOpen && folderCompleteQuery === currentValue && folderCompleteMatches.length > 0) {
+        if (shiftKey) {
+          if (folderCompleteActiveIndex <= 0) {
+            folderCompleteActiveIndex = folderCompleteMatches.length - 1;
+          } else {
+            folderCompleteActiveIndex -= 1;
+          }
+          folderCompleteExplicitSelection = false;
+          renderFolderCompletions();
+          return;
+        }
+        if (folderCompleteActiveIndex >= 0 && folderCompleteActiveIndex < folderCompleteMatches.length) {
+          applyFolderCompletion(inputEl, folderCompleteMatches[folderCompleteActiveIndex], true);
+          return;
+        }
+        if (folderCompleteMatches.length === 1) {
+          applyFolderCompletion(inputEl, folderCompleteMatches[0], true);
+          return;
+        }
+        if (
+          typeof folderCompleteCommonPrefix === "string" &&
+          folderCompleteCommonPrefix.length > currentValue.length
+        ) {
+          applyFolderCompletion(inputEl, folderCompleteCommonPrefix, false);
+          return;
+        }
+        folderCompleteActiveIndex = 0;
+        folderCompleteExplicitSelection = false;
+        renderFolderCompletions();
+        return;
+      }
+      clearFolderCompleteTimer();
+      fetchFolderCompletions(inputEl, currentValue, "tab");
+    }
+
     function syncSurfaceStartControls() {
       if (!surfaceStartControls) return;
       const { inputEl, startBtn, hintEl, errEl } = surfaceStartControls;
@@ -1700,6 +1975,7 @@
     }
 
     async function startSurfaceInFolder(inputEl) {
+      closeFolderCompletions();
       const folder = String(inputEl ? inputEl.value : "").trim();
       surfaceStartFolderValue = folder;
       if (!folder) {
@@ -2072,6 +2348,8 @@
       folderInput.setAttribute("list", "surface-start-folders-list");
       folderInput.setAttribute("placeholder", "/path/to/folder");
       folderInput.setAttribute("autocomplete", "off");
+      folderInput.setAttribute("spellcheck", "false");
+      folderInput.spellcheck = false;
       folderInput.value = surfaceStartFolderValue;
       folderInput.disabled = surfaceStarting;
 
@@ -2088,6 +2366,13 @@
       startBtn.type = "button";
       startBtn.className = "surface-switcher-start-btn";
 
+      const completeListEl = document.createElement("div");
+      completeListEl.id = "surface-start-completions";
+      completeListEl.className = "surface-switcher-completions";
+      completeListEl.setAttribute("role", "listbox");
+      completeListEl.setAttribute("aria-label", "Matching folders");
+      completeListEl.hidden = true;
+
       const startHintEl = document.createElement("div");
       startHintEl.className = "surface-switcher-start-hint";
       startHintEl.setAttribute("role", "status");
@@ -2102,13 +2387,75 @@
           clearSurfaceStartConfirm();
           syncSurfaceStartControls();
         }
+        scheduleFolderCompletions(folderInput);
       });
       folderInput.addEventListener("keydown", (e) => {
-        if (e && e.key === "Enter" && !startBtn.disabled) {
+        if (!e || e.isComposing || e.keyCode === 229) return;
+        if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
           if (typeof e.preventDefault === "function") {
             e.preventDefault();
           }
-          startSurfaceInFolder(folderInput);
+          if (!folderInput.disabled) {
+            handleFolderInputTab(folderInput, Boolean(e.shiftKey));
+          }
+          return;
+        }
+        if (e.key === "Escape" && folderCompleteOpen) {
+          if (typeof e.preventDefault === "function") {
+            e.preventDefault();
+          }
+          if (typeof e.stopPropagation === "function") {
+            e.stopPropagation();
+          }
+          closeFolderCompletions();
+          return;
+        }
+        if (
+          (e.key === "ArrowDown" || e.key === "ArrowUp") &&
+          folderCompleteOpen &&
+          folderCompleteMatches.length > 0 &&
+          !e.shiftKey &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.altKey
+        ) {
+          if (typeof e.preventDefault === "function") {
+            e.preventDefault();
+          }
+          const len = folderCompleteMatches.length;
+          if (e.key === "ArrowDown") {
+            folderCompleteActiveIndex = folderCompleteActiveIndex < 0
+              ? 0
+              : (folderCompleteActiveIndex + 1) % len;
+          } else {
+            folderCompleteActiveIndex = folderCompleteActiveIndex < 0
+              ? len - 1
+              : (folderCompleteActiveIndex - 1 + len) % len;
+          }
+          folderCompleteExplicitSelection = true;
+          renderFolderCompletions();
+          return;
+        }
+        if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          if (
+            folderCompleteOpen &&
+            folderCompleteExplicitSelection &&
+            folderCompleteActiveIndex >= 0 &&
+            folderCompleteActiveIndex < folderCompleteMatches.length
+          ) {
+            if (typeof e.preventDefault === "function") {
+              e.preventDefault();
+            }
+            applyFolderCompletion(folderInput, folderCompleteMatches[folderCompleteActiveIndex], true);
+            return;
+          }
+          if (!startBtn.disabled) {
+            if (typeof e.preventDefault === "function") {
+              e.preventDefault();
+            }
+            closeFolderCompletions();
+            startSurfaceInFolder(folderInput);
+          }
         }
       });
       startBtn.addEventListener("click", (e) => {
@@ -2119,15 +2466,23 @@
         startSurfaceInFolder(folderInput);
       });
 
-      surfaceStartControls = { inputEl: folderInput, startBtn, hintEl: startHintEl, errEl: startErrEl };
+      surfaceStartControls = {
+        inputEl: folderInput,
+        startBtn,
+        hintEl: startHintEl,
+        errEl: startErrEl,
+        completeListEl,
+      };
       syncSurfaceStartControls();
 
       startControls.appendChild(folderInput);
       startControls.appendChild(dataList);
       startControls.appendChild(startBtn);
       startRow.appendChild(startControls);
+      startRow.appendChild(completeListEl);
       startRow.appendChild(startHintEl);
       startRow.appendChild(startErrEl);
+      renderFolderCompletions();
       container.appendChild(startRow);
 
       if (stoppedList.length > 0) {
@@ -2200,6 +2555,7 @@
       clearAllSurfaceStopStates();
       reloadAllStaleSummary = "";
       clearSurfaceStartConfirm();
+      closeFolderCompletions();
       if (!surfaceStarting) {
         surfaceStartError = "";
       }

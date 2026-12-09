@@ -37,6 +37,9 @@ const FILES_MIN_LIMIT: usize = 1;
 const FILES_MAX_LIMIT: usize = 50;
 const FILES_WALK_MAX_PATHS: usize = 10_000;
 const FILES_WALK_EXCLUDED_DIRS: &[&str] = &[".git", ".wt", "target", "node_modules"];
+const FOLDER_COMPLETE_MAX_MATCHES: usize = 30;
+const PROTECTED_CREDENTIAL_DIR_NAMES: &[&str] =
+    &[".ssh", ".aws", ".azure", ".gnupg", ".kube", ".codex"];
 
 /// Hook allowing callers and tests to override provider health probing for a surface.
 pub type ProviderHealthChecker =
@@ -1824,6 +1827,259 @@ fn handle_files(surface: &Surface, req: &Request, now: u64) -> Response {
         &serde_json::json!({
             "files": files,
             "total": total,
+        }),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FolderCompleteResponse {
+    matches: Vec<String>,
+    common_prefix: Option<String>,
+}
+
+fn empty_folder_complete() -> FolderCompleteResponse {
+    FolderCompleteResponse {
+        matches: Vec::new(),
+        common_prefix: None,
+    }
+}
+
+fn is_protected_dir_name(name: &str) -> bool {
+    PROTECTED_CREDENTIAL_DIR_NAMES
+        .iter()
+        .any(|denied| name.eq_ignore_ascii_case(denied))
+}
+
+fn path_has_protected_dir_name(path: &Path) -> bool {
+    path.components().any(|comp| match comp {
+        std::path::Component::Normal(part) => part.to_str().is_some_and(is_protected_dir_name),
+        _ => false,
+    })
+}
+
+fn collect_denied_paths(home: Option<&Path>) -> Vec<PathBuf> {
+    let Some(home_dir) = home.filter(|p| !p.as_os_str().is_empty()) else {
+        return Vec::new();
+    };
+    let mut denied = Vec::new();
+    for path in blyte_agent::sandbox::read_denied(home_dir) {
+        if let Ok(canon) = std::fs::canonicalize(&path) {
+            if canon != path {
+                denied.push(canon);
+            }
+        }
+        denied.push(path);
+    }
+    if let Ok(home_canon) = std::fs::canonicalize(home_dir) {
+        if home_canon != home_dir {
+            for path in blyte_agent::sandbox::read_denied(&home_canon) {
+                if !denied.contains(&path) {
+                    denied.push(path);
+                }
+            }
+        }
+    }
+    denied
+}
+
+fn is_protected_completion_path(path: &Path, denied_paths: &[PathBuf]) -> bool {
+    if path_has_protected_dir_name(path) {
+        return true;
+    }
+    if denied_paths.iter().any(|denied| path.starts_with(denied)) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        if path_has_protected_dir_name(&canon) {
+            return true;
+        }
+        if denied_paths.iter().any(|denied| canon.starts_with(denied)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn longest_common_prefix(paths: &[String]) -> Option<String> {
+    let first = paths.first()?;
+    let mut prefix_len = first.len();
+    for path in &paths[1..] {
+        prefix_len = first[..prefix_len]
+            .char_indices()
+            .zip(path.chars())
+            .take_while(|((_, a), b)| a == b)
+            .last()
+            .map(|((idx, ch), _)| idx + ch.len_utf8())
+            .unwrap_or(0);
+        if prefix_len == 0 {
+            break;
+        }
+    }
+    Some(first[..prefix_len].to_string())
+}
+
+fn split_folder_completion_prefix<'a>(
+    prefix: &'a str,
+    home: Option<&Path>,
+) -> Option<(PathBuf, &'a str, String)> {
+    if prefix.is_empty() || prefix.contains('\0') {
+        return None;
+    }
+    if let Some(rest) = prefix.strip_prefix("~/") {
+        let home_dir = home.filter(|p| !p.as_os_str().is_empty())?;
+        if rest.is_empty() {
+            return Some((home_dir.to_path_buf(), "", "~/".to_string()));
+        }
+        if let Some(rel_parent) = rest.strip_suffix('/') {
+            let trimmed = rel_parent.trim_start_matches('/');
+            let parent_dir = if trimmed.is_empty() {
+                home_dir.to_path_buf()
+            } else {
+                home_dir.join(trimmed)
+            };
+            return Some((parent_dir, "", prefix.to_string()));
+        }
+        return match rest.rfind('/') {
+            Some(idx) => {
+                let rel_parent = &rest[..idx];
+                let name_prefix = &rest[idx + 1..];
+                let trimmed = rel_parent.trim_start_matches('/');
+                let parent_dir = if trimmed.is_empty() {
+                    home_dir.to_path_buf()
+                } else {
+                    home_dir.join(trimmed)
+                };
+                Some((parent_dir, name_prefix, format!("~/{rel_parent}/")))
+            }
+            None => Some((home_dir.to_path_buf(), rest, "~/".to_string())),
+        };
+    }
+    if !prefix.starts_with('/') {
+        return None;
+    }
+    if prefix == "/" {
+        return Some((PathBuf::from("/"), "", "/".to_string()));
+    }
+    if let Some(parent_str) = prefix.strip_suffix('/') {
+        let parent_dir = if parent_str.is_empty() {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from(parent_str)
+        };
+        return Some((parent_dir, "", prefix.to_string()));
+    }
+    let idx = prefix.rfind('/')?;
+    let name_prefix = &prefix[idx + 1..];
+    if idx == 0 {
+        Some((PathBuf::from("/"), name_prefix, "/".to_string()))
+    } else {
+        let parent_str = &prefix[..idx];
+        Some((
+            PathBuf::from(parent_str),
+            name_prefix,
+            format!("{parent_str}/"),
+        ))
+    }
+}
+
+fn complete_folders_with_home(prefix: &str, home: Option<&Path>) -> FolderCompleteResponse {
+    if prefix == "~" {
+        let Some(home_dir) = home.filter(|p| !p.as_os_str().is_empty()) else {
+            return empty_folder_complete();
+        };
+        if std::fs::metadata(home_dir).is_ok_and(|meta| meta.is_dir()) {
+            return FolderCompleteResponse {
+                matches: vec!["~/".to_string()],
+                common_prefix: Some("~/".to_string()),
+            };
+        }
+        return empty_folder_complete();
+    }
+    let Some((parent_dir, name_prefix, display_parent)) =
+        split_folder_completion_prefix(prefix, home)
+    else {
+        return empty_folder_complete();
+    };
+    let denied_paths = collect_denied_paths(home);
+    if is_protected_completion_path(&parent_dir, &denied_paths) {
+        return empty_folder_complete();
+    }
+    let Ok(entries) = std::fs::read_dir(&parent_dir) else {
+        return empty_folder_complete();
+    };
+    let include_dotfiles = name_prefix.starts_with('.');
+    let name_prefix_lower = name_prefix.to_lowercase();
+    let mut candidates: Vec<String> = Vec::new();
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') && !include_dotfiles {
+            continue;
+        }
+        if is_protected_dir_name(name) {
+            continue;
+        }
+        if !name_prefix.is_empty() && !name.to_lowercase().starts_with(&name_prefix_lower) {
+            continue;
+        }
+        let entry_path = entry.path();
+        if !std::fs::metadata(&entry_path).is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        if is_protected_completion_path(&entry_path, &denied_paths) {
+            continue;
+        }
+        candidates.push(name.to_string());
+    }
+
+    let mut matched: Vec<String> = if cfg!(target_os = "macos") || name_prefix.is_empty() {
+        candidates
+    } else {
+        let exact: Vec<String> = candidates
+            .iter()
+            .filter(|name| name.starts_with(name_prefix))
+            .cloned()
+            .collect();
+        if !exact.is_empty() {
+            exact
+        } else {
+            candidates
+        }
+    };
+
+    matched.sort_by(|a, b| {
+        a.to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+
+    let mut full_paths: Vec<String> = matched
+        .into_iter()
+        .map(|name| format!("{display_parent}{name}/"))
+        .collect();
+    let common_prefix = longest_common_prefix(&full_paths);
+    full_paths.truncate(FOLDER_COMPLETE_MAX_MATCHES);
+
+    FolderCompleteResponse {
+        matches: full_paths,
+        common_prefix,
+    }
+}
+
+fn handle_folders_complete(req: &Request) -> Response {
+    let prefix = req.query_value("prefix").unwrap_or("");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let result = complete_folders_with_home(prefix, home.as_deref());
+    Response::json(
+        200,
+        &serde_json::json!({
+            "matches": result.matches,
+            "common_prefix": result.common_prefix,
         }),
     )
 }
@@ -4821,6 +5077,7 @@ enum ApiGetHandler {
     Requests,
     Map,
     Files,
+    FoldersComplete,
     RunDiff,
     RunLog,
     Usage,
@@ -4836,6 +5093,7 @@ const API_GET_ROUTES: &[(&str, ApiGetHandler)] = &[
     ("/api/requests", ApiGetHandler::Requests),
     ("/api/map", ApiGetHandler::Map),
     ("/api/files", ApiGetHandler::Files),
+    ("/api/folders/complete", ApiGetHandler::FoldersComplete),
     ("/api/runs/{id}/diff", ApiGetHandler::RunDiff),
     ("/api/runs/{id}/log", ApiGetHandler::RunLog),
     ("/api/usage", ApiGetHandler::Usage),
@@ -5251,6 +5509,7 @@ fn route_inner(
                 ApiGetHandler::Requests => handle_requests(surface),
                 ApiGetHandler::Map => handle_map(surface),
                 ApiGetHandler::Files => handle_files(surface, req, now),
+                ApiGetHandler::FoldersComplete => handle_folders_complete(req),
                 ApiGetHandler::RunDiff => handle_run_diff(surface, id.unwrap_or("")),
                 ApiGetHandler::RunLog => handle_run_log(surface, id.unwrap_or(""), req, now),
                 ApiGetHandler::Usage => handle_usage(req, now),
@@ -7834,5 +8093,97 @@ mod tests {
                 && nonzero_err.contains(&dir.path().display().to_string()),
             "unexpected nonzero error: {nonzero_err}"
         );
+    }
+
+    #[test]
+    fn complete_folders_with_home_expands_tilde_skips_protected_handles_symlinks_and_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join("repos/blyte")).unwrap();
+        std::fs::create_dir_all(home.join("repos/blue-app")).unwrap();
+        std::fs::create_dir_all(home.join("repos/zeta-app")).unwrap();
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::create_dir_all(home.join(".aws")).unwrap();
+        std::fs::create_dir_all(home.join(".gnupg")).unwrap();
+        std::fs::create_dir_all(home.join(".config/gcloud")).unwrap();
+        std::fs::create_dir_all(home.join(".config/git")).unwrap();
+        std::fs::create_dir_all(home.join(".hidden")).unwrap();
+        std::fs::write(home.join("repos/blue-file.txt"), "not a dir\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(home.join("repos/zeta-app"), home.join("repos/link-to-dir"))
+                .unwrap();
+            std::os::unix::fs::symlink(
+                home.join("repos/blue-file.txt"),
+                home.join("repos/link-to-file"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                home.join("repos/does-not-exist"),
+                home.join("repos/broken-link"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(home.join(".ssh"), home.join("repos/link-to-ssh")).unwrap();
+        }
+
+        let tilde_only = complete_folders_with_home("~", Some(&home));
+        assert_eq!(tilde_only.matches, vec!["~/"]);
+        assert_eq!(tilde_only.common_prefix.as_deref(), Some("~/"));
+
+        let tilde_slash = complete_folders_with_home("~/", Some(&home));
+        assert_eq!(tilde_slash.matches, vec!["~/repos/"]);
+        assert_eq!(tilde_slash.common_prefix.as_deref(), Some("~/repos/"));
+
+        let tilde_dot = complete_folders_with_home("~/.", Some(&home));
+        assert_eq!(tilde_dot.matches, vec!["~/.config/", "~/.hidden/"]);
+        assert_eq!(tilde_dot.common_prefix.as_deref(), Some("~/."));
+
+        let tilde_config = complete_folders_with_home("~/.config/", Some(&home));
+        assert_eq!(tilde_config.matches, vec!["~/.config/git/"]);
+        assert_eq!(
+            tilde_config.common_prefix.as_deref(),
+            Some("~/.config/git/")
+        );
+
+        let tilde_ssh = complete_folders_with_home("~/.ssh/", Some(&home));
+        assert!(tilde_ssh.matches.is_empty());
+        assert_eq!(tilde_ssh.common_prefix, None);
+
+        let tilde_repos_bl = complete_folders_with_home("~/repos/bl", Some(&home));
+        assert_eq!(
+            tilde_repos_bl.matches,
+            vec!["~/repos/blue-app/", "~/repos/blyte/"]
+        );
+        assert_eq!(tilde_repos_bl.common_prefix.as_deref(), Some("~/repos/bl"));
+
+        #[cfg(unix)]
+        {
+            let tilde_repos_link = complete_folders_with_home("~/repos/link", Some(&home));
+            assert_eq!(tilde_repos_link.matches, vec!["~/repos/link-to-dir/"]);
+            assert_eq!(
+                tilde_repos_link.common_prefix.as_deref(),
+                Some("~/repos/link-to-dir/")
+            );
+            let tilde_repos_broken = complete_folders_with_home("~/repos/broken", Some(&home));
+            assert!(tilde_repos_broken.matches.is_empty());
+            assert_eq!(tilde_repos_broken.common_prefix, None);
+        }
+
+        let many = dir.path().join("many");
+        for i in 0..35 {
+            std::fs::create_dir_all(many.join(format!("proj-{i:02}"))).unwrap();
+        }
+        let many_prefix = format!("{}/", many.display());
+        let capped = complete_folders_with_home(&many_prefix, Some(&home));
+        assert_eq!(capped.matches.len(), FOLDER_COMPLETE_MAX_MATCHES);
+        assert_eq!(
+            capped.common_prefix.as_deref(),
+            Some(format!("{many_prefix}proj-").as_str())
+        );
+
+        let no_home = complete_folders_with_home("~/repos/", None);
+        assert!(no_home.matches.is_empty());
+        assert_eq!(no_home.common_prefix, None);
     }
 }
