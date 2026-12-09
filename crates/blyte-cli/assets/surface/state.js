@@ -816,6 +816,9 @@
       disconnectSessionStream();
       cancelStreamingDraftFrame();
       cancelStreamingShellFrame();
+      if (typeof closeAtFilePopover === "function") {
+        closeAtFilePopover();
+      }
       if (typeof dismissAttentionToast === "function") {
         dismissAttentionToast();
       }
@@ -938,6 +941,17 @@
       }
       if (hasOwn(data, "yolo") && data.yolo !== undefined && typeof data.yolo !== "boolean") {
         return route + ": invalid field yolo";
+      }
+      if (
+        hasOwn(data, "git_branch") &&
+        data.git_branch !== null &&
+        data.git_branch !== undefined &&
+        typeof data.git_branch !== "string"
+      ) {
+        return route + ": invalid field git_branch";
+      }
+      if (hasOwn(data, "git_dirty") && data.git_dirty !== undefined && typeof data.git_dirty !== "boolean") {
+        return route + ": invalid field git_dirty";
       }
       if (hasOwn(data, "streaming_draft") && data.streaming_draft !== null && data.streaming_draft !== undefined) {
         if (
@@ -2335,6 +2349,7 @@
       if (typeof cancelStreamingShellFrame === "function") cancelStreamingShellFrame();
       if (typeof removePendingShellCard === "function") removePendingShellCard();
       if (typeof revokeAllMessageObjectUrls === "function") revokeAllMessageObjectUrls();
+      if (typeof closeAtFilePopover === "function") closeAtFilePopover();
 
       sessionState = null;
       hasAppliedInitialSession = false;
@@ -2495,6 +2510,7 @@
           noRepoEl.innerHTML = "";
           noRepoEl.hidden = true;
         }
+        renderSurfaceBranch(null, false);
         const jumpBtn = document.getElementById("chat-jump-latest");
         if (jumpBtn) jumpBtn.hidden = true;
         if (typeof setHeaderError === "function") setHeaderError("");
@@ -2559,6 +2575,11 @@
           }
         }
         updateDocumentTitle(displayName);
+      }
+      if (targetEntry && typeof targetEntry.branch === "string" && targetEntry.branch.trim()) {
+        renderSurfaceBranch(targetEntry.branch, targetEntry.git_dirty === true);
+      } else {
+        renderSurfaceBranch(null, false);
       }
 
       renderWorkspaceRail(state.surfacesList);
@@ -3350,6 +3371,31 @@
       return (ms / 1000).toFixed(1) + "s";
     }
 
+    function renderSurfaceBranch(gitBranch, gitDirty) {
+      if (typeof document === "undefined") return;
+      const branchEl = document.getElementById("surface-branch");
+      if (!branchEl) return;
+      const branch = typeof gitBranch === "string" ? gitBranch.trim() : "";
+      if (!branch) {
+        branchEl.hidden = true;
+        branchEl.innerHTML = "";
+        if (typeof branchEl.removeAttribute === "function") {
+          branchEl.removeAttribute("title");
+        }
+        return;
+      }
+      const dirty = gitDirty === true;
+      branchEl.hidden = false;
+      const dirtyHtml = dirty
+        ? '<span class="surface-branch-dirty" title="Uncommitted changes" aria-label="Uncommitted changes">*</span>'
+        : "";
+      branchEl.innerHTML =
+        '<span class="surface-branch-name">' + escapeHtml(branch) + "</span>" + dirtyHtml;
+      if (typeof branchEl.setAttribute === "function") {
+        branchEl.setAttribute("title", dirty ? branch + " (uncommitted changes)" : branch);
+      }
+    }
+
     function applySessionState(data, syncBusy) {
       const prevBusy = sessionBusy;
       const wasPendingApproval = hasPendingApproval();
@@ -3423,6 +3469,7 @@
         noRepoEl.innerHTML = notice;
         noRepoEl.hidden = !notice;
       }
+      renderSurfaceBranch(data.git_branch, data.git_dirty);
       if (typeof data.surface_name === "string" && data.surface_name) {
         updateDocumentTitle(data.surface_name);
       }

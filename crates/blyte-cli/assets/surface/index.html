@@ -14,6 +14,7 @@
     <aside id="workspace-rail" class="workspace-rail" aria-label="Running surfaces" hidden>
       <div class="workspace-rail-head">
         <span class="workspace-rail-title">Surfaces</span>
+        <button id="workspace-rail-add" class="workspace-rail-add" type="button" title="Open or create surface (Cmd+Shift+O)" aria-label="Open or create surface">+</button>
       </div>
       <div id="workspace-rail-list" class="workspace-rail-list" role="list"></div>
     </aside>
@@ -64,6 +65,7 @@
             <button id="surface-waiting-alert" class="surface-waiting-alert" type="button" hidden></button>
             <div id="surface-switcher-list" class="surface-switcher-list" role="listbox" aria-label="Running surfaces" hidden></div>
           </div>
+          <span id="surface-branch" class="surface-branch" hidden></span>
           <button id="surface-reload" class="btn btn-warn surface-reload-btn" type="button" hidden>Reload</button>
           <button id="reload-all-topbar-btn" class="btn btn-warn reload-all-topbar-btn" type="button" hidden></button>
           <span id="no-repo-badge" class="no-repo-badge" hidden></span>
@@ -297,6 +299,7 @@
             <span class="composer-shell-note">Runs in the repository root and triggers a model response when finished</span>
           </div>
           <form id="conversation-form" class="composer">
+            <div id="at-file-popover" class="at-file-popover" role="listbox" aria-label="File suggestions" hidden></div>
             <div class="composer-row">
               <textarea id="conversation-input" rows="3" placeholder="Message the conversation model... (Shift+Return for a new line, or start with ! to run a shell command)" autocomplete="off"></textarea>
               <button type="submit" id="conversation-send" class="btn btn-primary">Send</button>

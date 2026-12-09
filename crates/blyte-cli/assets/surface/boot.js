@@ -200,6 +200,19 @@
           toggleWorkspaceRail();
         });
       }
+      const railAddBtn = document.getElementById("workspace-rail-add");
+      if (railAddBtn) {
+        railAddBtn.addEventListener("click", (e) => {
+          if (e && typeof e.stopPropagation === "function") {
+            e.stopPropagation();
+          }
+          if (typeof openNewSurfaceFlow === "function") {
+            openNewSurfaceFlow();
+          } else if (typeof openSurfaceSwitcher === "function") {
+            openSurfaceSwitcher({ focusStartFolder: true });
+          }
+        });
+      }
       const railListEl = document.getElementById("workspace-rail-list");
       if (railListEl) {
         railListEl.addEventListener("click", (e) => {
@@ -271,6 +284,52 @@
       convInput.addEventListener("keydown", handleComposerKeydown);
       convInput.addEventListener("paste", handleComposerPaste);
       convInput.addEventListener("input", handleComposerInput);
+      convInput.addEventListener("click", () => {
+        if (atFilePopoverOpen && !detectAtFileToken(convInput)) {
+          closeAtFilePopover();
+        }
+      });
+
+      const atFilePopover = document.getElementById("at-file-popover");
+      if (atFilePopover) {
+        atFilePopover.addEventListener("mousedown", (e) => {
+          if (e && typeof e.preventDefault === "function") {
+            e.preventDefault();
+          }
+        });
+        atFilePopover.addEventListener("click", (e) => {
+          const item = e.target && typeof e.target.closest === "function"
+            ? e.target.closest("[data-at-file-index]")
+            : null;
+          if (!item) return;
+          const rawIdx = item.dataset && item.dataset.atFileIndex !== undefined
+            ? item.dataset.atFileIndex
+            : (typeof item.getAttribute === "function" ? item.getAttribute("data-at-file-index") : null);
+          const idx = Number(rawIdx);
+          if (Number.isInteger(idx)) {
+            selectAtFileItem(idx);
+          }
+        });
+      }
+
+      if (typeof document.addEventListener === "function") {
+        document.addEventListener("click", (e) => {
+          if (!atFilePopoverOpen) return;
+          const popover = document.getElementById("at-file-popover");
+          const inputEl = document.getElementById("conversation-input");
+          if (popover && e.target && typeof popover.contains === "function" && popover.contains(e.target)) {
+            return;
+          }
+          if (
+            inputEl &&
+            e.target &&
+            (e.target === inputEl || (typeof inputEl.contains === "function" && inputEl.contains(e.target)))
+          ) {
+            return;
+          }
+          closeAtFilePopover();
+        });
+      }
 
       if (typeof document.addEventListener === "function") {
         document.addEventListener("dragenter", (e) => {

@@ -25937,3 +25937,635 @@ const assert = require("assert");
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn composer_at_file_autocomplete_navigation_selection_and_escape() {
+    let html = load_surface_html();
+    assert!(
+        html.contains("id=\"at-file-popover\"") && html.contains("role=\"listbox\""),
+        "surface page must include #at-file-popover with role=listbox"
+    );
+    assert!(
+        html.contains(".at-file-popover {")
+            && html.contains(".at-file-dir {")
+            && html.contains(".at-file-name {"),
+        "surface CSS must style .at-file-popover, .at-file-dir, and .at-file-name"
+    );
+
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  function makeStubEl(id) {
+    const attrs = new Map();
+    const classes = new Set();
+    const listeners = new Map();
+    return {
+      id,
+      tagName: id === "conversation-input" ? "TEXTAREA" : "DIV",
+      value: "",
+      selectionStart: 0,
+      selectionEnd: 0,
+      scrollHeight: 60,
+      hidden: id === "at-file-popover",
+      disabled: false,
+      innerHTML: "",
+      textContent: "",
+      style: {},
+      dataset: {},
+      focusCount: 0,
+      submitCount: 0,
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
+        contains(c) { return classes.has(c); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      setSelectionRange(s, e) {
+        this.selectionStart = s;
+        this.selectionEnd = e;
+      },
+      focus() { this.focusCount += 1; },
+      requestSubmit() { this.submitCount += 1; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      contains(target) { return target === this; },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      listeners,
+    };
+  }
+
+  const elements = {};
+  function getEl(id) {
+    if (!elements[id]) elements[id] = makeStubEl(id);
+    return elements[id];
+  }
+  const docListeners = new Map();
+
+  global.window = {
+    innerHeight: 800,
+    location: { origin: "http://127.0.0.1:4100", href: "http://127.0.0.1:4100/", hash: "", pathname: "/", search: "" },
+    addEventListener() {},
+  };
+  global.document = {
+    getElementById(id) { return getEl(id); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener(ev, fn) {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    },
+  };
+
+  bindEvents();
+
+  const convInput = getEl("conversation-input");
+  const convForm = getEl("conversation-form");
+  const popover = getEl("at-file-popover");
+
+  surfaceToken = "tok-at-files";
+  hostSurfaceId = "surf-host";
+  activeSurfaceId = "surf-host";
+  pollingStopped = false;
+  composerHistory.push("previous composer message");
+
+  const fetched = [];
+  let cancelCalls = 0;
+  let pendingResolvers = [];
+
+  global.fetch = (url, opts) => {
+    fetched.push({ url, headers: opts && opts.headers ? opts.headers : {} });
+    if (url === "/api/session/cancel") {
+      cancelCalls += 1;
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        async json() { return { cancelled: true, kind: "turn" }; },
+      });
+    }
+    if (url === "/api/files?q=serve&limit=12") {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            files: [
+              "crates/blyte-cli/src/serve.rs",
+              "crates/blyte-cli/src/serve_events.rs",
+              "README.md",
+            ],
+            total: 3,
+          };
+        },
+      });
+    }
+    if (url.startsWith("/api/proxy/surf-other/api/files?q=prox&limit=12")) {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        async json() {
+          return { files: ["src/proxy.rs"], total: 1 };
+        },
+      });
+    }
+    if (url === "/api/files?q=slow&limit=12" || url === "/api/files?q=fast&limit=12") {
+      return new Promise((resolve) => {
+        pendingResolvers.push({ url, resolve });
+      });
+    }
+    return Promise.reject(new Error("unexpected fetch: " + url));
+  };
+
+  convInput.value = "check @serve";
+  convInput.setSelectionRange(convInput.value.length, convInput.value.length);
+  handleComposerInput();
+
+  await new Promise((r) => setTimeout(r, 110));
+
+  assert.strictEqual(fetched.length, 1);
+  assert.strictEqual(fetched[0].url, "/api/files?q=serve&limit=12");
+  assert.strictEqual(fetched[0].headers[TOKEN_HEADER], "tok-at-files");
+  assert.strictEqual(atFilePopoverOpen, true);
+  assert.strictEqual(popover.hidden, false);
+  assert.ok(popover.innerHTML.includes('<span class="at-file-dir">crates/blyte-cli/src/</span>'), popover.innerHTML);
+  assert.ok(popover.innerHTML.includes('<span class="at-file-name">serve.rs</span>'), popover.innerHTML);
+  assert.strictEqual(atFileActiveIndex, 0);
+
+  let downPrevented = false;
+  handleComposerKeydown({
+    key: "ArrowDown",
+    preventDefault() { downPrevented = true; },
+  });
+  assert.strictEqual(downPrevented, true);
+  assert.strictEqual(atFileActiveIndex, 1);
+  assert.strictEqual(convInput.value, "check @serve");
+
+  let enterPrevented = false;
+  handleComposerKeydown({
+    key: "Enter",
+    preventDefault() { enterPrevented = true; },
+  });
+  assert.strictEqual(enterPrevented, true);
+  assert.strictEqual(convForm.submitCount, 0);
+  assert.strictEqual(atFilePopoverOpen, false);
+  assert.strictEqual(popover.hidden, true);
+  assert.strictEqual(convInput.value, "check crates/blyte-cli/src/serve_events.rs ");
+  assert.strictEqual(convInput.selectionStart, convInput.value.length);
+  assert.ok(convInput.focusCount >= 1);
+
+  convInput.value = "@serve";
+  convInput.setSelectionRange(convInput.value.length, convInput.value.length);
+  handleComposerInput();
+  await new Promise((r) => setTimeout(r, 110));
+  assert.strictEqual(atFilePopoverOpen, true);
+
+  let tabPrevented = false;
+  handleComposerKeydown({
+    key: "Tab",
+    preventDefault() { tabPrevented = true; },
+  });
+  assert.strictEqual(tabPrevented, true);
+  assert.strictEqual(convInput.value, "crates/blyte-cli/src/serve.rs ");
+  assert.strictEqual(atFilePopoverOpen, false);
+
+  convInput.value = "open @serve";
+  convInput.setSelectionRange(convInput.value.length, convInput.value.length);
+  handleComposerInput();
+  await new Promise((r) => setTimeout(r, 110));
+  assert.strictEqual(atFilePopoverOpen, true);
+
+  const focusBeforeClick = convInput.focusCount;
+  const clickListener = popover.listeners.get("click")[0];
+  clickListener({
+    target: {
+      closest(sel) {
+        if (sel === "[data-at-file-index]") {
+          return { dataset: { atFileIndex: "2" } };
+        }
+        return null;
+      },
+    },
+  });
+  assert.strictEqual(convInput.value, "open README.md ");
+  assert.strictEqual(atFilePopoverOpen, false);
+  assert.strictEqual(convInput.focusCount, focusBeforeClick + 1);
+
+  convInput.value = "!cat @serve";
+  convInput.setSelectionRange(convInput.value.length, convInput.value.length);
+  const fetchCountBeforeShell = fetched.length;
+  handleComposerInput();
+  await new Promise((r) => setTimeout(r, 110));
+  assert.strictEqual(fetched.length, fetchCountBeforeShell);
+  assert.strictEqual(atFilePopoverOpen, false);
+
+  convInput.value = "@serve";
+  convInput.setSelectionRange(convInput.value.length, convInput.value.length);
+  handleComposerInput();
+  await new Promise((r) => setTimeout(r, 110));
+  assert.strictEqual(atFilePopoverOpen, true);
+
+  sessionBusy = true;
+  let globalEscPrevented = false;
+  handleGlobalKeydown({
+    key: "Escape",
+    preventDefault() { globalEscPrevented = true; },
+  });
+  assert.strictEqual(globalEscPrevented, true);
+  assert.strictEqual(atFilePopoverOpen, false);
+  assert.strictEqual(popover.hidden, true);
+  assert.strictEqual(cancelCalls, 0);
+
+  convInput.value = "@serve";
+  convInput.setSelectionRange(convInput.value.length, convInput.value.length);
+  handleComposerInput();
+  await new Promise((r) => setTimeout(r, 110));
+  assert.strictEqual(atFilePopoverOpen, true);
+
+  let composerEscPrevented = false;
+  let composerEscStopped = false;
+  handleComposerKeydown({
+    key: "Escape",
+    preventDefault() { composerEscPrevented = true; },
+    stopPropagation() { composerEscStopped = true; },
+  });
+  assert.strictEqual(composerEscPrevented, true);
+  assert.strictEqual(composerEscStopped, true);
+  assert.strictEqual(atFilePopoverOpen, false);
+  assert.strictEqual(cancelCalls, 0);
+  sessionBusy = false;
+
+  pendingResolvers = [];
+  convInput.value = "@slow";
+  convInput.setSelectionRange(convInput.value.length, convInput.value.length);
+  handleComposerInput();
+  await new Promise((r) => setTimeout(r, 110));
+  assert.strictEqual(pendingResolvers.length, 1);
+
+  convInput.value = "@fast";
+  convInput.setSelectionRange(convInput.value.length, convInput.value.length);
+  handleComposerInput();
+  await new Promise((r) => setTimeout(r, 110));
+  assert.strictEqual(pendingResolvers.length, 2);
+
+  pendingResolvers[1].resolve({
+    ok: true,
+    status: 200,
+    async json() { return { files: ["src/fast.rs"], total: 1 }; },
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.deepStrictEqual(atFileItems, ["src/fast.rs"]);
+
+  pendingResolvers[0].resolve({
+    ok: true,
+    status: 200,
+    async json() { return { files: ["src/slow.rs"], total: 1 }; },
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.deepStrictEqual(atFileItems, ["src/fast.rs"]);
+
+  activeSurfaceId = "surf-other";
+  convInput.value = "@prox";
+  convInput.setSelectionRange(convInput.value.length, convInput.value.length);
+  handleComposerInput();
+  await new Promise((r) => setTimeout(r, 110));
+  assert.strictEqual(fetched[fetched.length - 1].url, "/api/proxy/surf-other/api/files?q=prox&limit=12");
+  assert.deepStrictEqual(atFileItems, ["src/proxy.rs"]);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn workspace_rail_add_button_opens_switcher_and_focuses_start_folder() {
+    let html = load_surface_html();
+    assert!(
+        html.contains("id=\"workspace-rail-add\"")
+            && html.contains("title=\"Open or create surface (Cmd+Shift+O)\"")
+            && html.contains("aria-label=\"Open or create surface\""),
+        "surface HTML must contain #workspace-rail-add with expected title and aria-label"
+    );
+    assert!(
+        html.contains(".workspace-rail-add {"),
+        "surface CSS must style .workspace-rail-add"
+    );
+
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  function makeDomEl(tag, id) {
+    const attrs = new Map();
+    const classes = new Set();
+    const listeners = new Map();
+    return {
+      tagName: tag.toUpperCase(),
+      id: id || "",
+      className: "",
+      type: "",
+      value: "",
+      hidden: id === "surface-switcher-list",
+      disabled: false,
+      dataset: {},
+      style: {},
+      children: [],
+      focusCount: 0,
+      scrollIntoViewCount: 0,
+      _text: "",
+      get textContent() { return this._text; },
+      set textContent(v) {
+        this._text = String(v);
+        if (this._text === "") this.children = [];
+      },
+      innerHTML: "",
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
+        contains(c) { return classes.has(c); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(child) { this.children.push(child); return child; },
+      focus() { this.focusCount += 1; },
+      scrollIntoView() { this.scrollIntoViewCount += 1; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      contains(target) {
+        if (target === this) return true;
+        return this.children.some(c => typeof c.contains === "function" && c.contains(target));
+      },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      listeners,
+    };
+  }
+
+  function collectNodes(root, out = []) {
+    for (const child of root.children) {
+      out.push(child);
+      collectNodes(child, out);
+    }
+    return out;
+  }
+
+  const elements = {};
+  function getEl(id) {
+    if (!elements[id]) elements[id] = makeDomEl("div", id);
+    return elements[id];
+  }
+  const docListeners = new Map();
+
+  global.window = {
+    innerHeight: 800,
+    location: { origin: "http://127.0.0.1:4100", href: "http://127.0.0.1:4100/", hash: "", pathname: "/", search: "" },
+    addEventListener() {},
+  };
+  global.document = {
+    createElement(tag) { return makeDomEl(tag, ""); },
+    getElementById(id) {
+      if (id === "surface-start-folder") {
+        const nodes = collectNodes(getEl("surface-switcher-list"));
+        return nodes.find(n => n.id === "surface-start-folder") || null;
+      }
+      return getEl(id);
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener(ev, fn) {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    },
+  };
+
+  global.fetch = async (url) => {
+    if (url === "/api/surfaces") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            surfaces: [
+              {
+                id: "surf-1",
+                name: "repo-a",
+                root: "/tmp/repo-a",
+                branch: "main",
+                doing: "",
+                state: "idle",
+                current: true,
+                url: "http://127.0.0.1:4100/",
+              },
+            ],
+            stopped: [],
+            folders: [],
+          };
+        },
+      };
+    }
+    throw new Error("unexpected fetch: " + url);
+  };
+
+  bindEvents();
+
+  const railAddBtn = getEl("workspace-rail-add");
+  const switcherList = getEl("surface-switcher-list");
+  assert.strictEqual(surfaceSwitcherOpen, false);
+  assert.strictEqual(switcherList.hidden, true);
+
+  let stopped = false;
+  const clickEvent = {
+    target: railAddBtn,
+    stopPropagation() { stopped = true; },
+  };
+  railAddBtn.listeners.get("click")[0](clickEvent);
+  if (!stopped) {
+    for (const fn of (docListeners.get("click") || [])) {
+      fn(clickEvent);
+    }
+  }
+
+  assert.strictEqual(stopped, true);
+  assert.strictEqual(surfaceSwitcherOpen, true);
+  assert.strictEqual(switcherList.hidden, false);
+
+  const initialFolderInput = document.getElementById("surface-start-folder");
+  assert.ok(initialFolderInput, "start-in-folder input must be rendered immediately");
+  assert.ok(initialFolderInput.focusCount >= 1, "start-in-folder input must be focused immediately");
+
+  await new Promise((r) => setImmediate(r));
+
+  assert.strictEqual(surfaceSwitcherOpen, true);
+  assert.strictEqual(switcherList.hidden, false);
+  const refreshedFolderInput = document.getElementById("surface-start-folder");
+  assert.ok(refreshedFolderInput, "start-in-folder input must remain present after /api/surfaces resolves");
+  assert.ok(refreshedFolderInput.focusCount >= 1, "start-in-folder input must be focused after refresh");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn surface_branch_pill_renders_dirty_clean_hidden_and_switches() {
+    let html = load_surface_html();
+    let switcher_wrap_idx = html
+        .find("id=\"surface-switcher-wrap\"")
+        .expect("surface HTML must contain #surface-switcher-wrap");
+    let branch_idx = html
+        .find("id=\"surface-branch\"")
+        .expect("surface HTML must contain #surface-branch");
+    assert!(
+        branch_idx > switcher_wrap_idx,
+        "#surface-branch must appear right beside #surface-switcher-wrap"
+    );
+    assert!(
+        html.contains(".surface-branch {") && html.contains(".surface-branch-dirty {"),
+        "surface CSS must style .surface-branch and .surface-branch-dirty"
+    );
+
+    let harness = r##"
+const assert = require("assert");
+
+function makeEl(id) {
+  const attrs = new Map();
+  const classes = new Set();
+  const metricVal = { textContent: "" };
+  return {
+    id,
+    hidden: id === "surface-branch",
+    innerHTML: "",
+    textContent: "",
+    value: "",
+    disabled: false,
+    dataset: {},
+    style: {},
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    removeAttribute(k) { attrs.delete(k); },
+    querySelector(sel) {
+      if (sel === ".metric-val") return metricVal;
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+}
+
+const elements = {};
+function getEl(id) {
+  if (!elements[id]) elements[id] = makeEl(id);
+  return elements[id];
+}
+
+global.document = {
+  title: "blyte",
+  hidden: false,
+  getElementById(id) { return getEl(id); },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+};
+global.window = {
+  location: { origin: "http://127.0.0.1:4100", href: "http://127.0.0.1:4100/", hash: "", pathname: "/", search: "" },
+  history: { replaceState() {} },
+};
+
+const baseSession = {
+  session_id: "sess-1",
+  surface_id: "surf-1",
+  repo: "blyte",
+  model: "claude-sonnet-4-6",
+  started_at: 1700000000,
+  effort: null,
+  effort_supported: true,
+  busy: false,
+  queued: 0,
+  last_seq: 0,
+};
+
+assert.strictEqual(validateSession(baseSession, "/api/session"), null);
+assert.strictEqual(
+  validateSession(Object.assign({}, baseSession, { git_branch: "main", git_dirty: true }), "/api/session"),
+  null
+);
+assert.strictEqual(
+  validateSession(Object.assign({}, baseSession, { git_branch: null, git_dirty: false }), "/api/session"),
+  null
+);
+assert.ok(
+  validateSession(Object.assign({}, baseSession, { git_branch: 42 }), "/api/session").includes("git_branch")
+);
+assert.ok(
+  validateSession(Object.assign({}, baseSession, { git_dirty: "true" }), "/api/session").includes("git_dirty")
+);
+
+const branchEl = getEl("surface-branch");
+
+applySessionState(Object.assign({}, baseSession, { git_branch: "main", git_dirty: true }), true);
+assert.strictEqual(branchEl.hidden, false);
+assert.ok(branchEl.innerHTML.includes('<span class="surface-branch-name">main</span>'), branchEl.innerHTML);
+assert.ok(
+  branchEl.innerHTML.includes('class="surface-branch-dirty"')
+    && branchEl.innerHTML.includes('title="Uncommitted changes"')
+    && branchEl.innerHTML.includes(">*</span>"),
+  branchEl.innerHTML
+);
+
+applySessionState(Object.assign({}, baseSession, { git_branch: "feat/clean-branch", git_dirty: false }), false);
+assert.strictEqual(branchEl.hidden, false);
+assert.ok(branchEl.innerHTML.includes('<span class="surface-branch-name">feat/clean-branch</span>'), branchEl.innerHTML);
+assert.ok(!branchEl.innerHTML.includes("surface-branch-dirty"), branchEl.innerHTML);
+assert.ok(!branchEl.innerHTML.includes("*"), branchEl.innerHTML);
+
+applySessionState(Object.assign({}, baseSession, { git_branch: null, git_dirty: false }), false);
+assert.strictEqual(branchEl.hidden, true);
+assert.strictEqual(branchEl.innerHTML, "");
+
+applySessionState(Object.assign({}, baseSession, { git_branch: "main", git_dirty: true }), false);
+assert.strictEqual(branchEl.hidden, false);
+
+pollingStopped = true;
+state.surfacesList = [
+  { id: "surf-1", name: "blyte", branch: "main", state: "idle", current: true, url: "http://127.0.0.1:4100/" },
+  { id: "surf-2", name: "other-repo", branch: "release/v2", state: "idle", current: false, url: "http://127.0.0.1:4101/" },
+];
+cachedRunningSurfaces = state.surfacesList.slice();
+
+switchToSurfaceInPlace("surf-2");
+assert.strictEqual(branchEl.hidden, false);
+assert.ok(branchEl.innerHTML.includes('<span class="surface-branch-name">release/v2</span>'), branchEl.innerHTML);
+assert.ok(!branchEl.innerHTML.includes("surface-branch-dirty"), branchEl.innerHTML);
+
+applySessionState(
+  Object.assign({}, baseSession, {
+    surface_id: "surf-2",
+    repo: "other-repo",
+    git_branch: "release/v2",
+    git_dirty: true,
+  }),
+  true
+);
+assert.strictEqual(branchEl.hidden, false);
+assert.ok(branchEl.innerHTML.includes('<span class="surface-branch-name">release/v2</span>'), branchEl.innerHTML);
+assert.ok(branchEl.innerHTML.includes(">*</span>"), branchEl.innerHTML);
+"##;
+    run_surface_script(harness);
+}

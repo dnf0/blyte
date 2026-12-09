@@ -783,6 +783,9 @@
         sendBtn.textContent = shellMode ? (shellBusy ? "Queue" : "Run") : (sessionBusy ? "Queue" : "Send");
         sendBtn.disabled = !surfaceToken || uploadsInFlight > 0 || shellInFlight;
       }
+      if (shellMode && atFilePopoverOpen) {
+        closeAtFilePopover();
+      }
     }
 
     function formatShellDuration(ms) {
@@ -5310,6 +5313,235 @@
       }
     }
 
+    const AT_FILE_DEBOUNCE_MS = 80;
+    const AT_FILE_LIMIT = 12;
+    let atFilePopoverOpen = false;
+    let atFileQuery = "";
+    let atFileRange = null;
+    let atFileItems = [];
+    let atFileActiveIndex = 0;
+    let atFileDebounceTimer = null;
+    let atFileRequestSeq = 0;
+
+    function detectAtFileToken(input) {
+      if (!input) return null;
+      const value = typeof input.value === "string" ? input.value : "";
+      if (isShellModeValue(value)) return null;
+      const caretStart = typeof input.selectionStart === "number" ? input.selectionStart : value.length;
+      const caretEnd = typeof input.selectionEnd === "number" ? input.selectionEnd : caretStart;
+      if (caretStart !== caretEnd) return null;
+      const before = value.slice(0, caretStart);
+      const match = /(?:^|\s)@([^\s]*)$/.exec(before);
+      if (!match) return null;
+      const token = match[1];
+      const atIndex = caretStart - token.length - 1;
+      return { token, start: atIndex, end: caretStart };
+    }
+
+    function splitFilePathForDisplay(filePath) {
+      const str = String(filePath || "");
+      const slashIdx = str.lastIndexOf("/");
+      if (slashIdx === -1) {
+        return { dir: "", name: str };
+      }
+      return {
+        dir: str.slice(0, slashIdx + 1),
+        name: str.slice(slashIdx + 1),
+      };
+    }
+
+    function closeAtFilePopover() {
+      if (atFileDebounceTimer !== null) {
+        clearTimeout(atFileDebounceTimer);
+        atFileDebounceTimer = null;
+      }
+      atFileRequestSeq += 1;
+      atFilePopoverOpen = false;
+      atFileQuery = "";
+      atFileRange = null;
+      atFileItems = [];
+      atFileActiveIndex = 0;
+      if (typeof document === "undefined") return;
+      const popover = document.getElementById("at-file-popover");
+      if (popover) {
+        popover.hidden = true;
+        popover.innerHTML = "";
+      }
+      const input = document.getElementById("conversation-input");
+      if (input && typeof input.removeAttribute === "function") {
+        input.removeAttribute("aria-activedescendant");
+      }
+    }
+
+    function renderAtFilePopover() {
+      if (typeof document === "undefined") return;
+      const popover = document.getElementById("at-file-popover");
+      if (!popover) return;
+      if (!atFilePopoverOpen || atFileItems.length === 0) {
+        popover.hidden = true;
+        popover.innerHTML = "";
+        const input = document.getElementById("conversation-input");
+        if (input && typeof input.removeAttribute === "function") {
+          input.removeAttribute("aria-activedescendant");
+        }
+        return;
+      }
+      if (atFileActiveIndex < 0) atFileActiveIndex = 0;
+      if (atFileActiveIndex >= atFileItems.length) atFileActiveIndex = atFileItems.length - 1;
+      let html = "";
+      for (let i = 0; i < atFileItems.length; i++) {
+        const path = atFileItems[i];
+        const parts = splitFilePathForDisplay(path);
+        const active = i === atFileActiveIndex;
+        const dirHtml = parts.dir
+          ? '<span class="at-file-dir">' + escapeHtml(parts.dir) + "</span>"
+          : "";
+        const nameHtml = '<span class="at-file-name">' + escapeHtml(parts.name) + "</span>";
+        html +=
+          '<button type="button" id="at-file-option-' + String(i) + '"' +
+            ' class="at-file-item' + (active ? " active" : "") + '"' +
+            ' role="option" aria-selected="' + (active ? "true" : "false") + '"' +
+            ' data-at-file-index="' + String(i) + '"' +
+            ' data-at-file-path="' + escapeHtml(path) + '">' +
+            dirHtml +
+            nameHtml +
+          "</button>";
+      }
+      popover.innerHTML = html;
+      popover.hidden = false;
+      const input = document.getElementById("conversation-input");
+      if (input && typeof input.setAttribute === "function") {
+        input.setAttribute("aria-activedescendant", "at-file-option-" + String(atFileActiveIndex));
+      }
+      if (typeof popover.querySelector === "function") {
+        const activeEl = popover.querySelector(".at-file-item.active");
+        if (activeEl && typeof activeEl.scrollIntoView === "function") {
+          activeEl.scrollIntoView({ block: "nearest" });
+        }
+      }
+    }
+
+    function moveAtFileSelection(delta) {
+      if (!atFilePopoverOpen || atFileItems.length === 0) return;
+      atFileActiveIndex = ((atFileActiveIndex + delta) % atFileItems.length + atFileItems.length) % atFileItems.length;
+      renderAtFilePopover();
+    }
+
+    function selectAtFileItem(index) {
+      if (!Number.isInteger(index) || index < 0 || index >= atFileItems.length) {
+        return false;
+      }
+      const chosenPath = atFileItems[index];
+      const input = typeof document !== "undefined" ? document.getElementById("conversation-input") : null;
+      const range = detectAtFileToken(input) || atFileRange;
+      if (!input || !range) {
+        closeAtFilePopover();
+        return false;
+      }
+      const value = typeof input.value === "string" ? input.value : "";
+      const before = value.slice(0, range.start);
+      const after = value.slice(range.end);
+      const needsSpace = !after.startsWith(" ");
+      const nextValue = before + chosenPath + (needsSpace ? " " : "") + after;
+      const nextCaret = before.length + chosenPath.length + 1;
+      input.value = nextValue;
+      setComposerSelection(input, nextCaret);
+      closeAtFilePopover();
+      pruneDeletedPastes(input.value);
+      if (typeof window !== "undefined") {
+        resizeComposer();
+      }
+      updateComposerMode();
+      if (typeof input.focus === "function") {
+        input.focus();
+      }
+      return true;
+    }
+
+    async function fetchAtFileSuggestions(token, reqSeq, reqGen) {
+      if (reqSeq !== atFileRequestSeq || reqGen !== surfaceSwitchGeneration || pollingStopped) {
+        return;
+      }
+      if (typeof fetch !== "function") {
+        return;
+      }
+      const route = apiUrl("/api/files?q=" + encodeURIComponent(token) + "&limit=" + String(AT_FILE_LIMIT));
+      let res;
+      try {
+        res = await authFetch(route);
+      } catch (_) {
+        if (reqSeq === atFileRequestSeq) {
+          closeAtFilePopover();
+        }
+        return;
+      }
+      if (reqSeq !== atFileRequestSeq || reqGen !== surfaceSwitchGeneration || pollingStopped) {
+        return;
+      }
+      if (!res || !res.ok) {
+        closeAtFilePopover();
+        return;
+      }
+      let data;
+      try {
+        data = await res.json();
+      } catch (_) {
+        if (reqSeq === atFileRequestSeq) {
+          closeAtFilePopover();
+        }
+        return;
+      }
+      if (reqSeq !== atFileRequestSeq || reqGen !== surfaceSwitchGeneration || pollingStopped) {
+        return;
+      }
+      const input = typeof document !== "undefined" ? document.getElementById("conversation-input") : null;
+      const currentMatch = detectAtFileToken(input);
+      if (!currentMatch) {
+        closeAtFilePopover();
+        return;
+      }
+      const files = isPlainObject(data) && Array.isArray(data.files)
+        ? data.files.filter(f => typeof f === "string" && f.length > 0)
+        : [];
+      if (files.length === 0) {
+        atFilePopoverOpen = false;
+        atFileItems = [];
+        atFileActiveIndex = 0;
+        renderAtFilePopover();
+        return;
+      }
+      atFileRange = { start: currentMatch.start, end: currentMatch.end };
+      atFileQuery = currentMatch.token;
+      atFileItems = files;
+      atFileActiveIndex = 0;
+      atFilePopoverOpen = true;
+      renderAtFilePopover();
+    }
+
+    function updateAtFileAutocomplete() {
+      if (typeof document === "undefined") return;
+      const input = document.getElementById("conversation-input");
+      const match = detectAtFileToken(input);
+      if (!match) {
+        if (atFilePopoverOpen || atFileDebounceTimer !== null || atFileRange !== null) {
+          closeAtFilePopover();
+        }
+        return;
+      }
+      atFileRange = { start: match.start, end: match.end };
+      atFileQuery = match.token;
+      if (atFileDebounceTimer !== null) {
+        clearTimeout(atFileDebounceTimer);
+        atFileDebounceTimer = null;
+      }
+      const reqSeq = ++atFileRequestSeq;
+      const reqGen = surfaceSwitchGeneration;
+      atFileDebounceTimer = setTimeout(() => {
+        atFileDebounceTimer = null;
+        fetchAtFileSuggestions(match.token, reqSeq, reqGen);
+      }, AT_FILE_DEBOUNCE_MS);
+    }
+
     function handleComposerInput() {
       const input = document.getElementById("conversation-input");
       if (!input) {
@@ -5319,10 +5551,34 @@
       pruneDeletedPastes(input.value);
       resizeComposer();
       updateComposerMode();
+      updateAtFileAutocomplete();
     }
 
     function handleComposerKeydown(e) {
       if (e.isComposing || e.keyCode === 229) return;
+      if (atFilePopoverOpen && atFileItems.length > 0) {
+        if ((e.key === "ArrowDown" || e.key === "ArrowUp") && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault();
+          moveAtFileSelection(e.key === "ArrowDown" ? 1 : -1);
+          return;
+        }
+        if (
+          (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) ||
+          (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey)
+        ) {
+          e.preventDefault();
+          selectAtFileItem(atFileActiveIndex);
+          return;
+        }
+        if (e.key === "Escape") {
+          e.preventDefault();
+          if (typeof e.stopPropagation === "function") {
+            e.stopPropagation();
+          }
+          closeAtFilePopover();
+          return;
+        }
+      }
       if (e.key === "Enter") {
         if (e.ctrlKey && !e.shiftKey && !e.metaKey && !e.altKey) {
           e.preventDefault();
@@ -5836,6 +6092,9 @@
     }
 
     async function submitMessage(options) {
+      if (atFilePopoverOpen) {
+        closeAtFilePopover();
+      }
       const interrupt = Boolean(options && options.interrupt);
       if (!surfaceToken) {
         setComposerError(MISSING_TOKEN_MSG);
