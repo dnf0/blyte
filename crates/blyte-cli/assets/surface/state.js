@@ -59,6 +59,8 @@
     let surfaceStarting = false;
     let surfaceStartFolderValue = "";
     let surfaceStartError = "";
+    let surfaceStartConfirmFolder = null;
+    let surfaceStartConfirmPath = "";
     let surfaceStartControls = null;
     let surfaceStopConfirming = false;
     const surfaceStopStates = new Map();
@@ -1733,15 +1735,45 @@
       await refreshSurfacesInBackground({ force: true });
     }
 
+    function clearSurfaceStartConfirm() {
+      surfaceStartConfirmFolder = null;
+      surfaceStartConfirmPath = "";
+    }
+
     function syncSurfaceStartControls() {
       if (!surfaceStartControls) return;
-      const { inputEl, startBtn, errEl } = surfaceStartControls;
+      const { inputEl, startBtn, hintEl, errEl } = surfaceStartControls;
+      const confirming = !surfaceStarting && Boolean(surfaceStartConfirmFolder);
       if (startBtn) {
         startBtn.disabled = surfaceStarting;
-        startBtn.textContent = surfaceStarting ? "Starting\u2026" : "Start";
+        startBtn.textContent = surfaceStarting
+          ? "Starting\u2026"
+          : (confirming ? "Create & Start?" : "Start");
+        startBtn.className = confirming
+          ? "surface-switcher-start-btn surface-switcher-start-confirm"
+          : "surface-switcher-start-btn";
+        if (confirming) {
+          if (typeof startBtn.setAttribute === "function") {
+            startBtn.setAttribute("data-start-confirm", "1");
+          }
+        } else if (typeof startBtn.removeAttribute === "function") {
+          startBtn.removeAttribute("data-start-confirm");
+        } else if (typeof startBtn.setAttribute === "function") {
+          startBtn.setAttribute("data-start-confirm", "0");
+        }
       }
       if (inputEl) {
         inputEl.disabled = surfaceStarting;
+      }
+      if (hintEl) {
+        if (confirming) {
+          const displayPath = surfaceStartConfirmPath || surfaceStartConfirmFolder;
+          hintEl.textContent = 'Folder doesn\'t exist yet \u2014 click "Create & Start?" to create ' + displayPath;
+          hintEl.hidden = false;
+        } else {
+          hintEl.textContent = "";
+          hintEl.hidden = true;
+        }
       }
       if (errEl) {
         errEl.textContent = surfaceStartError;
@@ -1753,10 +1785,13 @@
       const folder = String(inputEl ? inputEl.value : "").trim();
       surfaceStartFolderValue = folder;
       if (!folder) {
+        clearSurfaceStartConfirm();
         surfaceStartError = "Enter a folder path.";
         syncSurfaceStartControls();
         return;
       }
+      const createIfMissing = surfaceStartConfirmFolder !== null && surfaceStartConfirmFolder === folder;
+      clearSurfaceStartConfirm();
       surfaceStarting = true;
       surfaceStartError = "";
       syncSurfaceStartControls();
@@ -1764,12 +1799,15 @@
       if (surfaceToken) {
         headers[TOKEN_HEADER] = surfaceToken;
       }
+      const bodyPayload = createIfMissing
+        ? { folder, create_if_missing: true }
+        : { folder };
       let res;
       try {
         res = await fetch("/api/surfaces/start", {
           method: "POST",
           headers,
-          body: JSON.stringify({ folder }),
+          body: JSON.stringify(bodyPayload),
         });
       } catch (err) {
         const errMsg = err && err.message ? err.message : String(err);
@@ -1783,7 +1821,46 @@
         clearSurfaceToken();
       }
       if (!res.ok) {
-        const errMsg = await parseErrorPayload(res, "/api/surfaces/start");
+        let parsedErrBody = null;
+        let rawErrText = null;
+        if (typeof res.text === "function") {
+          try {
+            rawErrText = await res.text();
+            parsedErrBody = JSON.parse(rawErrText);
+          } catch (_) {
+            parsedErrBody = null;
+          }
+        } else if (typeof res.json === "function") {
+          try {
+            parsedErrBody = await res.json();
+          } catch (_) {
+            parsedErrBody = null;
+          }
+        }
+        if (
+          res.status === 404 &&
+          isPlainObject(parsedErrBody) &&
+          parsedErrBody.code === "folder_not_found"
+        ) {
+          surfaceStarting = false;
+          surfaceStartError = "";
+          if (surfaceSwitcherOpen) {
+            surfaceStartConfirmFolder = folder;
+            surfaceStartConfirmPath = typeof parsedErrBody.path === "string" && parsedErrBody.path
+              ? parsedErrBody.path
+              : folder;
+          }
+          syncSurfaceStartControls();
+          return;
+        }
+        let errMsg;
+        if (isPlainObject(parsedErrBody) && typeof parsedErrBody.error === "string") {
+          errMsg = parsedErrBody.error;
+        } else if (typeof rawErrText === "string" && rawErrText.trim()) {
+          errMsg = "/api/surfaces/start failed with HTTP " + res.status + ": " + rawErrText.trim();
+        } else {
+          errMsg = "/api/surfaces/start failed with HTTP " + res.status + " (missing error field in response)";
+        }
         surfaceStarting = false;
         surfaceStartError = errMsg;
         syncSurfaceStartControls();
@@ -1809,6 +1886,7 @@
       surfaceStarting = false;
       surfaceStartError = "";
       surfaceStartFolderValue = "";
+      clearSurfaceStartConfirm();
       syncSurfaceStartControls();
       navigateToSurface(data.url);
     }
@@ -2091,17 +2169,21 @@
       const startBtn = document.createElement("button");
       startBtn.type = "button";
       startBtn.className = "surface-switcher-start-btn";
-      startBtn.disabled = surfaceStarting;
-      startBtn.textContent = surfaceStarting ? "Starting\u2026" : "Start";
+
+      const startHintEl = document.createElement("div");
+      startHintEl.className = "surface-switcher-start-hint";
+      startHintEl.setAttribute("role", "status");
 
       const startErrEl = document.createElement("div");
       startErrEl.className = "surface-switcher-start-error";
       startErrEl.setAttribute("role", "alert");
-      startErrEl.textContent = surfaceStartError;
-      startErrEl.hidden = !surfaceStartError;
 
       folderInput.addEventListener("input", () => {
         surfaceStartFolderValue = folderInput.value;
+        if (surfaceStartConfirmFolder !== null) {
+          clearSurfaceStartConfirm();
+          syncSurfaceStartControls();
+        }
       });
       folderInput.addEventListener("keydown", (e) => {
         if (e && e.key === "Enter" && !startBtn.disabled) {
@@ -2119,12 +2201,14 @@
         startSurfaceInFolder(folderInput);
       });
 
-      surfaceStartControls = { inputEl: folderInput, startBtn, errEl: startErrEl };
+      surfaceStartControls = { inputEl: folderInput, startBtn, hintEl: startHintEl, errEl: startErrEl };
+      syncSurfaceStartControls();
 
       startControls.appendChild(folderInput);
       startControls.appendChild(dataList);
       startControls.appendChild(startBtn);
       startRow.appendChild(startControls);
+      startRow.appendChild(startHintEl);
       startRow.appendChild(startErrEl);
       container.appendChild(startRow);
 
@@ -2197,9 +2281,11 @@
       surfaceSwitcherReqId += 1;
       clearAllSurfaceStopStates();
       reloadAllStaleSummary = "";
+      clearSurfaceStartConfirm();
       if (!surfaceStarting) {
         surfaceStartError = "";
       }
+      syncSurfaceStartControls();
       if (typeof document === "undefined") return;
       const btn = document.getElementById("surface-switcher");
       if (btn) btn.setAttribute("aria-expanded", "false");
@@ -2562,6 +2648,7 @@
       if (!btn || !list) return;
       const focusStartFolder = Boolean(options && options.focusStartFolder);
       surfaceSwitcherOpen = true;
+      clearSurfaceStartConfirm();
       const reqId = ++surfaceSwitcherReqId;
       btn.setAttribute("aria-expanded", "true");
       surfaceStartControls = null;
@@ -2731,7 +2818,13 @@
       if (currentSurface && syncSurfaceRuntime(currentSurface)) {
         return;
       }
-      if (surfaceSwitcherOpen && !surfaceStarting && !surfaceStopConfirming && typeof document !== "undefined") {
+      if (
+        surfaceSwitcherOpen &&
+        !surfaceStarting &&
+        !surfaceStopConfirming &&
+        surfaceStartConfirmFolder === null &&
+        typeof document !== "undefined"
+      ) {
         const active = document.activeElement;
         if (active && active.id === "surface-start-folder") {
           return;

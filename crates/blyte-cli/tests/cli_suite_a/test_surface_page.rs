@@ -25730,3 +25730,210 @@ global.fetch = async (url, opts) => {
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn start_in_folder_two_click_confirmation_for_missing_folder() {
+    let html = load_surface_html();
+    assert!(
+        html.contains(".surface-switcher-start-btn.surface-switcher-start-confirm")
+            && html.contains(".surface-switcher-start-hint"),
+        "surface CSS must style .surface-switcher-start-confirm and .surface-switcher-start-hint"
+    );
+
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  function makeDomEl(tag) {
+    const attrs = new Map();
+    const listeners = new Map();
+    let htmlSet = false;
+    return {
+      tagName: tag.toUpperCase(),
+      id: "",
+      className: "",
+      type: "",
+      value: "",
+      hidden: false,
+      disabled: false,
+      dataset: {},
+      children: [],
+      _text: "",
+      get textContent() { return this._text; },
+      set textContent(v) {
+        this._text = String(v);
+        if (this._text === "") this.children = [];
+      },
+      get innerHTML() { return ""; },
+      set innerHTML(_) { htmlSet = true; },
+      get _htmlSet() { return htmlSet; },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      removeAttribute(k) { attrs.delete(k); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      appendChild(child) { this.children.push(child); return child; },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      listeners,
+    };
+  }
+
+  function collectNodes(root, out = []) {
+    for (const child of root.children) {
+      out.push(child);
+      collectNodes(child, out);
+    }
+    return out;
+  }
+
+  const runningSurface = {
+    id: "surf-host",
+    name: "host-repo",
+    root: "/tmp/host-repo",
+    branch: "main",
+    doing: "",
+    state: "idle",
+    current: true,
+    url: "http://127.0.0.1:4100/",
+  };
+
+  const pageElements = {
+    "surface-switcher": makeDomEl("button"),
+    "surface-switcher-list": makeDomEl("div"),
+    "lost-server": makeDomEl("div"),
+    "surface-stopped": makeDomEl("div"),
+  };
+  pageElements["surface-stopped"].hidden = true;
+  pageElements["lost-server"].hidden = true;
+
+  global.document = {
+    createElement(tag) { return makeDomEl(tag); },
+    getElementById(id) { return pageElements[id] || null; },
+  };
+  global.window = {
+    location: {
+      origin: "http://127.0.0.1:4100",
+      href: "http://127.0.0.1:4100/",
+      reload() {},
+    },
+  };
+
+  surfaceToken = "tok-create-confirm";
+  surfaceSwitcherOpen = true;
+  const container = pageElements["surface-switcher-list"];
+  renderSurfaceList(container, [runningSurface], [], []);
+  const nodes = collectNodes(container);
+
+  const folderInput = nodes.find(n => n.id === "surface-start-folder");
+  const startBtn = nodes.find(n => n.className.includes("surface-switcher-start-btn"));
+  const startHint = nodes.find(n => n.className.includes("surface-switcher-start-hint"));
+  const startErr = nodes.find(n => n.className.includes("surface-switcher-start-error"));
+  assert.ok(folderInput && startBtn && startHint && startErr);
+  assert.strictEqual(startBtn.textContent, "Start");
+  assert.strictEqual(startHint.hidden, true);
+  assert.strictEqual(startErr.hidden, true);
+
+  const fetchCalls = [];
+  global.fetch = async (url, opts) => {
+    const parsedBody = opts && opts.body ? JSON.parse(opts.body) : null;
+    fetchCalls.push({ url, opts, body: parsedBody });
+    if (url === "/api/surfaces/start" && !parsedBody.create_if_missing) {
+      return {
+        ok: false,
+        status: 404,
+        async text() {
+          return JSON.stringify({
+            error: "folder does not exist: /Users/test/new-app",
+            code: "folder_not_found",
+            path: "/Users/test/new-app",
+          });
+        },
+      };
+    }
+    if (url === "/api/surfaces/start" && parsedBody.create_if_missing === true) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            name: "new-app",
+            url: "http://127.0.0.1:4333/#open=open-new-app",
+          };
+        },
+      };
+    }
+    throw new Error("unexpected fetch: " + url);
+  };
+
+  folderInput.value = "~/new-app";
+  startBtn.listeners.get("click")[0]({ stopPropagation() {} });
+  await new Promise(r => setImmediate(r));
+
+  assert.strictEqual(fetchCalls.length, 1);
+  assert.strictEqual(fetchCalls[0].url, "/api/surfaces/start");
+  assert.deepStrictEqual(fetchCalls[0].body, { folder: "~/new-app" });
+  assert.strictEqual(surfaceStartConfirmFolder, "~/new-app");
+  assert.strictEqual(startBtn.disabled, false);
+  assert.strictEqual(startBtn.textContent, "Create & Start?");
+  assert.ok(startBtn.className.includes("surface-switcher-start-confirm"), startBtn.className);
+  assert.strictEqual(startBtn.getAttribute("data-start-confirm"), "1");
+  assert.strictEqual(startHint.hidden, false);
+  assert.strictEqual(
+    startHint.textContent,
+    'Folder doesn\'t exist yet \u2014 click "Create & Start?" to create /Users/test/new-app'
+  );
+  assert.strictEqual(startHint._htmlSet, false);
+  assert.strictEqual(startErr.hidden, true);
+  assert.strictEqual(window.location.href, "http://127.0.0.1:4100/");
+
+  folderInput.value = "~/new-app-2";
+  folderInput.listeners.get("input")[0]();
+  assert.strictEqual(surfaceStartConfirmFolder, null);
+  assert.strictEqual(startBtn.textContent, "Start");
+  assert.ok(!startBtn.className.includes("surface-switcher-start-confirm"), startBtn.className);
+  assert.strictEqual(startBtn.getAttribute("data-start-confirm"), null);
+  assert.strictEqual(startHint.hidden, true);
+
+  folderInput.value = "~/new-app";
+  startBtn.listeners.get("click")[0]({ stopPropagation() {} });
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(fetchCalls.length, 2);
+  assert.deepStrictEqual(fetchCalls[1].body, { folder: "~/new-app" });
+  assert.strictEqual(startBtn.textContent, "Create & Start?");
+
+  closeSurfaceSwitcher();
+  assert.strictEqual(surfaceStartConfirmFolder, null);
+  assert.strictEqual(startBtn.textContent, "Start");
+  assert.strictEqual(startHint.hidden, true);
+
+  surfaceSwitcherOpen = true;
+  folderInput.value = "~/new-app";
+  startBtn.listeners.get("click")[0]({ stopPropagation() {} });
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(fetchCalls.length, 3);
+  assert.deepStrictEqual(fetchCalls[2].body, { folder: "~/new-app" });
+  assert.strictEqual(startBtn.textContent, "Create & Start?");
+
+  folderInput.listeners.get("keydown")[0]({
+    key: "Enter",
+    preventDefault() {},
+  });
+  await new Promise(r => setImmediate(r));
+
+  assert.strictEqual(fetchCalls.length, 4);
+  assert.deepStrictEqual(fetchCalls[3].body, {
+    folder: "~/new-app",
+    create_if_missing: true,
+  });
+  assert.strictEqual(surfaceStartConfirmFolder, null);
+  assert.strictEqual(startBtn.textContent, "Start");
+  assert.strictEqual(startHint.hidden, true);
+  assert.strictEqual(window.location.href, "http://127.0.0.1:4333/#open=open-new-app");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}

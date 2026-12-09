@@ -2,7 +2,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,7 @@ pub fn surface_log_path_for_id(state_dir: &Path, id: &str) -> PathBuf {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartError {
     BadRequest(String),
+    FolderNotFound(PathBuf),
     Internal(String),
 }
 
@@ -58,15 +59,13 @@ struct ParsedStartLine {
     token: String,
 }
 
-pub fn resolve_start_folder(raw: &str) -> Result<PathBuf, String> {
-    let home = std::env::var_os("HOME");
-    resolve_start_folder_with_home(raw, home.as_deref())
-}
-
-pub fn resolve_start_folder_with_home(raw: &str, home: Option<&OsStr>) -> Result<PathBuf, String> {
+pub fn expand_start_folder_with_home(raw: &str, home: Option<&OsStr>) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("folder must not be empty".to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err("folder path must not contain NUL bytes".to_string());
     }
 
     let path = if trimmed == "~" {
@@ -90,21 +89,173 @@ pub fn resolve_start_folder_with_home(raw: &str, home: Option<&OsStr>) -> Result
         ));
     }
 
-    let meta = match fs::metadata(&path) {
-        Ok(m) => m,
+    Ok(path)
+}
+
+fn normalize_path_for_safety(path: &Path) -> PathBuf {
+    let mut resolved = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => resolved.push(p.as_os_str()),
+            Component::RootDir => resolved.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(canon) = resolved.canonicalize() {
+                    resolved = canon;
+                }
+                resolved.pop();
+            }
+            Component::Normal(part) => {
+                resolved.push(part);
+                if let Ok(canon) = resolved.canonicalize() {
+                    resolved = canon;
+                }
+            }
+        }
+    }
+    resolved
+}
+
+fn check_ancestors_not_files(path: &Path) -> Result<(), StartError> {
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(StartError::BadRequest(format!(
+            "path is not a directory: {}",
+            path.display()
+        )));
+    }
+    for ancestor in path.ancestors().skip(1) {
+        match fs::metadata(ancestor) {
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    return Err(StartError::BadRequest(format!(
+                        "path is not a directory: {}",
+                        ancestor.display()
+                    )));
+                }
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if fs::symlink_metadata(ancestor).is_ok() {
+                    return Err(StartError::BadRequest(format!(
+                        "path is not a directory: {}",
+                        ancestor.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotADirectory => {
+                return Err(StartError::BadRequest(format!(
+                    "path is not a directory: {}",
+                    path.display()
+                )));
+            }
+            Err(e) => {
+                return Err(StartError::BadRequest(format!(
+                    "cannot inspect folder {}: {e}",
+                    ancestor.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_safe_to_create_folder(
+    path: &Path,
+    normalized: &Path,
+    home: Option<&OsStr>,
+    state_dir: Option<&Path>,
+) -> Result<(), String> {
+    let state_canon = state_dir.map(normalize_path_for_safety);
+    if let Some(home_os) = home.filter(|v| !v.is_empty()) {
+        let home_canon = normalize_path_for_safety(Path::new(home_os));
+        if let Some(reason) = blyte_agent::write_guard::protected_write(
+            normalized,
+            &home_canon,
+            state_canon.as_deref(),
+        ) {
+            return Err(format!(
+                "refusing to create protected folder {} ({reason})",
+                path.display()
+            ));
+        }
+    } else if let Some(ref sd) = state_canon {
+        if !sd.as_os_str().is_empty() && normalized.starts_with(sd) {
+            return Err(format!(
+                "refusing to create protected folder {} (blyte's own files)",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn prepare_start_folder_with_home(
+    raw: &str,
+    home: Option<&OsStr>,
+    state_dir: Option<&Path>,
+    create_if_missing: bool,
+) -> Result<PathBuf, StartError> {
+    let path = expand_start_folder_with_home(raw, home).map_err(StartError::BadRequest)?;
+
+    match fs::metadata(&path) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Err(StartError::BadRequest(format!(
+                    "path is not a directory: {}",
+                    path.display()
+                )));
+            }
+            return Ok(path);
+        }
+        Err(e) if e.kind() == ErrorKind::NotADirectory => {
+            return Err(StartError::BadRequest(format!(
+                "path is not a directory: {}",
+                path.display()
+            )));
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            return Err(format!("folder {} does not exist", path.display()));
+            check_ancestors_not_files(&path)?;
         }
         Err(e) => {
-            return Err(format!("cannot inspect folder {}: {e}", path.display()));
+            return Err(StartError::BadRequest(format!(
+                "cannot inspect folder {}: {e}",
+                path.display()
+            )));
         }
-    };
-
-    if !meta.is_dir() {
-        return Err(format!("folder {} is not a directory", path.display()));
     }
 
-    Ok(path)
+    if !create_if_missing {
+        return Err(StartError::FolderNotFound(path));
+    }
+
+    let normalized = normalize_path_for_safety(&path);
+    check_safe_to_create_folder(&path, &normalized, home, state_dir)
+        .map_err(StartError::BadRequest)?;
+
+    if let Err(e) = fs::create_dir_all(&normalized) {
+        let msg = format!("failed to create folder {}: {e}", path.display());
+        return match e.kind() {
+            ErrorKind::PermissionDenied
+            | ErrorKind::InvalidInput
+            | ErrorKind::NotADirectory
+            | ErrorKind::AlreadyExists => Err(StartError::BadRequest(msg)),
+            _ => Err(StartError::Internal(msg)),
+        };
+    }
+
+    Ok(normalized)
+}
+
+pub fn resolve_start_folder(raw: &str) -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME");
+    resolve_start_folder_with_home(raw, home.as_deref())
+}
+
+pub fn resolve_start_folder_with_home(raw: &str, home: Option<&OsStr>) -> Result<PathBuf, String> {
+    prepare_start_folder_with_home(raw, home, None, false).map_err(|err| match err {
+        StartError::BadRequest(msg) | StartError::Internal(msg) => msg,
+        StartError::FolderNotFound(path) => format!("folder does not exist: {}", path.display()),
+    })
 }
 
 fn random_hex_16() -> Result<String, String> {
@@ -268,7 +419,21 @@ fn last_lines_redacted(text: &str, max_lines: usize) -> String {
 }
 
 pub fn start_surface_in(raw_folder: &str, state_dir: &Path) -> Result<StartedSurface, StartError> {
-    let folder = resolve_start_folder(raw_folder).map_err(StartError::BadRequest)?;
+    start_surface_in_with_options(raw_folder, state_dir, false)
+}
+
+pub fn start_surface_in_with_options(
+    raw_folder: &str,
+    state_dir: &Path,
+    create_if_missing: bool,
+) -> Result<StartedSurface, StartError> {
+    let home = std::env::var_os("HOME");
+    let folder = prepare_start_folder_with_home(
+        raw_folder,
+        home.as_deref(),
+        Some(state_dir),
+        create_if_missing,
+    )?;
     let exe = std::env::current_exe()
         .map_err(|e| StartError::Internal(format!("failed to locate blyte executable: {e}")))?;
     start_surface_with_exe(
@@ -623,6 +788,92 @@ mod tests {
         let err_file = resolve_start_folder_with_home(&file.to_string_lossy(), None).unwrap_err();
         assert!(err_file.contains(&file.display().to_string()), "{err_file}");
         assert!(err_file.contains("not a directory"), "{err_file}");
+    }
+
+    #[test]
+    fn prepare_start_folder_handles_missing_files_protected_dirs_and_create() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&state).unwrap();
+
+        let file = temp.path().join("plain-file");
+        fs::write(&file, "data").unwrap();
+
+        let missing = home.join("projects/brand-new");
+        let err_not_found = prepare_start_folder_with_home(
+            "~/projects/brand-new",
+            Some(home.as_os_str()),
+            Some(&state),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err_not_found, StartError::FolderNotFound(missing.clone()));
+        assert!(!missing.exists());
+
+        let err_file = prepare_start_folder_with_home(
+            &file.to_string_lossy(),
+            Some(home.as_os_str()),
+            Some(&state),
+            false,
+        )
+        .unwrap_err();
+        let StartError::BadRequest(msg_file) = err_file else {
+            panic!("expected BadRequest for regular file, got {err_file:?}");
+        };
+        assert!(msg_file.contains("path is not a directory"), "{msg_file}");
+
+        let under_file = file.join("nested/sub");
+        for create in [false, true] {
+            let err_under_file = prepare_start_folder_with_home(
+                &under_file.to_string_lossy(),
+                Some(home.as_os_str()),
+                Some(&state),
+                create,
+            )
+            .unwrap_err();
+            let StartError::BadRequest(msg) = err_under_file else {
+                panic!("expected BadRequest when parent is a file (create={create}), got {err_under_file:?}");
+            };
+            assert!(msg.contains("path is not a directory"), "{msg}");
+        }
+
+        for protected in [
+            "~/.ssh",
+            "~/.aws",
+            "~/.gnupg",
+            "~/.ssh/sub",
+            "~/work/../.aws",
+        ] {
+            let err_prot = prepare_start_folder_with_home(
+                protected,
+                Some(home.as_os_str()),
+                Some(&state),
+                true,
+            )
+            .unwrap_err();
+            let StartError::BadRequest(msg) = err_prot else {
+                panic!("expected BadRequest for protected path {protected}, got {err_prot:?}");
+            };
+            assert!(
+                msg.contains("protected"),
+                "expected protected error for {protected}: {msg}"
+            );
+        }
+        assert!(!home.join(".ssh").exists());
+        assert!(!home.join(".aws").exists());
+        assert!(!home.join(".gnupg").exists());
+
+        let created = prepare_start_folder_with_home(
+            "~/projects/brand-new",
+            Some(home.as_os_str()),
+            Some(&state),
+            true,
+        )
+        .unwrap();
+        assert!(created.is_dir());
+        assert!(missing.is_dir());
     }
 
     #[test]

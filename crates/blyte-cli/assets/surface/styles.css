@@ -1244,9 +1244,36 @@
       cursor: pointer;
     }
 
+    .surface-switcher-start-btn.surface-switcher-start-confirm,
+    .surface-switcher-start-btn[data-start-confirm="1"] {
+      border-color: var(--amber);
+      background: var(--amber-soft);
+      color: var(--color-strong);
+      font-weight: 600;
+    }
+
+    .surface-switcher-start-btn.surface-switcher-start-confirm:hover:not(:disabled),
+    .surface-switcher-start-btn[data-start-confirm="1"]:hover:not(:disabled) {
+      border-color: var(--brand-rust);
+      background: var(--brand-rust-soft);
+      color: var(--color-strong);
+    }
+
     .surface-switcher-start-btn:disabled {
       opacity: 0.6;
       cursor: default;
+    }
+
+    .surface-switcher-start-hint {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--amber);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .surface-switcher-start-hint[hidden] {
+      display: none;
     }
 
     .surface-switcher-start-error {
