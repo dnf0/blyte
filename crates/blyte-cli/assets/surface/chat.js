@@ -2253,7 +2253,7 @@
           }
           if (isNeutralRestartNotice(entry.message)) {
             const actionsHtml = renderNoticeActionsHtml(entry.message, "");
-            return '<div class="entry entry-notice" data-seq="' + seqAttr + '">' + escapeHtml(entry.message) + actionsHtml + '</div>';
+            return '<div class="entry entry-notice" data-seq="' + seqAttr + '" data-restart-notice="1" data-restart-count="1" data-restart-message="' + escapeHtml(entry.message) + '">' + escapeHtml(entry.message) + actionsHtml + '</div>';
           }
           return '<div class="entry entry-error" data-seq="' + seqAttr + '">' + escapeHtml(entry.message) + '</div>';
         }
@@ -4213,6 +4213,31 @@
           }
           removePendingShellCard();
           removeQueuedShellCard(entry.command);
+        }
+        if (isPlainObject(entry) && entry.kind === "error" && isNeutralRestartNotice(entry.message) && !isPrepend) {
+          let prev = threadEl && threadEl.lastElementChild ? threadEl.lastElementChild : null;
+          while (prev && (prev.id === "streaming-draft-card" || prev.id === "streaming-shell-card")) {
+            prev = prev.previousElementSibling || null;
+          }
+          if (
+            prev &&
+            prev.dataset &&
+            prev.dataset.restartNotice === "1" &&
+            prev.dataset.restartMessage === entry.message
+          ) {
+            const curCount = Number.parseInt(prev.dataset.restartCount, 10);
+            if (Number.isInteger(curCount) && curCount >= 1) {
+              const nextCount = curCount + 1;
+              prev.dataset.restartCount = String(nextCount);
+              if (hasValidSeq) {
+                prev.dataset.seq = String(entry.seq);
+              }
+              const actionsHtml = renderNoticeActionsHtml(entry.message, "");
+              prev.innerHTML = escapeHtml(entry.message + " (\u00d7" + nextCount + ")") + actionsHtml;
+              sawNewThreadEntry = true;
+              continue;
+            }
+          }
         }
         const renderOpts = isPrepend ? { stillQueued: false } : undefined;
         insertEntryHtml(threadEl, hasValidSeq ? entry.seq : null, renderEntry(entry, renderOpts));

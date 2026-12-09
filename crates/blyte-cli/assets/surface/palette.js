@@ -169,7 +169,7 @@
         {
           title: "Surfaces",
           items: [
-            { keys: ["Alt+\u2191", "\u2193"], joiner: "/", description: "Previous / next surface" },
+            { keys: ["[", "]"], joiner: "/", description: "Previous / next surface (or Ctrl+Shift+\u2191/\u2193)" },
             { keys: [mod + "+J"], description: "Jump to waiting surface" },
             { keys: [mod + "+Shift+O"], description: "Open / start new surface" },
             { keys: [mod + "+\\"], description: "Toggle workspace rail" }
@@ -1088,7 +1088,22 @@
         return;
       }
 
-      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !hasOtherModalOpen()) {
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && !isTextInputTarget(e.target) && !hasOtherModalOpen()) {
+        if (key === "[" || code === "BracketLeft") {
+          if (cycleRunningSurface(-1)) {
+            preventEventDefault(e);
+          }
+          return;
+        }
+        if (key === "]" || code === "BracketRight") {
+          if (cycleRunningSurface(1)) {
+            preventEventDefault(e);
+          }
+          return;
+        }
+      }
+
+      if (e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && !hasOtherModalOpen()) {
         if (key === "ArrowUp" || code === "ArrowUp") {
           if (cycleRunningSurface(-1)) {
             preventEventDefault(e);
