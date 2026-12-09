@@ -19,7 +19,6 @@ fn page_has_its_parts() {
         "conversation-form",
         "model-select",
         "effort-select",
-        "review-pill",
         "running-pill",
         "inspector-toggle",
         "map-pane",
@@ -40,6 +39,14 @@ fn page_has_its_parts() {
             "surface page must contain element with {needle}"
         );
     }
+    assert!(
+        !html.contains("id=\"review-pill\""),
+        "duplicate #review-pill must be removed from top bar"
+    );
+    assert!(
+        !html.contains("id=\"surface-waiting-alert\""),
+        "duplicate #surface-waiting-alert pill must be removed from top bar"
+    );
     assert!(
         !html.contains("id=\"wip\""),
         "obsolete #wip pill must be removed from top bar"
@@ -16766,13 +16773,19 @@ fn review_cards_render_before_in_progress_and_already_in_main() {
 }
 
 #[test]
-fn top_bar_review_pill_and_review_tab_attention_highlight() {
+fn review_tab_attention_highlight_and_clean_top_bar_chrome() {
     let html = load_surface_html();
     assert!(
-        html.contains(
-            r#"<button id="review-pill" class="metric metric-review nums" type="button" hidden><span class="review-dot" aria-hidden="true"></span><span class="metric-val"></span></button>"#
-        ),
-        "top bar must render conditional #review-pill button"
+        !html.contains(r#"id="review-pill""#),
+        "duplicate #review-pill must be removed from top bar"
+    );
+    assert!(
+        !html.contains(r#"id="surface-waiting-alert""#),
+        "duplicate #surface-waiting-alert must be removed from top bar"
+    );
+    assert!(
+        !html.contains(".metric-review {"),
+        "removed #review-pill CSS must not remain"
     );
     for removed in [
         "logEntries",
@@ -16787,6 +16800,78 @@ fn top_bar_review_pill_and_review_tab_attention_highlight() {
             "dead web UI symbol {removed} must be removed from surface page"
         );
     }
+
+    let bar_row_start = html.find(".bar-row {").expect(".bar-row rule must exist");
+    let bar_row_end = html[bar_row_start..]
+        .find('}')
+        .expect(".bar-row must close");
+    let bar_row_rule = &html[bar_row_start..=bar_row_start + bar_row_end];
+    assert!(
+        bar_row_rule.contains("flex-wrap: nowrap;"),
+        ".bar-row must stay single-row:\n{bar_row_rule}"
+    );
+
+    let bar_group_start = html
+        .find(".bar-group {")
+        .expect(".bar-group rule must exist");
+    let bar_group_end = html[bar_group_start..]
+        .find('}')
+        .expect(".bar-group must close");
+    let bar_group_rule = &html[bar_group_start..=bar_group_start + bar_group_end];
+    assert!(
+        bar_group_rule.contains("flex-wrap: nowrap;") && bar_group_rule.contains("min-width: 0;"),
+        ".bar-group must prevent wrapping and allow truncation:\n{bar_group_rule}"
+    );
+
+    let branch_start = html
+        .find(".surface-branch {")
+        .expect(".surface-branch rule must exist");
+    let branch_end = html[branch_start..]
+        .find('}')
+        .expect(".surface-branch must close");
+    let branch_rule = &html[branch_start..=branch_start + branch_end];
+    assert!(
+        branch_rule.contains("border: none;") && branch_rule.contains("background: transparent;"),
+        ".surface-branch must be plain subtle monospace text without a box:\n{branch_rule}"
+    );
+
+    let mode_btn_start = html.find(".mode-btn {").expect(".mode-btn rule must exist");
+    let mode_btn_end = html[mode_btn_start..]
+        .find('}')
+        .expect(".mode-btn must close");
+    let mode_btn_rule = &html[mode_btn_start..=mode_btn_start + mode_btn_end];
+    assert!(
+        mode_btn_rule.contains("border: none;")
+            && mode_btn_rule.contains("background: transparent;")
+            && mode_btn_rule.contains("border-bottom: 2px solid transparent;"),
+        ".mode-btn must use clean underline tab styling:\n{mode_btn_rule}"
+    );
+
+    let active_mode_start = html
+        .find(".mode-btn.active {")
+        .expect(".mode-btn.active rule must exist");
+    let active_mode_end = html[active_mode_start..]
+        .find('}')
+        .expect(".mode-btn.active must close");
+    let active_mode_rule = &html[active_mode_start..=active_mode_start + active_mode_end];
+    assert!(
+        active_mode_rule.contains("background: transparent;")
+            && active_mode_rule.contains("border-bottom-color: var(--brand-rust);"),
+        ".mode-btn.active must render rust underline without box background:\n{active_mode_rule}"
+    );
+
+    let pending_review_start = html
+        .find(".mode-btn.has-pending-review {")
+        .expect(".mode-btn.has-pending-review rule must exist");
+    let pending_review_end = html[pending_review_start..]
+        .find('}')
+        .expect(".mode-btn.has-pending-review must close");
+    let pending_review_rule =
+        &html[pending_review_start..=pending_review_start + pending_review_end];
+    assert!(
+        pending_review_rule.contains("background: transparent;"),
+        ".mode-btn.has-pending-review must not render a bright yellow box:\n{pending_review_rule}"
+    );
 
     let script = format!(
         r##"
@@ -16814,16 +16899,12 @@ fn top_bar_review_pill_and_review_tab_attention_highlight() {
 
   bindEvents();
 
-  const reviewPill = global.document.getElementById("review-pill");
-  const reviewVal = reviewPill.querySelector(".metric-val");
   const reviewTab = global.document.getElementById("mode-review");
-  const queueEl = global.document.getElementById("queue");
   const reviewWrapEl = global.document.getElementById("review-wrap");
 
   liveRuns = {{ generated_at: 0, repo: "demo", running: [], runs: [], skipped: [] }};
   renderAll(true);
-  assert.strictEqual(reviewPill.hidden, true, "#review-pill must be hidden when 0 undecided runs exist");
-  assert.strictEqual(reviewVal.textContent, "", "#review-pill value must be empty when 0 undecided runs exist");
+  assert.strictEqual(reviewTab.textContent, "Review (0)");
   assert.strictEqual(reviewTab.classList.contains("has-pending-review"), false, "Review tab must not have attention class when count is 0");
 
   const run1 = makeRun("R1");
@@ -16831,36 +16912,29 @@ fn top_bar_review_pill_and_review_tab_attention_highlight() {
 
   liveRuns = {{ generated_at: 1, repo: "demo", running: [], runs: [run1], skipped: [] }};
   renderAll(true);
-  assert.strictEqual(reviewPill.hidden, false, "#review-pill must be visible when 1 undecided run exists");
-  assert.strictEqual(reviewVal.textContent, "1 to review");
+  assert.strictEqual(reviewTab.textContent, "Review (1)");
   assert.strictEqual(reviewTab.classList.contains("has-pending-review"), true, "Review tab must have attention class when count > 0");
 
   liveRuns = {{ generated_at: 2, repo: "demo", running: [], runs: [run1, run2], skipped: [] }};
   renderAll(true);
-  assert.strictEqual(reviewPill.hidden, false, "#review-pill must be visible when 2 undecided runs exist");
-  assert.strictEqual(reviewVal.textContent, "2 to review");
+  assert.strictEqual(reviewTab.textContent, "Review (2)");
   assert.strictEqual(reviewTab.classList.contains("has-pending-review"), true, "Review tab must keep attention class when count is 2");
 
   switchMode("design", null);
   assert.strictEqual(mode, "design");
-  queueEl.scrollTop = 240;
-  reviewWrapEl.scrollTop = 120;
 
-  const pillClicks = listeners.get("review-pill:click") || [];
-  assert.ok(pillClicks.length > 0, "#review-pill must have a click handler bound");
-  for (const fn of pillClicks) fn({{}});
+  const tabClicks = listeners.get("mode-review:click") || [];
+  assert.ok(tabClicks.length > 0, "#mode-review must have a click handler bound");
+  for (const fn of tabClicks) fn({{}});
 
-  assert.strictEqual(mode, "review", "clicking #review-pill must switch to the Review tab");
+  assert.strictEqual(mode, "review", "clicking #mode-review must switch to the Review tab");
   assert.strictEqual(reviewTab.getAttribute("aria-selected"), "true");
   assert.strictEqual(reviewWrapEl.hidden, false);
   assert.strictEqual(global.document.getElementById("conversation").hidden, true);
-  assert.strictEqual(queueEl.scrollTop, 0, "clicking #review-pill must scroll #queue to top");
-  assert.strictEqual(reviewWrapEl.scrollTop, 0, "clicking #review-pill must scroll #review-wrap to top");
 
   liveRuns = {{ generated_at: 3, repo: "demo", running: [], runs: [], skipped: [] }};
   renderAll(true);
-  assert.strictEqual(reviewPill.hidden, true, "#review-pill must hide again when undecided runs drop to 0");
-  assert.strictEqual(reviewVal.textContent, "");
+  assert.strictEqual(reviewTab.textContent, "Review (0)");
   assert.strictEqual(reviewTab.classList.contains("has-pending-review"), false, "Review tab must clear attention class when count drops to 0");
 
   stopAllPolling();
@@ -20261,10 +20335,6 @@ assert.strictEqual(mapBtn.getAttribute("aria-selected"), "false");
 getEl("running-pill").dispatch("click");
 assert.strictEqual(workspaceEl.getAttribute("data-narrow-pane"), "map");
 assert.strictEqual(mapBtn.getAttribute("aria-selected"), "true");
-
-getEl("review-pill").dispatch("click");
-assert.strictEqual(workspaceEl.getAttribute("data-narrow-pane"), "chat");
-assert.strictEqual(chatBtn.getAttribute("aria-selected"), "true");
 "##;
     run_surface_script(harness);
 }
@@ -23000,11 +23070,6 @@ global.fetch = async () => ({
   toggleCmd.run();
   assert.strictEqual(inspectorCollapsed, true, "palette action must collapse inspector");
 
-  getEl("review-pill").dispatch("click");
-  assert.strictEqual(inspectorCollapsed, false, "clicking #review-pill must auto-expand inspector");
-  assert.strictEqual(mapPane.hidden, false);
-  assert.strictEqual(mode, "review");
-
   setInspectorCollapsed(true);
   assert.strictEqual(mapPane.hidden, true);
   getEl("running-pill").dispatch("click");
@@ -23321,7 +23386,6 @@ fn calm_workstation_borderless_assistant_prose_and_ghost_top_bar_controls() {
     for alert_selector in [
         ".yolo-toggle[data-yolo=\"on\"] {",
         ".btn-warn {",
-        ".metric-review {",
         ".metric-running {",
         ".working-pill {",
     ] {

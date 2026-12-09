@@ -42,31 +42,31 @@ fn run_surface_script(harness: &str) {
 }
 
 #[test]
-fn page_defines_state_badge_label_and_runs_working_strings() {
+fn page_deduplicates_runs_working_badge_from_running_pill() {
     let html = load_surface_html();
     assert!(
         html.contains("function stateBadgeLabel"),
         "surface page must define stateBadgeLabel"
     );
     assert!(
-        html.contains("run working"),
-        "surface page must contain 'run working'"
+        !html.contains("1 run working"),
+        "surface page must not render duplicate '1 run working' pill"
     );
     assert!(
-        html.contains("runs working"),
-        "surface page must contain 'runs working'"
+        !html.contains("runs working"),
+        "surface page must not render duplicate 'runs working' pill"
     );
 }
 
 #[test]
-fn state_badge_label_and_header_indicator_reflect_running_runs() {
+fn state_badge_label_and_header_indicator_do_not_duplicate_running_runs() {
     let harness = r#"
 const assert = require("node:assert");
 
 assert.strictEqual(stateBadgeLabel("idle", 0), "");
-assert.strictEqual(stateBadgeLabel("idle", 1), "1 run working");
-assert.strictEqual(stateBadgeLabel("idle", 2), "2 runs working");
-assert.strictEqual(stateBadgeLabel("idle", 5), "5 runs working");
+assert.strictEqual(stateBadgeLabel("idle", 1), "");
+assert.strictEqual(stateBadgeLabel("idle", 2), "");
+assert.strictEqual(stateBadgeLabel("idle", 5), "");
 assert.strictEqual(stateBadgeLabel("working", 0), "working");
 assert.strictEqual(stateBadgeLabel("working", 2), "working");
 assert.strictEqual(stateBadgeLabel("approval", 2), "");
@@ -102,15 +102,11 @@ assert.strictEqual(workingEl.className, "working-pill");
 
 liveRuns = { generated_at: 2, repo: "demo", running: [{ id: "R1" }], runs: [], skipped: [] };
 updateWorkingState();
-assert.strictEqual(workingEl.hidden, false);
-assert.strictEqual(workingEl.textContent, "1 run working");
-assert.strictEqual(workingEl.className, "working-pill");
+assert.strictEqual(workingEl.hidden, true);
 
 liveRuns = { generated_at: 3, repo: "demo", running: [{ id: "R1" }, { id: "R2" }], runs: [], skipped: [] };
 updateWorkingState();
-assert.strictEqual(workingEl.hidden, false);
-assert.strictEqual(workingEl.textContent, "2 runs working");
-assert.strictEqual(workingEl.className, "working-pill");
+assert.strictEqual(workingEl.hidden, true);
 
 sessionBusy = true;
 updateWorkingState();
