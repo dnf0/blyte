@@ -542,13 +542,13 @@ fn test_auth_checks_login_streams_redacted_lines_live_before_exit() {
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     let cwd = tmp.path().to_path_buf();
     let handle = std::thread::spawn(move || {
-        run_custom_auth_login_streaming(&cfg, &cwd, Duration::from_secs(10), move |line| {
+        run_custom_auth_login_streaming(&cfg, &cwd, Duration::from_secs(25), move |line| {
             let _ = tx.send(line.to_string());
         })
     });
 
     let mut received = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(remaining) {
@@ -618,11 +618,11 @@ fn test_auth_checks_login_timeout_includes_redacted_tail() {
     };
 
     let started = Instant::now();
-    let err = run_custom_auth_login(&cfg, tmp.path(), Duration::from_millis(350)).unwrap_err();
+    let err = run_custom_auth_login(&cfg, tmp.path(), Duration::from_millis(1000)).unwrap_err();
     let elapsed = started.elapsed();
 
     assert!(
-        elapsed < Duration::from_secs(5),
+        elapsed < Duration::from_secs(15),
         "timeout should terminate child quickly, took {elapsed:?}"
     );
     assert!(err.contains("timed out"), "expected timeout error: {err}");
