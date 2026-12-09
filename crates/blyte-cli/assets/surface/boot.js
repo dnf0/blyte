@@ -297,6 +297,10 @@
 
       const convThreadEl = document.getElementById("conversation-thread");
       convThreadEl.addEventListener("click", (e) => {
+        if (e.target && typeof e.target.closest === "function" && e.target.closest("#load-earlier-btn")) {
+          loadEarlierMessages();
+          return;
+        }
         if (e.target && typeof e.target.closest === "function" && e.target.closest("a[href]")) {
           return;
         }
@@ -946,7 +950,10 @@
       eventsPollRunning = true;
       try {
         while (!pollingStopped) {
-          const url = "/api/session/events?after=" + encodeURIComponent(String(lastSeqSeen)) + "&wait_ms=25000";
+          const isInitial = !initialEventsLoaded;
+          const url = isInitial
+            ? "/api/session/events?tail=" + encodeURIComponent(String(EVENTS_TAIL_LIMIT))
+            : "/api/session/events?after=" + encodeURIComponent(String(lastSeqSeen)) + "&wait_ms=25000";
           let res;
           try {
             res = await fetchWithRetry(url);
@@ -981,7 +988,20 @@
             await new Promise(resolve => setTimeout(resolve, 2000));
             continue;
           }
-          applyLogEntries(data.entries, { isReplay: !initialEventsLoaded });
+          if (isInitial) {
+            hasMoreEarlierEvents = Boolean(data.has_more);
+            if (typeof data.oldest_seq === "number" && Number.isFinite(data.oldest_seq)) {
+              oldestEventSeq = data.oldest_seq;
+            } else if (data.entries.length > 0 && isPlainObject(data.entries[0]) && typeof data.entries[0].seq === "number") {
+              oldestEventSeq = data.entries[0].seq;
+            } else {
+              oldestEventSeq = null;
+            }
+          }
+          applyLogEntries(data.entries, { isReplay: isInitial });
+          if (isInitial) {
+            renderLoadEarlierButton();
+          }
           if (data.last_seq > lastSeqSeen) {
             lastSeqSeen = data.last_seq;
           }

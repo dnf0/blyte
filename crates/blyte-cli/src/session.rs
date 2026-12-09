@@ -3945,6 +3945,28 @@ impl Session {
         state.entries[start..].to_vec()
     }
 
+    /// Returns the latest `limit` entries (ascending by `seq`), whether older entries exist before
+    /// the returned slice (`has_more`), and the current `last_seq`.
+    pub fn entries_tail(&self, limit: usize) -> (Vec<Entry>, bool, u64) {
+        let state = self.guard.shared.lock_state();
+        let last_seq = state.last_seq;
+        let start = state.entries.len().saturating_sub(limit);
+        let has_more = start > 0;
+        let entries = state.entries[start..].to_vec();
+        (entries, has_more, last_seq)
+    }
+
+    /// Returns up to `limit` entries strictly before `before_seq` (ascending by `seq`) and whether
+    /// even older entries exist before the returned slice (`has_more`).
+    pub fn entries_before(&self, before_seq: u64, limit: usize) -> (Vec<Entry>, bool) {
+        let state = self.guard.shared.lock_state();
+        let end = state.entries.partition_point(|e| e.seq < before_seq);
+        let start = end.saturating_sub(limit);
+        let has_more = start > 0;
+        let entries = state.entries[start..end].to_vec();
+        (entries, has_more)
+    }
+
     pub fn info(&self) -> SessionInfo {
         let state = self.guard.shared.lock_state();
         SessionInfo {

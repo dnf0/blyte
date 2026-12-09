@@ -27,6 +27,7 @@ pub struct Response {
     pub status: u16,
     pub content_type: &'static str,
     pub body: Vec<u8>,
+    pub headers: Vec<(String, String)>,
 }
 
 /// Callback that drives a long-lived SSE connection after the HTTP headers are sent.
@@ -60,6 +61,48 @@ impl Request {
             .filter(move |(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
     }
+
+    /// Returns `true` when the client's `Accept-Encoding` header permits `gzip`.
+    pub fn accepts_gzip(&self) -> bool {
+        for header in self.header_values("Accept-Encoding") {
+            for item in header.split(',') {
+                let mut parts = item.split(';');
+                let Some(encoding) = parts.next() else {
+                    continue;
+                };
+                if !encoding.trim().eq_ignore_ascii_case("gzip") {
+                    continue;
+                }
+                let mut rejected = false;
+                for param in parts {
+                    if let Some((k, v)) = param.split_once('=') {
+                        if k.trim().eq_ignore_ascii_case("q") {
+                            if let Ok(q) = v.trim().parse::<f32>() {
+                                if q <= 0.0 {
+                                    rejected = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !rejected {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Compresses `data` into a standard gzip byte stream.
+pub fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(data)
+        .expect("gzip compression into Vec succeeds");
+    encoder
+        .finish()
+        .expect("gzip compression finalization succeeds")
 }
 
 impl Response {
@@ -68,6 +111,7 @@ impl Response {
             status,
             content_type: "application/json",
             body: serde_json::to_vec(value).expect("a JSON value serialises"),
+            headers: Vec::new(),
         }
     }
 
@@ -76,6 +120,7 @@ impl Response {
             status,
             content_type: "text/plain; charset=utf-8",
             body: body.as_bytes().to_vec(),
+            headers: Vec::new(),
         }
     }
 
@@ -84,6 +129,7 @@ impl Response {
             status: 200,
             content_type: "text/html; charset=utf-8",
             body,
+            headers: Vec::new(),
         }
     }
 
@@ -92,7 +138,14 @@ impl Response {
             status,
             content_type,
             body,
+            headers: Vec::new(),
         }
+    }
+
+    /// Appends a custom HTTP response header.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
     }
 }
 
@@ -912,6 +965,7 @@ fn reason_phrase(status: u16) -> Option<&'static str> {
         201 => Some("Created"),
         202 => Some("Accepted"),
         204 => Some("No Content"),
+        304 => Some("Not Modified"),
         400 => Some("Bad Request"),
         403 => Some("Forbidden"),
         404 => Some("Not Found"),
@@ -936,9 +990,13 @@ fn write_response(
         None => Response::text(500, "internal error"),
     };
     let reason = reason_phrase(response.status).unwrap_or("Internal Server Error");
-    let header = if keep_alive {
+    let has_cache_control = response
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("cache-control"));
+    let mut header = if keep_alive {
         format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: keep-alive\r\nKeep-Alive: timeout={}, max={}\r\nCache-Control: no-store\r\n\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: keep-alive\r\nKeep-Alive: timeout={}, max={}\r\n",
             response.status,
             reason,
             response.content_type,
@@ -948,13 +1006,23 @@ fn write_response(
         )
     } else {
         format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
             response.status,
             reason,
             response.content_type,
             response.body.len()
         )
     };
+    if !has_cache_control {
+        header.push_str("Cache-Control: no-store\r\n");
+    }
+    for (name, value) in &response.headers {
+        header.push_str(name);
+        header.push_str(": ");
+        header.push_str(value);
+        header.push_str("\r\n");
+    }
+    header.push_str("\r\n");
     let ok = stream.write_all(header.as_bytes()).is_ok()
         && stream.write_all(&response.body).is_ok()
         && stream.flush().is_ok();

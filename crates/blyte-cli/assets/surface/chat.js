@@ -17,6 +17,159 @@
     const queuedShellCards = [];
     const cancelledQueuedSeqs = new Set();
     const cancelQueuedInFlight = new Set();
+    const EVENTS_TAIL_LIMIT = 120;
+    const EVENTS_BEFORE_LIMIT = 120;
+    let hasMoreEarlierEvents = false;
+    let oldestEventSeq = null;
+    let loadingEarlierEvents = false;
+    const answeredApprovalIds = new Map();
+
+    function validateBeforeEvents(data) {
+      if (!isPlainObject(data)) return "/api/session/events: response must be a JSON object";
+      if (!Array.isArray(data.entries)) return "/api/session/events: missing entries array";
+      if (typeof data.has_more !== "boolean") {
+        return "/api/session/events: missing or invalid field has_more";
+      }
+      if (
+        hasOwn(data, "oldest_seq") &&
+        data.oldest_seq !== null &&
+        data.oldest_seq !== undefined &&
+        (typeof data.oldest_seq !== "number" || !Number.isFinite(data.oldest_seq))
+      ) {
+        return "/api/session/events: invalid field oldest_seq";
+      }
+      return null;
+    }
+
+    function findLoadEarlierButton(threadEl) {
+      if (threadEl && typeof threadEl.querySelector === "function") {
+        const found = threadEl.querySelector("#load-earlier-btn");
+        if (found) return found;
+      }
+      if (threadEl && Array.isArray(threadEl.children)) {
+        const found = threadEl.children.find(c => c && c.id === "load-earlier-btn");
+        if (found) return found;
+      }
+      if (typeof document !== "undefined" && typeof document.getElementById === "function") {
+        return document.getElementById("load-earlier-btn");
+      }
+      return null;
+    }
+
+    function renderLoadEarlierButton() {
+      if (typeof document === "undefined") return;
+      const threadEl = document.getElementById("conversation-thread");
+      if (!threadEl) return;
+      let btn = findLoadEarlierButton(threadEl);
+      if (!hasMoreEarlierEvents) {
+        if (btn) {
+          btn.hidden = true;
+          btn.disabled = false;
+          btn.textContent = "Load earlier messages";
+        }
+        return;
+      }
+      if (!btn && typeof document.createElement === "function") {
+        btn = document.createElement("button");
+        btn.type = "button";
+        btn.id = "load-earlier-btn";
+        btn.className = "load-earlier-btn";
+        if (typeof btn.setAttribute === "function") {
+          btn.setAttribute("id", "load-earlier-btn");
+        }
+        if (typeof btn.addEventListener === "function") {
+          btn.addEventListener("click", (e) => {
+            if (e && typeof e.stopPropagation === "function") {
+              e.stopPropagation();
+            }
+            loadEarlierMessages();
+          });
+        }
+        const firstChild = threadEl.firstElementChild || (threadEl.children && threadEl.children.length > 0 ? threadEl.children[0] : null);
+        if (firstChild && typeof threadEl.insertBefore === "function") {
+          threadEl.insertBefore(btn, firstChild);
+        } else if (typeof threadEl.appendChild === "function") {
+          threadEl.appendChild(btn);
+        }
+      }
+      if (!btn) return;
+      btn.hidden = false;
+      btn.disabled = loadingEarlierEvents;
+      btn.textContent = loadingEarlierEvents ? "Loading earlier messages\u2026" : "Load earlier messages";
+      const firstChild = threadEl.firstElementChild || (threadEl.children && threadEl.children.length > 0 ? threadEl.children[0] : null);
+      if (firstChild && firstChild !== btn && typeof threadEl.insertBefore === "function") {
+        threadEl.insertBefore(btn, firstChild);
+      }
+    }
+
+    async function loadEarlierMessages() {
+      if (loadingEarlierEvents || !hasMoreEarlierEvents || oldestEventSeq === null || pollingStopped) {
+        return;
+      }
+      if (typeof fetch !== "function") return;
+      const threadEl = typeof document !== "undefined" ? document.getElementById("conversation-thread") : null;
+      loadingEarlierEvents = true;
+      renderLoadEarlierButton();
+      const url =
+        "/api/session/events?before=" +
+        encodeURIComponent(String(oldestEventSeq)) +
+        "&limit=" +
+        encodeURIComponent(String(EVENTS_BEFORE_LIMIT));
+      try {
+        const res = await fetchWithRetry(url);
+        if (!res || res.status === 403 || pollingStopped) {
+          return;
+        }
+        if (!res.ok) {
+          appendConversationError(await parseErrorPayload(res, "/api/session/events"));
+          return;
+        }
+        let data;
+        try {
+          data = await res.json();
+        } catch (err) {
+          appendConversationError("/api/session/events returned invalid JSON: " + (err && err.message ? err.message : String(err)));
+          return;
+        }
+        const validationErr = validateBeforeEvents(data);
+        if (validationErr) {
+          appendConversationError(validationErr);
+          return;
+        }
+        const prevScrollHeight = threadEl && typeof threadEl.scrollHeight === "number" ? threadEl.scrollHeight : 0;
+        const prevScrollTop = threadEl && typeof threadEl.scrollTop === "number" ? threadEl.scrollTop : 0;
+
+        hasMoreEarlierEvents = Boolean(data.has_more);
+        if (typeof data.oldest_seq === "number" && Number.isFinite(data.oldest_seq)) {
+          oldestEventSeq = data.oldest_seq;
+        } else if (data.entries.length > 0 && isPlainObject(data.entries[0]) && typeof data.entries[0].seq === "number") {
+          oldestEventSeq = data.entries[0].seq;
+        } else if (!hasMoreEarlierEvents) {
+          oldestEventSeq = null;
+        }
+
+        applyLogEntries(data.entries, { isReplay: true, prepend: true });
+        loadingEarlierEvents = false;
+        renderLoadEarlierButton();
+
+        if (threadEl && typeof threadEl.scrollHeight === "number" && typeof threadEl.scrollTop === "number") {
+          const delta = threadEl.scrollHeight - prevScrollHeight;
+          if (delta > 0) {
+            threadEl.scrollTop = prevScrollTop + delta;
+          }
+          updateChatJumpLatestFromScroll(threadEl);
+        }
+      } catch (err) {
+        if (!pollingStopped) {
+          appendConversationError("Failed to fetch /api/session/events: " + (err && err.message ? err.message : String(err)));
+        }
+      } finally {
+        if (loadingEarlierEvents) {
+          loadingEarlierEvents = false;
+          renderLoadEarlierButton();
+        }
+      }
+    }
 
     function authHeaders(extra) {
       const headers = Object.assign({}, extra || {});
@@ -3711,9 +3864,16 @@
             return node;
           }
         }
-        if (children.length > 0 && typeof children[0].hasAttribute === "function" && children[0].hasAttribute("data-seq")) {
-          threadEl.insertBefore(node, children[0]);
-          return node;
+        for (let i = 0; i < children.length; i++) {
+          if (isEphemeralStreamNode(children[i])) continue;
+          const rawSeq = typeof children[i].getAttribute === "function"
+            ? children[i].getAttribute("data-seq")
+            : null;
+          const existingSeq = rawSeq !== null && rawSeq !== "" ? Number(rawSeq) : NaN;
+          if (Number.isFinite(existingSeq)) {
+            threadEl.insertBefore(node, children[i]);
+            return node;
+          }
         }
       }
       const ephemeralNode = children.length > 0 && isEphemeralStreamNode(children[children.length - 1])
@@ -3769,10 +3929,11 @@
 
     function applyLogEntries(entries, options) {
       const isReplay = Boolean(options && options.isReplay);
-      if (isReplay) {
+      const isPrepend = Boolean(options && options.prepend);
+      if (isReplay && !isPrepend) {
         mergePersistedShellHistoryIntoComposer();
       }
-      const wasBusyBeforeReplay = isReplay && sessionBusy;
+      const wasBusyBeforeReplay = isReplay && !isPrepend && sessionBusy;
       const threadEl = document.getElementById("conversation-thread");
       const activityEl = document.getElementById("activity");
       const atBottom = threadEl
@@ -3789,7 +3950,28 @@
         if (cancelledTarget !== null) {
           cancelledQueuedSeqs.add(cancelledTarget);
         }
+        if (
+          isPlainObject(entry) &&
+          entry.kind === "approval_answered" &&
+          typeof entry.id === "string" &&
+          entry.id &&
+          (entry.answer === "yes" || entry.answer === "no")
+        ) {
+          answeredApprovalIds.set(entry.id, entry.answer);
+        }
       }
+      let batchReply = null;
+      const batchOpenTools = isPrepend ? new Map() : openToolsByName;
+      const batchQueuedReplies = [];
+      const getReplyForEntry = (ts) => {
+        if (!isPrepend) {
+          return ensureActiveReply(ts);
+        }
+        if (!batchReply) {
+          batchReply = createReply("", ts, null);
+        }
+        return batchReply;
+      };
       let sawDecision = false;
       let sawPendingApproval = false;
       let sawActivityEntry = false;
@@ -3807,17 +3989,19 @@
           if (targetSeq !== null) {
             cancelledQueuedSeqs.add(targetSeq);
             markQueuedCardCancelled(threadEl, targetSeq, null);
-            removeSeqFromQueuedTracking(targetSeq);
-            updateWorkingState();
+            if (!isPrepend) {
+              removeSeqFromQueuedTracking(targetSeq);
+              updateWorkingState();
+            }
           }
           continue;
         }
 
         if (isPlainObject(entry) && entry.kind === "tool_started" && typeof entry.name === "string" && hasOwn(entry, "input") && hasValidSeq && isTimestamp(entry.ts)) {
-          const reply = ensureActiveReply(entry.ts);
+          const reply = getReplyForEntry(entry.ts);
           ensureActivityHeading(activityEl, reply, entry.seq);
-          if (!openToolsByName.has(entry.name)) openToolsByName.set(entry.name, []);
-          openToolsByName.get(entry.name).push({ seq: entry.seq, input: entry.input, reply });
+          if (!batchOpenTools.has(entry.name)) batchOpenTools.set(entry.name, []);
+          batchOpenTools.get(entry.name).push({ seq: entry.seq, input: entry.input, reply });
           insertActivityEntryHtml(activityEl, entry.seq, renderEntry(entry), reply);
           sawActivityEntry = true;
           reply.toolEntries.push(entry);
@@ -3827,7 +4011,7 @@
         }
 
         if (isPlainObject(entry) && entry.kind === "tool_finished" && typeof entry.name === "string" && typeof entry.summary === "string" && typeof entry.is_error === "boolean" && hasValidSeq && isTimestamp(entry.ts)) {
-          const queue = openToolsByName.get(entry.name);
+          const queue = batchOpenTools.get(entry.name);
           if (queue && queue.length > 0) {
             const started = queue.shift();
             if (activityEl) {
@@ -3849,7 +4033,7 @@
             }
             continue;
           }
-          const reply = ensureActiveReply(entry.ts);
+          const reply = getReplyForEntry(entry.ts);
           ensureActivityHeading(activityEl, reply, entry.seq);
           insertActivityEntryHtml(activityEl, entry.seq, renderEntry(entry), reply);
           sawActivityEntry = true;
@@ -3860,23 +4044,25 @@
         }
 
         if (isPlainObject(entry) && entry.kind === "turn" && isValidTurnEntry(entry) && hasValidSeq && isTimestamp(entry.ts)) {
-          lastTurnContext = {
-            inputTokens: entry.input_tokens,
-            model: sessionState && sessionState.model ? sessionState.model : null,
-          };
-          recordTurnTelemetry(entry);
-          if (sessionState && isPlainObject(sessionState.context)) {
-            sessionState.context.input_tokens = entry.input_tokens;
+          if (!isPrepend) {
+            lastTurnContext = {
+              inputTokens: entry.input_tokens,
+              model: sessionState && sessionState.model ? sessionState.model : null,
+            };
+            recordTurnTelemetry(entry);
+            if (sessionState && isPlainObject(sessionState.context)) {
+              sessionState.context.input_tokens = entry.input_tokens;
+            }
+            renderContextRing();
+            renderContextPopover();
           }
-          renderContextRing();
-          renderContextPopover();
-          const reply = ensureActiveReply(entry.ts);
+          const reply = getReplyForEntry(entry.ts);
           ensureActivityHeading(activityEl, reply, entry.seq);
           insertActivityEntryHtml(activityEl, entry.seq, renderTurnActivityLabel(entry), reply);
           sawActivityEntry = true;
           if (entry.text.trim().length > 0) {
             let preservedActiveTool = false;
-            if (!isReplay && state.streamingDraft) {
+            if (!isReplay && !isPrepend && state.streamingDraft) {
               const entryTurnId = typeof entry.turn_id === "number" && Number.isFinite(entry.turn_id)
                 ? entry.turn_id
                 : null;
@@ -3907,7 +4093,7 @@
         }
 
         if (isPlainObject(entry) && entry.kind === "retry" && typeof entry.attempt === "number" && Number.isFinite(entry.attempt) && typeof entry.max === "number" && Number.isFinite(entry.max) && typeof entry.wait_ms === "number" && Number.isFinite(entry.wait_ms) && typeof entry.reason === "string" && hasValidSeq && isTimestamp(entry.ts)) {
-          const reply = ensureActiveReply(entry.ts);
+          const reply = getReplyForEntry(entry.ts);
           ensureActivityHeading(activityEl, reply, entry.seq);
           insertActivityEntryHtml(activityEl, entry.seq, renderEntry(entry), reply);
           sawActivityEntry = true;
@@ -3915,10 +4101,11 @@
         }
 
         if (isPlainObject(entry) && entry.kind === "model_changed" && typeof entry.model === "string" && hasValidSeq && isTimestamp(entry.ts)) {
-          const reply = activeReply && activeReply.running && activeReply.headingInserted ? activeReply : null;
+          const curReply = isPrepend ? batchReply : activeReply;
+          const reply = curReply && curReply.running && curReply.headingInserted ? curReply : null;
           insertActivityEntryHtml(activityEl, entry.seq, renderEntry(entry), reply);
           sawActivityEntry = true;
-          if (sessionState) {
+          if (!isPrepend && sessionState) {
             sessionState.model = entry.model;
             const found = modelsList.find(m => m.id === entry.model);
             if (found) sessionState.effort_supported = found.effort_supported;
@@ -3928,10 +4115,11 @@
         }
 
         if (isPlainObject(entry) && entry.kind === "effort_changed" && hasOwn(entry, "effort") && (entry.effort === null || typeof entry.effort === "string") && hasValidSeq && isTimestamp(entry.ts)) {
-          const reply = activeReply && activeReply.running && activeReply.headingInserted ? activeReply : null;
+          const curReply = isPrepend ? batchReply : activeReply;
+          const reply = curReply && curReply.running && curReply.headingInserted ? curReply : null;
           insertActivityEntryHtml(activityEl, entry.seq, renderEntry(entry), reply);
           sawActivityEntry = true;
-          if (sessionState) {
+          if (!isPrepend && sessionState) {
             sessionState.effort = entry.effort;
             applySessionState(sessionState, false);
           }
@@ -3939,7 +4127,8 @@
         }
 
         if (isPlainObject(entry) && entry.kind === "decision" && typeof entry.run === "string" && typeof entry.action === "string" && hasOwn(entry, "note") && (entry.note === null || typeof entry.note === "string") && hasValidSeq && isTimestamp(entry.ts)) {
-          const reply = activeReply && activeReply.running && activeReply.headingInserted ? activeReply : null;
+          const curReply = isPrepend ? batchReply : activeReply;
+          const reply = curReply && curReply.running && curReply.headingInserted ? curReply : null;
           insertActivityEntryHtml(activityEl, entry.seq, renderEntry(entry), reply);
           sawActivityEntry = true;
           sawDecision = true;
@@ -3947,7 +4136,10 @@
         }
 
         if (isPlainObject(entry) && entry.kind === "approval_requested" && typeof entry.id === "string" && entry.id && typeof entry.command === "string" && typeof entry.reason === "string" && (!hasOwn(entry, "publish") || entry.publish === undefined || entry.publish === null || isValidPublishDetails(entry.publish)) && (!hasOwn(entry, "land") || entry.land === undefined || entry.land === null || isValidLandDetails(entry.land)) && (!hasOwn(entry, "mcp_tool") || entry.mcp_tool === undefined || entry.mcp_tool === null || isValidMcpToolDetails(entry.mcp_tool)) && hasValidSeq && isTimestamp(entry.ts)) {
-          pendingApprovalFromSession = false;
+          if (!isPrepend) {
+            pendingApprovalFromSession = false;
+          }
+          const knownAnswer = answeredApprovalIds.get(entry.id) || null;
           approvalsById.set(entry.id, {
             seq: entry.seq,
             command: entry.command,
@@ -3955,34 +4147,47 @@
             publish: hasOwn(entry, "publish") ? entry.publish : null,
             land: hasOwn(entry, "land") ? entry.land : null,
             mcp_tool: hasOwn(entry, "mcp_tool") ? entry.mcp_tool : null,
-            answer: null,
+            answer: knownAnswer,
             inFlight: false
           });
           insertEntryHtml(threadEl, entry.seq, renderEntry(entry));
-          sawPendingApproval = true;
-          if (!isReplay && typeof notifyCurrentSurfaceAttention === "function") {
-            notifyCurrentSurfaceAttention(
-              "approval:" + entry.id,
-              currentSurfaceDisplayName() + " needs approval",
-              entry.command || entry.reason || "Approval requested"
-            );
+          if (knownAnswer !== null) {
+            markApprovalCardAnswered(threadEl, entry.id, knownAnswer);
+          } else if (!isPrepend) {
+            sawPendingApproval = true;
+            if (!isReplay && typeof notifyCurrentSurfaceAttention === "function") {
+              notifyCurrentSurfaceAttention(
+                "approval:" + entry.id,
+                currentSurfaceDisplayName() + " needs approval",
+                entry.command || entry.reason || "Approval requested"
+              );
+            }
           }
-          updateWorkingState();
+          if (!isPrepend) {
+            updateWorkingState();
+          }
           continue;
         }
 
         if (isPlainObject(entry) && entry.kind === "approval_answered" && typeof entry.id === "string" && entry.id && typeof entry.command === "string" && (entry.answer === "yes" || entry.answer === "no") && hasValidSeq && isTimestamp(entry.ts)) {
-          pendingApprovalFromSession = false;
+          answeredApprovalIds.set(entry.id, entry.answer);
+          if (!isPrepend) {
+            pendingApprovalFromSession = false;
+          }
           if (approvalsById.has(entry.id)) {
             markApprovalCardAnswered(threadEl, entry.id, entry.answer);
             insertEntryHtml(threadEl, entry.seq, renderEntry(entry, { matched: true }));
-            updateWorkingState();
+            if (!isPrepend) {
+              updateWorkingState();
+            }
             continue;
           }
-          updateWorkingState();
+          if (!isPrepend) {
+            updateWorkingState();
+          }
         }
 
-        if (isPlainObject(entry) && entry.kind === "context_reset") {
+        if (isPlainObject(entry) && entry.kind === "context_reset" && !isPrepend) {
           lastTurnContext = null;
           if (typeof entry.seq === "number" && Number.isFinite(entry.seq) && entry.seq > telemetryLastSeq) {
             resetLiveTelemetry(entry.seq);
@@ -4002,14 +4207,15 @@
           renderContextPopover();
           mergePersistedShellHistoryIntoComposer();
         }
-        if (isPlainObject(entry) && entry.kind === "shell_command" && entry.queued !== true) {
+        if (isPlainObject(entry) && entry.kind === "shell_command" && entry.queued !== true && !isPrepend) {
           if (!isReplay && state.streamingShell) {
             clearStreamingShell();
           }
           removePendingShellCard();
           removeQueuedShellCard(entry.command);
         }
-        insertEntryHtml(threadEl, hasValidSeq ? entry.seq : null, renderEntry(entry));
+        const renderOpts = isPrepend ? { stillQueued: false } : undefined;
+        insertEntryHtml(threadEl, hasValidSeq ? entry.seq : null, renderEntry(entry, renderOpts));
         sawNewThreadEntry = true;
         if (isPlainObject(entry) && entry.kind === "shell_command" && entry.queued !== true) {
           syncShellOutputExpandButtons(threadEl);
@@ -4025,49 +4231,35 @@
           isValidOptionalPastes(entry) &&
           isTimestamp(entry.ts)
         ) {
-          if (isHumanUserMessageEntry(entry) && !(hasValidSeq && composerHistorySeqs.has(entry.seq))) {
+          if (!isPrepend && isHumanUserMessageEntry(entry) && !(hasValidSeq && composerHistorySeqs.has(entry.seq))) {
             pushComposerHistory(entry.text);
             if (hasValidSeq) composerHistorySeqs.add(entry.seq);
           }
           const isCancelledQueued = entry.queued && hasValidSeq && cancelledQueuedSeqs.has(entry.seq);
           const nextReply = createReply(entry.text, entry.ts, hasValidSeq ? entry.seq : null);
-          if (entry.queued) {
-            if (!isCancelledQueued) {
-              if (entry.interrupt === true) {
-                if (hasValidSeq) queuedUserSeqs.unshift(entry.seq);
-                queuedReplies.unshift(nextReply);
-              } else {
-                if (hasValidSeq) queuedUserSeqs.push(entry.seq);
-                queuedReplies.push(nextReply);
-              }
-            }
-          } else {
-            finalizeReply(threadEl, activeReply);
-            activeReply = nextReply;
-          }
-          if (!isReplay) {
-            waitingReplyUnseen = false;
-          }
-          if (!isCancelledQueued) {
-            sessionBusy = true;
-          }
-          updateWorkingState();
-        } else if (
-          entry.kind === "peer_message" &&
-          typeof entry.from_name === "string" && entry.from_name.length > 0 &&
-          typeof entry.from_repository === "string" && entry.from_repository.length > 0 &&
-          typeof entry.text === "string" &&
-          typeof entry.queued === "boolean" &&
-          typeof entry.held === "boolean" &&
-          isTimestamp(entry.ts)
-        ) {
-          if (!entry.held) {
-            const isCancelledQueued = entry.queued && hasValidSeq && cancelledQueuedSeqs.has(entry.seq);
-            const nextReply = createReply("from " + entry.from_name + ": " + entry.text, entry.ts, hasValidSeq ? entry.seq : null);
+          if (isPrepend) {
             if (entry.queued) {
               if (!isCancelledQueued) {
-                if (hasValidSeq) queuedUserSeqs.push(entry.seq);
-                queuedReplies.push(nextReply);
+                if (entry.interrupt === true) {
+                  batchQueuedReplies.unshift(nextReply);
+                } else {
+                  batchQueuedReplies.push(nextReply);
+                }
+              }
+            } else {
+              finalizeReply(threadEl, batchReply);
+              batchReply = nextReply;
+            }
+          } else {
+            if (entry.queued) {
+              if (!isCancelledQueued) {
+                if (entry.interrupt === true) {
+                  if (hasValidSeq) queuedUserSeqs.unshift(entry.seq);
+                  queuedReplies.unshift(nextReply);
+                } else {
+                  if (hasValidSeq) queuedUserSeqs.push(entry.seq);
+                  queuedReplies.push(nextReply);
+                }
               }
             } else {
               finalizeReply(threadEl, activeReply);
@@ -4082,6 +4274,46 @@
             updateWorkingState();
           }
         } else if (
+          entry.kind === "peer_message" &&
+          typeof entry.from_name === "string" && entry.from_name.length > 0 &&
+          typeof entry.from_repository === "string" && entry.from_repository.length > 0 &&
+          typeof entry.text === "string" &&
+          typeof entry.queued === "boolean" &&
+          typeof entry.held === "boolean" &&
+          isTimestamp(entry.ts)
+        ) {
+          if (!entry.held) {
+            const isCancelledQueued = entry.queued && hasValidSeq && cancelledQueuedSeqs.has(entry.seq);
+            const nextReply = createReply("from " + entry.from_name + ": " + entry.text, entry.ts, hasValidSeq ? entry.seq : null);
+            if (isPrepend) {
+              if (entry.queued) {
+                if (!isCancelledQueued) {
+                  batchQueuedReplies.push(nextReply);
+                }
+              } else {
+                finalizeReply(threadEl, batchReply);
+                batchReply = nextReply;
+              }
+            } else {
+              if (entry.queued) {
+                if (!isCancelledQueued) {
+                  if (hasValidSeq) queuedUserSeqs.push(entry.seq);
+                  queuedReplies.push(nextReply);
+                }
+              } else {
+                finalizeReply(threadEl, activeReply);
+                activeReply = nextReply;
+              }
+              if (!isReplay) {
+                waitingReplyUnseen = false;
+              }
+              if (!isCancelledQueued) {
+                sessionBusy = true;
+              }
+              updateWorkingState();
+            }
+          }
+        } else if (
           entry.kind === "shell_command" &&
           typeof entry.command === "string" &&
           typeof entry.exit_code === "number" && Number.isFinite(entry.exit_code) &&
@@ -4091,7 +4323,7 @@
           typeof entry.timed_out === "boolean" &&
           isTimestamp(entry.ts)
         ) {
-          if (!(hasValidSeq && composerHistorySeqs.has(entry.seq))) {
+          if (!isPrepend && !(hasValidSeq && composerHistorySeqs.has(entry.seq))) {
             const cmd = entry.command.trim();
             if (cmd.length > 0) {
               pushComposerHistory((entry.quiet ? "!! " : "! ") + cmd);
@@ -4099,62 +4331,73 @@
             if (hasValidSeq) composerHistorySeqs.add(entry.seq);
           }
         } else if (entry.kind === "error" && typeof entry.message === "string") {
-          if (!isReplay && state.streamingDraft) {
-            clearStreamingDraft();
-          }
-          finalizeReply(threadEl, activeReply);
-          if (!isReplay && typeof notifyCurrentSurfaceAttention === "function") {
-            notifyCurrentSurfaceAttention(
-              "error:" + (hasValidSeq ? String(entry.seq) : entry.message),
-              currentSurfaceDisplayName() + " error",
-              entry.message
-            );
-          }
-          if (!isReplay && isLikelyAuthErrorText(entry.message)) {
-            checkProviderHealth(true);
+          if (isPrepend) {
+            finalizeReply(threadEl, batchReply);
+          } else {
+            if (!isReplay && state.streamingDraft) {
+              clearStreamingDraft();
+            }
+            finalizeReply(threadEl, activeReply);
+            if (!isReplay && typeof notifyCurrentSurfaceAttention === "function") {
+              notifyCurrentSurfaceAttention(
+                "error:" + (hasValidSeq ? String(entry.seq) : entry.message),
+                currentSurfaceDisplayName() + " error",
+                entry.message
+              );
+            }
+            if (!isReplay && isLikelyAuthErrorText(entry.message)) {
+              checkProviderHealth(true);
+            }
           }
         } else if (entry.kind === "idle" && typeof entry.turns === "number") {
-          if (!isReplay && state.streamingDraft) {
-            clearStreamingDraft();
-          }
-          pendingApprovalFromSession = false;
-          finalizeReply(threadEl, activeReply);
-          activeReply = queuedReplies.length > 0 ? queuedReplies.shift() : null;
-          if (queuedUserSeqs.length > 0) {
-            const startedSeq = queuedUserSeqs.shift();
-            if (threadEl) {
-              const userEl = threadEl.querySelector('[data-seq="' + String(startedSeq) + '"]');
-              if (userEl) {
-                clearQueuedControlsOnCard(userEl);
-              }
-            }
-            sessionBusy = true;
-            if (!isReplay) {
-              waitingReplyUnseen = false;
-            }
+          if (isPrepend) {
+            finalizeReply(threadEl, batchReply);
+            batchReply = batchQueuedReplies.length > 0 ? batchQueuedReplies.shift() : null;
           } else {
-            const wasBusyBeforeIdle = sessionBusy;
-            sessionBusy = false;
-            if (!isReplay) {
-              if (isPageVisible()) {
-                waitingReplyUnseen = false;
-                reportSessionSeen();
-              } else {
-                waitingReplyUnseen = true;
+            if (!isReplay && state.streamingDraft) {
+              clearStreamingDraft();
+            }
+            pendingApprovalFromSession = false;
+            finalizeReply(threadEl, activeReply);
+            activeReply = queuedReplies.length > 0 ? queuedReplies.shift() : null;
+            if (queuedUserSeqs.length > 0) {
+              const startedSeq = queuedUserSeqs.shift();
+              if (threadEl) {
+                const userEl = threadEl.querySelector('[data-seq="' + String(startedSeq) + '"]');
+                if (userEl) {
+                  clearQueuedControlsOnCard(userEl);
+                }
               }
-              if (wasBusyBeforeIdle && typeof notifyCurrentSurfaceAttention === "function") {
-                notifyCurrentSurfaceAttention(
-                  "turn:" + (hasValidSeq ? String(entry.seq) : "idle"),
-                  currentSurfaceDisplayName() + " finished turn",
-                  "Turn completed"
-                );
+              sessionBusy = true;
+              if (!isReplay) {
+                waitingReplyUnseen = false;
+              }
+            } else {
+              const wasBusyBeforeIdle = sessionBusy;
+              sessionBusy = false;
+              if (!isReplay) {
+                if (isPageVisible()) {
+                  waitingReplyUnseen = false;
+                  reportSessionSeen();
+                } else {
+                  waitingReplyUnseen = true;
+                }
+                if (wasBusyBeforeIdle && typeof notifyCurrentSurfaceAttention === "function") {
+                  notifyCurrentSurfaceAttention(
+                    "turn:" + (hasValidSeq ? String(entry.seq) : "idle"),
+                    currentSurfaceDisplayName() + " finished turn",
+                    "Turn completed"
+                  );
+                }
               }
             }
+            updateWorkingState();
           }
-          updateWorkingState();
         }
       }
-      if (isReplay) {
+      if (isPrepend) {
+        finalizeReply(threadEl, batchReply);
+      } else if (isReplay) {
         pendingApprovalFromSession = false;
         if (!sessionBusy && state.streamingDraft) {
           clearStreamingDraft();
@@ -4179,22 +4422,24 @@
         if (chatSearchOpen && chatSearchQuery.trim()) {
           runChatSearch(chatSearchQuery, { preserveActive: true, skipScroll: true });
         }
-        if (atBottom || sawPendingApproval) {
-          threadEl.scrollTop = threadEl.scrollHeight;
-          updateChatJumpLatestFromScroll(threadEl);
-        } else if (!isReplay && sawNewThreadEntry) {
-          markChatJumpLatestUnreadIfVisible();
+        if (!isPrepend) {
+          if (atBottom || sawPendingApproval) {
+            threadEl.scrollTop = threadEl.scrollHeight;
+            updateChatJumpLatestFromScroll(threadEl);
+          } else if (!isReplay && sawNewThreadEntry) {
+            markChatJumpLatestUnreadIfVisible();
+          }
         }
       }
       if (activityEl) {
         if (activityEl.children.length === 0) {
           activityEl.innerHTML = '<div class="thread-empty">Model activity will appear here.</div>';
         }
-        if (activityAtTop && sawActivityEntry) {
+        if (!isPrepend && activityAtTop && sawActivityEntry) {
           activityEl.scrollTop = 0;
         }
       }
-      if (sawDecision && initialEventsLoaded) {
+      if (!isPrepend && sawDecision && initialEventsLoaded) {
         fetchRuns();
       }
     }

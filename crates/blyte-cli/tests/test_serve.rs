@@ -9071,3 +9071,367 @@ fn session_queue_cancel_endpoints_auth_validation_cancel_and_conflict() {
         .collect();
     assert_eq!(cancelled_targets, vec![queued_msg_seq, queued_shell_seq]);
 }
+
+#[test]
+fn events_tail_and_before_endpoints_paginate_and_validate() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("demo-repo");
+    init_git_repo(&repo);
+    let responses = (1..=4)
+        .map(|i| {
+            Ok(vec![EntryBody::Turn {
+                n: 1,
+                text: format!("reply {i}"),
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: None,
+                cached_tokens: None,
+                thinking_tokens: None,
+                first_event_ms: None,
+                first_output_ms: None,
+                total_ms: None,
+                retries: None,
+                retry_wait_ms: None,
+            }])
+        })
+        .collect();
+    let (surface, _) = make_surface(repo, responses);
+
+    let empty_tail = route(
+        &surface,
+        &get(&surface, "/api/session/events", vec![("tail", "120")]),
+        1_700_000_500,
+    );
+    assert_eq!(empty_tail.status, 200);
+    let empty_json = parse_json(&empty_tail);
+    assert_eq!(empty_json["entries"], serde_json::json!([]));
+    assert_eq!(empty_json["last_seq"], serde_json::json!(0));
+    assert_eq!(empty_json["has_more"], serde_json::json!(false));
+    assert_eq!(empty_json["oldest_seq"], serde_json::Value::Null);
+
+    for i in 1..=4 {
+        surface
+            .session
+            .submit(&format!("msg {i}"), Vec::new())
+            .unwrap();
+        let target_len = i * 3;
+        let deadline = Instant::now() + WAIT;
+        while surface.session.entries_after(0, Duration::ZERO).len() < target_len {
+            assert!(Instant::now() < deadline, "timed out waiting for msg {i}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    let tail_resp = route(
+        &surface,
+        &get(&surface, "/api/session/events", vec![("tail", "5")]),
+        1_700_000_501,
+    );
+    assert_eq!(tail_resp.status, 200);
+    let tail_json = parse_json(&tail_resp);
+    let tail_seqs: Vec<u64> = tail_json["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(tail_seqs, vec![8, 9, 10, 11, 12]);
+    assert_eq!(tail_json["last_seq"], serde_json::json!(12));
+    assert_eq!(tail_json["has_more"], serde_json::json!(true));
+    assert_eq!(tail_json["oldest_seq"], serde_json::json!(8));
+
+    let clamp_low = route(
+        &surface,
+        &get(&surface, "/api/session/events", vec![("tail", "0")]),
+        1_700_000_501,
+    );
+    assert_eq!(clamp_low.status, 200);
+    let clamp_low_json = parse_json(&clamp_low);
+    assert_eq!(clamp_low_json["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(clamp_low_json["oldest_seq"], serde_json::json!(12));
+    assert_eq!(clamp_low_json["has_more"], serde_json::json!(true));
+
+    let clamp_high = route(
+        &surface,
+        &get(&surface, "/api/session/events", vec![("tail", "99999")]),
+        1_700_000_501,
+    );
+    assert_eq!(clamp_high.status, 200);
+    let clamp_high_json = parse_json(&clamp_high);
+    assert_eq!(clamp_high_json["entries"].as_array().unwrap().len(), 12);
+    assert_eq!(clamp_high_json["oldest_seq"], serde_json::json!(1));
+    assert_eq!(clamp_high_json["has_more"], serde_json::json!(false));
+
+    let before_page1 = route(
+        &surface,
+        &get(
+            &surface,
+            "/api/session/events",
+            vec![("before", "8"), ("limit", "4")],
+        ),
+        1_700_000_502,
+    );
+    assert_eq!(before_page1.status, 200);
+    let before1_json = parse_json(&before_page1);
+    let before1_seqs: Vec<u64> = before1_json["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(before1_seqs, vec![4, 5, 6, 7]);
+    assert_eq!(before1_json["has_more"], serde_json::json!(true));
+    assert_eq!(before1_json["oldest_seq"], serde_json::json!(4));
+
+    let before_page2 = route(
+        &surface,
+        &get(
+            &surface,
+            "/api/session/events",
+            vec![("before", "4"), ("limit", "4")],
+        ),
+        1_700_000_503,
+    );
+    assert_eq!(before_page2.status, 200);
+    let before2_json = parse_json(&before_page2);
+    let before2_seqs: Vec<u64> = before2_json["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(before2_seqs, vec![1, 2, 3]);
+    assert_eq!(before2_json["has_more"], serde_json::json!(false));
+    assert_eq!(before2_json["oldest_seq"], serde_json::json!(1));
+
+    let before_default_limit = route(
+        &surface,
+        &get(&surface, "/api/session/events", vec![("before", "8")]),
+        1_700_000_504,
+    );
+    assert_eq!(before_default_limit.status, 200);
+    let before_def_json = parse_json(&before_default_limit);
+    assert_eq!(before_def_json["entries"].as_array().unwrap().len(), 7);
+    assert_eq!(before_def_json["has_more"], serde_json::json!(false));
+    assert_eq!(before_def_json["oldest_seq"], serde_json::json!(1));
+
+    let combined = route(
+        &surface,
+        &get(
+            &surface,
+            "/api/session/events",
+            vec![("tail", "5"), ("before", "8")],
+        ),
+        1_700_000_505,
+    );
+    assert_eq!(combined.status, 400);
+
+    let bad_tail = route(
+        &surface,
+        &get(&surface, "/api/session/events", vec![("tail", "abc")]),
+        1_700_000_505,
+    );
+    assert_eq!(bad_tail.status, 400);
+
+    let bad_before = route(
+        &surface,
+        &get(&surface, "/api/session/events", vec![("before", "abc")]),
+        1_700_000_505,
+    );
+    assert_eq!(bad_before.status, 400);
+
+    let bad_limit = route(
+        &surface,
+        &get(
+            &surface,
+            "/api/session/events",
+            vec![("before", "8"), ("limit", "nope")],
+        ),
+        1_700_000_505,
+    );
+    assert_eq!(bad_limit.status, 400);
+}
+
+#[test]
+fn surface_root_links_hashed_immutable_gzipped_static_assets() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("demo-repo");
+    init_git_repo(&repo);
+    let (surface, _) = make_surface(repo, Vec::new());
+
+    let root_plain = route(&surface, &get_headers("/", vec![], vec![]), 1_700_000_600);
+    assert_eq!(root_plain.status, 200);
+    assert_eq!(root_plain.content_type, "text/html; charset=utf-8");
+    let html = String::from_utf8(root_plain.body.clone()).unwrap();
+
+    let css_marker = "<link rel=\"stylesheet\" href=\"";
+    let css_start = html
+        .find(css_marker)
+        .expect("GET / must link hashed stylesheet")
+        + css_marker.len();
+    let css_end = html[css_start..].find('"').unwrap() + css_start;
+    let css_path = &html[css_start..css_end];
+    assert!(
+        css_path.starts_with("/assets/surface.") && css_path.ends_with(".css"),
+        "unexpected css path: {css_path}"
+    );
+    assert_eq!(
+        css_path.len(),
+        "/assets/surface.".len() + 12 + ".css".len(),
+        "css hash must be 12 hex chars: {css_path}"
+    );
+
+    let js_marker = "<script src=\"";
+    let js_start = html.find(js_marker).expect("GET / must link hashed script") + js_marker.len();
+    let js_end = html[js_start..].find('"').unwrap() + js_start;
+    let js_path = &html[js_start..js_end];
+    assert!(
+        js_path.starts_with("/assets/surface.") && js_path.ends_with(".js"),
+        "unexpected js path: {js_path}"
+    );
+    assert_eq!(
+        js_path.len(),
+        "/assets/surface.".len() + 12 + ".js".len(),
+        "js hash must be 12 hex chars: {js_path}"
+    );
+    assert!(
+        !html.contains("<style>"),
+        "GET / shell must not inline <style>"
+    );
+    assert!(
+        !html.contains("<script>\n"),
+        "GET / shell must not inline <script>"
+    );
+
+    let root_gzip = route(
+        &surface,
+        &get_headers("/", vec![], vec![("Accept-Encoding", "gzip, deflate")]),
+        1_700_000_600,
+    );
+    assert_eq!(root_gzip.status, 200);
+    assert!(root_gzip
+        .headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v == "gzip"));
+    assert!(root_gzip
+        .headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("vary") && v.eq_ignore_ascii_case("Accept-Encoding")));
+    let mut decoded_html = Vec::new();
+    flate2::read::GzDecoder::new(root_gzip.body.as_slice())
+        .read_to_end(&mut decoded_html)
+        .unwrap();
+    assert_eq!(decoded_html, root_plain.body);
+
+    for (path, expected_ct) in [
+        (css_path, "text/css; charset=utf-8"),
+        (js_path, "application/javascript; charset=utf-8"),
+    ] {
+        let plain = route(&surface, &get_headers(path, vec![], vec![]), 1_700_000_601);
+        assert_eq!(plain.status, 200, "GET {path} must succeed without token");
+        assert_eq!(plain.content_type, expected_ct);
+        assert!(!plain.body.is_empty());
+        assert!(plain
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v.contains("immutable")));
+        let etag = plain
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("etag"))
+            .map(|(_, v)| v.clone())
+            .expect("asset must include ETag");
+        assert!(!plain
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding")));
+
+        let gzipped = route(
+            &surface,
+            &get_headers(path, vec![], vec![("Accept-Encoding", "br, gzip")]),
+            1_700_000_601,
+        );
+        assert_eq!(gzipped.status, 200);
+        assert_eq!(gzipped.content_type, expected_ct);
+        assert!(gzipped
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v == "gzip"));
+        assert!(gzipped
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("vary")
+                && v.eq_ignore_ascii_case("Accept-Encoding")));
+        assert!(gzipped.body.len() < plain.body.len());
+
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(gzipped.body.as_slice())
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, plain.body);
+
+        let not_modified = route(
+            &surface,
+            &get_headers(path, vec![], vec![("If-None-Match", &etag)]),
+            1_700_000_602,
+        );
+        assert_eq!(not_modified.status, 304);
+        assert!(not_modified.body.is_empty());
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let surface_arc = Arc::new(surface);
+    let surface_bg = Arc::clone(&surface_arc);
+    let server_thread = std::thread::spawn(move || {
+        blyte_cli::http::serve_until(
+            listener,
+            move || stop_bg.load(Ordering::Acquire),
+            move |req| route(&surface_bg, req, 1_700_000_603),
+        )
+        .unwrap();
+    });
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let raw_req = format!(
+        "GET {js_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(raw_req.as_bytes()).unwrap();
+    let mut raw_resp = Vec::new();
+    stream.read_to_end(&mut raw_resp).unwrap();
+    stop.store(true, Ordering::Release);
+    server_thread.join().unwrap();
+
+    let sep = raw_resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response header separator");
+    let head = std::str::from_utf8(&raw_resp[..sep]).unwrap();
+    let body = &raw_resp[sep + 4..];
+    let header_lines: Vec<&str> = head.split("\r\n").collect();
+    assert_eq!(header_lines[0], "HTTP/1.1 200 OK", "head={head}");
+    assert!(
+        header_lines.contains(&"Cache-Control: public, max-age=31536000, immutable"),
+        "missing immutable cache-control on wire: {head}"
+    );
+    assert!(
+        !header_lines.contains(&"Cache-Control: no-store"),
+        "asset response must not emit duplicate no-store header: {head}"
+    );
+    assert!(
+        header_lines.contains(&"Content-Encoding: gzip"),
+        "missing Content-Encoding: gzip on wire: {head}"
+    );
+    assert!(
+        header_lines.contains(&"Vary: Accept-Encoding"),
+        "missing Vary: Accept-Encoding on wire: {head}"
+    );
+    let mut wire_decoded = Vec::new();
+    flate2::read::GzDecoder::new(body)
+        .read_to_end(&mut wire_decoded)
+        .unwrap();
+    let wire_js = String::from_utf8(wire_decoded).unwrap();
+    assert!(wire_js.contains("function applyLogEntries("));
+}
