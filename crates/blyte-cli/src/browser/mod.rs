@@ -7,7 +7,7 @@ pub mod ws;
 
 use std::collections::HashMap;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -22,6 +22,14 @@ use crate::browser::launch::{
 pub const DEFAULT_MAX_EVAL_BYTES: usize = 32 * 1024;
 /// Default scroll distance in CSS pixels for `up` and `down`.
 pub const DEFAULT_SCROLL_AMOUNT: i32 = 600;
+/// Default wait timeout in milliseconds for [`BrowserAction::Wait`].
+pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 10_000;
+/// Minimum clamped wait timeout in milliseconds for [`BrowserAction::Wait`].
+pub const MIN_WAIT_TIMEOUT_MS: u64 = 100;
+/// Maximum clamped wait timeout in milliseconds for [`BrowserAction::Wait`].
+pub const MAX_WAIT_TIMEOUT_MS: u64 = 30_000;
+/// Polling interval in milliseconds for [`BrowserAction::Wait`].
+pub const WAIT_POLL_INTERVAL_MS: u64 = 150;
 /// DOM element ID for the non-interactive `blyte is working here` viewport overlay host.
 pub const WORKING_OVERLAY_HOST_ID: &str = "__blyte_working_overlay__";
 /// Self-contained Shadow-DOM script injecting the rust-orange `blyte is working here` viewport overlay.
@@ -136,6 +144,14 @@ pub enum BrowserAction {
         direction: Option<ScrollDirection>,
         #[serde(default)]
         amount: Option<i32>,
+    },
+    Wait {
+        #[serde(default, alias = "selector")]
+        target: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
     },
     Eval {
         expression: String,
@@ -292,6 +308,11 @@ impl BrowserSession {
             BrowserAction::Scroll { direction, amount } => {
                 self.scroll(direction.unwrap_or(ScrollDirection::Down), amount)
             }
+            BrowserAction::Wait {
+                target,
+                text,
+                timeout_ms,
+            } => self.wait(target.as_deref(), text.as_deref(), timeout_ms),
             BrowserAction::Eval { expression } => self.eval(&expression),
             BrowserAction::Console { clear } => self.console(clear.unwrap_or(false)),
             BrowserAction::Network { failed_only, clear } => {
@@ -587,6 +608,129 @@ impl BrowserSession {
             network: None,
             tabs: None,
         })
+    }
+
+    /// Polls the active page until the CSS `target` selector and/or visible `text` substring match or `timeout_ms` elapses.
+    pub fn wait(
+        &mut self,
+        target: Option<&str>,
+        text: Option<&str>,
+        timeout_ms: Option<u64>,
+    ) -> Result<BrowserResult, String> {
+        let selector = target.map(str::trim).filter(|s| !s.is_empty());
+        let text_needle = text.filter(|s| !s.trim().is_empty());
+        if selector.is_none() && text_needle.is_none() {
+            return Err(
+                "wait requires at least one of `target` (CSS selector) or `text`".to_string(),
+            );
+        }
+
+        let condition_desc = match (selector, text_needle) {
+            (Some(sel), Some(txt)) => format!("selector `{sel}` and text \"{txt}\""),
+            (Some(sel), None) => format!("selector `{sel}`"),
+            (None, Some(txt)) => format!("text \"{txt}\""),
+            (None, None) => unreachable!(),
+        };
+
+        let expr = build_wait_expression(selector, text_needle)?;
+        let clamped_timeout_ms = timeout_ms
+            .unwrap_or(DEFAULT_WAIT_TIMEOUT_MS)
+            .clamp(MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS);
+        let timeout = Duration::from_millis(clamped_timeout_ms);
+        let poll_interval = Duration::from_millis(WAIT_POLL_INTERVAL_MS);
+
+        let visible = self.visible;
+        {
+            let cdp = self.cdp_mut()?;
+            if visible {
+                update_overlay_status(cdp, &format!("blyte · waiting for {condition_desc}"));
+            }
+        }
+
+        let start = Instant::now();
+        let deadline = start + timeout;
+        loop {
+            let now = Instant::now();
+            let remaining = deadline.saturating_duration_since(now);
+            let cmd_timeout = remaining
+                .max(Duration::from_millis(250))
+                .min(crate::browser::cdp::DEFAULT_COMMAND_TIMEOUT);
+            let res = match self.cdp_mut()?.send_with_timeout(
+                "Runtime.evaluate",
+                json!({
+                    "expression": expr,
+                    "returnByValue": true,
+                }),
+                cmd_timeout,
+            ) {
+                Ok(res) => res,
+                Err(err) if Instant::now() >= deadline && err.contains("timed out") => {
+                    return Err(format!(
+                        "timed out after {clamped_timeout_ms}ms waiting for {condition_desc}"
+                    ));
+                }
+                Err(err) => return Err(err),
+            };
+            if let Some(exc) = res.get("exceptionDetails") {
+                let msg = exc
+                    .get("exception")
+                    .and_then(|e| e.get("description").and_then(|v| v.as_str()))
+                    .or_else(|| exc.get("text").and_then(|v| v.as_str()))
+                    .unwrap_or("unknown evaluation error");
+                return Err(format!(
+                    "wait evaluation failed for {condition_desc}: {msg}"
+                ));
+            }
+            let matched = res
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(|v| v.as_bool())
+                .ok_or_else(|| {
+                    format!(
+                        "Runtime.evaluate for wait on {condition_desc} is missing boolean `result.value`"
+                    )
+                })?;
+            if matched {
+                let elapsed_ms = start.elapsed().as_millis();
+                let (title, url) = match self.fetch_page_meta() {
+                    Ok((t, u)) => {
+                        self.current_title = Some(t.clone());
+                        self.current_url = Some(u.clone());
+                        (Some(t), Some(u))
+                    }
+                    Err(_) => (self.current_title.clone(), self.current_url.clone()),
+                };
+                let mut text_out = format!("Matched {condition_desc} after {elapsed_ms}ms");
+                if let Some(ref t) = title {
+                    if !t.is_empty() {
+                        text_out.push_str(&format!("\nPage: {t}"));
+                    }
+                }
+                if let Some(ref u) = url {
+                    if !u.is_empty() {
+                        text_out.push_str(&format!("\nURL: {u}"));
+                    }
+                }
+                return Ok(BrowserResult {
+                    text: text_out,
+                    url,
+                    title,
+                    screenshot: None,
+                    console: None,
+                    network: None,
+                    tabs: None,
+                });
+            }
+
+            let after_poll = Instant::now();
+            if after_poll >= deadline {
+                return Err(format!(
+                    "timed out after {clamped_timeout_ms}ms waiting for {condition_desc}"
+                ));
+            }
+            let sleep_for = poll_interval.min(deadline.saturating_duration_since(after_poll));
+            thread::sleep(sleep_for);
+        }
     }
 
     /// Evaluates a JavaScript expression via `Runtime.evaluate` and returns bounded output.
@@ -1233,6 +1377,40 @@ pub fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
     let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
     Some((width, height))
+}
+
+fn build_wait_expression(
+    selector: Option<&str>,
+    text_needle: Option<&str>,
+) -> Result<String, String> {
+    match (selector, text_needle) {
+        (Some(sel), Some(txt)) => {
+            let escaped_sel = serde_json::to_string(sel)
+                .map_err(|e| format!("failed to serialize wait selector: {e}"))?;
+            let escaped_txt = serde_json::to_string(txt)
+                .map_err(|e| format!("failed to serialize wait text: {e}"))?;
+            Ok(format!(
+                "(() => {{ if (!document.querySelector({escaped_sel})) return false; const t = document.body && typeof document.body.innerText === 'string' ? document.body.innerText : ''; return t.includes({escaped_txt}); }})()"
+            ))
+        }
+        (Some(sel), None) => {
+            let escaped_sel = serde_json::to_string(sel)
+                .map_err(|e| format!("failed to serialize wait selector: {e}"))?;
+            Ok(format!(
+                "(() => Boolean(document.querySelector({escaped_sel})))()"
+            ))
+        }
+        (None, Some(txt)) => {
+            let escaped_txt = serde_json::to_string(txt)
+                .map_err(|e| format!("failed to serialize wait text: {e}"))?;
+            Ok(format!(
+                "(() => {{ const t = document.body && typeof document.body.innerText === 'string' ? document.body.innerText : ''; return t.includes({escaped_txt}); }})()"
+            ))
+        }
+        (None, None) => {
+            Err("wait requires at least one of `target` (CSS selector) or `text`".to_string())
+        }
+    }
 }
 
 fn enable_cdp_domains(cdp: &mut CdpClient) -> Result<(), String> {

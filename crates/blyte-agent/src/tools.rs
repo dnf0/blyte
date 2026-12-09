@@ -84,7 +84,7 @@ pub trait BrowserToolAccess: Send + Sync {
 pub fn browser_tool_spec() -> ToolSpec {
     ToolSpec {
         name: "browser".into(),
-        description: "Automate a local Chrome/Chromium page via CDP. Actions: open, snapshot, click, type, press, scroll, eval, console, network, tabs, screenshot, close. Set visible: true to open a visible Chrome window the user can watch or sign into.".into(),
+        description: "Automate a local Chrome/Chromium page via CDP. Actions: open, snapshot, click, type, press, scroll, wait, eval, console, network, tabs, screenshot, close. Set visible: true to open a visible Chrome window the user can watch or sign into.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -97,6 +97,7 @@ pub fn browser_tool_spec() -> ToolSpec {
                         "type",
                         "press",
                         "scroll",
+                        "wait",
                         "eval",
                         "console",
                         "network",
@@ -116,7 +117,7 @@ pub fn browser_tool_spec() -> ToolSpec {
                 },
                 "target": {
                     "type": "string",
-                    "description": "Element ref from snapshot (e.g. e1), CSS selector (for click or type), or tab index/id/substring (for tabs)"
+                    "description": "Element ref from snapshot (e.g. e1), CSS selector (for click, type, or wait), or tab index/id/substring (for tabs)"
                 },
                 "tab": {
                     "type": "string",
@@ -124,7 +125,11 @@ pub fn browser_tool_spec() -> ToolSpec {
                 },
                 "text": {
                     "type": "string",
-                    "description": "Text to enter into the target input (for type)"
+                    "description": "Text to enter into the target input (for type) or visible text substring to wait for in document.body.innerText (for wait)"
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "description": "Maximum wait duration in milliseconds (for wait, default 10000, clamped to 100..=30000)"
                 },
                 "clear": {
                     "type": "boolean",

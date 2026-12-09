@@ -2201,6 +2201,7 @@
           } else {
             statusHtml = '<span class="tool-status tool-running">running</span>';
           }
+          const matchedPreviewsHtml = matched ? renderToolScreenshotPreviews(matched.attachments) : "";
           return '<div class="entry entry-tool" data-seq="' + seqAttr + '" data-tool-name="' + escapeHtml(entry.name) + '">' +
             '<details class="tool-details">' +
               '<summary class="tool-summary">' +
@@ -2210,6 +2211,7 @@
               '</summary>' +
               '<pre class="tool-input-full">' + escapeHtml(fullInput) + '</pre>' +
             '</details>' +
+            matchedPreviewsHtml +
             '</div>';
         }
         case "tool_finished": {
@@ -2222,16 +2224,21 @@
           if (typeof entry.is_error !== "boolean") {
             return renderEntryError(entry.seq, "tool_finished entry missing or invalid field is_error");
           }
+          if (!isValidOptionalAttachments(entry)) {
+            return renderEntryError(entry.seq, "tool_finished entry invalid field attachments");
+          }
           if (opts && opts.matched) {
             return '<div class="entry entry-tool-matched" data-seq="' + seqAttr + '" hidden></div>';
           }
           const isUnmatchedWaiting = !entry.is_error && entry.name === "blyte" && entry.summary.trim() === "still waiting";
           const cls = isUnmatchedWaiting ? "tool-waiting" : (entry.is_error ? "tool-error" : "tool-done");
+          const previewsHtml = renderToolScreenshotPreviews(entry.attachments);
           return '<div class="entry entry-tool entry-tool-finished" data-seq="' + seqAttr + '">' +
             '<div class="tool-summary">' +
               '<span class="tool-name">' + escapeHtml(entry.name) + '</span>' +
               '<span class="tool-status ' + cls + '">' + escapeHtml(entry.summary) + '</span>' +
             '</div>' +
+            previewsHtml +
             '</div>';
         }
         case "retry": {
@@ -4027,7 +4034,7 @@
           continue;
         }
 
-        if (isPlainObject(entry) && entry.kind === "tool_finished" && typeof entry.name === "string" && typeof entry.summary === "string" && typeof entry.is_error === "boolean" && hasValidSeq && isTimestamp(entry.ts)) {
+        if (isPlainObject(entry) && entry.kind === "tool_finished" && typeof entry.name === "string" && typeof entry.summary === "string" && typeof entry.is_error === "boolean" && isValidOptionalAttachments(entry) && hasValidSeq && isTimestamp(entry.ts)) {
           const queue = batchOpenTools.get(entry.name);
           if (queue && queue.length > 0) {
             const started = queue.shift();
@@ -4039,6 +4046,16 @@
                   const status = resolveToolStatus(entry.name, started.input, entry);
                   statusEl.className = "tool-status " + status.className;
                   statusEl.textContent = status.label;
+                }
+                const previewsHtml = renderToolScreenshotPreviews(entry.attachments);
+                if (previewsHtml) {
+                  const tmpl = document.createElement("template");
+                  tmpl.innerHTML = previewsHtml;
+                  const previewNode = tmpl.content && tmpl.content.firstElementChild;
+                  if (previewNode && typeof startedEl.appendChild === "function") {
+                    startedEl.appendChild(previewNode);
+                    hydrateToolScreenshotPreviews(previewNode);
+                  }
                 }
               }
             }
@@ -4053,6 +4070,12 @@
           const reply = getReplyForEntry(entry.ts);
           ensureActivityHeading(activityEl, reply, entry.seq);
           insertActivityEntryHtml(activityEl, entry.seq, renderEntry(entry), reply);
+          if (activityEl && getImageAttachments(entry.attachments).length > 0) {
+            const finishedEl = activityEl.querySelector('[data-seq="' + String(entry.seq) + '"]');
+            if (finishedEl) {
+              hydrateToolScreenshotPreviews(finishedEl);
+            }
+          }
           sawActivityEntry = true;
           reply.toolEntries.push(entry);
           reply.latestToolLabel = formatWorkingToolLabel(entry);
@@ -5348,6 +5371,91 @@
       updateComposerMode();
     }
 
+    const activeToolObjectUrls = new Map();
+
+    function attachmentUrl(id) {
+      return apiUrl("/api/session/attachments/" + encodeURIComponent(id));
+    }
+
+    function getImageAttachments(attachments) {
+      if (!Array.isArray(attachments) || attachments.length === 0) return [];
+      return attachments.filter(att => isValidAttachmentMeta(att) && att.image);
+    }
+
+    function renderToolScreenshotPreviews(attachments) {
+      const images = getImageAttachments(attachments);
+      if (images.length === 0) return "";
+      let html = '<div class="tool-screenshot-previews">';
+      for (const att of images) {
+        const url = attachmentUrl(att.id);
+        const safeId = escapeHtml(att.id);
+        const safeName = escapeHtml(att.name);
+        const safeUrl = escapeHtml(url);
+        const sizeLabel = formatAttachmentSize(att.size);
+        html +=
+          '<a class="tool-screenshot-preview" href="' + safeUrl + '" target="_blank" rel="noopener noreferrer" data-attachment-id="' + safeId + '" data-attachment-url="' + safeUrl + '" title="' + safeName + ' (' + escapeHtml(sizeLabel) + ') — open full size in new tab">' +
+            '<img class="tool-screenshot-thumb" alt="' + safeName + '" data-attachment-id="' + safeId + '" loading="lazy">' +
+            '<span class="tool-screenshot-caption">' + safeName + ' (' + escapeHtml(sizeLabel) + ')</span>' +
+          '</a>';
+      }
+      html += '</div>';
+      return html;
+    }
+
+    async function loadToolScreenshotPreview(linkEl, attId, startGen) {
+      if (!surfaceToken) return;
+      const img = typeof linkEl.querySelector === "function" ? linkEl.querySelector(".tool-screenshot-thumb") : null;
+      const cached = activeToolObjectUrls.get(attId);
+      if (cached) {
+        linkEl.href = cached;
+        if (img) img.src = cached;
+        return;
+      }
+      const url = "/api/session/attachments/" + encodeURIComponent(attId);
+      let res;
+      try {
+        res = await fetchWithRetry(url);
+      } catch (_) {
+        return;
+      }
+      if (startGen !== surfaceSwitchGeneration) return;
+      if (!res || !res.ok || typeof res.blob !== "function") return;
+      let blob;
+      try {
+        blob = await res.blob();
+      } catch (_) {
+        return;
+      }
+      if (startGen !== surfaceSwitchGeneration) return;
+      if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return;
+      const objectUrl = URL.createObjectURL(blob);
+      const prev = activeToolObjectUrls.get(attId);
+      if (prev && prev !== objectUrl) {
+        try {
+          URL.revokeObjectURL(prev);
+        } catch (_) {}
+      }
+      activeToolObjectUrls.set(attId, objectUrl);
+      linkEl.href = objectUrl;
+      if (img) img.src = objectUrl;
+    }
+
+    function hydrateToolScreenshotPreviews(rootEl) {
+      if (!rootEl || typeof rootEl.querySelectorAll !== "function") return;
+      const links = rootEl.querySelectorAll(".tool-screenshot-preview[data-attachment-id]");
+      if (!links || links.length === 0) return;
+      const startGen = surfaceSwitchGeneration;
+      for (const link of links) {
+        if (!link || (link.dataset && link.dataset.loaded === "1")) continue;
+        const attId = link.dataset
+          ? link.dataset.attachmentId
+          : (typeof link.getAttribute === "function" ? link.getAttribute("data-attachment-id") : null);
+        if (!attId) continue;
+        if (link.dataset) link.dataset.loaded = "1";
+        loadToolScreenshotPreview(link, attId, startGen);
+      }
+    }
+
     function revokeMessageObjectUrl(seq) {
       const prev = activeObjectUrlsBySeq.get(seq);
       if (prev) {
@@ -5361,6 +5469,12 @@
     function revokeAllMessageObjectUrls() {
       for (const seq of Array.from(activeObjectUrlsBySeq.keys())) {
         revokeMessageObjectUrl(seq);
+      }
+      for (const [attId, objectUrl] of Array.from(activeToolObjectUrls.entries())) {
+        if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+          URL.revokeObjectURL(objectUrl);
+        }
+        activeToolObjectUrls.delete(attId);
       }
     }
 

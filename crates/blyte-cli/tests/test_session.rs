@@ -172,6 +172,7 @@ fn entries_are_numbered_without_gaps() {
             name: "read".into(),
             summary: "ok (20 lines)".into(),
             is_error: false,
+            attachments: Vec::new(),
         },
     ])]);
 
@@ -1326,6 +1327,7 @@ fn entries_are_written_as_they_are_pushed() {
             name: "read".into(),
             summary: "ok".into(),
             is_error: false,
+            attachments: Vec::new(),
         },
     ])]);
 
@@ -2269,6 +2271,7 @@ fn idle_entry_records_first_output_on_tool_started() {
                     name: "read".into(),
                     summary: "ok".into(),
                     is_error: false,
+                    attachments: Vec::new(),
                 },
                 EntryBody::Turn {
                     n: 1,
@@ -4700,6 +4703,7 @@ fn entries_tail_and_before_paginate_ordered_slices_and_handle_boundaries() {
                 name: "read".into(),
                 summary: "ok".into(),
                 is_error: false,
+                attachments: Vec::new(),
             },
         ]),
         ScriptAction::Ok(vec![EntryBody::Turn {
