@@ -1618,37 +1618,68 @@ fn parse_select_eval_result(
         let label = val
             .get("label")
             .and_then(|v| v.as_str())
-            .unwrap_or("")
+            .ok_or_else(|| {
+                format!(
+                    "CDP response for select on `{target}` is missing string `result.value.label`"
+                )
+            })?
             .to_string();
         let value = val
             .get("value")
             .and_then(|v| v.as_str())
-            .unwrap_or("")
+            .ok_or_else(|| {
+                format!(
+                    "CDP response for select on `{target}` is missing string `result.value.value`"
+                )
+            })?
             .to_string();
         return Ok((label, value));
     }
     match val.get("error").and_then(|v| v.as_str()) {
         Some("not_found") => Err(format!("no element matched `{target}`")),
         Some("not_select") => {
-            let tag = val.get("tag").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let tag = val
+                .get("tag")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "CDP response for select on `{target}` (`not_select`) is missing non-empty string `tag`"
+                    )
+                })?;
             Err(format!(
                 "target `{target}` is a <{tag}> element, not a <select>"
             ))
         }
         Some("no_match") => {
-            let available = val
+            let available_arr = val
                 .get("available")
                 .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .map(|opt| {
-                            let label = opt.get("label").and_then(|v| v.as_str()).unwrap_or("");
-                            let value = opt.get("value").and_then(|v| v.as_str()).unwrap_or("");
-                            format!("'{label}' (value='{value}')")
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
+                .ok_or_else(|| {
+                    format!(
+                        "CDP response for select on `{target}` (`no_match`) is missing array `available`"
+                    )
+                })?;
+            let mut available = Vec::with_capacity(available_arr.len());
+            for (idx, opt) in available_arr.iter().enumerate() {
+                let label = opt
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        format!(
+                            "CDP response for select on `{target}` (`no_match`) is missing string `available[{idx}].label`"
+                        )
+                    })?;
+                let value = opt
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        format!(
+                            "CDP response for select on `{target}` (`no_match`) is missing string `available[{idx}].value`"
+                        )
+                    })?;
+                available.push(format!("'{label}' (value='{value}')"));
+            }
             let listed = if available.is_empty() {
                 "(none)".to_string()
             } else {
@@ -2142,6 +2173,156 @@ mod tests {
         assert_eq!(
             format_eval_result(Some(&json!({ "type": "undefined" }))).expect("explicit undefined"),
             "undefined"
+        );
+    }
+
+    #[test]
+    fn parse_select_eval_result_errors_on_missing_or_malformed_fields() {
+        let missing_label = parse_select_eval_result(
+            &json!({ "result": { "value": { "ok": true, "value": "us" } } }),
+            "#country",
+            "us",
+        )
+        .expect_err("missing label must fail");
+        assert!(
+            missing_label.contains("result.value.label"),
+            "err={missing_label}"
+        );
+
+        let non_string_label = parse_select_eval_result(
+            &json!({ "result": { "value": { "ok": true, "label": 42, "value": "us" } } }),
+            "#country",
+            "us",
+        )
+        .expect_err("non-string label must fail");
+        assert!(
+            non_string_label.contains("result.value.label"),
+            "err={non_string_label}"
+        );
+
+        let missing_value = parse_select_eval_result(
+            &json!({ "result": { "value": { "ok": true, "label": "United States" } } }),
+            "#country",
+            "us",
+        )
+        .expect_err("missing value must fail");
+        assert!(
+            missing_value.contains("result.value.value"),
+            "err={missing_value}"
+        );
+
+        let non_string_value = parse_select_eval_result(
+            &json!({ "result": { "value": { "ok": true, "label": "United States", "value": true } } }),
+            "#country",
+            "us",
+        )
+        .expect_err("non-string value must fail");
+        assert!(
+            non_string_value.contains("result.value.value"),
+            "err={non_string_value}"
+        );
+
+        let empty_ok = parse_select_eval_result(
+            &json!({ "result": { "value": { "ok": true, "label": "", "value": "" } } }),
+            "#country",
+            "",
+        )
+        .expect("explicit empty strings are valid option label/value");
+        assert_eq!(empty_ok, (String::new(), String::new()));
+
+        let missing_tag = parse_select_eval_result(
+            &json!({ "result": { "value": { "ok": false, "error": "not_select" } } }),
+            "#not-select",
+            "us",
+        )
+        .expect_err("missing tag on not_select must fail");
+        assert!(missing_tag.contains("tag"), "err={missing_tag}");
+
+        let empty_tag = parse_select_eval_result(
+            &json!({ "result": { "value": { "ok": false, "error": "not_select", "tag": "" } } }),
+            "#not-select",
+            "us",
+        )
+        .expect_err("empty tag on not_select must fail");
+        assert!(empty_tag.contains("tag"), "err={empty_tag}");
+
+        let missing_available = parse_select_eval_result(
+            &json!({ "result": { "value": { "ok": false, "error": "no_match" } } }),
+            "#country",
+            "Atlantis",
+        )
+        .expect_err("missing available array on no_match must fail");
+        assert!(
+            missing_available.contains("available"),
+            "err={missing_available}"
+        );
+
+        let malformed_available = parse_select_eval_result(
+            &json!({ "result": { "value": { "ok": false, "error": "no_match", "available": "bad" } } }),
+            "#country",
+            "Atlantis",
+        )
+        .expect_err("non-array available on no_match must fail");
+        assert!(
+            malformed_available.contains("available"),
+            "err={malformed_available}"
+        );
+
+        let missing_opt_label = parse_select_eval_result(
+            &json!({
+                "result": {
+                    "value": {
+                        "ok": false,
+                        "error": "no_match",
+                        "available": [{ "value": "us" }]
+                    }
+                }
+            }),
+            "#country",
+            "Atlantis",
+        )
+        .expect_err("missing option label on no_match must fail");
+        assert!(
+            missing_opt_label.contains("available[0].label"),
+            "err={missing_opt_label}"
+        );
+
+        let missing_opt_value = parse_select_eval_result(
+            &json!({
+                "result": {
+                    "value": {
+                        "ok": false,
+                        "error": "no_match",
+                        "available": [{ "label": "United States" }]
+                    }
+                }
+            }),
+            "#country",
+            "Atlantis",
+        )
+        .expect_err("missing option value on no_match must fail");
+        assert!(
+            missing_opt_value.contains("available[0].value"),
+            "err={missing_opt_value}"
+        );
+
+        let empty_available = parse_select_eval_result(
+            &json!({
+                "result": {
+                    "value": {
+                        "ok": false,
+                        "error": "no_match",
+                        "available": []
+                    }
+                }
+            }),
+            "#country",
+            "Atlantis",
+        )
+        .expect_err("empty available list still returns no_match error");
+        assert!(
+            empty_available.contains("available options: (none)"),
+            "err={empty_available}"
         );
     }
 }
