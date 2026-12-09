@@ -779,6 +779,9 @@ fn has_valid_token(surface: &Surface, req: &Request) -> bool {
 }
 
 fn has_valid_bearer_token(surface: &Surface, req: &Request) -> bool {
+    if surface.token.is_empty() {
+        return false;
+    }
     let mut values = req.header_values("Authorization");
     let Some(raw) = values.next() else {
         return false;
@@ -792,6 +795,13 @@ fn has_valid_bearer_token(surface: &Surface, req: &Request) -> bool {
     }
     let provided = trimmed[7..].trim();
     constant_time_eq(provided.as_bytes(), surface.token.as_bytes())
+}
+
+fn has_valid_proxy_token(surface: &Surface, req: &Request) -> bool {
+    if surface.token.is_empty() {
+        return false;
+    }
+    has_valid_token(surface, req) || has_valid_bearer_token(surface, req)
 }
 
 fn has_valid_cookie_token(surface: &Surface, req: &Request) -> bool {
@@ -4553,6 +4563,230 @@ pub fn route_arc(surface: &Arc<Surface>, req: &Request, now: u64) -> Response {
     route_inner(surface, Some(surface), req, now, None, None)
 }
 
+struct ProxyPath<'a> {
+    surface_id: &'a str,
+    rest: &'a str,
+    is_session_stream: bool,
+}
+
+enum ParsedProxyPath<'a> {
+    Valid(ProxyPath<'a>),
+    NotFound,
+    BadRequest(&'static str),
+}
+
+fn parse_proxy_path(path: &str) -> ParsedProxyPath<'_> {
+    let Some(after_prefix) = path.strip_prefix("/api/proxy/") else {
+        return ParsedProxyPath::NotFound;
+    };
+    let Some((surface_id, remainder)) = after_prefix.split_once('/') else {
+        return ParsedProxyPath::NotFound;
+    };
+    if surface_id.is_empty() {
+        return ParsedProxyPath::NotFound;
+    }
+    if surface_id.contains(['\r', '\n', '\0']) {
+        return ParsedProxyPath::BadRequest("invalid surface id in proxy path");
+    }
+    let Some(rest) = remainder.strip_prefix("api/") else {
+        return ParsedProxyPath::NotFound;
+    };
+    if rest.is_empty() {
+        return ParsedProxyPath::NotFound;
+    }
+    if rest.contains(['\r', '\n', '\0']) {
+        return ParsedProxyPath::BadRequest("invalid characters in proxy path");
+    }
+    for segment in rest.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return ParsedProxyPath::BadRequest("invalid path segment in proxy path");
+        }
+    }
+    if rest == "proxy" || rest.starts_with("proxy/") {
+        return ParsedProxyPath::BadRequest("nested proxy requests are not allowed");
+    }
+    ParsedProxyPath::Valid(ProxyPath {
+        surface_id,
+        rest,
+        is_session_stream: rest == "session/stream",
+    })
+}
+
+fn percent_encode_proxy_component(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &byte in input.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn build_proxy_upstream_target(rest: &str, query: &[(String, String)]) -> String {
+    let mut out = String::from("/api/");
+    for (idx, segment) in rest.split('/').enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        out.push_str(&percent_encode_proxy_component(segment));
+    }
+    let mut first_query = true;
+    for (key, value) in query {
+        if key == "token" {
+            continue;
+        }
+        out.push(if first_query { '?' } else { '&' });
+        first_query = false;
+        out.push_str(&percent_encode_proxy_component(key));
+        out.push('=');
+        out.push_str(&percent_encode_proxy_component(value));
+    }
+    out
+}
+
+struct ResolvedProxyTarget {
+    port: u16,
+    token: String,
+    upstream_target: String,
+    is_session_stream: bool,
+}
+
+fn resolve_proxy_target(surface: &Surface, req: &Request) -> Result<ResolvedProxyTarget, Response> {
+    let parsed = parse_proxy_path(&req.path);
+    let is_stream_get = matches!(
+        parsed,
+        ParsedProxyPath::Valid(ProxyPath {
+            is_session_stream: true,
+            ..
+        })
+    ) && req.method == "GET";
+
+    let authorized = if is_stream_get {
+        has_valid_stream_token(surface, req)
+    } else {
+        has_valid_proxy_token(surface, req)
+    };
+    if !authorized {
+        return Err(json_error(
+            403,
+            "missing or invalid surface token; open the page from the URL blyte printed",
+        ));
+    }
+
+    let target_path = match parsed {
+        ParsedProxyPath::Valid(p) => p,
+        ParsedProxyPath::NotFound => {
+            return Err(json_error(404, format!("not found: {}", req.path)))
+        }
+        ParsedProxyPath::BadRequest(msg) => return Err(json_error(400, msg)),
+    };
+
+    if !matches!(req.method.as_str(), "GET" | "POST" | "DELETE")
+        || (target_path.is_session_stream && req.method != "GET")
+    {
+        return Err(method_not_allowed(req));
+    }
+
+    let ops = surface.surface_control_ops();
+    let entries = (ops.list_live)().map_err(|e| json_error(500, e))?;
+    let Some(entry) = entries
+        .into_iter()
+        .find(|entry| entry.id == target_path.surface_id)
+    else {
+        return Err(json_error(
+            404,
+            format!("no running surface with id {}", target_path.surface_id),
+        ));
+    };
+
+    if blyte_agent::sandbox::validate_surface_id(&entry.id).is_err() || entry.port == 0 {
+        return Err(json_error(
+            404,
+            format!("no running surface with id {}", target_path.surface_id),
+        ));
+    }
+
+    let token = if entry.id == surface.surface_id {
+        surface.token.clone()
+    } else {
+        read_peer_surface_token(&entry).map_err(|e| json_error(502, e))?
+    };
+    if token.is_empty() || token.contains(['\r', '\n']) {
+        return Err(json_error(
+            502,
+            format!("surface {} has no usable token", entry.name),
+        ));
+    }
+
+    let upstream_target = build_proxy_upstream_target(target_path.rest, &req.query);
+    Ok(ResolvedProxyTarget {
+        port: entry.port,
+        token,
+        upstream_target,
+        is_session_stream: target_path.is_session_stream,
+    })
+}
+
+fn forward_proxy_buffered(req: &Request, target: &ResolvedProxyTarget, bearer: &str) -> Response {
+    let mut headers: Vec<(&str, &str)> = vec![
+        ("Authorization", bearer),
+        (TOKEN_HEADER, target.token.as_str()),
+    ];
+    if let Some(content_type) = req
+        .header_values("Content-Type")
+        .next()
+        .map(str::trim)
+        .filter(|ct| !ct.is_empty() && !ct.contains(['\r', '\n']))
+    {
+        headers.push(("Content-Type", content_type));
+    }
+    match crate::http::proxy_loopback_buffered(
+        target.port,
+        &req.method,
+        &target.upstream_target,
+        &headers,
+        &req.body,
+    ) {
+        Ok(resp) => resp,
+        Err(err) => json_error(502, err),
+    }
+}
+
+fn handle_proxy_handled(surface: &Surface, req: &Request) -> HandledResponse {
+    let target = match resolve_proxy_target(surface, req) {
+        Ok(t) => t,
+        Err(resp) => return HandledResponse::Buffered(resp),
+    };
+    let bearer = format!("Bearer {}", target.token);
+    if target.is_session_stream {
+        let headers = [
+            ("Authorization", bearer.as_str()),
+            (TOKEN_HEADER, target.token.as_str()),
+            ("Accept", "text/event-stream"),
+        ];
+        match crate::http::proxy_loopback_sse(target.port, &target.upstream_target, &headers) {
+            Ok(handled) => handled,
+            Err(err) => HandledResponse::Buffered(json_error(502, err)),
+        }
+    } else {
+        HandledResponse::Buffered(forward_proxy_buffered(req, &target, &bearer))
+    }
+}
+
+fn handle_proxy_buffered(surface: &Surface, req: &Request) -> Response {
+    let target = match resolve_proxy_target(surface, req) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let bearer = format!("Bearer {}", target.token);
+    forward_proxy_buffered(req, &target, &bearer)
+}
+
 fn route_handled_inner(
     surface: &Surface,
     surface_arc: Option<&Arc<Surface>>,
@@ -4572,6 +4806,9 @@ fn route_handled_inner(
             return HandledResponse::Buffered(method_not_allowed(req));
         }
         return handle_session_stream_sse(surface);
+    }
+    if req.path.starts_with("/api/proxy/") {
+        return handle_proxy_handled(surface, req);
     }
     HandledResponse::Buffered(route_inner(
         surface,
@@ -4596,6 +4833,10 @@ fn route_inner(
             return json_error(403, "missing or invalid message credential");
         }
         return handle_post_peer_message(surface, req, reload_trigger);
+    }
+
+    if req.path.starts_with("/api/proxy/") {
+        return handle_proxy_buffered(surface, req);
     }
 
     let is_health_get = req.path == "/api/health" && req.method == "GET";

@@ -194,6 +194,15 @@ pub fn build_chrome_args(user_data_dir: &Path, visible: bool) -> Vec<String> {
     args
 }
 
+/// Metadata for a Chrome DevTools `page` target returned by `/json/list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageTarget {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub ws_url: Option<String>,
+}
+
 /// A managed Chrome/Chromium child process with an isolated user profile.
 pub struct LaunchedBrowser {
     child: Option<Child>,
@@ -201,6 +210,7 @@ pub struct LaunchedBrowser {
     user_data_dir: PathBuf,
     ephemeral_profile: bool,
     profile_lock: Option<ProfileLock>,
+    devtools_port: u16,
     page_ws_url: String,
     closed: bool,
 }
@@ -295,10 +305,10 @@ impl LaunchedBrowser {
             &err_rx,
             config.startup_timeout,
         )
-        .and_then(|port| resolve_page_ws_url(port, config.startup_timeout));
+        .and_then(|port| resolve_page_ws_url(port, config.startup_timeout).map(|url| (port, url)));
 
-        let page_ws_url = match startup_res {
-            Ok(url) => url,
+        let (devtools_port, page_ws_url) = match startup_res {
+            Ok(pair) => pair,
             Err(err) => {
                 terminate_process_group(&mut child, pgid);
                 if ephemeral_profile {
@@ -314,9 +324,15 @@ impl LaunchedBrowser {
             user_data_dir,
             ephemeral_profile,
             profile_lock,
+            devtools_port,
             page_ws_url,
             closed: false,
         })
+    }
+
+    /// Returns the loopback Chrome DevTools HTTP debugging port.
+    pub fn devtools_port(&self) -> u16 {
+        self.devtools_port
     }
 
     /// Returns the loopback CDP WebSocket URL for the initial page target.
@@ -521,12 +537,65 @@ fn wait_for_devtools_port(
     ))
 }
 
-fn extract_port_from_ws_url(ws_url: &str) -> Option<u16> {
+pub(crate) fn extract_port_from_ws_url(ws_url: &str) -> Option<u16> {
     let rest = ws_url.strip_prefix("ws://")?;
     let authority = rest.split(['/', '?']).next()?;
     let port_str = authority.rsplit_once(':')?.1;
     let port = port_str.parse::<u16>().ok()?;
     (port > 0).then_some(port)
+}
+
+/// Queries the DevTools loopback HTTP `/json/list` endpoint and returns all open `page` targets.
+pub fn list_page_targets(port: u16, timeout: Duration) -> Result<Vec<PageTarget>, String> {
+    let payload = loopback_http_json(port, "GET", "/json/list", timeout)?;
+    parse_page_targets(payload)
+}
+
+fn parse_page_targets(payload: Value) -> Result<Vec<PageTarget>, String> {
+    let Value::Array(targets) = payload else {
+        return Err("unexpected /json/list payload from Chrome DevTools".to_string());
+    };
+    let mut pages = Vec::new();
+    for target in targets {
+        if target.get("type").and_then(|v| v.as_str()) != Some("page") {
+            continue;
+        }
+        let id = target
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "Chrome DevTools /json/list page target is missing non-empty string `id`"
+                    .to_string()
+            })?
+            .to_string();
+        let title = target
+            .get("title")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                format!("Chrome DevTools /json/list page target `{id}` is missing string `title`")
+            })?
+            .to_string();
+        let url = target
+            .get("url")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                format!("Chrome DevTools /json/list page target `{id}` is missing string `url`")
+            })?
+            .to_string();
+        let ws_url = target
+            .get("webSocketDebuggerUrl")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        pages.push(PageTarget {
+            id,
+            title,
+            url,
+            ws_url,
+        });
+    }
+    Ok(pages)
 }
 
 fn resolve_page_ws_url(port: u16, timeout: Duration) -> Result<String, String> {
@@ -571,7 +640,7 @@ fn resolve_page_ws_url(port: u16, timeout: Duration) -> Result<String, String> {
     ))
 }
 
-fn loopback_http_json(
+pub(crate) fn loopback_http_json(
     port: u16,
     method: &str,
     path: &str,
@@ -971,5 +1040,39 @@ mod tests {
         let err_bad = decode_chunked_body(b"5\r\nhelloXX0\r\n\r\n")
             .expect_err("invalid chunk terminator must fail");
         assert!(err_bad.contains("trailing"), "err={err_bad}");
+    }
+
+    #[test]
+    fn parse_page_targets_errors_when_id_title_or_url_missing() {
+        let missing_id = parse_page_targets(serde_json::json!([
+            { "type": "page", "title": "App", "url": "http://localhost:3000" }
+        ]))
+        .expect_err("missing id must fail");
+        assert!(missing_id.contains("id"), "err={missing_id}");
+
+        let empty_id = parse_page_targets(serde_json::json!([
+            { "id": "", "type": "page", "title": "App", "url": "http://localhost:3000" }
+        ]))
+        .expect_err("empty id must fail");
+        assert!(empty_id.contains("id"), "err={empty_id}");
+
+        let missing_title = parse_page_targets(serde_json::json!([
+            { "id": "tab-1", "type": "page", "url": "http://localhost:3000" }
+        ]))
+        .expect_err("missing title must fail");
+        assert!(missing_title.contains("title"), "err={missing_title}");
+
+        let missing_url = parse_page_targets(serde_json::json!([
+            { "id": "tab-1", "type": "page", "title": "App" }
+        ]))
+        .expect_err("missing url must fail");
+        assert!(missing_url.contains("url"), "err={missing_url}");
+
+        let explicit_empty_title = parse_page_targets(serde_json::json!([
+            { "id": "tab-1", "type": "page", "title": "", "url": "about:blank" }
+        ]))
+        .expect("explicit empty title should succeed");
+        assert_eq!(explicit_empty_title.len(), 1);
+        assert_eq!(explicit_empty_title[0].title, "");
     }
 }

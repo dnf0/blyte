@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use blyte_cli::attachments::base64_encode;
 use blyte_cli::browser::ax::{normalize_ref, parse_ax_tree_with_limits};
-use blyte_cli::browser::cdp::{CdpClient, MAX_CONSOLE_ENTRIES};
+use blyte_cli::browser::cdp::{CdpClient, MAX_CONSOLE_ENTRIES, MAX_NETWORK_ENTRIES};
 use blyte_cli::browser::launch::{
     build_chrome_args, discover_browser_binary_with, parse_devtools_listening_line, LaunchConfig,
     LaunchedBrowser, BROWSER_BIN_ENV,
@@ -302,7 +302,11 @@ fn spawn_mock_cdp_server(
             }
 
             let response = match method.as_str() {
-                "Page.enable" | "Runtime.enable" | "DOM.enable" | "Accessibility.enable" => {
+                "Page.enable"
+                | "Runtime.enable"
+                | "DOM.enable"
+                | "Accessibility.enable"
+                | "Network.enable" => {
                     json!({ "id": id, "result": {} })
                 }
                 "Page.addScriptToEvaluateOnNewDocument" => {
@@ -670,6 +674,7 @@ fn browser_session_end_to_end_against_mock_cdp_server() {
     let recorded = state.lock().unwrap();
     let methods: Vec<&str> = recorded.commands.iter().map(|(m, _)| m.as_str()).collect();
     assert!(methods.contains(&"Page.navigate"));
+    assert!(methods.contains(&"Network.enable"));
     assert!(methods.contains(&"Accessibility.getFullAXTree"));
     assert!(methods.contains(&"DOM.scrollIntoViewIfNeeded"));
     assert!(methods.contains(&"DOM.getBoxModel"));
@@ -896,6 +901,7 @@ fn launched_browser_discovers_page_target_and_cleans_up_temp_profile_on_drop() {
             ephemeral: true,
         })
         .expect("launch fake browser");
+        assert_eq!(browser.devtools_port(), port);
         assert_eq!(browser.page_ws_url(), expected_ws);
         let dir = browser.user_data_dir().to_path_buf();
         assert!(
@@ -1042,6 +1048,206 @@ fn cdp_client_errors_on_malformed_console_and_exception_events() {
 }
 
 #[test]
+fn cdp_client_errors_on_malformed_network_events() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let (_, key) = read_http_upgrade_request(&mut stream);
+        send_http_upgrade_response(&mut stream, &key);
+
+        while let Some((op, _, payload)) = read_client_ws_frame(&mut stream) {
+            if op == 0x8 {
+                write_server_ws_frame(&mut stream, true, 0x8, &[0x03, 0xE8]);
+                break;
+            }
+            if op != 0x1 {
+                continue;
+            }
+            let msg: Value = serde_json::from_slice(&payload).unwrap();
+            let id = msg["id"].as_u64().unwrap();
+            let method = msg["method"].as_str().unwrap();
+            match method {
+                "Test.requestMissingMethod" => {
+                    let evt = json!({
+                        "method": "Network.requestWillBeSent",
+                        "params": {
+                            "requestId": "req-1",
+                            "request": { "url": "http://localhost:3000/a" }
+                        }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, evt.to_string().as_bytes());
+                }
+                "Test.requestEmptyMethod" => {
+                    let evt = json!({
+                        "method": "Network.requestWillBeSent",
+                        "params": {
+                            "requestId": "req-2",
+                            "request": { "method": "", "url": "http://localhost:3000/b" }
+                        }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, evt.to_string().as_bytes());
+                }
+                "Test.requestMissingUrl" => {
+                    let evt = json!({
+                        "method": "Network.requestWillBeSent",
+                        "params": {
+                            "requestId": "req-3",
+                            "request": { "method": "POST" }
+                        }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, evt.to_string().as_bytes());
+                }
+                "Test.responseUntrackedMethod" => {
+                    let evt = json!({
+                        "method": "Network.responseReceived",
+                        "params": {
+                            "requestId": "untracked-1",
+                            "response": {
+                                "url": "http://localhost:3000/untracked",
+                                "status": 200
+                            }
+                        }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, evt.to_string().as_bytes());
+                }
+                "Test.responseMissingUrl" => {
+                    let evt = json!({
+                        "method": "Network.responseReceived",
+                        "params": {
+                            "requestId": "untracked-2",
+                            "response": { "status": 200 }
+                        }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, evt.to_string().as_bytes());
+                }
+                "Test.loadingFailedUntracked" => {
+                    let evt = json!({
+                        "method": "Network.loadingFailed",
+                        "params": {
+                            "requestId": "untracked-3",
+                            "errorText": "net::ERR_FAILED"
+                        }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, evt.to_string().as_bytes());
+                }
+                "Test.loadingFailedMissingErrorText" => {
+                    let req = json!({
+                        "method": "Network.requestWillBeSent",
+                        "params": {
+                            "requestId": "req-fail-1",
+                            "request": { "method": "GET", "url": "http://localhost:3000/fail1" }
+                        }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, req.to_string().as_bytes());
+                    let evt = json!({
+                        "method": "Network.loadingFailed",
+                        "params": {
+                            "requestId": "req-fail-1"
+                        }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, evt.to_string().as_bytes());
+                }
+                "Test.loadingFailedCanceledMissingErrorText" => {
+                    let req = json!({
+                        "method": "Network.requestWillBeSent",
+                        "params": {
+                            "requestId": "req-fail-2",
+                            "request": { "method": "GET", "url": "http://localhost:3000/fail2" }
+                        }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, req.to_string().as_bytes());
+                    let evt = json!({
+                        "method": "Network.loadingFailed",
+                        "params": {
+                            "requestId": "req-fail-2",
+                            "canceled": true
+                        }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, evt.to_string().as_bytes());
+                }
+                _ => {
+                    let resp = json!({ "id": id, "result": {} });
+                    write_server_ws_frame(&mut stream, true, 0x1, resp.to_string().as_bytes());
+                }
+            }
+        }
+    });
+
+    let ws_url = format!("ws://127.0.0.1:{port}/cdp-network-events");
+    let mut client = CdpClient::connect(&ws_url).expect("connect cdp");
+
+    let err_missing_method = client
+        .send("Test.requestMissingMethod", json!({}))
+        .expect_err("requestWillBeSent missing method must fail");
+    assert!(
+        err_missing_method.contains("request.method"),
+        "err={err_missing_method}"
+    );
+
+    let err_empty_method = client
+        .send("Test.requestEmptyMethod", json!({}))
+        .expect_err("requestWillBeSent empty method must fail");
+    assert!(
+        err_empty_method.contains("request.method"),
+        "err={err_empty_method}"
+    );
+
+    let err_missing_url = client
+        .send("Test.requestMissingUrl", json!({}))
+        .expect_err("requestWillBeSent missing url must fail");
+    assert!(
+        err_missing_url.contains("request.url"),
+        "err={err_missing_url}"
+    );
+
+    let err_resp_method = client
+        .send("Test.responseUntrackedMethod", json!({}))
+        .expect_err("responseReceived without tracked request must fail");
+    assert!(
+        err_resp_method.contains("method") && err_resp_method.contains("untracked-1"),
+        "err={err_resp_method}"
+    );
+
+    let err_resp_url = client
+        .send("Test.responseMissingUrl", json!({}))
+        .expect_err("responseReceived missing response.url and tracked url must fail");
+    assert!(err_resp_url.contains("response.url"), "err={err_resp_url}");
+
+    let err_failed_untracked = client
+        .send("Test.loadingFailedUntracked", json!({}))
+        .expect_err("loadingFailed without tracked request must fail");
+    assert!(
+        err_failed_untracked.contains("method")
+            && err_failed_untracked.contains("url")
+            && err_failed_untracked.contains("untracked-3"),
+        "err={err_failed_untracked}"
+    );
+
+    let err_failed_no_text = client
+        .send("Test.loadingFailedMissingErrorText", json!({}))
+        .expect_err("loadingFailed missing errorText and blockedReason must fail");
+    assert!(
+        err_failed_no_text.contains("errorText") && err_failed_no_text.contains("blockedReason"),
+        "err={err_failed_no_text}"
+    );
+
+    let err_failed_canceled = client
+        .send("Test.loadingFailedCanceledMissingErrorText", json!({}))
+        .expect_err(
+            "loadingFailed with canceled=true but missing errorText/blockedReason must fail",
+        );
+    assert!(
+        err_failed_canceled.contains("errorText") && err_failed_canceled.contains("blockedReason"),
+        "err={err_failed_canceled}"
+    );
+
+    client.close();
+    server.join().unwrap();
+}
+
+#[test]
 fn browser_session_errors_on_missing_eval_and_page_meta_fields() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().unwrap().port();
@@ -1067,7 +1273,11 @@ fn browser_session_errors_on_missing_eval_and_page_meta_fields() {
             let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
             let resp = match method {
-                "Page.enable" | "Runtime.enable" | "DOM.enable" | "Accessibility.enable" => {
+                "Page.enable"
+                | "Runtime.enable"
+                | "DOM.enable"
+                | "Accessibility.enable"
+                | "Network.enable" => {
                     json!({ "id": id, "result": {} })
                 }
                 "Accessibility.getFullAXTree" => {
@@ -1200,7 +1410,11 @@ fn working_overlay_is_installed_on_attach_open_and_hidden_restored_around_screen
                 .push((method.clone(), params.clone()));
 
             let resp = match method.as_str() {
-                "Page.enable" | "Runtime.enable" | "DOM.enable" | "Accessibility.enable" => {
+                "Page.enable"
+                | "Runtime.enable"
+                | "DOM.enable"
+                | "Accessibility.enable"
+                | "Network.enable" => {
                     json!({ "id": id, "result": {} })
                 }
                 "Page.addScriptToEvaluateOnNewDocument" => {
@@ -1518,4 +1732,649 @@ fn surface_browser_config_defaults_to_true_and_merges_across_layers() {
     let loaded_override =
         blyte_cli::config::load_layered_from(root.path(), Some(&user_cfg), None).unwrap();
     assert!(loaded_override.config.surface.browser);
+}
+
+fn read_http_request_head(stream: &mut TcpStream) -> String {
+    let mut raw = Vec::new();
+    let mut b = [0u8; 1];
+    while raw.len() < 8192 {
+        stream.read_exact(&mut b).expect("read http request");
+        raw.push(b[0]);
+        if raw.len() >= 4 && &raw[raw.len() - 4..] == b"\r\n\r\n" {
+            break;
+        }
+    }
+    String::from_utf8(raw).expect("utf8 http request")
+}
+
+fn extract_ws_key(req_head: &str) -> Option<String> {
+    for line in req_head.split("\r\n") {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                return Some(val.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn tabs_action_lists_open_page_targets_and_switches_to_popup_tab() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock devtools");
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tab_commands: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let server_stop = Arc::clone(&stop);
+    let server_cmds = Arc::clone(&tab_commands);
+
+    let server = thread::spawn(move || {
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking devtools listener");
+        let mut workers = Vec::new();
+        while !server_stop.load(std::sync::atomic::Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_nonblocking(false)
+                        .expect("blocking accepted stream");
+                    let cmds = Arc::clone(&server_cmds);
+                    workers.push(thread::spawn(move || {
+                        let req_head = read_http_request_head(&mut stream);
+                        let first_line = req_head.lines().next().unwrap_or("");
+                        let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                        if path == "/json/list" {
+                            let body = json!([
+                                {
+                                    "id": "tab-main",
+                                    "type": "page",
+                                    "title": "Dashboard App",
+                                    "url": "http://localhost:3000/dashboard",
+                                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/tab-main")
+                                },
+                                {
+                                    "id": "sw-1",
+                                    "type": "service_worker",
+                                    "title": "SW",
+                                    "url": "http://localhost:3000/sw.js",
+                                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/sw-1")
+                                },
+                                {
+                                    "id": "tab-oauth",
+                                    "type": "page",
+                                    "title": "Sign in with OAuth",
+                                    "url": "https://auth.example.com/oauth/authorize",
+                                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/tab-oauth")
+                                }
+                            ])
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            stream.write_all(resp.as_bytes()).expect("write /json/list");
+                            stream.flush().expect("flush /json/list");
+                            return;
+                        }
+
+                        let key = extract_ws_key(&req_head).expect("ws upgrade key");
+                        send_http_upgrade_response(&mut stream, &key);
+
+                        let (tab_id, title, url) = if path.ends_with("/tab-oauth") {
+                            (
+                                "tab-oauth".to_string(),
+                                "Sign in with OAuth",
+                                "https://auth.example.com/oauth/authorize",
+                            )
+                        } else {
+                            (
+                                "tab-main".to_string(),
+                                "Dashboard App",
+                                "http://localhost:3000/dashboard",
+                            )
+                        };
+
+                        while let Some((op, _, payload)) = read_client_ws_frame(&mut stream) {
+                            if op == 0x8 {
+                                write_server_ws_frame(&mut stream, true, 0x8, &[0x03, 0xE8]);
+                                break;
+                            }
+                            if op != 0x1 {
+                                continue;
+                            }
+                            let msg: Value = serde_json::from_slice(&payload).unwrap();
+                            let id = msg["id"].as_u64().unwrap();
+                            let method = msg["method"].as_str().unwrap().to_string();
+                            let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+                            cmds.lock().unwrap().push((tab_id.clone(), method.clone()));
+
+                            let resp = match method.as_str() {
+                                "Page.enable"
+                                | "Runtime.enable"
+                                | "DOM.enable"
+                                | "Accessibility.enable"
+                                | "Network.enable"
+                                | "Page.bringToFront" => json!({ "id": id, "result": {} }),
+                                "Page.addScriptToEvaluateOnNewDocument" => {
+                                    json!({ "id": id, "result": { "identifier": "overlay" } })
+                                }
+                                "Runtime.evaluate" => {
+                                    let expr = params["expression"].as_str().unwrap_or("");
+                                    if expr.contains("document.title")
+                                        && expr.contains("location.href")
+                                    {
+                                        json!({
+                                            "id": id,
+                                            "result": {
+                                                "result": {
+                                                    "type": "object",
+                                                    "value": { "title": title, "url": url }
+                                                }
+                                            }
+                                        })
+                                    } else {
+                                        json!({
+                                            "id": id,
+                                            "result": { "result": { "type": "boolean", "value": true } }
+                                        })
+                                    }
+                                }
+                                other => json!({
+                                    "id": id,
+                                    "error": { "code": -32601, "message": format!("unhandled {other}") }
+                                }),
+                            };
+                            write_server_ws_frame(
+                                &mut stream,
+                                true,
+                                0x1,
+                                resp.to_string().as_bytes(),
+                            );
+                        }
+                    }));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("accept mock devtools: {e}"),
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/tab-main");
+    let mut session = BrowserSession::connect_cdp(&ws_url).expect("connect main tab");
+
+    let listed = session
+        .execute(BrowserAction::Tabs { target: None })
+        .expect("list tabs");
+    let tabs = listed.tabs.expect("structured tabs");
+    assert_eq!(tabs.len(), 2, "service_worker must be excluded");
+    assert_eq!(tabs[0].index, 0);
+    assert_eq!(tabs[0].id, "tab-main");
+    assert_eq!(tabs[0].title, "Dashboard App");
+    assert!(tabs[0].active);
+    assert_eq!(tabs[1].index, 1);
+    assert_eq!(tabs[1].id, "tab-oauth");
+    assert_eq!(tabs[1].title, "Sign in with OAuth");
+    assert!(!tabs[1].active);
+    assert!(listed.text.contains("[0] Dashboard App"));
+    assert!(listed.text.contains("(active)"));
+    assert!(listed.text.contains("[1] Sign in with OAuth"));
+    assert!(!listed.text.contains("service_worker"));
+
+    let switched = session
+        .execute(BrowserAction::Tabs {
+            target: Some("1".to_string()),
+        })
+        .expect("switch to tab index 1");
+    assert_eq!(switched.title.as_deref(), Some("Sign in with OAuth"));
+    assert_eq!(
+        switched.url.as_deref(),
+        Some("https://auth.example.com/oauth/authorize")
+    );
+    assert!(switched.text.contains("Sign in with OAuth"));
+    assert!(switched
+        .text
+        .contains("https://auth.example.com/oauth/authorize"));
+
+    let after_switch = session.tabs(None).expect("list tabs after switch");
+    let tabs_after = after_switch.tabs.expect("tabs after switch");
+    assert!(!tabs_after[0].active);
+    assert!(tabs_after[1].active);
+
+    let back_by_id = session
+        .tabs(Some("tab-main"))
+        .expect("switch back by target id");
+    assert_eq!(back_by_id.title.as_deref(), Some("Dashboard App"));
+    assert_eq!(
+        back_by_id.url.as_deref(),
+        Some("http://localhost:3000/dashboard")
+    );
+
+    let by_substring = session
+        .tabs(Some("oauth"))
+        .expect("switch by case-insensitive substring");
+    assert_eq!(by_substring.title.as_deref(), Some("Sign in with OAuth"));
+
+    let unmatched = session
+        .tabs(Some("does-not-exist"))
+        .expect_err("unmatched tab should error");
+    assert!(unmatched.contains("no open tab matched"), "err={unmatched}");
+
+    let enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let shared_browser = Arc::new(Mutex::new(session));
+    let access = Arc::new(blyte_cli::session::SurfaceBrowserToolAccess::new(
+        Arc::clone(&enabled),
+        Arc::clone(&shared_browser),
+    ));
+    let root = tempfile::tempdir().unwrap();
+    let prev_global = blyte_agent::tools::global_browser_tools().unwrap();
+    let prev_started = blyte_agent::tools::blyte_started_by();
+    blyte_agent::tools::set_global_browser_tools(None);
+    blyte_agent::tools::set_blyte_started_by(None);
+    {
+        let _guard = blyte_agent::tools::BrowserToolsGuard::enter(Some(access));
+        let spec = blyte_agent::tools::browser_tool_spec();
+        let actions = spec.parameters["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(actions.iter().any(|v| v.as_str() == Some("tabs")));
+        assert!(actions.iter().any(|v| v.as_str() == Some("network")));
+        assert!(spec.parameters["properties"].get("tab").is_some());
+        assert!(spec.parameters["properties"].get("failed_only").is_some());
+
+        struct StubShell;
+        impl blyte_agent::shell::Shell for StubShell {
+            fn exec(
+                &self,
+                _command: &str,
+                _cwd: &Path,
+                _timeout: Duration,
+            ) -> Result<blyte_agent::shell::Output, String> {
+                Ok(blyte_agent::shell::Output {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+
+            fn describe(&self) -> String {
+                "stub".to_string()
+            }
+        }
+
+        let switched_via_tool = blyte_agent::tools::execute_with_timeout_for_tool_mode(
+            root.path(),
+            &StubShell,
+            &blyte_agent::fs::LocalFs,
+            "browser",
+            &json!({ "action": "tabs", "tab": 0 }),
+            Duration::from_secs(5),
+            blyte_agent::tools::ToolMode::Conversation,
+        );
+        assert!(
+            !switched_via_tool.is_error,
+            "err={}",
+            switched_via_tool.content
+        );
+        assert!(switched_via_tool.content.contains("Dashboard App"));
+    }
+    blyte_agent::tools::set_blyte_started_by(prev_started);
+    blyte_agent::tools::set_global_browser_tools(prev_global);
+
+    shared_browser.lock().unwrap().close().unwrap();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    server.join().unwrap();
+
+    let cmds = tab_commands.lock().unwrap();
+    assert!(
+        cmds.iter()
+            .any(|(tab, m)| tab == "tab-oauth" && m == "Network.enable"),
+        "switched tab must enable Network domain: {cmds:?}"
+    );
+    assert!(
+        cmds.iter()
+            .any(|(tab, m)| tab == "tab-oauth" && m == "Runtime.enable"),
+        "switched tab must enable Runtime domain: {cmds:?}"
+    );
+    assert!(
+        cmds.iter()
+            .any(|(tab, m)| tab == "tab-oauth" && m == "Page.addScriptToEvaluateOnNewDocument"),
+        "switched tab must install working overlay: {cmds:?}"
+    );
+}
+
+#[test]
+fn network_action_captures_responses_failures_filters_caps_at_100_clears_and_redacts() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock network cdp");
+    let port = listener.local_addr().unwrap().port();
+    let secret_key = format!("{}{}", "sk-ant-", "Z".repeat(24));
+    let secret_key_server = secret_key.clone();
+    let url_password = "topsecretpass";
+    let secret_url_server = format!(
+        "{}://{}:{}@api.example.com/v1/items?key={secret_key_server}",
+        "https", "alice", url_password
+    );
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let (_, key) = read_http_upgrade_request(&mut stream);
+        send_http_upgrade_response(&mut stream, &key);
+
+        while let Some((op, _, payload)) = read_client_ws_frame(&mut stream) {
+            if op == 0x8 {
+                write_server_ws_frame(&mut stream, true, 0x8, &[0x03, 0xE8]);
+                break;
+            }
+            if op != 0x1 {
+                continue;
+            }
+            let msg: Value = serde_json::from_slice(&payload).unwrap();
+            let id = msg["id"].as_u64().unwrap();
+            let method = msg["method"].as_str().unwrap();
+            let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+
+            if method == "Runtime.evaluate" {
+                let expr = params["expression"].as_str().unwrap_or("");
+                if expr == "emitSampleTraffic()" {
+                    let events = vec![
+                        json!({
+                            "method": "Network.requestWillBeSent",
+                            "params": {
+                                "requestId": "r1",
+                                "type": "Document",
+                                "request": {
+                                    "url": "http://localhost:3000/app",
+                                    "method": "GET"
+                                }
+                            }
+                        }),
+                        json!({
+                            "method": "Network.responseReceived",
+                            "params": {
+                                "requestId": "r1",
+                                "type": "Document",
+                                "response": {
+                                    "url": "http://localhost:3000/app",
+                                    "status": 200,
+                                    "statusText": "OK"
+                                }
+                            }
+                        }),
+                        json!({
+                            "method": "Network.requestWillBeSent",
+                            "params": {
+                                "requestId": "r2",
+                                "type": "Fetch",
+                                "request": {
+                                    "url": secret_url_server,
+                                    "method": "POST"
+                                }
+                            }
+                        }),
+                        json!({
+                            "method": "Network.responseReceived",
+                            "params": {
+                                "requestId": "r2",
+                                "type": "Fetch",
+                                "response": {
+                                    "url": secret_url_server,
+                                    "status": 500,
+                                    "statusText": "Internal Server Error"
+                                }
+                            }
+                        }),
+                        json!({
+                            "method": "Network.requestWillBeSent",
+                            "params": {
+                                "requestId": "r3",
+                                "type": "XHR",
+                                "request": {
+                                    "url": "http://localhost:3000/api/missing",
+                                    "method": "GET"
+                                }
+                            }
+                        }),
+                        json!({
+                            "method": "Network.responseReceived",
+                            "params": {
+                                "requestId": "r3",
+                                "type": "XHR",
+                                "response": {
+                                    "url": "http://localhost:3000/api/missing",
+                                    "status": 404,
+                                    "statusText": "Not Found"
+                                }
+                            }
+                        }),
+                        json!({
+                            "method": "Network.requestWillBeSent",
+                            "params": {
+                                "requestId": "r4",
+                                "type": "Fetch",
+                                "request": {
+                                    "url": "http://127.0.0.1:9999/offline",
+                                    "method": "DELETE"
+                                }
+                            }
+                        }),
+                        json!({
+                            "method": "Network.loadingFailed",
+                            "params": {
+                                "requestId": "r4",
+                                "type": "Fetch",
+                                "errorText": format!("net::ERR_CONNECTION_REFUSED ({secret_key_server})")
+                            }
+                        }),
+                    ];
+                    for evt in events {
+                        write_server_ws_frame(&mut stream, true, 0x1, evt.to_string().as_bytes());
+                    }
+                    let resp = json!({ "id": id, "result": { "result": { "type": "string", "value": "done" } } });
+                    write_server_ws_frame(&mut stream, true, 0x1, resp.to_string().as_bytes());
+                } else if expr == "emitBurst()" {
+                    for i in 0..130 {
+                        let req_id = format!("burst-{i}");
+                        let url = format!("http://localhost:3000/api/item-{i}");
+                        let req_evt = json!({
+                            "method": "Network.requestWillBeSent",
+                            "params": {
+                                "requestId": req_id,
+                                "type": "Fetch",
+                                "request": { "url": url, "method": "GET" }
+                            }
+                        });
+                        write_server_ws_frame(
+                            &mut stream,
+                            true,
+                            0x1,
+                            req_evt.to_string().as_bytes(),
+                        );
+                        let resp_evt = json!({
+                            "method": "Network.responseReceived",
+                            "params": {
+                                "requestId": req_id,
+                                "type": "Fetch",
+                                "response": {
+                                    "url": format!("http://localhost:3000/api/item-{i}"),
+                                    "status": 200,
+                                    "statusText": "OK"
+                                }
+                            }
+                        });
+                        write_server_ws_frame(
+                            &mut stream,
+                            true,
+                            0x1,
+                            resp_evt.to_string().as_bytes(),
+                        );
+                    }
+                    let resp = json!({ "id": id, "result": { "result": { "type": "string", "value": "burst" } } });
+                    write_server_ws_frame(&mut stream, true, 0x1, resp.to_string().as_bytes());
+                } else {
+                    let resp = json!({ "id": id, "result": { "result": { "type": "boolean", "value": true } } });
+                    write_server_ws_frame(&mut stream, true, 0x1, resp.to_string().as_bytes());
+                }
+            } else {
+                let resp = json!({ "id": id, "result": {} });
+                write_server_ws_frame(&mut stream, true, 0x1, resp.to_string().as_bytes());
+            }
+        }
+    });
+
+    let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/net-1");
+    let mut session = BrowserSession::connect_cdp(&ws_url).expect("connect network cdp");
+
+    session
+        .eval("emitSampleTraffic()")
+        .expect("emit sample traffic");
+
+    let all = session
+        .execute(BrowserAction::Network {
+            failed_only: Some(false),
+            clear: Some(false),
+        })
+        .expect("network all");
+    let entries = all.network.expect("network entries");
+    assert_eq!(entries.len(), 4);
+    assert_eq!(entries[0].method, "GET");
+    assert_eq!(entries[0].status, Some(200));
+    assert_eq!(entries[0].status_text.as_deref(), Some("OK"));
+    assert_eq!(entries[0].resource_type.as_deref(), Some("Document"));
+    assert!(!entries[0].is_failed());
+
+    assert_eq!(entries[1].method, "POST");
+    assert_eq!(entries[1].status, Some(500));
+    assert_eq!(
+        entries[1].status_text.as_deref(),
+        Some("Internal Server Error")
+    );
+    assert!(
+        !entries[1].url.contains(&secret_key),
+        "api key must be redacted: {}",
+        entries[1].url
+    );
+    assert!(
+        !entries[1].url.contains(url_password),
+        "url password must be redacted: {}",
+        entries[1].url
+    );
+    assert!(
+        entries[1].url.contains("[redacted password]"),
+        "expected url password redaction marker: {}",
+        entries[1].url
+    );
+
+    assert_eq!(entries[2].status, Some(404));
+    assert_eq!(entries[3].method, "DELETE");
+    assert_eq!(entries[3].status, None);
+    let err_text = entries[3]
+        .error_text
+        .as_deref()
+        .expect("loadingFailed error_text");
+    assert!(err_text.contains("ERR_CONNECTION_REFUSED"));
+    assert!(
+        !err_text.contains(&secret_key),
+        "error_text must redact secret: {err_text}"
+    );
+    assert!(!all.text.contains(&secret_key));
+    assert!(!all.text.contains("topsecretpass"));
+
+    let failed = session
+        .execute(BrowserAction::Network {
+            failed_only: Some(true),
+            clear: Some(false),
+        })
+        .expect("network failed_only");
+    let failed_entries = failed.network.expect("failed entries");
+    assert_eq!(failed_entries.len(), 3);
+    assert_eq!(failed_entries[0].status, Some(500));
+    assert_eq!(failed_entries[1].status, Some(404));
+    assert!(failed_entries[2].error_text.is_some());
+    assert!(!failed.text.contains("http://localhost:3000/app"));
+
+    let cleared = session
+        .execute(BrowserAction::Network {
+            failed_only: Some(false),
+            clear: Some(true),
+        })
+        .expect("network clear");
+    assert_eq!(cleared.network.unwrap().len(), 4);
+    let after_clear = session
+        .network(false, false)
+        .expect("network empty after clear");
+    assert!(after_clear.network.unwrap().is_empty());
+    assert!(after_clear.text.contains("No network requests captured"));
+
+    session.eval("emitBurst()").expect("emit 130 requests");
+    let burst = session
+        .network(false, false)
+        .expect("network capped at 100");
+    let burst_entries = burst.network.unwrap();
+    assert_eq!(burst_entries.len(), MAX_NETWORK_ENTRIES);
+    assert_eq!(
+        burst_entries.first().unwrap().url,
+        "http://localhost:3000/api/item-30"
+    );
+    assert_eq!(
+        burst_entries.last().unwrap().url,
+        "http://localhost:3000/api/item-129"
+    );
+
+    let enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let shared_browser = Arc::new(Mutex::new(session));
+    let access = Arc::new(blyte_cli::session::SurfaceBrowserToolAccess::new(
+        Arc::clone(&enabled),
+        Arc::clone(&shared_browser),
+    ));
+    let root = tempfile::tempdir().unwrap();
+    let prev_global = blyte_agent::tools::global_browser_tools().unwrap();
+    let prev_started = blyte_agent::tools::blyte_started_by();
+    blyte_agent::tools::set_global_browser_tools(None);
+    blyte_agent::tools::set_blyte_started_by(None);
+    {
+        let _guard = blyte_agent::tools::BrowserToolsGuard::enter(Some(access));
+        struct StubShell;
+        impl blyte_agent::shell::Shell for StubShell {
+            fn exec(
+                &self,
+                _command: &str,
+                _cwd: &Path,
+                _timeout: Duration,
+            ) -> Result<blyte_agent::shell::Output, String> {
+                Ok(blyte_agent::shell::Output {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+
+            fn describe(&self) -> String {
+                "stub".to_string()
+            }
+        }
+
+        let tool_res = blyte_agent::tools::execute_with_timeout_for_tool_mode(
+            root.path(),
+            &StubShell,
+            &blyte_agent::fs::LocalFs,
+            "browser",
+            &json!({ "action": "network", "failed_only": true, "clear": true }),
+            Duration::from_secs(5),
+            blyte_agent::tools::ToolMode::Conversation,
+        );
+        assert!(!tool_res.is_error, "err={}", tool_res.content);
+        assert!(tool_res
+            .content
+            .contains("No failed network requests captured"));
+    }
+    blyte_agent::tools::set_blyte_started_by(prev_started);
+    blyte_agent::tools::set_global_browser_tools(prev_global);
+
+    shared_browser.lock().unwrap().close().unwrap();
+    server.join().unwrap();
 }

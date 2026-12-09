@@ -84,7 +84,7 @@ pub trait BrowserToolAccess: Send + Sync {
 pub fn browser_tool_spec() -> ToolSpec {
     ToolSpec {
         name: "browser".into(),
-        description: "Automate a local Chrome/Chromium page via CDP. Actions: open, snapshot, click, type, press, scroll, eval, console, screenshot, close. Set visible: true to open a visible Chrome window the user can watch or sign into.".into(),
+        description: "Automate a local Chrome/Chromium page via CDP. Actions: open, snapshot, click, type, press, scroll, eval, console, network, tabs, screenshot, close. Set visible: true to open a visible Chrome window the user can watch or sign into.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -99,6 +99,8 @@ pub fn browser_tool_spec() -> ToolSpec {
                         "scroll",
                         "eval",
                         "console",
+                        "network",
+                        "tabs",
                         "screenshot",
                         "close"
                     ],
@@ -114,7 +116,11 @@ pub fn browser_tool_spec() -> ToolSpec {
                 },
                 "target": {
                     "type": "string",
-                    "description": "Element ref from snapshot (e.g. e1) or CSS selector (for click or type)"
+                    "description": "Element ref from snapshot (e.g. e1), CSS selector (for click or type), or tab index/id/substring (for tabs)"
+                },
+                "tab": {
+                    "type": "string",
+                    "description": "0-based tab index, target id, or URL/title substring to switch to (for tabs; omit to list open tabs)"
                 },
                 "text": {
                     "type": "string",
@@ -122,7 +128,11 @@ pub fn browser_tool_spec() -> ToolSpec {
                 },
                 "clear": {
                     "type": "boolean",
-                    "description": "Clear existing input before typing (for type) or clear buffer after reading (for console)"
+                    "description": "Clear existing input before typing (for type) or clear buffer after reading (for console or network)"
+                },
+                "failed_only": {
+                    "type": "boolean",
+                    "description": "Return only failed requests (HTTP status >= 400 or network loading failures) (for network, defaults to false)"
                 },
                 "submit": {
                     "type": "boolean",

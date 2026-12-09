@@ -13,8 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::browser::ax::{normalize_ref, parse_ax_tree};
-use crate::browser::cdp::{CdpClient, ConsoleEntry};
-use crate::browser::launch::{LaunchConfig, LaunchedBrowser};
+use crate::browser::cdp::{CdpClient, ConsoleEntry, NetworkEntry};
+use crate::browser::launch::{
+    extract_port_from_ws_url, list_page_targets, LaunchConfig, LaunchedBrowser, PageTarget,
+};
 
 /// Maximum UTF-8 byte length returned from `eval` results before truncation.
 pub const DEFAULT_MAX_EVAL_BYTES: usize = 32 * 1024;
@@ -142,11 +144,31 @@ pub enum BrowserAction {
         #[serde(default)]
         clear: Option<bool>,
     },
+    Network {
+        #[serde(default)]
+        failed_only: Option<bool>,
+        #[serde(default)]
+        clear: Option<bool>,
+    },
+    Tabs {
+        #[serde(default, alias = "tab")]
+        target: Option<String>,
+    },
     Screenshot {
         #[serde(default)]
         full_page: Option<bool>,
     },
     Close,
+}
+
+/// Metadata for an open Chrome page target returned by [`BrowserSession::tabs`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserTab {
+    pub index: usize,
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub active: bool,
 }
 
 /// Captured PNG screenshot returned by [`BrowserSession::screenshot`].
@@ -174,12 +196,19 @@ pub struct BrowserResult {
     pub screenshot: Option<BrowserScreenshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub console: Option<Vec<ConsoleEntry>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<Vec<NetworkEntry>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tabs: Option<Vec<BrowserTab>>,
 }
 
 /// Stateful browser automation session that launches Chrome lazily on first navigation.
 pub struct BrowserSession {
     browser: Option<LaunchedBrowser>,
     cdp: Option<CdpClient>,
+    devtools_port: Option<u16>,
+    active_ws_url: Option<String>,
+    active_target_id: Option<String>,
     visible: bool,
     refs: HashMap<String, i64>,
     current_url: Option<String>,
@@ -200,6 +229,9 @@ impl BrowserSession {
         Self {
             browser: None,
             cdp: None,
+            devtools_port: None,
+            active_ws_url: None,
+            active_target_id: None,
             visible: false,
             refs: HashMap::new(),
             current_url: None,
@@ -216,6 +248,9 @@ impl BrowserSession {
         Ok(Self {
             browser: None,
             cdp: Some(cdp),
+            devtools_port: extract_port_from_ws_url(ws_url),
+            active_ws_url: Some(ws_url.to_string()),
+            active_target_id: extract_target_id_from_ws_url(ws_url),
             visible: false,
             refs: HashMap::new(),
             current_url: None,
@@ -259,6 +294,10 @@ impl BrowserSession {
             }
             BrowserAction::Eval { expression } => self.eval(&expression),
             BrowserAction::Console { clear } => self.console(clear.unwrap_or(false)),
+            BrowserAction::Network { failed_only, clear } => {
+                self.network(failed_only.unwrap_or(false), clear.unwrap_or(false))
+            }
+            BrowserAction::Tabs { target } => self.tabs(target.as_deref()),
             BrowserAction::Screenshot { full_page } => self.screenshot(full_page.unwrap_or(false)),
             BrowserAction::Close => self.close(),
         }
@@ -330,6 +369,8 @@ impl BrowserSession {
             title: Some(title),
             screenshot: None,
             console: None,
+            network: None,
+            tabs: None,
         })
     }
 
@@ -358,6 +399,8 @@ impl BrowserSession {
             title: (!title.is_empty()).then_some(title),
             screenshot: None,
             console: None,
+            network: None,
+            tabs: None,
         })
     }
 
@@ -422,6 +465,8 @@ impl BrowserSession {
             title: self.current_title.clone(),
             screenshot: None,
             console: None,
+            network: None,
+            tabs: None,
         })
     }
 
@@ -464,6 +509,8 @@ impl BrowserSession {
             title: self.current_title.clone(),
             screenshot: None,
             console: None,
+            network: None,
+            tabs: None,
         })
     }
 
@@ -480,6 +527,8 @@ impl BrowserSession {
             title: self.current_title.clone(),
             screenshot: None,
             console: None,
+            network: None,
+            tabs: None,
         })
     }
 
@@ -535,6 +584,8 @@ impl BrowserSession {
             title: self.current_title.clone(),
             screenshot: None,
             console: None,
+            network: None,
+            tabs: None,
         })
     }
 
@@ -577,6 +628,8 @@ impl BrowserSession {
             title: self.current_title.clone(),
             screenshot: None,
             console: None,
+            network: None,
+            tabs: None,
         })
     }
 
@@ -608,6 +661,203 @@ impl BrowserSession {
             title: self.current_title.clone(),
             screenshot: None,
             console: Some(entries),
+            network: None,
+            tabs: None,
+        })
+    }
+
+    /// Returns recent completed or failed HTTP network requests (capped at 100 entries) with secret redaction.
+    pub fn network(&mut self, failed_only: bool, clear: bool) -> Result<BrowserResult, String> {
+        let cdp = self.cdp_mut()?;
+        cdp.drain_events(Duration::from_millis(20))?;
+        let mut entries = cdp.network_entries(failed_only, clear);
+
+        let redactor = blyte_agent::redact::Redactor::from_pairs(Vec::new());
+        for entry in &mut entries {
+            entry.url = redactor.apply(&entry.url);
+            if let Some(ref mut status_text) = entry.status_text {
+                *status_text = redactor.apply(status_text);
+            }
+            if let Some(ref mut error_text) = entry.error_text {
+                *error_text = redactor.apply(error_text);
+            }
+        }
+
+        let text = if entries.is_empty() {
+            if failed_only {
+                "No failed network requests captured.".to_string()
+            } else {
+                "No network requests captured.".to_string()
+            }
+        } else {
+            let mut lines = Vec::with_capacity(entries.len() + 1);
+            lines.push(if failed_only {
+                format!("Failed network requests ({}):", entries.len())
+            } else {
+                format!("Network requests ({}):", entries.len())
+            });
+            for entry in &entries {
+                let kind = entry
+                    .resource_type
+                    .as_deref()
+                    .map(|rt| format!(" ({rt})"))
+                    .unwrap_or_default();
+                if let Some(ref err) = entry.error_text {
+                    lines.push(format!(
+                        "[FAILED] {} {}{} — {}",
+                        entry.method, entry.url, kind, err
+                    ));
+                } else if let Some(status) = entry.status {
+                    let status_suffix = entry
+                        .status_text
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!(" {s}"))
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "[{}{}] {} {}{}",
+                        status, status_suffix, entry.method, entry.url, kind
+                    ));
+                } else {
+                    lines.push(format!("[?] {} {}{}", entry.method, entry.url, kind));
+                }
+            }
+            lines.join("\n")
+        };
+
+        Ok(BrowserResult {
+            text,
+            url: self.current_url.clone(),
+            title: self.current_title.clone(),
+            screenshot: None,
+            console: None,
+            network: Some(entries),
+            tabs: None,
+        })
+    }
+
+    /// Lists open Chrome `page` targets when `target` is `None`, or switches to the matching tab.
+    pub fn tabs(&mut self, target: Option<&str>) -> Result<BrowserResult, String> {
+        let port = self
+            .devtools_port
+            .or_else(|| self.browser.as_ref().map(LaunchedBrowser::devtools_port))
+            .ok_or_else(|| {
+                "no active browser page; call open with an http(s) URL first".to_string()
+            })?;
+        let page_targets = list_page_targets(port, Duration::from_secs(2))?;
+        let redactor = blyte_agent::redact::Redactor::from_pairs(Vec::new());
+
+        let Some(raw_target) = target else {
+            let mut tabs = Vec::with_capacity(page_targets.len());
+            for (index, pt) in page_targets.into_iter().enumerate() {
+                let active = is_active_page_target(
+                    &pt,
+                    self.active_ws_url.as_deref(),
+                    self.active_target_id.as_deref(),
+                );
+                let safe_url = redactor.apply(&pt.url);
+                tabs.push(BrowserTab {
+                    index,
+                    id: pt.id,
+                    title: pt.title,
+                    url: safe_url,
+                    active,
+                });
+            }
+
+            let text = if tabs.is_empty() {
+                "No open browser tabs.".to_string()
+            } else {
+                let mut lines = Vec::with_capacity(tabs.len() + 1);
+                lines.push(format!("Open tabs ({}):", tabs.len()));
+                for tab in &tabs {
+                    let display_title = if tab.title.is_empty() {
+                        "(untitled)"
+                    } else {
+                        &tab.title
+                    };
+                    let active_marker = if tab.active { " (active)" } else { "" };
+                    let id_marker = if tab.id.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (id: {})", tab.id)
+                    };
+                    lines.push(format!(
+                        "[{}] {} — {}{}{}",
+                        tab.index, display_title, tab.url, id_marker, active_marker
+                    ));
+                }
+                lines.join("\n")
+            };
+
+            return Ok(BrowserResult {
+                text,
+                url: self.current_url.clone(),
+                title: self.current_title.clone(),
+                screenshot: None,
+                console: None,
+                network: None,
+                tabs: Some(tabs),
+            });
+        };
+
+        let trimmed = raw_target.trim();
+        if trimmed.is_empty() {
+            return Err("tab target must not be empty".to_string());
+        }
+        let chosen_idx = resolve_page_target_index(&page_targets, trimmed).ok_or_else(|| {
+            format!(
+                "no open tab matched `{trimmed}` ({} open tab(s))",
+                page_targets.len()
+            )
+        })?;
+        let chosen = &page_targets[chosen_idx];
+        let ws_url = chosen.ws_url.as_deref().ok_or_else(|| {
+            format!(
+                "open tab [{chosen_idx}] (`{}`) has no webSocketDebuggerUrl",
+                chosen.id
+            )
+        })?;
+
+        let mut new_cdp = CdpClient::connect(ws_url)?;
+        enable_cdp_domains(&mut new_cdp)?;
+        if self.visible {
+            let _ = new_cdp.send("Page.bringToFront", json!({}));
+        }
+
+        if let Some(mut old_cdp) = self.cdp.replace(new_cdp) {
+            old_cdp.close();
+        }
+        self.refs.clear();
+        self.active_ws_url = Some(ws_url.to_string());
+        self.active_target_id = (!chosen.id.is_empty())
+            .then(|| chosen.id.clone())
+            .or_else(|| extract_target_id_from_ws_url(ws_url));
+
+        let (title, raw_url) = match self.fetch_page_meta() {
+            Ok(meta) => meta,
+            Err(_) if !chosen.url.is_empty() => (chosen.title.clone(), chosen.url.clone()),
+            Err(err) => return Err(err),
+        };
+        let safe_url = redactor.apply(&raw_url);
+        self.current_title = Some(title.clone());
+        self.current_url = Some(safe_url.clone());
+
+        let display_title = if title.is_empty() {
+            "(untitled)"
+        } else {
+            &title
+        };
+        let text = format!("Switched to tab [{chosen_idx}]: {display_title}\nURL: {safe_url}");
+
+        Ok(BrowserResult {
+            text,
+            url: Some(safe_url),
+            title: Some(title),
+            screenshot: None,
+            console: None,
+            network: None,
+            tabs: None,
         })
     }
 
@@ -669,6 +919,8 @@ impl BrowserSession {
                 height,
             }),
             console: None,
+            network: None,
+            tabs: None,
         })
     }
 
@@ -680,6 +932,9 @@ impl BrowserSession {
         if let Some(mut browser) = self.browser.take() {
             browser.close();
         }
+        self.devtools_port = None;
+        self.active_ws_url = None;
+        self.active_target_id = None;
         self.refs.clear();
         self.current_url = None;
         self.current_title = None;
@@ -689,6 +944,8 @@ impl BrowserSession {
             title: None,
             screenshot: None,
             console: None,
+            network: None,
+            tabs: None,
         })
     }
 
@@ -701,8 +958,13 @@ impl BrowserSession {
             ..LaunchConfig::default()
         };
         let browser = LaunchedBrowser::launch(&config)?;
-        let mut cdp = CdpClient::connect(browser.page_ws_url())?;
+        let ws_url = browser.page_ws_url().to_string();
+        let devtools_port = browser.devtools_port();
+        let mut cdp = CdpClient::connect(&ws_url)?;
         enable_cdp_domains(&mut cdp)?;
+        self.devtools_port = Some(devtools_port);
+        self.active_target_id = extract_target_id_from_ws_url(&ws_url);
+        self.active_ws_url = Some(ws_url);
         self.browser = Some(browser);
         self.cdp = Some(cdp);
         Ok(())
@@ -978,8 +1240,55 @@ fn enable_cdp_domains(cdp: &mut CdpClient) -> Result<(), String> {
     cdp.send("Runtime.enable", json!({}))?;
     cdp.send("DOM.enable", json!({}))?;
     cdp.send("Accessibility.enable", json!({}))?;
+    cdp.send("Network.enable", json!({}))?;
     install_working_overlay(cdp)?;
     Ok(())
+}
+
+fn extract_target_id_from_ws_url(ws_url: &str) -> Option<String> {
+    let (_, rest) = ws_url.split_once("/devtools/page/")?;
+    let id = rest.split(['?', '#']).next()?.trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+fn is_active_page_target(
+    target: &PageTarget,
+    active_ws_url: Option<&str>,
+    active_target_id: Option<&str>,
+) -> bool {
+    if let (Some(target_ws), Some(active_ws)) = (target.ws_url.as_deref(), active_ws_url) {
+        if target_ws == active_ws {
+            return true;
+        }
+    }
+    if let Some(active_id) = active_target_id {
+        if !target.id.is_empty() && target.id == active_id {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_page_target_index(targets: &[PageTarget], selector: &str) -> Option<usize> {
+    if let Ok(idx) = selector.parse::<usize>() {
+        if idx < targets.len() {
+            return Some(idx);
+        }
+    }
+    if let Some(idx) = targets.iter().position(|t| t.id == selector) {
+        return Some(idx);
+    }
+    if let Some(idx) = targets
+        .iter()
+        .position(|t| !t.id.is_empty() && t.id.eq_ignore_ascii_case(selector))
+    {
+        return Some(idx);
+    }
+    let needle = selector.to_ascii_lowercase();
+    targets.iter().position(|t| {
+        t.url.to_ascii_lowercase().contains(&needle)
+            || t.title.to_ascii_lowercase().contains(&needle)
+    })
 }
 
 fn install_working_overlay(cdp: &mut CdpClient) -> Result<(), String> {

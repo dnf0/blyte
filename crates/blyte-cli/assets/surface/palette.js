@@ -1,3 +1,213 @@
+    const PALETTE_STOPPED_SURFACES_LIMIT = 10;
+    const PALETTE_RESUME_TOAST_MS = 30000;
+    const PALETTE_RESUME_ERROR_TOAST_MS = 5000;
+    let cachedStoppedSurfaces = [];
+    let cachedStoppedSurfacesLoaded = false;
+    let cachedSurfaceFolders = [];
+    let paletteResumeInFlight = false;
+    let paletteSurfacesCaptureDepth = 0;
+
+    function syncStoppedSurfacesCache(data) {
+      if (!isPlainObject(data)) return;
+      cachedStoppedSurfaces = Array.isArray(data.stopped) ? data.stopped.slice() : [];
+      cachedSurfaceFolders = Array.isArray(data.folders) ? data.folders.slice() : [];
+      cachedStoppedSurfacesLoaded = true;
+    }
+
+    if (typeof validateSurfaces === "function") {
+      const baseValidateSurfaces = validateSurfaces;
+      validateSurfaces = function validateSurfacesWithStoppedCache(data) {
+        const err = baseValidateSurfaces(data);
+        if (!err && paletteSurfacesCaptureDepth > 0) {
+          syncStoppedSurfacesCache(data);
+        }
+        return err;
+      };
+    }
+
+    if (typeof refreshSurfacesInBackground === "function") {
+      const baseRefreshSurfacesInBackground = refreshSurfacesInBackground;
+      refreshSurfacesInBackground = async function refreshSurfacesInBackgroundWithStopped(options) {
+        paletteSurfacesCaptureDepth += 1;
+        try {
+          return await baseRefreshSurfacesInBackground(options);
+        } finally {
+          paletteSurfacesCaptureDepth = Math.max(0, paletteSurfacesCaptureDepth - 1);
+        }
+      };
+    }
+
+    if (typeof openSurfaceSwitcher === "function") {
+      const baseOpenSurfaceSwitcher = openSurfaceSwitcher;
+      openSurfaceSwitcher = async function openSurfaceSwitcherWithStopped(options) {
+        paletteSurfacesCaptureDepth += 1;
+        try {
+          return await baseOpenSurfaceSwitcher(options);
+        } finally {
+          paletteSurfacesCaptureDepth = Math.max(0, paletteSurfacesCaptureDepth - 1);
+        }
+      };
+    }
+
+    function resolveStoppedSurfaceFolder(surface) {
+      if (isPlainObject(surface)) {
+        for (const key of ["root", "folder", "path", "repo"]) {
+          if (typeof surface[key] === "string" && surface[key].trim().length > 0) {
+            return surface[key].trim();
+          }
+        }
+      }
+      const running = typeof getRunningSurfacesInRailOrder === "function"
+        ? getRunningSurfacesInRailOrder()
+        : cachedRunningSurfaces;
+      if (Array.isArray(running)) {
+        const current = running.find(
+          r => isPlainObject(r) && r.current && typeof r.root === "string" && r.root.trim().length > 0
+        );
+        if (current) {
+          return current.root.trim();
+        }
+      }
+      if (
+        isPlainObject(sessionState) &&
+        typeof sessionState.repo === "string" &&
+        sessionState.repo.trim().length > 0
+      ) {
+        return sessionState.repo.trim();
+      }
+      return "";
+    }
+
+    function getRecentStoppedSurfacesForPalette(limit) {
+      const maxItems = typeof limit === "number" && limit > 0
+        ? limit
+        : PALETTE_STOPPED_SURFACES_LIMIT;
+      if (!Array.isArray(cachedStoppedSurfaces) || cachedStoppedSurfaces.length === 0) {
+        return [];
+      }
+      const runningIds = new Set();
+      if (Array.isArray(cachedRunningSurfaces)) {
+        for (const r of cachedRunningSurfaces) {
+          if (isPlainObject(r) && typeof r.id === "string" && r.id.trim().length > 0) {
+            runningIds.add(r.id.trim());
+          }
+        }
+      }
+      const indexed = [];
+      for (let i = 0; i < cachedStoppedSurfaces.length; i++) {
+        const s = cachedStoppedSurfaces[i];
+        if (!isPlainObject(s)) continue;
+        const id = typeof s.id === "string" ? s.id.trim() : "";
+        const name = typeof s.name === "string" ? s.name.trim() : "";
+        if (!name && !id) continue;
+        if (id && runningIds.has(id)) continue;
+        indexed.push({ s, idx: i });
+      }
+      indexed.sort((a, b) => {
+        const aTs = typeof a.s.last_used === "number" && Number.isFinite(a.s.last_used)
+          ? a.s.last_used
+          : -Infinity;
+        const bTs = typeof b.s.last_used === "number" && Number.isFinite(b.s.last_used)
+          ? b.s.last_used
+          : -Infinity;
+        if (bTs !== aTs) return bTs - aTs;
+        return a.idx - b.idx;
+      });
+      return indexed.slice(0, maxItems).map(entry => entry.s);
+    }
+
+    async function resumeStoppedSurfaceFromPalette(surface) {
+      if (commandPaletteOpen) {
+        closeCommandPalette(false);
+      }
+      const id = isPlainObject(surface) && typeof surface.id === "string" ? surface.id.trim() : "";
+      const name = isPlainObject(surface) && typeof surface.name === "string" && surface.name.trim().length > 0
+        ? surface.name.trim()
+        : (id || "surface");
+      const folder = resolveStoppedSurfaceFolder(surface);
+      if (!surfaceToken) {
+        showStatusToast("Failed to resume " + name + ": token required", PALETTE_RESUME_ERROR_TOAST_MS);
+        return false;
+      }
+      if (paletteResumeInFlight || surfaceStarting) {
+        return false;
+      }
+      if (!folder && !id) {
+        showStatusToast("Failed to resume " + name + ": folder path unavailable", PALETTE_RESUME_ERROR_TOAST_MS);
+        return false;
+      }
+      if (typeof fetch !== "function") {
+        showStatusToast("Failed to resume " + name + ": fetch unavailable", PALETTE_RESUME_ERROR_TOAST_MS);
+        return false;
+      }
+      paletteResumeInFlight = true;
+      showStatusToast("Resuming " + name + "...", PALETTE_RESUME_TOAST_MS);
+      const headers = { "Content-Type": "application/json" };
+      headers[TOKEN_HEADER] = surfaceToken;
+      const payload = {};
+      if (folder) {
+        payload.folder = folder;
+      }
+      if (id) {
+        payload.resume = id;
+      }
+      let res;
+      try {
+        res = await fetch("/api/surfaces/start", {
+          method: "POST",
+          headers,
+          body: JSON.stringify(payload),
+        });
+      } catch (err) {
+        paletteResumeInFlight = false;
+        const errMsg = err && err.message ? err.message : String(err);
+        showStatusToast("Failed to resume " + name + ": " + errMsg, PALETTE_RESUME_ERROR_TOAST_MS);
+        if (commandPaletteOpen) {
+          renderCommandPalette();
+        }
+        return false;
+      }
+      if (res.status === 403) {
+        stopAllPolling();
+        clearSurfaceToken();
+      }
+      if (!res.ok) {
+        const errMsg = await parseErrorPayload(res, "/api/surfaces/start");
+        paletteResumeInFlight = false;
+        showStatusToast("Failed to resume " + name + ": " + errMsg, PALETTE_RESUME_ERROR_TOAST_MS);
+        if (commandPaletteOpen) {
+          renderCommandPalette();
+        }
+        return false;
+      }
+      let data;
+      try {
+        data = await res.json();
+      } catch (err) {
+        paletteResumeInFlight = false;
+        const errMsg = "/api/surfaces/start returned invalid JSON: " + (err && err.message ? err.message : String(err));
+        showStatusToast("Failed to resume " + name + ": " + errMsg, PALETTE_RESUME_ERROR_TOAST_MS);
+        if (commandPaletteOpen) {
+          renderCommandPalette();
+        }
+        return false;
+      }
+      if (!isPlainObject(data) || typeof data.url !== "string" || !data.url) {
+        paletteResumeInFlight = false;
+        showStatusToast(
+          "Failed to resume " + name + ": /api/surfaces/start returned no surface address",
+          PALETTE_RESUME_ERROR_TOAST_MS
+        );
+        if (commandPaletteOpen) {
+          renderCommandPalette();
+        }
+        return false;
+      }
+      paletteResumeInFlight = false;
+      navigateToSurface(data.url);
+      return true;
+    }
+
     function showStatusToast(message, durationMs) {
       if (typeof document === "undefined") return;
       const el = document.getElementById("status-toast");
@@ -667,6 +877,36 @@
         });
       }
 
+      const recentStoppedSurfaces = getRecentStoppedSurfacesForPalette(PALETTE_STOPPED_SURFACES_LIMIT);
+      const resumeDisabled = !surfaceToken || paletteResumeInFlight || surfaceStarting;
+      let resumeHint = "";
+      if (!surfaceToken) {
+        resumeHint = "Token required";
+      } else if (paletteResumeInFlight || surfaceStarting) {
+        resumeHint = "Resuming...";
+      }
+      for (let i = 0; i < recentStoppedSurfaces.length; i++) {
+        const s = recentStoppedSurfaces[i];
+        const id = typeof s.id === "string" ? s.id.trim() : "";
+        const name = typeof s.name === "string" && s.name.trim().length > 0 ? s.name.trim() : id;
+        const folder = resolveStoppedSurfaceFolder(s);
+        const lastMessage = typeof s.last_message === "string" ? s.last_message.trim() : "";
+        const subHint = folder || lastMessage;
+        const targetSurface = s;
+        items.push({
+          id: "resume-surface-" + (id || String(i)),
+          group: "Resume surface",
+          title: name,
+          sub: subHint,
+          badge: "Stopped",
+          shortcut: "",
+          keywords: "resume stopped surface " + name + " " + folder + (id ? " " + id : "") + (lastMessage ? " " + lastMessage : ""),
+          disabled: resumeDisabled,
+          hint: resumeHint,
+          run: () => resumeStoppedSurfaceFromPalette(targetSurface)
+        });
+      }
+
       return items;
     }
 
@@ -815,7 +1055,11 @@
       } else {
         renderCommandPalette();
       }
-      if (cachedRunningSurfaces.length === 0 || Date.now() - cachedSurfacesUpdatedAt >= SURFACES_POLL_MS) {
+      if (
+        cachedRunningSurfaces.length === 0 ||
+        !cachedStoppedSurfacesLoaded ||
+        Date.now() - cachedSurfacesUpdatedAt >= SURFACES_POLL_MS
+      ) {
         refreshSurfacesInBackground();
       }
     }
