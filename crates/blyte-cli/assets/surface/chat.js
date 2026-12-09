@@ -4225,14 +4225,18 @@
             prev.dataset.restartNotice === "1" &&
             prev.dataset.restartMessage === entry.message
           ) {
-            const nextCount = (Number(prev.dataset.restartCount) || 1) + 1;
-            prev.dataset.restartCount = String(nextCount);
-            if (hasValidSeq) {
-              prev.dataset.seq = String(entry.seq);
+            const curCount = Number.parseInt(prev.dataset.restartCount, 10);
+            if (Number.isInteger(curCount) && curCount >= 1) {
+              const nextCount = curCount + 1;
+              prev.dataset.restartCount = String(nextCount);
+              if (hasValidSeq) {
+                prev.dataset.seq = String(entry.seq);
+              }
+              const actionsHtml = renderNoticeActionsHtml(entry.message, "");
+              prev.innerHTML = escapeHtml(entry.message + " (\u00d7" + nextCount + ")") + actionsHtml;
+              sawNewThreadEntry = true;
+              continue;
             }
-            prev.textContent = entry.message + " (\u00d7" + nextCount + ")";
-            sawNewThreadEntry = true;
-            continue;
           }
         }
         const renderOpts = isPrepend ? { stillQueued: false } : undefined;
