@@ -1,3 +1,9 @@
+## v0.142.0 (2026-12-09)
+
+### Feat
+
+- **surface**: add shell-style Tab folder completion and spellcheck-free path input (#717)
+
 ## v0.141.0 (2026-12-09)
 
 ### Feat
