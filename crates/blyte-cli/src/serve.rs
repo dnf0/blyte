@@ -1630,7 +1630,7 @@ fn is_excluded_workspace_path(path: &str) -> bool {
             .any(|segment| segment == ".git" || segment == ".wt")
 }
 
-fn git_list_workspace_files(root: &Path) -> Option<Vec<String>> {
+fn git_list_workspace_files(root: &Path) -> Result<Vec<String>, String> {
     let out = Command::new("git")
         .args([
             "-c",
@@ -1644,9 +1644,20 @@ fn git_list_workspace_files(root: &Path) -> Option<Vec<String>> {
         .env("LC_ALL", "C")
         .current_dir(root)
         .output()
-        .ok()?;
+        .map_err(|e| format!("failed to run git ls-files in {}: {e}", root.display()))?;
     if !out.status.success() {
-        return None;
+        let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if detail.is_empty() {
+            return Err(format!(
+                "git ls-files failed in {} with status {}",
+                root.display(),
+                out.status
+            ));
+        }
+        return Err(format!(
+            "git ls-files failed in {}: {detail}",
+            root.display()
+        ));
     }
     let mut files = Vec::new();
     for entry in out.stdout.split(|&b| b == 0) {
@@ -1661,7 +1672,7 @@ fn git_list_workspace_files(root: &Path) -> Option<Vec<String>> {
     }
     files.sort();
     files.dedup();
-    Some(files)
+    Ok(files)
 }
 
 fn walk_workspace_files(root: &Path) -> Vec<String> {
@@ -1710,17 +1721,16 @@ fn walk_workspace_files(root: &Path) -> Vec<String> {
     files
 }
 
-fn workspace_files_cached(surface: &Surface, now: u64) -> Arc<Vec<String>> {
+fn workspace_files_cached(surface: &Surface, now: u64) -> Result<Arc<Vec<String>>, String> {
     if let Ok(guard) = surface.open_codes.files_cache.lock() {
         if let Some(cached) = guard.as_ref() {
             if now >= cached.checked_at && now - cached.checked_at < FILES_CACHE_TTL_SECS {
-                return Arc::clone(&cached.files);
+                return Ok(Arc::clone(&cached.files));
             }
         }
     }
-    let files = if surface.is_repository_cached().unwrap_or(false) {
-        git_list_workspace_files(&surface.root)
-            .unwrap_or_else(|| walk_workspace_files(&surface.root))
+    let files = if surface.is_repository_cached()? {
+        git_list_workspace_files(&surface.root)?
     } else {
         walk_workspace_files(&surface.root)
     };
@@ -1731,7 +1741,7 @@ fn workspace_files_cached(surface: &Surface, now: u64) -> Arc<Vec<String>> {
             files: Arc::clone(&arc),
         });
     }
-    arc
+    Ok(arc)
 }
 
 fn is_subsequence(needle: &str, haystack: &str) -> bool {
@@ -1804,7 +1814,10 @@ fn handle_files(surface: &Surface, req: &Request, now: u64) -> Response {
         },
     };
     let query = req.query_value("q").unwrap_or("");
-    let all_files = workspace_files_cached(surface, now);
+    let all_files = match workspace_files_cached(surface, now) {
+        Ok(files) => files,
+        Err(err) => return json_error(500, err),
+    };
     let (files, total) = filter_and_rank_files(&all_files, query, limit);
     Response::json(
         200,
@@ -7742,6 +7755,84 @@ mod tests {
         assert!(
             err.contains("409") && err.contains("error") && err.contains("empty"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn workspace_files_and_handle_files_error_when_is_repository_cached_fails() {
+        struct NoopRunner;
+        impl crate::session::PromptRunner for NoopRunner {
+            fn run(
+                &mut self,
+                _prompt: &str,
+                _model: &str,
+                _emit: &(dyn Fn(crate::session::EntryBody) + Sync),
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.md"), "hello\n").unwrap();
+        let surface = Surface {
+            surface_id: "s0000000000000003".to_string(),
+            surface_name: "files-repo-poison-test".to_string(),
+            root: dir.path().to_path_buf(),
+            repo: "files-repo-poison-test".to_string(),
+            session: Session::start(Box::new(NoopRunner), "test-model".to_string()),
+            session_id: "sess-files-poison".to_string(),
+            started_at: 1_700_000_000,
+            runtime: crate::surface_version::SurfaceRuntimeInfo::current().unwrap(),
+            days: 14,
+            token: "tok".to_string(),
+            message_credential: "cred".to_string(),
+            open_codes: poisoned_cached_repo_codes(),
+            requests: Arc::new(RequestsState::new()),
+            publisher: Arc::new(RealPublisher),
+            mcp: Arc::new(crate::mcp::McpManager::empty_in(dir.path())),
+            reconcile_lock: Mutex::new(()),
+            reconcile_requested: AtomicBool::new(false),
+        };
+
+        let err = workspace_files_cached(&surface, 1_700_000_000).unwrap_err();
+        assert!(
+            err.contains("cached_is_repo") && err.contains("poison"),
+            "unexpected error: {err}"
+        );
+
+        let req = Request {
+            method: "GET".to_string(),
+            path: "/api/files".to_string(),
+            query: vec![],
+            headers: vec![],
+            body: vec![],
+        };
+        let resp = handle_files(&surface, &req, 1_700_000_000);
+        assert_eq!(resp.status, 500);
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let err_msg = body["error"].as_str().unwrap_or("");
+        assert!(
+            err_msg.contains("cached_is_repo") && err_msg.contains("poison"),
+            "unexpected HTTP error body: {body}"
+        );
+    }
+
+    #[test]
+    fn git_list_workspace_files_errors_when_git_fails_to_run_or_exits_nonzero() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        let spawn_err = git_list_workspace_files(&missing).unwrap_err();
+        assert!(
+            spawn_err.contains("git ls-files")
+                && spawn_err.contains(&missing.display().to_string()),
+            "unexpected spawn error: {spawn_err}"
+        );
+
+        let nonzero_err = git_list_workspace_files(dir.path()).unwrap_err();
+        assert!(
+            nonzero_err.contains("git ls-files")
+                && nonzero_err.contains(&dir.path().display().to_string()),
+            "unexpected nonzero error: {nonzero_err}"
         );
     }
 }

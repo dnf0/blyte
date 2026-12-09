@@ -10579,3 +10579,27 @@ fn session_git_branch_and_dirty_status() {
     assert_eq!(plain_val["git_branch"], serde_json::Value::Null);
     assert_eq!(plain_val["git_dirty"], false);
 }
+
+#[test]
+fn api_files_errors_when_git_ls_files_fails_in_repository() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("corrupt-index-repo");
+    init_repo_with_commit(&repo);
+    std::fs::write(repo.join(".git/index"), b"corrupt-index-bytes").unwrap();
+
+    let (surface, _) = make_surface(repo.clone(), Vec::new());
+    let resp = route(
+        &surface,
+        &get(&surface, "/api/files", vec![]),
+        1_700_004_000,
+    );
+    assert_eq!(resp.status, 500);
+    let err = parse_json(&resp)["error"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        err.contains("git ls-files") && err.contains(&repo.display().to_string()),
+        "expected git ls-files error naming repo path, got: {err}"
+    );
+}
