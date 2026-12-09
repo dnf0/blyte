@@ -84,7 +84,7 @@ pub trait BrowserToolAccess: Send + Sync {
 pub fn browser_tool_spec() -> ToolSpec {
     ToolSpec {
         name: "browser".into(),
-        description: "Automate a local Chrome/Chromium page via CDP. Actions: open, snapshot, click, type, press, scroll, wait, eval, console, network, tabs, screenshot, close. Set visible: true to open a visible Chrome window the user can watch or sign into.".into(),
+        description: "Automate a local Chrome/Chromium page via CDP. Actions: open, snapshot, click, hover, select, upload, type, press, scroll, wait, eval, console, network, tabs, screenshot, close. Set visible: true to open a visible Chrome window the user can watch or sign into.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -94,6 +94,9 @@ pub fn browser_tool_spec() -> ToolSpec {
                         "open",
                         "snapshot",
                         "click",
+                        "hover",
+                        "select",
+                        "upload",
                         "type",
                         "press",
                         "scroll",
@@ -117,7 +120,7 @@ pub fn browser_tool_spec() -> ToolSpec {
                 },
                 "target": {
                     "type": "string",
-                    "description": "Element ref from snapshot (e.g. e1), CSS selector (for click, type, or wait), or tab index/id/substring (for tabs)"
+                    "description": "Element ref from snapshot (e.g. e1), CSS selector (for click, hover, select, upload, type, or wait), or tab index/id/substring (for tabs)"
                 },
                 "tab": {
                     "type": "string",
@@ -125,7 +128,16 @@ pub fn browser_tool_spec() -> ToolSpec {
                 },
                 "text": {
                     "type": "string",
-                    "description": "Text to enter into the target input (for type) or visible text substring to wait for in document.body.innerText (for wait)"
+                    "description": "Text to enter into the target input (for type), option value/label (for select), single local file path (for upload when files is omitted), or visible text substring to wait for in document.body.innerText (for wait)"
+                },
+                "value": {
+                    "type": "string",
+                    "description": "Option value or visible label to choose from a <select> element (for select)"
+                },
+                "files": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Local file path(s) to upload to an <input type=\"file\"> element (for upload)"
                 },
                 "timeout_ms": {
                     "type": "integer",

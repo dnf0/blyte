@@ -2689,3 +2689,667 @@ fn wait_action_polls_until_matched_times_out_and_persists_screenshot_attachment(
     shared_browser.lock().unwrap().close().unwrap();
     server.join().unwrap();
 }
+
+#[test]
+fn hover_action_dispatches_mouse_moved_and_updates_visible_overlay() {
+    let mut fail_box = HashSet::new();
+    fail_box.insert(503);
+    let (ws_url, state, server_handle) = spawn_mock_cdp_server(fail_box);
+
+    let mut session = BrowserSession::connect_cdp(&ws_url).expect("connect mock cdp");
+    session.set_timings(Duration::from_secs(2), Duration::ZERO);
+
+    session
+        .open("http://localhost:3000/menu", Some(false))
+        .expect("open headless");
+
+    let empty_err = session
+        .hover("   ")
+        .expect_err("empty hover target must error");
+    assert!(empty_err.contains("empty"), "err={empty_err}");
+
+    let unknown_err = session.hover("e99").expect_err("unknown AX ref must error");
+    assert!(unknown_err.contains("e99"), "err={unknown_err}");
+
+    let hovered_ref = session
+        .execute(BrowserAction::Hover {
+            target: "e2".to_string(),
+        })
+        .expect("hover by ref via getBoxModel");
+    assert_eq!(hovered_ref.text, "Hovered e2 at (150.0, 220.0)");
+
+    let hovered_fallback = session
+        .hover("[e3]")
+        .expect("hover by ref via resolveNode fallback");
+    assert_eq!(hovered_fallback.text, "Hovered [e3] at (310.0, 420.0)");
+
+    let hovered_css = session
+        .hover(".menu-trigger")
+        .expect("hover by css selector");
+    assert_eq!(hovered_css.text, "Hovered .menu-trigger at (45.0, 55.0)");
+
+    session
+        .open("http://localhost:3000/menu", Some(true))
+        .expect("open visible");
+    let hovered_visible = session
+        .hover(".tooltip-btn")
+        .expect("hover with visible overlay");
+    assert_eq!(hovered_visible.text, "Hovered .tooltip-btn at (45.0, 55.0)");
+
+    session.close().expect("close");
+    server_handle.join().expect("server exited");
+
+    let recorded = state.lock().unwrap();
+    let mouse_events: Vec<&Value> = recorded
+        .commands
+        .iter()
+        .filter(|(m, _)| m == "Input.dispatchMouseEvent")
+        .map(|(_, p)| p)
+        .collect();
+    assert_eq!(mouse_events.len(), 4, "mouse_events={mouse_events:?}");
+    for evt in &mouse_events {
+        assert_eq!(evt["type"].as_str(), Some("mouseMoved"));
+    }
+    assert_eq!(mouse_events[0]["x"].as_f64(), Some(150.0));
+    assert_eq!(mouse_events[0]["y"].as_f64(), Some(220.0));
+    assert_eq!(mouse_events[1]["x"].as_f64(), Some(310.0));
+    assert_eq!(mouse_events[1]["y"].as_f64(), Some(420.0));
+    assert_eq!(mouse_events[2]["x"].as_f64(), Some(45.0));
+    assert_eq!(mouse_events[2]["y"].as_f64(), Some(55.0));
+    assert_eq!(mouse_events[3]["x"].as_f64(), Some(45.0));
+    assert_eq!(mouse_events[3]["y"].as_f64(), Some(55.0));
+
+    let overlay_hover = recorded.commands.iter().find(|(m, p)| {
+        m == "Runtime.evaluate"
+            && p["expression"].as_str().is_some_and(|e| {
+                e.contains("blyte · hovering .tooltip-btn") && e.contains("moveTo(45, 55, false)")
+            })
+    });
+    assert!(
+        overlay_hover.is_some(),
+        "visible hover must glide cursor without click ripple and update status pill"
+    );
+}
+
+#[test]
+fn select_action_matches_value_and_label_and_reports_available_options_on_mismatch() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock select cdp");
+    let port = listener.local_addr().unwrap().port();
+    let commands = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let server_cmds = Arc::clone(&commands);
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let (_, key) = read_http_upgrade_request(&mut stream);
+        send_http_upgrade_response(&mut stream, &key);
+
+        let options = [("United States", "us"), ("Canada", "ca"), ("Germany", "de")];
+
+        let eval_select = |needle: &str| -> Value {
+            if let Some((label, val)) = options.iter().find(|(_, v)| *v == needle) {
+                return json!({ "ok": true, "label": label, "value": val });
+            }
+            let lower = needle.trim().to_ascii_lowercase();
+            if let Some((label, val)) = options
+                .iter()
+                .find(|(l, _)| l.trim().to_ascii_lowercase() == lower)
+            {
+                return json!({ "ok": true, "label": label, "value": val });
+            }
+            let available: Vec<Value> = options
+                .iter()
+                .map(|(l, v)| json!({ "label": l, "value": v }))
+                .collect();
+            json!({ "ok": false, "error": "no_match", "available": available })
+        };
+
+        while let Some((op, _, payload)) = read_client_ws_frame(&mut stream) {
+            if op == 0x8 {
+                write_server_ws_frame(&mut stream, true, 0x8, &[0x03, 0xE8]);
+                break;
+            }
+            if op != 0x1 {
+                continue;
+            }
+            let msg: Value = serde_json::from_slice(&payload).unwrap();
+            let id = msg["id"].as_u64().unwrap();
+            let method = msg["method"].as_str().unwrap().to_string();
+            let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+            server_cmds
+                .lock()
+                .unwrap()
+                .push((method.clone(), params.clone()));
+
+            let resp = match method.as_str() {
+                "Accessibility.getFullAXTree" => json!({
+                    "id": id,
+                    "result": {
+                        "nodes": [
+                            {
+                                "nodeId": "1",
+                                "ignored": false,
+                                "role": { "value": "RootWebArea" },
+                                "name": { "value": "Form Page" },
+                                "childIds": ["2", "3"]
+                            },
+                            {
+                                "nodeId": "2",
+                                "ignored": false,
+                                "role": { "value": "combobox" },
+                                "name": { "value": "Country" },
+                                "backendDOMNodeId": 701,
+                                "childIds": []
+                            },
+                            {
+                                "nodeId": "3",
+                                "ignored": false,
+                                "role": { "value": "button" },
+                                "name": { "value": "Save" },
+                                "backendDOMNodeId": 702,
+                                "childIds": []
+                            }
+                        ]
+                    }
+                }),
+                "DOM.resolveNode" => {
+                    let dom_id = params["backendNodeId"].as_i64().unwrap_or(0);
+                    json!({
+                        "id": id,
+                        "result": { "object": { "objectId": format!("obj-{dom_id}") } }
+                    })
+                }
+                "Runtime.callFunctionOn" => {
+                    let obj_id = params["objectId"].as_str().unwrap_or("");
+                    let decl = params["functionDeclaration"].as_str().unwrap_or("");
+                    assert!(decl.contains("new Event('input', { bubbles: true })"));
+                    assert!(decl.contains("new Event('change', { bubbles: true })"));
+                    assert!(decl.contains("match.selected = true"));
+                    assert!(decl.contains("el.value = match.value"));
+                    let needle = params["arguments"][0]["value"].as_str().unwrap_or("");
+                    let value = if obj_id == "obj-702" {
+                        json!({ "ok": false, "error": "not_select", "tag": "button" })
+                    } else {
+                        eval_select(needle)
+                    };
+                    json!({
+                        "id": id,
+                        "result": { "result": { "type": "object", "value": value } }
+                    })
+                }
+                "Runtime.evaluate" => {
+                    let expr = params["expression"].as_str().unwrap_or("");
+                    if expr.contains("document.title") && expr.contains("location.href") {
+                        json!({
+                            "id": id,
+                            "result": {
+                                "result": {
+                                    "type": "object",
+                                    "value": { "title": "Form Page", "url": "http://localhost:3000/form" }
+                                }
+                            }
+                        })
+                    } else if expr.contains("document.querySelector") && expr.contains("SELECT") {
+                        assert!(expr.contains("new Event('input', { bubbles: true })"));
+                        assert!(expr.contains("new Event('change', { bubbles: true })"));
+                        assert!(expr.contains("match.selected = true"));
+                        assert!(expr.contains("el.value = match.value"));
+                        let value = if expr.contains("\"#missing\"") {
+                            json!({ "ok": false, "error": "not_found" })
+                        } else if expr.contains("\"#not-select\"") {
+                            json!({ "ok": false, "error": "not_select", "tag": "div" })
+                        } else {
+                            let marker = "const needle = ";
+                            let after = expr.split_once(marker).expect("select expr needle").1;
+                            let end = after.find("; const opts").expect("select expr end");
+                            let needle: String =
+                                serde_json::from_str(&after[..end]).expect("needle json");
+                            eval_select(&needle)
+                        };
+                        json!({
+                            "id": id,
+                            "result": { "result": { "type": "object", "value": value } }
+                        })
+                    } else {
+                        json!({
+                            "id": id,
+                            "result": { "result": { "type": "boolean", "value": true } }
+                        })
+                    }
+                }
+                _ => json!({ "id": id, "result": {} }),
+            };
+            write_server_ws_frame(&mut stream, true, 0x1, resp.to_string().as_bytes());
+        }
+    });
+
+    let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/select-1");
+    let mut session = BrowserSession::connect_cdp(&ws_url).expect("connect select cdp");
+    session.snapshot().expect("populate refs");
+
+    let by_val = session
+        .execute(BrowserAction::Select {
+            target: "#country".to_string(),
+            value: "us".to_string(),
+        })
+        .expect("select by exact value");
+    assert_eq!(
+        by_val.text,
+        "Selected 'United States' (value='us') on #country"
+    );
+
+    let by_label = session
+        .select("#country", "  canada ")
+        .expect("select by case-insensitive trimmed label");
+    assert_eq!(by_label.text, "Selected 'Canada' (value='ca') on #country");
+
+    let by_ref = session.select("e1", "Germany").expect("select by AX ref");
+    assert_eq!(by_ref.text, "Selected 'Germany' (value='de') on e1");
+
+    let mismatch = session
+        .select("#country", "Atlantis")
+        .expect_err("non-matching option must fail with available options");
+    assert!(mismatch.contains("Atlantis"), "err={mismatch}");
+    assert!(
+        mismatch.contains("'United States' (value='us')"),
+        "err={mismatch}"
+    );
+    assert!(mismatch.contains("'Canada' (value='ca')"), "err={mismatch}");
+    assert!(
+        mismatch.contains("'Germany' (value='de')"),
+        "err={mismatch}"
+    );
+
+    let not_select_css = session
+        .select("#not-select", "us")
+        .expect_err("non-select CSS target must error");
+    assert!(not_select_css.contains("<div>"), "err={not_select_css}");
+    assert!(not_select_css.contains("<select>"), "err={not_select_css}");
+
+    let not_select_ref = session
+        .select("e2", "us")
+        .expect_err("non-select AX ref target must error");
+    assert!(not_select_ref.contains("<button>"), "err={not_select_ref}");
+
+    let missing_err = session
+        .select("#missing", "us")
+        .expect_err("missing element must error");
+    assert!(missing_err.contains("#missing"), "err={missing_err}");
+
+    let parsed_alias: BrowserAction = serde_json::from_value(
+        json!({ "action": "select", "target": "#country", "text": "Canada" }),
+    )
+    .expect("BrowserAction::Select accepts text alias");
+    assert_eq!(
+        parsed_alias,
+        BrowserAction::Select {
+            target: "#country".to_string(),
+            value: "Canada".to_string(),
+        }
+    );
+
+    session.close().expect("close");
+    server.join().expect("server exited");
+}
+
+#[test]
+fn upload_action_calls_set_file_input_files_rejects_missing_and_protected_and_wires_tool() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock upload cdp");
+    let port = listener.local_addr().unwrap().port();
+    let commands = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let server_cmds = Arc::clone(&commands);
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let (_, key) = read_http_upgrade_request(&mut stream);
+        send_http_upgrade_response(&mut stream, &key);
+
+        while let Some((op, _, payload)) = read_client_ws_frame(&mut stream) {
+            if op == 0x8 {
+                write_server_ws_frame(&mut stream, true, 0x8, &[0x03, 0xE8]);
+                break;
+            }
+            if op != 0x1 {
+                continue;
+            }
+            let msg: Value = serde_json::from_slice(&payload).unwrap();
+            let id = msg["id"].as_u64().unwrap();
+            let method = msg["method"].as_str().unwrap().to_string();
+            let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+            server_cmds
+                .lock()
+                .unwrap()
+                .push((method.clone(), params.clone()));
+
+            let resp = match method.as_str() {
+                "Accessibility.getFullAXTree" => json!({
+                    "id": id,
+                    "result": {
+                        "nodes": [
+                            {
+                                "nodeId": "1",
+                                "ignored": false,
+                                "role": { "value": "RootWebArea" },
+                                "name": { "value": "Upload Page" },
+                                "childIds": ["2", "3"]
+                            },
+                            {
+                                "nodeId": "2",
+                                "ignored": false,
+                                "role": { "value": "button" },
+                                "name": { "value": "Choose File" },
+                                "backendDOMNodeId": 801,
+                                "childIds": []
+                            },
+                            {
+                                "nodeId": "3",
+                                "ignored": false,
+                                "role": { "value": "combobox" },
+                                "name": { "value": "Format" },
+                                "backendDOMNodeId": 802,
+                                "childIds": []
+                            }
+                        ]
+                    }
+                }),
+                "DOM.getDocument" => json!({
+                    "id": id,
+                    "result": { "root": { "nodeId": 1 } }
+                }),
+                "DOM.querySelector" => {
+                    let sel = params["selector"].as_str().unwrap_or("");
+                    let node_id = if sel == "input[type=file]" { 42 } else { 0 };
+                    json!({ "id": id, "result": { "nodeId": node_id } })
+                }
+                "DOM.setFileInputFiles" => json!({ "id": id, "result": {} }),
+                "DOM.getBoxModel" => json!({
+                    "id": id,
+                    "result": {
+                        "model": {
+                            "content": [10.0, 20.0, 50.0, 20.0, 50.0, 40.0, 10.0, 40.0]
+                        }
+                    }
+                }),
+                "DOM.resolveNode" => {
+                    let dom_id = params["backendNodeId"].as_i64().unwrap_or(0);
+                    json!({
+                        "id": id,
+                        "result": { "object": { "objectId": format!("obj-{dom_id}") } }
+                    })
+                }
+                "Runtime.callFunctionOn" => json!({
+                    "id": id,
+                    "result": {
+                        "result": {
+                            "type": "object",
+                            "value": { "ok": true, "label": "CSV", "value": "csv" }
+                        }
+                    }
+                }),
+                "Runtime.evaluate" => {
+                    let expr = params["expression"].as_str().unwrap_or("");
+                    if expr.contains("document.title") && expr.contains("location.href") {
+                        json!({
+                            "id": id,
+                            "result": {
+                                "result": {
+                                    "type": "object",
+                                    "value": { "title": "Upload Page", "url": "http://localhost:3000/upload" }
+                                }
+                            }
+                        })
+                    } else {
+                        json!({
+                            "id": id,
+                            "result": { "result": { "type": "boolean", "value": true } }
+                        })
+                    }
+                }
+                _ => json!({ "id": id, "result": {} }),
+            };
+            write_server_ws_frame(&mut stream, true, 0x1, resp.to_string().as_bytes());
+        }
+    });
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let csv_path = tmp.path().join("points.csv");
+    let geojson_path = tmp.path().join("map.geojson");
+    let env_path = tmp.path().join(".env");
+    std::fs::write(&csv_path, "lat,lon\n37.77,-122.41\n").unwrap();
+    std::fs::write(
+        &geojson_path,
+        r#"{"type":"FeatureCollection","features":[]}"#,
+    )
+    .unwrap();
+    std::fs::write(&env_path, "SECRET_KEY=supersecret\n").unwrap();
+
+    let csv_canon = std::fs::canonicalize(&csv_path)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let geojson_canon = std::fs::canonicalize(&geojson_path)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/upload-1");
+    let mut session = BrowserSession::connect_cdp(&ws_url).expect("connect upload cdp");
+    session.snapshot().expect("populate refs");
+
+    let missing_path = tmp.path().join("does-not-exist.csv");
+    let missing_err = session
+        .upload(
+            "input[type=file]",
+            &[missing_path.to_string_lossy().into_owned()],
+        )
+        .expect_err("missing upload file must error");
+    assert!(missing_err.contains("does not exist"), "err={missing_err}");
+
+    let dir_err = session
+        .upload(
+            "input[type=file]",
+            &[tmp.path().to_string_lossy().into_owned()],
+        )
+        .expect_err("directory upload must error");
+    assert!(dir_err.contains("not a regular file"), "err={dir_err}");
+
+    let ssh_err = session
+        .upload("input[type=file]", &["~/.ssh/id_rsa".to_string()])
+        .expect_err("~/.ssh/id_rsa must be refused");
+    assert!(ssh_err.contains("protected"), "err={ssh_err}");
+
+    let aws_err = session
+        .upload("input[type=file]", &["~/.aws/credentials".to_string()])
+        .expect_err("~/.aws/credentials must be refused");
+    assert!(aws_err.contains("protected"), "err={aws_err}");
+
+    let blyte_env_err = session
+        .upload("input[type=file]", &["~/.config/blyte/env".to_string()])
+        .expect_err("~/.config/blyte/env must be refused");
+    assert!(blyte_env_err.contains("protected"), "err={blyte_env_err}");
+
+    let dotenv_err = session
+        .upload(
+            "input[type=file]",
+            &[env_path.to_string_lossy().into_owned()],
+        )
+        .expect_err(".env file must be refused");
+    assert!(dotenv_err.contains("protected"), "err={dotenv_err}");
+
+    #[cfg(unix)]
+    {
+        let link_path = tmp.path().join("innocent.csv");
+        std::os::unix::fs::symlink(&env_path, &link_path).unwrap();
+        let symlink_err = session
+            .upload(
+                "input[type=file]",
+                &[link_path.to_string_lossy().into_owned()],
+            )
+            .expect_err("symlink to .env must be refused");
+        assert!(symlink_err.contains("protected"), "err={symlink_err}");
+    }
+
+    assert!(
+        commands
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(m, _)| m != "DOM.setFileInputFiles"),
+        "rejected upload attempts must never call DOM.setFileInputFiles"
+    );
+
+    let missing_selector = session
+        .upload("#no-such-input", &[csv_path.to_string_lossy().into_owned()])
+        .expect_err("missing file input selector must error");
+    assert!(
+        missing_selector.contains("#no-such-input"),
+        "err={missing_selector}"
+    );
+
+    let uploaded_css = session
+        .execute(BrowserAction::Upload {
+            target: "input[type=file]".to_string(),
+            files: vec![csv_path.to_string_lossy().into_owned()],
+        })
+        .expect("upload single file via CSS selector");
+    assert_eq!(uploaded_css.text, "Uploaded 1 file(s) to input[type=file]");
+
+    let uploaded_ref = session
+        .upload(
+            "e1",
+            &[
+                csv_path.to_string_lossy().into_owned(),
+                geojson_path.to_string_lossy().into_owned(),
+            ],
+        )
+        .expect("upload two files via AX ref");
+    assert_eq!(uploaded_ref.text, "Uploaded 2 file(s) to e1");
+
+    let enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let shared_browser = Arc::new(Mutex::new(session));
+    let access = Arc::new(blyte_cli::session::SurfaceBrowserToolAccess::new(
+        Arc::clone(&enabled),
+        Arc::clone(&shared_browser),
+    ));
+    let prev_global = blyte_agent::tools::global_browser_tools().unwrap();
+    let prev_started = blyte_agent::tools::blyte_started_by();
+    blyte_agent::tools::set_global_browser_tools(None);
+    blyte_agent::tools::set_blyte_started_by(None);
+    {
+        let _guard = blyte_agent::tools::BrowserToolsGuard::enter(Some(access));
+        let spec = blyte_agent::tools::browser_tool_spec();
+        let actions = spec.parameters["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap();
+        for expected in ["hover", "select", "upload"] {
+            assert!(
+                actions.iter().any(|v| v.as_str() == Some(expected)),
+                "browser_tool_spec missing action `{expected}`"
+            );
+        }
+        assert!(spec.parameters["properties"].get("files").is_some());
+        assert!(spec.parameters["properties"].get("value").is_some());
+
+        struct StubShell;
+        impl blyte_agent::shell::Shell for StubShell {
+            fn exec(
+                &self,
+                _command: &str,
+                _cwd: &Path,
+                _timeout: Duration,
+            ) -> Result<blyte_agent::shell::Output, String> {
+                Ok(blyte_agent::shell::Output {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+
+            fn describe(&self) -> String {
+                "stub".to_string()
+            }
+        }
+
+        let tool_hover = blyte_agent::tools::execute_with_timeout_for_tool_mode(
+            tmp.path(),
+            &StubShell,
+            &blyte_agent::fs::LocalFs,
+            "browser",
+            &json!({ "action": "hover", "target": "e1" }),
+            Duration::from_secs(5),
+            blyte_agent::tools::ToolMode::Conversation,
+        );
+        assert!(!tool_hover.is_error, "err={}", tool_hover.content);
+        assert_eq!(tool_hover.content, "Hovered e1 at (30.0, 30.0)");
+
+        let tool_select = blyte_agent::tools::execute_with_timeout_for_tool_mode(
+            tmp.path(),
+            &StubShell,
+            &blyte_agent::fs::LocalFs,
+            "browser",
+            &json!({ "action": "select", "target": "e2", "text": "CSV" }),
+            Duration::from_secs(5),
+            blyte_agent::tools::ToolMode::Conversation,
+        );
+        assert!(!tool_select.is_error, "err={}", tool_select.content);
+        assert_eq!(tool_select.content, "Selected 'CSV' (value='csv') on e2");
+
+        let tool_upload_files = blyte_agent::tools::execute_with_timeout_for_tool_mode(
+            tmp.path(),
+            &StubShell,
+            &blyte_agent::fs::LocalFs,
+            "browser",
+            &json!({ "action": "upload", "target": "input[type=file]", "files": ["points.csv"] }),
+            Duration::from_secs(5),
+            blyte_agent::tools::ToolMode::Conversation,
+        );
+        assert!(
+            !tool_upload_files.is_error,
+            "err={}",
+            tool_upload_files.content
+        );
+        assert_eq!(
+            tool_upload_files.content,
+            "Uploaded 1 file(s) to input[type=file]"
+        );
+
+        let tool_upload_text = blyte_agent::tools::execute_with_timeout_for_tool_mode(
+            tmp.path(),
+            &StubShell,
+            &blyte_agent::fs::LocalFs,
+            "browser",
+            &json!({ "action": "upload", "target": "e1", "text": "map.geojson" }),
+            Duration::from_secs(5),
+            blyte_agent::tools::ToolMode::Conversation,
+        );
+        assert!(
+            !tool_upload_text.is_error,
+            "err={}",
+            tool_upload_text.content
+        );
+        assert_eq!(tool_upload_text.content, "Uploaded 1 file(s) to e1");
+    }
+    blyte_agent::tools::set_blyte_started_by(prev_started);
+    blyte_agent::tools::set_global_browser_tools(prev_global);
+
+    shared_browser.lock().unwrap().close().unwrap();
+    server.join().expect("server exited");
+
+    let recorded = commands.lock().unwrap();
+    let set_files_calls: Vec<&Value> = recorded
+        .iter()
+        .filter(|(m, _)| m == "DOM.setFileInputFiles")
+        .map(|(_, p)| p)
+        .collect();
+    assert_eq!(set_files_calls.len(), 4, "calls={set_files_calls:?}");
+    assert_eq!(set_files_calls[0]["nodeId"].as_i64(), Some(42));
+    assert_eq!(set_files_calls[0]["files"], json!([csv_canon]));
+    assert_eq!(set_files_calls[1]["backendNodeId"].as_i64(), Some(801));
+    assert_eq!(
+        set_files_calls[1]["files"],
+        json!([csv_canon, geojson_canon])
+    );
+    assert_eq!(set_files_calls[2]["nodeId"].as_i64(), Some(42));
+    assert_eq!(set_files_calls[2]["files"], json!([csv_canon]));
+    assert_eq!(set_files_calls[3]["backendNodeId"].as_i64(), Some(801));
+    assert_eq!(set_files_calls[3]["files"], json!([geojson_canon]));
+}

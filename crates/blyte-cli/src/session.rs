@@ -4364,7 +4364,7 @@ impl blyte_agent::tools::BrowserToolAccess for SurfaceBrowserToolAccess {
                 "browser tool is disabled for this surface; enable Browser access in Integrations",
             ));
         }
-        let action = match parse_browser_tool_action(args) {
+        let action = match parse_browser_tool_action(args, root) {
             Ok(action) => action,
             Err(err) => return Some(blyte_agent::tools::ToolOutcome::err(err)),
         };
@@ -4481,8 +4481,59 @@ fn parse_optional_non_empty_str(
     }
 }
 
+fn parse_upload_files(args: &serde_json::Value) -> Result<Vec<String>, String> {
+    match args.get("files") {
+        Some(serde_json::Value::Array(items)) => {
+            if items.is_empty() {
+                return Err(
+                    "browser upload requires at least one file path in `files`".to_string()
+                );
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item.as_str() {
+                    Some(s) if !s.trim().is_empty() => out.push(s.to_string()),
+                    _ => {
+                        return Err(
+                            "browser field `files` must be an array of non-empty strings"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            Ok(out)
+        }
+        None | Some(serde_json::Value::Null) => match args.get("text") {
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Ok(vec![s.clone()]),
+            Some(serde_json::Value::String(_)) => {
+                Err("browser field `text` must not be empty".to_string())
+            }
+            None | Some(serde_json::Value::Null) => Err(
+                "browser upload requires `files` (array of file paths) or `text` (single file path)"
+                    .to_string(),
+            ),
+            Some(_) => Err("browser field `text` must be a string".to_string()),
+        },
+        Some(_) => Err("browser field `files` must be an array of strings".to_string()),
+    }
+}
+
+fn resolve_upload_tool_path(raw: &str, root: &Path) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "~" || trimmed.starts_with("~/") {
+        return trimmed.to_string();
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        trimmed.to_string()
+    } else {
+        root.join(path).to_string_lossy().into_owned()
+    }
+}
+
 fn parse_browser_tool_action(
     args: &serde_json::Value,
+    root: &Path,
 ) -> Result<crate::browser::BrowserAction, String> {
     let Some(obj) = args.as_object() else {
         return Err("browser arguments must be a JSON object".to_string());
@@ -4505,6 +4556,35 @@ fn parse_browser_tool_action(
         "click" => {
             let target = parse_required_non_empty_str(args, "target")?;
             Ok(crate::browser::BrowserAction::Click { target })
+        }
+        "hover" => {
+            let target = parse_required_non_empty_str(args, "target")?;
+            Ok(crate::browser::BrowserAction::Hover { target })
+        }
+        "select" => {
+            let target = parse_required_non_empty_str(args, "target")?;
+            let value = match args.get("value") {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                None | Some(serde_json::Value::Null) => match args.get("text") {
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    None | Some(serde_json::Value::Null) => {
+                        return Err(
+                            "browser select requires a string `value` or `text`".to_string()
+                        );
+                    }
+                    Some(_) => return Err("browser field `text` must be a string".to_string()),
+                },
+                Some(_) => return Err("browser field `value` must be a string".to_string()),
+            };
+            Ok(crate::browser::BrowserAction::Select { target, value })
+        }
+        "upload" => {
+            let target = parse_required_non_empty_str(args, "target")?;
+            let files = parse_upload_files(args)?
+                .into_iter()
+                .map(|p| resolve_upload_tool_path(&p, root))
+                .collect();
+            Ok(crate::browser::BrowserAction::Upload { target, files })
         }
         "type" | "type_text" => {
             let target = parse_required_non_empty_str(args, "target")?;
@@ -4606,7 +4686,7 @@ fn parse_browser_tool_action(
         }
         "close" => Ok(crate::browser::BrowserAction::Close),
         other => Err(format!(
-            "unknown browser action `{other}`; expected one of open, snapshot, click, type, press, scroll, wait, eval, console, network, tabs, screenshot, close"
+            "unknown browser action `{other}`; expected one of open, snapshot, click, hover, select, upload, type, press, scroll, wait, eval, console, network, tabs, screenshot, close"
         )),
     }
 }

@@ -6,6 +6,7 @@ pub mod launch;
 pub mod ws;
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -127,6 +128,18 @@ pub enum BrowserAction {
     Snapshot,
     Click {
         target: String,
+    },
+    Hover {
+        target: String,
+    },
+    Select {
+        target: String,
+        #[serde(alias = "text")]
+        value: String,
+    },
+    Upload {
+        target: String,
+        files: Vec<String>,
     },
     TypeText {
         target: String,
@@ -293,6 +306,9 @@ impl BrowserSession {
             BrowserAction::Open { url, visible } => self.open(&url, visible),
             BrowserAction::Snapshot => self.snapshot(),
             BrowserAction::Click { target } => self.click(&target),
+            BrowserAction::Hover { target } => self.hover(&target),
+            BrowserAction::Select { target, value } => self.select(&target, &value),
+            BrowserAction::Upload { target, files } => self.upload(&target, &files),
             BrowserAction::TypeText {
                 target,
                 text,
@@ -432,14 +448,7 @@ impl BrowserSession {
             return Err("click target must not be empty".to_string());
         }
 
-        let (x, y) = if let Some(ref_id) = normalize_ref(trimmed) {
-            let backend_node_id = *self.refs.get(&ref_id).ok_or_else(|| {
-                format!("unknown element ref `{ref_id}`; take a fresh snapshot first")
-            })?;
-            self.center_for_backend_node(backend_node_id)?
-        } else {
-            self.center_for_css_selector(trimmed)?
-        };
+        let (x, y) = self.resolve_target_center(trimmed)?;
 
         let visible = self.visible;
         let cdp = self.cdp_mut()?;
@@ -482,6 +491,156 @@ impl BrowserSession {
 
         Ok(BrowserResult {
             text: format!("Clicked {trimmed} at ({x:.1}, {y:.1})"),
+            url: self.current_url.clone(),
+            title: self.current_title.clone(),
+            screenshot: None,
+            console: None,
+            network: None,
+            tabs: None,
+        })
+    }
+
+    /// Moves the mouse cursor to the center of an element identified by accessibility ref (`e1` / `[e1]`) or CSS selector.
+    pub fn hover(&mut self, target: &str) -> Result<BrowserResult, String> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err("hover target must not be empty".to_string());
+        }
+
+        let (x, y) = self.resolve_target_center(trimmed)?;
+
+        let visible = self.visible;
+        let cdp = self.cdp_mut()?;
+        if visible {
+            update_overlay_cursor(cdp, x, y, false, &format!("blyte · hovering {trimmed}"));
+            thread::sleep(Duration::from_millis(180));
+        }
+        cdp.send(
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mouseMoved",
+                "x": x,
+                "y": y,
+                "button": "none",
+                "buttons": 0,
+            }),
+        )?;
+
+        Ok(BrowserResult {
+            text: format!("Hovered {trimmed} at ({x:.1}, {y:.1})"),
+            url: self.current_url.clone(),
+            title: self.current_title.clone(),
+            screenshot: None,
+            console: None,
+            network: None,
+            tabs: None,
+        })
+    }
+
+    /// Chooses an `<option>` on a `<select>` element identified by accessibility ref or CSS selector.
+    pub fn select(&mut self, target: &str, value: &str) -> Result<BrowserResult, String> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err("select target must not be empty".to_string());
+        }
+
+        if self.visible {
+            let cdp = self.cdp_mut()?;
+            update_overlay_status(cdp, &format!("blyte · selecting on {trimmed}"));
+        }
+
+        let res = if let Some(ref_id) = normalize_ref(trimmed) {
+            let backend_node_id = *self.refs.get(&ref_id).ok_or_else(|| {
+                format!("unknown element ref `{ref_id}`; take a fresh snapshot first")
+            })?;
+            self.select_backend_node(backend_node_id, value)?
+        } else {
+            self.select_css_selector(trimmed, value)?
+        };
+
+        let (label, selected_val) = parse_select_eval_result(&res, trimmed, value)?;
+        Ok(BrowserResult {
+            text: format!("Selected '{label}' (value='{selected_val}') on {trimmed}"),
+            url: self.current_url.clone(),
+            title: self.current_title.clone(),
+            screenshot: None,
+            console: None,
+            network: None,
+            tabs: None,
+        })
+    }
+
+    /// Sets local files on an `<input type="file">` element via CDP `DOM.setFileInputFiles`.
+    pub fn upload(&mut self, target: &str, files: &[String]) -> Result<BrowserResult, String> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err("upload target must not be empty".to_string());
+        }
+        if files.is_empty() {
+            return Err("upload requires at least one file path".to_string());
+        }
+
+        let mut canonical_files = Vec::with_capacity(files.len());
+        for raw in files {
+            canonical_files.push(validate_upload_path(raw)?);
+        }
+
+        let visible = self.visible;
+        if let Some(ref_id) = normalize_ref(trimmed) {
+            let backend_node_id = *self.refs.get(&ref_id).ok_or_else(|| {
+                format!("unknown element ref `{ref_id}`; take a fresh snapshot first")
+            })?;
+            let cdp = self.cdp_mut()?;
+            if visible {
+                update_overlay_status(cdp, &format!("blyte · uploading to {trimmed}"));
+            }
+            cdp.send(
+                "DOM.setFileInputFiles",
+                json!({
+                    "backendNodeId": backend_node_id,
+                    "files": canonical_files,
+                }),
+            )?;
+        } else {
+            let cdp = self.cdp_mut()?;
+            if visible {
+                update_overlay_status(cdp, &format!("blyte · uploading to {trimmed}"));
+            }
+            let doc_res = cdp.send("DOM.getDocument", json!({ "depth": 0 }))?;
+            let root_node_id = doc_res
+                .get("root")
+                .and_then(|r| r.get("nodeId"))
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| {
+                    "DOM.getDocument response is missing integer `root.nodeId`".to_string()
+                })?;
+            let qs_res = cdp.send(
+                "DOM.querySelector",
+                json!({
+                    "nodeId": root_node_id,
+                    "selector": trimmed,
+                }),
+            )?;
+            let node_id = qs_res
+                .get("nodeId")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| {
+                    format!("DOM.querySelector for `{trimmed}` is missing integer `nodeId`")
+                })?;
+            if node_id <= 0 {
+                return Err(format!("no element matched CSS selector `{trimmed}`"));
+            }
+            cdp.send(
+                "DOM.setFileInputFiles",
+                json!({
+                    "nodeId": node_id,
+                    "files": canonical_files,
+                }),
+            )?;
+        }
+
+        Ok(BrowserResult {
+            text: format!("Uploaded {} file(s) to {trimmed}", canonical_files.len()),
             url: self.current_url.clone(),
             title: self.current_title.clone(),
             screenshot: None,
@@ -1150,6 +1309,63 @@ impl BrowserSession {
         Ok((title, url))
     }
 
+    fn resolve_target_center(&mut self, trimmed: &str) -> Result<(f64, f64), String> {
+        if let Some(ref_id) = normalize_ref(trimmed) {
+            let backend_node_id = *self.refs.get(&ref_id).ok_or_else(|| {
+                format!("unknown element ref `{ref_id}`; take a fresh snapshot first")
+            })?;
+            self.center_for_backend_node(backend_node_id)
+        } else {
+            self.center_for_css_selector(trimmed)
+        }
+    }
+
+    fn select_backend_node(&mut self, backend_node_id: i64, needle: &str) -> Result<Value, String> {
+        let cdp = self.cdp_mut()?;
+        let _ = cdp.send(
+            "DOM.scrollIntoViewIfNeeded",
+            json!({ "backendNodeId": backend_node_id }),
+        );
+        let resolved = cdp.send(
+            "DOM.resolveNode",
+            json!({ "backendNodeId": backend_node_id }),
+        )?;
+        let object_id = resolved
+            .get("object")
+            .and_then(|o| o.get("objectId"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                format!("failed to resolve DOM object for backendNodeId {backend_node_id}")
+            })?;
+        let func = "function(needle) { const el = this; if (!el) return { ok: false, error: 'not_found' }; if (String(el.tagName || '').toUpperCase() !== 'SELECT') return { ok: false, error: 'not_select', tag: String(el.tagName || '').toLowerCase() }; el.scrollIntoView({ block: 'center', inline: 'center' }); const opts = Array.from(el.options || []); let match = opts.find(o => o.value === needle); if (!match) { const lower = String(needle).trim().toLowerCase(); match = opts.find(o => String(o.textContent || '').trim().toLowerCase() === lower); } if (!match) { return { ok: false, error: 'no_match', available: opts.map(o => ({ label: String(o.textContent || '').trim(), value: String(o.value ?? '') })) }; } el.value = match.value; match.selected = true; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); return { ok: true, label: String(match.textContent || '').trim(), value: String(match.value ?? '') }; }";
+        cdp.send(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": object_id,
+                "functionDeclaration": func,
+                "arguments": [{ "value": needle }],
+                "returnByValue": true,
+            }),
+        )
+    }
+
+    fn select_css_selector(&mut self, selector: &str, needle: &str) -> Result<Value, String> {
+        let escaped_sel = serde_json::to_string(selector)
+            .map_err(|e| format!("failed to serialize selector: {e}"))?;
+        let escaped_needle = serde_json::to_string(needle)
+            .map_err(|e| format!("failed to serialize select value: {e}"))?;
+        let expr = format!(
+            "(() => {{ const el = document.querySelector({escaped_sel}); if (!el) return {{ ok: false, error: 'not_found' }}; if (String(el.tagName || '').toUpperCase() !== 'SELECT') return {{ ok: false, error: 'not_select', tag: String(el.tagName || '').toLowerCase() }}; el.scrollIntoView({{ block: 'center', inline: 'center' }}); const needle = {escaped_needle}; const opts = Array.from(el.options || []); let match = opts.find(o => o.value === needle); if (!match) {{ const lower = String(needle).trim().toLowerCase(); match = opts.find(o => String(o.textContent || '').trim().toLowerCase() === lower); }} if (!match) {{ return {{ ok: false, error: 'no_match', available: opts.map(o => ({{ label: String(o.textContent || '').trim(), value: String(o.value ?? '') }})) }}; }} el.value = match.value; match.selected = true; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return {{ ok: true, label: String(match.textContent || '').trim(), value: String(match.value ?? '') }}; }})()"
+        );
+        self.cdp_mut()?.send(
+            "Runtime.evaluate",
+            json!({
+                "expression": expr,
+                "returnByValue": true,
+            }),
+        )
+    }
+
     fn center_for_backend_node(&mut self, backend_node_id: i64) -> Result<(f64, f64), String> {
         let cdp = self.cdp_mut()?;
         let _ = cdp.send(
@@ -1377,6 +1593,179 @@ pub fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
     let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
     Some((width, height))
+}
+
+fn parse_select_eval_result(
+    res: &Value,
+    target: &str,
+    needle: &str,
+) -> Result<(String, String), String> {
+    if let Some(exc) = res.get("exceptionDetails") {
+        let msg = exc
+            .get("exception")
+            .and_then(|e| e.get("description").and_then(|v| v.as_str()))
+            .or_else(|| exc.get("text").and_then(|v| v.as_str()))
+            .unwrap_or("unknown evaluation error");
+        return Err(format!("select evaluation failed for `{target}`: {msg}"));
+    }
+    let val = res
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .ok_or_else(|| {
+            format!("CDP response for select on `{target}` is missing `result.value`")
+        })?;
+    if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        let label = val
+            .get("label")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let value = val
+            .get("value")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        return Ok((label, value));
+    }
+    match val.get("error").and_then(|v| v.as_str()) {
+        Some("not_found") => Err(format!("no element matched `{target}`")),
+        Some("not_select") => {
+            let tag = val.get("tag").and_then(|v| v.as_str()).unwrap_or("unknown");
+            Err(format!(
+                "target `{target}` is a <{tag}> element, not a <select>"
+            ))
+        }
+        Some("no_match") => {
+            let available = val
+                .get("available")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|opt| {
+                            let label = opt.get("label").and_then(|v| v.as_str()).unwrap_or("");
+                            let value = opt.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                            format!("'{label}' (value='{value}')")
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let listed = if available.is_empty() {
+                "(none)".to_string()
+            } else {
+                available.join(", ")
+            };
+            Err(format!(
+                "no option matching '{needle}' on `{target}`; available options: {listed}"
+            ))
+        }
+        other => Err(format!(
+            "select failed on `{target}` with unexpected result: {}",
+            other.unwrap_or("missing error code")
+        )),
+    }
+}
+
+fn expand_tilde_path(raw: &str) -> Result<PathBuf, String> {
+    if raw == "~" {
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| "cannot expand `~`: HOME environment variable is not set".to_string())?;
+        return Ok(PathBuf::from(home));
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| "cannot expand `~`: HOME environment variable is not set".to_string())?;
+        return Ok(PathBuf::from(home).join(rest));
+    }
+    Ok(PathBuf::from(raw))
+}
+
+fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let mut probe = normalized.as_path();
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(mut resolved) = probe.canonicalize() {
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        let Some(name) = probe.file_name() else {
+            return normalized;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = probe.parent() else {
+            return normalized;
+        };
+        probe = parent;
+    }
+}
+
+fn is_upload_path_protected(path: &Path) -> Result<bool, String> {
+    match blyte_agent::sandbox::is_protected_read(path) {
+        Ok(protected) => Ok(protected),
+        Err(err) => {
+            if let Ok(protected_paths) = blyte_agent::sandbox::protected_read_paths() {
+                let candidate = canonicalize_existing_prefix(path);
+                let dot_env = std::ffi::OsStr::new(".env");
+                if path.file_name() == Some(dot_env)
+                    || candidate.file_name() == Some(dot_env)
+                    || protected_paths.iter().any(|p| candidate.starts_with(p))
+                {
+                    return Ok(true);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+fn validate_upload_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("upload file path must not be empty".to_string());
+    }
+    let expanded = expand_tilde_path(trimmed)?;
+    if is_upload_path_protected(&expanded)? {
+        return Err(format!(
+            "refused to upload protected path `{trimmed}`: credential and secret files cannot be uploaded to a webpage"
+        ));
+    }
+    let canonical = std::fs::canonicalize(&expanded).map_err(|e| {
+        format!("upload file `{trimmed}` does not exist or cannot be accessed: {e}")
+    })?;
+    if is_upload_path_protected(&canonical)? {
+        return Err(format!(
+            "refused to upload protected path `{trimmed}`: credential and secret files cannot be uploaded to a webpage"
+        ));
+    }
+    let meta = std::fs::metadata(&canonical)
+        .map_err(|e| format!("failed to inspect upload file `{trimmed}`: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("upload path `{trimmed}` is not a regular file"));
+    }
+    canonical
+        .to_str()
+        .map(str::to_string)
+        .ok_or_else(|| format!("upload file path `{trimmed}` is not valid UTF-8"))
 }
 
 fn build_wait_expression(
