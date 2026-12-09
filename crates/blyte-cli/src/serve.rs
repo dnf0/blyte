@@ -2920,15 +2920,6 @@ fn format_snapshot_frames(snapshot: &StreamSnapshot) -> Result<String, String> {
     }
     for shell in &snapshot.background_shells {
         out.push_str(&format_sse_frame(
-            "shell_start",
-            &serde_json::json!({
-                "id": shell.id,
-                "job_id": shell.job_id,
-                "command": shell.command,
-                "quiet": shell.quiet,
-            }),
-        )?);
-        out.push_str(&format_sse_frame(
             "shell_backgrounded",
             &serde_json::json!({
                 "id": shell.id,
@@ -8961,5 +8952,73 @@ mod tests {
                 && bad_rename.contains("renamed.rs"),
             "unexpected rename error: {bad_rename}"
         );
+    }
+
+    #[test]
+    fn format_snapshot_frames_emits_only_shell_backgrounded_for_background_shells() {
+        let snapshot = StreamSnapshot {
+            draft: None,
+            shell: Some(crate::session::StreamingShell {
+                id: 2,
+                job_id: "sh-2".to_string(),
+                command: "echo fg".to_string(),
+                output: "fg-out\n".to_string(),
+                quiet: false,
+            }),
+            background_shells: vec![
+                crate::session::StreamingShell {
+                    id: 1,
+                    job_id: "sh-1".to_string(),
+                    command: "sleep 30".to_string(),
+                    output: "bg-out\n".to_string(),
+                    quiet: true,
+                },
+                crate::session::StreamingShell {
+                    id: 3,
+                    job_id: "sh-3".to_string(),
+                    command: "sleep 60".to_string(),
+                    output: String::new(),
+                    quiet: false,
+                },
+            ],
+        };
+
+        let frames = format_snapshot_frames(&snapshot).unwrap();
+        let events: Vec<(&str, serde_json::Value)> = frames
+            .split("\n\n")
+            .filter(|chunk| !chunk.trim().is_empty())
+            .map(|chunk| {
+                let mut lines = chunk.lines();
+                let ev = lines
+                    .next()
+                    .unwrap()
+                    .strip_prefix("event: ")
+                    .expect("expected event line");
+                let data = lines
+                    .next()
+                    .unwrap()
+                    .strip_prefix("data: ")
+                    .expect("expected data line");
+                (ev, serde_json::from_str(data).unwrap())
+            })
+            .collect();
+
+        assert_eq!(events.len(), 5, "unexpected SSE frames: {events:?}");
+        assert_eq!(events[0].0, "shell_start");
+        assert_eq!(events[0].1["job_id"], "sh-2");
+        assert_eq!(events[1].0, "shell_delta");
+        assert_eq!(events[1].1["job_id"], "sh-2");
+        assert_eq!(events[1].1["chunk"], "fg-out\n");
+        assert_eq!(events[2].0, "shell_backgrounded");
+        assert_eq!(events[2].1["job_id"], "sh-1");
+        assert_eq!(events[2].1["command"], "sleep 30");
+        assert_eq!(events[2].1["quiet"], true);
+        assert_eq!(events[3].0, "shell_delta");
+        assert_eq!(events[3].1["job_id"], "sh-1");
+        assert_eq!(events[3].1["chunk"], "bg-out\n");
+        assert_eq!(events[4].0, "shell_backgrounded");
+        assert_eq!(events[4].1["job_id"], "sh-3");
+        assert_eq!(events[4].1["command"], "sleep 60");
+        assert_eq!(events[4].1["quiet"], false);
     }
 }
