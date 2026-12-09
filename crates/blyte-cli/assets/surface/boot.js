@@ -204,10 +204,18 @@
       if (railListEl) {
         railListEl.addEventListener("click", (e) => {
           const item = e.target && typeof e.target.closest === "function"
-            ? e.target.closest("[data-rail-surface-url]")
+            ? (e.target.closest("[data-rail-surface-url]") || e.target.closest("[data-rail-surface-id]"))
             : null;
-          if (item && !item.disabled && item.dataset && item.dataset.railSurfaceUrl) {
-            navigateToSurface(item.dataset.railSurfaceUrl);
+          if (item && !item.disabled) {
+            const targetUrl = (item.dataset && item.dataset.railSurfaceUrl) ||
+              (typeof item.getAttribute === "function" ? item.getAttribute("data-rail-surface-url") : "") || "";
+            const targetId = (item.dataset && (item.dataset.railSurfaceId || item.dataset.surfaceId)) ||
+              (typeof item.getAttribute === "function"
+                ? (item.getAttribute("data-rail-surface-id") || item.getAttribute("data-surface-id"))
+                : "") || "";
+            if (targetUrl || targetId) {
+              navigateToSurface(targetUrl, targetId || undefined);
+            }
           }
         });
       }
@@ -706,7 +714,9 @@
         switcherList.addEventListener("click", (e) => {
           const item = e.target.closest("[data-surface-url]");
           if (item && !item.disabled && item.dataset.surfaceUrl) {
-            navigateToSurface(item.dataset.surfaceUrl);
+            const targetId = (item.dataset && item.dataset.surfaceId) ||
+              (typeof item.getAttribute === "function" ? item.getAttribute("data-surface-id") : "") || "";
+            navigateToSurface(item.dataset.surfaceUrl, targetId || undefined);
           }
         });
       }
@@ -945,32 +955,40 @@
     }
 
     async function pollEvents() {
-      if (eventsPollRunning || pollingStopped) {
+      const pollGen = surfaceSwitchGeneration;
+      if (pollingStopped || (eventsPollRunning && eventsPollGeneration === pollGen)) {
         return;
       }
       eventsPollRunning = true;
+      eventsPollGeneration = pollGen;
+      if (!activeSurfaceAbortController && typeof AbortController === "function") {
+        activeSurfaceAbortController = new AbortController();
+      }
+      const abortController = activeSurfaceAbortController;
       try {
-        while (!pollingStopped) {
+        while (!pollingStopped && pollGen === surfaceSwitchGeneration) {
           const isInitial = !initialEventsLoaded;
           const url = isInitial
             ? "/api/session/events?tail=" + encodeURIComponent(String(EVENTS_TAIL_LIMIT))
             : "/api/session/events?after=" + encodeURIComponent(String(lastSeqSeen)) + "&wait_ms=25000";
           let res;
           try {
-            res = await fetchWithRetry(url);
+            const fetchOpts = abortController ? { signal: abortController.signal } : undefined;
+            res = await fetchWithRetry(url, fetchOpts);
           } catch (err) {
-            if (pollingStopped) {
+            if (pollingStopped || pollGen !== surfaceSwitchGeneration) {
               return;
             }
             appendConversationError("Failed to fetch /api/session/events: " + (err && err.message ? err.message : String(err)));
             await new Promise(resolve => setTimeout(resolve, 2000));
             continue;
           }
-          if (res.status === 403 || pollingStopped) {
+          if (pollGen !== surfaceSwitchGeneration || res.status === 403 || pollingStopped) {
             return;
           }
           if (!res.ok) {
             const errMsg = await parseErrorPayload(res, "/api/session/events");
+            if (pollGen !== surfaceSwitchGeneration) return;
             appendConversationError(errMsg);
             await new Promise(resolve => setTimeout(resolve, 2000));
             continue;
@@ -979,9 +997,13 @@
           try {
             data = await res.json();
           } catch (err) {
+            if (pollGen !== surfaceSwitchGeneration) return;
             appendConversationError("/api/session/events returned invalid JSON: " + (err && err.message ? err.message : String(err)));
             await new Promise(resolve => setTimeout(resolve, 2000));
             continue;
+          }
+          if (pollGen !== surfaceSwitchGeneration) {
+            return;
           }
           const validationErr = validateEvents(data);
           if (validationErr) {
@@ -1009,33 +1031,43 @@
           initialEventsLoaded = true;
         }
       } finally {
-        eventsPollRunning = false;
+        if (eventsPollGeneration === pollGen) {
+          eventsPollRunning = false;
+          eventsPollGeneration = null;
+        }
       }
     }
 
     async function loadInitialSession() {
+      const reqGen = surfaceSwitchGeneration;
       let res;
       try {
         res = await fetchWithRetry("/api/session");
       } catch (err) {
-        if (pollingStopped) {
+        if (pollingStopped || reqGen !== surfaceSwitchGeneration) {
           return;
         }
         appendConversationError("Failed to fetch /api/session: " + (err && err.message ? err.message : String(err)));
         return;
       }
-      if (res.status === 403 || pollingStopped) {
+      if (reqGen !== surfaceSwitchGeneration || res.status === 403 || pollingStopped) {
         return;
       }
       if (!res.ok) {
-        appendConversationError(await parseErrorPayload(res, "/api/session"));
+        const errMsg = await parseErrorPayload(res, "/api/session");
+        if (reqGen !== surfaceSwitchGeneration) return;
+        appendConversationError(errMsg);
         return;
       }
       let data;
       try {
         data = await res.json();
       } catch (err) {
+        if (reqGen !== surfaceSwitchGeneration) return;
         appendConversationError("/api/session returned invalid JSON: " + (err && err.message ? err.message : String(err)));
+        return;
+      }
+      if (reqGen !== surfaceSwitchGeneration) {
         return;
       }
       const err = validateSession(data, "/api/session");
@@ -1050,10 +1082,12 @@
     }
 
     async function loadModels() {
+      const reqGen = surfaceSwitchGeneration;
       let res;
       try {
         res = await fetchWithRetry("/api/models");
       } catch (err) {
+        if (reqGen !== surfaceSwitchGeneration) return;
         const msg = err && err.message ? err.message : String(err);
         modelsLoadError = msg;
         modelsList = [];
@@ -1062,11 +1096,12 @@
         renderContextRing();
         return;
       }
-      if (res.status === 403) {
+      if (reqGen !== surfaceSwitchGeneration || res.status === 403) {
         return;
       }
       if (!res.ok) {
         const errMsg = await parseErrorPayload(res, "/api/models");
+        if (reqGen !== surfaceSwitchGeneration) return;
         modelsLoadError = errMsg;
         modelsList = [];
         modelsUnavailable = [];
@@ -1078,6 +1113,7 @@
       try {
         data = await res.json();
       } catch (err) {
+        if (reqGen !== surfaceSwitchGeneration) return;
         const errMsg = "/api/models returned invalid JSON: " + (err && err.message ? err.message : String(err));
         modelsLoadError = errMsg;
         modelsList = [];
@@ -1086,6 +1122,7 @@
         renderContextRing();
         return;
       }
+      if (reqGen !== surfaceSwitchGeneration) return;
       const err = validateModels(data);
       if (err) {
         modelsLoadError = err;
@@ -1100,6 +1137,19 @@
       modelsUnavailable = Array.isArray(data.unavailable) ? data.unavailable : [];
       renderModelsSelect();
       renderContextRing();
+    }
+
+    function ensureBackgroundPollTimers() {
+      if (runsPollTimer === null) {
+        runsPollTimer = setInterval(pollRunsIfVisible, RUNS_POLL_MS);
+      }
+      if (requestsPollTimer === null) {
+        requestsPollTimer = setInterval(pollRequestsIfVisible, RUNS_POLL_MS);
+      }
+      if (surfacesPollTimer === null) {
+        refreshSurfacesInBackground();
+        surfacesPollTimer = setInterval(refreshSurfacesInBackground, SURFACES_POLL_MS);
+      }
     }
 
     function startPolling() {
@@ -1121,6 +1171,7 @@
     }
 
     async function init() {
+      const initialSurfaceTarget = readHashParam("surface");
       const openCode = readOpenCode();
       if (openCode !== null) {
         surfaceToken = await exchangeOpenCode(openCode);
@@ -1178,6 +1229,11 @@
       }
       await loadInitialSession();
       if (pollingStopped) {
+        return;
+      }
+      if (initialSurfaceTarget && hostSurfaceId && initialSurfaceTarget !== hostSurfaceId) {
+        ensureBackgroundPollTimers();
+        switchToSurfaceInPlace(initialSurfaceTarget);
         return;
       }
       loadModels();

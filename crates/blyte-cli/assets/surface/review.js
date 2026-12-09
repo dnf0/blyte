@@ -123,17 +123,21 @@
     async function loadRunDiff(run) {
       const existing = runDiffs.get(run.key);
       if (existing && (existing.loading || typeof existing.text === "string")) return;
+      const reqGen = surfaceSwitchGeneration;
       runDiffs.set(run.key, { loading: true });
       renderAll(true);
       const url = "/api/runs/" + encodeURIComponent(run.id) + "/diff";
       const res = await fetchWithRetry(url);
+      if (reqGen !== surfaceSwitchGeneration) return;
       if (!res.ok) {
         const msg = await parseErrorPayload(res, url);
+        if (reqGen !== surfaceSwitchGeneration) return;
         runDiffs.set(run.key, { error: msg });
         renderAll(true);
         return;
       }
       const text = await res.text();
+      if (reqGen !== surfaceSwitchGeneration) return;
       runDiffs.set(run.key, { text });
       renderAll(true);
     }
@@ -1152,19 +1156,22 @@
       if (pollingStopped) {
         return;
       }
-      if (runsFetchInFlight) {
+      const reqGen = surfaceSwitchGeneration;
+      if (runsFetchInFlight && runsFetchGeneration === reqGen) {
         runsRefetchNeeded = true;
         return;
       }
       runsFetchInFlight = true;
+      runsFetchGeneration = reqGen;
       const fetchStartEpoch = runsDecisionEpoch;
       try {
         const res = await fetchWithRetry("/api/runs");
-        if (res.status === 403) {
+        if (reqGen !== surfaceSwitchGeneration || pollingStopped || res.status === 403) {
           return;
         }
         if (!res.ok) {
           const errMsg = await parseErrorPayload(res, "/api/runs");
+          if (reqGen !== surfaceSwitchGeneration) return;
           setRunsError(errMsg);
           return;
         }
@@ -1172,9 +1179,11 @@
         try {
           data = await res.json();
         } catch (err) {
+          if (reqGen !== surfaceSwitchGeneration) return;
           setRunsError("/api/runs returned invalid JSON: " + (err && err.message ? err.message : String(err)));
           return;
         }
+        if (reqGen !== surfaceSwitchGeneration) return;
         const err = validateRuns(data);
         if (err) {
           setRunsError(err);
@@ -1214,13 +1223,16 @@
           checkCurrentSurfaceRunsAttention(liveRuns.runs);
         }
       } catch (err) {
-        if (pollingStopped) return;
+        if (pollingStopped || reqGen !== surfaceSwitchGeneration) return;
         setRunsError("/api/runs failed: " + (err && err.message ? err.message : String(err)));
       } finally {
-        runsFetchInFlight = false;
-        if (runsRefetchNeeded && !pollingStopped) {
-          runsRefetchNeeded = false;
-          fetchRuns();
+        if (runsFetchGeneration === reqGen) {
+          runsFetchInFlight = false;
+          runsFetchGeneration = null;
+          if (runsRefetchNeeded && !pollingStopped) {
+            runsRefetchNeeded = false;
+            fetchRuns();
+          }
         }
       }
     }
@@ -1229,18 +1241,22 @@
       if (pollingStopped) {
         return;
       }
-      if (requestsFetchInFlight) {
+      const reqGen = surfaceSwitchGeneration;
+      if (requestsFetchInFlight && requestsFetchGeneration === reqGen) {
         requestsRefetchNeeded = true;
         return;
       }
       requestsFetchInFlight = true;
+      requestsFetchGeneration = reqGen;
       try {
         const res = await fetchWithRetry("/api/requests");
-        if (res.status === 403) {
+        if (reqGen !== surfaceSwitchGeneration || pollingStopped || res.status === 403) {
           return;
         }
         if (!res.ok) {
-          requestsError = await parseErrorPayload(res, "/api/requests");
+          const errMsg = await parseErrorPayload(res, "/api/requests");
+          if (reqGen !== surfaceSwitchGeneration) return;
+          requestsError = errMsg;
           renderRequestsPanel(false);
           return;
         }
@@ -1248,10 +1264,12 @@
         try {
           data = await res.json();
         } catch (err) {
+          if (reqGen !== surfaceSwitchGeneration) return;
           requestsError = "/api/requests returned invalid JSON: " + (err && err.message ? err.message : String(err));
           renderRequestsPanel(false);
           return;
         }
+        if (reqGen !== surfaceSwitchGeneration) return;
         if (!Array.isArray(data)) {
           requestsError = "/api/requests: response must be a JSON array";
           renderRequestsPanel(false);
@@ -1264,14 +1282,17 @@
           checkCurrentSurfaceRequestsAttention(liveRequests);
         }
       } catch (err) {
-        if (pollingStopped) return;
+        if (pollingStopped || reqGen !== surfaceSwitchGeneration) return;
         requestsError = "/api/requests failed: " + (err && err.message ? err.message : String(err));
         renderRequestsPanel(false);
       } finally {
-        requestsFetchInFlight = false;
-        if (requestsRefetchNeeded && !pollingStopped) {
-          requestsRefetchNeeded = false;
-          fetchRequests();
+        if (requestsFetchGeneration === reqGen) {
+          requestsFetchInFlight = false;
+          requestsFetchGeneration = null;
+          if (requestsRefetchNeeded && !pollingStopped) {
+            requestsRefetchNeeded = false;
+            fetchRequests();
+          }
         }
       }
     }

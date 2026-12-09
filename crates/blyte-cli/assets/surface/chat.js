@@ -107,6 +107,7 @@
         return;
       }
       if (typeof fetch !== "function") return;
+      const reqGen = surfaceSwitchGeneration;
       const threadEl = typeof document !== "undefined" ? document.getElementById("conversation-thread") : null;
       loadingEarlierEvents = true;
       renderLoadEarlierButton();
@@ -117,20 +118,24 @@
         encodeURIComponent(String(EVENTS_BEFORE_LIMIT));
       try {
         const res = await fetchWithRetry(url);
-        if (!res || res.status === 403 || pollingStopped) {
+        if (reqGen !== surfaceSwitchGeneration || !res || res.status === 403 || pollingStopped) {
           return;
         }
         if (!res.ok) {
-          appendConversationError(await parseErrorPayload(res, "/api/session/events"));
+          const errMsg = await parseErrorPayload(res, "/api/session/events");
+          if (reqGen !== surfaceSwitchGeneration) return;
+          appendConversationError(errMsg);
           return;
         }
         let data;
         try {
           data = await res.json();
         } catch (err) {
+          if (reqGen !== surfaceSwitchGeneration) return;
           appendConversationError("/api/session/events returned invalid JSON: " + (err && err.message ? err.message : String(err)));
           return;
         }
+        if (reqGen !== surfaceSwitchGeneration) return;
         const validationErr = validateBeforeEvents(data);
         if (validationErr) {
           appendConversationError(validationErr);
@@ -160,11 +165,11 @@
           updateChatJumpLatestFromScroll(threadEl);
         }
       } catch (err) {
-        if (!pollingStopped) {
+        if (!pollingStopped && reqGen === surfaceSwitchGeneration) {
           appendConversationError("Failed to fetch /api/session/events: " + (err && err.message ? err.message : String(err)));
         }
       } finally {
-        if (loadingEarlierEvents) {
+        if (reqGen === surfaceSwitchGeneration && loadingEarlierEvents) {
           loadingEarlierEvents = false;
           renderLoadEarlierButton();
         }
@@ -394,12 +399,13 @@
         btnEl.disabled = true;
         btnEl.textContent = "Cancelling\u2026";
       }
+      const reqGen = surfaceSwitchGeneration;
       const route = "/api/session/queue/" + encodeURIComponent(String(seq)) + "/cancel";
       try {
-        const res = await fetch(route, {
+        const res = await authFetch(route, {
           method: "POST",
-          headers: authHeaders(),
         });
+        if (reqGen !== surfaceSwitchGeneration) return false;
         if (!res) {
           if (btnEl) {
             btnEl.disabled = false;
@@ -3676,27 +3682,32 @@
 
     async function fetchSessionEventsOnce() {
       if (pollingStopped || typeof fetch !== "function") return;
+      const reqGen = surfaceSwitchGeneration;
       const url = "/api/session/events?after=" + encodeURIComponent(String(lastSeqSeen)) + "&wait_ms=0";
       let res;
       try {
         res = await fetchWithRetry(url);
       } catch (err) {
-        if (pollingStopped) return;
+        if (pollingStopped || reqGen !== surfaceSwitchGeneration) return;
         appendConversationError("Failed to fetch /api/session/events: " + (err && err.message ? err.message : String(err)));
         return;
       }
-      if (!res || res.status === 403 || pollingStopped) return;
+      if (reqGen !== surfaceSwitchGeneration || !res || res.status === 403 || pollingStopped) return;
       if (!res.ok) {
-        appendConversationError(await parseErrorPayload(res, "/api/session/events"));
+        const errMsg = await parseErrorPayload(res, "/api/session/events");
+        if (reqGen !== surfaceSwitchGeneration) return;
+        appendConversationError(errMsg);
         return;
       }
       let data;
       try {
         data = await res.json();
       } catch (err) {
+        if (reqGen !== surfaceSwitchGeneration) return;
         appendConversationError("/api/session/events returned invalid JSON: " + (err && err.message ? err.message : String(err)));
         return;
       }
+      if (reqGen !== surfaceSwitchGeneration) return;
       const validationErr = validateEvents(data);
       if (validationErr) {
         appendConversationError(validationErr);
@@ -3711,11 +3722,13 @@
 
     async function refreshAfterTurnEnd() {
       if (pollingStopped || typeof fetch !== "function") return;
-      if (streamingDraftTurnEndRefreshInFlight) {
+      const reqGen = surfaceSwitchGeneration;
+      if (streamingDraftTurnEndRefreshInFlight && streamingDraftTurnEndRefreshGeneration === reqGen) {
         streamingDraftTurnEndRefreshNeeded = true;
         return;
       }
       streamingDraftTurnEndRefreshInFlight = true;
+      streamingDraftTurnEndRefreshGeneration = reqGen;
       try {
         do {
           streamingDraftTurnEndRefreshNeeded = false;
@@ -3723,9 +3736,12 @@
             fetchSessionEventsOnce(),
             refreshSessionState(),
           ]);
-        } while (streamingDraftTurnEndRefreshNeeded && !pollingStopped);
+        } while (streamingDraftTurnEndRefreshNeeded && !pollingStopped && reqGen === surfaceSwitchGeneration);
       } finally {
-        streamingDraftTurnEndRefreshInFlight = false;
+        if (streamingDraftTurnEndRefreshGeneration === reqGen) {
+          streamingDraftTurnEndRefreshInFlight = false;
+          streamingDraftTurnEndRefreshGeneration = null;
+        }
       }
     }
 
@@ -3743,10 +3759,10 @@
     }
 
     function buildSessionStreamUrl() {
-      if (surfaceToken) {
-        return "/api/session/stream?token=" + encodeURIComponent(surfaceToken);
-      }
-      return "/api/session/stream";
+      const base = surfaceToken
+        ? "/api/session/stream?token=" + encodeURIComponent(surfaceToken)
+        : "/api/session/stream";
+      return apiUrl(base);
     }
 
     function disconnectSessionStream() {
@@ -3774,6 +3790,7 @@
         clearTimeout(sessionStreamReconnectTimer);
         sessionStreamReconnectTimer = null;
       }
+      const streamGen = surfaceSwitchGeneration;
       const es = new EventSource(buildSessionStreamUrl());
       sessionStreamSource = es;
       const bindListener = (name, fn) => {
@@ -3782,7 +3799,7 @@
         }
       };
       bindListener("open", () => {
-        if (sessionStreamSource !== es) return;
+        if (sessionStreamSource !== es || streamGen !== surfaceSwitchGeneration) return;
         const wasReconnect = sessionStreamReconnectAttempt > 0;
         sessionStreamReconnectAttempt = 0;
         if (wasReconnect && !pollingStopped) {
@@ -3791,35 +3808,35 @@
         }
       });
       bindListener("turn_start", (event) => {
-        if (sessionStreamSource !== es) return;
+        if (sessionStreamSource !== es || streamGen !== surfaceSwitchGeneration) return;
         handleStreamTurnStart(parseSseJson(event));
       });
       bindListener("text_delta", (event) => {
-        if (sessionStreamSource !== es) return;
+        if (sessionStreamSource !== es || streamGen !== surfaceSwitchGeneration) return;
         handleStreamTextDelta(parseSseJson(event));
       });
       bindListener("tool_start", (event) => {
-        if (sessionStreamSource !== es) return;
+        if (sessionStreamSource !== es || streamGen !== surfaceSwitchGeneration) return;
         handleStreamToolStart(parseSseJson(event));
       });
       bindListener("turn_end", (event) => {
-        if (sessionStreamSource !== es) return;
+        if (sessionStreamSource !== es || streamGen !== surfaceSwitchGeneration) return;
         handleStreamTurnEnd(parseSseJson(event));
       });
       bindListener("shell_start", (event) => {
-        if (sessionStreamSource !== es) return;
+        if (sessionStreamSource !== es || streamGen !== surfaceSwitchGeneration) return;
         handleStreamShellStart(parseSseJson(event));
       });
       bindListener("shell_delta", (event) => {
-        if (sessionStreamSource !== es) return;
+        if (sessionStreamSource !== es || streamGen !== surfaceSwitchGeneration) return;
         handleStreamShellDelta(parseSseJson(event));
       });
       bindListener("shell_end", (event) => {
-        if (sessionStreamSource !== es) return;
+        if (sessionStreamSource !== es || streamGen !== surfaceSwitchGeneration) return;
         handleStreamShellEnd(parseSseJson(event));
       });
       bindListener("error", () => {
-        if (sessionStreamSource !== es) return;
+        if (sessionStreamSource !== es || streamGen !== surfaceSwitchGeneration) return;
         sessionStreamSource = null;
         if (typeof es.close === "function") {
           es.close();
@@ -3831,7 +3848,7 @@
         sessionStreamReconnectAttempt += 1;
         sessionStreamReconnectTimer = setTimeout(() => {
           sessionStreamReconnectTimer = null;
-          if (!pollingStopped) {
+          if (!pollingStopped && streamGen === surfaceSwitchGeneration) {
             connectSessionStream();
           }
         }, delay);
@@ -5644,19 +5661,17 @@
       if (!hasActiveSessionWork() || cancelActiveInFlight || !surfaceToken || typeof fetch !== "function") {
         return false;
       }
+      const reqGen = surfaceSwitchGeneration;
       cancelActiveInFlight = true;
       updateWorkingState();
       if (commandPaletteOpen && typeof renderCommandPaletteList === "function") {
         renderCommandPaletteList();
       }
-      const headers = {};
-      headers[TOKEN_HEADER] = surfaceToken;
       try {
-        const res = await fetch("/api/session/cancel", {
+        const res = await authFetch("/api/session/cancel", {
           method: "POST",
-          headers,
         });
-        if (!res) {
+        if (reqGen !== surfaceSwitchGeneration || !res) {
           return false;
         }
         if (res.status === 403) {
@@ -5665,6 +5680,7 @@
         }
         if (!res.ok) {
           const errMsg = await parseErrorPayload(res, "/api/session/cancel");
+          if (reqGen !== surfaceSwitchGeneration) return false;
           if (typeof showStatusToast === "function") {
             showStatusToast(errMsg);
           }
@@ -5678,6 +5694,7 @@
             data = null;
           }
         }
+        if (reqGen !== surfaceSwitchGeneration) return false;
         if (isPlainObject(data) && data.cancelled) {
           if (typeof showStatusToast === "function") {
             const label = data.kind === "shell" ? "Stopping shell command\u2026" : "Stopping turn\u2026";
@@ -5686,15 +5703,17 @@
         }
         return Boolean(isPlainObject(data) && data.cancelled);
       } catch (err) {
-        if (typeof showStatusToast === "function") {
+        if (reqGen === surfaceSwitchGeneration && typeof showStatusToast === "function") {
           showStatusToast("Cancel request failed: " + (err && err.message ? err.message : String(err)));
         }
         return false;
       } finally {
-        cancelActiveInFlight = false;
-        updateWorkingState();
-        if (commandPaletteOpen && typeof renderCommandPaletteList === "function") {
-          renderCommandPaletteList();
+        if (reqGen === surfaceSwitchGeneration) {
+          cancelActiveInFlight = false;
+          updateWorkingState();
+          if (commandPaletteOpen && typeof renderCommandPaletteList === "function") {
+            renderCommandPaletteList();
+          }
         }
       }
     }

@@ -26,19 +26,21 @@
     async function pollRunLogNow() {
       const targetId = openRunLogId;
       if (!targetId || pollingStopped) return;
+      const reqGen = surfaceSwitchGeneration;
       const reqSeq = ++runLogRequestSeq;
       const url = "/api/runs/" + encodeURIComponent(targetId) + "/log";
       try {
         const res = await fetchWithRetry(url);
-        if (reqSeq !== runLogRequestSeq || openRunLogId !== targetId) return;
+        if (reqGen !== surfaceSwitchGeneration || reqSeq !== runLogRequestSeq || openRunLogId !== targetId) return;
         if (!res.ok) {
           openRunLogError = await parseErrorPayload(res, url);
+          if (reqGen !== surfaceSwitchGeneration || reqSeq !== runLogRequestSeq || openRunLogId !== targetId) return;
           openRunLogLoading = false;
           renderRunLogDrawer();
           return;
         }
         const data = await res.json();
-        if (reqSeq !== runLogRequestSeq || openRunLogId !== targetId) return;
+        if (reqGen !== surfaceSwitchGeneration || reqSeq !== runLogRequestSeq || openRunLogId !== targetId) return;
         openRunLogSnapshot = data;
         openRunLogError = "";
         openRunLogLoading = false;
@@ -50,7 +52,7 @@
           renderRunLogDrawer();
         }
       } catch (err) {
-        if (reqSeq !== runLogRequestSeq || openRunLogId !== targetId) return;
+        if (reqGen !== surfaceSwitchGeneration || reqSeq !== runLogRequestSeq || openRunLogId !== targetId) return;
         openRunLogError = "Failed to fetch run log: " + (err && err.message ? err.message : String(err));
         openRunLogLoading = false;
         renderRunLogDrawer();
@@ -548,6 +550,7 @@
 
     function ensureMapLoaded() {
       if (mapState !== null) return;
+      const reqGen = surfaceSwitchGeneration;
       const reqSeq = ++mapLoadSeq;
       mapState = { status: "loading" };
       renderAll(true);
@@ -556,7 +559,7 @@
         try {
           response = await fetchWithRetry("/api/map");
         } catch (err) {
-          if (reqSeq !== mapLoadSeq) return;
+          if (reqGen !== surfaceSwitchGeneration || reqSeq !== mapLoadSeq) return;
           if (pollingStopped) {
             mapState = null;
             return;
@@ -568,10 +571,10 @@
           renderAll(true);
           return;
         }
-        if (reqSeq !== mapLoadSeq) return;
+        if (reqGen !== surfaceSwitchGeneration || reqSeq !== mapLoadSeq) return;
         if (!response.ok) {
           const errMsg = await parseErrorPayload(response, "/api/map");
-          if (reqSeq !== mapLoadSeq) return;
+          if (reqGen !== surfaceSwitchGeneration || reqSeq !== mapLoadSeq) return;
           mapState = { status: "error", error: errMsg };
           renderAll(true);
           return;
@@ -580,7 +583,7 @@
         try {
           data = await response.json();
         } catch (err) {
-          if (reqSeq !== mapLoadSeq) return;
+          if (reqGen !== surfaceSwitchGeneration || reqSeq !== mapLoadSeq) return;
           mapState = {
             status: "error",
             error: "/api/map returned invalid JSON: " + (err && err.message ? err.message : String(err))
@@ -588,7 +591,7 @@
           renderAll(true);
           return;
         }
-        if (reqSeq !== mapLoadSeq) return;
+        if (reqGen !== surfaceSwitchGeneration || reqSeq !== mapLoadSeq) return;
         if (!isPlainObject(data) || !Array.isArray(data.groups) || !Array.isArray(data.units) ||
             !Array.isArray(data.edges) || !Array.isArray(data.structures) ||
             !Array.isArray(data.unparsed) || !Array.isArray(data.unresolved)) {

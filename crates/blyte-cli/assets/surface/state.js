@@ -17,9 +17,15 @@
     const RELOAD_TIMEOUT_MS = 20000;
     const VALID_SURFACE_STATES = new Set(["idle", "working", "approval", "replied"]);
     let sessionState = null;
+    let hostSurfaceId = null;
+    let activeSurfaceId = null;
+    let surfaceSwitchGeneration = 0;
+    let activeSurfaceAbortController = null;
     let hasAppliedInitialSession = false;
     let knownBootId = null;
     let knownVersion = null;
+    let hostKnownBootId = null;
+    let hostKnownVersion = null;
     let surfaceStale = false;
     let surfaceReloading = false;
     let pageReloadTriggered = false;
@@ -108,9 +114,13 @@
     let allGroups = [];
     let runsError = "";
     let runsFetchInFlight = false;
+    let runsFetchGeneration = null;
     let runsRefetchNeeded = false;
     let runsPollTimer = null;
     let eventsPollRunning = false;
+    let eventsPollGeneration = null;
+    let mcpFetchGeneration = null;
+    let providerHealthGeneration = null;
 
     const state = {
       streamingDraft: null,
@@ -133,10 +143,12 @@
     let streamingShellPendingRender = false;
     let streamingShellEl = null;
     let streamingDraftTurnEndRefreshInFlight = false;
+    let streamingDraftTurnEndRefreshGeneration = null;
     let streamingDraftTurnEndRefreshNeeded = false;
     let liveRequests = [];
     let requestsError = "";
     let requestsFetchInFlight = false;
+    let requestsFetchGeneration = null;
     let requestsRefetchNeeded = false;
     let requestsPollTimer = null;
     const requestPushInFlight = new Set();
@@ -522,6 +534,116 @@
       requireSessionStorage("storeSurfaceToken").setItem(TOKEN_STORAGE_KEY, token);
     }
 
+    function readHashParam(name) {
+      if (typeof window === "undefined") return null;
+      try {
+        const rawHash = window.location && window.location.hash
+          ? window.location.hash.replace(/^#/, "")
+          : "";
+        if (!rawHash) return null;
+        const params = new URLSearchParams(rawHash);
+        if (!params.has(name)) return null;
+        const value = params.get(name);
+        return typeof value === "string" && value.trim() ? value.trim() : null;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function updateSurfaceHash(surfaceId) {
+      if (typeof window === "undefined" || !window.location) return;
+      if (!window.history || typeof window.history.replaceState !== "function") return;
+      try {
+        const rawHash = window.location.hash ? window.location.hash.replace(/^#/, "") : "";
+        const params = new URLSearchParams(rawHash);
+        if (surfaceId && hostSurfaceId && surfaceId !== hostSurfaceId) {
+          params.set("surface", surfaceId);
+        } else {
+          params.delete("surface");
+        }
+        const nextHash = params.toString();
+        const pathname = window.location.pathname || "/";
+        const search = window.location.search || "";
+        const nextUrl = pathname + search + (nextHash ? "#" + nextHash : "");
+        window.history.replaceState(null, "", nextUrl);
+      } catch (_) {
+      }
+    }
+
+    function getEffectiveActiveSurfaceId() {
+      if (typeof activeSurfaceId === "string" && activeSurfaceId) return activeSurfaceId;
+      if (typeof hostSurfaceId === "string" && hostSurfaceId) return hostSurfaceId;
+      return null;
+    }
+
+    function isViewingProxiedSurface() {
+      return Boolean(activeSurfaceId && hostSurfaceId && activeSurfaceId !== hostSurfaceId);
+    }
+
+    function isActiveSurfaceEntry(s) {
+      if (!isPlainObject(s)) return false;
+      const effId = getEffectiveActiveSurfaceId();
+      if (effId && typeof s.id === "string" && s.id) {
+        return s.id === effId;
+      }
+      return Boolean(s.current);
+    }
+
+    function normalizeSurfacesForActiveView(surfaces) {
+      if (!Array.isArray(surfaces)) return [];
+      const effId = getEffectiveActiveSurfaceId();
+      if (!effId) {
+        return surfaces.slice();
+      }
+      return surfaces.map(s => {
+        if (!isPlainObject(s)) return s;
+        return Object.assign({}, s, { current: isActiveSurfaceEntry(s) });
+      });
+    }
+
+    function isHostGlobalApiPath(path) {
+      if (typeof path !== "string") return true;
+      const pathname = path.split("?")[0].split("#")[0];
+      if (!pathname.startsWith("/api/")) return true;
+      if (pathname === "/api/open") return true;
+      if (pathname === "/api/surfaces" || pathname.startsWith("/api/surfaces/")) return true;
+      if (pathname.startsWith("/api/proxy/")) return true;
+      return false;
+    }
+
+    function apiUrl(path) {
+      if (typeof path !== "string") return path;
+      if (!activeSurfaceId || activeSurfaceId === hostSurfaceId) {
+        return path;
+      }
+      if (isHostGlobalApiPath(path)) {
+        return path;
+      }
+      return "/api/proxy/" + encodeURIComponent(activeSurfaceId) + path;
+    }
+
+    function buildAuthHeaders(extra, resolvedUrl) {
+      const headers = Object.assign({}, extra || {});
+      if (surfaceToken) {
+        headers[TOKEN_HEADER] = surfaceToken;
+        if (typeof resolvedUrl === "string" && resolvedUrl.startsWith("/api/proxy/")) {
+          headers["Authorization"] = "Bearer " + surfaceToken;
+        }
+      }
+      return headers;
+    }
+
+    function authFetch(url, options) {
+      const resolvedUrl = apiUrl(url);
+      const isApi = typeof resolvedUrl === "string" && resolvedUrl.startsWith("/api/");
+      let reqOptions = options;
+      if (isApi) {
+        const headers = buildAuthHeaders(options && options.headers, resolvedUrl);
+        reqOptions = Object.assign({}, options || {}, { headers });
+      }
+      return fetch(resolvedUrl, reqOptions);
+    }
+
     function consumeHashParam(name) {
       if (typeof window === "undefined") return null;
       try {
@@ -681,6 +803,14 @@
       stopRunLogPolling();
       runLogRequestSeq += 1;
       stopProviderReauthPolling();
+      if (activeSurfaceAbortController) {
+        const controller = activeSurfaceAbortController;
+        activeSurfaceAbortController = null;
+        if (typeof controller.abort !== "function") {
+          throw new Error("activeSurfaceAbortController is missing abort()");
+        }
+        controller.abort();
+      }
       disconnectSessionStream();
       cancelStreamingDraftFrame();
       cancelStreamingShellFrame();
@@ -690,24 +820,26 @@
     }
 
     async function fetchWithRetry(url, options) {
+      const startGen = surfaceSwitchGeneration;
+      const resolvedUrl = apiUrl(url);
       const method = options && typeof options.method === "string"
         ? options.method.toUpperCase()
         : "GET";
       const isMutation = method === "POST" || method === "DELETE";
-      const isApi = typeof url === "string" && url.startsWith("/api/");
+      const isApi = typeof resolvedUrl === "string" && resolvedUrl.startsWith("/api/");
       let reqOptions = options;
       if (isApi || isMutation) {
-        const headers = Object.assign({}, (options && options.headers) || {});
-        if (surfaceToken) {
-          headers[TOKEN_HEADER] = surfaceToken;
-        }
+        const headers = buildAuthHeaders(options && options.headers, resolvedUrl);
         reqOptions = Object.assign({}, options || {}, { headers });
       }
       let attempt = 0;
       while (true) {
         try {
           const wasLost = serverLost;
-          const res = await fetch(url, reqOptions);
+          const res = await fetch(resolvedUrl, reqOptions);
+          if (startGen !== surfaceSwitchGeneration) {
+            return res;
+          }
           setServerLost(false);
           if (res.status === 403 && (isApi || isMutation)) {
             if (!isMutation) {
@@ -719,14 +851,14 @@
           }
           return res;
         } catch (err) {
-          if (pollingStopped || isMutation) {
+          if (pollingStopped || isMutation || startGen !== surfaceSwitchGeneration) {
             throw err;
           }
           setServerLost(true);
           const delay = RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)];
           attempt += 1;
           await new Promise(resolve => setTimeout(resolve, delay));
-          if (pollingStopped) {
+          if (pollingStopped || startGen !== surfaceSwitchGeneration) {
             throw err;
           }
         }
@@ -1154,11 +1286,9 @@
       if (pollingStopped || !looking || sessionBusy || typeof fetch !== "function") {
         return;
       }
-      const headers = {};
-      if (surfaceToken) {
-        headers[TOKEN_HEADER] = surfaceToken;
-      }
-      Promise.resolve(fetch("/api/session/seen", { method: "POST", headers })).then((res) => {
+      const reqGen = surfaceSwitchGeneration;
+      Promise.resolve(authFetch("/api/session/seen", { method: "POST" })).then((res) => {
+        if (reqGen !== surfaceSwitchGeneration) return;
         if (res && res.status === 403) {
           clearSurfaceToken();
         }
@@ -1248,7 +1378,7 @@
       const needsAttn = typeof isSurfaceNeedingAttention === "function"
         ? isSurfaceNeedingAttention
         : isSurfaceWaiting;
-      const otherAttentionCount = list.filter(s => s && !s.current && needsAttn(s)).length;
+      const otherAttentionCount = list.filter(s => s && !isActiveSurfaceEntry(s) && needsAttn(s)).length;
       dotEl.setAttribute("aria-label", "another surface is waiting on you");
       dotEl.setAttribute("data-attention-count", String(otherAttentionCount));
       dotEl.hidden = otherAttentionCount === 0;
@@ -1257,7 +1387,7 @@
     function waitingSurfaces(surfaces) {
       if (!Array.isArray(surfaces)) return [];
       return surfaces
-        .filter(s => isPlainObject(s) && !s.current && isSurfaceWaiting(s))
+        .filter(s => isPlainObject(s) && !isActiveSurfaceEntry(s) && isSurfaceWaiting(s))
         .sort((a, b) => {
           const aRank = a.state === "approval" ? 0 : 1;
           const bRank = b.state === "approval" ? 0 : 1;
@@ -1312,6 +1442,14 @@
     function handleWaitingAlertClick() {
       const target = waitingAlertTarget(latestWaitingSurfaces);
       if (typeof target === "string") {
+        const entry = Array.isArray(latestWaitingSurfaces) && latestWaitingSurfaces.length === 1
+          ? latestWaitingSurfaces[0]
+          : null;
+        const targetId = entry && typeof entry.id === "string" && entry.id ? entry.id : undefined;
+        if (targetId && hostSurfaceId) {
+          navigateToSurface(target, targetId);
+          return;
+        }
         if (typeof window !== "undefined" && window.location && typeof window.location.assign === "function") {
           window.location.assign(target);
         }
@@ -1449,18 +1587,22 @@
       const sourceList = Array.isArray(renderedSurfaces) && renderedSurfaces.length > 0
         ? renderedSurfaces
         : cachedRunningSurfaces;
+      const stoppingNonHost = Boolean(hostSurfaceId && id && id !== hostSurfaceId);
       const nextRunning = sourceList.find(
-        s => s && !s.current && typeof s.url === "string" && s.url.length > 0
+        s => s && !isActiveSurfaceEntry(s) && s.id !== id && typeof s.url === "string" && s.url.length > 0
       ) || null;
 
       const headers = { "Content-Type": "application/json" };
       if (surfaceToken) {
         headers[TOKEN_HEADER] = surfaceToken;
       }
-      const payload = force ? JSON.stringify({ force: true }) : "{}";
+      const route = stoppingNonHost ? "/api/surfaces/stop" : "/api/stop";
+      const payload = stoppingNonHost
+        ? JSON.stringify({ id, force: Boolean(force) })
+        : (force ? JSON.stringify({ force: true }) : "{}");
       let res;
       try {
-        res = await fetch("/api/stop", {
+        res = await fetch(route, {
           method: "POST",
           headers,
           body: payload,
@@ -1479,7 +1621,7 @@
         clearSurfaceToken();
       }
       if (!res.ok) {
-        const errMsg = await parseErrorPayload(res, "/api/stop");
+        const errMsg = await parseErrorPayload(res, route);
         if (res.status === 409 && !force) {
           setSurfaceStopState(id, "force");
           applyStopButtonState(stopBtn, "force");
@@ -1498,9 +1640,22 @@
         return;
       }
       clearAllSurfaceStopStates();
+      if (stoppingNonHost) {
+        cachedRunningSurfaces = cachedRunningSurfaces.filter(s => !s || String(s.id) !== id);
+        state.surfacesList = cachedRunningSurfaces.slice();
+        const fallbackHost = sourceList.find(s => s && s.id === hostSurfaceId) || null;
+        const nextId = (fallbackHost && fallbackHost.id)
+          || hostSurfaceId
+          || (nextRunning && nextRunning.id ? nextRunning.id : null);
+        if (nextId) {
+          switchToSurfaceInPlace(nextId);
+          refreshSurfacesInBackground({ force: true });
+          return;
+        }
+      }
       stopAllPolling();
       if (nextRunning) {
-        navigateToSurface(nextRunning.url);
+        navigateToSurface(nextRunning.url, undefined, { forceFullNavigation: true });
       } else {
         closeSurfaceSwitcher();
         showSurfaceStopped(name);
@@ -1552,6 +1707,23 @@
         return;
       }
       setSurfaceStopState(id, "idle");
+      if (hostSurfaceId && id === hostSurfaceId) {
+        const remaining = cachedRunningSurfaces.filter(s => s && String(s.id) !== id);
+        const preferred = remaining.find(
+          s => s && s.id === activeSurfaceId && typeof s.url === "string" && s.url.length > 0
+        ) || remaining.find(
+          s => s && typeof s.url === "string" && s.url.length > 0
+        ) || null;
+        clearAllSurfaceStopStates();
+        stopAllPolling();
+        if (preferred) {
+          navigateToSurface(preferred.url, undefined, { forceFullNavigation: true });
+        } else {
+          closeSurfaceSwitcher();
+          showSurfaceStopped(id);
+        }
+        return;
+      }
       cachedRunningSurfaces = cachedRunningSurfaces.filter(s => !s || String(s.id) !== id);
       state.surfacesList = cachedRunningSurfaces.slice();
       renderWorkspaceRail();
@@ -1702,7 +1874,7 @@
       }
 
       for (const s of list) {
-        const isCurrent = Boolean(s && s.current);
+        const isCurrent = isActiveSurfaceEntry(s);
         const hasUrl = Boolean(s && typeof s.url === "string" && s.url.length > 0);
         const idStr = s && s.id != null ? String(s.id) : "";
         const nameStr = s && s.name != null ? String(s.name) : "";
@@ -1735,13 +1907,14 @@
           row.setAttribute("data-surface-id", idStr);
           row.setAttribute("data-surface-url", s.url);
           if (row.dataset) {
+            row.dataset.surfaceId = idStr;
             row.dataset.surfaceUrl = s.url;
           }
           row.addEventListener("keydown", (e) => {
             if (!e || e.target !== row) return;
             if (e.key === "Enter" || e.key === " ") {
               if (typeof e.preventDefault === "function") e.preventDefault();
-              navigateToSurface(s.url);
+              navigateToSurface(s.url, idStr || undefined);
             }
           });
         }
@@ -1877,7 +2050,7 @@
         container.appendChild(row);
       }
 
-      if (!list.some(s => !s || !s.current)) {
+      if (!list.some(s => !s || !isActiveSurfaceEntry(s))) {
         const emptyEl = document.createElement("div");
         emptyEl.className = "surface-switcher-empty";
         emptyEl.textContent = "No other surfaces are running.";
@@ -2055,10 +2228,296 @@
       }
     }
 
-    function navigateToSurface(url) {
+    function resetPerSurfaceStateForSwitch() {
+      const prevAbortController = activeSurfaceAbortController;
+      activeSurfaceAbortController = typeof AbortController === "function" ? new AbortController() : null;
+      if (prevAbortController) {
+        if (typeof prevAbortController.abort !== "function") {
+          throw new Error("activeSurfaceAbortController is missing abort()");
+        }
+        prevAbortController.abort();
+      }
+
+      if (typeof disconnectSessionStream === "function") {
+        disconnectSessionStream();
+      }
+      sessionStreamReconnectAttempt = 0;
+
+      if (typeof clearStreamingDraft === "function") clearStreamingDraft();
+      if (typeof clearStreamingShell === "function") clearStreamingShell();
+      if (typeof cancelStreamingDraftFrame === "function") cancelStreamingDraftFrame();
+      if (typeof cancelStreamingShellFrame === "function") cancelStreamingShellFrame();
+      if (typeof removePendingShellCard === "function") removePendingShellCard();
+      if (typeof revokeAllMessageObjectUrls === "function") revokeAllMessageObjectUrls();
+
+      sessionState = null;
+      hasAppliedInitialSession = false;
+      knownBootId = null;
+      knownVersion = null;
+      surfaceStale = false;
+      surfaceReloading = false;
+      modelsList = [];
+      modelsLoadError = null;
+      modelsUnavailable = [];
+      lastTurnContext = null;
+      sessionBusy = false;
+      cancelActiveInFlight = false;
+      waitingReplyUnseen = false;
+      pendingApprovalFromSession = false;
+      lastSeqSeen = 0;
+      initialEventsLoaded = false;
+      chatJumpLatestVisible = false;
+      chatJumpLatestUnread = false;
+      surfaceYoloEnabled = false;
+      yoloConfirmPending = false;
+      yoloToggleInFlight = false;
+
+      if (typeof shellInFlight !== "undefined") shellInFlight = false;
+      if (typeof queuedShellCards !== "undefined") queuedShellCards.length = 0;
+      if (typeof cancelledQueuedSeqs !== "undefined") cancelledQueuedSeqs.clear();
+      if (typeof cancelQueuedInFlight !== "undefined") cancelQueuedInFlight.clear();
+      if (typeof hasMoreEarlierEvents !== "undefined") hasMoreEarlierEvents = false;
+      if (typeof oldestEventSeq !== "undefined") oldestEventSeq = null;
+      if (typeof loadingEarlierEvents !== "undefined") loadingEarlierEvents = false;
+      if (typeof answeredApprovalIds !== "undefined") answeredApprovalIds.clear();
+      if (typeof shellOutputsByKey !== "undefined") shellOutputsByKey.clear();
+      if (typeof contextResetError !== "undefined") contextResetError = "";
+      if (typeof contextResetInFlight !== "undefined") contextResetInFlight = false;
+      streamingDraftTurnEndRefreshNeeded = false;
+
+      mcpServers = [];
+      mcpError = "";
+      openMcpToolLists.clear();
+      openMcpOAuthEditors.clear();
+      mcpOAuthDrafts.clear();
+      mcpBusyServers.clear();
+      mcpPendingAuthUrls.clear();
+      lastRenderedMcpListKey = null;
+
+      seenSeqs.clear();
+      composerHistory.length = 0;
+      composerHistorySeqs.clear();
+      composerHistoryIndex = -1;
+      composerHistoryDraft = "";
+      composerHistorySeedLength = 0;
+      queuedUserSeqs.length = 0;
+      openToolsByName.clear();
+      approvalsById.clear();
+      nextReplyId = 0;
+      activeReply = null;
+      queuedReplies.length = 0;
+
+      liveRuns = { generated_at: 0, repo: "", running: [], runs: [], skipped: [] };
+      allGroups = [];
+      runsError = "";
+      runsRefetchNeeded = false;
+      liveRequests = [];
+      requestsError = "";
+      requestsRefetchNeeded = false;
+      requestPushInFlight.clear();
+      requestPrInFlight.clear();
+      requestArchiveInFlight.clear();
+      requestPrFormOpen.clear();
+      requestPrDrafts.clear();
+      requestCardErrors.clear();
+      lastRequestsSig = "";
+
+      focusedGroup = null;
+      openDetails.clear();
+      runDiffs.clear();
+      pendingNoteAction.clear();
+      noteDrafts.clear();
+      noteErrors.clear();
+      cardErrors.clear();
+      decisionInFlight.clear();
+      acceptAllCleanInFlight.clear();
+      pendingUndoConfirm.clear();
+      undoInFlight.clear();
+      undoResults.clear();
+      lastQueueSig = "";
+      lastMapSig = "";
+      openMapGroup = null;
+      selectedMapUnit = null;
+      selectedMapStructure = null;
+      openMapDetailDiffs.clear();
+      if (typeof invalidateMapState === "function") {
+        invalidateMapState();
+      } else {
+        mapState = null;
+      }
+      if (openReportKey !== null) {
+        openReportKey = null;
+        lastReportReaderKey = null;
+        reportReaderError = "";
+      }
+      if (typeof closeRunLog === "function") {
+        closeRunLog(false);
+      }
+
+      telemetryLastSeq = 0;
+      if (typeof resetLiveTelemetry === "function") {
+        resetLiveTelemetry();
+      }
+      optimisticDecisionKeys.clear();
+      runsDecisionEpoch = 0;
+      if (typeof clearDecisionHeaderError === "function") {
+        clearDecisionHeaderError();
+      }
+
+      if (typeof stopProviderReauthPolling === "function") {
+        stopProviderReauthPolling();
+      }
+      providerHealthState = null;
+      providerHealthLastCheckedAt = 0;
+      providerReauthStarting = false;
+      if (typeof renderProviderHealthBanner === "function") {
+        renderProviderHealthBanner();
+      }
+
+      attachedReports.length = 0;
+      pendingAttachments.length = 0;
+      pendingPastes.clear();
+      nextPasteNumber = 0;
+      uploadsInFlight = 0;
+      userMessageDataBySeq.clear();
+      imageLoadSeqByMsgSeq.clear();
+
+      if (typeof awayAttentionRestoredForKey !== "undefined") awayAttentionRestoredForKey = null;
+      if (typeof unreadAttentionCount !== "undefined") unreadAttentionCount = 0;
+      if (typeof seenCurrentAttentionKeys !== "undefined") seenCurrentAttentionKeys.clear();
+      if (typeof baselineRunsAttentionLoaded !== "undefined") baselineRunsAttentionLoaded = false;
+      if (typeof seenRunAttentionKeys !== "undefined") seenRunAttentionKeys.clear();
+      if (typeof baselineRequestsAttentionLoaded !== "undefined") baselineRequestsAttentionLoaded = false;
+      if (typeof seenRequestAttentionKeys !== "undefined") seenRequestAttentionKeys.clear();
+
+      if (typeof document !== "undefined") {
+        const threadEl = document.getElementById("conversation-thread");
+        if (threadEl) threadEl.innerHTML = "";
+        const activityEl = document.getElementById("activity");
+        if (activityEl) activityEl.innerHTML = "";
+        const activityListEl = document.getElementById("activity-list");
+        if (activityListEl) activityListEl.innerHTML = "";
+        const readerEl = document.getElementById("report-reader");
+        if (readerEl) readerEl.innerHTML = "";
+        const stoppedEl = document.getElementById("surface-stopped");
+        if (stoppedEl) {
+          stoppedEl.textContent = "";
+          stoppedEl.hidden = true;
+        }
+        const noRepoEl = document.getElementById("no-repo-badge");
+        if (noRepoEl) {
+          noRepoEl.innerHTML = "";
+          noRepoEl.hidden = true;
+        }
+        const jumpBtn = document.getElementById("chat-jump-latest");
+        if (jumpBtn) jumpBtn.hidden = true;
+        if (typeof setHeaderError === "function") setHeaderError("");
+        if (typeof setComposerError === "function") setComposerError("");
+        if (typeof setQueueError === "function") setQueueError("");
+        if (typeof renderAttachedReports === "function") renderAttachedReports();
+        if (typeof renderLoadEarlierButton === "function") renderLoadEarlierButton();
+        if (typeof renderYoloToggle === "function") renderYoloToggle();
+        if (typeof renderIntegrationsPanel === "function") renderIntegrationsPanel();
+        if (typeof renderContextRing === "function") renderContextRing();
+        if (typeof renderContextPopover === "function") renderContextPopover();
+        if (typeof updateSurfaceRuntimeUI === "function") updateSurfaceRuntimeUI();
+        if (typeof updateWorkingState === "function") updateWorkingState();
+      }
+    }
+
+    function switchToSurfaceInPlace(surfaceId, options) {
+      if (typeof surfaceId !== "string") return false;
+      const targetId = surfaceId.trim();
+      if (!targetId) return false;
+      const force = Boolean(options && options.force);
+      if (!force && targetId === getEffectiveActiveSurfaceId()) {
+        closeSurfaceSwitcher();
+        return true;
+      }
+
       closeSurfaceSwitcher();
       if (typeof dismissAttentionToast === "function") {
         dismissAttentionToast();
+      }
+      if (chatSearchOpen && typeof closeChatSearch === "function") {
+        closeChatSearch(false);
+      }
+
+      surfaceSwitchGeneration += 1;
+      activeSurfaceId = targetId;
+      if (surfaceToken) {
+        pollingStopped = false;
+      }
+
+      resetPerSurfaceStateForSwitch();
+
+      cachedRunningSurfaces = normalizeSurfacesForActiveView(cachedRunningSurfaces);
+      state.surfacesList = normalizeSurfacesForActiveView(state.surfacesList);
+
+      const runningList = getRunningSurfacesInRailOrder();
+      const targetEntry = runningList.find(s => isPlainObject(s) && s.id === targetId) || null;
+      const displayName = targetEntry && typeof targetEntry.name === "string" && targetEntry.name
+        ? targetEntry.name
+        : "";
+
+      if (typeof document !== "undefined" && displayName) {
+        const switcherEl = document.getElementById("surface-switcher");
+        if (switcherEl) {
+          const labelEl = typeof switcherEl.querySelector === "function"
+            ? switcherEl.querySelector(".surface-switcher-label")
+            : null;
+          if (labelEl) {
+            labelEl.textContent = displayName;
+          } else {
+            switcherEl.textContent = displayName;
+          }
+        }
+        updateDocumentTitle(displayName);
+      }
+
+      renderWorkspaceRail(state.surfacesList);
+      updateSwitcherWaitingDot(runningList);
+      updateSwitcherWaitingAlert(runningList);
+      if (commandPaletteOpen && typeof renderCommandPalette === "function") {
+        renderCommandPalette();
+      }
+      if (typeof renderAll === "function") {
+        renderAll(true);
+      }
+      updateSurfaceHash(targetId);
+
+      if (!pollingStopped) {
+        if (typeof loadInitialSession === "function") loadInitialSession();
+        if (typeof pollEvents === "function") pollEvents();
+        if (typeof connectSessionStream === "function") connectSessionStream();
+        if (typeof loadModels === "function") loadModels();
+        if (typeof fetchRuns === "function") fetchRuns();
+        if (typeof fetchRequests === "function") fetchRequests();
+        if (typeof fetchMcpServers === "function") fetchMcpServers();
+        if (typeof checkProviderHealth === "function") checkProviderHealth(false);
+        if ((mapTab === "system" || mapTab === "data") && typeof ensureMapLoaded === "function") {
+          ensureMapLoaded();
+        }
+      }
+      return true;
+    }
+
+    function navigateToSurface(url, surfaceId, options) {
+      closeSurfaceSwitcher();
+      if (typeof dismissAttentionToast === "function") {
+        dismissAttentionToast();
+      }
+      const forceFullNavigation = Boolean(options && options.forceFullNavigation);
+      const targetId = typeof surfaceId === "string" && surfaceId.trim() ? surfaceId.trim() : "";
+      if (!forceFullNavigation && hostSurfaceId && targetId) {
+        const runningList = getRunningSurfacesInRailOrder();
+        const isLiveTarget = targetId === hostSurfaceId
+          || runningList.length === 0
+          || runningList.some(s => isPlainObject(s) && s.id === targetId);
+        if (isLiveTarget) {
+          switchToSurfaceInPlace(targetId);
+          return;
+        }
       }
       if (typeof window === "undefined" || !window.location) return;
       const targetUrl = buildSurfaceNavigationUrl(url);
@@ -2165,20 +2624,33 @@
         }
         return;
       }
-      cachedRunningSurfaces = Array.isArray(data.surfaces) ? data.surfaces.slice() : [];
-      state.surfacesList = cachedRunningSurfaces.slice();
+      const rawSurfaces = Array.isArray(data.surfaces) ? data.surfaces : [];
+      const hostEntry = hostSurfaceId
+        ? rawSurfaces.find(s => isPlainObject(s) && s.id === hostSurfaceId)
+        : rawSurfaces.find(s => isPlainObject(s) && s.current);
+      if (hostEntry) {
+        if (typeof hostEntry.boot_id === "string" && hostEntry.boot_id.trim()) {
+          hostKnownBootId = hostEntry.boot_id.trim();
+        }
+        if (typeof hostEntry.version === "string" && hostEntry.version.trim()) {
+          hostKnownVersion = hostEntry.version.trim();
+        }
+      }
+      const normalizedSurfaces = normalizeSurfacesForActiveView(rawSurfaces);
+      cachedRunningSurfaces = normalizedSurfaces.slice();
+      state.surfacesList = normalizedSurfaces.slice();
       cachedSurfacesUpdatedAt = Date.now();
       renderWorkspaceRail(state.surfacesList);
-      updateTopbarReloadAllUI(data.surfaces);
+      updateTopbarReloadAllUI(normalizedSurfaces);
       if (commandPaletteOpen) {
         renderCommandPalette();
       }
-      updateSwitcherWaitingDot(data.surfaces);
-      updateSwitcherWaitingAlert(data.surfaces);
+      updateSwitcherWaitingDot(normalizedSurfaces);
+      updateSwitcherWaitingAlert(normalizedSurfaces);
       if (typeof processCrossSurfaceAttention === "function") {
-        processCrossSurfaceAttention(data.surfaces);
+        processCrossSurfaceAttention(normalizedSurfaces);
       }
-      const currentSurface = data.surfaces.find(s => s && s.current);
+      const currentSurface = normalizedSurfaces.find(s => isActiveSurfaceEntry(s));
       if (currentSurface && syncSurfaceRuntime(currentSurface)) {
         return;
       }
@@ -2190,7 +2662,7 @@
       ) {
         return;
       }
-      renderSurfaceList(list, data.surfaces, data.stopped, data.folders);
+      renderSurfaceList(list, normalizedSurfaces, data.stopped, data.folders);
       if (focusStartFolder) {
         focusSurfaceStartFolderInput();
       }
@@ -2229,20 +2701,33 @@
       if (validateSurfaces(data)) {
         return;
       }
-      cachedRunningSurfaces = Array.isArray(data.surfaces) ? data.surfaces.slice() : [];
-      state.surfacesList = cachedRunningSurfaces.slice();
+      const rawSurfaces = Array.isArray(data.surfaces) ? data.surfaces : [];
+      const hostEntry = hostSurfaceId
+        ? rawSurfaces.find(s => isPlainObject(s) && s.id === hostSurfaceId)
+        : rawSurfaces.find(s => isPlainObject(s) && s.current);
+      if (hostEntry) {
+        if (typeof hostEntry.boot_id === "string" && hostEntry.boot_id.trim()) {
+          hostKnownBootId = hostEntry.boot_id.trim();
+        }
+        if (typeof hostEntry.version === "string" && hostEntry.version.trim()) {
+          hostKnownVersion = hostEntry.version.trim();
+        }
+      }
+      const normalizedSurfaces = normalizeSurfacesForActiveView(rawSurfaces);
+      cachedRunningSurfaces = normalizedSurfaces.slice();
+      state.surfacesList = normalizedSurfaces.slice();
       cachedSurfacesUpdatedAt = Date.now();
       renderWorkspaceRail(state.surfacesList);
-      updateTopbarReloadAllUI(data.surfaces);
+      updateTopbarReloadAllUI(normalizedSurfaces);
       if (commandPaletteOpen) {
         renderCommandPalette();
       }
-      updateSwitcherWaitingDot(data.surfaces);
-      updateSwitcherWaitingAlert(data.surfaces);
+      updateSwitcherWaitingDot(normalizedSurfaces);
+      updateSwitcherWaitingAlert(normalizedSurfaces);
       if (typeof processCrossSurfaceAttention === "function") {
-        processCrossSurfaceAttention(data.surfaces);
+        processCrossSurfaceAttention(normalizedSurfaces);
       }
-      const currentSurface = data.surfaces.find(s => s && s.current);
+      const currentSurface = normalizedSurfaces.find(s => isActiveSurfaceEntry(s));
       if (currentSurface && syncSurfaceRuntime(currentSurface)) {
         return;
       }
@@ -2253,7 +2738,7 @@
         }
         const list = document.getElementById("surface-switcher-list");
         if (list) {
-          renderSurfaceList(list, data.surfaces, data.stopped, data.folders);
+          renderSurfaceList(list, normalizedSurfaces, data.stopped, data.folders);
         }
       }
       if (providerHealthLastCheckedAt > 0 && Date.now() - providerHealthLastCheckedAt >= PROVIDER_HEALTH_POLL_MS) {
@@ -2367,25 +2852,40 @@
       }
       updateSurfaceRuntimeUI();
       if (changed) {
+        if (isViewingProxiedSurface()) {
+          const targetId = activeSurfaceId;
+          surfaceReloading = false;
+          switchToSurfaceInPlace(targetId, { force: true });
+          return true;
+        }
         triggerPageReload();
         return true;
       }
       return false;
     }
 
-    async function waitForSurfaceBack(previousBootId, previousVersion) {
+    async function waitForSurfaceBack(previousBootId, previousVersion, options) {
+      const forceHost = Boolean(options && options.forceHost);
+      const expectedGen = options && typeof options.generation === "number" ? options.generation : null;
       const startedAt = Date.now();
       while (Date.now() - startedAt < RELOAD_TIMEOUT_MS) {
         await new Promise(resolve => setTimeout(resolve, RELOAD_POLL_MS));
-        const headers = {};
-        if (surfaceToken) {
-          headers[TOKEN_HEADER] = surfaceToken;
+        if (expectedGen !== null && expectedGen !== surfaceSwitchGeneration) {
+          return false;
         }
         let res;
         try {
-          res = await fetch("/api/session", { headers });
+          if (forceHost) {
+            const headers = buildAuthHeaders({}, "/api/session");
+            res = await fetch("/api/session", { headers });
+          } else {
+            res = await authFetch("/api/session");
+          }
         } catch (_) {
           continue;
+        }
+        if (expectedGen !== null && expectedGen !== surfaceSwitchGeneration) {
+          return false;
         }
         if (!res.ok) {
           continue;
@@ -2407,9 +2907,42 @@
       return false;
     }
 
-    async function waitForReloadAndRefresh(previousBootId, previousVersion) {
+    async function waitForReloadAndRefresh(previousBootId, previousVersion, options) {
+      const forceHost = Boolean(options && options.forceHost);
+      if (!forceHost && isViewingProxiedSurface()) {
+        const targetId = activeSurfaceId;
+        const reqGen = surfaceSwitchGeneration;
+        const prevAbortController = activeSurfaceAbortController;
+        activeSurfaceAbortController = typeof AbortController === "function" ? new AbortController() : null;
+        if (prevAbortController) {
+          if (typeof prevAbortController.abort !== "function") {
+            throw new Error("activeSurfaceAbortController is missing abort()");
+          }
+          prevAbortController.abort();
+        }
+        if (typeof disconnectSessionStream === "function") {
+          disconnectSessionStream();
+        }
+        const cameBack = await waitForSurfaceBack(previousBootId, previousVersion, { generation: reqGen });
+        if (reqGen !== surfaceSwitchGeneration || activeSurfaceId !== targetId) {
+          return;
+        }
+        if (cameBack) {
+          surfaceReloading = false;
+          surfaceStale = false;
+          switchToSurfaceInPlace(targetId, { force: true });
+          refreshSurfacesInBackground({ force: true });
+        } else {
+          surfaceReloading = false;
+          updateSurfaceRuntimeUI();
+          setHeaderError("Surface did not come back up after reload.");
+          if (typeof connectSessionStream === "function") connectSessionStream();
+          if (typeof pollEvents === "function") pollEvents();
+        }
+        return;
+      }
       stopAllPolling();
-      const cameBack = await waitForSurfaceBack(previousBootId, previousVersion);
+      const cameBack = await waitForSurfaceBack(previousBootId, previousVersion, { forceHost });
       if (cameBack) {
         triggerPageReload();
       } else {
@@ -2425,25 +2958,28 @@
       if (surfaceReloading || !surfaceToken || typeof fetch !== "function") {
         return;
       }
+      const reqGen = surfaceSwitchGeneration;
       const previousBootId = knownBootId;
       const previousVersion = knownVersion;
       surfaceReloading = true;
       setHeaderError("");
       updateSurfaceRuntimeUI();
 
-      const headers = { "Content-Type": "application/json" };
-      headers[TOKEN_HEADER] = surfaceToken;
       let res;
       try {
-        res = await fetch("/api/reload", {
+        res = await authFetch("/api/reload", {
           method: "POST",
-          headers,
+          headers: { "Content-Type": "application/json" },
           body: "{}",
         });
       } catch (err) {
+        if (reqGen !== surfaceSwitchGeneration) return;
         surfaceReloading = false;
         updateSurfaceRuntimeUI();
         setHeaderError("Failed to reload surface: " + (err && err.message ? err.message : String(err)));
+        return;
+      }
+      if (reqGen !== surfaceSwitchGeneration) {
         return;
       }
       if (res.status === 403) {
@@ -2455,6 +2991,7 @@
       }
       if (!res.ok) {
         const msg = await parseErrorPayload(res, "/api/reload");
+        if (reqGen !== surfaceSwitchGeneration) return;
         surfaceReloading = false;
         updateSurfaceRuntimeUI();
         setHeaderError(msg);
@@ -2566,7 +3103,11 @@
       if (data && data.self_reloading === true) {
         surfaceReloading = true;
         updateSurfaceRuntimeUI();
-        await waitForReloadAndRefresh(previousBootId, previousVersion);
+        await waitForReloadAndRefresh(
+          hostKnownBootId || previousBootId,
+          hostKnownVersion || previousVersion,
+          { forceHost: true }
+        );
         return;
       }
 
@@ -2720,6 +3261,23 @@
       const prevBusy = sessionBusy;
       const wasPendingApproval = hasPendingApproval();
       const isFirstSync = !hasAppliedInitialSession;
+      if (isPlainObject(data) && typeof data.surface_id === "string" && data.surface_id.trim()) {
+        const sid = data.surface_id.trim();
+        if (hostSurfaceId === null) {
+          hostSurfaceId = sid;
+        }
+        if (activeSurfaceId === null) {
+          activeSurfaceId = sid;
+        }
+      }
+      if (!isViewingProxiedSurface() && isPlainObject(data)) {
+        if (typeof data.boot_id === "string" && data.boot_id.trim()) {
+          hostKnownBootId = data.boot_id.trim();
+        }
+        if (typeof data.version === "string" && data.version.trim()) {
+          hostKnownVersion = data.version.trim();
+        }
+      }
       sessionState = data;
       syncTelemetryFromSession(data);
       if (syncBusy) {
@@ -3040,26 +3598,31 @@
     }
 
     async function refreshSessionState() {
+      const reqGen = surfaceSwitchGeneration;
       let res;
       try {
         res = await fetchWithRetry("/api/session");
       } catch (err) {
-        if (pollingStopped) return;
+        if (pollingStopped || reqGen !== surfaceSwitchGeneration) return;
         appendConversationError("Failed to fetch /api/session: " + (err && err.message ? err.message : String(err)));
         return;
       }
-      if (res.status === 403 || pollingStopped) return;
+      if (reqGen !== surfaceSwitchGeneration || res.status === 403 || pollingStopped) return;
       if (!res.ok) {
-        appendConversationError(await parseErrorPayload(res, "/api/session"));
+        const errMsg = await parseErrorPayload(res, "/api/session");
+        if (reqGen !== surfaceSwitchGeneration) return;
+        appendConversationError(errMsg);
         return;
       }
       let data;
       try {
         data = await res.json();
       } catch (err) {
+        if (reqGen !== surfaceSwitchGeneration) return;
         appendConversationError("/api/session returned invalid JSON: " + (err && err.message ? err.message : String(err)));
         return;
       }
+      if (reqGen !== surfaceSwitchGeneration) return;
       const err = validateSession(data, "/api/session");
       if (err) {
         appendConversationError(err);
@@ -3944,7 +4507,7 @@
       if (!Array.isArray(surfaces)) return;
       const activeIds = new Set();
       for (const s of surfaces) {
-        if (!isPlainObject(s) || s.current) continue;
+        if (!isPlainObject(s) || isActiveSurfaceEntry(s)) continue;
         const surfaceId = typeof s.id === "string" && s.id ? s.id : (typeof s.name === "string" ? s.name : "");
         if (!surfaceId) continue;
         activeIds.add(surfaceId);
@@ -3995,7 +4558,7 @@
                 window.focus();
               }
               if (url) {
-                navigateToSurface(url);
+                navigateToSurface(url, surfaceId);
               }
             }
           );
@@ -4106,8 +4669,11 @@
       let html = "";
       for (const s of valid) {
         const name = typeof s.name === "string" && s.name ? s.name : (typeof s.id === "string" ? s.id : "surface");
-        const idAttr = typeof s.id === "string" && s.id ? ' data-surface-id="' + escapeHtml(s.id) + '"' : "";
-        const isCurrent = Boolean(s.current);
+        const idStr = typeof s.id === "string" && s.id ? s.id : "";
+        const idAttr = idStr
+          ? ' data-surface-id="' + escapeHtml(idStr) + '" data-rail-surface-id="' + escapeHtml(idStr) + '"'
+          : "";
+        const isCurrent = isActiveSurfaceEntry(s);
         const url = typeof s.url === "string" && s.url ? s.url : "";
         const meta = workspaceRailStateMeta(typeof s.state === "string" ? s.state : "idle");
         const dotHtml =
@@ -4264,9 +4830,12 @@
             e.stopPropagation();
           }
           const targetUrl = activeAttentionToast && activeAttentionToast.url ? activeAttentionToast.url : null;
+          const targetSurfaceId = activeAttentionToast && activeAttentionToast.surfaceId
+            ? activeAttentionToast.surfaceId
+            : undefined;
           dismissAttentionToast();
           if (targetUrl) {
-            navigateToSurface(targetUrl);
+            navigateToSurface(targetUrl, targetSurfaceId);
           }
         });
       }
