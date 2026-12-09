@@ -96,7 +96,7 @@ Runs a task in an isolated git worktree (`.wt/<id>`, branch `wip/<id>`) and prin
 | `blyte status <ID>` | `--json` | Show current state of a dispatched run |
 | `blyte wait <IDS>...` | `--any`, `--timeout <SECS>` (`280`) | Wait for all runs (or first with `--any`); prints one line per finished run; exits `2` on timeout |
 | `blyte combine <REQUEST>` | — | Combine a request's passed runs onto a work branch and run the repo gate |
-| `blyte plan <PLAN>` | `--json` | List a plan's tasks, statuses, and ready dispatch commands |
+| `blyte plan <PLAN>` | `--json`, `--run`, `--max-parallel <N>` (`4`), `--dry-run` | List a plan's tasks, statuses, and ready dispatch commands; `--run` executes pending tasks wave-by-wave in parallel (`--dry-run` previews waves and `--base` flags; `--json` conflicts with `--run`) |
 | `blyte undo <ID>` | — | Restore a non-git folder to its snapshot before an in-place run |
 | `blyte comments` | `--base <REV>` (req) | *(internal)* Fail if working tree adds non-doc comments since `<REV>` (default first dispatch gate step; controlled by `[dispatch] comments`) |
 

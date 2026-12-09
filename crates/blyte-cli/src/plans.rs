@@ -69,7 +69,11 @@ pub struct PlanTask {
     pub files: Vec<String>,
 }
 
-fn parse_task_deps(lines: &[&str], plan_task_ids: &HashSet<String>) -> Vec<String> {
+fn parse_task_deps(
+    lines: &[&str],
+    plan_task_ids: &HashSet<String>,
+    keep_unknown: bool,
+) -> Vec<String> {
     let dep_line = lines
         .iter()
         .find(|l| {
@@ -143,6 +147,54 @@ fn parse_task_deps(lines: &[&str], plan_task_ids: &HashSet<String>) -> Vec<Strin
         .trim();
     if trimmed == "none" || trimmed.starts_with("none ") || trimmed.starts_with("none,") {
         return Vec::new();
+    }
+
+    if keep_unknown {
+        let raw_tokens: Vec<&str> = clause
+            .split([',', ' ', '\t', '\r', '\n'])
+            .map(|token| {
+                token
+                    .trim()
+                    .trim_matches(['`', '*', '_', '.', ':', '[', ']'])
+                    .trim()
+            })
+            .filter(|t| !t.is_empty())
+            .collect();
+        let mut result = Vec::new();
+        let mut idx = 0;
+        while idx < raw_tokens.len() {
+            let t = raw_tokens[idx];
+            if t.eq_ignore_ascii_case("and") || t.eq_ignore_ascii_case("tasks") {
+                idx += 1;
+                continue;
+            }
+            if t.eq_ignore_ascii_case("task") {
+                if let Some(&next) = raw_tokens.get(idx + 1) {
+                    let id = if next.chars().all(|c| c.is_ascii_digit()) {
+                        format!("T{next}")
+                    } else {
+                        next.to_string()
+                    };
+                    if !result.contains(&id) {
+                        result.push(id);
+                    }
+                    idx += 2;
+                    continue;
+                }
+                idx += 1;
+                continue;
+            }
+            let id = if t.chars().all(|c| c.is_ascii_digit()) {
+                format!("T{t}")
+            } else {
+                t.to_string()
+            };
+            if !result.contains(&id) {
+                result.push(id);
+            }
+            idx += 1;
+        }
+        return result;
     }
 
     let mut result = extract_task_ids_from_line(clause);
@@ -312,6 +364,15 @@ fn parse_task_heading_id_title(h_text: &str) -> Option<(String, String)> {
 }
 
 pub fn parse_plan(text: &str) -> PlanDoc {
+    parse_plan_inner(text, false)
+}
+
+/// Parse a plan file while retaining unknown dependency tokens for strict DAG validation.
+pub fn parse_plan_strict(text: &str) -> PlanDoc {
+    parse_plan_inner(text, true)
+}
+
+fn parse_plan_inner(text: &str, keep_unknown_deps: bool) -> PlanDoc {
     let mut lines = Vec::new();
     let mut in_fence = false;
     for line in text.lines() {
@@ -388,7 +449,7 @@ pub fn parse_plan(text: &str) -> PlanDoc {
         if (2..=4).contains(&h.level) {
             if let Some((id, task_title)) = parse_task_heading_id_title(&h.text) {
                 let heading = h.text.clone();
-                let deps = parse_task_deps(section_lines, &plan_task_ids);
+                let deps = parse_task_deps(section_lines, &plan_task_ids, keep_unknown_deps);
                 let files = parse_task_files(section_lines);
                 let lane = parse_task_lane(section_lines, &files);
 
