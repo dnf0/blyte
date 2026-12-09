@@ -512,7 +512,9 @@ fn start_surface_validation_errors_and_early_child_exit() {
         Some(&first.token),
         &serde_json::json!({ "folder": missing_path.to_string_lossy() }).to_string(),
     );
-    assert_eq!(status_missing, 400, "body={body_missing}");
+    assert_eq!(status_missing, 404, "body={body_missing}");
+    assert_eq!(body_missing["code"], "folder_not_found");
+    assert_eq!(body_missing["path"], missing_path.display().to_string());
     let msg_missing = body_missing["error"].as_str().unwrap();
     assert!(
         msg_missing.contains(&missing_path.display().to_string()),

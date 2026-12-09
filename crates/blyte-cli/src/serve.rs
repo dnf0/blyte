@@ -1217,11 +1217,19 @@ fn handle_post_start_surface(req: &Request) -> Response {
     let Some(folder) = obj.get("folder").and_then(|v| v.as_str()) else {
         return json_error(400, "missing or invalid field folder");
     };
+    let create_if_missing = match obj.get("create_if_missing") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(v) => match v.as_bool() {
+            Some(b) => b,
+            None => return json_error(400, "invalid field create_if_missing"),
+        },
+    };
     let state_dir = match crate::surface_registry::state_dir() {
         Ok(dir) => dir,
         Err(e) => return json_error(500, e),
     };
-    match crate::surface_start::start_surface_in(folder, &state_dir) {
+    match crate::surface_start::start_surface_in_with_options(folder, &state_dir, create_if_missing)
+    {
         Ok(started) => Response::json(
             200,
             &serde_json::json!({
@@ -1230,6 +1238,17 @@ fn handle_post_start_surface(req: &Request) -> Response {
             }),
         ),
         Err(crate::surface_start::StartError::BadRequest(msg)) => json_error(400, msg),
+        Err(crate::surface_start::StartError::FolderNotFound(path)) => {
+            let expanded = path.display().to_string();
+            Response::json(
+                404,
+                &serde_json::json!({
+                    "error": format!("folder does not exist: {expanded}"),
+                    "code": "folder_not_found",
+                    "path": expanded,
+                }),
+            )
+        }
         Err(crate::surface_start::StartError::Internal(msg)) => json_error(500, msg),
     }
 }

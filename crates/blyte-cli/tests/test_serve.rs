@@ -9970,3 +9970,285 @@ fn surface_proxy_forwards_target_headers_strips_host_token_and_returns_502_when_
 
     let _ = std::fs::remove_file(&target_token_path);
 }
+
+#[test]
+fn post_surfaces_start_returns_404_for_missing_folder_and_400_for_files_and_bad_flag() {
+    ensure_isolated_state_home();
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("start-check-repo");
+    init_git_repo(&repo);
+    let (surface, _) = make_surface(repo, Vec::new());
+
+    let missing = d.path().join("brand-new-missing");
+    let resp_default = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/surfaces/start",
+            &serde_json::json!({ "folder": missing.to_string_lossy() }),
+        ),
+        1_700_000_800,
+    );
+    assert_eq!(resp_default.status, 404);
+    let body_default = parse_json(&resp_default);
+    assert_eq!(body_default["code"], "folder_not_found");
+    assert_eq!(body_default["path"], missing.display().to_string());
+    assert_eq!(
+        body_default["error"],
+        format!("folder does not exist: {}", missing.display())
+    );
+    assert!(!missing.exists());
+
+    let resp_false = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/surfaces/start",
+            &serde_json::json!({
+                "folder": missing.to_string_lossy(),
+                "create_if_missing": false
+            }),
+        ),
+        1_700_000_801,
+    );
+    assert_eq!(resp_false.status, 404);
+    let body_false = parse_json(&resp_false);
+    assert_eq!(body_false["code"], "folder_not_found");
+    assert_eq!(body_false["path"], missing.display().to_string());
+    assert!(!missing.exists());
+
+    let bad_flag = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/surfaces/start",
+            &serde_json::json!({
+                "folder": missing.to_string_lossy(),
+                "create_if_missing": "yes"
+            }),
+        ),
+        1_700_000_802,
+    );
+    assert_eq!(bad_flag.status, 400);
+    assert!(parse_json(&bad_flag)["error"]
+        .as_str()
+        .unwrap()
+        .contains("create_if_missing"));
+
+    let existing_file = d.path().join("not-a-folder.txt");
+    std::fs::write(&existing_file, "hello\n").unwrap();
+    for create_flag in [false, true] {
+        let resp_file = route(
+            &surface,
+            &post_json(
+                &surface,
+                "/api/surfaces/start",
+                &serde_json::json!({
+                    "folder": existing_file.to_string_lossy(),
+                    "create_if_missing": create_flag
+                }),
+            ),
+            1_700_000_803,
+        );
+        assert_eq!(resp_file.status, 400);
+        let err_msg = parse_json(&resp_file)["error"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            err_msg.contains("path is not a directory"),
+            "create_if_missing={create_flag}, got: {err_msg}"
+        );
+
+        let nested_under_file = existing_file.join("child");
+        let resp_parent_file = route(
+            &surface,
+            &post_json(
+                &surface,
+                "/api/surfaces/start",
+                &serde_json::json!({
+                    "folder": nested_under_file.to_string_lossy(),
+                    "create_if_missing": create_flag
+                }),
+            ),
+            1_700_000_804,
+        );
+        assert_eq!(resp_parent_file.status, 400);
+        let parent_err = parse_json(&resp_parent_file)["error"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            parent_err.contains("path is not a directory"),
+            "create_if_missing={create_flag}, got: {parent_err}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn post_surfaces_start_creates_missing_folder_and_refuses_protected_dirs() {
+    use std::sync::mpsc;
+
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state_dir = tmp.path().join("state");
+    let repo = tmp.path().join("host-repo");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    init_repo_with_commit(&repo);
+
+    let mut child = blyte_command()
+        .args(["--foreground", "--no-open", "--port", "0"])
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("BLYTE_STATE_DIR", &state_dir)
+        .env_remove("XDG_STATE_HOME")
+        .env("BLYTE_ENV_FILE", "")
+        .env("BLYTE_NO_UPDATE_CHECK", "1")
+        .env("BLYTE_USAGE_LOG", "off")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let mut guard = ChildGuard(Some(child));
+
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = stderr.read_to_string(&mut buf);
+        buf
+    });
+    let (tx, rx) = mpsc::channel::<String>();
+    let stdout_handle = std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + WAIT;
+    let mut ready = None;
+    while Instant::now() < deadline {
+        if let Ok(line) = rx.recv_timeout(Duration::from_millis(100)) {
+            if let Some(parsed) = parse_surface_ready_line(&line) {
+                ready = Some(parsed);
+                break;
+            }
+        }
+    }
+    let Some((_, host_port, host_token)) = ready else {
+        drop(guard);
+        let stderr_text = stderr_handle.join().unwrap_or_default();
+        panic!("host surface did not become ready; stderr={stderr_text}");
+    };
+
+    let post_start = |payload: &serde_json::Value| -> (u16, serde_json::Value) {
+        let body = serde_json::to_string(payload).unwrap();
+        let raw = send_http(
+            host_port,
+            &format!(
+                "POST /api/surfaces/start HTTP/1.1\r\nHost: 127.0.0.1:{host_port}\r\nOrigin: http://127.0.0.1:{host_port}\r\n{TOKEN_HEADER}: {host_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        let (status, resp_body) = parse_http_status_and_body(&raw);
+        let json = serde_json::from_str(&resp_body).unwrap_or_else(|e| {
+            panic!("expected JSON (status {status}): {resp_body:?}: {e}");
+        });
+        (status, json)
+    };
+
+    let (prot_status, prot_body) = post_start(&serde_json::json!({
+        "folder": "~/.ssh",
+        "create_if_missing": true
+    }));
+    assert_eq!(prot_status, 400, "body={prot_body}");
+    assert!(!home.join(".ssh").exists());
+
+    let target_dir = tmp.path().join("new-projects/alpha-app");
+    assert!(!target_dir.exists());
+
+    let (first_status, first_body) = post_start(&serde_json::json!({
+        "folder": target_dir.to_string_lossy()
+    }));
+    assert_eq!(first_status, 404, "body={first_body}");
+    assert_eq!(first_body["code"], "folder_not_found");
+    assert_eq!(first_body["path"], target_dir.display().to_string());
+    assert!(!target_dir.exists());
+
+    let (create_status, create_body) = post_start(&serde_json::json!({
+        "folder": target_dir.to_string_lossy(),
+        "create_if_missing": true
+    }));
+    assert_eq!(create_status, 200, "body={create_body}");
+    assert!(
+        target_dir.is_dir(),
+        "expected created dir at {}",
+        target_dir.display()
+    );
+    let new_url = create_body["url"].as_str().unwrap();
+    let after_host = new_url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (new_port_str, open_code) = after_host.split_once("/#open=").unwrap();
+    let new_port: u16 = new_port_str.parse().unwrap();
+
+    let open_payload = serde_json::json!({ "code": open_code }).to_string();
+    let open_raw = send_http(
+        new_port,
+        &format!(
+            "POST /api/open HTTP/1.1\r\nHost: 127.0.0.1:{new_port}\r\nOrigin: http://127.0.0.1:{new_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{open_payload}",
+            open_payload.len()
+        ),
+    );
+    let (open_status, open_body_str) = parse_http_status_and_body(&open_raw);
+    assert_eq!(open_status, 200, "open failed: {open_raw}");
+    let open_json: serde_json::Value = serde_json::from_str(&open_body_str).unwrap();
+    let new_token = open_json["token"].as_str().unwrap();
+
+    let stop_new_raw = send_http(
+        new_port,
+        &format!(
+            "POST /api/session/stop HTTP/1.1\r\nHost: 127.0.0.1:{new_port}\r\nOrigin: http://127.0.0.1:{new_port}\r\n{TOKEN_HEADER}: {new_token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        ),
+    );
+    let (stop_new_status, _) = parse_http_status_and_body(&stop_new_raw);
+    assert_eq!(
+        stop_new_status, 202,
+        "stop new surface failed: {stop_new_raw}"
+    );
+
+    let stop_host_raw = send_http(
+        host_port,
+        &format!(
+            "POST /api/session/stop HTTP/1.1\r\nHost: 127.0.0.1:{host_port}\r\nOrigin: http://127.0.0.1:{host_port}\r\n{TOKEN_HEADER}: {host_token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        ),
+    );
+    let (stop_host_status, _) = parse_http_status_and_body(&stop_host_raw);
+    assert_eq!(
+        stop_host_status, 202,
+        "stop host surface failed: {stop_host_raw}"
+    );
+
+    let mut host_child = guard.0.take().unwrap();
+    let host_exit = host_child.wait().unwrap();
+    assert!(host_exit.success(), "host exited with {host_exit}");
+    drop(rx);
+    let _ = stdout_handle.join();
+    let _ = stderr_handle.join();
+}
