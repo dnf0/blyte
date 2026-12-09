@@ -5431,9 +5431,12 @@
       const objectUrl = URL.createObjectURL(blob);
       const prev = activeToolObjectUrls.get(attId);
       if (prev && prev !== objectUrl) {
-        try {
-          URL.revokeObjectURL(prev);
-        } catch (_) {}
+        if (typeof URL.revokeObjectURL !== "function") {
+          throw new Error(
+            "URL is missing revokeObjectURL() while replacing screenshot preview " + attId
+          );
+        }
+        URL.revokeObjectURL(prev);
       }
       activeToolObjectUrls.set(attId, objectUrl);
       linkEl.href = objectUrl;

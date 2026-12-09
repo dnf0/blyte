@@ -25675,6 +25675,54 @@ global.fetch = async (url, opts) => {
 
   revokeAllMessageObjectUrls();
   assert.deepStrictEqual(revoked, ["blob:screenshot-1:png"]);
+
+  const linkForRevokeThrow = {
+    href: "/api/session/attachments/a8",
+    imgEl: { src: "" },
+    querySelector(sel) { return sel === ".tool-screenshot-thumb" ? this.imgEl : null; },
+  };
+  global.fetch = async () => ({
+    ok: true,
+    status: 200,
+    async blob() {
+      activeToolObjectUrls.set("a8", "blob:stale-a8");
+      return { kind: "png" };
+    },
+  });
+  global.URL = {
+    createObjectURL() {
+      return "blob:fresh-a8";
+    },
+    revokeObjectURL() {
+      throw new Error("revokeObjectURL boom");
+    },
+  };
+  await assert.rejects(
+    () => loadToolScreenshotPreview(linkForRevokeThrow, "a8", surfaceSwitchGeneration),
+    /revokeObjectURL boom/,
+    "loadToolScreenshotPreview must propagate URL.revokeObjectURL errors"
+  );
+  activeToolObjectUrls.delete("a8");
+
+  global.fetch = async () => ({
+    ok: true,
+    status: 200,
+    async blob() {
+      activeToolObjectUrls.set("a9", "blob:stale-a9");
+      return { kind: "png" };
+    },
+  });
+  global.URL = {
+    createObjectURL() {
+      return "blob:fresh-a9";
+    },
+  };
+  await assert.rejects(
+    () => loadToolScreenshotPreview(linkForRevokeThrow, "a9", surfaceSwitchGeneration),
+    /URL is missing revokeObjectURL\(\).*a9/,
+    "loadToolScreenshotPreview must fail loudly when URL.revokeObjectURL is missing"
+  );
+  activeToolObjectUrls.delete("a9");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

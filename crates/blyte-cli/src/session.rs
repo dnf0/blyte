@@ -1548,10 +1548,10 @@ impl PromptRunner for AgentRunner {
                 ..
             } => {
                 let attachments = if *name == "browser" {
-                    pending_for_events
-                        .lock()
-                        .map(|mut guard| std::mem::take(&mut *guard))
-                        .unwrap_or_default()
+                    match take_pending_browser_attachments(&pending_for_events) {
+                        Ok(attachments) => attachments,
+                        Err(err) => panic!("{err}"),
+                    }
                 } else {
                     Vec::new()
                 };
@@ -3158,6 +3158,15 @@ fn lock_turn_totals(
     totals
         .lock()
         .map_err(|_| "turn totals mutex is poisoned".to_string())
+}
+
+fn take_pending_browser_attachments(
+    pending: &Mutex<Vec<crate::attachments::Meta>>,
+) -> Result<Vec<crate::attachments::Meta>, String> {
+    pending
+        .lock()
+        .map(|mut guard| std::mem::take(&mut *guard))
+        .map_err(|_| "pending browser attachments mutex is poisoned".to_string())
 }
 
 fn lock_stream_redactor<'m, 'r>(
@@ -6534,5 +6543,35 @@ mod tests {
                 "expected non-UTF-8 file name error, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn take_pending_browser_attachments_drains_and_fails_when_mutex_is_poisoned() {
+        let pending = Arc::new(Mutex::new(vec![crate::attachments::Meta {
+            id: "a1".to_string(),
+            name: "browser-screenshot.png".to_string(),
+            mime_type: "image/png".to_string(),
+            size: 128,
+            image: true,
+        }]));
+        let drained = take_pending_browser_attachments(&pending).unwrap();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].id, "a1");
+        assert!(take_pending_browser_attachments(&pending)
+            .unwrap()
+            .is_empty());
+
+        let poisoned = Arc::clone(&pending);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("intentional pending browser attachments poison");
+        })
+        .join();
+
+        let err = take_pending_browser_attachments(&pending).unwrap_err();
+        assert!(
+            err.contains("pending browser attachments") && err.contains("poisoned"),
+            "unexpected error: {err}"
+        );
     }
 }
