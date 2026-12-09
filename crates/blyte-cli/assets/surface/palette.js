@@ -31,6 +31,287 @@
       return false;
     }
 
+    const WAITING_JUMP_STATES = new Set([
+      "approval",
+      "approval_waiting",
+      "replied",
+      "unread_reply",
+      "needs_attention",
+      "waiting",
+      "waiting_review",
+      "review_waiting"
+    ]);
+
+    function isSurfaceWaitingForJump(s) {
+      if (!isPlainObject(s)) return false;
+      if (typeof isSurfaceNeedingAttention === "function" && isSurfaceNeedingAttention(s)) {
+        return true;
+      }
+      if (typeof isSurfaceWaiting === "function" && isSurfaceWaiting(s)) {
+        return true;
+      }
+      if (typeof s.state === "string" && WAITING_JUMP_STATES.has(s.state)) {
+        return true;
+      }
+      if (
+        s.approval_waiting === true ||
+        s.needs_attention === true ||
+        s.unread_reply === true ||
+        s.waiting === true
+      ) {
+        return true;
+      }
+      return false;
+    }
+
+    function hasOtherModalOpen() {
+      return Boolean(
+        commandPaletteOpen ||
+        welcomeTourOpen ||
+        mcpPanelOpen ||
+        surfaceSwitcherOpen ||
+        chatSearchOpen ||
+        contextPopoverOpen ||
+        moreMenuOpen
+      );
+    }
+
+    function cycleRunningSurface(delta) {
+      const list = typeof getRunningSurfacesInRailOrder === "function"
+        ? getRunningSurfacesInRailOrder()
+        : [];
+      const entries = list.filter(s => typeof s.url === "string" && s.url.trim().length > 0);
+      if (entries.length < 2) {
+        return false;
+      }
+      const currentIdx = entries.findIndex(s => s.current);
+      let nextIdx;
+      if (currentIdx === -1) {
+        nextIdx = delta < 0 ? entries.length - 1 : 0;
+      } else {
+        nextIdx = ((currentIdx + delta) % entries.length + entries.length) % entries.length;
+      }
+      const target = entries[nextIdx];
+      if (!target || target.current || typeof target.url !== "string" || !target.url.trim()) {
+        return false;
+      }
+      navigateToSurface(target.url);
+      return true;
+    }
+
+    function jumpToNextWaitingSurface() {
+      const list = typeof getRunningSurfacesInRailOrder === "function"
+        ? getRunningSurfacesInRailOrder()
+        : [];
+      if (list.length > 0) {
+        const currentIdx = list.findIndex(s => s.current);
+        const start = currentIdx >= 0 ? currentIdx + 1 : 0;
+        for (let offset = 0; offset < list.length; offset++) {
+          const candidate = list[(start + offset) % list.length];
+          if (!candidate || candidate.current) continue;
+          if (typeof candidate.url !== "string" || !candidate.url.trim()) continue;
+          if (!isSurfaceWaitingForJump(candidate)) continue;
+          if (commandPaletteOpen) {
+            closeCommandPalette(false);
+          }
+          if (shortcutsModalOpen) {
+            closeShortcutsModal(false);
+          }
+          navigateToSurface(candidate.url);
+          return true;
+        }
+      }
+      showStatusToast("No other surface is waiting on you");
+      return false;
+    }
+
+    function openNewSurfaceFlow() {
+      if (commandPaletteOpen) {
+        closeCommandPalette(false);
+      }
+      if (shortcutsModalOpen) {
+        closeShortcutsModal(false);
+      }
+      if (moreMenuOpen && typeof closeMoreMenu === "function") {
+        closeMoreMenu();
+      }
+      if (
+        surfaceSwitcherOpen &&
+        typeof focusSurfaceStartFolderInput === "function" &&
+        focusSurfaceStartFolderInput()
+      ) {
+        return;
+      }
+      if (typeof openSurfaceSwitcher === "function") {
+        openSurfaceSwitcher({ focusStartFolder: true });
+      }
+    }
+
+    function focusComposerInput() {
+      if (typeof document === "undefined") return false;
+      if (mode !== "design" && typeof switchMode === "function") {
+        switchMode("design", null);
+      }
+      if (typeof setNarrowPane === "function") {
+        setNarrowPane("chat");
+      }
+      const input = document.getElementById("conversation-input") || document.getElementById("composer");
+      if (input && typeof input.focus === "function" && !input.disabled) {
+        input.focus();
+        return true;
+      }
+      return false;
+    }
+
+    function buildShortcutsSections() {
+      const mod = isMacPlatform() ? "Cmd" : "Ctrl";
+      return [
+        {
+          title: "Surfaces",
+          items: [
+            { keys: ["Alt+\u2191", "\u2193"], joiner: "/", description: "Previous / next surface" },
+            { keys: [mod + "+J"], description: "Jump to waiting surface" },
+            { keys: [mod + "+Shift+O"], description: "Open / start new surface" },
+            { keys: [mod + "+\\"], description: "Toggle workspace rail" }
+          ]
+        },
+        {
+          title: "Navigation & Layout",
+          items: [
+            { keys: [mod + "+K"], description: "Command palette" },
+            { keys: [mod + "+."], description: "Toggle inspector pane" },
+            { keys: [mod + "+Shift+F"], description: "Search chat" },
+            { keys: ["Alt+1..4"], description: "Inspector tabs" },
+            { keys: ["Alt+I"], description: "Integrations" }
+          ]
+        },
+        {
+          title: "Chat & Actions",
+          items: [
+            { keys: ["/"], description: "Focus composer" },
+            { keys: ["Ctrl+Enter"], description: "Interrupt & send" },
+            { keys: ["Escape"], description: "Close modal or stop active turn / ! command" },
+            { keys: ["?", mod + "+/"], joiner: "or", description: "Keyboard shortcuts" }
+          ]
+        }
+      ];
+    }
+
+    function renderShortcutsModal() {
+      if (typeof document === "undefined") return;
+      const body = document.getElementById("shortcuts-modal-body");
+      if (!body) return;
+      const sections = buildShortcutsSections();
+      let html = "";
+      for (const sec of sections) {
+        html += '<section class="shortcuts-section" aria-label="' + escapeHtml(sec.title) + '">';
+        html += '<h3 class="shortcuts-section-title">' + escapeHtml(sec.title) + "</h3>";
+        html += '<div class="shortcuts-list" role="list">';
+        for (const item of sec.items) {
+          const sep = item.joiner
+            ? '<span class="shortcut-sep">' + escapeHtml(item.joiner) + "</span>"
+            : "";
+          const keysHtml = item.keys
+            .map(k => '<kbd class="shortcut-kbd">' + escapeHtml(k) + "</kbd>")
+            .join(sep);
+          html +=
+            '<div class="shortcuts-row" role="listitem">' +
+              '<span class="shortcuts-desc">' + escapeHtml(item.description) + "</span>" +
+              '<span class="shortcuts-keys">' + keysHtml + "</span>" +
+            "</div>";
+        }
+        html += "</div>";
+        html += "</section>";
+      }
+      body.innerHTML = html;
+    }
+
+    function openShortcutsModal() {
+      if (commandPaletteOpen) {
+        closeCommandPalette(false);
+      }
+      if (moreMenuOpen && typeof closeMoreMenu === "function") {
+        closeMoreMenu();
+      }
+      if (typeof document !== "undefined" && document.activeElement) {
+        shortcutsModalReturnFocus = document.activeElement;
+      } else {
+        shortcutsModalReturnFocus = null;
+      }
+      shortcutsModalOpen = true;
+      renderShortcutsModal();
+      if (typeof document !== "undefined") {
+        const backdrop = document.getElementById("shortcuts-backdrop");
+        const modal = document.getElementById("shortcuts-modal");
+        const btn = document.getElementById("shortcuts-btn");
+        const closeBtn = document.getElementById("shortcuts-close");
+        if (backdrop) backdrop.hidden = false;
+        if (modal) modal.hidden = false;
+        if (btn && typeof btn.setAttribute === "function") {
+          btn.setAttribute("aria-expanded", "true");
+        }
+        if (closeBtn && typeof closeBtn.focus === "function") {
+          closeBtn.focus();
+        }
+      }
+    }
+
+    function closeShortcutsModal(restoreFocus) {
+      if (!shortcutsModalOpen) return;
+      shortcutsModalOpen = false;
+      if (typeof document !== "undefined") {
+        const backdrop = document.getElementById("shortcuts-backdrop");
+        const modal = document.getElementById("shortcuts-modal");
+        const btn = document.getElementById("shortcuts-btn");
+        if (backdrop) backdrop.hidden = true;
+        if (modal) modal.hidden = true;
+        if (btn && typeof btn.setAttribute === "function") {
+          btn.setAttribute("aria-expanded", "false");
+        }
+      }
+      const prevFocus = shortcutsModalReturnFocus;
+      shortcutsModalReturnFocus = null;
+      if (restoreFocus && prevFocus && typeof prevFocus.focus === "function") {
+        prevFocus.focus();
+      }
+    }
+
+    function toggleShortcutsModal() {
+      if (shortcutsModalOpen) {
+        closeShortcutsModal(true);
+      } else {
+        openShortcutsModal();
+      }
+    }
+
+    function bindShortcutsModalEvents() {
+      if (typeof document === "undefined") return;
+      const shortcutsBtn = document.getElementById("shortcuts-btn");
+      if (shortcutsBtn && typeof shortcutsBtn.addEventListener === "function") {
+        shortcutsBtn.addEventListener("click", () => {
+          if (typeof closeMoreMenu === "function") {
+            closeMoreMenu();
+          }
+          toggleShortcutsModal();
+        });
+      }
+      const backdrop = document.getElementById("shortcuts-backdrop");
+      if (backdrop && typeof backdrop.addEventListener === "function") {
+        backdrop.addEventListener("click", (e) => {
+          if (e.target === backdrop) {
+            closeShortcutsModal(true);
+          }
+        });
+      }
+      const closeBtn = document.getElementById("shortcuts-close");
+      if (closeBtn && typeof closeBtn.addEventListener === "function") {
+        closeBtn.addEventListener("click", () => {
+          closeShortcutsModal(true);
+        });
+      }
+      renderShortcutsModal();
+    }
+
     function navigateToRunsPane() {
       if (openRunLogId !== null) {
         closeRunLog(false);
@@ -158,6 +439,26 @@
           disabled: false,
           hint: inspectorCollapsed ? "Hidden" : "Open",
           run: () => toggleInspectorPane()
+        },
+        {
+          id: "action-jump-waiting-surface",
+          group: "Panes / Navigation",
+          title: "Jump to waiting surface",
+          shortcut: isMacPlatform() ? "Cmd+J" : "Ctrl+J",
+          keywords: "jump waiting approval replied attention surface next",
+          disabled: false,
+          hint: "",
+          run: () => jumpToNextWaitingSurface()
+        },
+        {
+          id: "action-open-new-surface",
+          group: "Panes / Navigation",
+          title: "Open / start new surface",
+          shortcut: isMacPlatform() ? "Cmd+Shift+O" : "Ctrl+Shift+O",
+          keywords: "open start new surface folder switcher repo",
+          disabled: false,
+          hint: "",
+          run: () => openNewSurfaceFlow()
         }
       ];
 
@@ -294,6 +595,16 @@
             toggleDesktopNotifications();
           }
         }
+      });
+      items.push({
+        id: "action-keyboard-shortcuts",
+        group: "Session Actions",
+        title: "Keyboard shortcuts",
+        shortcut: isMacPlatform() ? "Cmd+/" : "Ctrl+/",
+        keywords: "keyboard shortcuts hotkeys keybindings cheat sheet help ?",
+        disabled: false,
+        hint: "",
+        run: () => openShortcutsModal()
       });
       items.push({
         id: "action-welcome-tour",
@@ -477,6 +788,9 @@
     }
 
     function openCommandPalette() {
+      if (shortcutsModalOpen) {
+        closeShortcutsModal(false);
+      }
       if (typeof document !== "undefined" && document.activeElement) {
         commandPaletteReturnFocus = document.activeElement;
       } else {
@@ -561,6 +875,11 @@
     }
 
     function handleGlobalEscape(e) {
+      if (shortcutsModalOpen) {
+        preventEventDefault(e);
+        closeShortcutsModal(true);
+        return true;
+      }
       if (commandPaletteOpen) {
         preventEventDefault(e);
         closeCommandPalette(true);
@@ -650,6 +969,36 @@
         return;
       }
 
+      if ((key === "/" || code === "Slash") && !e.altKey && !e.shiftKey) {
+        const isCmdSlash = Boolean(e.metaKey && !e.ctrlKey && isMacPlatform());
+        const isCtrlSlash = Boolean(e.ctrlKey && !e.metaKey && !isMacPlatform());
+        if (isCmdSlash || isCtrlSlash) {
+          preventEventDefault(e);
+          toggleShortcutsModal();
+          return;
+        }
+      }
+
+      if ((keyLower === "j" || code === "KeyJ") && !e.altKey && !e.shiftKey) {
+        const isCmdJ = Boolean(e.metaKey && !e.ctrlKey && isMacPlatform());
+        const isCtrlJ = Boolean(e.ctrlKey && !e.metaKey && !isMacPlatform());
+        if (isCmdJ || isCtrlJ) {
+          preventEventDefault(e);
+          jumpToNextWaitingSurface();
+          return;
+        }
+      }
+
+      if ((keyLower === "o" || code === "KeyO") && e.shiftKey && !e.altKey) {
+        const isCmdShiftO = Boolean(e.metaKey && !e.ctrlKey && isMacPlatform());
+        const isCtrlShiftO = Boolean(e.ctrlKey && !e.metaKey && !isMacPlatform());
+        if (isCmdShiftO || isCtrlShiftO) {
+          preventEventDefault(e);
+          openNewSurfaceFlow();
+          return;
+        }
+      }
+
       if ((key === "." || code === "Period") && !e.altKey && !e.shiftKey) {
         const isCmdPeriod = Boolean(e.metaKey && !e.ctrlKey && isMacPlatform());
         const isCtrlPeriod = Boolean(e.ctrlKey && !e.metaKey && !isMacPlatform());
@@ -721,6 +1070,37 @@
           return;
         }
         return;
+      }
+
+      if (key === "?" && !e.ctrlKey && !e.metaKey && !e.altKey && !isTextInputTarget(e.target) && !hasOtherModalOpen()) {
+        preventEventDefault(e);
+        toggleShortcutsModal();
+        return;
+      }
+
+      if (shortcutsModalOpen) {
+        return;
+      }
+
+      if (key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && !isTextInputTarget(e.target) && !hasOtherModalOpen()) {
+        preventEventDefault(e);
+        focusComposerInput();
+        return;
+      }
+
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !hasOtherModalOpen()) {
+        if (key === "ArrowUp" || code === "ArrowUp") {
+          if (cycleRunningSurface(-1)) {
+            preventEventDefault(e);
+          }
+          return;
+        }
+        if (key === "ArrowDown" || code === "ArrowDown") {
+          if (cycleRunningSurface(1)) {
+            preventEventDefault(e);
+          }
+          return;
+        }
       }
 
       if (welcomeTourOpen && !e.altKey && !e.ctrlKey && !e.metaKey) {
