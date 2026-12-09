@@ -24257,30 +24257,29 @@ global.fetch = async (url, opts) => {
   assert.strictEqual(shortcutsModalOpen, true, "Command Palette 'Keyboard shortcuts' item must open #shortcuts-modal");
 
   const restartMsg = "blyte restarted: the model remembers the conversation above";
-  const fakeThread = {
-    children: [],
-    get lastElementChild() { return this.children.length ? this.children[this.children.length - 1] : null; },
-    insertAdjacentHTML(_pos, html) {
-      const m = html.match(/data-restart-notice="1" data-restart-count="(\d+)" data-restart-message="([^"]*)"/);
-      const el = {
-        id: "",
-        dataset: m ? { restartNotice: "1", restartCount: m[1], restartMessage: m[2] } : {},
-        innerHTML: html,
-      };
-      this.children.push(el);
-    },
-    querySelectorAll() { return []; },
-    querySelector() { return null; },
+  const fakeThread = getEl("conversation-thread");
+  const restartChildren = [];
+  Object.defineProperty(fakeThread, "lastElementChild", {
+    configurable: true,
+    get() { return restartChildren.length ? restartChildren[restartChildren.length - 1] : null; },
+  });
+  fakeThread.insertAdjacentHTML = function (_pos, html) {
+    const m = html.match(/data-restart-notice="1" data-restart-count="(\d+)" data-restart-message="([^"]*)"/);
+    const el = {
+      id: "",
+      dataset: m ? { restartNotice: "1", restartCount: m[1], restartMessage: m[2] } : {},
+      innerHTML: html,
+    };
+    restartChildren.push(el);
   };
-  elements["conversation-thread"] = fakeThread;
   applyLogEntries([
     { seq: 101, kind: "error", ts: "2026-12-09T10:00:00Z", message: restartMsg },
     { seq: 102, kind: "error", ts: "2026-12-09T10:00:01Z", message: restartMsg },
     { seq: 103, kind: "error", ts: "2026-12-09T10:00:02Z", message: restartMsg },
   ]);
-  assert.strictEqual(fakeThread.children.length, 1, "3 consecutive restart notices must collapse into 1 pill");
-  assert.strictEqual(fakeThread.children[0].dataset.restartCount, "3");
-  assert.ok(fakeThread.children[0].innerHTML.includes("(\u00d73)"), "collapsed restart pill must show (×3)");
+  assert.strictEqual(restartChildren.length, 1, "3 consecutive restart notices must collapse into 1 pill");
+  assert.strictEqual(restartChildren[0].dataset.restartCount, "3");
+  assert.ok(restartChildren[0].innerHTML.includes("(\u00d73)"), "collapsed restart pill must show (×3)");
 
   stopAllPolling();
 })().catch(err => {
