@@ -1,3 +1,9 @@
+## v0.144.0 (2026-12-09)
+
+### Feat
+
+- **surface**: add composer / slash commands, Inspector Changes diff tab, and inline rail new-surface form (#720)
+
 ## v0.143.0 (2026-12-09)
 
 ### Feat
