@@ -17,10 +17,13 @@ blyte [--terminal] [--port N] [--no-open] [--open-in app|browser] [--days N] \
 |---|---|
 | `blyte surfaces [--json] [--stopped]` | List running surfaces (or stopped ones for current folder) |
 | `blyte open <name> [--open-in app\|browser]` | Open a running surface's UI |
-| `blyte tell <name> <msg> [--from LABEL]` | Send a peer message (default `--from terminal`) |
+| `blyte tell [--folder PATH] [NAME] <msg> [--from LABEL]` | Send a peer message by surface name or folder (auto-starts a detached `--no-open` surface if none runs in `PATH`; in chat: `tell(folder=...)` asks before starting unless YOLO) |
 | `blyte reload [NAME \| --all]` | Gracefully reload surfaces (preserves `--config` and `--yolo`) |
 | `blyte stop [NAME \| --all] [--force]` | Stop surfaces (`--force` interrupts active turns) |
 | `blyte rebuild [--reload]` | Reinstall from current checkout via Cargo and reload stale surfaces |
+
+- **Built-in `browser` tool (`[surface] browser = true`):** Pure-Rust CDP automation (`open`, `snapshot`, `click`, `type`, `press`, `scroll`, `eval`, `console`, `tabs`, `network`, `screenshot`, `close`) with multimodal PNG vision, a persistent locked profile (`~/.local/state/blyte/browser-profile`), `visible: true` watch/sign-in window with animated cursor & `blyte is working here` overlay, and an **Integrations** toggle. Override the Chrome/Chromium binary via `BLYTE_BROWSER_BIN`. Never exposed to implementers or `tell` turns.
+- **0 ms single-tab switching & shortcuts:** Switch surfaces in one tab via the collapsible `SURFACES` rail (`Cmd+\`), `[`/`]` or `Ctrl+Shift+↑/↓`, `Cmd+J` (next waiting), `Cmd+Shift+O` (new surface), or `Cmd+K` (palette & resume stopped surfaces). Press `?` / `Cmd+/` for the full shortcuts modal (see [Surface keyboard shortcuts](getting-started.md#surface-keyboard-shortcuts)).
 
 ## Layered configuration (`config.toml`, `blyte.toml`, `--config`)
 
@@ -63,6 +66,7 @@ blyte init [--force] [--print] [--no-verify] [--sandbox on|off] [--step-timeout 
 | `[surface] publish` | string (`"auto"`) | `"auto"` pushes & opens PR; `"ask"` prompts first |
 | `[surface] land_check` | string | Pre-merge check command (`{pr}` expands to PR number); required for `land` |
 | `[surface] web` | bool (`true`) | Enables built-in SSRF-safe `web_fetch` and `web_search` |
+| `[surface] browser` | bool (`true`) | Enables built-in pure-Rust CDP `browser` tool (persistent profile `~/.local/state/blyte/browser-profile`; toggleable in **Integrations**; never exposed to implementers or `tell` turns) |
 | `[surface] include_default_process` | bool (`true`) | Includes built-in `process.md` workflow; set `false` for prompt ablation / `AGENTS.md`-only workflows |
 | `[surface] yolo` | bool (`false`) | Auto-approves unsandboxed commands, writes, MCP tools, publish, and land for user turns |
 | `[[surface.auth_checks]]` | table[] | Custom CLI auth checks: `name`, `check` (exit 0 = valid), `login`, `timeout_secs` (`15`, `1..=60`) |

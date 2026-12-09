@@ -1,6 +1,6 @@
 # Roadmap
 
-What is planned next for blyte, what has shipped through `v0.123.1`, and what is parked. Full
+What is planned next for blyte, what has shipped through `v0.138.0`, and what is parked. Full
 release notes for every version live in `CHANGELOG.md`.
 
 ## Next
@@ -15,10 +15,25 @@ blyte's own repository. Current priorities:
 - **Surface extensibility:** refine MCP integration UX, deferred tool discovery, and custom auth
   check diagnostics across larger repositories and tool catalogs.
 
-## Shipped (through v0.123.1)
+## Shipped (through v0.138.0)
 
 Major milestones delivered in recent releases (see `CHANGELOG.md` for version-by-version details):
 
+- **Built-in pure-Rust CDP browser automation (`v0.130–v0.138`):** zero-Node/Playwright `browser`
+  tool (`open`, `snapshot`, `click`, `type`, `press`, `scroll`, `eval`, `console`, `tabs`,
+  `network`, `screenshot`, `close`), multimodal PNG vision across all 5 providers, persistent locked
+  XDG profile (`~/.local/state/blyte/browser-profile`), animated cursor & `blyte is working here`
+  overlay, and **Integrations** toggle (`[surface] browser = true`).
+- **0 ms single-tab surface switching & calm workstation UI (`v0.134–v0.138`):** same-origin reverse
+  proxy (`/api/proxy/<id>/api/*`), windowed `tail=120` transcript loading + immutable gzipped
+  assets, collapsible `SURFACES` workspace rail (`Cmd+\`) and inspector pane (`Cmd+.`), borderless
+  prose, `[` / `]` & `Ctrl+Shift+↑/↓` surface cycling, `Cmd+J` jump to waiting, `Cmd+Shift+O` new
+  surface, `Cmd+K` resume stopped surfaces, `?` / `Cmd+/` shortcuts modal, queued message `Cancel`,
+  and folder-targeted `tell(folder=...)` / `blyte tell --folder <PATH>`.
+- **Hardening & provider parity (`v0.125–v0.128`):** 40-item security/reliability hardening pass (no
+  unquoted `glob` shell fallback, unpaired `ToolCall` backfill, `FolderLock` Drop unlock,
+  `StreamTiming` + `cache_write` + Claude/OpenAI pricing, APFS case-insensitive run-ID protection,
+  unread notifications preserved across reloads).
 - **Live `!` shell streaming & instant `Escape` cancel (`v0.123`):** `!` / `!!` host shell commands
   stream redacted stdout/stderr live over SSE (`/api/session/stream`), `Escape` aborts in-flight
   provider HTTP calls and retry sleeps in `< 200 ms`, and duplicate combine-ready publish notices
