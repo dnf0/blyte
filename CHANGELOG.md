@@ -1,3 +1,9 @@
+## v0.137.1 (2026-12-09)
+
+### Fix
+
+- **surface**: switch surfaces with [ / ] and Ctrl+Shift+Up/Down and collapse repeated restart pills (#704)
+
 ## v0.137.0 (2026-12-09)
 
 ### Feat
