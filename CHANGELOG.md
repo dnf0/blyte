@@ -1,3 +1,9 @@
+## v0.141.0 (2026-12-09)
+
+### Feat
+
+- **surface,browser**: add composer @ file autocomplete, rail + button, branch pill, and browser upload/select/hover (#714)
+
 ## v0.140.0 (2026-12-09)
 
 ### Feat
