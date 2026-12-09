@@ -282,7 +282,8 @@
         surfaceSwitcherOpen ||
         chatSearchOpen ||
         contextPopoverOpen ||
-        moreMenuOpen
+        moreMenuOpen ||
+        (typeof atFilePopoverOpen !== "undefined" && atFilePopoverOpen)
       );
     }
 
@@ -1140,6 +1141,13 @@
       if (chatSearchOpen) {
         preventEventDefault(e);
         closeChatSearch(true);
+        return true;
+      }
+      if (typeof atFilePopoverOpen !== "undefined" && atFilePopoverOpen) {
+        preventEventDefault(e);
+        if (typeof closeAtFilePopover === "function") {
+          closeAtFilePopover();
+        }
         return true;
       }
       if (contextPopoverOpen) {
