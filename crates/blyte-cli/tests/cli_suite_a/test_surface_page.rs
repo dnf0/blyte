@@ -23949,41 +23949,52 @@ global.fetch = async (url, opts) => {
   const downFromFirst = global.document.dispatch("keydown", {
     key: "ArrowDown",
     code: "ArrowDown",
-    altKey: true,
-    ctrlKey: false,
+    altKey: false,
+    ctrlKey: true,
     metaKey: false,
-    shiftKey: false,
+    shiftKey: true,
     target: composer,
   });
-  assert.strictEqual(downFromFirst.defaultPrevented, true, "Alt+ArrowDown must cycle even when composer is focused");
+  assert.strictEqual(downFromFirst.defaultPrevented, true, "Ctrl+Shift+ArrowDown must cycle even when composer is focused");
   assert.strictEqual(
     navHrefs[navHrefs.length - 1],
     "http://127.0.0.1:4101/#token=b&rail=1",
-    "Alt+ArrowDown from first surface must navigate to second surface while preserving rail state"
+    "Ctrl+Shift+ArrowDown from first surface must navigate to second surface while preserving rail state"
   );
 
   const upWrapFromFirst = global.document.dispatch("keydown", {
     key: "ArrowUp",
     code: "ArrowUp",
-    altKey: true,
-    ctrlKey: false,
+    altKey: false,
+    ctrlKey: true,
     metaKey: false,
-    shiftKey: false,
+    shiftKey: true,
     target: composer,
   });
   assert.strictEqual(upWrapFromFirst.defaultPrevented, true);
   assert.strictEqual(
     navHrefs[navHrefs.length - 1],
     "http://127.0.0.1:4102/#token=g&rail=1",
-    "Alt+ArrowUp from first surface must wrap cleanly to last surface"
+    "Ctrl+Shift+ArrowUp from first surface must wrap cleanly to last surface"
   );
+
+  const bracketInComposer = global.document.dispatch("keydown", {
+    key: "]",
+    code: "BracketRight",
+    altKey: false,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    target: composer,
+  });
+  assert.strictEqual(bracketInComposer.defaultPrevented, false, "] inside composer must NOT hijack typing");
 
   state.surfacesList = sampleSurfaces.map((s, idx) => Object.assign({}, s, { current: idx === 2 }));
   cachedRunningSurfaces = state.surfacesList.slice();
   const downWrapFromLast = global.document.dispatch("keydown", {
-    key: "ArrowDown",
-    code: "ArrowDown",
-    altKey: true,
+    key: "]",
+    code: "BracketRight",
+    altKey: false,
     ctrlKey: false,
     metaKey: false,
     shiftKey: false,
@@ -23993,7 +24004,23 @@ global.fetch = async (url, opts) => {
   assert.strictEqual(
     navHrefs[navHrefs.length - 1],
     "http://127.0.0.1:4100/#token=a&rail=1",
-    "Alt+ArrowDown from last surface must wrap cleanly to first surface"
+    "] from last surface must wrap cleanly to first surface"
+  );
+
+  const upFromLastBracket = global.document.dispatch("keydown", {
+    key: "[",
+    code: "BracketLeft",
+    altKey: false,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    target: bodyEl,
+  });
+  assert.strictEqual(upFromLastBracket.defaultPrevented, true);
+  assert.strictEqual(
+    navHrefs[navHrefs.length - 1],
+    "http://127.0.0.1:4101/#token=b&rail=1",
+    "[ from last surface must navigate to previous surface"
   );
 
   const countBeforeSingle = navHrefs.length;
@@ -24002,14 +24029,14 @@ global.fetch = async (url, opts) => {
   const singleEvt = global.document.dispatch("keydown", {
     key: "ArrowDown",
     code: "ArrowDown",
-    altKey: true,
-    ctrlKey: false,
+    altKey: false,
+    ctrlKey: true,
     metaKey: false,
-    shiftKey: false,
+    shiftKey: true,
     target: bodyEl,
   });
   assert.strictEqual(singleEvt.defaultPrevented, false);
-  assert.strictEqual(navHrefs.length, countBeforeSingle, "Alt+ArrowDown with < 2 surfaces must do nothing cleanly");
+  assert.strictEqual(navHrefs.length, countBeforeSingle, "Ctrl+Shift+ArrowDown with < 2 surfaces must do nothing cleanly");
 
   state.surfacesList = sampleSurfaces.map(s => Object.assign({}, s));
   cachedRunningSurfaces = state.surfacesList.slice();
