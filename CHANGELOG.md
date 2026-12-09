@@ -1,3 +1,9 @@
+## v0.138.1 (2026-12-09)
+
+### Perf
+
+- **surface**: enable zero-reload single-tab surface switching via same-origin proxy (#708)
+
 ## v0.138.0 (2026-12-09)
 
 ### Feat
