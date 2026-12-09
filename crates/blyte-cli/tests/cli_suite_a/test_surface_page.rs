@@ -24259,24 +24259,44 @@ global.fetch = async (url, opts) => {
   const restartMsg = "blyte restarted: the model remembers the conversation above";
   const fakeThread = getEl("conversation-thread");
   const restartChildren = [];
+  fakeThread.children = restartChildren;
   Object.defineProperty(fakeThread, "lastElementChild", {
     configurable: true,
     get() { return restartChildren.length ? restartChildren[restartChildren.length - 1] : null; },
   });
-  fakeThread.insertAdjacentHTML = function (_pos, html) {
-    const m = html.match(/data-restart-notice="1" data-restart-count="(\d+)" data-restart-message="([^"]*)"/);
-    const el = {
-      id: "",
-      dataset: m ? { restartNotice: "1", restartCount: m[1], restartMessage: m[2] } : {},
-      innerHTML: html,
-    };
-    restartChildren.push(el);
+  fakeThread.appendChild = function (node) { restartChildren.push(node); return node; };
+  fakeThread.insertBefore = function (node, ref) {
+    const idx = restartChildren.indexOf(ref);
+    if (idx >= 0) restartChildren.splice(idx, 0, node);
+    else restartChildren.push(node);
+    return node;
+  };
+  const origCreateElement = global.document.createElement;
+  global.document.createElement = function (tag) {
+    if (tag === "template") {
+      let rawHtml = "";
+      return {
+        set innerHTML(v) { rawHtml = v; },
+        get content() {
+          const m = rawHtml.match(/data-seq="(\d+)" data-restart-notice="1" data-restart-count="(\d+)" data-restart-message="([^"]*)"/);
+          const node = {
+            id: "",
+            dataset: m ? { seq: m[1], restartNotice: "1", restartCount: m[2], restartMessage: m[3] } : {},
+            innerHTML: rawHtml,
+            getAttribute(name) { return name === "data-seq" && m ? m[1] : null; },
+          };
+          return { firstElementChild: node };
+        },
+      };
+    }
+    return origCreateElement.call(global.document, tag);
   };
   applyLogEntries([
     { seq: 101, kind: "error", ts: "2026-12-09T10:00:00Z", message: restartMsg },
     { seq: 102, kind: "error", ts: "2026-12-09T10:00:01Z", message: restartMsg },
     { seq: 103, kind: "error", ts: "2026-12-09T10:00:02Z", message: restartMsg },
   ]);
+  global.document.createElement = origCreateElement;
   assert.strictEqual(restartChildren.length, 1, "3 consecutive restart notices must collapse into 1 pill");
   assert.strictEqual(restartChildren[0].dataset.restartCount, "3");
   assert.ok(restartChildren[0].innerHTML.includes("(\u00d73)"), "collapsed restart pill must show (×3)");
