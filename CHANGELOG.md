@@ -1,3 +1,9 @@
+## v0.145.0 (2026-12-09)
+
+### Feat
+
+- **plan**: add programmatic wave-by-wave parallel execution with blyte plan --run (#723)
+
 ## v0.144.0 (2026-12-09)
 
 ### Feat
