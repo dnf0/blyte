@@ -1,3 +1,9 @@
+## v0.139.0 (2026-12-09)
+
+### Feat
+
+- **browser,surface,docs**: add browser wait action, inline screenshot previews, and sync v0.138 docs (#710)
+
 ## v0.138.1 (2026-12-09)
 
 ### Perf
