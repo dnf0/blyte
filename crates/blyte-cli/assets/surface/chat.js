@@ -5584,10 +5584,18 @@
                 label: typeof m.label === "string" ? m.label : (typeof m.id === "string" ? m.id : ""),
               }))
             : (select && select.options
-                ? Array.from(select.options).map(opt => ({
-                    id: String(opt.value || ""),
-                    label: String(opt.textContent || opt.value || ""),
-                  }))
+                ? Array.from(select.options).map(opt => {
+                    if (!opt || typeof opt.value !== "string" || !opt.value) {
+                      throw new Error("#model-select option is missing value");
+                    }
+                    if (typeof opt.textContent !== "string" || !opt.textContent) {
+                      throw new Error("#model-select option is missing textContent");
+                    }
+                    return {
+                      id: opt.value,
+                      label: opt.textContent,
+                    };
+                  })
                 : []);
           const exact = candidates.find(
             c => c.id.toLowerCase() === needle || c.label.toLowerCase() === needle
@@ -5675,11 +5683,17 @@
         description: "Open Usage & Cost panel",
         run() {
           const usageLink = typeof document !== "undefined" ? document.getElementById("usage-link") : null;
-          if (usageLink && typeof usageLink.click === "function") {
+          if (!usageLink) {
+            throw new Error("missing #usage-link");
+          }
+          if (typeof usageLink.click === "function") {
             usageLink.click();
             return true;
           }
-          const href = (usageLink && typeof usageLink.getAttribute === "function" && usageLink.getAttribute("href")) || "/usage";
+          const href = typeof usageLink.getAttribute === "function" ? usageLink.getAttribute("href") : null;
+          if (!href) {
+            throw new Error("#usage-link is missing href attribute");
+          }
           if (typeof window !== "undefined" && window.location) {
             window.location.href = href;
             return true;
@@ -5737,8 +5751,10 @@
     }
 
     function findExactSlashCommand(name) {
-      const lower = String(name || "").toLowerCase();
-      if (!lower) return null;
+      if (typeof name !== "string" || !name) {
+        throw new Error("findExactSlashCommand requires a non-empty command name");
+      }
+      const lower = name.toLowerCase();
       return SLASH_COMMANDS.find(c => c.name === lower) || null;
     }
 
@@ -5877,7 +5893,10 @@
     }
 
     function tryExecuteSlashCommand(rawValue) {
-      const parsed = parseSlashInput(String(rawValue || "").trim());
+      if (typeof rawValue !== "string") {
+        throw new Error("tryExecuteSlashCommand requires a string rawValue");
+      }
+      const parsed = parseSlashInput(rawValue.trim());
       if (!parsed || !parsed.token) return false;
       const cmd = findExactSlashCommand(parsed.token);
       if (!cmd) return false;

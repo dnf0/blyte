@@ -27515,3 +27515,138 @@ const assert = require("assert");
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn slash_commands_fail_loudly_on_missing_inputs_and_dom_attributes() {
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  const elements = {};
+  let navigatedHref = "";
+  global.window = {
+    innerHeight: 900,
+    location: {
+      origin: "http://127.0.0.1:4100",
+      get href() { return navigatedHref || "http://127.0.0.1:4100/"; },
+      set href(v) { navigatedHref = String(v); },
+    },
+  };
+  global.document = {
+    getElementById(id) {
+      return Object.prototype.hasOwnProperty.call(elements, id) ? elements[id] : null;
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+
+  assert.throws(
+    () => findExactSlashCommand(undefined),
+    /command name/
+  );
+  assert.throws(
+    () => findExactSlashCommand(null),
+    /command name/
+  );
+  assert.throws(
+    () => findExactSlashCommand(""),
+    /command name/
+  );
+
+  assert.throws(
+    () => tryExecuteSlashCommand(undefined),
+    /rawValue/
+  );
+  assert.throws(
+    () => tryExecuteSlashCommand(null),
+    /rawValue/
+  );
+  assert.strictEqual(tryExecuteSlashCommand(""), false);
+
+  const modelCmd = findExactSlashCommand("model");
+  assert.ok(modelCmd);
+  modelsList = [];
+
+  elements["model-select"] = {
+    disabled: false,
+    options: [{ textContent: "Claude Opus" }],
+    focus() {},
+  };
+  assert.throws(
+    () => modelCmd.run("opus"),
+    /#model-select option is missing value/
+  );
+
+  elements["model-select"] = {
+    disabled: false,
+    options: [{ value: "claude-opus-4-6" }],
+    focus() {},
+  };
+  assert.throws(
+    () => modelCmd.run("opus"),
+    /#model-select option is missing textContent/
+  );
+
+  const calls = [];
+  surfaceToken = "tok-slash-errors";
+  global.fetch = async (url, opts) => {
+    calls.push({ url, opts });
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          session_id: "sess-1",
+          surface_id: "surf-1",
+          repo: "blyte",
+          model: "claude-opus-4-6",
+          started_at: 1700000000,
+          effort: null,
+          effort_supported: true,
+          busy: false,
+          queued: 0,
+          last_seq: 0,
+        };
+      },
+    };
+  };
+  elements["model-select"] = {
+    disabled: false,
+    value: "",
+    options: [{ value: "claude-opus-4-6", textContent: "Claude Opus 4.6" }],
+    focus() {},
+  };
+  await modelCmd.run("opus");
+  assert.ok(
+    calls.some(c => c.url === "/api/session/model" && JSON.parse(c.opts.body).model === "claude-opus-4-6"),
+    "valid #model-select option must switch model"
+  );
+
+  const costCmd = findExactSlashCommand("cost");
+  assert.ok(costCmd);
+  delete elements["usage-link"];
+  assert.throws(
+    () => costCmd.run(),
+    /missing #usage-link/
+  );
+
+  elements["usage-link"] = {
+    getAttribute() { return null; },
+  };
+  assert.throws(
+    () => costCmd.run(),
+    /#usage-link is missing href attribute/
+  );
+
+  elements["usage-link"] = {
+    getAttribute(attr) { return attr === "href" ? "/usage" : null; },
+  };
+  assert.strictEqual(costCmd.run(), true);
+  assert.strictEqual(navigatedHref, "/usage");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
