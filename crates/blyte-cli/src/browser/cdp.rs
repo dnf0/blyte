@@ -357,12 +357,19 @@ impl CdpClient {
                             .and_then(|r| r.get("method"))
                             .and_then(|v| v.as_str())
                             .filter(|s| !s.is_empty())
-                            .unwrap_or("GET")
+                            .ok_or_else(|| {
+                                "Network.requestWillBeSent event is missing non-empty string `request.method`"
+                                    .to_string()
+                            })?
                             .to_string();
                         let url = request
                             .and_then(|r| r.get("url"))
                             .and_then(|v| v.as_str())
-                            .unwrap_or("")
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                "Network.requestWillBeSent event is missing non-empty string `request.url`"
+                                    .to_string()
+                            })?
                             .to_string();
                         let resource_type = params
                             .get("type")
@@ -382,23 +389,39 @@ impl CdpClient {
             }
             "Network.responseReceived" => {
                 if let Some(params) = params {
-                    let tracked = params
+                    let request_id = params
                         .get("requestId")
                         .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty());
+                    let tracked = request_id
                         .and_then(|id| self.network_requests.get(id))
                         .cloned();
                     let response = params.get("response");
-                    let method = tracked
-                        .as_ref()
-                        .map(|t| t.method.clone())
-                        .unwrap_or_else(|| "GET".to_string());
                     let url = response
                         .and_then(|r| r.get("url"))
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
-                        .or_else(|| tracked.as_ref().map(|t| t.url.clone()))
-                        .unwrap_or_default();
+                        .or_else(|| {
+                            tracked
+                                .as_ref()
+                                .map(|t| t.url.clone())
+                                .filter(|s| !s.is_empty())
+                        })
+                        .ok_or_else(|| {
+                            "Network.responseReceived event is missing both `response.url` and tracked request `url`"
+                                .to_string()
+                        })?;
+                    let method = tracked
+                        .as_ref()
+                        .map(|t| t.method.clone())
+                        .ok_or_else(|| match request_id {
+                            Some(id) => format!(
+                                "Network.responseReceived event for requestId `{id}` is missing tracked request metadata (`method`)"
+                            ),
+                            None => "Network.responseReceived event is missing `requestId` and tracked request metadata (`method`)"
+                                .to_string(),
+                        })?;
                     let status = response
                         .and_then(|r| r.get("status"))
                         .and_then(|v| v.as_u64())
@@ -426,22 +449,28 @@ impl CdpClient {
             }
             "Network.loadingFailed" => {
                 if let Some(params) = params {
-                    let tracked = params
+                    let request_id = params
                         .get("requestId")
                         .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty());
+                    let tracked = request_id
                         .and_then(|id| self.network_requests.get(id))
-                        .cloned();
-                    let method = tracked
-                        .as_ref()
-                        .map(|t| t.method.clone())
-                        .unwrap_or_else(|| "GET".to_string());
-                    let url = tracked.as_ref().map(|t| t.url.clone()).unwrap_or_default();
+                        .cloned()
+                        .ok_or_else(|| match request_id {
+                            Some(id) => format!(
+                                "Network.loadingFailed event for requestId `{id}` is missing tracked request metadata (`method` and `url`)"
+                            ),
+                            None => "Network.loadingFailed event is missing `requestId` and tracked request metadata (`method` and `url`)"
+                                .to_string(),
+                        })?;
+                    let method = tracked.method;
+                    let url = tracked.url;
                     let resource_type = params
                         .get("type")
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
-                        .or_else(|| tracked.and_then(|t| t.resource_type));
+                        .or(tracked.resource_type);
                     let error_text = params
                         .get("errorText")
                         .and_then(|v| v.as_str())
@@ -453,13 +482,10 @@ impl CdpClient {
                                 .filter(|s| !s.is_empty())
                         })
                         .map(str::to_string)
-                        .unwrap_or_else(|| {
-                            if params.get("canceled").and_then(|v| v.as_bool()) == Some(true) {
-                                "canceled".to_string()
-                            } else {
-                                "loading failed".to_string()
-                            }
-                        });
+                        .ok_or_else(|| {
+                            "Network.loadingFailed event is missing non-empty `errorText` and `blockedReason`"
+                                .to_string()
+                        })?;
                     self.push_network(NetworkEntry {
                         method,
                         url,

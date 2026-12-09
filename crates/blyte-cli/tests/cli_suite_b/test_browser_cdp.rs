@@ -1048,6 +1048,206 @@ fn cdp_client_errors_on_malformed_console_and_exception_events() {
 }
 
 #[test]
+fn cdp_client_errors_on_malformed_network_events() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let (_, key) = read_http_upgrade_request(&mut stream);
+        send_http_upgrade_response(&mut stream, &key);
+
+        while let Some((op, _, payload)) = read_client_ws_frame(&mut stream) {
+            if op == 0x8 {
+                write_server_ws_frame(&mut stream, true, 0x8, &[0x03, 0xE8]);
+                break;
+            }
+            if op != 0x1 {
+                continue;
+            }
+            let msg: Value = serde_json::from_slice(&payload).unwrap();
+            let id = msg["id"].as_u64().unwrap();
+            let method = msg["method"].as_str().unwrap();
+            match method {
+                "Test.requestMissingMethod" => {
+                    let evt = json!({
+                        "method": "Network.requestWillBeSent",
+                        "params": {
+                            "requestId": "req-1",
+                            "request": { "url": "http://localhost:3000/a" }
+                        }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, evt.to_string().as_bytes());
+                }
+                "Test.requestEmptyMethod" => {
+                    let evt = json!({
+                        "method": "Network.requestWillBeSent",
+                        "params": {
+                            "requestId": "req-2",
+                            "request": { "method": "", "url": "http://localhost:3000/b" }
+                        }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, evt.to_string().as_bytes());
+                }
+                "Test.requestMissingUrl" => {
+                    let evt = json!({
+                        "method": "Network.requestWillBeSent",
+                        "params": {
+                            "requestId": "req-3",
+                            "request": { "method": "POST" }
+                        }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, evt.to_string().as_bytes());
+                }
+                "Test.responseUntrackedMethod" => {
+                    let evt = json!({
+                        "method": "Network.responseReceived",
+                        "params": {
+                            "requestId": "untracked-1",
+                            "response": {
+                                "url": "http://localhost:3000/untracked",
+                                "status": 200
+                            }
+                        }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, evt.to_string().as_bytes());
+                }
+                "Test.responseMissingUrl" => {
+                    let evt = json!({
+                        "method": "Network.responseReceived",
+                        "params": {
+                            "requestId": "untracked-2",
+                            "response": { "status": 200 }
+                        }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, evt.to_string().as_bytes());
+                }
+                "Test.loadingFailedUntracked" => {
+                    let evt = json!({
+                        "method": "Network.loadingFailed",
+                        "params": {
+                            "requestId": "untracked-3",
+                            "errorText": "net::ERR_FAILED"
+                        }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, evt.to_string().as_bytes());
+                }
+                "Test.loadingFailedMissingErrorText" => {
+                    let req = json!({
+                        "method": "Network.requestWillBeSent",
+                        "params": {
+                            "requestId": "req-fail-1",
+                            "request": { "method": "GET", "url": "http://localhost:3000/fail1" }
+                        }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, req.to_string().as_bytes());
+                    let evt = json!({
+                        "method": "Network.loadingFailed",
+                        "params": {
+                            "requestId": "req-fail-1"
+                        }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, evt.to_string().as_bytes());
+                }
+                "Test.loadingFailedCanceledMissingErrorText" => {
+                    let req = json!({
+                        "method": "Network.requestWillBeSent",
+                        "params": {
+                            "requestId": "req-fail-2",
+                            "request": { "method": "GET", "url": "http://localhost:3000/fail2" }
+                        }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, req.to_string().as_bytes());
+                    let evt = json!({
+                        "method": "Network.loadingFailed",
+                        "params": {
+                            "requestId": "req-fail-2",
+                            "canceled": true
+                        }
+                    });
+                    write_server_ws_frame(&mut stream, true, 0x1, evt.to_string().as_bytes());
+                }
+                _ => {
+                    let resp = json!({ "id": id, "result": {} });
+                    write_server_ws_frame(&mut stream, true, 0x1, resp.to_string().as_bytes());
+                }
+            }
+        }
+    });
+
+    let ws_url = format!("ws://127.0.0.1:{port}/cdp-network-events");
+    let mut client = CdpClient::connect(&ws_url).expect("connect cdp");
+
+    let err_missing_method = client
+        .send("Test.requestMissingMethod", json!({}))
+        .expect_err("requestWillBeSent missing method must fail");
+    assert!(
+        err_missing_method.contains("request.method"),
+        "err={err_missing_method}"
+    );
+
+    let err_empty_method = client
+        .send("Test.requestEmptyMethod", json!({}))
+        .expect_err("requestWillBeSent empty method must fail");
+    assert!(
+        err_empty_method.contains("request.method"),
+        "err={err_empty_method}"
+    );
+
+    let err_missing_url = client
+        .send("Test.requestMissingUrl", json!({}))
+        .expect_err("requestWillBeSent missing url must fail");
+    assert!(
+        err_missing_url.contains("request.url"),
+        "err={err_missing_url}"
+    );
+
+    let err_resp_method = client
+        .send("Test.responseUntrackedMethod", json!({}))
+        .expect_err("responseReceived without tracked request must fail");
+    assert!(
+        err_resp_method.contains("method") && err_resp_method.contains("untracked-1"),
+        "err={err_resp_method}"
+    );
+
+    let err_resp_url = client
+        .send("Test.responseMissingUrl", json!({}))
+        .expect_err("responseReceived missing response.url and tracked url must fail");
+    assert!(err_resp_url.contains("response.url"), "err={err_resp_url}");
+
+    let err_failed_untracked = client
+        .send("Test.loadingFailedUntracked", json!({}))
+        .expect_err("loadingFailed without tracked request must fail");
+    assert!(
+        err_failed_untracked.contains("method")
+            && err_failed_untracked.contains("url")
+            && err_failed_untracked.contains("untracked-3"),
+        "err={err_failed_untracked}"
+    );
+
+    let err_failed_no_text = client
+        .send("Test.loadingFailedMissingErrorText", json!({}))
+        .expect_err("loadingFailed missing errorText and blockedReason must fail");
+    assert!(
+        err_failed_no_text.contains("errorText") && err_failed_no_text.contains("blockedReason"),
+        "err={err_failed_no_text}"
+    );
+
+    let err_failed_canceled = client
+        .send("Test.loadingFailedCanceledMissingErrorText", json!({}))
+        .expect_err(
+            "loadingFailed with canceled=true but missing errorText/blockedReason must fail",
+        );
+    assert!(
+        err_failed_canceled.contains("errorText") && err_failed_canceled.contains("blockedReason"),
+        "err={err_failed_canceled}"
+    );
+
+    client.close();
+    server.join().unwrap();
+}
+
+#[test]
 fn browser_session_errors_on_missing_eval_and_page_meta_fields() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().unwrap().port();
@@ -1854,6 +2054,11 @@ fn network_action_captures_responses_failures_filters_caps_at_100_clears_and_red
     let port = listener.local_addr().unwrap().port();
     let secret_key = format!("{}{}", "sk-ant-", "Z".repeat(24));
     let secret_key_server = secret_key.clone();
+    let url_password = "topsecretpass";
+    let secret_url_server = format!(
+        "{}://{}:{}@api.example.com/v1/items?key={secret_key_server}",
+        "https", "alice", url_password
+    );
 
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept");
@@ -1906,7 +2111,7 @@ fn network_action_captures_responses_failures_filters_caps_at_100_clears_and_red
                                 "requestId": "r2",
                                 "type": "Fetch",
                                 "request": {
-                                    "url": format!("https://alice:topsecretpass@api.example.com/v1/items?key={secret_key_server}"),
+                                    "url": secret_url_server,
                                     "method": "POST"
                                 }
                             }
@@ -1917,7 +2122,7 @@ fn network_action_captures_responses_failures_filters_caps_at_100_clears_and_red
                                 "requestId": "r2",
                                 "type": "Fetch",
                                 "response": {
-                                    "url": format!("https://alice:topsecretpass@api.example.com/v1/items?key={secret_key_server}"),
+                                    "url": secret_url_server,
                                     "status": 500,
                                     "statusText": "Internal Server Error"
                                 }
@@ -2054,13 +2259,13 @@ fn network_action_captures_responses_failures_filters_caps_at_100_clears_and_red
         entries[1].url
     );
     assert!(
-        !entries[1].url.contains("topsecretpass"),
+        !entries[1].url.contains(url_password),
         "url password must be redacted: {}",
         entries[1].url
     );
     assert!(
-        entries[1].url.contains("[redacted"),
-        "expected redaction marker: {}",
+        entries[1].url.contains("[redacted password]"),
+        "expected url password redaction marker: {}",
         entries[1].url
     );
 

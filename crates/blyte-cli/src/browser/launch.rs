@@ -548,6 +548,10 @@ pub(crate) fn extract_port_from_ws_url(ws_url: &str) -> Option<u16> {
 /// Queries the DevTools loopback HTTP `/json/list` endpoint and returns all open `page` targets.
 pub fn list_page_targets(port: u16, timeout: Duration) -> Result<Vec<PageTarget>, String> {
     let payload = loopback_http_json(port, "GET", "/json/list", timeout)?;
+    parse_page_targets(payload)
+}
+
+fn parse_page_targets(payload: Value) -> Result<Vec<PageTarget>, String> {
     let Value::Array(targets) = payload else {
         return Err("unexpected /json/list payload from Chrome DevTools".to_string());
     };
@@ -559,17 +563,25 @@ pub fn list_page_targets(port: u16, timeout: Duration) -> Result<Vec<PageTarget>
         let id = target
             .get("id")
             .and_then(|v| v.as_str())
-            .unwrap_or("")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "Chrome DevTools /json/list page target is missing non-empty string `id`"
+                    .to_string()
+            })?
             .to_string();
         let title = target
             .get("title")
             .and_then(|v| v.as_str())
-            .unwrap_or("")
+            .ok_or_else(|| {
+                format!("Chrome DevTools /json/list page target `{id}` is missing string `title`")
+            })?
             .to_string();
         let url = target
             .get("url")
             .and_then(|v| v.as_str())
-            .unwrap_or("")
+            .ok_or_else(|| {
+                format!("Chrome DevTools /json/list page target `{id}` is missing string `url`")
+            })?
             .to_string();
         let ws_url = target
             .get("webSocketDebuggerUrl")
@@ -1028,5 +1040,39 @@ mod tests {
         let err_bad = decode_chunked_body(b"5\r\nhelloXX0\r\n\r\n")
             .expect_err("invalid chunk terminator must fail");
         assert!(err_bad.contains("trailing"), "err={err_bad}");
+    }
+
+    #[test]
+    fn parse_page_targets_errors_when_id_title_or_url_missing() {
+        let missing_id = parse_page_targets(serde_json::json!([
+            { "type": "page", "title": "App", "url": "http://localhost:3000" }
+        ]))
+        .expect_err("missing id must fail");
+        assert!(missing_id.contains("id"), "err={missing_id}");
+
+        let empty_id = parse_page_targets(serde_json::json!([
+            { "id": "", "type": "page", "title": "App", "url": "http://localhost:3000" }
+        ]))
+        .expect_err("empty id must fail");
+        assert!(empty_id.contains("id"), "err={empty_id}");
+
+        let missing_title = parse_page_targets(serde_json::json!([
+            { "id": "tab-1", "type": "page", "url": "http://localhost:3000" }
+        ]))
+        .expect_err("missing title must fail");
+        assert!(missing_title.contains("title"), "err={missing_title}");
+
+        let missing_url = parse_page_targets(serde_json::json!([
+            { "id": "tab-1", "type": "page", "title": "App" }
+        ]))
+        .expect_err("missing url must fail");
+        assert!(missing_url.contains("url"), "err={missing_url}");
+
+        let explicit_empty_title = parse_page_targets(serde_json::json!([
+            { "id": "tab-1", "type": "page", "title": "", "url": "about:blank" }
+        ]))
+        .expect("explicit empty title should succeed");
+        assert_eq!(explicit_empty_title.len(), 1);
+        assert_eq!(explicit_empty_title[0].title, "");
     }
 }
