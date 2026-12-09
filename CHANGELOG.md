@@ -1,3 +1,9 @@
+## v0.136.2 (2026-12-09)
+
+### Perf
+
+- **surface**: paginate initial transcript with tail/before and serve immutable gzipped static assets (#700)
+
 ## v0.136.1 (2026-12-08)
 
 ### Fix
