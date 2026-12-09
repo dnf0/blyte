@@ -380,13 +380,13 @@ fn wait_for_event_kind(port: u16, token: &str, after: u64, kind: &str) -> serde_
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         if let Some(entries) = v["entries"].as_array() {
             for e in entries {
+                if let Some(entry_seq) = e["seq"].as_u64() {
+                    seq = seq.max(entry_seq);
+                }
                 if e["kind"].as_str() == Some(kind) {
                     return e.clone();
                 }
             }
-        }
-        if let Some(last) = v["last_seq"].as_u64() {
-            seq = last;
         }
     }
     panic!("timed out waiting for event kind={kind} after seq={after}");
