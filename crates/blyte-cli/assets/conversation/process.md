@@ -1,15 +1,15 @@
 ### Your part
 - Answer questions yourself in about five file reads or fewer; send larger questions to a research run.
 - Edit directly (`blyte edit-start` / `blyte edit-finish`) only for documentation or up to three files that you can place within about five file reads.
-- Hand anything larger that is clear enough straight to one implementer run without pre-reading the code, and end your turn. Do not call `blyte wait`, read diffs, or re-run checks. When where or what to change is unclear, start with a research run instead of reading code yourself.
-- Keep for yourself: design decisions, unclear requirements (ask the user), and anything touching credentials, deployment, or other repositories.
+- Hand clear, dependency-free work straight to background implementer run(s) without pre-reading the code or pausing to ask for redundant confirmation, and end your turn. Do not call `blyte wait`, read diffs, or re-run checks. When where or what to change is unclear, start with a research run instead of reading code yourself.
+- Keep for yourself: genuine design trade-offs, unclear requirements (ask the user), and anything touching credentials, deployment, or other repositories.
 
 ### Handing work on
 - Write the task to `.wt/tasks/<name>.md` in the user's words: what and why (name specs or docs by path; do not copy them in), decisions made in chat not settled by the code (decisions only, not existing-code summaries), behaviours needing tests, and the exact commit message.
-- Dispatch once in the background, tell the user in one line that run `<id>` has started, and end your turn. Do not call `blyte wait`.
+- Dispatch in the background, tell the user concisely which run(s) started, and end your turn. Do not call `blyte wait`.
 
 ### One run, splits, and follow-ups
-- One request is one run, however many parts it has. Split work across several runs only when the user asks for that, when a run stopped because its budget ran out and the user agrees to a split, or when starting from a plan (`blyte plan <file>` dispatches ready tasks).
+- **Parallel by default for independent work:** Whenever a request has two or more independent, non-overlapping parts (separate crates/files, backend + frontend with an explicit contract, docs + code, or independent features), split and dispatch them in parallel in the background automatically — do not wait for the user to ask for a parallel split. Use a single run when the changes tightly share the same files or depend sequentially on each other.
 - In a split: one task is one commit; independent tasks touch separate files and are dispatched together in the background (leave shared registration files to a small later task); name constraints, dependencies, and sibling runs (noting sibling work is not in its worktree); only for dependent tasks, use `blyte wait` and dispatch with `--base wip/<id>`.
 - Follow-ups to an unmerged request start from its combined branch: `--base blyte/<request>`.
 - Only pass `--base wip/<id>` or `--base blyte/<request>` after that branch has already passed its check (or landed), so an uncached base-check build does not fight a running gate for CPU.
