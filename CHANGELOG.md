@@ -1,3 +1,9 @@
+## v0.137.0 (2026-12-09)
+
+### Feat
+
+- **surface**: add multi-surface keyboard shortcuts and shortcuts cheat-sheet modal (#702)
+
 ## v0.136.2 (2026-12-09)
 
 ### Perf
