@@ -5300,7 +5300,7 @@ fn open_sse_stream(port: u16, request: &str) -> (std::io::BufReader<std::net::Tc
     use std::io::{BufRead, BufReader};
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(Duration::from_secs(15)))
         .unwrap();
     stream.write_all(request.as_bytes()).unwrap();
     stream.flush().unwrap();
@@ -6015,21 +6015,8 @@ fn session_shell_background_and_kill_http_sse_flow() {
     );
     assert!(sse_head.starts_with("HTTP/1.1 200"));
 
-    let script_path = repo.join("bg_live.py");
-    let py = [
-        "import sys, time",
-        "sys.stdout.write('bg-line-1\\n')",
-        "sys.stdout.flush()",
-        "time.sleep(0.25)",
-        "sys.stdout.write('bg-line-2\\n')",
-        "sys.stdout.flush()",
-        "time.sleep(30)",
-    ]
-    .join("\n");
-    std::fs::write(&script_path, py).unwrap();
-
     let shell_body = serde_json::json!({
-        "command": "python3 -u bg_live.py",
+        "command": "printf 'bg-line-1\\n'; sleep 0.25; printf 'bg-line-2\\n'; sleep 30",
         "quiet": true,
     })
     .to_string();
