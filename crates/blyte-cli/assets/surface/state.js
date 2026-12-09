@@ -62,6 +62,8 @@
     let surfaceStartConfirmFolder = null;
     let surfaceStartConfirmPath = "";
     let surfaceStartControls = null;
+    let railStartFormOpen = false;
+    let railStartControls = null;
     const FOLDER_COMPLETE_DEBOUNCE_MS = 80;
     let folderCompleteReqId = 0;
     let folderCompleteDebounceTimer = null;
@@ -192,6 +194,11 @@
     let mapWide = false;
     let mapState = null;
     let mapLoadSeq = 0;
+    let gitChangesState = null;
+    let gitChangesLoadSeq = 0;
+    let gitChangesCount = null;
+    const gitChangesExpandedPaths = new Set();
+    const gitChangesDiffs = new Map();
     let openMapGroup = null;
     let selectedMapUnit = null;
     let selectedMapStructure = null;
@@ -827,6 +834,9 @@
       cancelStreamingShellFrame();
       if (typeof closeAtFilePopover === "function") {
         closeAtFilePopover();
+      }
+      if (typeof closeSlashCmdPopover === "function") {
+        closeSlashCmdPopover();
       }
       if (typeof closeFolderCompletions === "function") {
         closeFolderCompletions();
@@ -1942,9 +1952,12 @@
         startBtn.textContent = surfaceStarting
           ? "Starting\u2026"
           : (confirming ? "Create & Start?" : "Start");
-        startBtn.className = confirming
-          ? "surface-switcher-start-btn surface-switcher-start-confirm"
+        const baseBtnClass = surfaceStartControls.kind === "rail"
+          ? "surface-switcher-start-btn rail-start-btn"
           : "surface-switcher-start-btn";
+        startBtn.className = confirming
+          ? baseBtnClass + " surface-switcher-start-confirm"
+          : baseBtnClass;
         if (confirming) {
           if (typeof startBtn.setAttribute === "function") {
             startBtn.setAttribute("data-start-confirm", "1");
@@ -1974,7 +1987,177 @@
       }
     }
 
+    function getRailStartControls() {
+      if (typeof document === "undefined") return null;
+      const formEl = document.getElementById("rail-start-form");
+      const inputEl = document.getElementById("rail-start-folder");
+      const startBtn = document.getElementById("rail-start-submit");
+      const completeListEl = document.getElementById("rail-start-completions");
+      const hintEl = document.getElementById("rail-start-hint");
+      const errEl = document.getElementById("rail-start-error");
+      if (!formEl || !inputEl) return null;
+      railStartControls = {
+        kind: "rail",
+        formEl,
+        inputEl,
+        startBtn,
+        completeListEl,
+        hintEl,
+        errEl,
+      };
+      return railStartControls;
+    }
+
+    function openRailStartForm(options) {
+      if (typeof document === "undefined") return false;
+      if ((!options || options.ensureRailOpen !== false) && !workspaceRailOpen && typeof setWorkspaceRailOpen === "function") {
+        setWorkspaceRailOpen(true);
+      }
+      const controls = getRailStartControls();
+      if (!controls) return false;
+      railStartFormOpen = true;
+      surfaceStartControls = controls;
+      clearSurfaceStartConfirm();
+      surfaceStartError = "";
+      closeFolderCompletions();
+      controls.formEl.hidden = false;
+      controls.inputEl.value = surfaceStartFolderValue;
+      const addBtn = document.getElementById("workspace-rail-add");
+      if (addBtn && typeof addBtn.setAttribute === "function") {
+        addBtn.setAttribute("aria-expanded", "true");
+      }
+      syncSurfaceStartControls();
+      if (typeof controls.inputEl.focus === "function") {
+        controls.inputEl.focus();
+      }
+      return true;
+    }
+
+    function closeRailStartForm(restoreFocus) {
+      const wasOpen = railStartFormOpen;
+      railStartFormOpen = false;
+      clearSurfaceStartConfirm();
+      surfaceStartError = "";
+      if (surfaceStartControls && surfaceStartControls.kind === "rail") {
+        closeFolderCompletions();
+      }
+      if (typeof document !== "undefined") {
+        const controls = getRailStartControls();
+        if (controls) {
+          controls.formEl.hidden = true;
+          if (surfaceStartControls && surfaceStartControls.kind === "rail") {
+            syncSurfaceStartControls();
+          }
+        }
+        const addBtn = document.getElementById("workspace-rail-add");
+        if (addBtn) {
+          if (typeof addBtn.setAttribute === "function") {
+            addBtn.setAttribute("aria-expanded", "false");
+          }
+          if (wasOpen && restoreFocus && typeof addBtn.focus === "function") {
+            addBtn.focus();
+          }
+        }
+      }
+    }
+
+    function toggleRailStartForm() {
+      if (railStartFormOpen) {
+        closeRailStartForm(false);
+      } else {
+        openRailStartForm({ ensureRailOpen: true });
+      }
+    }
+
+    function handleFolderInputKeydown(e, inputEl, startBtn, onEscapeCollapse) {
+      if (!e || e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (typeof e.preventDefault === "function") {
+          e.preventDefault();
+        }
+        if (!inputEl.disabled) {
+          handleFolderInputTab(inputEl, Boolean(e.shiftKey));
+        }
+        return;
+      }
+      if (e.key === "Escape") {
+        if (folderCompleteOpen) {
+          if (typeof e.preventDefault === "function") {
+            e.preventDefault();
+          }
+          if (typeof e.stopPropagation === "function") {
+            e.stopPropagation();
+          }
+          closeFolderCompletions();
+          return;
+        }
+        if (typeof onEscapeCollapse === "function") {
+          if (typeof e.preventDefault === "function") {
+            e.preventDefault();
+          }
+          if (typeof e.stopPropagation === "function") {
+            e.stopPropagation();
+          }
+          onEscapeCollapse();
+          return;
+        }
+      }
+      if (
+        (e.key === "ArrowDown" || e.key === "ArrowUp") &&
+        folderCompleteOpen &&
+        folderCompleteMatches.length > 0 &&
+        !e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey
+      ) {
+        if (typeof e.preventDefault === "function") {
+          e.preventDefault();
+        }
+        const len = folderCompleteMatches.length;
+        if (e.key === "ArrowDown") {
+          folderCompleteActiveIndex = folderCompleteActiveIndex < 0
+            ? 0
+            : (folderCompleteActiveIndex + 1) % len;
+        } else {
+          folderCompleteActiveIndex = folderCompleteActiveIndex < 0
+            ? len - 1
+            : (folderCompleteActiveIndex - 1 + len) % len;
+        }
+        folderCompleteExplicitSelection = true;
+        renderFolderCompletions();
+        return;
+      }
+      if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (
+          folderCompleteOpen &&
+          folderCompleteExplicitSelection &&
+          folderCompleteActiveIndex >= 0 &&
+          folderCompleteActiveIndex < folderCompleteMatches.length
+        ) {
+          if (typeof e.preventDefault === "function") {
+            e.preventDefault();
+          }
+          applyFolderCompletion(inputEl, folderCompleteMatches[folderCompleteActiveIndex], true);
+          return;
+        }
+        if (!startBtn || !startBtn.disabled) {
+          if (typeof e.preventDefault === "function") {
+            e.preventDefault();
+          }
+          closeFolderCompletions();
+          startSurfaceInFolder(inputEl);
+        }
+      }
+    }
+
     async function startSurfaceInFolder(inputEl) {
+      if (inputEl && inputEl.id === "rail-start-folder") {
+        const railCtrl = getRailStartControls();
+        if (railCtrl) {
+          surfaceStartControls = railCtrl;
+        }
+      }
       closeFolderCompletions();
       const folder = String(inputEl ? inputEl.value : "").trim();
       surfaceStartFolderValue = folder;
@@ -2038,7 +2221,8 @@
         ) {
           surfaceStarting = false;
           surfaceStartError = "";
-          if (surfaceSwitcherOpen) {
+          const isRail = Boolean(surfaceStartControls && surfaceStartControls.kind === "rail");
+          if ((isRail && railStartFormOpen) || (!isRail && surfaceSwitcherOpen)) {
             surfaceStartConfirmFolder = folder;
             surfaceStartConfirmPath = typeof parsedErrBody.path === "string" && parsedErrBody.path
               ? parsedErrBody.path
@@ -2082,6 +2266,9 @@
       surfaceStartFolderValue = "";
       clearSurfaceStartConfirm();
       syncSurfaceStartControls();
+      if (railStartFormOpen) {
+        closeRailStartForm(false);
+      }
       navigateToSurface(data.url);
     }
 
@@ -2381,7 +2568,19 @@
       startErrEl.className = "surface-switcher-start-error";
       startErrEl.setAttribute("role", "alert");
 
+      const switcherControls = {
+        kind: "switcher",
+        inputEl: folderInput,
+        startBtn,
+        hintEl: startHintEl,
+        errEl: startErrEl,
+        completeListEl,
+      };
+      folderInput.addEventListener("focus", () => {
+        surfaceStartControls = switcherControls;
+      });
       folderInput.addEventListener("input", () => {
+        surfaceStartControls = switcherControls;
         surfaceStartFolderValue = folderInput.value;
         if (surfaceStartConfirmFolder !== null) {
           clearSurfaceStartConfirm();
@@ -2390,89 +2589,19 @@
         scheduleFolderCompletions(folderInput);
       });
       folderInput.addEventListener("keydown", (e) => {
-        if (!e || e.isComposing || e.keyCode === 229) return;
-        if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
-          if (typeof e.preventDefault === "function") {
-            e.preventDefault();
-          }
-          if (!folderInput.disabled) {
-            handleFolderInputTab(folderInput, Boolean(e.shiftKey));
-          }
-          return;
-        }
-        if (e.key === "Escape" && folderCompleteOpen) {
-          if (typeof e.preventDefault === "function") {
-            e.preventDefault();
-          }
-          if (typeof e.stopPropagation === "function") {
-            e.stopPropagation();
-          }
-          closeFolderCompletions();
-          return;
-        }
-        if (
-          (e.key === "ArrowDown" || e.key === "ArrowUp") &&
-          folderCompleteOpen &&
-          folderCompleteMatches.length > 0 &&
-          !e.shiftKey &&
-          !e.ctrlKey &&
-          !e.metaKey &&
-          !e.altKey
-        ) {
-          if (typeof e.preventDefault === "function") {
-            e.preventDefault();
-          }
-          const len = folderCompleteMatches.length;
-          if (e.key === "ArrowDown") {
-            folderCompleteActiveIndex = folderCompleteActiveIndex < 0
-              ? 0
-              : (folderCompleteActiveIndex + 1) % len;
-          } else {
-            folderCompleteActiveIndex = folderCompleteActiveIndex < 0
-              ? len - 1
-              : (folderCompleteActiveIndex - 1 + len) % len;
-          }
-          folderCompleteExplicitSelection = true;
-          renderFolderCompletions();
-          return;
-        }
-        if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
-          if (
-            folderCompleteOpen &&
-            folderCompleteExplicitSelection &&
-            folderCompleteActiveIndex >= 0 &&
-            folderCompleteActiveIndex < folderCompleteMatches.length
-          ) {
-            if (typeof e.preventDefault === "function") {
-              e.preventDefault();
-            }
-            applyFolderCompletion(folderInput, folderCompleteMatches[folderCompleteActiveIndex], true);
-            return;
-          }
-          if (!startBtn.disabled) {
-            if (typeof e.preventDefault === "function") {
-              e.preventDefault();
-            }
-            closeFolderCompletions();
-            startSurfaceInFolder(folderInput);
-          }
-        }
+        surfaceStartControls = switcherControls;
+        handleFolderInputKeydown(e, folderInput, startBtn, null);
       });
       startBtn.addEventListener("click", (e) => {
         if (e && typeof e.stopPropagation === "function") {
           e.stopPropagation();
         }
         if (startBtn.disabled) return;
+        surfaceStartControls = switcherControls;
         startSurfaceInFolder(folderInput);
       });
 
-      surfaceStartControls = {
-        inputEl: folderInput,
-        startBtn,
-        hintEl: startHintEl,
-        errEl: startErrEl,
-        completeListEl,
-      };
+      surfaceStartControls = switcherControls;
       syncSurfaceStartControls();
 
       startControls.appendChild(folderInput);
@@ -2706,6 +2835,17 @@
       } else {
         mapState = null;
       }
+      if (typeof invalidateGitChangesState === "function") {
+        invalidateGitChangesState();
+      } else {
+        gitChangesState = null;
+        gitChangesCount = null;
+        gitChangesExpandedPaths.clear();
+        gitChangesDiffs.clear();
+      }
+      if (typeof closeSlashCmdPopover === "function") {
+        closeSlashCmdPopover();
+      }
       if (openReportKey !== null) {
         openReportKey = null;
         lastReportReaderKey = null;
@@ -2863,6 +3003,9 @@
         if (typeof checkProviderHealth === "function") checkProviderHealth(false);
         if ((mapTab === "system" || mapTab === "data") && typeof ensureMapLoaded === "function") {
           ensureMapLoaded();
+        }
+        if (mapTab === "changes" && typeof fetchGitChanges === "function") {
+          fetchGitChanges();
         }
       }
       return true;
@@ -4116,6 +4259,9 @@
         expandInspectorPane();
       }
       if (resolved === mapTab) {
+        if (mapTab === "changes" && !gitChangesState && typeof fetchGitChanges === "function") {
+          fetchGitChanges();
+        }
         if (typeof renderMapChrome === "function") {
           renderMapChrome();
         }
@@ -4124,6 +4270,8 @@
       mapTab = resolved;
       if (mapTab === "system" || mapTab === "data") {
         ensureMapLoaded();
+      } else if (mapTab === "changes" && typeof fetchGitChanges === "function") {
+        fetchGitChanges();
       }
       renderAll(true);
     }

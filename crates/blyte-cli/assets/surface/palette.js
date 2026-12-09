@@ -283,6 +283,7 @@
         chatSearchOpen ||
         contextPopoverOpen ||
         moreMenuOpen ||
+        (typeof slashCmdPopoverOpen !== "undefined" && slashCmdPopoverOpen) ||
         (typeof atFilePopoverOpen !== "undefined" && atFilePopoverOpen)
       );
     }
@@ -394,7 +395,7 @@
             { keys: [mod + "+K"], description: "Command palette" },
             { keys: [mod + "+."], description: "Toggle inspector pane" },
             { keys: [mod + "+Shift+F"], description: "Search chat" },
-            { keys: ["Alt+1..4"], description: "Inspector tabs" },
+            { keys: ["Alt+1..5"], description: "Inspector tabs" },
             { keys: ["Alt+I"], description: "Integrations" }
           ]
         },
@@ -551,6 +552,19 @@
       switchTab(view);
     }
 
+    function navigateToChangesPane() {
+      if (openRunLogId !== null) {
+        closeRunLog(false);
+      }
+      if (openReportKey !== null) {
+        closeReport();
+      }
+      if (typeof expandInspectorPane === "function") {
+        expandInspectorPane();
+      }
+      setMapTab("changes");
+    }
+
     function buildCommandPaletteItems() {
       const items = [
         {
@@ -612,6 +626,16 @@
           disabled: false,
           hint: "",
           run: () => navigateToMapView("data")
+        },
+        {
+          id: "nav-changes",
+          group: "Panes / Navigation",
+          title: "Switch to Changes",
+          shortcut: "Alt+5",
+          keywords: "changes git diff modified uncommitted files inspector tab",
+          disabled: false,
+          hint: "",
+          run: () => navigateToChangesPane()
         },
         {
           id: "nav-integrations",
@@ -1143,6 +1167,13 @@
         closeChatSearch(true);
         return true;
       }
+      if (typeof slashCmdPopoverOpen !== "undefined" && slashCmdPopoverOpen) {
+        preventEventDefault(e);
+        if (typeof closeSlashCmdPopover === "function") {
+          closeSlashCmdPopover();
+        }
+        return true;
+      }
       if (typeof atFilePopoverOpen !== "undefined" && atFilePopoverOpen) {
         preventEventDefault(e);
         if (typeof closeAtFilePopover === "function") {
@@ -1177,6 +1208,20 @@
         const btn = typeof document !== "undefined" ? document.getElementById("surface-switcher") : null;
         if (btn && typeof btn.focus === "function") {
           btn.focus();
+        }
+        return true;
+      }
+      if (typeof railStartFormOpen !== "undefined" && railStartFormOpen) {
+        if (typeof folderCompleteOpen !== "undefined" && folderCompleteOpen) {
+          preventEventDefault(e);
+          if (typeof closeFolderCompletions === "function") {
+            closeFolderCompletions();
+          }
+          return true;
+        }
+        preventEventDefault(e);
+        if (typeof closeRailStartForm === "function") {
+          closeRailStartForm(true);
         }
         return true;
       }
@@ -1420,6 +1465,11 @@
         if (key === "4" || code === "Digit4") {
           preventEventDefault(e);
           navigateToRunsPane();
+          return;
+        }
+        if (key === "5" || code === "Digit5") {
+          preventEventDefault(e);
+          navigateToChangesPane();
           return;
         }
         if (keyLower === "i" || code === "KeyI") {

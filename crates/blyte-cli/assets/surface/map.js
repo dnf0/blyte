@@ -652,19 +652,25 @@
         if (stripEl) stripEl.hidden = true;
         document.getElementById("map-system").hidden = true;
         document.getElementById("map-data").hidden = true;
+        const changesEl = document.getElementById("map-changes");
+        if (changesEl) changesEl.hidden = true;
         metaBar.hidden = true;
         detailEl.hidden = true;
       } else {
         document.getElementById("map").hidden = mapTab !== "runs";
         document.getElementById("map-system").hidden = mapTab !== "system";
         document.getElementById("map-data").hidden = mapTab !== "data";
+        const changesEl = document.getElementById("map-changes");
+        if (changesEl) changesEl.hidden = mapTab !== "changes";
       }
 
       const refreshBtn = document.getElementById("map-refresh");
       if (refreshBtn) {
-        const showRefresh = !overlayOpen && (mapTab === "system" || mapTab === "data");
+        const showRefresh = !overlayOpen && (mapTab === "system" || mapTab === "data" || mapTab === "changes");
         refreshBtn.hidden = !showRefresh;
-        const isLoading = Boolean(mapState && mapState.status === "loading");
+        const isLoading = mapTab === "changes"
+          ? Boolean(gitChangesState && gitChangesState.status === "loading")
+          : Boolean(mapState && mapState.status === "loading");
         refreshBtn.disabled = isLoading;
         refreshBtn.textContent = isLoading ? "Refreshing\u2026" : "Refresh";
       }
@@ -682,7 +688,7 @@
       const outsideEl = document.getElementById("map-outside");
       const notesEl = document.getElementById("map-notes");
 
-      if (mapTab === "runs" || !mapData) {
+      if (mapTab === "runs" || mapTab === "changes" || !mapData) {
         barEl.hidden = true;
         outsideEl.hidden = true;
         notesEl.hidden = true;
@@ -1430,6 +1436,284 @@
       bodyEl.innerHTML = groupsHtml;
     }
 
+    function updateChangesTabBadge() {
+      if (typeof document === "undefined") return;
+      const tabBtn = document.getElementById("tab-changes");
+      if (!tabBtn) return;
+      const count = typeof gitChangesCount === "number" && gitChangesCount > 0 ? gitChangesCount : 0;
+      tabBtn.textContent = count > 0 ? "Changes (" + count + ")" : "Changes";
+    }
+
+    function invalidateGitChangesState() {
+      gitChangesLoadSeq += 1;
+      gitChangesState = null;
+      gitChangesCount = null;
+      gitChangesExpandedPaths.clear();
+      gitChangesDiffs.clear();
+      updateChangesTabBadge();
+    }
+
+    function changesStatusClass(status) {
+      if (status === "M") return "changes-status-m";
+      if (status === "A") return "changes-status-a";
+      if (status === "D") return "changes-status-d";
+      if (status === "R") return "changes-status-r";
+      return "changes-status-u";
+    }
+
+    async function fetchGitFileDiff(path) {
+      if (typeof path !== "string" || !path || typeof fetch !== "function") return;
+      const reqGen = surfaceSwitchGeneration;
+      const reqSeq = gitChangesLoadSeq;
+      gitChangesDiffs.set(path, { loading: true, diff: "", truncated: false, error: null });
+      renderChangesTab();
+      const route = apiUrl("/api/git/diff?path=" + encodeURIComponent(path));
+      let res;
+      try {
+        res = await fetchWithRetry(route);
+      } catch (err) {
+        if (reqGen !== surfaceSwitchGeneration || reqSeq !== gitChangesLoadSeq) return;
+        gitChangesDiffs.set(path, {
+          loading: false,
+          diff: "",
+          truncated: false,
+          error: "/api/git/diff failed: " + (err && err.message ? err.message : String(err)),
+        });
+        renderChangesTab();
+        return;
+      }
+      if (reqGen !== surfaceSwitchGeneration || reqSeq !== gitChangesLoadSeq) return;
+      if (!res || !res.ok) {
+        const errMsg = res ? await parseErrorPayload(res, "/api/git/diff") : "/api/git/diff failed";
+        if (reqGen !== surfaceSwitchGeneration || reqSeq !== gitChangesLoadSeq) return;
+        gitChangesDiffs.set(path, { loading: false, diff: "", truncated: false, error: errMsg });
+        renderChangesTab();
+        return;
+      }
+      let data;
+      try {
+        data = await res.json();
+      } catch (err) {
+        if (reqGen !== surfaceSwitchGeneration || reqSeq !== gitChangesLoadSeq) return;
+        gitChangesDiffs.set(path, {
+          loading: false,
+          diff: "",
+          truncated: false,
+          error: "/api/git/diff returned invalid JSON: " + (err && err.message ? err.message : String(err)),
+        });
+        renderChangesTab();
+        return;
+      }
+      if (reqGen !== surfaceSwitchGeneration || reqSeq !== gitChangesLoadSeq) return;
+      if (!isPlainObject(data) || typeof data.diff !== "string") {
+        gitChangesDiffs.set(path, {
+          loading: false,
+          diff: "",
+          truncated: false,
+          error: "/api/git/diff response missing diff field",
+        });
+        renderChangesTab();
+        return;
+      }
+      gitChangesDiffs.set(path, {
+        loading: false,
+        diff: data.diff,
+        truncated: Boolean(data.truncated),
+        error: null,
+      });
+      renderChangesTab();
+    }
+
+    function toggleGitChangeFile(path) {
+      if (typeof path !== "string" || !path) return;
+      if (gitChangesExpandedPaths.has(path)) {
+        gitChangesExpandedPaths.delete(path);
+        renderChangesTab();
+        return;
+      }
+      gitChangesExpandedPaths.add(path);
+      const existing = gitChangesDiffs.get(path);
+      if (!existing || existing.error) {
+        fetchGitFileDiff(path);
+      } else {
+        renderChangesTab();
+      }
+    }
+
+    async function fetchGitChanges() {
+      if (typeof fetch !== "function") return;
+      const reqGen = surfaceSwitchGeneration;
+      const reqSeq = ++gitChangesLoadSeq;
+      gitChangesState = { status: "loading" };
+      gitChangesDiffs.clear();
+      renderMapChrome();
+      renderChangesTab();
+      const route = apiUrl("/api/git/changes");
+      let res;
+      try {
+        res = await fetchWithRetry(route);
+      } catch (err) {
+        if (reqGen !== surfaceSwitchGeneration || reqSeq !== gitChangesLoadSeq) return;
+        if (pollingStopped) {
+          gitChangesState = null;
+          return;
+        }
+        gitChangesState = {
+          status: "error",
+          error: "/api/git/changes failed: " + (err && err.message ? err.message : String(err)),
+        };
+        renderMapChrome();
+        renderChangesTab();
+        return;
+      }
+      if (reqGen !== surfaceSwitchGeneration || reqSeq !== gitChangesLoadSeq) return;
+      if (!res || !res.ok) {
+        const errMsg = res ? await parseErrorPayload(res, "/api/git/changes") : "/api/git/changes failed";
+        if (reqGen !== surfaceSwitchGeneration || reqSeq !== gitChangesLoadSeq) return;
+        gitChangesState = { status: "error", error: errMsg };
+        renderMapChrome();
+        renderChangesTab();
+        return;
+      }
+      let data;
+      try {
+        data = await res.json();
+      } catch (err) {
+        if (reqGen !== surfaceSwitchGeneration || reqSeq !== gitChangesLoadSeq) return;
+        gitChangesState = {
+          status: "error",
+          error: "/api/git/changes returned invalid JSON: " + (err && err.message ? err.message : String(err)),
+        };
+        renderMapChrome();
+        renderChangesTab();
+        return;
+      }
+      if (reqGen !== surfaceSwitchGeneration || reqSeq !== gitChangesLoadSeq) return;
+      if (!isPlainObject(data) || typeof data.is_git !== "boolean" || !Array.isArray(data.files)) {
+        gitChangesState = { status: "error", error: "/api/git/changes response missing required fields" };
+        renderMapChrome();
+        renderChangesTab();
+        return;
+      }
+      gitChangesState = { status: "ok", data };
+      gitChangesCount = data.is_git ? data.files.length : 0;
+      const validPaths = new Set(data.files.map(f => isPlainObject(f) && typeof f.path === "string" ? f.path : ""));
+      for (const p of Array.from(gitChangesExpandedPaths)) {
+        if (!validPaths.has(p)) {
+          gitChangesExpandedPaths.delete(p);
+        }
+      }
+      updateChangesTabBadge();
+      renderMapChrome();
+      renderChangesTab();
+      for (const p of Array.from(gitChangesExpandedPaths)) {
+        fetchGitFileDiff(p);
+      }
+    }
+
+    function renderChangesTab() {
+      if (typeof document === "undefined") return;
+      if (mapTab !== "changes") return;
+      const changesEl = document.getElementById("map-changes");
+      if (!changesEl) return;
+
+      const entry = gitChangesState;
+      if (!entry) {
+        fetchGitChanges();
+        return;
+      }
+      if (entry.status === "loading") {
+        changesEl.innerHTML = '<div class="map-loading">Loading changes\u2026</div>';
+        return;
+      }
+      if (entry.status === "error") {
+        changesEl.innerHTML =
+          '<div class="map-error">' +
+            '<span class="map-error-text">' + escapeHtml(entry.error) + '</span>' +
+            '<button type="button" class="btn btn-ghost map-retry-btn" data-changes-retry="1">Retry</button>' +
+          '</div>';
+        return;
+      }
+
+      const data = entry.data;
+      if (!data.is_git) {
+        changesEl.innerHTML = '<div class="changes-empty">Not a git repository</div>';
+        return;
+      }
+
+      const branchHtml = typeof data.branch === "string" && data.branch.trim()
+        ? '<span class="changes-branch">' + escapeHtml(data.branch.trim()) + '</span>'
+        : '<span class="changes-branch">detached</span>';
+
+      if (data.files.length === 0) {
+        changesEl.innerHTML =
+          '<div class="changes-head">' +
+            branchHtml +
+            '<span class="changes-summary nums">0 files</span>' +
+          '</div>' +
+          '<div class="changes-empty">Working tree clean</div>';
+        return;
+      }
+
+      const countLabel = data.files.length === 1 ? "1 file" : String(data.files.length) + " files";
+      const headHtml =
+        '<div class="changes-head">' +
+          branchHtml +
+          '<span class="changes-summary nums">' + escapeHtml(countLabel) + (data.truncated ? " (truncated)" : "") + '</span>' +
+        '</div>';
+
+      const rowsHtml = data.files.map(file => {
+        if (!isPlainObject(file) || typeof file.path !== "string") return "";
+        const path = file.path;
+        const status = typeof file.status === "string" && file.status ? file.status : "M";
+        const ins = typeof file.insertions === "number" && Number.isFinite(file.insertions) ? file.insertions : 0;
+        const del = typeof file.deletions === "number" && Number.isFinite(file.deletions) ? file.deletions : 0;
+        const isExpanded = gitChangesExpandedPaths.has(path);
+        const stagedHtml = file.staged === true
+          ? '<span class="changes-staged-badge">staged</span>'
+          : "";
+        const statParts = [];
+        if (ins > 0 || del === 0) {
+          if (ins > 0) {
+            statParts.push('<span class="diffstat-ins">+' + escapeHtml(String(ins)) + '</span>');
+          }
+        }
+        if (del > 0) {
+          statParts.push('<span class="diffstat-del">-' + escapeHtml(String(del)) + '</span>');
+        }
+        const diffstatHtml = statParts.length > 0
+          ? '<span class="changes-diffstat nums">' + statParts.join(" ") + '</span>'
+          : "";
+        let diffBodyHtml = "";
+        if (isExpanded) {
+          const diffRec = gitChangesDiffs.get(path);
+          if (!diffRec || diffRec.loading) {
+            diffBodyHtml = '<div class="changes-file-diff"><div class="map-detail-empty">Loading diff\u2026</div></div>';
+          } else if (diffRec.error) {
+            diffBodyHtml = '<div class="changes-file-diff"><div class="card-error">' + escapeHtml(diffRec.error) + '</div></div>';
+          } else {
+            const truncHtml = diffRec.truncated
+              ? '<div class="changes-truncated-note">Diff truncated</div>'
+              : "";
+            diffBodyHtml = '<div class="changes-file-diff">' + renderUnifiedDiffLinesHtml(diffRec.diff) + truncHtml + '</div>';
+          }
+        }
+        return (
+          '<div class="changes-file-card" data-change-file="' + escapeHtml(path) + '">' +
+            '<button type="button" class="changes-file-row" data-change-path="' + escapeHtml(path) + '" aria-expanded="' + (isExpanded ? "true" : "false") + '">' +
+              '<span class="changes-status ' + changesStatusClass(status) + '">' + escapeHtml(status) + '</span>' +
+              stagedHtml +
+              '<span class="changes-file-path mono" title="' + escapeHtml(path) + '">' + escapeHtml(path) + '</span>' +
+              diffstatHtml +
+            '</button>' +
+            diffBodyHtml +
+          '</div>'
+        );
+      }).join("");
+
+      changesEl.innerHTML = headHtml + '<div class="changes-list">' + rowsHtml + '</div>';
+    }
+
     function renderMapPane(state, force) {
       renderMapChrome();
       if (openReportKey !== null) {
@@ -1449,5 +1733,9 @@
         renderSystemTab(state, force);
       } else if (mapTab === "data") {
         renderDataTab(state, force);
+      } else if (mapTab === "changes") {
+        renderMapMeta(null, null, force);
+        renderMapDetail(null);
+        renderChangesTab();
       }
     }

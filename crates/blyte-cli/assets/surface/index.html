@@ -14,8 +14,17 @@
     <aside id="workspace-rail" class="workspace-rail" aria-label="Running surfaces" hidden>
       <div class="workspace-rail-head">
         <span class="workspace-rail-title">Surfaces</span>
-        <button id="workspace-rail-add" class="workspace-rail-add" type="button" title="Open or create surface (Cmd+Shift+O)" aria-label="Open or create surface">+</button>
+        <button id="workspace-rail-add" class="workspace-rail-add" type="button" title="Open or create surface (Cmd+Shift+O)" aria-label="Open or create surface" aria-expanded="false" aria-controls="rail-start-form">+</button>
       </div>
+      <form id="rail-start-form" class="rail-start-form" hidden>
+        <div class="rail-start-controls">
+          <input id="rail-start-folder" class="surface-switcher-start-input rail-start-input mono" type="text" placeholder="/path/to/folder" autocomplete="off" spellcheck="false">
+          <button id="rail-start-submit" class="surface-switcher-start-btn rail-start-btn" type="button">Start</button>
+        </div>
+        <div id="rail-start-completions" class="surface-switcher-completions rail-start-completions" role="listbox" aria-label="Matching folders" hidden></div>
+        <div id="rail-start-hint" class="surface-switcher-start-hint rail-start-hint" role="status" hidden></div>
+        <div id="rail-start-error" class="surface-switcher-start-error rail-start-error" role="alert" hidden></div>
+      </form>
       <div id="workspace-rail-list" class="workspace-rail-list" role="list"></div>
     </aside>
     <div id="app" class="shell">
@@ -297,6 +306,7 @@
             <span class="composer-shell-note">Runs in the repository root and triggers a model response when finished</span>
           </div>
           <form id="conversation-form" class="composer">
+            <div id="slash-cmd-popover" class="slash-cmd-popover" role="listbox" aria-label="Slash commands" hidden></div>
             <div id="at-file-popover" class="at-file-popover" role="listbox" aria-label="File suggestions" hidden></div>
             <div class="composer-row">
               <textarea id="conversation-input" rows="3" placeholder="Message the conversation model... (Shift+Return for a new line, or start with ! to run a shell command)" autocomplete="off"></textarea>
@@ -327,6 +337,7 @@
           <div id="map-tabs" role="tablist" aria-label="Map view">
             <button type="button" id="tab-runs" class="mode-btn active" data-map-tab="runs" data-tab="runs" role="tab" aria-selected="true">Runs</button>
             <button type="button" id="tab-map" class="mode-btn" data-map-tab="map" data-tab="map" role="tab" aria-selected="false">Map</button>
+            <button type="button" id="tab-changes" class="mode-btn" data-map-tab="changes" data-tab="changes" role="tab" aria-selected="false">Changes</button>
           </div>
           <div id="map-view-switch" class="map-view-switch" role="group" aria-label="Map view mode" hidden>
             <button type="button" id="map-view-system" class="map-view-btn active" data-map-view="system" aria-pressed="true">System</button>
@@ -356,6 +367,7 @@
           </div>
           <div id="map-data-body" class="map-data-body"></div>
         </div>
+        <div id="map-changes" class="map-panel map-changes" hidden></div>
         <div id="map-detail" class="map-detail" hidden></div>
         <div id="report-reader" hidden></div>
         <div id="run-log-drawer" hidden></div>
