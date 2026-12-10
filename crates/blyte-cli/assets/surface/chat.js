@@ -5471,7 +5471,7 @@
           activityEl.scrollTop = 0;
         }
       }
-      if (!isPrepend && ((sawDecision && initialEventsLoaded) || (!isReplay && sawRunsTrigger))) {
+      if (!isPrepend && initialEventsLoaded && (sawDecision || (!isReplay && sawRunsTrigger))) {
         fetchRuns();
       }
       if (!isPrepend && !isReplay && sawGitChangeTrigger && typeof refreshGitChangesCount === "function") {

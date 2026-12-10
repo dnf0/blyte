@@ -30541,6 +30541,7 @@ globalThis.fetch = async (url) => {
 };
 
 (async () => {
+  initialEventsLoaded = true;
   const flush = () => new Promise(resolve => setTimeout(resolve, 10));
   const ts = 1796919000;
   applyLogEntries([
