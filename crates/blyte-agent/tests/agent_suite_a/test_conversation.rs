@@ -416,7 +416,7 @@ fn runner_propagates_tool_outcome_images_into_tool_result_messages() {
 fn conversation_mode_omits_budget_signal_even_with_limits() {
     let dir = tempfile::tempdir().unwrap();
     let p = Scripted {
-        replies: Mutex::new(vec![Response {
+        script: Mutex::new(vec![Response {
             text: "hi".into(),
             ..Default::default()
         }]),
