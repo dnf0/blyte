@@ -2228,3 +2228,265 @@ exit 1
         fail_report.output_tail
     );
 }
+
+#[test]
+fn gh_users_maps_origin_owner_and_explicit_gh_user_overrides() {
+    let _lock = GH_USER_ENV_LOCK.lock().unwrap();
+    let _env = EnvGuard::new(&["GH_TOKEN", "BLYTE_CONFIG", "XDG_CONFIG_HOME", "PATH"]);
+
+    let bin_tmp = tempfile::tempdir().unwrap();
+    let xdg_dir = bin_tmp.path().join("xdg");
+    let blyte_xdg = xdg_dir.join("blyte");
+    let bin_dir = bin_tmp.path().join("bin");
+    std::fs::create_dir_all(&blyte_xdg).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    std::fs::write(
+        blyte_xdg.join("config.toml"),
+        r#"
+[surface.gh_users]
+dnf0 = "dnf0"
+acme-corp = "work-acct"
+"#,
+    )
+    .unwrap();
+
+    let log_file = bin_tmp.path().join("gh-calls.log");
+    let fake_gh = bin_dir.join("gh");
+    let token_dnf0 = "mock-token-for-dnf0-mapped";
+    let token_work = "mock-token-for-work-mapped";
+    let token_override = "mock-token-for-explicit-override";
+    let pr_json = r#"{"number":91,"state":"OPEN","isDraft":false,"title":"feat: mapped","headRefName":"feat/mapped","headRefOid":"0123456789abcdef0123456789abcdef01234567","baseRefName":"main","mergeable":"MERGEABLE"}"#;
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s|%s|%s\n' "$*" "${{GH_PROMPT_DISABLED:-}}" "${{GH_TOKEN:-}}" >> '{log}'
+if [ "$1" = "auth" ] && [ "$2" = "token" ] && [ "$3" = "--user" ]; then
+  case "$4" in
+    dnf0) printf '%s\n' '{token_dnf0}'; exit 0 ;;
+    work-acct) printf '%s\n' '{token_work}'; exit 0 ;;
+    override-acct) printf '%s\n' '{token_override}'; exit 0 ;;
+    *) echo "unexpected gh user: $4" >&2; exit 1 ;;
+  esac
+fi
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  printf '%s\n' '{pr_json}'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "create" ]; then
+  printf 'https://github.com/dnf0/verve/pull/91\n'
+  exit 0
+fi
+echo "unexpected gh args: $*" >&2
+exit 1
+"#,
+        log = log_file.display(),
+        token_dnf0 = token_dnf0,
+        token_work = token_work,
+        token_override = token_override,
+        pr_json = pr_json
+    );
+    write_executable(&fake_gh, &script);
+
+    let current_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![bin_dir];
+    paths.extend(std::env::split_paths(&current_path));
+    let joined_path = std::env::join_paths(paths).unwrap();
+
+    std::env::remove_var("GH_TOKEN");
+    std::env::remove_var("BLYTE_CONFIG");
+    std::env::set_var("XDG_CONFIG_HOME", &xdg_dir);
+    std::env::set_var("PATH", joined_path);
+
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+    git(&work, &["remote", "set-head", "origin", "main"]);
+    git(&work, &["checkout", "-b", "feat/mapped"]);
+    std::fs::write(work.join("mapped.txt"), "mapped\n").unwrap();
+    git(&work, &["add", "mapped.txt"]);
+    git(&work, &["commit", "--no-gpg-sign", "-m", "feat: mapped"]);
+    let commit = git(&work, &["rev-parse", "HEAD"]);
+    git(
+        &work,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "git@github-dnf0:DNF0/verve.git",
+        ],
+    );
+
+    let url = "https://github.com/dnf0/verve/pull/91";
+    let info = view_pull_request_with_gh(&work, fake_gh.to_str().unwrap(), url).unwrap();
+    assert_eq!(info.number, 91);
+    merge_pull_request_with_gh(&work, fake_gh.to_str().unwrap(), url, &commit).unwrap();
+    let opened = blyte_cli::publish::open_pull_request_with_gh(
+        &work,
+        "feat/mapped",
+        "feat: mapped owner",
+        "body",
+        fake_gh.as_os_str(),
+    )
+    .unwrap();
+    assert_eq!(opened, url);
+
+    let captured = bin_tmp.path().join("captured-land-check-token.txt");
+    let report = run_land_check(
+        &work,
+        &format!("printf '%s' \"$GH_TOKEN\" > '{}'", captured.display()),
+        91,
+        &commit,
+    )
+    .unwrap();
+    assert!(report.passed, "expected land_check pass, got: {report:?}");
+    assert_eq!(std::fs::read_to_string(&captured).unwrap(), token_dnf0);
+
+    git(
+        &work,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/Acme-Corp/service.git",
+        ],
+    );
+    let info_work = view_pull_request_with_gh(&work, fake_gh.to_str().unwrap(), url).unwrap();
+    assert_eq!(info_work.number, 91);
+
+    let captured_work = bin_tmp.path().join("captured-work-token.txt");
+    let report_work = run_land_check(
+        &work,
+        &format!("printf '%s' \"$GH_TOKEN\" > '{}'", captured_work.display()),
+        92,
+        &commit,
+    )
+    .unwrap();
+    assert!(report_work.passed);
+    assert_eq!(std::fs::read_to_string(&captured_work).unwrap(), token_work);
+
+    std::fs::write(
+        work.join("blyte.toml"),
+        "[surface]\ngh_user = \"override-acct\"\n",
+    )
+    .unwrap();
+    let info_override = view_pull_request_with_gh(&work, fake_gh.to_str().unwrap(), url).unwrap();
+    assert_eq!(info_override.number, 91);
+
+    let captured_override = bin_tmp.path().join("captured-override-token.txt");
+    let report_override = run_land_check(
+        &work,
+        &format!(
+            "printf '%s' \"$GH_TOKEN\" > '{}'",
+            captured_override.display()
+        ),
+        93,
+        &commit,
+    )
+    .unwrap();
+    assert!(report_override.passed);
+    assert_eq!(
+        std::fs::read_to_string(&captured_override).unwrap(),
+        token_override
+    );
+
+    let lines: Vec<String> = std::fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert!(
+        lines.iter().any(|l| l == "auth token --user dnf0|1|"),
+        "expected gh auth token --user dnf0 call, got: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("pr create ") && l.ends_with(&format!("|1|{token_dnf0}"))),
+        "expected pr create with dnf0 token, got: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l == "auth token --user work-acct|1|"),
+        "expected gh auth token --user work-acct call, got: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("pr view ") && l.ends_with(&format!("|1|{token_work}"))),
+        "expected pr view with work-acct token, got: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l == "auth token --user override-acct|1|"),
+        "expected explicit gh_user override auth token call, got: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("pr view ") && l.ends_with(&format!("|1|{token_override}"))),
+        "expected pr view with override token, got: {lines:?}"
+    );
+
+    std::fs::remove_file(work.join("blyte.toml")).unwrap();
+    git(
+        &work,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/unmapped-org/repo.git",
+        ],
+    );
+    let before_unmapped = lines.len();
+    let info_unmapped = view_pull_request_with_gh(&work, fake_gh.to_str().unwrap(), url).unwrap();
+    assert_eq!(info_unmapped.number, 91);
+    let lines_after_unmapped: Vec<String> = std::fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        lines_after_unmapped.len(),
+        before_unmapped + 1,
+        "unmapped origin owner must not call gh auth token, got: {lines_after_unmapped:?}"
+    );
+    assert!(
+        lines_after_unmapped.last().unwrap().starts_with("pr view ")
+            && lines_after_unmapped.last().unwrap().ends_with("|1|"),
+        "expected pr view with empty GH_TOKEN for unmapped owner, got: {:?}",
+        lines_after_unmapped.last()
+    );
+
+    git(
+        &work,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/acme-corp/service.git",
+        ],
+    );
+    std::env::set_var("GH_TOKEN", "env-token-wins");
+    let before_env = lines_after_unmapped.len();
+    let info_env = view_pull_request_with_gh(&work, fake_gh.to_str().unwrap(), url).unwrap();
+    assert_eq!(info_env.number, 91);
+    let lines_after_env: Vec<String> = std::fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        lines_after_env.len(),
+        before_env + 1,
+        "explicit GH_TOKEN must bypass gh auth token even when gh_users matches, got: {lines_after_env:?}"
+    );
+    assert!(
+        lines_after_env
+            .last()
+            .unwrap()
+            .ends_with("|1|env-token-wins"),
+        "expected env GH_TOKEN to be preserved, got: {:?}",
+        lines_after_env.last()
+    );
+}

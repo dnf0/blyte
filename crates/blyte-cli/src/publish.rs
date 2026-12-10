@@ -225,8 +225,92 @@ pub(crate) fn is_gh_auth_error(out: &Output) -> bool {
     .any(|needle| combined.contains(needle))
 }
 
-fn gh_token_env_is_set() -> bool {
+pub(crate) fn gh_token_env_is_set() -> bool {
     std::env::var_os("GH_TOKEN").is_some_and(|v| !v.is_empty())
+}
+
+/// Extracts the ASCII-lowercased repository owner from a git remote URL across
+/// SSH SCP-style (`git@github.com:owner/repo.git`, `git@github-alias:owner/repo.git`),
+/// SSH URL (`ssh://git@github.com/owner/repo.git`), and HTTP(S)/git URLs
+/// (`https://github.com/owner/repo.git`, `https://github.com/owner/repo`).
+pub fn parse_git_remote_owner(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let path = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if !matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "https" | "http" | "ssh" | "git"
+        ) {
+            return None;
+        }
+        let (authority, path_after_host) = rest.split_once('/')?;
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return None;
+        }
+        path_after_host
+    } else {
+        let (host_part, path_after_colon) = trimmed.split_once(':')?;
+        if host_part.is_empty()
+            || host_part.contains('/')
+            || host_part.contains('\\')
+            || host_part
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return None;
+        }
+        let host = host_part.rsplit_once('@').map_or(host_part, |(_, h)| h);
+        if host.is_empty() {
+            return None;
+        }
+        path_after_colon
+    };
+
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let path = path.trim_matches('/');
+    let (owner, repo) = path.split_once('/')?;
+    if repo.contains('/') {
+        return None;
+    }
+    let repo_name = repo.strip_suffix(".git").unwrap_or(repo);
+    if owner.is_empty()
+        || repo_name.is_empty()
+        || owner == "."
+        || owner == ".."
+        || repo_name == "."
+        || repo_name == ".."
+        || owner.chars().any(|c| c.is_whitespace() || c.is_control())
+        || repo_name
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    Some(owner.to_ascii_lowercase())
+}
+
+/// Resolves the effective GitHub CLI username for `root` from `[surface]` configuration.
+///
+/// Explicit `[surface] gh_user` always wins. Otherwise, when `[surface.gh_users]` is non-empty,
+/// reads `origin`'s remote URL and looks up its lowercased owner. Spawns no subprocesses when
+/// `gh_user` is unset and `gh_users` is empty.
+pub fn resolve_gh_user_for_repo(
+    root: &Path,
+    surface: &crate::config::SurfaceConfig,
+) -> Option<String> {
+    if let Some(user) = surface.gh_user.as_deref().filter(|u| !u.is_empty()) {
+        return Some(user.to_string());
+    }
+    if surface.gh_users.is_empty() {
+        return None;
+    }
+    let url = origin_remote_url(root).ok()?;
+    let owner = parse_git_remote_owner(&url)?;
+    surface.gh_users.get(&owner).cloned()
 }
 
 pub(crate) fn redact_token(text: &str, token: Option<&str>) -> String {
@@ -295,18 +379,18 @@ pub(crate) fn resolve_gh_token_if_unset(
             stderr
         };
         return Err(format!(
-            "could not obtain GitHub token for [surface] gh_user '{user}' (run `gh auth login` to authenticate '{user}'): {detail}"
+            "could not obtain GitHub token for GitHub account '{user}' (run `gh auth login` to authenticate '{user}'): {detail}"
         ));
     }
     let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if token.is_empty() {
         return Err(format!(
-            "gh auth token returned an empty token for [surface] gh_user '{user}' (run `gh auth login` to authenticate '{user}')"
+            "gh auth token returned an empty token for GitHub account '{user}' (run `gh auth login` to authenticate '{user}')"
         ));
     }
     if token.contains(['\0', '\n', '\r']) {
         return Err(format!(
-            "gh auth token returned an invalid token for [surface] gh_user '{user}' (run `gh auth login` to authenticate '{user}')"
+            "gh auth token returned an invalid token for GitHub account '{user}' (run `gh auth login` to authenticate '{user}')"
         ));
     }
     Ok(Some(token))
@@ -316,7 +400,8 @@ fn resolve_gh_token(root: &Path, gh_bin: &OsStr) -> Result<Option<String>, Strin
     if gh_token_env_is_set() {
         return Ok(None);
     }
-    let gh_user = crate::config::load_with_fallback(root)?.and_then(|(cfg, _)| cfg.surface.gh_user);
+    let gh_user = crate::config::load_with_fallback(root)?
+        .and_then(|(cfg, _)| resolve_gh_user_for_repo(root, &cfg.surface));
     match gh_user.as_deref() {
         Some(user) => resolve_gh_token_if_unset(root, gh_bin, user),
         None => Ok(None),
@@ -794,5 +879,111 @@ pub fn edit_pull_request_with_gh(
                 ))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_git_remote_owner;
+
+    #[test]
+    fn parse_git_remote_owner_handles_scp_ssh_urls() {
+        assert_eq!(
+            parse_git_remote_owner("git@github.com:owner/repo.git"),
+            Some("owner".to_string())
+        );
+        assert_eq!(
+            parse_git_remote_owner("git@github.com:owner/repo"),
+            Some("owner".to_string())
+        );
+        assert_eq!(
+            parse_git_remote_owner("git@github-dnf0:dnf0/verve.git"),
+            Some("dnf0".to_string())
+        );
+        assert_eq!(
+            parse_git_remote_owner("github.com:acme-corp/service.git"),
+            Some("acme-corp".to_string())
+        );
+        assert_eq!(
+            parse_git_remote_owner("git@github.com:/owner/repo.git"),
+            Some("owner".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_git_remote_owner_handles_ssh_and_https_urls() {
+        assert_eq!(
+            parse_git_remote_owner("ssh://git@github.com/owner/repo.git"),
+            Some("owner".to_string())
+        );
+        assert_eq!(
+            parse_git_remote_owner("ssh://git@github.com:22/acme-corp/repo.git"),
+            Some("acme-corp".to_string())
+        );
+        assert_eq!(
+            parse_git_remote_owner("https://github.com/owner/repo.git"),
+            Some("owner".to_string())
+        );
+        assert_eq!(
+            parse_git_remote_owner("https://github.com/owner/repo"),
+            Some("owner".to_string())
+        );
+        assert_eq!(
+            parse_git_remote_owner("https://github.com/owner/repo/"),
+            Some("owner".to_string())
+        );
+        assert_eq!(
+            parse_git_remote_owner("https://token@github.com/owner/repo.git"),
+            Some("owner".to_string())
+        );
+        assert_eq!(
+            parse_git_remote_owner("http://github.com/owner/repo"),
+            Some("owner".to_string())
+        );
+        assert_eq!(
+            parse_git_remote_owner("git://github.com/owner/repo.git"),
+            Some("owner".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_git_remote_owner_lowercases_owner_and_strips_git_suffix() {
+        assert_eq!(
+            parse_git_remote_owner("git@github-dnf0:DNF0/Verve.git"),
+            Some("dnf0".to_string())
+        );
+        assert_eq!(
+            parse_git_remote_owner("https://github.com/Acme-Corp/Platform.git"),
+            Some("acme-corp".to_string())
+        );
+        assert_eq!(
+            parse_git_remote_owner("ssh://git@github.com/MyOrg/MyRepo\n"),
+            Some("myorg".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_git_remote_owner_rejects_local_paths_and_malformed_urls() {
+        assert_eq!(parse_git_remote_owner(""), None);
+        assert_eq!(parse_git_remote_owner("   "), None);
+        assert_eq!(parse_git_remote_owner("/tmp/origin.git"), None);
+        assert_eq!(parse_git_remote_owner("./origin.git"), None);
+        assert_eq!(parse_git_remote_owner("file:///tmp/owner/repo.git"), None);
+        assert_eq!(
+            parse_git_remote_owner("https://github.com/only-owner"),
+            None
+        );
+        assert_eq!(
+            parse_git_remote_owner("https://github.com/owner/.git"),
+            None
+        );
+        assert_eq!(parse_git_remote_owner("https://github.com/owner/"), None);
+        assert_eq!(
+            parse_git_remote_owner("https://github.com/owner/repo/extra"),
+            None
+        );
+        assert_eq!(parse_git_remote_owner("git@github.com:only-one.git"), None);
+        assert_eq!(parse_git_remote_owner("git@:owner/repo.git"), None);
+        assert_eq!(parse_git_remote_owner("git@github.com:../repo.git"), None);
     }
 }

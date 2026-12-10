@@ -158,6 +158,10 @@ pub struct SurfaceConfig {
     /// when `GH_TOKEN` is not already set in the environment.
     #[serde(default)]
     pub gh_user: Option<String>,
+    /// Optional mapping from lowercase GitHub repository owner to GitHub CLI username used to
+    /// resolve `GH_TOKEN` via `gh auth token --user <user>` when `gh_user` and `GH_TOKEN` are unset.
+    #[serde(default)]
+    pub gh_users: BTreeMap<String, String>,
     #[serde(default)]
     pub auth_checks: Vec<CustomAuthCheckConfig>,
     #[serde(default = "default_true")]
@@ -179,6 +183,7 @@ impl Default for SurfaceConfig {
             publish: PublishApproval::default(),
             land_check: None,
             gh_user: None,
+            gh_users: BTreeMap::new(),
             auth_checks: Vec::new(),
             web: true,
             browser: true,
@@ -248,6 +253,8 @@ struct PartialSurfaceConfig {
     publish: Option<PublishApproval>,
     land_check: Option<String>,
     gh_user: Option<String>,
+    #[serde(default)]
+    gh_users: BTreeMap<String, String>,
     #[serde(default)]
     auth_checks: Vec<CustomAuthCheckConfig>,
     web: Option<bool>,
@@ -329,6 +336,13 @@ fn apply_partial(target: &mut RepoConfig, layer: PartialRepoConfig) {
             target.surface.gh_user = Some(gh_user);
         }
     }
+    for (owner, gh_user) in layer.surface.gh_users {
+        if gh_user.is_empty() {
+            target.surface.gh_users.remove(&owner);
+        } else {
+            target.surface.gh_users.insert(owner, gh_user);
+        }
+    }
     if !layer.surface.auth_checks.is_empty() {
         let existing = std::mem::take(&mut target.surface.auth_checks);
         target.surface.auth_checks = merge_auth_checks(existing, layer.surface.auth_checks);
@@ -393,22 +407,53 @@ fn load_partial_file(
     if let Some(raw_gh_user) = partial.surface.gh_user.as_deref() {
         partial.surface.gh_user = Some(validate_gh_user(raw_gh_user, &path.display().to_string())?);
     }
+    if !partial.surface.gh_users.is_empty() {
+        let raw_gh_users = std::mem::take(&mut partial.surface.gh_users);
+        partial.surface.gh_users = validate_gh_users(raw_gh_users, &path.display().to_string())?;
+    }
     Ok(Some((partial, content)))
 }
 
-fn validate_gh_user(raw: &str, source: &str) -> Result<String, String> {
+fn validate_gh_identifier(raw: &str, source: &str, field: &str) -> Result<String, String> {
     if raw.chars().any(|c| c.is_control() && c != '\t') {
         return Err(format!(
-            "{source}: [surface] gh_user must not contain control characters"
+            "{source}: {field} must not contain control characters"
         ));
     }
     let trimmed = raw.trim();
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(format!(
-            "{source}: [surface] gh_user must not contain whitespace or control characters"
+            "{source}: {field} must not contain whitespace or control characters"
         ));
     }
     Ok(trimmed.to_string())
+}
+
+fn validate_gh_user(raw: &str, source: &str) -> Result<String, String> {
+    validate_gh_identifier(raw, source, "[surface] gh_user")
+}
+
+fn validate_gh_users(
+    raw_map: BTreeMap<String, String>,
+    source: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut normalized = BTreeMap::new();
+    for (raw_owner, raw_user) in raw_map {
+        let owner = validate_gh_identifier(&raw_owner, source, "[surface.gh_users] owner key")?
+            .to_ascii_lowercase();
+        if owner.is_empty() {
+            return Err(format!(
+                "{source}: [surface.gh_users] owner key must not be empty"
+            ));
+        }
+        let user = validate_gh_identifier(
+            &raw_user,
+            source,
+            &format!("[surface.gh_users] username for owner `{owner}`"),
+        )?;
+        normalized.insert(owner, user);
+    }
+    Ok(normalized)
 }
 
 /// Resolves the user global config path from explicit `XDG_CONFIG_HOME` / `HOME` values.

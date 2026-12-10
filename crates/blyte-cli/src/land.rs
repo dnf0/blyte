@@ -585,9 +585,13 @@ pub fn run_land_check_with_timeout(
     let (dispatch_cfg, surface_cfg) = crate::config::load_with_fallback(root)?
         .map(|(cfg, _)| (cfg.dispatch, cfg.surface))
         .unwrap_or_default();
-    let gh_token = match surface_cfg.gh_user.as_deref() {
-        Some(user) => crate::publish::resolve_gh_token_if_unset(root, OsStr::new("gh"), user)?,
-        None => None,
+    let gh_token = if crate::publish::gh_token_env_is_set() {
+        None
+    } else {
+        match crate::publish::resolve_gh_user_for_repo(root, &surface_cfg) {
+            Some(user) => crate::publish::resolve_gh_token_if_unset(root, OsStr::new("gh"), &user)?,
+            None => None,
+        }
     };
 
     let lock_path = land_check_lock_path(root);
