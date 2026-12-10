@@ -12,6 +12,7 @@ mod test_dispatch_base_check;
 mod test_dispatch_plan_task;
 mod test_dispatch_reuse;
 mod test_dispatch_session;
+mod test_docs_contract;
 mod test_in_place_review;
 mod test_include_default_process;
 mod test_init_ci_setup;

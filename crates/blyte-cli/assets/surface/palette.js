@@ -395,7 +395,7 @@
             { keys: [mod + "+K"], description: "Command palette" },
             { keys: [mod + "+."], description: "Toggle inspector pane" },
             { keys: [mod + "+Shift+F"], description: "Search chat" },
-            { keys: ["Alt+1..5"], description: "Inspector tabs" },
+            { keys: ["Alt+1..5"], description: "Design / Review / Activity / Runs / Changes" },
             { keys: ["Alt+I"], description: "Integrations" }
           ]
         },
