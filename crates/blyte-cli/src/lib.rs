@@ -23,6 +23,7 @@ pub mod http;
 pub mod in_place_review;
 pub mod init;
 pub mod instructions_cmd;
+pub mod issues;
 pub mod keep_awake;
 pub mod land;
 pub mod live_runs;
