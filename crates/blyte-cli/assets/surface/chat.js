@@ -1284,6 +1284,20 @@
         }
         return true;
       }
+      const approvalCmdToggle = e.target.closest("[data-toggle-approval-cmd]");
+      if (approvalCmdToggle) {
+        const card = typeof approvalCmdToggle.closest === "function" ? approvalCmdToggle.closest(".entry-approval") : null;
+        const cmdEl = card && typeof card.querySelector === "function" ? card.querySelector(".approval-command") : null;
+        if (cmdEl && cmdEl.classList && typeof cmdEl.classList.toggle === "function") {
+          const expanded = cmdEl.classList.toggle("is-expanded");
+          const totalLines = approvalCmdToggle.getAttribute("data-approval-lines");
+          approvalCmdToggle.textContent = expanded
+            ? "Collapse"
+            : (totalLines ? "Expand (" + totalLines + " lines)" : "Expand");
+          approvalCmdToggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+        }
+        return true;
+      }
       return false;
     }
 
