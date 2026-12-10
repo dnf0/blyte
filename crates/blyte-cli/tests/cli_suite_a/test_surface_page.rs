@@ -29612,6 +29612,83 @@ assert.strictEqual(
 }
 
 #[test]
+fn shell_history_is_scoped_per_surface_and_reload_all_skipped_busy_stays_out_of_header_error() {
+    let harness = r##"
+const assert = require("node:assert");
+
+const storageMap = new Map();
+global.window = {
+  localStorage: {
+    getItem(k) { return storageMap.has(k) ? storageMap.get(k) : null; },
+    setItem(k, v) { storageMap.set(k, String(v)); },
+  },
+};
+
+const headerErrEl = { textContent: "", hidden: true };
+global.document = {
+  getElementById(id) {
+    if (id === "header-error") return headerErrEl;
+    return null;
+  },
+};
+
+hostSurfaceId = "surf-alpha";
+activeSurfaceId = "surf-alpha";
+recordShellHistoryCommand("! gh pr checks 123");
+assert.deepStrictEqual(readPersistedShellHistory(), ["! gh pr checks 123"]);
+assert.ok(storageMap.has("blyte.shellHistory.surf-alpha"));
+
+activeSurfaceId = "surf-beta";
+assert.deepStrictEqual(readPersistedShellHistory(), [], "surf-beta must not see surf-alpha shell history");
+recordShellHistoryCommand("! pytest -q");
+assert.deepStrictEqual(readPersistedShellHistory(), ["! pytest -q"]);
+
+activeSurfaceId = "surf-alpha";
+assert.deepStrictEqual(readPersistedShellHistory(), ["! gh pr checks 123"], "surf-alpha shell history must stay intact");
+
+(async () => {
+  surfaceToken = "tok-1";
+  global.fetch = async () => ({
+    ok: true,
+    status: 200,
+    async json() {
+      return {
+        reloaded: [],
+        skipped: [{ id: "s1", name: "busy-1" }, { id: "s2", name: "busy-2" }],
+        failed: [],
+        self_reloading: false,
+      };
+    },
+  });
+  await reloadAllStaleSurfaces();
+  assert.strictEqual(headerErrEl.hidden, true, "Skipped N busy must not show in red #header-error");
+  assert.strictEqual(headerErrEl.textContent, "");
+  assert.strictEqual(reloadAllStaleSummary, "Skipped 2 busy");
+
+  global.fetch = async () => ({
+    ok: true,
+    status: 200,
+    async json() {
+      return {
+        reloaded: [],
+        skipped: [{ id: "s1", name: "busy-1" }],
+        failed: [{ id: "s2", name: "broken-1", error: "500" }],
+        self_reloading: false,
+      };
+    },
+  });
+  await reloadAllStaleSurfaces();
+  assert.strictEqual(headerErrEl.hidden, false, "actual reload failures must still surface in #header-error");
+  assert.ok(headerErrEl.textContent.includes("Failed to reload 1 surface"), headerErrEl.textContent);
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
 fn approval_command_blocks_scroll_by_default_and_toggle_expand_collapse() {
     let html = load_surface_html();
     assert!(html.contains(".approval-command.is-expanded"));
