@@ -25426,6 +25426,9 @@ global.fetch = async (url, opts) => {
   getEl("conversation-input").value = "! gh auth refresh -h github.com -s workflow";
   updateComposerMode();
   assert.strictEqual(getEl("conversation-form").classList.contains("shell-mode"), true);
+  composerHistory.push("! gh pr checks 999");
+  composerHistoryIndex = 0;
+  composerHistoryDraft = "draft";
   lastSeqSeen = 42;
   initialEventsLoaded = true;
   cancelledQueuedSeqs.add(7);
@@ -25458,6 +25461,9 @@ global.fetch = async (url, opts) => {
   );
   assert.strictEqual(currentHash, "#surface=surf-b");
   assert.strictEqual(cancelledQueuedSeqs.size, 0);
+  assert.strictEqual(composerHistoryIndex, -1, "composerHistoryIndex must reset on surface switch");
+  assert.strictEqual(composerHistoryDraft, "", "composerHistoryDraft must reset on surface switch");
+  assert.ok(!composerHistory.includes("! gh pr checks 999"), "composerHistory from surf-a must not bleed into surf-b");
   assert.strictEqual(getEl("conversation-input").value, "", "composer draft from surf-a must not bleed into surf-b");
   assert.strictEqual(
     getEl("conversation-form").classList.contains("shell-mode"),
