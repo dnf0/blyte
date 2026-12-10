@@ -1,3 +1,9 @@
+## v0.150.2 (2026-12-10)
+
+### Fix
+
+- **publish**: retry transient ETXTBSY when spawning gh on Linux (#747)
+
 ## v0.150.1 (2026-12-10)
 
 ### Fix
