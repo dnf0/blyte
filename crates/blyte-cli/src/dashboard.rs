@@ -1468,9 +1468,7 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
                     }
 
                     let started_at = start_val.as_ref().and_then(|v| v["started_at"].as_u64());
-                    let dispatch_pid = start_val
-                        .as_ref()
-                        .and_then(|v| v["dispatch_pid"].as_i64());
+                    let dispatch_pid = start_val.as_ref().and_then(|v| v["dispatch_pid"].as_i64());
                     let research = start_val
                         .as_ref()
                         .and_then(|v| v.get("research"))
