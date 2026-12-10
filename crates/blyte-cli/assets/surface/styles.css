@@ -3068,7 +3068,32 @@
       line-height: 1.45;
       white-space: pre-wrap;
       word-break: break-all;
+      max-height: 180px;
       overflow-x: auto;
+      overflow-y: auto;
+    }
+
+    .approval-command.is-expanded {
+      max-height: none;
+      overflow-y: visible;
+    }
+
+    .approval-command-toggle {
+      align-self: flex-start;
+      margin-top: -2px;
+      padding: 2px 8px;
+      border-radius: 4px;
+      border: 1px solid var(--color-line-dark);
+      background: transparent;
+      color: var(--color-muted);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      cursor: pointer;
+    }
+
+    .approval-command-toggle:hover {
+      color: var(--color-strong);
+      border-color: var(--color-muted);
     }
 
     .approval-actions {

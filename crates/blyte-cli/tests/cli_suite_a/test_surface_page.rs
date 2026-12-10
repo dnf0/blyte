@@ -29612,6 +29612,90 @@ assert.strictEqual(
 }
 
 #[test]
+fn approval_command_blocks_scroll_by_default_and_toggle_expand_collapse() {
+    let html = load_surface_html();
+    assert!(html.contains(".approval-command.is-expanded"));
+    assert!(html.contains("max-height: 180px;"));
+
+    let harness = r##"
+const assert = require("node:assert");
+
+const shortHtml = renderEntry({
+  seq: 1,
+  ts: 1700000000,
+  kind: "approval_requested",
+  id: "approval-1",
+  command: "echo hi",
+  reason: "Quick check",
+});
+assert.ok(shortHtml.includes('<pre class="approval-command">echo hi</pre>'), shortHtml);
+assert.ok(!shortHtml.includes('data-toggle-approval-cmd="1"'), "short command must not render toggle");
+
+const longLines = Array.from({ length: 14 }, (_, i) => "echo line_" + (i + 1)).join("\n");
+const longHtml = renderEntry({
+  seq: 2,
+  ts: 1700000001,
+  kind: "approval_requested",
+  id: "approval-2",
+  command: longLines,
+  reason: "Multi-line script",
+});
+assert.ok(longHtml.includes('data-toggle-approval-cmd="1"'), longHtml);
+assert.ok(longHtml.includes('data-approval-lines="14"'), longHtml);
+assert.ok(longHtml.includes('Expand (14 lines)</button>'), longHtml);
+
+const longSingleLineHtml = renderEntry({
+  seq: 3,
+  ts: 1700000002,
+  kind: "approval_requested",
+  id: "approval-3",
+  command: "echo " + "x".repeat(650),
+  reason: "Long single-line command",
+});
+assert.ok(longSingleLineHtml.includes('data-toggle-approval-cmd="1"'), longSingleLineHtml);
+assert.ok(longSingleLineHtml.includes('Expand (1 lines)</button>'), longSingleLineHtml);
+
+const classes = new Set();
+const attrs = new Map([["data-approval-lines", "14"], ["aria-expanded", "false"]]);
+const cmdEl = {
+  classList: {
+    toggle(c) {
+      if (classes.has(c)) { classes.delete(c); return false; }
+      classes.add(c);
+      return true;
+    },
+    contains(c) { return classes.has(c); },
+  },
+};
+const card = {
+  querySelector(sel) { return sel === ".approval-command" ? cmdEl : null; },
+};
+const toggleBtn = {
+  textContent: "Expand (14 lines)",
+  closest(sel) { return sel === ".entry-approval" ? card : null; },
+  getAttribute(k) { return attrs.get(k) || null; },
+  setAttribute(k, v) { attrs.set(k, String(v)); },
+};
+const handled1 = handleShellCardClick({
+  target: { closest(sel) { return sel === "[data-toggle-approval-cmd]" ? toggleBtn : null; } },
+});
+assert.strictEqual(handled1, true);
+assert.strictEqual(cmdEl.classList.contains("is-expanded"), true);
+assert.strictEqual(toggleBtn.textContent, "Collapse");
+assert.strictEqual(attrs.get("aria-expanded"), "true");
+
+const handled2 = handleShellCardClick({
+  target: { closest(sel) { return sel === "[data-toggle-approval-cmd]" ? toggleBtn : null; } },
+});
+assert.strictEqual(handled2, true);
+assert.strictEqual(cmdEl.classList.contains("is-expanded"), false);
+assert.strictEqual(toggleBtn.textContent, "Expand (14 lines)");
+assert.strictEqual(attrs.get("aria-expanded"), "false");
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
 fn inspector_summary_tab_renders_refreshes_updates_and_resets_on_surface_switch() {
     let html = load_surface_html();
     let map_tabs_start = html.find("id=\"map-tabs\"").expect("#map-tabs must exist");
