@@ -407,11 +407,18 @@ struct CachedGitStatus {
 }
 
 #[derive(Default)]
+struct ReconcileErrorTracker {
+    active: HashSet<String>,
+    cleared: HashSet<String>,
+}
+
+#[derive(Default)]
 pub struct OpenCodes {
     entries: Mutex<VecDeque<OpenCodeEntry>>,
     cached_is_repo: Mutex<CachedRepoState>,
     repo_probes: AtomicUsize,
     combine_triggers: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    reconcile_errors: Mutex<ReconcileErrorTracker>,
     provider_health_cache: Arc<Mutex<Option<CachedProviderHealth>>>,
     provider_health_checker: Mutex<Option<ProviderHealthChecker>>,
     provider_reauth_state: Arc<Mutex<ProviderReauthState>>,
@@ -431,6 +438,7 @@ impl OpenCodes {
             cached_is_repo: Mutex::new(None),
             repo_probes: AtomicUsize::new(0),
             combine_triggers: Mutex::new(Vec::new()),
+            reconcile_errors: Mutex::new(ReconcileErrorTracker::default()),
             provider_health_cache: Arc::new(Mutex::new(None)),
             provider_health_checker: Mutex::new(None),
             provider_reauth_state: Arc::new(Mutex::new(ProviderReauthState::default())),
@@ -574,6 +582,73 @@ impl Surface {
 
     pub fn repo_probe_count(&self) -> usize {
         self.open_codes.repo_probes.load(Ordering::Relaxed)
+    }
+
+    /// Records reconcile errors for a poll without repeating errors that remain active.
+    ///
+    /// Clears any previously active error missing from `errors` so a later recurrence
+    /// surfaces once again, and returns the messages newly written to the session log.
+    pub fn record_reconcile_errors(&self, errors: &[String]) -> Vec<String> {
+        let current: HashSet<&str> = errors.iter().map(String::as_str).collect();
+        let mut to_record: Vec<(String, bool)> = Vec::new();
+        {
+            let mut tracker = self
+                .open_codes
+                .reconcile_errors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut disappeared = Vec::new();
+            tracker.active.retain(|existing| {
+                if current.contains(existing.as_str()) {
+                    true
+                } else {
+                    disappeared.push(existing.clone());
+                    false
+                }
+            });
+            for msg in disappeared {
+                tracker.cleared.insert(msg);
+            }
+            for msg in errors {
+                if tracker.active.insert(msg.clone()) {
+                    let was_cleared = tracker.cleared.remove(msg.as_str());
+                    to_record.push((msg.clone(), was_cleared));
+                }
+            }
+        }
+        let mut recorded = Vec::new();
+        for (msg, was_cleared) in to_record {
+            let did_record = if was_cleared {
+                self.session.record_error(&msg);
+                true
+            } else {
+                self.session.record_error_if_new(&msg).is_some()
+            };
+            if did_record {
+                recorded.push(msg);
+            }
+        }
+        recorded
+    }
+
+    /// Records a single reconcile/combine error unless it is already active for this surface.
+    pub fn record_reconcile_error(&self, message: &str) -> Option<u64> {
+        let was_cleared = {
+            let mut tracker = self
+                .open_codes
+                .reconcile_errors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !tracker.active.insert(message.to_string()) {
+                return None;
+            }
+            tracker.cleared.remove(message)
+        };
+        if was_cleared {
+            Some(self.session.record_error(message))
+        } else {
+            self.session.record_error_if_new(message)
+        }
     }
 
     /// Installs a custom provider health checker for this surface and clears any cached status.
@@ -3706,9 +3781,7 @@ fn handle_runs(surface: &Surface, now: u64) -> Response {
             run.last_tool = Some(redact_surface_text(surface, tool));
         }
     }
-    for msg in errors {
-        surface.session.record_error(&msg);
-    }
+    surface.record_reconcile_errors(&errors);
 
     let mut runs_with_hold = Vec::with_capacity(live.runs.len());
     if is_repo {
@@ -4126,7 +4199,7 @@ fn handle_run_decision(
                         .name(format!("blyte-combine-{req_id_bg}"))
                         .spawn(move || {
                             if let Err(e) = crate::requests::maybe_combine(&bg, &req_id_bg) {
-                                bg.session.record_error(&format!(
+                                bg.record_reconcile_error(&format!(
                                     "combine trigger failed for {req_id_bg}: {e}"
                                 ));
                             }
@@ -4145,9 +4218,9 @@ fn handle_run_decision(
                         }
                     }
                 } else if let Err(e) = crate::requests::maybe_combine(surface, &req_id) {
-                    surface
-                        .session
-                        .record_error(&format!("combine trigger failed for {req_id}: {e}"));
+                    surface.record_reconcile_error(&format!(
+                        "combine trigger failed for {req_id}: {e}"
+                    ));
                 }
             }
             Ok(None) => {}
@@ -7216,11 +7289,8 @@ fn spawn_reconcile_timer(surface: Arc<Surface>) -> ReconcileTimerGuard {
             if went_idle || requested || Instant::now() >= next_tick {
                 match now_duration().and_then(|d| reconcile_runs(&surface, d.as_secs())) {
                     Ok((_, errors)) => {
-                        for msg in errors {
-                            if seen_errors.insert(msg.clone()) {
-                                surface.session.record_error(&msg);
-                                eprintln!("blyte: {msg}");
-                            }
+                        for msg in surface.record_reconcile_errors(&errors) {
+                            eprintln!("blyte: {msg}");
                         }
                     }
                     Err(e) => {

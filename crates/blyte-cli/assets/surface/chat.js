@@ -2305,6 +2305,94 @@
       );
     }
 
+    function renderErrorEntryInnerHtml(message, count) {
+      const badgeHtml = count > 1
+        ? ' <span class="entry-error-count" title="Repeated ' + String(count) + ' times">\u00d7' + String(count) + '</span>'
+        : "";
+      return escapeHtml(message) + badgeHtml;
+    }
+
+    function readErrorNodeMessage(node) {
+      if (!node) return null;
+      if (node.dataset && typeof node.dataset.errorMessage === "string") {
+        return node.dataset.errorMessage;
+      }
+      if (typeof node.getAttribute === "function") {
+        const attr = node.getAttribute("data-error-message");
+        if (typeof attr === "string") return attr;
+      }
+      return null;
+    }
+
+    function readErrorNodeCount(node) {
+      if (!node) return NaN;
+      const raw = node.dataset && node.dataset.errorCount !== undefined
+        ? node.dataset.errorCount
+        : (typeof node.getAttribute === "function" ? node.getAttribute("data-error-count") : null);
+      return Number.parseInt(raw, 10);
+    }
+
+    function findLastNonEphemeralEntryNode(threadEl) {
+      if (!threadEl) return null;
+      let prev = threadEl.lastElementChild || null;
+      while (prev && (prev.id === "streaming-draft-card" || prev.id === "streaming-shell-card" || isEphemeralStreamNode(prev))) {
+        prev = prev.previousElementSibling || null;
+      }
+      return prev;
+    }
+
+    function findPrecedingEntryNode(threadEl, seq) {
+      if (!threadEl || !threadEl.children || typeof seq !== "number" || !Number.isFinite(seq)) {
+        return null;
+      }
+      const children = threadEl.children;
+      for (let i = children.length - 1; i >= 0; i--) {
+        const child = children[i];
+        if (isEphemeralStreamNode(child)) continue;
+        const rawSeq = typeof child.getAttribute === "function"
+          ? child.getAttribute("data-seq")
+          : (child && child.dataset ? child.dataset.seq : null);
+        const existingSeq = rawSeq !== null && rawSeq !== undefined && rawSeq !== "" ? Number(rawSeq) : NaN;
+        if (Number.isFinite(existingSeq) && existingSeq <= seq) {
+          return child;
+        }
+      }
+      return null;
+    }
+
+    function collapseIntoErrorNode(targetNode, message, seq, deltaCount) {
+      if (!targetNode || readErrorNodeMessage(targetNode) !== message) {
+        return false;
+      }
+      const curCount = readErrorNodeCount(targetNode);
+      if (!Number.isInteger(curCount) || curCount < 1) {
+        return false;
+      }
+      const nextCount = curCount + deltaCount;
+      if (targetNode.dataset) {
+        targetNode.dataset.errorCount = String(nextCount);
+      }
+      if (typeof targetNode.setAttribute === "function") {
+        targetNode.setAttribute("data-error-count", String(nextCount));
+      }
+      if (typeof seq === "number" && Number.isFinite(seq)) {
+        const existingRaw = targetNode.dataset && targetNode.dataset.seq !== undefined
+          ? targetNode.dataset.seq
+          : (typeof targetNode.getAttribute === "function" ? targetNode.getAttribute("data-seq") : null);
+        const existingSeq = existingRaw !== null && existingRaw !== undefined && existingRaw !== "" ? Number(existingRaw) : NaN;
+        if (!Number.isFinite(existingSeq) || seq > existingSeq) {
+          if (targetNode.dataset) {
+            targetNode.dataset.seq = String(seq);
+          }
+          if (typeof targetNode.setAttribute === "function") {
+            targetNode.setAttribute("data-seq", String(seq));
+          }
+        }
+      }
+      targetNode.innerHTML = renderErrorEntryInnerHtml(message, nextCount);
+      return true;
+    }
+
     const APPROVAL_COMMAND_COLLAPSE_LINES = 8;
     const APPROVAL_COMMAND_COLLAPSE_CHARS = 600;
 
@@ -2515,7 +2603,7 @@
             const actionsHtml = renderNoticeActionsHtml(entry.message, "");
             return '<div class="entry entry-notice" data-seq="' + seqAttr + '" data-restart-notice="1" data-restart-count="1" data-restart-message="' + escapeHtml(entry.message) + '">' + escapeHtml(entry.message) + actionsHtml + '</div>';
           }
-          return '<div class="entry entry-error" data-seq="' + seqAttr + '">' + escapeHtml(entry.message) + '</div>';
+          return '<div class="entry entry-error" data-seq="' + seqAttr + '" data-error-count="1" data-error-message="' + escapeHtmlAttrValue(entry.message) + '">' + escapeHtml(entry.message) + '</div>';
         }
         case "idle": {
           if (typeof entry.turns !== "number" || !Number.isFinite(entry.turns)) {
@@ -4835,6 +4923,7 @@
       let sawPendingApproval = false;
       let sawActivityEntry = false;
       let sawNewThreadEntry = false;
+      let lastPrependedThreadNode = null;
       for (const entry of sorted) {
         const hasValidSeq = isPlainObject(entry) && typeof entry.seq === "number" && Number.isFinite(entry.seq);
         if (hasValidSeq) {
@@ -5114,8 +5203,28 @@
             }
           }
         }
+        if (
+          isPlainObject(entry) &&
+          entry.kind === "error" &&
+          typeof entry.message === "string" &&
+          !isNeutralRestartNotice(entry.message)
+        ) {
+          const prev = isPrepend
+            ? findPrecedingEntryNode(threadEl, hasValidSeq ? entry.seq : null)
+            : findLastNonEphemeralEntryNode(threadEl);
+          if (collapseIntoErrorNode(prev, entry.message, hasValidSeq ? entry.seq : null, 1)) {
+            if (isPrepend) {
+              lastPrependedThreadNode = prev;
+            }
+            sawNewThreadEntry = true;
+            continue;
+          }
+        }
         const renderOpts = isPrepend ? { stillQueued: false } : undefined;
-        insertEntryHtml(threadEl, hasValidSeq ? entry.seq : null, renderEntry(entry, renderOpts));
+        const insertedNode = insertEntryHtml(threadEl, hasValidSeq ? entry.seq : null, renderEntry(entry, renderOpts));
+        if (isPrepend && insertedNode) {
+          lastPrependedThreadNode = insertedNode;
+        }
         sawNewThreadEntry = true;
         if (isPlainObject(entry) && entry.kind === "shell_command" && entry.queued !== true) {
           syncShellOutputExpandButtons(threadEl);
@@ -5302,6 +5411,19 @@
         }
       }
       if (isPrepend) {
+        if (threadEl && lastPrependedThreadNode && threadEl.children) {
+          const prependMsg = readErrorNodeMessage(lastPrependedThreadNode);
+          const prependCount = readErrorNodeCount(lastPrependedThreadNode);
+          if (prependMsg !== null && Number.isInteger(prependCount) && prependCount >= 1) {
+            const idx = Array.prototype.indexOf.call(threadEl.children, lastPrependedThreadNode);
+            const nextSibling = idx !== -1 && idx + 1 < threadEl.children.length
+              ? threadEl.children[idx + 1]
+              : null;
+            if (collapseIntoErrorNode(nextSibling, prependMsg, null, prependCount)) {
+              detachNodeFromParent(lastPrependedThreadNode, threadEl);
+            }
+          }
+        }
         finalizeReply(threadEl, batchReply);
       } else if (isReplay) {
         pendingApprovalFromSession = false;

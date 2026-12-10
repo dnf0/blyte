@@ -11683,3 +11683,201 @@ fn api_session_summary_get_and_refresh_auth_persistence_and_busy_conflict() {
         })
     );
 }
+
+#[test]
+fn repeated_runs_polls_deduplicate_failing_combine_errors_and_reemit_after_clear() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("dedup-combine-error-repo");
+    let base_sha = init_repo_with_commit(&repo);
+    write_file(&repo.join("blyte.toml"), "[dispatch]\ngate = \"true\"\n");
+    let now = now_secs();
+    create_verified_request_run(
+        &repo,
+        &base_sha,
+        "DD1",
+        "req-dedup",
+        "dd1.txt",
+        "one\n",
+        now,
+    );
+
+    let bad_pub_path = repo.join(".wt/combined/req-dedup.published.json");
+    write_file(&bad_pub_path, "{not valid json");
+
+    let (surface, _calls) = make_surface(repo.clone(), vec![]);
+    for i in 0..5u64 {
+        let resp = route(&surface, &get(&surface, "/api/runs", vec![]), now + 1 + i);
+        assert_eq!(resp.status, 200);
+    }
+
+    let combine_errors = |s: &Surface| -> Vec<String> {
+        s.session
+            .entries_after(0, Duration::ZERO)
+            .into_iter()
+            .filter_map(|e| match e.body {
+                EntryBody::Error { message }
+                    if message.starts_with("combine trigger failed for req-dedup:") =>
+                {
+                    Some(message)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    let first_errors = combine_errors(&surface);
+    assert_eq!(
+        first_errors.len(),
+        1,
+        "5 identical failing polls must record the error once, got: {first_errors:?}"
+    );
+    assert!(
+        surface.record_reconcile_error(&first_errors[0]).is_none(),
+        "background combine error with the same active message must be suppressed"
+    );
+    assert_eq!(combine_errors(&surface).len(), 1);
+
+    std::fs::remove_file(&bad_pub_path).unwrap();
+    let clean_resp = route(&surface, &get(&surface, "/api/runs", vec![]), now + 10);
+    assert_eq!(clean_resp.status, 200);
+    surface.requests.wait_for_idle("req-dedup");
+    assert_eq!(combine_errors(&surface).len(), 1);
+
+    add_commit_to_run_branch(&repo, "DD1", "dd1.txt", "two\n");
+    write_file(&bad_pub_path, "{not valid json");
+    for i in 0..3u64 {
+        let resp = route(&surface, &get(&surface, "/api/runs", vec![]), now + 20 + i);
+        assert_eq!(resp.status, 200);
+    }
+
+    let after_recurrence = combine_errors(&surface);
+    assert_eq!(
+        after_recurrence.len(),
+        2,
+        "error must surface once again after clearing and recurring, got: {after_recurrence:?}"
+    );
+    assert_eq!(after_recurrence[0], after_recurrence[1]);
+}
+
+#[test]
+fn resumed_session_suppresses_duplicate_combine_error_across_restart_notice() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("resume-combine-error-repo");
+    let base_sha = init_repo_with_commit(&repo);
+    write_file(&repo.join("blyte.toml"), "[dispatch]\ngate = \"true\"\n");
+    let now = now_secs();
+    create_verified_request_run(
+        &repo,
+        &base_sha,
+        "RS1",
+        "req-resume",
+        "rs1.txt",
+        "one\n",
+        now,
+    );
+    write_file(
+        &repo.join(".wt/combined/req-resume.published.json"),
+        "{broken",
+    );
+
+    let log_path = d.path().join("entries.jsonl");
+    let build_persisted_surface = |log: PathBuf| -> Surface {
+        let repo_name = repo
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap()
+            .to_string();
+        let session = Session::start_with_log("gemini-4-neon".to_string(), Some(log), |_| {
+            let (runner, _) = ScriptedRunner::new(vec![]);
+            Box::new(runner)
+        })
+        .unwrap();
+        let mcp = Arc::new(blyte_cli::mcp::McpManager::empty_in(&repo));
+        let surface = Surface {
+            surface_id: "s00000000000000aa".to_string(),
+            surface_name: repo_name.clone(),
+            root: repo.clone(),
+            repo: repo_name,
+            session,
+            session_id: "sess-resume-test".to_string(),
+            started_at: 1_700_000_000,
+            runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
+            days: 14,
+            token: generate_token().unwrap(),
+            message_credential: generate_token().unwrap(),
+            open_codes: blyte_cli::serve::OpenCodes::new(),
+            requests: Arc::new(blyte_cli::requests::RequestsState::new()),
+            publisher: Arc::new(blyte_cli::requests::RealPublisher),
+            mcp,
+            reconcile_lock: Mutex::new(()),
+            reconcile_requested: std::sync::atomic::AtomicBool::new(false),
+        };
+        surface.set_custom_auth_checks_user_path(None);
+        surface
+    };
+
+    let combine_error_msg = {
+        let first = build_persisted_surface(log_path.clone());
+        let resp = route(&first, &get(&first, "/api/runs", vec![]), now + 1);
+        assert_eq!(resp.status, 200);
+        let errs: Vec<String> = first
+            .session
+            .entries_after(0, Duration::ZERO)
+            .into_iter()
+            .filter_map(|e| match e.body {
+                EntryBody::Error { message }
+                    if message.starts_with("combine trigger failed for req-resume:") =>
+                {
+                    Some(message)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errs.len(), 1);
+        errs[0].clone()
+    };
+
+    let resumed = build_persisted_surface(log_path);
+    for i in 0..3u64 {
+        let resp = route(&resumed, &get(&resumed, "/api/runs", vec![]), now + 10 + i);
+        assert_eq!(resp.status, 200);
+    }
+
+    let entries = resumed.session.entries_after(0, Duration::ZERO);
+    let combine_count = entries
+        .iter()
+        .filter(
+            |e| matches!(&e.body, EntryBody::Error { message } if message == &combine_error_msg),
+        )
+        .count();
+    assert_eq!(
+        combine_count, 1,
+        "resumed surface must not append a duplicate combine error after restart notice: {entries:?}"
+    );
+    assert!(
+        entries.iter().any(|e| matches!(
+            &e.body,
+            EntryBody::Error { message } if message.starts_with("blyte restarted")
+        )),
+        "resumed session should include restart notice"
+    );
+
+    resumed
+        .session
+        .record_decision("RS1", "accept", None, None)
+        .unwrap();
+    assert!(
+        resumed
+            .session
+            .record_error_if_new(&combine_error_msg)
+            .is_some(),
+        "record_error_if_new must record again after an intervening Decision"
+    );
+    assert!(
+        resumed
+            .session
+            .record_error_if_new(&combine_error_msg)
+            .is_none(),
+        "record_error_if_new must suppress immediately repeated error"
+    );
+}
