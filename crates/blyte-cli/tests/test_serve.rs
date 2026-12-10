@@ -8217,6 +8217,36 @@ fn yolo_config_defaults_and_reload_args_preserve_yolo_flag() {
 
     let detach_on = blyte_cli::serve::build_detached_args(&on_args, &repl_cfg);
     assert!(detach_on.iter().any(|a| a == "--yolo"));
+
+    let live_toggled_on = blyte_cli::serve::surface_args_for_reload(&off_args, true);
+    let reload_live_on = blyte_cli::serve::build_reload_args(
+        "surf-1",
+        4000,
+        &live_toggled_on,
+        &repl_cfg,
+        &[],
+        "gemini-4-neon",
+        false,
+    );
+    assert!(
+        reload_live_on.iter().any(|a| a == "--yolo"),
+        "live top-bar YOLO ON toggle must pass --yolo on reload even when started without --yolo"
+    );
+
+    let live_toggled_off = blyte_cli::serve::surface_args_for_reload(&on_args, false);
+    let reload_live_off = blyte_cli::serve::build_reload_args(
+        "surf-1",
+        4000,
+        &live_toggled_off,
+        &repl_cfg,
+        &[],
+        "gemini-4-neon",
+        false,
+    );
+    assert!(
+        !reload_live_off.iter().any(|a| a == "--yolo"),
+        "live top-bar YOLO OFF toggle must omit --yolo on reload even when started with --yolo"
+    );
 }
 
 #[test]
