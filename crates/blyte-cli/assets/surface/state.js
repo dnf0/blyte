@@ -1580,20 +1580,39 @@
       }
     }
 
+    function readRailCloseAttr(closeBtn, datasetKey, attrName) {
+      if (closeBtn.dataset && typeof closeBtn.dataset[datasetKey] === "string" && closeBtn.dataset[datasetKey] !== "") {
+        return closeBtn.dataset[datasetKey];
+      }
+      if (typeof closeBtn.getAttribute === "function") {
+        const val = closeBtn.getAttribute(attrName);
+        if (typeof val === "string" && val !== "") {
+          return val;
+        }
+        throw new Error("workspace rail close button is missing " + attrName);
+      }
+      throw new Error("workspace rail close button cannot read " + attrName + " (missing getAttribute)");
+    }
+
     function handleWorkspaceRailCloseClick(closeBtn) {
       if (!closeBtn || closeBtn.disabled) return;
-      const id = (closeBtn.dataset && closeBtn.dataset.railCloseSurfaceId) ||
-        (typeof closeBtn.getAttribute === "function" ? closeBtn.getAttribute("data-rail-close-surface-id") : "") || "";
-      if (!id) return;
+      const id = readRailCloseAttr(closeBtn, "railCloseSurfaceId", "data-rail-close-surface-id");
       const name = (closeBtn.dataset && closeBtn.dataset.railCloseSurfaceName) ||
         (typeof closeBtn.getAttribute === "function" ? closeBtn.getAttribute("data-rail-close-surface-name") : "") || id;
-      const currentRaw = (closeBtn.dataset && closeBtn.dataset.railCloseCurrent) ||
-        (typeof closeBtn.getAttribute === "function" ? closeBtn.getAttribute("data-rail-close-current") : "") || "0";
+      const currentRaw = readRailCloseAttr(closeBtn, "railCloseCurrent", "data-rail-close-current");
+      if (currentRaw !== "1" && currentRaw !== "0" && currentRaw !== "true" && currentRaw !== "false") {
+        throw new Error("workspace rail close button has unknown data-rail-close-current: " + currentRaw);
+      }
       const isCurrent = currentRaw === "1" || currentRaw === "true";
+      const stateFromAttr = readRailCloseAttr(closeBtn, "stopState", "data-stop-state");
+      if (stateFromAttr !== "idle" && stateFromAttr !== "confirm" && stateFromAttr !== "force") {
+        throw new Error("workspace rail close button has unknown data-stop-state: " + stateFromAttr);
+      }
       const stateFromMap = surfaceStopStates.get(id);
-      const stateFromAttr = (closeBtn.dataset && closeBtn.dataset.stopState) ||
-        (typeof closeBtn.getAttribute === "function" ? closeBtn.getAttribute("data-stop-state") : "") || "";
-      const currentStopState = stateFromMap || stateFromAttr || "idle";
+      if (stateFromMap !== undefined && stateFromMap !== "idle" && stateFromMap !== "confirm" && stateFromMap !== "force") {
+        throw new Error("unknown surface stop state for " + id + ": " + stateFromMap);
+      }
+      const currentStopState = stateFromMap || stateFromAttr;
       if (currentStopState === "idle") {
         clearAllSurfaceStopStates();
         setSurfaceStopState(id, "confirm");

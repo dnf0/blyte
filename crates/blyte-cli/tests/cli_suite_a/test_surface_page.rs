@@ -28325,3 +28325,102 @@ function makeCloseBtn(id, name, isCurrent) {
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn workspace_rail_close_button_fails_loudly_on_missing_unreadable_or_unknown_attrs() {
+    let harness = r##"
+const assert = require("node:assert");
+
+const fetchCalls = [];
+global.fetch = async (url, opts) => {
+  fetchCalls.push({ url: String(url), method: opts && opts.method ? opts.method : "GET" });
+  return { ok: true, status: 200, async json() { return {}; } };
+};
+
+function makeStubBtn(attrs, dataset) {
+  const map = new Map(Object.entries(attrs || {}));
+  return {
+    disabled: false,
+    dataset: dataset || {},
+    getAttribute(k) { return map.has(k) ? map.get(k) : null; },
+  };
+}
+
+assert.throws(
+  () => handleWorkspaceRailCloseClick(makeStubBtn({
+    "data-rail-close-current": "0",
+    "data-stop-state": "idle",
+  })),
+  /data-rail-close-surface-id/,
+  "missing data-rail-close-surface-id must throw"
+);
+
+assert.throws(
+  () => handleWorkspaceRailCloseClick({
+    disabled: false,
+    dataset: { railCloseCurrent: "0", stopState: "idle" },
+  }),
+  /data-rail-close-surface-id/,
+  "unreadable data-rail-close-surface-id must throw"
+);
+
+assert.throws(
+  () => handleWorkspaceRailCloseClick(makeStubBtn({
+    "data-rail-close-surface-id": "surf-other",
+    "data-stop-state": "idle",
+  })),
+  /data-rail-close-current/,
+  "missing data-rail-close-current must throw"
+);
+
+assert.throws(
+  () => handleWorkspaceRailCloseClick({
+    disabled: false,
+    dataset: { railCloseSurfaceId: "surf-other", stopState: "idle" },
+  }),
+  /data-rail-close-current/,
+  "unreadable data-rail-close-current must throw"
+);
+
+assert.throws(
+  () => handleWorkspaceRailCloseClick(makeStubBtn({
+    "data-rail-close-surface-id": "surf-other",
+    "data-rail-close-current": "maybe",
+    "data-stop-state": "idle",
+  })),
+  /data-rail-close-current/,
+  "unknown data-rail-close-current must throw"
+);
+
+assert.throws(
+  () => handleWorkspaceRailCloseClick(makeStubBtn({
+    "data-rail-close-surface-id": "surf-other",
+    "data-rail-close-current": "0",
+  })),
+  /data-stop-state/,
+  "missing data-stop-state must throw"
+);
+
+assert.throws(
+  () => handleWorkspaceRailCloseClick({
+    disabled: false,
+    dataset: { railCloseSurfaceId: "surf-other", railCloseCurrent: "0" },
+  }),
+  /data-stop-state/,
+  "unreadable data-stop-state must throw"
+);
+
+assert.throws(
+  () => handleWorkspaceRailCloseClick(makeStubBtn({
+    "data-rail-close-surface-id": "surf-other",
+    "data-rail-close-current": "0",
+    "data-stop-state": "bogus",
+  })),
+  /data-stop-state/,
+  "unknown data-stop-state must throw"
+);
+
+assert.strictEqual(fetchCalls.length, 0, "error cases must not trigger fetch calls");
+"##;
+    run_surface_script(harness);
+}
