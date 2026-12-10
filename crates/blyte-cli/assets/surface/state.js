@@ -1526,8 +1526,42 @@
       surfaceStopConfirming = false;
     }
 
+    function isRailCloseButton(btn) {
+      if (!btn) return false;
+      if (btn.dataset && btn.dataset.railCloseSurfaceId !== undefined) return true;
+      if (typeof btn.hasAttribute === "function" && btn.hasAttribute("data-rail-close-surface-id")) return true;
+      if (typeof btn.getAttribute === "function" && btn.getAttribute("data-rail-close-surface-id") !== null) return true;
+      if (typeof btn.className === "string" && btn.className.split(/\s+/).includes("workspace-rail-close")) return true;
+      return false;
+    }
+
     function applyStopButtonState(stopBtn, stateValue) {
       if (!stopBtn) return;
+      if (isRailCloseButton(stopBtn)) {
+        if (stateValue === "confirm") {
+          stopBtn.disabled = false;
+          stopBtn.textContent = "Close?";
+          stopBtn.className = "workspace-rail-close is-confirm";
+          if (typeof stopBtn.setAttribute === "function") {
+            stopBtn.setAttribute("data-stop-state", "confirm");
+          }
+        } else if (stateValue === "force") {
+          stopBtn.disabled = false;
+          stopBtn.textContent = "Force close?";
+          stopBtn.className = "workspace-rail-close is-force";
+          if (typeof stopBtn.setAttribute === "function") {
+            stopBtn.setAttribute("data-stop-state", "force");
+          }
+        } else {
+          stopBtn.disabled = false;
+          stopBtn.textContent = "\u00d7";
+          stopBtn.className = "workspace-rail-close";
+          if (typeof stopBtn.setAttribute === "function") {
+            stopBtn.setAttribute("data-stop-state", "idle");
+          }
+        }
+        return;
+      }
       if (stateValue === "confirm") {
         stopBtn.disabled = false;
         stopBtn.textContent = "Close this surface?";
@@ -1543,6 +1577,59 @@
         stopBtn.textContent = "Close";
         stopBtn.className = "surface-switcher-stop-btn";
         stopBtn.setAttribute("data-stop-state", "idle");
+      }
+    }
+
+    function readRailCloseAttr(closeBtn, datasetKey, attrName) {
+      if (closeBtn.dataset && typeof closeBtn.dataset[datasetKey] === "string" && closeBtn.dataset[datasetKey] !== "") {
+        return closeBtn.dataset[datasetKey];
+      }
+      if (typeof closeBtn.getAttribute === "function") {
+        const val = closeBtn.getAttribute(attrName);
+        if (typeof val === "string" && val !== "") {
+          return val;
+        }
+        throw new Error("workspace rail close button is missing " + attrName);
+      }
+      throw new Error("workspace rail close button cannot read " + attrName + " (missing getAttribute)");
+    }
+
+    function handleWorkspaceRailCloseClick(closeBtn) {
+      if (!closeBtn || closeBtn.disabled) return;
+      const id = readRailCloseAttr(closeBtn, "railCloseSurfaceId", "data-rail-close-surface-id");
+      const name = (closeBtn.dataset && closeBtn.dataset.railCloseSurfaceName) ||
+        (typeof closeBtn.getAttribute === "function" ? closeBtn.getAttribute("data-rail-close-surface-name") : "") || id;
+      const currentRaw = readRailCloseAttr(closeBtn, "railCloseCurrent", "data-rail-close-current");
+      if (currentRaw !== "1" && currentRaw !== "0" && currentRaw !== "true" && currentRaw !== "false") {
+        throw new Error("workspace rail close button has unknown data-rail-close-current: " + currentRaw);
+      }
+      const isCurrent = currentRaw === "1" || currentRaw === "true";
+      const stateFromAttr = readRailCloseAttr(closeBtn, "stopState", "data-stop-state");
+      if (stateFromAttr !== "idle" && stateFromAttr !== "confirm" && stateFromAttr !== "force") {
+        throw new Error("workspace rail close button has unknown data-stop-state: " + stateFromAttr);
+      }
+      const stateFromMap = surfaceStopStates.get(id);
+      if (stateFromMap !== undefined && stateFromMap !== "idle" && stateFromMap !== "confirm" && stateFromMap !== "force") {
+        throw new Error("unknown surface stop state for " + id + ": " + stateFromMap);
+      }
+      const currentStopState = stateFromMap || stateFromAttr;
+      if (currentStopState === "idle") {
+        clearAllSurfaceStopStates();
+        setSurfaceStopState(id, "confirm");
+        applyStopButtonState(closeBtn, "confirm");
+        renderWorkspaceRail();
+        return;
+      }
+      const isForce = currentStopState === "force";
+      closeBtn.disabled = true;
+      closeBtn.textContent = "Closing\u2026";
+      const renderedSurfaces = Array.isArray(state.surfacesList) && state.surfacesList.length > 0
+        ? state.surfacesList
+        : cachedRunningSurfaces;
+      if (isCurrent) {
+        stopCurrentSurface(id, name, closeBtn, null, isForce, renderedSurfaces);
+      } else {
+        stopOtherSurface(id, closeBtn, null, isForce);
       }
     }
 
@@ -1573,9 +1660,15 @@
       } catch (err) {
         setSurfaceStopState(id, "idle");
         applyStopButtonState(stopBtn, "idle");
+        if (isRailCloseButton(stopBtn)) {
+          renderWorkspaceRail();
+        }
+        const errMsg = err && err.message ? err.message : String(err);
         if (errorEl) {
-          errorEl.textContent = err && err.message ? err.message : String(err);
+          errorEl.textContent = errMsg;
           errorEl.hidden = false;
+        } else if (typeof showStatusToast === "function") {
+          showStatusToast(errMsg);
         }
         return;
       }
@@ -1588,17 +1681,27 @@
         if (res.status === 409 && !force) {
           setSurfaceStopState(id, "force");
           applyStopButtonState(stopBtn, "force");
+          if (isRailCloseButton(stopBtn)) {
+            renderWorkspaceRail();
+          }
           if (errorEl) {
             errorEl.textContent = errMsg;
             errorEl.hidden = false;
+          } else if (typeof showStatusToast === "function") {
+            showStatusToast(errMsg);
           }
           return;
         }
         setSurfaceStopState(id, "idle");
         applyStopButtonState(stopBtn, "idle");
+        if (isRailCloseButton(stopBtn)) {
+          renderWorkspaceRail();
+        }
         if (errorEl) {
           errorEl.textContent = errMsg;
           errorEl.hidden = false;
+        } else if (typeof showStatusToast === "function") {
+          showStatusToast(errMsg);
         }
         return;
       }
@@ -1640,9 +1743,15 @@
       } catch (err) {
         setSurfaceStopState(id, "idle");
         applyStopButtonState(stopBtn, "idle");
+        if (isRailCloseButton(stopBtn)) {
+          renderWorkspaceRail();
+        }
+        const errMsg = err && err.message ? err.message : String(err);
         if (errorEl) {
-          errorEl.textContent = err && err.message ? err.message : String(err);
+          errorEl.textContent = errMsg;
           errorEl.hidden = false;
+        } else if (typeof showStatusToast === "function") {
+          showStatusToast(errMsg);
         }
         return;
       }
@@ -1655,17 +1764,27 @@
         if (res.status === 409 && !force) {
           setSurfaceStopState(id, "force");
           applyStopButtonState(stopBtn, "force");
+          if (isRailCloseButton(stopBtn)) {
+            renderWorkspaceRail();
+          }
           if (errorEl) {
             errorEl.textContent = errMsg;
             errorEl.hidden = false;
+          } else if (typeof showStatusToast === "function") {
+            showStatusToast(errMsg);
           }
           return;
         }
         setSurfaceStopState(id, "idle");
         applyStopButtonState(stopBtn, "idle");
+        if (isRailCloseButton(stopBtn)) {
+          renderWorkspaceRail();
+        }
         if (errorEl) {
           errorEl.textContent = errMsg;
           errorEl.hidden = false;
+        } else if (typeof showStatusToast === "function") {
+          showStatusToast(errMsg);
         }
         return;
       }
@@ -5242,6 +5361,7 @@
       for (const s of valid) {
         const name = typeof s.name === "string" && s.name ? s.name : (typeof s.id === "string" ? s.id : "surface");
         const idStr = typeof s.id === "string" && s.id ? s.id : "";
+        const closeId = idStr || name;
         const idAttr = idStr
           ? ' data-surface-id="' + escapeHtml(idStr) + '" data-rail-surface-id="' + escapeHtml(idStr) + '"'
           : "";
@@ -5254,25 +5374,48 @@
           ' title="' + escapeHtml(meta.label) + '"' +
           ' aria-label="' + escapeHtml(meta.label) + '"></span>';
         const nameHtml = '<span class="workspace-rail-name">' + escapeHtml(name) + '</span>';
+        const stopState = surfaceStopStates.get(closeId) || "idle";
+        const stopStateAttr = stopState === "confirm" || stopState === "force" ? stopState : "idle";
+        const closeClass = stopStateAttr === "confirm"
+          ? "workspace-rail-close is-confirm"
+          : (stopStateAttr === "force" ? "workspace-rail-close is-force" : "workspace-rail-close");
+        const closeLabel = stopStateAttr === "confirm"
+          ? "Close?"
+          : (stopStateAttr === "force" ? "Force close?" : "\u00d7");
+        const rowClass = isCurrent
+          ? "workspace-rail-row is-active"
+          : (url ? "workspace-rail-row" : "workspace-rail-row is-disabled");
+        let itemHtml;
         if (isCurrent) {
-          html +=
-            '<button type="button" class="workspace-rail-item is-active" role="listitem" aria-current="page" disabled' + idAttr + '>' +
+          itemHtml =
+            '<button type="button" class="workspace-rail-item is-active" aria-current="page" disabled' + idAttr + '>' +
               dotHtml +
               nameHtml +
             '</button>';
         } else if (url) {
-          html +=
-            '<button type="button" class="workspace-rail-item" role="listitem" data-rail-surface-url="' + escapeHtml(url) + '"' + idAttr + '>' +
+          itemHtml =
+            '<button type="button" class="workspace-rail-item" data-rail-surface-url="' + escapeHtml(url) + '"' + idAttr + '>' +
               dotHtml +
               nameHtml +
             '</button>';
         } else {
-          html +=
-            '<button type="button" class="workspace-rail-item is-disabled" role="listitem" disabled' + idAttr + '>' +
+          itemHtml =
+            '<button type="button" class="workspace-rail-item is-disabled" disabled' + idAttr + '>' +
               dotHtml +
               nameHtml +
             '</button>';
         }
+        const closeHtml =
+          '<button type="button" class="' + closeClass + '"' +
+            ' data-rail-close-surface-id="' + escapeHtml(closeId) + '"' +
+            ' data-rail-close-surface-name="' + escapeHtml(name) + '"' +
+            ' data-rail-close-current="' + (isCurrent ? "1" : "0") + '"' +
+            ' data-stop-state="' + stopStateAttr + '"' +
+            ' title="Close surface (chat history stays saved)"' +
+            ' aria-label="Close ' + escapeHtml(name) + '">' +
+            closeLabel +
+          '</button>';
+        html += '<div class="' + rowClass + '" role="listitem">' + itemHtml + closeHtml + '</div>';
       }
       listEl.innerHTML = html;
     }
