@@ -1,3 +1,9 @@
+## v0.154.0 (2026-12-10)
+
+### Feat
+
+- **surface,config**: resolve gh account from origin owner via [surface.gh_users] (#764)
+
 ## v0.153.0 (2026-12-10)
 
 ### Feat
