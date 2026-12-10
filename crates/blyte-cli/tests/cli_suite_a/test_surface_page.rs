@@ -30522,6 +30522,13 @@ assert.ok(!threadEl.children[3].innerHTML.includes("entry-error-count"));
 fn live_blyte_tool_finished_triggers_immediate_runs_refresh() {
     let harness = r##"
 let runsFetchCalls = 0;
+globalThis.document = {
+  visibilityState: "visible",
+  getElementById() { return null; },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
 globalThis.fetch = async (url) => {
   if (String(url).startsWith("/api/runs")) {
     runsFetchCalls += 1;
