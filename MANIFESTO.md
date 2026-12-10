@@ -92,5 +92,5 @@ A number without a paired run behind it is a guess.
 
 ---
 
-The measurements behind these claims include the harness studies in `docs/research/`, ongoing
+The measurements behind these claims include the harness studies in [`docs/research/`](https://github.com/dnf0/blyte/tree/main/docs/research), ongoing
 paired harness evaluations in `blyte-eval`, and the linked papers above.

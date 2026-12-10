@@ -20,8 +20,9 @@
 </p>
 
 <p align="center">
-  <a href="#start-in-60-seconds">Quick Start</a> ·
+  <a href="#start-in-60-seconds">Quickstart</a> ·
   <a href="https://dnf0.github.io/blyte/">Docs</a> ·
+  <a href="docs/workflow.md">Workflow</a> ·
   <a href="docs/benchmarks.md">Benchmarks</a> ·
   <a href="docs/security.md">Security</a> ·
   <a href="docs/architecture.md">Architecture</a> ·
@@ -61,27 +62,27 @@ Prefer the terminal? Run `blyte --terminal`. Pass `--open-in browser` to open in
     </td>
     <td width="50%" valign="top">
       <strong>OS-Level Sandboxing</strong><br/>
-      macOS Seatbelt and Linux Landlock isolate writes, hide credential stores, and redact known, encoded, and opaque secrets.
+      macOS Seatbelt and Linux Landlock isolate writes, block credential stores, and scrub known, encoded, and opaque secrets across every tool and prompt.
     </td>
   </tr>
   <tr>
     <td valign="top">
-      <strong>Workstation Speed</strong><br/>
-      0 ms single-tab multi-surface switching, live SSE streaming, <code>@</code> file autocomplete, <code>/</code> slash commands, rolling <code>Summary</code> + live <code>Changes (N)</code> git diff tabs, keyboard-first workflow (<code>Cmd+K</code>, <code>[</code>/<code>]</code>, <code>Cmd+J</code>, <code>?</code>), <code>!</code>/<code>!!</code> host shell with <code>Ctrl+B</code> backgrounding, <code>Escape</code> cancel, live reload, and <code>/usage</code> USD spend.
+      <strong>Fast Local Workstation</strong><br/>
+      Live SSE chat, instant multi-repo switching, inline <code>!</code>/<code>!!</code> host shell, rolling summaries, live git diffs, and per-session USD spend tracking.
     </td>
     <td valign="top">
-      <strong>Native Browser &amp; MCP Integrations</strong><br/>
-      Built-in pure-Rust CDP <code>browser</code> automation (zero Node/Playwright, multimodal vision, <code>wait</code>/<code>upload</code>/<code>select</code>/<code>hover</code>, inline screenshot previews), one-click Notion and Slack MCP presets, OAuth 2.1 PKCE, and per-tool approvals right from chat.
+      <strong>Native Browser &amp; MCP Tools</strong><br/>
+      Pure-Rust CDP browser automation with multimodal screenshots (no Node or Playwright), SSRF-safe web search, and OAuth 2.1 MCP servers with per-tool approvals.
     </td>
   </tr>
   <tr>
     <td valign="top">
-      <strong>Parallel Worktrees &amp; Live Logs</strong><br/>
-      Every run works in an isolated <code>.wt/&lt;id&gt;</code> worktree (or in place outside git with <code>blyte undo</code>), with live log tailing, a clickable architecture map, and automatic cleanup on land.
+      <strong>Parallel Worktrees &amp; Clean Merges</strong><br/>
+      Dispatches run concurrently in isolated <code>.wt/&lt;id&gt;</code> worktrees (or in place outside git with <code>blyte undo</code>), combine cleanly, and clean up automatically on land.
     </td>
     <td valign="top">
-      <strong>Any Provider, Your Rules</strong><br/>
-      Gemini, Vertex AI, Anthropic, OpenAI, OpenRouter, Ollama, and ChatGPT OAuth — governed by live-reloaded <code>AGENTS.md</code>, 3-layer config (<code>config.toml</code> / <code>blyte.toml</code> / <code>--config</code>), opt-in YOLO mode, and <code>blyte tell</code>.
+      <strong>Any Provider, Layered Rules</strong><br/>
+      Gemini, Vertex AI, Anthropic, OpenAI, OpenRouter, Ollama, and ChatGPT — governed by live-reloaded <code>AGENTS.md</code>, layered TOML config, and opt-in YOLO mode.
     </td>
   </tr>
 </table>
@@ -89,7 +90,7 @@ Prefer the terminal? Run `blyte --terminal`. Pass `--open-in browser` to open in
 <details>
 <summary><strong>Supported Providers &amp; Credentials</strong></summary>
 
-The model name (`--model` or `BLYTE_MODEL`) picks the provider. Credentials are read by `blyte` and never passed to model shell commands. See [docs/providers.md](docs/providers.md).
+The model name (`--model` or `BLYTE_MODEL`) picks the provider. Credentials are read by `blyte` and never passed to model shell commands. See [Config & Automation](docs/automation.md#providers-routing-and-pricing).
 
 | Model name | Provider | Credentials |
 |---|---|---|
@@ -113,7 +114,7 @@ blyte skill install                    # Claude Code
 blyte skill install --harness codex    # Codex CLI (or --harness all)
 ```
 
-Pass `--project` for a repo-local install, `--model <id>` to set the default implementer, `--no-default` to install without making `blyte` the default, or `blyte skill uninstall` to remove it. See [docs/workflow.md](docs/workflow.md).
+Pass `--project` for a repo-local install, `--model <id>` to set the default implementer, `--no-default` to install without making `blyte` the default, or `blyte skill uninstall` to remove it. See [Surface & Workflow](docs/workflow.md#using-blyte-from-another-harness).
 
 </details>
 
@@ -132,25 +133,19 @@ Pass `--project` for a repo-local install, `--model <id>` to set the default imp
 | `dsh` (`0.2.2-rc.5`) | 7 / 9 (77.8%) | $31.03 ($4.43) | 188.8 m (1347 s) | — | 2.74 M / 69.9 M | 822 k |
 
 - **Latest `v0.152.0` (`200k`) run:** holds `7 / 9 (77.8%)` with the **lowest turn count (`382`)**, faster than all three peers (`178.4 m` / `1194 s` median), best `meriyah` score (`48/49` F2P), and honest +$2.56 thinking/input variance vs `v0.120.1` (`261 k` out + `541 k` think).
-- **Why `200k` is the default** (clamped to `context_window / 2` for smaller-context models): on Gemini 4 Neon (20× uncached-to-cached input ratio: `$3.00` vs `$0.15`/M), folding at `48k` caused 33 prefix-cache busts and 43% more turns (`558` vs `390`).
+- **Why `200k` is the default** (clamped to `min(200_000, context_window * 3 / 4)` for smaller-context models): on Gemini 4 Neon (20× uncached-to-cached input ratio: `$3.00` vs `$0.15`/M), folding at `48k` caused 33 prefix-cache busts and 43% more turns (`558` vs `390`).
 - **Caveats:** `n=9` `--core` corpus (`results/core_neon_5way_20261206.jsonl` + `.md` plus `v0.152.0` verification run); `48k` ran on `v0.112.0`, `100k`/`200k` on `v0.120.1`, and the latest `200k` run on `v0.152.0`. See [docs/benchmarks.md](docs/benchmarks.md) for full methodology and capability comparison.
 
 ## Documentation
 
-[Getting started](docs/getting-started.md) ·
-[How it works](docs/how-it-works.md) ·
-[Benchmarks](docs/benchmarks.md) ·
-[Workflow](docs/workflow.md) ·
-[Writing tasks](docs/writing-tasks.md) ·
-[Usage](docs/usage.md) ·
-[CLI reference](docs/reference/cli.md) ·
-[Providers](docs/providers.md) ·
+[Quickstart](https://dnf0.github.io/blyte/) ·
+[Surface & Workflow](docs/workflow.md) ·
+[Config & Automation](docs/automation.md) ·
 [Security](docs/security.md) ·
-[Reports](docs/reports.md) ·
-[Architecture](docs/architecture.md) ·
-[Roadmap](docs/roadmap.md) ·
-[Manifesto](MANIFESTO.md)
+[Benchmarks](docs/benchmarks.md) ·
+[CLI, Config & Reports](docs/reference/cli.md) ·
+[Architecture & Manifesto](docs/architecture.md)
 
 ---
 
-[Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Apache License 2.0](LICENSE)
+[Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Apache License 2.0](LICENSE)

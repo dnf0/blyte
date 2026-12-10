@@ -7,12 +7,13 @@ repo_name: blyte
 edit_uri: edit/main/docs/
 copyright: Apache-2.0
 
-# Historical plans, specs, and dated research notes stay in the repository, not on the site.
+# Historical plans, specs, ADRs, and dated research notes stay in the repository, not on the site.
 exclude_docs: |
   superpowers/
   research/
-  adr/0001-*
-  adr/0002-*
+  plans/
+  specs/
+  adr/
 
 theme:
   name: material
@@ -72,22 +73,11 @@ plugins:
   - search
 
 nav:
-  - Home: index.md
-  - Guide:
-      - Getting started: getting-started.md
-      - "The workflow: plan, delegate, review": workflow.md
-      - How tasks are written: writing-tasks.md
-      - Running tasks: usage.md
-      - Providers: providers.md
-      - Security and the sandbox: security.md
-      - Run reports: reports.md
-  - How it works:
-      - Architecture: how-it-works.md
-      - Architecture deep dive: architecture.md
-      - Manifesto: manifesto.md
-      - Roadmap: roadmap.md
+  - Quickstart: index.md
+  - Surface & Workflow: workflow.md
+  - Config & Automation: automation.md
+  - Security: security.md
   - Benchmarks: benchmarks.md
   - Reference:
-      - CLI flags: reference/cli.md
-      - "Architecture decision: one loop, a sealed gate, an implementer": adr/0003-one-loop-implementer.md
-  - Contributing: contributing.md
+      - CLI, Config & Reports: reference/cli.md
+      - Architecture & Manifesto: architecture.md
