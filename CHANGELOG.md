@@ -1,3 +1,9 @@
+## v0.153.0 (2026-12-10)
+
+### Feat
+
+- **surface,config**: coalesce burst ! shell follow-ups and support per-repo [surface] gh_user (#761)
+
 ## v0.152.3 (2026-12-10)
 
 ### Fix
