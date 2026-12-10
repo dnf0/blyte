@@ -1,3 +1,9 @@
+## v0.146.1 (2026-12-10)
+
+### Fix
+
+- **surface**: prevent folder completion rows from shrinking vertically in scrollable flex list (#728)
+
 ## v0.146.0 (2026-12-10)
 
 ### Feat
