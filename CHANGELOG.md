@@ -1,3 +1,9 @@
+## v0.151.0 (2026-12-10)
+
+### Feat
+
+- **surface**: add per-surface rolling Summary tab, update_summary tool, and summary API (#749)
+
 ## v0.150.2 (2026-12-10)
 
 ### Fix
