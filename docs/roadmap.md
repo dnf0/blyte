@@ -1,6 +1,6 @@
 # Roadmap
 
-What is planned next for blyte, what has shipped through `v0.150.0`, and what is parked. Full
+What is planned next for blyte, what has shipped through `v0.154.0`, and what is parked. Full
 release notes for every version live in `CHANGELOG.md`.
 
 ## Next
@@ -15,10 +15,21 @@ blyte's own repository. Current priorities:
 - **Surface extensibility:** refine MCP integration UX, deferred tool discovery, and custom auth
   check diagnostics across larger repositories and tool catalogs.
 
-## Shipped (through v0.150.0)
+## Shipped (through v0.154.0)
 
 Major milestones delivered in recent releases (see `CHANGELOG.md` for version-by-version details):
 
+- **Rolling surface `Summary` tab (`v0.151`):** per-surface rolling **`Summary`** tab in the
+  Inspector (`Summary · Runs · Map · Changes`) backed by the `update_summary` tool and one-click
+  `Refresh` (PR #749).
+- **Multi-account GitHub support (`v0.153–v0.154`):** automatic per-repo GitHub account selection
+  via `[surface] gh_user` and `[surface.gh_users]` owner-to-account mapping in
+  `~/.config/blyte/config.toml` (PRs #761, #764).
+- **Surface polish, reliability & live reload (`v0.151–v0.154`):** live YOLO toggle persistence
+  across reloads, scrollable/expandable approval scripts, per-surface `!` shell history isolation,
+  coalesced burst `!` shell follow-ups, automatic pre-`git init` `.wt/surfaces` migration on
+  `/reload`, instant `Runs` refresh on dispatch/publish/land, `dispatch_pid` visibility during
+  review/fix rounds, and deduplicated combine errors (PRs #751–#766).
 - **Live Inspector diffs, queue controls & background `!` shell (`v0.143–v0.150`):** live Inspector
   `Changes (N)` git diff tab (`Alt+1..5`), two-click `×` quick-close on workspace rail rows,
   `Edit`/`Cancel` on queued cards, human-first queue priority, and `Background` (`Ctrl+B`) + `Kill`

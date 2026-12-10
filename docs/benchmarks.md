@@ -4,20 +4,21 @@ Paired harness evaluation and fold-budget ablation on `blyte-eval`'s `--core` co
 
 ## Paired evaluation & fold-budget ablation (`gemini-4-neon-high`)
 
-All six arms (three `blyte` fold budgets plus `pi`, `agy`, and `dsh`) ran the same `n=9` real SWE repositories in `blyte-eval`'s `--core` corpus under identical execution rules so differences isolate harness overhead rather than model capability.
+All seven arms (four `blyte` version/budget arms plus `pi`, `agy`, and `dsh`) ran the same `n=9` real SWE repositories in `blyte-eval`'s `--core` corpus under identical execution rules so differences isolate harness overhead rather than model capability.
 
 | Parameter | Value |
 |---|---|
-| **Paired runs** | 54 / 54 (`n=9` real SWE repositories, 6 harness/budget arms) |
+| **Paired runs** | 63 / 63 (`n=9` real SWE repositories, 7 harness/version/budget arms) |
 | **Model** | `gemini-4-neon-high` (identical across all arms) |
 | **Timeouts & leases** | Task-declared timeouts, `--no-lease-extensions` |
 | **Reliability** | 0 infra skips, 0 timeouts, 0 cost caps |
-| **Source artifacts** | `results/core_neon_5way_20261206.jsonl` and `.md` in `blyte-eval` |
+| **Source artifacts** | `results/core_neon_5way_20261206.jsonl` / `.md` plus `v0.152.0` `--core` verification run in `blyte-eval` |
 
 ### Results
 
 | Harness | Pass rate | Total cost (per pass) | Wall time (median) | Turns | Cache-0 busts | Fresh in | Cached | Out + think |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`blyte` `200k` (`v0.152.0`, default)** | **7 / 9 (77.8%)** | **$28.67 ($4.10)** | **178.4 m (1194 s)** | **382** | **1** | **2.67 M** | **57.6 M** | **802 k** *(261 k + 541 k)* |
 | **`blyte` `200k` (`v0.120.1`, default)** | **7 / 9 (77.8%)** | **$26.11 ($3.73)** | **170.4 m (1133 s)** | **390** | **0** | **2.36 M** | **55.0 M** | **718 k** |
 | `blyte` `48k` (`v0.112.0`) | 7 / 9 (77.8%) | $26.69 ($3.81) | 177.6 m (1266 s) | 558 | 33 | 3.93 M | 30.3 M | 690 k |
 | `blyte` `100k` (`v0.120.1`) | 6 / 9 (66.7%) | $26.49 ($4.42) | 172.0 m (1189 s) | 424 | 10 | 3.15 M | 42.1 M | 715 k |
@@ -27,22 +28,24 @@ All six arms (three `blyte` fold budgets plus `pi`, `agy`, and `dsh`) ran the sa
 
 ### Efficiency summary (`blyte` `200k` vs. peers)
 
-| Metric | `blyte` `200k` (`v0.120.1`) | Peers (`pi`, `agy`, `dsh`) | `blyte` standing |
-|---|---|---|---|
-| **Pass rate** | 7 / 9 (77.8%) | 7 / 9 (77.8%) | Tied |
-| **Total spend (cost / pass)** | $26.11 ($3.73) | $28.56–$31.03 ($4.08–$4.43) | **#1** — **8.6%–15.9% cheaper** |
-| **Wall time (median)** | 170.4 m (1133 s) | 188.8–232.2 m (1300–1404 s) | **#1** — **10%–27% faster** |
-| **Fresh / cached input** | 2.36 M / 55.0 M | 2.49 M–2.93 M / 59.5 M–69.9 M | **#1** — lowest fresh & cached input, 0 cache busts |
-| **Output + thinking tokens** | 718 k | 783 k–822 k | **#1** — **9%–13% fewer tokens** |
+| Metric | `blyte` `200k` (`v0.152.0`) | `blyte` `200k` (`v0.120.1`) | Peers (`pi`, `agy`, `dsh`) | Standing |
+|---|---|---|---|---|
+| **Pass rate** | 7 / 9 (77.8%) | 7 / 9 (77.8%) | 7 / 9 (77.8%) | Tied; best `meriyah` partial score on `v0.152.0` (`48/49` F2P) |
+| **Total spend (cost / pass)** | $28.67 ($4.10) | $26.11 ($3.73) | $28.56–$31.03 ($4.08–$4.43) | `v0.120.1` **#1** (-8.6%–15.9%); `v0.152.0` +$2.56 vs `v0.120.1`, beats `agy`/`dsh`, within $0.11 of `pi` |
+| **Wall time (median)** | 178.4 m (1194 s) | 170.4 m (1133 s) | 188.8–232.2 m (1300–1404 s) | Both faster than all 3 peers (`v0.152.0` 5.5%–23.2% faster; `v0.120.1` 10%–27% faster) |
+| **Turns (cache-0 busts)** | **382** (1) | 390 (0) | — | **Lowest turn count (`382`)** on `v0.152.0` |
+| **Fresh / cached input** | 2.67 M / 57.6 M | 2.36 M / 55.0 M | 2.49 M–2.93 M / 59.5 M–69.9 M | Both `200k` arms beat every peer on cached input |
+| **Output + thinking tokens** | 802 k (`261 k` out + `541 k` think) | 718 k | 783 k–822 k | `v0.152.0` reflects +$2.56 thinking/input variance vs `v0.120.1` |
 
 ### Key findings
 
-- **Aggressive folding busts prefix caches:** On Gemini 4 Neon, uncached input costs 20× cached input (`$3.00` vs `$0.15`/M). Folding at `48k` triggered `33` prefix-cache busts, increased fresh input to `3.93 M` (vs `2.36 M` at `200k`), and required **43% more turns** (`558` vs `390`; e.g., `python-statemachine` dropped from `107` turns / `$4.54` to `46` turns / `$3.50`).
-- **`200k` beats every peer on every axis:** With `0` cache-0 busts, `blyte` `200k` matches the `7 / 9 (77.8%)` pass rate while beating `pi`, `agy`, and `dsh` across the board — **8.6%–15.9% cheaper**, **10%–27% faster**, and **9%–13% fewer output+thinking tokens**, with lower fresh (`2.36 M`) and cached (`55.0 M`) input.
-- **`200k` is now `blyte`'s default:** The default [folded context](how-it-works.md#the-implementer-and-its-sandbox) budget is now `200k`, clamped to `context_window / 2` for smaller-context models so mechanical folding stays cache-friendly without losing its safety ceiling.
+- **`v0.152.0` (`200k`) confirms speed and turn efficiency with honest cost variance:** Holding `7 / 9 (77.8%)`, `v0.152.0` achieves the **lowest turn count (`382`)** of any arm, finishes faster (`178.4 m` total / `1194 s` median) than all three peer harnesses (`pi`, `agy`, `dsh`), and posts the **best `meriyah` score (`48/49` F2P)**. Total spend (`$28.67`, `$4.10`/pass) is **+$2.56** above `v0.120.1` (`200k`) due to run-to-run thinking and fresh-input variance (`802 k` out+think = `261 k` out + `541 k` think, `2.67 M` fresh in, `1` cache-0 bust), while still beating `agy` and `dsh` and landing within `$0.11` of `pi`.
+- **Aggressive folding busts prefix caches:** On Gemini 4 Neon, uncached input costs 20× cached input (`$3.00` vs `$0.15`/M). Folding at `48k` triggered `33` prefix-cache busts, increased fresh input to `3.93 M` (vs `2.36 M` at `v0.120.1` `200k`), and required **43% more turns** (`558` vs `390`; e.g., `python-statemachine` dropped from `107` turns / `$4.54` to `46` turns / `$3.50`).
+- **`v0.120.1` `200k` beat every peer on every axis:** With `0` cache-0 busts, `blyte` `200k` (`v0.120.1`) matched `7 / 9 (77.8%)` while beating `pi`, `agy`, and `dsh` across the board — **8.6%–15.9% cheaper**, **10%–27% faster**, and **9%–13% fewer output+thinking tokens**, with lower fresh (`2.36 M`) and cached (`55.0 M`) input.
+- **`200k` is `blyte`'s default:** The default [folded context](how-it-works.md#the-implementer-and-its-sandbox) budget is `200k`, clamped to `context_window / 2` for smaller-context models so mechanical folding stays cache-friendly without losing its safety ceiling.
 
 !!! note "Scope & caveats"
-    This is an `n=9` paired `--core` corpus measuring harness efficiency under a single fixed model — not a full SWE-bench leaderboard claim. Note also that the `48k` baseline ran on `blyte v0.112.0` while the `100k` and `200k` ablation arms ran on `v0.120.1`.
+    This is an `n=9` paired `--core` corpus measuring harness efficiency under a single fixed model — not a full SWE-bench leaderboard claim. Across `blyte` arms, `48k` ran on `v0.112.0`, `100k`/`200k` ablation arms ran on `v0.120.1`, and the latest `200k` verification arm ran on `v0.152.0`.
 
 ## Architecture & capability comparison
 
@@ -65,8 +68,8 @@ Built-in defaults across coding-agent harnesses. Cells marked *varies* or *unkno
 
 ## Methodology & caveats
 
-- **Corpus size:** `n=9` repositories cleanly compares per-harness efficiency across 54 paired runs, but is too small to generalize pass-rate claims across broader SWE benchmarks or different models.
-- **Version split across `blyte` arms:** The `48k` baseline ran on `blyte v0.112.0`, while the `100k` and `200k` ablation arms ran on `blyte v0.120.1`. External peers ran on `pi 1.8.0`, `agy 1.5.25`, and `dsh 0.2.2-rc.5`.
+- **Corpus size:** `n=9` repositories cleanly compares per-harness efficiency across 63 paired runs, but is too small to generalize pass-rate claims across broader SWE benchmarks or different models.
+- **Version split across `blyte` arms:** The `48k` baseline ran on `blyte v0.112.0`, the `100k` and `200k` ablation arms ran on `blyte v0.120.1`, and the latest `200k` verification run ran on `blyte v0.152.0`. External peers ran on `pi 1.8.0`, `agy 1.5.25`, and `dsh 0.2.2-rc.5`.
 - **Single model & pricing sensitivity:** Results reflect `gemini-4-neon-high` (where uncached input is 20× cached input: `$3.00` vs `$0.15`/M); models with smaller context windows or different cache-discount ratios may shift optimal fold budgets and relative margins.
 
 ## See also
