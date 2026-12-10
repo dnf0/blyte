@@ -28424,3 +28424,481 @@ assert.strictEqual(fetchCalls.length, 0, "error cases must not trigger fetch cal
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn inspector_changes_badge_auto_refreshes_on_boot_events_and_surface_switch() {
+    let harness = r##"
+const assert = require("node:assert");
+
+(async () => {
+  function makeEl(tag, id) {
+    const attrs = new Map();
+    const classes = new Set();
+    const listeners = new Map();
+    const el = {
+      tagName: String(tag || "div").toUpperCase(),
+      id: id || "",
+      className: "",
+      value: "",
+      hidden: id === "map-changes" || id === "map-system" || id === "map-data" || id === "map-refresh",
+      disabled: false,
+      innerHTML: "",
+      textContent: id === "tab-changes" ? "Changes" : "",
+      scrollHeight: 0,
+      scrollTop: 0,
+      clientHeight: 100,
+      children: [],
+      dataset: id === "tab-changes"
+        ? { mapTab: "changes", tab: "changes" }
+        : (id === "tab-runs"
+          ? { mapTab: "runs", tab: "runs" }
+          : (id === "tab-map" ? { mapTab: "map", tab: "map" } : {})),
+      style: {},
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, on) {
+          const next = on === undefined ? !classes.has(c) : Boolean(on);
+          if (next) classes.add(c); else classes.delete(c);
+          return next;
+        },
+        contains(c) { return classes.has(c); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(node) { this.children.push(node); return node; },
+      insertBefore(node, ref) {
+        const idx = this.children.indexOf(ref);
+        if (idx === -1) this.children.push(node);
+        else this.children.splice(idx, 0, node);
+        return node;
+      },
+      querySelector() { return null; },
+      querySelectorAll(sel) {
+        if (id === "map-tabs" && sel === "[data-map-tab]") {
+          return [getEl("tab-runs"), getEl("tab-map"), getEl("tab-changes")];
+        }
+        return [];
+      },
+      closest() { return null; },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      listeners,
+    };
+    return el;
+  }
+
+  const elements = Object.create(null);
+  function getEl(id) {
+    if (!elements[id]) elements[id] = makeEl("div", id);
+    return elements[id];
+  }
+
+  const storage = new Map();
+  storage.set(TOKEN_STORAGE_KEY, "tok-live-badge");
+  const windowStorage = {
+    getItem(k) { return storage.has(k) ? storage.get(k) : null; },
+    setItem(k, v) { storage.set(k, String(v)); },
+    removeItem(k) { storage.delete(k); },
+  };
+  const createdSources = [];
+  class FakeEventSource {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.closed = false;
+      this._listeners = new Map();
+      createdSources.push(this);
+    }
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push(fn);
+    }
+    emit(type, payload) {
+      const fns = this._listeners.get(type) || [];
+      const evt = payload === undefined ? {} : { data: JSON.stringify(payload) };
+      for (const fn of fns) fn(evt);
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 2;
+    }
+  }
+  global.EventSource = FakeEventSource;
+
+  const intervals = [];
+  let nextTimerId = 1;
+  global.setInterval = (fn, ms) => {
+    const id = nextTimerId++;
+    intervals.push({ id, fn, ms, cleared: false });
+    return id;
+  };
+  global.clearInterval = (id) => {
+    const rec = intervals.find(i => i.id === id);
+    if (rec) rec.cleared = true;
+  };
+
+  global.window = {
+    innerHeight: 900,
+    location: { origin: "http://127.0.0.1:4100", href: "http://127.0.0.1:4100/", pathname: "/", search: "", hash: "" },
+    history: { replaceState() {} },
+    sessionStorage: windowStorage,
+    localStorage: { getItem() { return null; }, setItem() {} },
+    addEventListener() {},
+  };
+  global.localStorage = global.window.localStorage;
+  global.document = {
+    title: "blyte",
+    hidden: false,
+    visibilityState: "visible",
+    createElement(tag) {
+      if (tag === "template") {
+        return {
+          _inner: "",
+          set innerHTML(v) { this._inner = v; },
+          get content() {
+            const node = makeEl("div", "");
+            node.innerHTML = this._inner;
+            return { firstElementChild: node };
+          },
+        };
+      }
+      return makeEl(tag, "");
+    },
+    getElementById(id) { return getEl(id); },
+    querySelector(sel) {
+      if (sel === ".map-pane-head") return getEl("map-pane-head");
+      if (sel === ".map-controls") return getEl("map-controls");
+      if (sel === ".workspace") return getEl("workspace");
+      if (sel === ".shell") return getEl("app");
+      if (sel === ".pane-right") return getEl("map-pane");
+      return null;
+    },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+
+  let hostChangesFixture = {
+    is_git: true,
+    branch: "main",
+    files: [
+      { path: "src/a.rs", status: "M", staged: false, insertions: 3, deletions: 1 },
+      { path: "src/b.rs", status: "A", staged: false, insertions: 5, deletions: 0 },
+    ],
+    truncated: false,
+  };
+  let proxyChangesFixture = {
+    is_git: true,
+    branch: "other",
+    files: [
+      { path: "README.md", status: "M", staged: false, insertions: 1, deletions: 0 },
+    ],
+    truncated: false,
+  };
+  let deferHostChanges = false;
+  const deferredHostResolvers = [];
+  let deferProxyChanges = false;
+  const deferredProxyResolvers = [];
+  const gitChangesCalls = [];
+  let pendingLongPollResolvers = [];
+
+  global.fetch = async (url, opts) => {
+    const s = String(url);
+    if (s === "/api/git/changes") {
+      gitChangesCalls.push({ url: s, headers: opts && opts.headers ? opts.headers : {} });
+      if (deferHostChanges) {
+        return await new Promise(resolve => {
+          deferredHostResolvers.push((payload) => resolve({
+            ok: true,
+            status: 200,
+            async json() { return payload; },
+          }));
+        });
+      }
+      const snapshot = hostChangesFixture;
+      return { ok: true, status: 200, async json() { return snapshot; } };
+    }
+    if (s === "/api/proxy/surf-2/api/git/changes") {
+      gitChangesCalls.push({ url: s, headers: opts && opts.headers ? opts.headers : {} });
+      if (deferProxyChanges) {
+        return await new Promise(resolve => {
+          deferredProxyResolvers.push((payload) => resolve({
+            ok: true,
+            status: 200,
+            async json() { return payload; },
+          }));
+        });
+      }
+      const snapshot = proxyChangesFixture;
+      return { ok: true, status: 200, async json() { return snapshot; } };
+    }
+    if (s === "/api/session" || s === "/api/proxy/surf-2/api/session") {
+      const isProxy = s.startsWith("/api/proxy/surf-2/");
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            session_id: isProxy ? "sess-2" : "sess-1",
+            surface_id: isProxy ? "surf-2" : "surf-1",
+            surface_name: isProxy ? "other-repo" : "blyte",
+            repo: isProxy ? "other-repo" : "blyte",
+            repository: true,
+            model: "m1",
+            started_at: 1700000000,
+            effort: null,
+            effort_supported: false,
+            busy: false,
+            queued: 0,
+            last_seq: 0,
+          };
+        },
+      };
+    }
+    if (s.includes("/api/session/events")) {
+      if (s.includes("wait_ms=25000")) {
+        return await new Promise(resolve => {
+          pendingLongPollResolvers.push(resolve);
+        });
+      }
+      return { ok: true, status: 200, async json() { return { entries: [], last_seq: 0, has_more: false }; } };
+    }
+    if (s.endsWith("/api/models")) {
+      return { ok: true, status: 200, async json() { return { models: [{ id: "m1", effort_supported: false }] }; } };
+    }
+    if (s.endsWith("/api/runs")) {
+      return { ok: true, status: 200, async json() { return { generated_at: 1, repo: "blyte", running: [], runs: [], skipped: [] }; } };
+    }
+    if (s.endsWith("/api/requests")) {
+      return { ok: true, status: 200, async json() { return []; } };
+    }
+    if (s === "/api/surfaces") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            surfaces: [
+              { id: "surf-1", name: "blyte", state: "idle", current: true, url: "http://127.0.0.1:4100/" },
+              { id: "surf-2", name: "other-repo", state: "idle", current: false, url: "http://127.0.0.1:4101/" },
+            ],
+            stopped: [],
+            folders: [],
+          };
+        },
+      };
+    }
+    if (s.endsWith("/api/mcp/servers")) {
+      return { ok: true, status: 200, async json() { return { servers: [] }; } };
+    }
+    if (s.endsWith("/api/health/provider")) {
+      return { ok: true, status: 200, async json() { return { status: "healthy" }; } };
+    }
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+
+  async function flush() {
+    for (let i = 0; i < 12; i++) {
+      await Promise.resolve();
+    }
+  }
+
+  const tabChanges = getEl("tab-changes");
+  assert.strictEqual(mapTab, "runs", "Changes tab must NOT be selected initially");
+  assert.strictEqual(tabChanges.textContent, "Changes");
+
+  await init();
+  await flush();
+
+  assert.strictEqual(mapTab, "runs", "boot refresh must keep Changes tab unselected");
+  assert.strictEqual(tabChanges.textContent, "Changes (2)", "boot must auto-update #tab-changes to Changes (2)");
+  assert.strictEqual(gitChangesCalls.length, 1, "boot must issue a single /api/git/changes request");
+  assert.strictEqual(gitChangesCalls[0].headers["X-Blyte-Token"], "tok-live-badge");
+
+  const callsBeforeIdleTimers = gitChangesCalls.length;
+  for (const timer of intervals) {
+    if (!timer.cleared) {
+      timer.fn();
+    }
+  }
+  await flush();
+  assert.strictEqual(
+    gitChangesCalls.length,
+    callsBeforeIdleTimers,
+    "idle poll timers must NOT poll /api/git/changes"
+  );
+
+  const es = createdSources[createdSources.length - 1];
+  assert.ok(es, "session EventSource must be connected");
+
+  hostChangesFixture = { is_git: true, branch: "main", files: [], truncated: false };
+  es.emit("shell_end", { id: 1, exit_code: 0 });
+  await flush();
+  assert.strictEqual(mapTab, "runs");
+  assert.strictEqual(tabChanges.textContent, "Changes", "shell_end with clean tree must clear badge to Changes");
+
+  hostChangesFixture = {
+    is_git: true,
+    branch: "main",
+    files: [
+      { path: "src/one.rs", status: "M", staged: false, insertions: 2, deletions: 0 },
+      { path: "src/two.rs", status: "A", staged: false, insertions: 4, deletions: 0 },
+    ],
+    truncated: false,
+  };
+  es.emit("shell_end", { id: 2, exit_code: 0 });
+  await flush();
+  assert.strictEqual(mapTab, "runs");
+  assert.strictEqual(tabChanges.textContent, "Changes (2)", "shell_end must update #tab-changes to Changes (2)");
+
+  hostChangesFixture = {
+    is_git: true,
+    branch: "main",
+    files: [
+      { path: "src/one.rs", status: "M", staged: false, insertions: 2, deletions: 0 },
+      { path: "src/two.rs", status: "A", staged: false, insertions: 4, deletions: 0 },
+      { path: "src/three.rs", status: "M", staged: false, insertions: 1, deletions: 1 },
+    ],
+    truncated: false,
+  };
+  es.emit("turn_end", { turn_id: 9 });
+  await flush();
+  assert.strictEqual(mapTab, "runs");
+  assert.strictEqual(tabChanges.textContent, "Changes (3)", "turn_end must update #tab-changes to Changes (3)");
+
+  const callsBeforeReplay = gitChangesCalls.length;
+  applyLogEntries(
+    [
+      { seq: 50, ts: "2026-01-01T00:00:00Z", kind: "shell_command", command: "ls", exit_code: 0, output: "", duration_ms: 5, truncated: false, timed_out: false },
+      { seq: 51, ts: "2026-01-01T00:00:01Z", kind: "idle", turns: 1 },
+    ],
+    { isReplay: true }
+  );
+  await flush();
+  assert.strictEqual(gitChangesCalls.length, callsBeforeReplay, "replay of historical idle/shell_command must NOT fetch /api/git/changes");
+
+  hostChangesFixture = {
+    is_git: true,
+    branch: "main",
+    files: [
+      { path: "src/only1.rs", status: "M", staged: false, insertions: 1, deletions: 0 },
+      { path: "src/only2.rs", status: "M", staged: false, insertions: 1, deletions: 0 },
+    ],
+    truncated: false,
+  };
+  applyLogEntries(
+    [
+      { seq: 52, ts: "2026-01-01T00:00:02Z", kind: "idle", turns: 1 },
+    ],
+    { isReplay: false }
+  );
+  await flush();
+  assert.strictEqual(tabChanges.textContent, "Changes (2)", "live idle entry must refresh #tab-changes to Changes (2)");
+
+  hostChangesFixture = {
+    is_git: true,
+    branch: "main",
+    files: [
+      { path: "src/shell_created.rs", status: "A", staged: false, insertions: 9, deletions: 0 },
+    ],
+    truncated: false,
+  };
+  applyLogEntries(
+    [
+      { seq: 53, ts: "2026-01-01T00:00:03Z", kind: "shell_command", command: "touch src/shell_created.rs", quiet: true, exit_code: 0, output: "", duration_ms: 4, truncated: false, timed_out: false },
+    ],
+    { isReplay: false }
+  );
+  await flush();
+  assert.strictEqual(tabChanges.textContent, "Changes (1)", "live quiet shell_command entry must refresh #tab-changes");
+
+  deferHostChanges = true;
+  const callsBeforeCoalesce = gitChangesCalls.length;
+  const p1 = refreshGitChangesCount();
+  const p2 = refreshGitChangesCount();
+  assert.strictEqual(p1, p2, "concurrent refreshGitChangesCount calls must coalesce onto the same promise");
+  assert.strictEqual(gitChangesCalls.length, callsBeforeCoalesce + 1, "concurrent refreshes must issue only one fetch");
+  assert.strictEqual(deferredHostResolvers.length, 1);
+  deferredHostResolvers.shift()({
+    is_git: true,
+    branch: "main",
+    files: [
+      { path: "src/c1.rs", status: "M", staged: false, insertions: 1, deletions: 0 },
+      { path: "src/c2.rs", status: "M", staged: false, insertions: 1, deletions: 0 },
+    ],
+    truncated: false,
+  });
+  await Promise.all([p1, p2]);
+  assert.strictEqual(tabChanges.textContent, "Changes (2)");
+
+  const stalePromise = refreshGitChangesCount();
+  assert.strictEqual(deferredHostResolvers.length, 1);
+  deferProxyChanges = true;
+  switchToSurfaceInPlace("surf-2");
+  assert.strictEqual(
+    tabChanges.textContent,
+    "Changes",
+    "switching surfaces must immediately reset #tab-changes badge to Changes"
+  );
+  assert.strictEqual(deferredProxyResolvers.length, 1, "switching surfaces must refresh /api/proxy/surf-2/api/git/changes");
+
+  deferredHostResolvers.shift()({
+    is_git: true,
+    branch: "main",
+    files: [
+      { path: "a", status: "M", staged: false, insertions: 1, deletions: 0 },
+      { path: "b", status: "M", staged: false, insertions: 1, deletions: 0 },
+      { path: "c", status: "M", staged: false, insertions: 1, deletions: 0 },
+      { path: "d", status: "M", staged: false, insertions: 1, deletions: 0 },
+      { path: "e", status: "M", staged: false, insertions: 1, deletions: 0 },
+    ],
+    truncated: false,
+  });
+  await stalePromise;
+  await flush();
+  assert.strictEqual(
+    tabChanges.textContent,
+    "Changes",
+    "stale /api/git/changes response from prior surfaceSwitchGeneration must be discarded"
+  );
+
+  deferredProxyResolvers.shift()({
+    is_git: true,
+    branch: "other",
+    files: [
+      { path: "README.md", status: "M", staged: false, insertions: 1, deletions: 0 },
+      { path: "Cargo.toml", status: "M", staged: false, insertions: 2, deletions: 1 },
+    ],
+    truncated: false,
+  });
+  await flush();
+  assert.strictEqual(
+    tabChanges.textContent,
+    "Changes (2)",
+    "switched surface response must update #tab-changes to Changes (2)"
+  );
+
+  deferProxyChanges = false;
+  proxyChangesFixture = { is_git: false, branch: null, files: [], truncated: false };
+  await refreshGitChangesCount();
+  assert.strictEqual(
+    tabChanges.textContent,
+    "Changes",
+    "non-git repository response must display Changes without count"
+  );
+
+  stopAllPolling();
+  for (const resolve of pendingLongPollResolvers) {
+    resolve({ ok: true, status: 200, async json() { return { entries: [], last_seq: 0 }; } });
+  }
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}

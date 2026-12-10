@@ -1372,6 +1372,9 @@
                   loadModels();
                   loadMcpServers();
                   checkProviderHealth(false);
+                  if (typeof refreshGitChangesCount === "function") {
+                    refreshGitChangesCount();
+                  }
                   startPolling();
                 }
               } else {
@@ -1392,6 +1395,9 @@
             updateMissingTokenUI();
             if (pollingStopped) {
               startPolling();
+              if (typeof refreshGitChangesCount === "function") {
+                refreshGitChangesCount();
+              }
             } else {
               disconnectSessionStream();
               connectSessionStream();
@@ -1418,6 +1424,9 @@
       loadModels();
       loadMcpServers();
       checkProviderHealth(false);
+      if (typeof refreshGitChangesCount === "function") {
+        refreshGitChangesCount();
+      }
       startPolling();
     }
 

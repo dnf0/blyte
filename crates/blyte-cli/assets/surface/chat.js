@@ -4190,6 +4190,9 @@
         killBackgroundShellInFlight.delete(bg.jobId);
         removeBackgroundShellCard(bg.jobId);
         refreshAfterTurnEnd();
+        if (typeof refreshGitChangesCount === "function") {
+          refreshGitChangesCount();
+        }
         return;
       }
       const id = isPlainObject(payload) && typeof payload.id === "number" && Number.isFinite(payload.id)
@@ -4211,6 +4214,9 @@
       }
       removePendingShellCard();
       refreshAfterTurnEnd();
+      if (typeof refreshGitChangesCount === "function") {
+        refreshGitChangesCount();
+      }
     }
 
     function parseSseJson(event) {
@@ -4367,6 +4373,9 @@
         clearStreamingDraft();
       }
       refreshAfterTurnEnd();
+      if (typeof refreshGitChangesCount === "function") {
+        refreshGitChangesCount();
+      }
     }
 
     function buildSessionStreamUrl() {
@@ -4605,6 +4614,7 @@
         return batchReply;
       };
       let sawDecision = false;
+      let sawGitChangeTrigger = false;
       let sawPendingApproval = false;
       let sawActivityEntry = false;
       let sawNewThreadEntry = false;
@@ -5003,6 +5013,9 @@
             }
             if (hasValidSeq) composerHistorySeqs.add(entry.seq);
           }
+          if (!isPrepend && !isReplay && entry.queued !== true) {
+            sawGitChangeTrigger = true;
+          }
         } else if (entry.kind === "error" && typeof entry.message === "string") {
           if (isPrepend) {
             finalizeReply(threadEl, batchReply);
@@ -5027,6 +5040,9 @@
             finalizeReply(threadEl, batchReply);
             batchReply = batchQueuedReplies.length > 0 ? batchQueuedReplies.shift() : null;
           } else {
+            if (!isReplay) {
+              sawGitChangeTrigger = true;
+            }
             if (!isReplay && state.streamingDraft) {
               clearStreamingDraft();
             }
@@ -5114,6 +5130,9 @@
       }
       if (!isPrepend && sawDecision && initialEventsLoaded) {
         fetchRuns();
+      }
+      if (!isPrepend && !isReplay && sawGitChangeTrigger && typeof refreshGitChangesCount === "function") {
+        refreshGitChangesCount();
       }
     }
 

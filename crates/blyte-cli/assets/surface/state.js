@@ -206,6 +206,9 @@
     let mapLoadSeq = 0;
     let gitChangesState = null;
     let gitChangesLoadSeq = 0;
+    let gitChangesLoadGeneration = null;
+    let gitChangesRefreshPromise = null;
+    let gitChangesRefreshGeneration = null;
     let gitChangesCount = null;
     const gitChangesExpandedPaths = new Set();
     const gitChangesDiffs = new Map();
@@ -2981,6 +2984,10 @@
       if (typeof invalidateGitChangesState === "function") {
         invalidateGitChangesState();
       } else {
+        gitChangesLoadSeq += 1;
+        gitChangesLoadGeneration = null;
+        gitChangesRefreshPromise = null;
+        gitChangesRefreshGeneration = null;
         gitChangesState = null;
         gitChangesCount = null;
         gitChangesExpandedPaths.clear();
@@ -3149,6 +3156,8 @@
         }
         if (mapTab === "changes" && typeof fetchGitChanges === "function") {
           fetchGitChanges();
+        } else if (typeof refreshGitChangesCount === "function") {
+          refreshGitChangesCount();
         }
       }
       return true;
