@@ -354,6 +354,12 @@ fn run_combine_inner(
         .ok_or_else(|| "blyte.toml has no [dispatch].gate configured".to_string())?
         .to_string();
 
+    crate::clean::ensure_disk_space_or_prune_caches_to(
+        &repo_dirs.main_checkout,
+        crate::clean::DEFAULT_MIN_FREE_BYTES,
+        err,
+    )?;
+
     ensure_wt_excluded(repo_dirs.common_dir.as_deref());
     std::fs::create_dir_all(&combined_dir)
         .map_err(|e| format!("failed to create {}: {e}", combined_dir.display()))?;

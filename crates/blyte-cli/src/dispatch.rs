@@ -2684,6 +2684,12 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
         eprintln!("error: {e}");
         return 2;
     }
+    if let Err(e) =
+        crate::clean::ensure_disk_space_or_prune_caches(&root, crate::clean::DEFAULT_MIN_FREE_BYTES)
+    {
+        eprintln!("error: {e}");
+        return 2;
+    }
     let (max_seconds, max_turns) = if args.research {
         research_budgets(args)
     } else {
