@@ -5460,7 +5460,7 @@
       };
 
       const isHeading = (line) => /^(#{1,4})\s+(.+)$/.test(line);
-      const isFence = (line) => /^\x60{3}/.test(line);
+      const isFence = (line) => /^[ \t]*\x60{3}/.test(line);
       const isUl = (line) => /^ {0,3}[-*+]\s+(.+)$/.test(line);
       const isOl = (line) => /^ {0,3}\d+\.\s+(.+)$/.test(line);
 
@@ -5562,13 +5562,19 @@
         }
 
         if (isFence(line)) {
-          const rawLang = line.slice(3).trim().split(/\s+/)[0] || "";
+          const indentMatch = line.match(/^([ \t]*)\x60{3}(.*)$/);
+          const fenceIndent = indentMatch ? indentMatch[1] : "";
+          const rawLang = (indentMatch ? indentMatch[2] : line.slice(3)).trim().split(/\s+/)[0] || "";
           const langLabel = rawLang || "code";
           const langLower = rawLang.toLowerCase();
           i += 1;
           const codeLines = [];
-          while (i < lines.length && !/^\x60{3}\s*$/.test(lines[i])) {
-            codeLines.push(lines[i]);
+          while (i < lines.length && !/^[ \t]*\x60{3}\s*$/.test(lines[i])) {
+            const rawLine = lines[i];
+            const dedented = fenceIndent && rawLine.startsWith(fenceIndent)
+              ? rawLine.slice(fenceIndent.length)
+              : rawLine;
+            codeLines.push(dedented);
             i += 1;
           }
           if (i < lines.length) i += 1;
