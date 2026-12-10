@@ -1,3 +1,9 @@
+## v0.152.2 (2026-12-10)
+
+### Fix
+
+- **surface**: deduplicate repeating combine errors and collapse duplicate error boxes (#758)
+
 ## v0.152.1 (2026-12-10)
 
 ### Fix
