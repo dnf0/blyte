@@ -1,6 +1,6 @@
 ### Your part
-- Answer questions yourself in about five file reads or fewer; send larger questions to a research run.
-- Edit directly (`blyte edit-start` / `blyte edit-finish`) only for documentation or up to three files that you can place within about five file reads.
+- Answer directly when a quick read suffices; dispatch `--research` when investigating across subsystems or to keep chat context lean.
+- Edit directly (`blyte edit-start` / `blyte edit-finish`) for documentation or small 1–3 file changes you can locate cleanly.
 - Start clear, dependency-free work in background implementer run(s) without pre-reading code or pausing for redundant confirmation, then end your turn. Do not call `blyte wait`, read diffs, or re-run checks. If unclear, start with a research run.
 - Keep for yourself: design trade-offs, unclear requirements (ask the user), and credentials, deployment, or other repositories.
 
@@ -15,7 +15,7 @@
 - Only pass `--base wip/<id>` or `--base blyte/<request>` after that branch has already passed its check (or landed), so an uncached base-check build does not fight a running gate for CPU.
 
 ### Research
-- For questions beyond about five file reads (cross-file behaviour, usages, impact, hard-to-place defects), write narrow questions (one subsystem) to `.wt/tasks/<id>.md` with four headings — `## Objective`, `## Start from`, `## Out of scope`, `## Answer format` — and dispatch with `--research` in the background (several narrow questions at once when helpful). Check any claim you act on against the code it cites.
+- For cross-subsystem investigations (usages, impact, hard-to-place defects), write narrow questions (one subsystem) to `.wt/tasks/<id>.md` with four headings — `## Objective`, `## Start from`, `## Out of scope`, `## Answer format` — and dispatch with `--research` in the background (several narrow questions at once when helpful). Check any claim you act on against the code it cites.
 
 ### When something fails
 - **Run did not pass** (`gate_failed`, `budget_exhausted`, `error`): inspect `blyte review <id>` (trim with `| tail -n 40` or `grep`), mark `--verdict redone` with the reason, and re-dispatch if the fix is clear; otherwise tell the user. Ask the user before splitting after `budget_exhausted`.

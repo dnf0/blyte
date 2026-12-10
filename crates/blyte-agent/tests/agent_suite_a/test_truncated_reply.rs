@@ -140,7 +140,7 @@ fn max_tokens_reply_skips_tool_call_and_adds_harness_note() {
         requests[1]
             .messages
             .iter()
-            .any(|m| matches!(m, Message::User(s) if s == TOOL_TRUNCATED_NOTE)),
+            .any(|m| matches!(m, Message::User(s) if s.starts_with(TOOL_TRUNCATED_NOTE))),
         "expected second request to contain harness note, got {:?}",
         requests[1].messages
     );
@@ -403,7 +403,7 @@ fn text_only_truncated_reply_preserves_text_and_nudges_continue() {
         requests[1]
             .messages
             .iter()
-            .any(|m| matches!(m, Message::User(s) if s == TEXT_TRUNCATED_NOTE)),
+            .any(|m| matches!(m, Message::User(s) if s.starts_with(TEXT_TRUNCATED_NOTE))),
         "expected continue nudge in history, got {:?}",
         requests[1].messages
     );

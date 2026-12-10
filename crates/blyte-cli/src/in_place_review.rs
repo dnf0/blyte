@@ -376,6 +376,9 @@ fn review_inner(args: &ReviewArgs) -> Result<(), String> {
         }
     }
 
+    let reported_issues = crate::dispatch::extract_reported_issues(&summary_val, &summary_path)?;
+    crate::dispatch::print_reported_issues(&reported_issues);
+
     if !checks.hcmds.is_empty() {
         println!("== host commands (may have changed things outside the worktree)");
         for cmd in checks.hcmds {

@@ -160,7 +160,7 @@ fn implementer_and_research_prompts_do_not_duplicate_goal_and_research_skips_rul
     );
     assert_eq!(
         impl_req.messages[0],
-        blyte_provider::Message::User(format!("Begin. {impl_goal}"))
+        blyte_provider::Message::User(format!("Begin. {impl_goal}\n[budget: turn 1 / 1]"))
     );
     assert!(
         impl_req.system.contains("REPO_RULE_MARKER_771"),
@@ -178,7 +178,7 @@ fn implementer_and_research_prompts_do_not_duplicate_goal_and_research_skips_rul
     );
     assert_eq!(
         res_req.messages[0],
-        blyte_provider::Message::User(format!("Begin. {res_goal}"))
+        blyte_provider::Message::User(format!("Begin. {res_goal}\n[budget: turn 1 / 1]"))
     );
     assert!(
         !res_req.system.contains("REPO_RULE_MARKER_771"),

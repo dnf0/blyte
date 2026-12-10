@@ -7,7 +7,7 @@ The `blyte` tool runs `dispatch`, `wait`, `status`, `review`, `plan`, `init`, `c
   - `--base <branch>` branches from `<branch>` (e.g. `wip/T1`, `blyte/<request>`, or a direct edit's `wip/<id>`).
   - `--research` runs a read-only research pass in `.wt/<id>` reading the repository by absolute path; it writes `.wt/<id>.report.md` and verifies cited `path:line` and quotes (a report beginning with `> **Not verified.**` did not pass).
   - `--no-base-check` skips the pre-run gate check on the untouched worktree (use when fixing an already-failing check).
-- The gate comes from `blyte.toml` and cannot be overridden. `blyte init` generates `blyte.toml` from CI and refuses credential reads. The first gate step (`blyte comments`) fails on added non-doc comments. API keys come from the environment or `~/.config/blyte/env`.
+- The gate comes from `blyte.toml` and cannot be overridden. `blyte init` generates `blyte.toml` from CI and refuses credential reads. Added non-doc comments are flagged in review by default (`[dispatch] comments = "gate"` fails the gate). API keys come from the environment or `~/.config/blyte/env`.
 - `blyte plan <plan.md>` lists a plan's tasks and prints ready `blyte dispatch` commands.
 
 ### Direct edits

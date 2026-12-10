@@ -74,7 +74,7 @@ fn blyte(dir: &Path, args: &[&str]) -> std::process::Output {
 
 #[test]
 fn comment_mode_parses_accepted_values_and_rejects_others() {
-    assert_eq!(comment_mode(None), Ok(CommentMode::Gate));
+    assert_eq!(comment_mode(None), Ok(CommentMode::Review));
     assert_eq!(comment_mode(Some("gate")), Ok(CommentMode::Gate));
     assert_eq!(comment_mode(Some("review")), Ok(CommentMode::Review));
     assert_eq!(comment_mode(Some("off")), Ok(CommentMode::Off));
@@ -139,7 +139,7 @@ fn blyte_toml_parses_comments_and_rejects_unknown_keys() {
 }
 
 #[test]
-fn dispatch_prepends_comment_step_by_default_and_honours_comments_setting() {
+fn dispatch_defaults_comments_to_review_and_honours_comments_setting() {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
     setup_repo(r);
@@ -150,27 +150,51 @@ fn dispatch_prepends_comment_step_by_default_and_honours_comments_setting() {
     let start1: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(r.join(".wt/C1.start.json")).unwrap())
             .unwrap();
-    assert_eq!(start1["comments"], "gate");
-    let gate1 = start1["gate"].as_str().unwrap();
-    let mut lines1 = gate1.lines();
-    let first1 = lines1.next().unwrap();
+    assert_eq!(start1["comments"], "review");
+    assert_eq!(start1["gate"], "true");
+
+    std::fs::write(
+        r.join("blyte.toml"),
+        "[dispatch]\ngate = \"true\"\ncomments = \"gate\"\n",
+    )
+    .unwrap();
+    let _out_gate = dispatch(r, "C2", &["--no-base-check"]);
+    let start_gate: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(r.join(".wt/C2.start.json")).unwrap())
+            .unwrap();
+    assert_eq!(start_gate["comments"], "gate");
+    let gate_str = start_gate["gate"].as_str().unwrap();
+    let mut gate_lines = gate_str.lines();
+    let first_line = gate_lines.next().unwrap();
     assert!(
-        first1.ends_with(&format!(" comments --base {base_sha}")),
-        "first line was: {first1}"
+        first_line.ends_with(&format!(" comments --base {base_sha}")),
+        "first line was: {first_line}"
     );
-    assert_eq!(lines1.next(), Some("true"));
+    assert_eq!(gate_lines.next(), Some("true"));
 
     std::fs::write(
         r.join("blyte.toml"),
         "[dispatch]\ngate = \"true\"\ncomments = \"review\"\n",
     )
     .unwrap();
-    let _out2 = dispatch(r, "C2", &["--no-base-check"]);
-    let start2: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(r.join(".wt/C2.start.json")).unwrap())
+    let _out_review = dispatch(r, "C2R", &["--no-base-check"]);
+    let start_review: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(r.join(".wt/C2R.start.json")).unwrap())
             .unwrap();
-    assert_eq!(start2["comments"], "review");
-    assert_eq!(start2["gate"], "true");
+    assert_eq!(start_review["comments"], "review");
+    assert_eq!(start_review["gate"], "true");
+
+    std::fs::write(
+        r.join("blyte.toml"),
+        "[dispatch]\ngate = \"true\"\ncomments = \"off\"\n",
+    )
+    .unwrap();
+    let _out_off = dispatch(r, "C2O", &["--no-base-check"]);
+    let start_off: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(r.join(".wt/C2O.start.json")).unwrap())
+            .unwrap();
+    assert_eq!(start_off["comments"], "off");
+    assert_eq!(start_off["gate"], "true");
 
     std::fs::write(
         r.join("blyte.toml"),

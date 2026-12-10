@@ -77,9 +77,9 @@ fn second_prompt_continues_the_conversation() {
     assert_eq!(
         seen[1].messages,
         vec![
-            Message::User("Begin. first".into()),
+            Message::User("Begin. first\n[budget: turn 1 / 5]".into()),
             Message::Assistant("Which file?".into()),
-            Message::User("src/a.rs".into()),
+            Message::User("src/a.rs\n[budget: turn 1 / 5]".into()),
         ]
     );
 }
@@ -175,7 +175,9 @@ fn without_conversation_each_run_is_fresh() {
     assert_eq!(seen.len(), 2);
     assert_eq!(
         seen[1].messages,
-        vec![Message::User("Begin. src/a.rs".into())]
+        vec![Message::User(
+            "Begin. src/a.rs\n[budget: turn 1 / 5]".into()
+        )]
     );
     assert_eq!(state.runtime.conversation, None);
 }
@@ -225,7 +227,10 @@ fn conversation_is_stored_after_budget_exhausted() {
         .as_ref()
         .expect("conversation should be Some");
     assert_eq!(conv.len(), 3);
-    assert_eq!(conv[0], Message::User("Begin. read a file".into()));
+    assert_eq!(
+        conv[0],
+        Message::User("Begin. read a file\n[budget: turn 1 / 1]".into())
+    );
     assert!(matches!(&conv[1], Message::ToolCall { id, name, .. } if id == "c1" && name == "read"));
     assert!(
         matches!(&conv[2], Message::ToolResult { id, name, content, .. } if id == "c1" && name == "read" && content.contains("hello"))
@@ -295,15 +300,18 @@ fn pending_user_parts_are_sent_with_the_next_prompt_only() {
 
     let seen = p.seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
-    let expected_first =
-        Message::UserParts(vec![UserPart::Text("Begin. look at this".into()), image]);
+    let expected_first = Message::UserParts(vec![
+        UserPart::Text("Begin. look at this".into()),
+        image,
+        UserPart::Text("[budget: turn 1 / 5]".into()),
+    ]);
     assert_eq!(seen[0].messages.last(), Some(&expected_first));
     assert_eq!(
         seen[1].messages,
         vec![
             expected_first,
             Message::Assistant("I see the image.".into()),
-            Message::User("and now?".into()),
+            Message::User("and now?\n[budget: turn 1 / 5]".into()),
         ]
     );
 }
@@ -397,7 +405,7 @@ fn runner_propagates_tool_outcome_images_into_tool_result_messages() {
         Some(&Message::ToolResult {
             id: "c1".into(),
             name: "mcp__browser__screenshot".into(),
-            content: "screenshot captured".into(),
+            content: "screenshot captured\n[budget: turn 2 / 5]".into(),
             is_error: false,
             images: vec![ImagePart::new("image/png", "QUJD")],
         })

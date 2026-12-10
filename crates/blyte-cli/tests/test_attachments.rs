@@ -161,7 +161,7 @@ impl PromptRunner for ScriptedAgentRunner {
             context: &Conversational,
             root: self.root.clone(),
             budget: Budget {
-                max_turns: 1,
+                max_turns: Budget::UNLIMITED_TURNS,
                 max_gate_attempts: 1,
                 max_duration: None,
             },

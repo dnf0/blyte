@@ -869,6 +869,8 @@ pub struct DispatchSummary {
     pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix_round: Option<crate::fix_round::FixRoundSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<blyte_agent::ReportedIssue>,
 }
 
 pub(crate) struct ImplementerConfig<'a> {
@@ -909,6 +911,7 @@ pub(crate) struct PassReport {
     pub(crate) sandbox: String,
     pub(crate) base_check_passed: Option<bool>,
     pub(crate) base_check_seconds: Option<f64>,
+    pub(crate) issues: Vec<blyte_agent::ReportedIssue>,
 }
 
 fn open_pass_log(log_path: &Path, append_header: Option<&str>) -> Result<std::fs::File, String> {
@@ -1205,6 +1208,8 @@ pub(crate) fn parse_pass_report(
         None => default_sandbox.to_string(),
     };
 
+    let issues = extract_reported_issues(&rec, report_path)?;
+
     Ok(PassReport {
         report_outcome: rec_outcome.to_string(),
         error: summary_error(rec_outcome, rec.get("error").and_then(|v| v.as_str())),
@@ -1225,6 +1230,7 @@ pub(crate) fn parse_pass_report(
         sandbox,
         base_check_passed: rec.get("base_check_passed").and_then(|v| v.as_bool()),
         base_check_seconds: rec.get("base_check_seconds").and_then(|v| v.as_f64()),
+        issues,
     })
 }
 
@@ -1243,6 +1249,7 @@ pub(crate) fn pass_report_from_error(err_msg: String, default_sandbox: &str) -> 
         sandbox: default_sandbox.to_string(),
         base_check_passed: None,
         base_check_seconds: None,
+        issues: Vec::new(),
     }
 }
 
@@ -1423,6 +1430,7 @@ fn build_error_summary(
         base_check_seconds: None,
         warnings,
         fix_round: None,
+        issues: Vec::new(),
     }
 }
 
@@ -1991,6 +1999,166 @@ pub fn load_task_text(
     Ok(None)
 }
 
+#[derive(Debug, Serialize)]
+struct IssueLogEntry<'a> {
+    ts: u64,
+    repo: &'a str,
+    run_id: &'a str,
+    category: &'a str,
+    summary: &'a str,
+    turn: usize,
+}
+
+fn issues_log_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(xdg).join("blyte").join("issues.jsonl"));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+        return Some(
+            PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("blyte")
+                .join("issues.jsonl"),
+        );
+    }
+    None
+}
+
+/// Best-effort append of secret-redacted reported issues to `$XDG_STATE_HOME/blyte/issues.jsonl`.
+pub(crate) fn append_issues_jsonl(
+    root: &Path,
+    run_id: &str,
+    issues: &[blyte_agent::ReportedIssue],
+) {
+    if issues.is_empty() {
+        return;
+    }
+    let Some(path) = issues_log_path() else {
+        return;
+    };
+    let _ = append_issues_jsonl_to(&path, root, run_id, issues);
+}
+
+fn append_issues_jsonl_to(
+    path: &Path,
+    root: &Path,
+    run_id: &str,
+    issues: &[blyte_agent::ReportedIssue],
+) -> std::io::Result<()> {
+    append_issues_jsonl_to_at(path, root, run_id, issues, std::time::SystemTime::now())
+}
+
+fn append_issues_jsonl_to_at(
+    path: &Path,
+    root: &Path,
+    run_id: &str,
+    issues: &[blyte_agent::ReportedIssue],
+    now: std::time::SystemTime,
+) -> std::io::Result<()> {
+    if issues.is_empty() {
+        return Ok(());
+    }
+    let ts = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("system clock before UNIX_EPOCH: {e}"),
+            )
+        })?
+        .as_secs();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let repo = crate::usage_log::repo_of(root);
+    let redactor = blyte_agent::redact::Redactor::for_root(root).ok();
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    for issue in issues {
+        let redacted_summary = match &redactor {
+            Some(r) => r.apply(&issue.summary),
+            None => issue.summary.clone(),
+        };
+        let entry = IssueLogEntry {
+            ts,
+            repo: &repo,
+            run_id,
+            category: &issue.category,
+            summary: &redacted_summary,
+            turn: issue.turn,
+        };
+        let mut line = serde_json::to_string(&entry)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        line.push('\n');
+        std::io::Write::write_all(&mut file, line.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Extracts `issues` from a parsed `.wt/<id>.json` or `.wt/<id>.report.json` value.
+pub(crate) fn extract_reported_issues(
+    val: &serde_json::Value,
+    path: &Path,
+) -> Result<Vec<blyte_agent::ReportedIssue>, String> {
+    match val.get("issues") {
+        None => Ok(Vec::new()),
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|e| format!("invalid \"issues\" field in {}: {e}", path.display())),
+    }
+}
+
+fn load_review_reported_issues(
+    root: &Path,
+    id: &str,
+    report_val: Option<&serde_json::Value>,
+) -> Result<Vec<blyte_agent::ReportedIssue>, String> {
+    let summary_path = root.join(".wt").join(format!("{id}.json"));
+    let summary_val = match std::fs::read_to_string(&summary_path) {
+        Ok(raw) => {
+            let parsed = serde_json::from_str::<serde_json::Value>(&raw)
+                .map_err(|e| format!("cannot parse {}: {e}", summary_path.display()))?;
+            Some(parsed)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(format!("cannot read {}: {e}", summary_path.display()));
+        }
+    };
+    if let Some(ref val) = summary_val {
+        let issues = extract_reported_issues(val, &summary_path)?;
+        if !issues.is_empty() {
+            return Ok(issues);
+        }
+    }
+    if let Some(val) = report_val {
+        let report_path = root.join(".wt").join(format!("{id}.report.json"));
+        let source_path = if report_path.exists() {
+            report_path
+        } else {
+            summary_path
+        };
+        return extract_reported_issues(val, &source_path);
+    }
+    Ok(Vec::new())
+}
+
+/// Prints the `== reported issues` review section when `issues` is non-empty.
+pub(crate) fn print_reported_issues(issues: &[blyte_agent::ReportedIssue]) {
+    if issues.is_empty() {
+        return;
+    }
+    println!("== reported issues");
+    for issue in issues {
+        println!(
+            "[{}] (turn {}) {}",
+            issue.category, issue.turn, issue.summary
+        );
+    }
+}
+
 fn finish_summary(summary: &DispatchSummary, root: &Path) -> i32 {
     finish_summary_with_writers(
         summary,
@@ -2008,6 +2176,7 @@ fn finish_summary_with_writers(
 ) -> i32 {
     let wt_parent = root.join(".wt");
     let (write_failed, exit) = write_summary_to_dir(summary, &wt_parent, stdout, stderr);
+    append_issues_jsonl(root, &summary.id, &summary.issues);
     if !write_failed {
         let notify_outcome = crate::surface_notify::notify_runs_changed(root, &summary.id);
         crate::surface_notify::report(&notify_outcome, stderr);
@@ -2849,6 +3018,8 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
                 let commits = git_commits_since(&worktree_dir, &base_sha);
                 let changed_files = git_changed_files_since(&worktree_dir, &base_sha);
                 let kept = fix_summary.kept;
+                let mut combined_issues = pass1.issues;
+                combined_issues.extend(round_report.issues);
                 let summary = DispatchSummary {
                     id: args.id.clone(),
                     worktree: worktree_dir.display().to_string(),
@@ -2877,6 +3048,7 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
                     base_check_seconds: pass1.base_check_seconds,
                     warnings,
                     fix_round: Some(fix_summary),
+                    issues: combined_issues,
                 };
                 return finish_summary(&summary, &root);
             }
@@ -3197,6 +3369,7 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
                     base_check_seconds: None,
                     warnings: Vec::new(),
                     fix_round: None,
+                    issues: Vec::new(),
                 };
                 start_guard.armed = false;
                 worktree_guard.armed = false;
@@ -3489,6 +3662,7 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
     let mut cost_usd = pass1.cost_usd;
     let mut seconds = pass1.seconds;
     let mut summary_model = pass1.model;
+    let mut issues = pass1.issues;
     let mut fix_round_summary: Option<crate::fix_round::FixRoundSummary> = None;
 
     if outcome == "verified" && !args.research {
@@ -3624,6 +3798,7 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
                         round_report.final_message,
                         fix_sum.kept,
                     );
+                    issues.extend(round_report.issues);
                     fix_round_summary = Some(fix_sum);
                 }
                 Err(err_msg) => {
@@ -3669,6 +3844,7 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
         base_check_seconds: pass1.base_check_seconds,
         warnings,
         fix_round: fix_round_summary,
+        issues,
     };
 
     finish_summary(&summary, &root)
@@ -3717,6 +3893,15 @@ pub fn run_review(args: &ReviewArgs) -> i32 {
             return 2;
         }
     };
+
+    let summary_issues =
+        match load_review_reported_issues(&root, &args.id, data.report_val.as_ref()) {
+            Ok(issues) => issues,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 2;
+            }
+        };
 
     let stored_model_review = if args.model_review {
         None
@@ -3883,6 +4068,8 @@ pub fn run_review(args: &ReviewArgs) -> i32 {
             }
         }
     }
+
+    print_reported_issues(&summary_issues);
 
     let research_report_file = root.join(".wt").join(format!("{}.report.md", args.id));
     if research_report_file.exists() {
@@ -4676,6 +4863,7 @@ mod tests {
             base_check_seconds: None,
             warnings: Vec::new(),
             fix_round: None,
+            issues: Vec::new(),
         }
     }
 
@@ -4971,6 +5159,131 @@ mod tests {
         assert_eq!(
             implementer_budget_args(Some(60), Some(40)),
             vec!["--max-seconds", "60", "--max-turns", "40"]
+        );
+    }
+
+    #[test]
+    fn parse_pass_report_errors_on_malformed_issues_field() {
+        let d = tempfile::tempdir().unwrap();
+        let report_path = d.path().join("R1.report.json");
+        std::fs::write(
+            &report_path,
+            serde_json::json!({
+                "outcome": "verified",
+                "turns": 1,
+                "issues": "not-an-array"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let Err(err) = parse_pass_report(&report_path, "off") else {
+            panic!("expected error for malformed issues");
+        };
+        assert!(
+            err.contains("issues"),
+            "error should name issues field: {err}"
+        );
+        assert!(
+            err.contains(&report_path.display().to_string()),
+            "error should name report path: {err}"
+        );
+    }
+
+    #[test]
+    fn append_issues_jsonl_to_at_errors_when_clock_precedes_unix_epoch() {
+        let d = tempfile::tempdir().unwrap();
+        let log_path = d.path().join("state/issues.jsonl");
+        let issues = vec![blyte_agent::ReportedIssue {
+            category: "tool".to_string(),
+            summary: "broken tool".to_string(),
+            turn: 1,
+        }];
+        let before_epoch = std::time::UNIX_EPOCH - std::time::Duration::from_secs(1);
+
+        let err = append_issues_jsonl_to_at(&log_path, d.path(), "CLK1", &issues, before_epoch)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("UNIX_EPOCH"),
+            "error should name UNIX_EPOCH: {msg}"
+        );
+        assert!(
+            !log_path.exists(),
+            "issues.jsonl should not be created when clock is invalid"
+        );
+    }
+
+    #[test]
+    fn extract_reported_issues_errors_on_malformed_field_and_allows_absent() {
+        let path = Path::new("/tmp/T1.json");
+        let absent = serde_json::json!({"outcome": "verified"});
+        assert!(extract_reported_issues(&absent, path).unwrap().is_empty());
+
+        let malformed = serde_json::json!({
+            "outcome": "verified",
+            "issues": [{"category": "gate"}]
+        });
+        let err = extract_reported_issues(&malformed, path).unwrap_err();
+        assert!(
+            err.contains("issues"),
+            "error should name issues field: {err}"
+        );
+        assert!(
+            err.contains("/tmp/T1.json"),
+            "error should name source path: {err}"
+        );
+    }
+
+    #[test]
+    fn load_review_reported_issues_errors_on_corrupt_unreadable_or_malformed_summary() {
+        let d = tempfile::tempdir().unwrap();
+        let wt = d.path().join(".wt");
+        std::fs::create_dir_all(&wt).unwrap();
+
+        let corrupt_path = wt.join("C1.json");
+        std::fs::write(&corrupt_path, "{not valid json").unwrap();
+        let err = load_review_reported_issues(d.path(), "C1", None).unwrap_err();
+        assert!(
+            err.contains(&corrupt_path.display().to_string()),
+            "corrupt summary error should name path: {err}"
+        );
+
+        let dir_path = wt.join("C2.json");
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let err = load_review_reported_issues(d.path(), "C2", None).unwrap_err();
+        assert!(
+            err.contains(&dir_path.display().to_string()),
+            "unreadable summary error should name path: {err}"
+        );
+
+        let malformed_path = wt.join("C3.json");
+        std::fs::write(
+            &malformed_path,
+            serde_json::json!({"outcome": "verified", "issues": 42}).to_string(),
+        )
+        .unwrap();
+        let err = load_review_reported_issues(d.path(), "C3", None).unwrap_err();
+        assert!(
+            err.contains(&malformed_path.display().to_string()),
+            "malformed summary error should name path: {err}"
+        );
+        assert!(
+            err.contains("issues"),
+            "malformed summary error should name issues: {err}"
+        );
+
+        let report_path = wt.join("C4.report.json");
+        let report_val = serde_json::json!({"outcome": "verified", "issues": "bad"});
+        std::fs::write(&report_path, report_val.to_string()).unwrap();
+        let err = load_review_reported_issues(d.path(), "C4", Some(&report_val)).unwrap_err();
+        assert!(
+            err.contains(&report_path.display().to_string()),
+            "malformed report error should name path: {err}"
+        );
+        assert!(
+            err.contains("issues"),
+            "malformed report error should name issues: {err}"
         );
     }
 }

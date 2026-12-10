@@ -117,6 +117,8 @@ pub struct RunRecord {
     pub base_check_passed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_check_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<blyte_agent::ReportedIssue>,
 }
 
 impl RunRecord {
@@ -192,6 +194,7 @@ impl RunRecord {
             claim_check_skipped: None,
             base_check_passed: None,
             base_check_seconds: None,
+            issues: Vec::new(),
         }
     }
 
@@ -255,6 +258,7 @@ impl RunRecord {
             claim_check_skipped: report.claim_check_skipped.clone(),
             base_check_passed: report.base_check_passed,
             base_check_seconds: report.base_check_seconds,
+            issues: report.issues.clone(),
             ..Self::base(config, elapsed)
         }
     }

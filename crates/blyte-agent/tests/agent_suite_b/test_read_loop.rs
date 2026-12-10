@@ -445,7 +445,7 @@ fn research_20_repeat_warning_added_once_and_third_use_mentions_report_md() {
         results[2]
     );
     assert!(
-        results[2].ends_with("write what you need into report.md."),
+        results[2].contains("write what you need into report.md."),
         "expected research 3rd-use warning to end with report.md instruction, got: {}",
         results[2]
     );

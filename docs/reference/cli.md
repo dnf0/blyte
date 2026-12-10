@@ -98,7 +98,7 @@ Runs a task in an isolated git worktree (`.wt/<id>`, branch `wip/<id>`) and prin
 | `blyte combine <REQUEST>` | — | Combine a request's passed runs onto a work branch and run the repo gate |
 | `blyte plan <PLAN>` | `--json`, `--run`, `--max-parallel <N>` (`4`), `--dry-run` | List a plan's tasks, statuses, and ready dispatch commands; `--run` executes pending tasks wave-by-wave in parallel (`--dry-run` previews waves and `--base` flags; `--json` conflicts with `--run`) |
 | `blyte undo <ID>` | — | Restore a non-git folder to its snapshot before an in-place run |
-| `blyte comments` | `--base <REV>` (req) | *(internal)* Fail if working tree adds non-doc comments since `<REV>` (default first dispatch gate step; controlled by `[dispatch] comments`) |
+| `blyte comments` | `--base <REV>` (req) | *(internal)* Fail if working tree adds non-doc comments since `<REV>` (prepended to dispatch gate when `[dispatch] comments = "gate"`; default is `"review"`) |
 
 ## blyte init
 
@@ -176,7 +176,7 @@ Omitted fields in higher layers never clobber lower layers (including booleans).
 |---|---|---|
 | `[dispatch] gate`, `setup` | none | Multi-line verification gate / worktree setup command |
 | `[dispatch] base_check` | `true` | Run gate on untouched worktree before first model turn |
-| `[dispatch] comments` | `"gate"` | `"gate"` fails on added non-doc comments; `"review"` flags in `blyte review`; `"off"` disables |
+| `[dispatch] comments` | `"review"` | `"review"` flags added non-doc comments in `blyte review`; `"gate"` fails the gate; `"off"` disables |
 | `[dispatch] fix_round` | `true` | Run one fix round when fresh review confirms fallbacks or raises concerns |
 | `[dispatch] model`, `network`, `fold_budget` | unset | Default implementer model, `"on"`/`"off"` network, fold token budget |
 | `[dispatch] max_seconds`, `max_turns`, `max_cost` | unset / `25` | Opt-in time/turn caps and USD spend cap |

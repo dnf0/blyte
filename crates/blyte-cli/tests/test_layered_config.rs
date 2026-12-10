@@ -5,8 +5,8 @@ use std::sync::Mutex;
 
 use blyte_cli::cli::{Cli, Command as CliCommand, SurfaceArgs};
 use blyte_cli::config::{
-    explicit_config_path_from, load_layered_from, user_config_path_from, GateOrigin,
-    PublishApproval, CONFIG_ENV,
+    comment_mode, explicit_config_path_from, load_layered_from, user_config_path_from, CommentMode,
+    GateOrigin, PublishApproval, CONFIG_ENV,
 };
 use blyte_cli::open_window::OpenIn;
 use blyte_cli::repl::ReplConfig;
@@ -335,6 +335,10 @@ fn missing_optional_layers_succeed_and_missing_explicit_fails_fast() {
     assert!(!loaded.any_loaded);
     assert!(loaded.config.dispatch.gate.is_none());
     assert!(loaded.gate_origin.is_none());
+    assert_eq!(
+        comment_mode(loaded.config.dispatch.comments.as_deref()),
+        Ok(CommentMode::Review)
+    );
 
     let missing_explicit = tmp.path().join("does-not-exist.toml");
     let err =
