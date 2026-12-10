@@ -3090,7 +3090,7 @@
         return true;
       }
 
-      const composerEl = typeof document !== "undefined" ? document.getElementById("composer") : null;
+      const composerEl = typeof document !== "undefined" ? document.getElementById("conversation-input") : null;
       if (composerEl && prevSurfaceId && prevSurfaceId !== targetId) {
         const currentDraft = typeof composerEl.value === "string" ? composerEl.value : "";
         if (currentDraft) {
