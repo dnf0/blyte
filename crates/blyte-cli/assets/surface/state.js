@@ -3150,6 +3150,21 @@
         if (typeof updateComposerMode === "function") updateComposerMode();
         if (typeof resizeComposer === "function") resizeComposer();
       }
+      if (prevSurfaceId !== targetId) {
+        shellHistoryMemory = [];
+        if (typeof composerHistory !== "undefined" && Array.isArray(composerHistory)) {
+          composerHistory.length = 0;
+        }
+        if (typeof composerHistoryIndex !== "undefined") {
+          composerHistoryIndex = -1;
+        }
+        if (typeof composerHistoryDraft !== "undefined") {
+          composerHistoryDraft = "";
+        }
+        if (typeof seedComposerHistoryFromPersistedShell === "function") {
+          seedComposerHistoryFromPersistedShell();
+        }
+      }
 
       cachedRunningSurfaces = normalizeSurfacesForActiveView(cachedRunningSurfaces);
       state.surfacesList = normalizeSurfacesForActiveView(state.surfacesList);
@@ -3813,8 +3828,8 @@
       if (summaryEl) {
         summaryEl.textContent = reloadAllStaleSummary;
         summaryEl.hidden = !reloadAllStaleSummary;
-      } else if (reloadAllStaleSummary) {
-        setHeaderError(reloadAllStaleSummary);
+      } else if (failedList.length > 0) {
+        setHeaderError("Failed to reload " + failedList.length + " surface" + (failedList.length === 1 ? "" : "s"));
       }
 
       if (data && data.self_reloading === true) {
@@ -4816,11 +4831,17 @@
       return null;
     }
 
+    function getShellHistoryStorageKey() {
+      const sid = getEffectiveActiveSurfaceId();
+      return sid ? SHELL_HISTORY_STORAGE_KEY + "." + sid : SHELL_HISTORY_STORAGE_KEY;
+    }
+
     function readPersistedShellHistory() {
       const storage = getShellHistoryStorage();
+      const key = getShellHistoryStorageKey();
       if (storage) {
         try {
-          const raw = storage.getItem(SHELL_HISTORY_STORAGE_KEY);
+          const raw = storage.getItem(key);
           if (raw === null || raw === undefined || raw === "") {
             shellHistoryMemory = [];
             return [];
@@ -4844,9 +4865,10 @@
       const cleaned = dedupeShellHistoryEntries(entries, SHELL_HISTORY_MAX_ENTRIES);
       shellHistoryMemory = cleaned.slice();
       const storage = getShellHistoryStorage();
+      const key = getShellHistoryStorageKey();
       if (storage) {
         try {
-          storage.setItem(SHELL_HISTORY_STORAGE_KEY, JSON.stringify(cleaned));
+          storage.setItem(key, JSON.stringify(cleaned));
         } catch (_err) {
         }
       }
