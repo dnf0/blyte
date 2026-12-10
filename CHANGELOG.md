@@ -1,3 +1,9 @@
+## v0.148.1 (2026-12-10)
+
+### Fix
+
+- **agent**: emit budget resource signals only on unattended implementer and research runs (#734)
+
 ## v0.148.0 (2026-12-10)
 
 ### Feat
