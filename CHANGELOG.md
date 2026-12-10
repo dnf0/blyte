@@ -1,3 +1,13 @@
+## v0.155.0 (2026-12-10)
+
+### Feat
+
+- **surface**: migrate pre-git-init surface directory into .wt/surfaces on resume and reload (#765)
+
+### Fix
+
+- **surface**: refresh Runs panel immediately when blyte, publish, or land tool finishes (#766)
+
 ## v0.154.0 (2026-12-10)
 
 ### Feat
