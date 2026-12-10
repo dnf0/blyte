@@ -415,13 +415,37 @@ fn runner_propagates_tool_outcome_images_into_tool_result_messages() {
 #[test]
 fn conversation_mode_omits_budget_signal_even_with_limits() {
     let dir = tempfile::tempdir().unwrap();
-    let provider = MockProvider::new(vec![Response::text("hi")]);
-    let mut state = RunState::new(Brief::conversation("you are a surface", "hello"));
-    let mut runner = Runner::new(&provider, dir.path())
-        .with_budget(Budget::default().with_turns(1000).with_seconds(3600));
+    let p = Scripted {
+        replies: Mutex::new(vec![Response {
+            text: "hi".into(),
+            ..Default::default()
+        }]),
+        seen: Mutex::new(Vec::new()),
+    };
+    let runner = Runner {
+        provider: &p,
+        shell: &LocalShell,
+        fs: &LocalFs,
+        context: &Conversational,
+        root: dir.path().to_path_buf(),
+        budget: Budget {
+            max_turns: 1000,
+            max_gate_attempts: 1,
+            max_duration: Some(std::time::Duration::from_secs(3600)),
+        },
+        rollback: false,
+        on_event: None,
+        research: false,
+        claim_check: false,
+        base_check: blyte_agent::run::BaseCheck::None,
+    };
+    let mut state = State::new("hello", "");
+    state.brief.instructions = Some("Test surface instructions.\n".into());
+    state.runtime.conversation = Some(Vec::new());
+
     let (outcome, _) = runner.run(&mut state);
     assert_eq!(outcome, Outcome::Finished);
-    let seen = provider.seen.lock().unwrap();
+    let seen = p.seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     for msg in &seen[0].messages {
         if let Message::User(text) = msg {
