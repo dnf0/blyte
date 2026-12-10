@@ -25423,6 +25423,7 @@ global.fetch = async (url, opts) => {
 
   getEl("conversation-thread").innerHTML = "<div class='old'>alpha-msg</div>";
   getEl("activity-list").innerHTML = "<div class='old'>alpha-act</div>";
+  getEl("composer").value = "! gh auth refresh -h github.com -s workflow";
   lastSeqSeen = 42;
   initialEventsLoaded = true;
   cancelledQueuedSeqs.add(7);
@@ -25455,6 +25456,7 @@ global.fetch = async (url, opts) => {
   );
   assert.strictEqual(currentHash, "#surface=surf-b");
   assert.strictEqual(cancelledQueuedSeqs.size, 0);
+  assert.strictEqual(getEl("composer").value, "", "composer draft from surf-a must not bleed into surf-b");
   assert.strictEqual(getEl("conversation-thread").innerHTML, "");
   assert.strictEqual(getEl("activity-list").innerHTML, "");
   assert.ok(
