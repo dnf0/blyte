@@ -67,11 +67,11 @@ Prefer the terminal? Run `blyte --terminal`. Pass `--open-in browser` to open in
   <tr>
     <td valign="top">
       <strong>Workstation Speed</strong><br/>
-      0 ms single-tab multi-surface switching, live SSE streaming, keyboard-first workflow (<code>Cmd+K</code> palette &amp; resume, <code>[</code>/<code>]</code> cycle, <code>Cmd+J</code> jump to waiting, <code>?</code> shortcuts), <code>!</code>/<code>!!</code> host shell, <code>Escape</code> cancel, live reload, and <code>/usage</code> USD spend.
+      0 ms single-tab multi-surface switching, live SSE streaming, <code>@</code> file autocomplete, <code>/</code> slash commands, live <code>Changes (N)</code> git diff tab, keyboard-first workflow (<code>Cmd+K</code>, <code>[</code>/<code>]</code>, <code>Cmd+J</code>, <code>?</code>), <code>!</code>/<code>!!</code> host shell with <code>Ctrl+B</code> backgrounding, <code>Escape</code> cancel, live reload, and <code>/usage</code> USD spend.
     </td>
     <td valign="top">
       <strong>Native Browser &amp; MCP Integrations</strong><br/>
-      Built-in pure-Rust CDP <code>browser</code> automation (zero Node/Playwright, multimodal vision), one-click Notion and Slack MCP presets, OAuth 2.1 PKCE, and per-tool approvals right from chat.
+      Built-in pure-Rust CDP <code>browser</code> automation (zero Node/Playwright, multimodal vision, <code>wait</code>/<code>upload</code>/<code>select</code>/<code>hover</code>, inline screenshot previews), one-click Notion and Slack MCP presets, OAuth 2.1 PKCE, and per-tool approvals right from chat.
     </td>
   </tr>
   <tr>
