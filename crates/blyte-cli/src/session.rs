@@ -2569,6 +2569,14 @@ impl SessionState {
         count + waiting_peers
     }
 
+    fn enqueue_human_message(&mut self, item: QueuedMessage) {
+        if let Some(idx) = self.queue.iter().position(|msg| msg.peer.is_some()) {
+            self.queue.insert(idx, item);
+        } else {
+            self.queue.push_back(item);
+        }
+    }
+
     fn has_runnable_message(&self) -> bool {
         self.queue
             .iter()
@@ -3715,11 +3723,15 @@ impl Session {
                 pastes,
                 peer: None,
             };
-            let (denied, sync_needed) = if interrupt && state.busy {
+            let (denied, sync_needed) = if interrupt {
                 state.queue.push_front(item);
-                state.cancel_active_turn()
+                if state.busy {
+                    state.cancel_active_turn()
+                } else {
+                    (false, false)
+                }
             } else {
-                state.queue.push_back(item);
+                state.enqueue_human_message(item);
                 (false, false)
             };
             (seq, denied, sync_needed)

@@ -4825,3 +4825,105 @@ fn entries_tail_and_before_paginate_ordered_slices_and_handle_boundaries() {
     assert!(before_zero_limit.is_empty());
     assert!(before_zero_limit_more);
 }
+
+#[test]
+fn human_messages_prioritize_ahead_of_queued_peer_messages_while_preserving_fifo_and_interrupts() {
+    use blyte_cli::session::{peer_prompt, PeerDelivery};
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (runner, calls) = ScriptedRunner::new(vec![
+        ScriptAction::Block {
+            entered: entered_tx,
+            release: release_rx,
+            emit: Vec::new(),
+        },
+        ScriptAction::Ok(Vec::new()),
+        ScriptAction::Ok(Vec::new()),
+        ScriptAction::Ok(Vec::new()),
+        ScriptAction::Ok(Vec::new()),
+        ScriptAction::Ok(Vec::new()),
+        ScriptAction::Ok(Vec::new()),
+    ]);
+
+    let session = Session::start(Box::new(runner), "gemini-4-neon".into());
+    session.submit("initial busy turn", Vec::new()).unwrap();
+    entered_rx
+        .recv_timeout(WAIT)
+        .expect("timed out waiting for initial turn to start");
+
+    assert_eq!(
+        session.submit_peer("peer-a", "repo-a", "peer 1").unwrap(),
+        PeerDelivery::Delivered
+    );
+    assert_eq!(
+        session.submit_peer("peer-b", "repo-b", "peer 2").unwrap(),
+        PeerDelivery::Delivered
+    );
+    let human1_seq = session.submit("human 1", Vec::new()).unwrap();
+    let human2_seq = session.submit("human 2", Vec::new()).unwrap();
+    assert_eq!(
+        session.submit_peer("peer-c", "repo-c", "peer 3").unwrap(),
+        PeerDelivery::Delivered
+    );
+    let human_cancelled_seq = session.submit("human cancelled", Vec::new()).unwrap();
+    let interrupt_seq = session
+        .submit_with_attachments_and_interrupt(
+            "urgent interrupt",
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            true,
+        )
+        .unwrap();
+    let human3_seq = session.submit("human 3", Vec::new()).unwrap();
+
+    assert!(human1_seq < human2_seq);
+    assert!(human2_seq < human_cancelled_seq);
+    assert!(human_cancelled_seq < interrupt_seq);
+    assert!(interrupt_seq < human3_seq);
+    assert_eq!(session.info().queued, 8);
+
+    let peer2_seq = session
+        .entries_after(0, Duration::ZERO)
+        .into_iter()
+        .find_map(|e| match e.body {
+            EntryBody::PeerMessage { text, .. } if text == "peer 2" => Some(e.seq),
+            _ => None,
+        })
+        .expect("peer 2 entry seq");
+
+    assert_eq!(session.cancel_queued(human_cancelled_seq), Ok(true));
+    assert_eq!(session.cancel_queued(peer2_seq), Ok(true));
+    assert_eq!(session.info().queued, 6);
+
+    release_tx.send(()).unwrap();
+
+    let deadline = Instant::now() + WAIT;
+    while (session.info().busy || session.info().queued > 0 || calls.lock().unwrap().len() < 7)
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!session.info().busy);
+    assert_eq!(session.info().queued, 0);
+
+    let recorded: Vec<String> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| c.prompt.clone())
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![
+            "initial busy turn".to_string(),
+            "urgent interrupt".to_string(),
+            "human 1".to_string(),
+            "human 2".to_string(),
+            "human 3".to_string(),
+            peer_prompt("peer-a", "repo-a", "peer 1"),
+            peer_prompt("peer-c", "repo-c", "peer 3"),
+        ]
+    );
+}
