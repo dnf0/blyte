@@ -2750,6 +2750,10 @@ fn session_response(surface: &Surface, now: u64) -> Response {
         Ok(v) => v,
         Err(err) => return json_error(500, err),
     };
+    let summary_updated_at = match surface.session.summary_updated_at() {
+        Ok(v) => v,
+        Err(err) => return json_error(500, err),
+    };
     Response::json(
         200,
         &serde_json::json!({
@@ -2774,12 +2778,39 @@ fn session_response(surface: &Surface, now: u64) -> Response {
             "web_enabled": web_enabled,
             "browser_enabled": browser_enabled,
             "yolo": surface.session.is_yolo(),
+            "summary_updated_at": summary_updated_at,
             "context": context_json(surface),
             "streaming_draft": streaming_draft,
             "streaming_shell": streaming_shell,
             "background_shells": background_shells,
         }),
     )
+}
+
+fn handle_get_session_summary(surface: &Surface) -> Response {
+    match surface.session.summary() {
+        Ok(summary) => match serde_json::to_value(&summary) {
+            Ok(value) => Response::json(200, &value),
+            Err(err) => json_error(500, format!("failed to serialise surface summary: {err}")),
+        },
+        Err(err) => json_error(500, err),
+    }
+}
+
+fn handle_post_session_summary_refresh(
+    surface: &Surface,
+    reload_trigger: Option<&ReloadTrigger>,
+) -> Response {
+    if reload_trigger.is_some_and(|t| t.requested.load(Ordering::SeqCst))
+        || surface.session.is_reloading()
+    {
+        return json_error(409, crate::session::RELOAD_IN_PROGRESS_ERR);
+    }
+    match surface.session.request_summary_refresh() {
+        Ok(_) => Response::json(202, &serde_json::json!({ "queued": true })),
+        Err(crate::session::SummaryRefreshError::Conflict(reason)) => json_error(409, reason),
+        Err(crate::session::SummaryRefreshError::Failed(reason)) => json_error(500, reason),
+    }
 }
 
 fn format_sse_frame<T: serde::Serialize>(event_name: &str, data: &T) -> Result<String, String> {
@@ -2862,6 +2893,10 @@ fn format_stream_event(event: &StreamEvent) -> Result<String, String> {
                 "job_id": job_id,
                 "exit_code": exit_code,
             }),
+        ),
+        StreamEvent::SummaryUpdated { updated_at } => format_sse_frame(
+            "summary_updated",
+            &serde_json::json!({ "updated_at": updated_at }),
         ),
     }
 }
@@ -5761,6 +5796,7 @@ fn handle_post_provider_reauth(surface: &Surface, req: &Request, now: u64) -> Re
 #[derive(Clone, Copy)]
 enum ApiGetHandler {
     Session,
+    Summary,
     Events,
     Stream,
     Models,
@@ -5779,6 +5815,7 @@ enum ApiGetHandler {
 
 const API_GET_ROUTES: &[(&str, ApiGetHandler)] = &[
     ("/api/session", ApiGetHandler::Session),
+    ("/api/session/summary", ApiGetHandler::Summary),
     ("/api/session/events", ApiGetHandler::Events),
     ("/api/session/stream", ApiGetHandler::Stream),
     ("/api/models", ApiGetHandler::Models),
@@ -6197,6 +6234,7 @@ fn route_inner(
             }
             return match handler {
                 ApiGetHandler::Session => session_response(surface, now),
+                ApiGetHandler::Summary => handle_get_session_summary(surface),
                 ApiGetHandler::Events => handle_events(surface, req),
                 ApiGetHandler::Stream => handle_session_stream_buffered(surface),
                 ApiGetHandler::Models => handle_models(surface),
@@ -6329,6 +6367,12 @@ fn route_inner(
                 return method_not_allowed(req);
             }
             handle_post_seen(surface)
+        }
+        "/api/session/summary/refresh" => {
+            if req.method != "POST" {
+                return method_not_allowed(req);
+            }
+            handle_post_session_summary_refresh(surface, reload_trigger)
         }
         "/api/runs/changed" => {
             if req.method != "POST" {
@@ -7639,6 +7683,14 @@ where
             blyte_agent::tools::set_global_browser_tools(self.prev.take());
         }
     }
+    struct GlobalSummaryToolsGuard {
+        prev: Option<Arc<dyn blyte_agent::tools::SummaryToolAccess>>,
+    }
+    impl Drop for GlobalSummaryToolsGuard {
+        fn drop(&mut self) {
+            blyte_agent::tools::set_global_summary_tools(self.prev.take());
+        }
+    }
     let (initial_web_enabled, initial_browser_enabled, config_yolo) =
         match crate::config::load_with_fallback(&main_checkout) {
             Ok(Some((cfg, _))) => (cfg.surface.web, cfg.surface.browser, cfg.surface.yolo),
@@ -7660,6 +7712,7 @@ where
     let mut _global_mcp_guard: Option<GlobalMcpToolsGuard> = None;
     let mut _global_web_guard: Option<GlobalWebToolsGuard> = None;
     let mut _global_browser_guard: Option<GlobalBrowserToolsGuard> = None;
+    let mut _global_summary_guard: Option<GlobalSummaryToolsGuard> = None;
     let mut _private_tmp_guard: Option<PrivateTmpDirGuard> = None;
     let mcp_for_session = Arc::clone(&mcp);
     let session = match Session::try_start_with_log_and_resume_io(
@@ -7751,6 +7804,22 @@ where
                 let _ = writeln!(err, "blyte: {e}");
                 let _ = err.flush();
                 return 1;
+            }
+            match blyte_agent::tools::global_summary_tools() {
+                Ok(prev_global_summary) => {
+                    blyte_agent::tools::set_global_summary_tools(Some(Arc::new(
+                        crate::session::SurfaceSummaryToolAccess::new(s.summary_store())
+                            .with_mcp_manager(Some(Arc::clone(&mcp))),
+                    )));
+                    _global_summary_guard = Some(GlobalSummaryToolsGuard {
+                        prev: prev_global_summary,
+                    });
+                }
+                Err(e) => {
+                    let _ = writeln!(err, "blyte: {e}");
+                    let _ = err.flush();
+                    return 1;
+                }
             }
             s.set_yolo(initial_yolo);
             s
@@ -9020,5 +9089,17 @@ mod tests {
         assert_eq!(events[4].1["job_id"], "sh-3");
         assert_eq!(events[4].1["command"], "sleep 60");
         assert_eq!(events[4].1["quiet"], false);
+    }
+
+    #[test]
+    fn format_stream_event_emits_summary_updated_frame() {
+        let frame = format_stream_event(&StreamEvent::SummaryUpdated {
+            updated_at: Some(1_796_907_000),
+        })
+        .unwrap();
+        assert_eq!(
+            frame,
+            "event: summary_updated\ndata: {\"updated_at\":1796907000}\n\n"
+        );
     }
 }

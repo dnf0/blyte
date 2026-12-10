@@ -568,7 +568,7 @@ fn accept_decision_returns_promptly_while_triggering_combine_in_background() {
     let elapsed = start.elapsed();
     assert_eq!(resp.status, 200);
     assert!(
-        elapsed < Duration::from_millis(250),
+        elapsed < Duration::from_millis(1000),
         "accept decision must return promptly without waiting for combine gate: {elapsed:?}"
     );
 

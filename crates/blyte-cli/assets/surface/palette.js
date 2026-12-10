@@ -527,6 +527,19 @@
       renderShortcutsModal();
     }
 
+    function navigateToSummaryPane() {
+      if (openRunLogId !== null) {
+        closeRunLog(false);
+      }
+      if (openReportKey !== null) {
+        closeReport();
+      }
+      if (typeof expandInspectorPane === "function") {
+        expandInspectorPane();
+      }
+      setMapTab("summary");
+    }
+
     function navigateToRunsPane() {
       if (openRunLogId !== null) {
         closeRunLog(false);
@@ -597,6 +610,16 @@
           disabled: false,
           hint: "",
           run: () => switchMode("activity")
+        },
+        {
+          id: "nav-summary",
+          group: "Panes / Navigation",
+          title: "View Summary",
+          shortcut: "",
+          keywords: "summary rolling status goal progress done next live overview inspector tab",
+          disabled: false,
+          hint: "",
+          run: () => navigateToSummaryPane()
         },
         {
           id: "nav-runs",

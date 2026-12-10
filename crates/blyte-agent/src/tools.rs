@@ -80,6 +80,50 @@ pub trait BrowserToolAccess: Send + Sync {
     }
 }
 
+/// Built-in per-surface rolling summary tool backend (`update_summary`), exposed only in
+/// [`ToolMode::Conversation`] during non-peer turns.
+pub trait SummaryToolAccess: Send + Sync {
+    fn tool_specs(&self) -> Vec<ToolSpec> {
+        vec![update_summary_tool_spec()]
+    }
+    fn execute(&self, name: &str, args: &Value, root: &Path) -> Option<ToolOutcome>;
+    fn is_parallel_safe(&self, _name: &str) -> bool {
+        false
+    }
+}
+
+/// Returns the compact `update_summary` [`ToolSpec`] exposed in conversation mode.
+pub fn update_summary_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: "update_summary".into(),
+        description: "Update this surface's rolling Summary tab (goal, in_progress, done, next). Omitted fields preserve existing values; provided fields replace that field. Call whenever the user's goal shifts or a milestone completes or lands.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "goal": {
+                    "type": "string",
+                    "description": "Short 1-2 sentence statement of what we are working towards (up to 500 chars)"
+                },
+                "in_progress": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Active work items currently underway (up to 12 items)"
+                },
+                "done": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Completed milestones or landed PRs (up to 12 items)"
+                },
+                "next": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Upcoming steps or blockers (up to 12 items)"
+                }
+            }
+        }),
+    }
+}
+
 /// Returns the single compact `browser` [`ToolSpec`] exposed in conversation mode.
 pub fn browser_tool_spec() -> ToolSpec {
     ToolSpec {
@@ -266,6 +310,8 @@ static GLOBAL_WEB_TOOLS: std::sync::RwLock<Option<Arc<dyn WebToolAccess>>> =
     std::sync::RwLock::new(None);
 static GLOBAL_BROWSER_TOOLS: std::sync::RwLock<Option<Arc<dyn BrowserToolAccess>>> =
     std::sync::RwLock::new(None);
+static GLOBAL_SUMMARY_TOOLS: std::sync::RwLock<Option<Arc<dyn SummaryToolAccess>>> =
+    std::sync::RwLock::new(None);
 pub type RequestIdMinter = Arc<dyn Fn() -> String + Send + Sync>;
 
 #[derive(Clone)]
@@ -284,6 +330,7 @@ thread_local! {
     static MCP_TOOLS: std::cell::RefCell<Option<Option<Arc<dyn McpToolAccess>>>> = const { std::cell::RefCell::new(None) };
     static WEB_TOOLS: std::cell::RefCell<Option<Option<Arc<dyn WebToolAccess>>>> = const { std::cell::RefCell::new(None) };
     static BROWSER_TOOLS: std::cell::RefCell<Option<Option<Arc<dyn BrowserToolAccess>>>> = const { std::cell::RefCell::new(None) };
+    static SUMMARY_TOOLS: std::cell::RefCell<Option<Option<Arc<dyn SummaryToolAccess>>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Absolute, canonical directories where `write` and `edit` may write without user approval.
@@ -788,6 +835,65 @@ impl BrowserToolsGuard {
 impl Drop for BrowserToolsGuard {
     fn drop(&mut self) {
         restore_browser_tools_override(self.prev.take());
+    }
+}
+
+pub fn set_global_summary_tools(tools: Option<Arc<dyn SummaryToolAccess>>) {
+    match GLOBAL_SUMMARY_TOOLS.write() {
+        Ok(mut lock) => *lock = tools,
+        Err(poisoned) => *poisoned.into_inner() = tools,
+    }
+}
+
+fn read_global_summary_tools(
+    lock: &std::sync::RwLock<Option<Arc<dyn SummaryToolAccess>>>,
+) -> Result<Option<Arc<dyn SummaryToolAccess>>, String> {
+    lock.read()
+        .map(|r| r.clone())
+        .map_err(|e| format!("global summary tools lock is poisoned: {e}"))
+}
+
+pub fn global_summary_tools() -> Result<Option<Arc<dyn SummaryToolAccess>>, String> {
+    read_global_summary_tools(&GLOBAL_SUMMARY_TOOLS)
+}
+
+pub fn set_summary_tools(tools: Option<Arc<dyn SummaryToolAccess>>) {
+    SUMMARY_TOOLS.with(|cell| *cell.borrow_mut() = Some(tools));
+}
+
+pub fn summary_tools_override() -> Option<Option<Arc<dyn SummaryToolAccess>>> {
+    SUMMARY_TOOLS.with(|cell| cell.borrow().clone())
+}
+
+pub fn restore_summary_tools_override(prev: Option<Option<Arc<dyn SummaryToolAccess>>>) {
+    SUMMARY_TOOLS.with(|cell| *cell.borrow_mut() = prev);
+}
+
+pub fn summary_tools() -> Result<Option<Arc<dyn SummaryToolAccess>>, String> {
+    if let Some(local) = SUMMARY_TOOLS.with(|cell| cell.borrow().clone()) {
+        return Ok(local);
+    }
+    global_summary_tools()
+}
+
+/// Thread-local RAII guard that installs a [`SummaryToolAccess`] override and restores the
+/// previous thread-local override on drop.
+pub struct SummaryToolsGuard {
+    prev: Option<Option<Arc<dyn SummaryToolAccess>>>,
+}
+
+impl SummaryToolsGuard {
+    /// Installs `tools` on the current thread and returns a guard that restores the previous override.
+    pub fn enter(tools: Option<Arc<dyn SummaryToolAccess>>) -> Self {
+        let prev = summary_tools_override();
+        set_summary_tools(tools);
+        Self { prev }
+    }
+}
+
+impl Drop for SummaryToolsGuard {
+    fn drop(&mut self) {
+        restore_summary_tools_override(self.prev.take());
     }
 }
 
@@ -1795,6 +1901,13 @@ pub fn specs_for_tool_mode(mode: ToolMode) -> Result<Vec<ToolSpec>, String> {
                     }
                 }
             }
+            if let Some(summary) = summary_tools()? {
+                for spec in summary.tool_specs() {
+                    if seen.insert(spec.name.clone()) {
+                        tools.push(spec);
+                    }
+                }
+            }
         }
         if let Some(mcp) = mcp_tools()? {
             for spec in mcp.tool_specs() {
@@ -1878,7 +1991,7 @@ pub(crate) fn is_parallel_safe_tool(name: &str, allow_mcp: bool) -> bool {
     match name {
         "read" | "grep" | "glob" => true,
         "bash" | "write" | "edit" | "blyte" | "publish" | "land" | "tell" | "surfaces"
-        | "dispatch" | "browser" | "report_issue" => false,
+        | "dispatch" | "browser" | "update_summary" | "report_issue" => false,
         _ if allow_mcp => {
             if blyte_started_by().is_none()
                 && web_tools()
@@ -2798,6 +2911,15 @@ fn execute_unbounded(
                         Ok(None) => {}
                         Err(err) => return ToolOutcome::err(err),
                     }
+                    match summary_tools() {
+                        Ok(Some(summary)) => {
+                            if let Some(outcome) = summary.execute(other, args, root) {
+                                return outcome;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => return ToolOutcome::err(err),
+                    }
                 } else if matches!(other, "web_fetch" | "web_search") {
                     return ToolOutcome::err(
                         "web tools are disabled during inter-surface peer turns",
@@ -2805,6 +2927,10 @@ fn execute_unbounded(
                 } else if other == "browser" {
                     return ToolOutcome::err(
                         "browser tool is disabled during inter-surface peer turns",
+                    );
+                } else if other == "update_summary" {
+                    return ToolOutcome::err(
+                        "update_summary tool is disabled during inter-surface peer turns",
                     );
                 }
                 match mcp_tools() {
@@ -3698,6 +3824,141 @@ mod tests {
 
         set_blyte_started_by(prev_started);
         set_global_browser_tools(prev_global);
+    }
+
+    #[test]
+    fn summary_tool_only_exposed_in_conversation_mode_and_not_during_peer_turns() {
+        struct StubShell;
+        impl Shell for StubShell {
+            fn exec(
+                &self,
+                _command: &str,
+                _cwd: &Path,
+                _timeout: Duration,
+            ) -> Result<crate::shell::Output, String> {
+                Ok(crate::shell::Output {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+
+            fn describe(&self) -> String {
+                "stub".to_string()
+            }
+        }
+
+        struct StubSummaryAccess;
+        impl SummaryToolAccess for StubSummaryAccess {
+            fn execute(&self, name: &str, args: &Value, _root: &Path) -> Option<ToolOutcome> {
+                if name != "update_summary" {
+                    return None;
+                }
+                let goal = args["goal"].as_str().unwrap_or("");
+                Some(ToolOutcome::ok(format!("Summary updated:{goal}")))
+            }
+        }
+
+        let prev_global = global_summary_tools().unwrap();
+        let prev_started = blyte_started_by();
+        set_global_summary_tools(None);
+        set_blyte_started_by(None);
+
+        let without_summary: Vec<String> = specs_for_tool_mode(ToolMode::Conversation)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(!without_summary.iter().any(|n| n == "update_summary"));
+
+        {
+            let _guard = SummaryToolsGuard::enter(Some(Arc::new(StubSummaryAccess)));
+
+            let conv_specs = specs_for_tool_mode(ToolMode::Conversation).unwrap();
+            let spec = conv_specs
+                .iter()
+                .find(|s| s.name == "update_summary")
+                .expect("update_summary tool must be exposed in Conversation mode");
+            assert!(spec.parameters["properties"]["goal"].is_object());
+            assert!(spec.parameters["properties"]["in_progress"].is_object());
+            assert!(spec.parameters["properties"]["done"].is_object());
+            assert!(spec.parameters["properties"]["next"].is_object());
+
+            for mode in [ToolMode::Implementer, ToolMode::Research] {
+                let names: Vec<String> = specs_for_tool_mode(mode)
+                    .unwrap()
+                    .into_iter()
+                    .map(|s| s.name)
+                    .collect();
+                assert!(
+                    !names.iter().any(|n| n == "update_summary"),
+                    "update_summary must not be exposed in {mode:?}"
+                );
+            }
+
+            assert!(!is_parallel_safe_tool("update_summary", true));
+            assert!(!is_parallel_safe_tool("update_summary", false));
+
+            let root = tempfile::tempdir().unwrap();
+            let conv_outcome = execute_with_timeout_for_tool_mode(
+                root.path(),
+                &StubShell,
+                &crate::fs::LocalFs,
+                "update_summary",
+                &serde_json::json!({"goal": "ship summary"}),
+                Duration::from_secs(5),
+                ToolMode::Conversation,
+            );
+            assert!(!conv_outcome.is_error);
+            assert_eq!(conv_outcome.content, "Summary updated:ship summary");
+
+            for mode in [ToolMode::Implementer, ToolMode::Research] {
+                let outcome = execute_with_timeout_for_tool_mode(
+                    root.path(),
+                    &StubShell,
+                    &crate::fs::LocalFs,
+                    "update_summary",
+                    &serde_json::json!({"goal": "blocked"}),
+                    Duration::from_secs(5),
+                    mode,
+                );
+                assert!(outcome.is_error);
+                assert!(outcome.content.contains("unknown tool"));
+            }
+
+            set_blyte_started_by(Some("peer-surface".to_string()));
+            let peer_names: Vec<String> = specs_for_tool_mode(ToolMode::Conversation)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+            assert!(!peer_names.iter().any(|n| n == "update_summary"));
+            let peer_outcome = execute_with_timeout_for_tool_mode(
+                root.path(),
+                &StubShell,
+                &crate::fs::LocalFs,
+                "update_summary",
+                &serde_json::json!({"goal": "peer attempt"}),
+                Duration::from_secs(5),
+                ToolMode::Conversation,
+            );
+            assert!(peer_outcome.is_error);
+            assert!(peer_outcome.content.contains("inter-surface"));
+            set_blyte_started_by(None);
+        }
+
+        let after_drop: Vec<String> = specs_for_tool_mode(ToolMode::Conversation)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(
+            !after_drop.iter().any(|n| n == "update_summary"),
+            "SummaryToolsGuard must restore override on drop"
+        );
+
+        set_blyte_started_by(prev_started);
+        set_global_summary_tools(prev_global);
     }
 
     #[test]

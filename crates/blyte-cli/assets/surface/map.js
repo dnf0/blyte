@@ -647,6 +647,8 @@
       if (drawerEl) drawerEl.hidden = !drawerOpen;
 
       if (overlayOpen) {
+        const summaryEl = document.getElementById("summary-view");
+        if (summaryEl) summaryEl.hidden = true;
         document.getElementById("map").hidden = true;
         const stripEl = document.getElementById("active-requests-strip");
         if (stripEl) stripEl.hidden = true;
@@ -657,6 +659,8 @@
         metaBar.hidden = true;
         detailEl.hidden = true;
       } else {
+        const summaryEl = document.getElementById("summary-view");
+        if (summaryEl) summaryEl.hidden = mapTab !== "summary";
         document.getElementById("map").hidden = mapTab !== "runs";
         document.getElementById("map-system").hidden = mapTab !== "system";
         document.getElementById("map-data").hidden = mapTab !== "data";
@@ -688,7 +692,7 @@
       const outsideEl = document.getElementById("map-outside");
       const notesEl = document.getElementById("map-notes");
 
-      if (mapTab === "runs" || mapTab === "changes" || !mapData) {
+      if (mapTab === "runs" || mapTab === "changes" || mapTab === "summary" || !mapData) {
         barEl.hidden = true;
         outsideEl.hidden = true;
         notesEl.hidden = true;
@@ -1598,6 +1602,8 @@
           for (const p of Array.from(gitChangesExpandedPaths)) {
             fetchGitFileDiff(p);
           }
+        } else if (mapTab === "summary") {
+          renderSummaryTab();
         }
       })().finally(() => {
         if (gitChangesRefreshPromise === promise) {
@@ -1676,6 +1682,9 @@
       updateChangesTabBadge();
       renderMapChrome();
       renderChangesTab();
+      if (mapTab === "summary") {
+        renderSummaryTab();
+      }
       for (const p of Array.from(gitChangesExpandedPaths)) {
         fetchGitFileDiff(p);
       }
@@ -1784,6 +1793,504 @@
       changesEl.innerHTML = headHtml + '<div class="changes-list">' + rowsHtml + '</div>';
     }
 
+    let summaryRenderInProgress = false;
+
+    function parseSummaryTimestampMs(ts) {
+      if (typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
+        return ts >= 1e12 ? ts : ts * 1000;
+      }
+      if (typeof ts === "string") {
+        const trimmed = ts.trim();
+        if (!trimmed) return null;
+        if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+          const num = Number(trimmed);
+          if (!Number.isFinite(num) || num <= 0) return null;
+          return num >= 1e12 ? num : num * 1000;
+        }
+        const parsed = Date.parse(trimmed);
+        return Number.isFinite(parsed) ? parsed : null;
+      }
+      return null;
+    }
+
+    function normalizeSummaryList(items) {
+      if (!Array.isArray(items)) return [];
+      const out = [];
+      for (const item of items) {
+        if (typeof item === "string") {
+          const trimmed = item.trim();
+          if (trimmed) out.push(trimmed);
+        }
+      }
+      return out;
+    }
+
+    function normalizeSurfaceSummary(raw) {
+      if (!isPlainObject(raw)) return null;
+      const goal = typeof raw.goal === "string" ? raw.goal.trim() : "";
+      const in_progress = normalizeSummaryList(raw.in_progress);
+      const done = normalizeSummaryList(raw.done);
+      const next = normalizeSummaryList(raw.next);
+      const updated_at = hasOwn(raw, "updated_at") ? raw.updated_at : null;
+      return { goal, in_progress, done, next, updated_at };
+    }
+
+    function resetSurfaceSummaryState() {
+      const nextSeq = (surfaceSummaryState && typeof surfaceSummaryState.loadSeq === "number"
+        ? surfaceSummaryState.loadSeq
+        : 0) + 1;
+      surfaceSummaryState = createInitialSurfaceSummaryState();
+      surfaceSummaryState.loadSeq = nextSeq;
+    }
+
+    async function parseSummaryRefreshError(res) {
+      let raw = "";
+      if (res && typeof res.text === "function") {
+        try {
+          raw = await res.text();
+        } catch (_) {
+          raw = "";
+        }
+      }
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (isPlainObject(parsed) && typeof parsed.error === "string" && parsed.error.trim()) {
+            return parsed.error.trim();
+          }
+        } catch (_) {
+          const trimmed = raw.trim();
+          if (trimmed) return trimmed;
+        }
+      } else if (res && typeof res.json === "function") {
+        try {
+          const parsed = await res.json();
+          if (isPlainObject(parsed) && typeof parsed.error === "string" && parsed.error.trim()) {
+            return parsed.error.trim();
+          }
+        } catch (_) {
+        }
+      }
+      if (res && res.status === 409) {
+        return "Summary refresh is already in progress.";
+      }
+      const code = res && typeof res.status === "number" ? res.status : "error";
+      return "/api/session/summary/refresh failed with HTTP " + code;
+    }
+
+    async function fetchSurfaceSummary(options) {
+      if (pollingStopped || typeof fetch !== "function") return null;
+      const opts = isPlainObject(options) ? options : {};
+      const reqGen = surfaceSwitchGeneration;
+      if (surfaceSummaryState.inFlight && surfaceSummaryState.inFlightGen === reqGen && !opts.force) {
+        return null;
+      }
+      const background = Boolean(opts.background && surfaceSummaryState.data !== null);
+      const reqSeq = surfaceSummaryState.loadSeq + 1;
+      surfaceSummaryState.loadSeq = reqSeq;
+      surfaceSummaryState.inFlight = true;
+      surfaceSummaryState.inFlightGen = reqGen;
+      if (!background) {
+        surfaceSummaryState.status = "loading";
+        surfaceSummaryState.error = "";
+        if (mapTab === "summary") {
+          renderSummaryTab();
+        }
+      }
+      const route = apiUrl("/api/session/summary");
+      let res;
+      try {
+        res = await fetchWithRetry(route);
+      } catch (err) {
+        if (reqGen !== surfaceSwitchGeneration || reqSeq !== surfaceSummaryState.loadSeq) {
+          return null;
+        }
+        surfaceSummaryState.inFlight = false;
+        surfaceSummaryState.inFlightGen = null;
+        if (pollingStopped) {
+          if (!background) surfaceSummaryState.status = "idle";
+          return null;
+        }
+        const errMsg = "/api/session/summary failed: " + (err && err.message ? err.message : String(err));
+        if (surfaceSummaryState.data !== null) {
+          surfaceSummaryState.refreshError = errMsg;
+        } else {
+          surfaceSummaryState.status = "error";
+          surfaceSummaryState.error = errMsg;
+        }
+        if (mapTab === "summary") {
+          renderSummaryTab();
+        }
+        return null;
+      }
+      if (reqGen !== surfaceSwitchGeneration || reqSeq !== surfaceSummaryState.loadSeq || pollingStopped) {
+        return null;
+      }
+      if (!res || !res.ok) {
+        const errMsg = res ? await parseErrorPayload(res, "/api/session/summary") : "/api/session/summary failed";
+        if (reqGen !== surfaceSwitchGeneration || reqSeq !== surfaceSummaryState.loadSeq || pollingStopped) {
+          return null;
+        }
+        surfaceSummaryState.inFlight = false;
+        surfaceSummaryState.inFlightGen = null;
+        if (surfaceSummaryState.data !== null) {
+          surfaceSummaryState.refreshError = errMsg;
+        } else {
+          surfaceSummaryState.status = "error";
+          surfaceSummaryState.error = errMsg;
+        }
+        if (mapTab === "summary") {
+          renderSummaryTab();
+        }
+        return null;
+      }
+      let raw;
+      try {
+        raw = await res.json();
+      } catch (err) {
+        if (reqGen !== surfaceSwitchGeneration || reqSeq !== surfaceSummaryState.loadSeq || pollingStopped) {
+          return null;
+        }
+        surfaceSummaryState.inFlight = false;
+        surfaceSummaryState.inFlightGen = null;
+        const errMsg = "/api/session/summary returned invalid JSON: " + (err && err.message ? err.message : String(err));
+        if (surfaceSummaryState.data !== null) {
+          surfaceSummaryState.refreshError = errMsg;
+        } else {
+          surfaceSummaryState.status = "error";
+          surfaceSummaryState.error = errMsg;
+        }
+        if (mapTab === "summary") {
+          renderSummaryTab();
+        }
+        return null;
+      }
+      if (reqGen !== surfaceSwitchGeneration || reqSeq !== surfaceSummaryState.loadSeq || pollingStopped) {
+        return null;
+      }
+      const normalized = normalizeSurfaceSummary(raw);
+      surfaceSummaryState.inFlight = false;
+      surfaceSummaryState.inFlightGen = null;
+      if (!normalized) {
+        const errMsg = "/api/session/summary response must be a JSON object";
+        if (surfaceSummaryState.data !== null) {
+          surfaceSummaryState.refreshError = errMsg;
+        } else {
+          surfaceSummaryState.status = "error";
+          surfaceSummaryState.error = errMsg;
+        }
+        if (mapTab === "summary") {
+          renderSummaryTab();
+        }
+        return null;
+      }
+      surfaceSummaryState.status = "ok";
+      surfaceSummaryState.data = normalized;
+      surfaceSummaryState.error = "";
+      surfaceSummaryState.refreshError = "";
+      surfaceSummaryState.refreshQueued = false;
+      const updatedMs = parseSummaryTimestampMs(normalized.updated_at);
+      if (
+        updatedMs !== null &&
+        (surfaceSummaryState.lastKnownUpdatedAt === null || updatedMs > surfaceSummaryState.lastKnownUpdatedAt)
+      ) {
+        surfaceSummaryState.lastKnownUpdatedAt = updatedMs;
+      }
+      if (mapTab === "summary") {
+        renderSummaryTab();
+      }
+      return normalized;
+    }
+
+    async function refreshSurfaceSummary() {
+      if (pollingStopped || typeof fetch !== "function") return false;
+      if (surfaceSummaryState.refreshing) return false;
+      const reqGen = surfaceSwitchGeneration;
+      surfaceSummaryState.refreshing = true;
+      surfaceSummaryState.refreshError = "";
+      surfaceSummaryState.refreshQueued = false;
+      if (mapTab === "summary") {
+        renderSummaryTab();
+      }
+      const route = apiUrl("/api/session/summary/refresh");
+      let res;
+      try {
+        res = await fetchWithRetry(route, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+        });
+      } catch (err) {
+        if (reqGen !== surfaceSwitchGeneration) return false;
+        surfaceSummaryState.refreshing = false;
+        surfaceSummaryState.refreshError = "/api/session/summary/refresh failed: " + (err && err.message ? err.message : String(err));
+        if (mapTab === "summary") {
+          renderSummaryTab();
+        }
+        return false;
+      }
+      if (reqGen !== surfaceSwitchGeneration) return false;
+      if (res.status === 403) {
+        surfaceSummaryState.refreshing = false;
+        surfaceSummaryState.refreshQueued = false;
+        surfaceSummaryState.refreshError = "Missing or invalid surface token.";
+        if (mapTab === "summary") {
+          renderSummaryTab();
+        }
+        return false;
+      }
+      if (res.status === 409 || !res.ok) {
+        const errMsg = await parseSummaryRefreshError(res);
+        if (reqGen !== surfaceSwitchGeneration) return false;
+        surfaceSummaryState.refreshing = false;
+        surfaceSummaryState.refreshQueued = false;
+        surfaceSummaryState.refreshError = errMsg;
+        if (mapTab === "summary") {
+          renderSummaryTab();
+        }
+        return false;
+      }
+      let payload = null;
+      if (typeof res.json === "function") {
+        try {
+          payload = await res.json();
+        } catch (_) {
+          payload = null;
+        }
+      }
+      if (reqGen !== surfaceSwitchGeneration) return false;
+      surfaceSummaryState.refreshing = false;
+      surfaceSummaryState.refreshError = "";
+      surfaceSummaryState.refreshQueued = Boolean(!payload || payload.queued !== false);
+      if (mapTab === "summary") {
+        renderSummaryTab();
+      }
+      return true;
+    }
+
+    function syncSummaryFromSession(data) {
+      if (!isPlainObject(data) || !hasOwn(data, "summary_updated_at")) {
+        return;
+      }
+      const nextMs = parseSummaryTimestampMs(data.summary_updated_at);
+      if (nextMs === null) {
+        return;
+      }
+      const prevMs = surfaceSummaryState.lastKnownUpdatedAt;
+      const loadedMs = surfaceSummaryState.data ? parseSummaryTimestampMs(surfaceSummaryState.data.updated_at) : null;
+      if (prevMs === null) {
+        surfaceSummaryState.lastKnownUpdatedAt = nextMs;
+        if (mapTab === "summary" && (loadedMs === null || nextMs > loadedMs)) {
+          fetchSurfaceSummary({ background: Boolean(surfaceSummaryState.data), force: true });
+        }
+        return;
+      }
+      if (nextMs > prevMs) {
+        surfaceSummaryState.lastKnownUpdatedAt = nextMs;
+        if (mapTab === "summary") {
+          fetchSurfaceSummary({ background: Boolean(surfaceSummaryState.data), force: true });
+        }
+      }
+    }
+
+    function handleSummaryUpdatedSignal() {
+      if (pollingStopped) return;
+      surfaceSummaryState.refreshError = "";
+      surfaceSummaryState.refreshQueued = false;
+      fetchSurfaceSummary({ background: Boolean(surfaceSummaryState.data), force: true });
+    }
+
+    function renderSummaryLiveSectionHtml(liveState) {
+      const stateObj = isPlainObject(liveState) ? liveState : computeState();
+      const activeRunsCount = Array.isArray(stateObj && stateObj.inProgress)
+        ? stateObj.inProgress.length
+        : 0;
+      const waitingReviewsCount = Array.isArray(stateObj && stateObj.undecidedArrived)
+        ? stateObj.undecidedArrived.length
+        : 0;
+      const openPrsCount = Array.isArray(liveRequests)
+        ? liveRequests.filter(r => (typeof isActiveRequest === "function" ? isActiveRequest(r) : isPlainObject(r))).length
+        : 0;
+      const uncommittedCount = typeof gitChangesCount === "number" && Number.isFinite(gitChangesCount) && gitChangesCount > 0
+        ? gitChangesCount
+        : 0;
+
+      if (activeRunsCount === 0 && waitingReviewsCount === 0 && openPrsCount === 0 && uncommittedCount === 0) {
+        return "";
+      }
+
+      const chips = [];
+      if (activeRunsCount > 0) {
+        const label = activeRunsCount === 1 ? "active run" : "active runs";
+        chips.push(
+          '<button type="button" class="summary-live-chip summary-live-chip-runs" data-summary-nav="runs">' +
+            '<span class="summary-live-count nums">' + escapeHtml(String(activeRunsCount)) + '</span>' +
+            '<span>' + label + '</span>' +
+          '</button>'
+        );
+      }
+      if (waitingReviewsCount > 0) {
+        const label = waitingReviewsCount === 1 ? "waiting review" : "waiting reviews";
+        chips.push(
+          '<button type="button" class="summary-live-chip summary-live-chip-review" data-summary-nav="review">' +
+            '<span class="summary-live-count nums">' + escapeHtml(String(waitingReviewsCount)) + '</span>' +
+            '<span>' + label + '</span>' +
+          '</button>'
+        );
+      }
+      if (openPrsCount > 0) {
+        const label = openPrsCount === 1 ? "open PR" : "open PRs";
+        chips.push(
+          '<button type="button" class="summary-live-chip summary-live-chip-prs" data-summary-nav="prs">' +
+            '<span class="summary-live-count nums">' + escapeHtml(String(openPrsCount)) + '</span>' +
+            '<span>' + label + '</span>' +
+          '</button>'
+        );
+      }
+      if (uncommittedCount > 0) {
+        const label = uncommittedCount === 1 ? "uncommitted change" : "uncommitted changes";
+        chips.push(
+          '<button type="button" class="summary-live-chip summary-live-chip-changes" data-summary-nav="changes">' +
+            '<span class="summary-live-count nums">' + escapeHtml(String(uncommittedCount)) + '</span>' +
+            '<span>' + label + '</span>' +
+          '</button>'
+        );
+      }
+
+      return (
+        '<section class="summary-section summary-live-section" data-summary-section="live" aria-label="Live now">' +
+          '<h3 class="summary-section-head">Live now</h3>' +
+          '<div class="summary-live-grid">' + chips.join("") + '</div>' +
+        '</section>'
+      );
+    }
+
+    function renderSummaryListSectionHtml(sectionKey, heading, items, listClass) {
+      if (!Array.isArray(items) || items.length === 0) return "";
+      const rows = items.map(item => "<li>" + escapeHtml(item) + "</li>").join("");
+      return (
+        '<section class="summary-section" data-summary-section="' + escapeHtml(sectionKey) + '">' +
+          '<h3 class="summary-section-head">' + escapeHtml(heading) + '</h3>' +
+          '<ul class="summary-list ' + listClass + '">' + rows + '</ul>' +
+        '</section>'
+      );
+    }
+
+    function renderSummaryTab(liveState) {
+      if (typeof document === "undefined") return;
+      if (mapTab !== "summary") return;
+      const el = document.getElementById("summary-view");
+      if (!el) return;
+
+      summaryRenderInProgress = true;
+      try {
+        const data = surfaceSummaryState.data;
+        const hhmm = data && data.updated_at !== null && data.updated_at !== undefined && typeof formatLocalTimeHHMM === "function"
+          ? formatLocalTimeHHMM(data.updated_at)
+          : "";
+        const updatedLabel = hhmm ? "Updated " + hhmm : "Not updated yet";
+        const queuedHtml = surfaceSummaryState.refreshQueued
+          ? '<span class="summary-queued-note">Refresh queued\u2026</span>'
+          : "";
+        const refreshDisabled = Boolean(
+          surfaceSummaryState.refreshing ||
+          (surfaceSummaryState.status === "loading" && !data)
+        );
+        const refreshText = surfaceSummaryState.refreshing ? "Refreshing\u2026" : "Refresh";
+
+        const headHtml =
+          '<div class="summary-head">' +
+            '<div class="summary-head-meta">' +
+              '<span class="summary-updated nums">' + escapeHtml(updatedLabel) + '</span>' +
+              queuedHtml +
+            '</div>' +
+            '<button type="button" id="summary-refresh" class="btn btn-ghost summary-refresh-btn" data-summary-refresh="1"' +
+              (refreshDisabled ? " disabled" : "") + '>' +
+              escapeHtml(refreshText) +
+            '</button>' +
+          '</div>';
+
+        const refreshErrHtml = surfaceSummaryState.refreshError
+          ? '<div class="inline-error summary-refresh-error" role="alert">' + escapeHtml(surfaceSummaryState.refreshError) + '</div>'
+          : "";
+
+        const liveHtml = renderSummaryLiveSectionHtml(liveState);
+
+        let bodyHtml = "";
+        if (surfaceSummaryState.status === "loading" && !data) {
+          bodyHtml = '<div class="map-loading">Loading summary\u2026</div>';
+        } else if (surfaceSummaryState.status === "error" && !data) {
+          bodyHtml =
+            '<div class="map-error">' +
+              '<span class="map-error-text">' + escapeHtml(surfaceSummaryState.error) + '</span>' +
+              '<button type="button" class="btn btn-ghost map-retry-btn" data-summary-retry="1">Retry</button>' +
+            '</div>';
+        } else {
+          const goal = data ? data.goal : "";
+          const inProgress = data ? data.in_progress : [];
+          const done = data ? data.done : [];
+          const next = data ? data.next : [];
+          const hasAnySection =
+            goal.length > 0 ||
+            inProgress.length > 0 ||
+            done.length > 0 ||
+            next.length > 0;
+
+          if (!hasAnySection) {
+            bodyHtml =
+              '<div class="summary-empty">No rolling summary yet. It updates automatically as you work, or click Refresh to generate one now.</div>';
+          } else {
+            const parts = [];
+            if (goal.length > 0) {
+              parts.push(
+                '<section class="summary-section" data-summary-section="goal">' +
+                  '<h3 class="summary-section-head">Working towards</h3>' +
+                  '<p class="summary-goal-text">' + escapeHtml(goal) + '</p>' +
+                '</section>'
+              );
+            }
+            const progressHtml = renderSummaryListSectionHtml("in_progress", "In progress", inProgress, "summary-list-progress");
+            if (progressHtml) parts.push(progressHtml);
+            const doneHtml = renderSummaryListSectionHtml("done", "Done", done, "summary-list-done");
+            if (doneHtml) parts.push(doneHtml);
+            const nextHtml = renderSummaryListSectionHtml("next", "Next / Blocked", next, "summary-list-next");
+            if (nextHtml) parts.push(nextHtml);
+            bodyHtml = parts.join("");
+          }
+        }
+
+        el.innerHTML = headHtml + refreshErrHtml + liveHtml + bodyHtml;
+      } finally {
+        summaryRenderInProgress = false;
+      }
+    }
+
+    if (typeof connectSessionStream === "function") {
+      const baseConnectSessionStream = connectSessionStream;
+      connectSessionStream = function connectSessionStreamWithSummary() {
+        const es = baseConnectSessionStream();
+        if (es && !es.__blyteSummaryBound && typeof es.addEventListener === "function") {
+          es.__blyteSummaryBound = true;
+          const streamGen = surfaceSwitchGeneration;
+          es.addEventListener("summary_updated", () => {
+            if (sessionStreamSource !== es || streamGen !== surfaceSwitchGeneration) return;
+            handleSummaryUpdatedSignal();
+          });
+        }
+        return es;
+      };
+    }
+
+    if (typeof renderRequestsPanel === "function") {
+      const baseRenderRequestsPanel = renderRequestsPanel;
+      renderRequestsPanel = function renderRequestsPanelWithSummary(force) {
+        const result = baseRenderRequestsPanel(force);
+        if (mapTab === "summary" && !summaryRenderInProgress) {
+          renderSummaryTab();
+        }
+        return result;
+      };
+    }
+
     function renderMapPane(state, force) {
       renderMapChrome();
       if (openReportKey !== null) {
@@ -1792,6 +2299,18 @@
       }
       if (openRunLogId !== null) {
         renderRunLogDrawer();
+        return;
+      }
+      if (mapTab === "summary") {
+        summaryRenderInProgress = true;
+        try {
+          renderRequestsPanel(force);
+        } finally {
+          summaryRenderInProgress = false;
+        }
+        renderMapMeta(null, null, force);
+        renderMapDetail(null);
+        renderSummaryTab(state);
         return;
       }
       renderRequestsPanel(force);

@@ -1025,6 +1025,378 @@ pub enum ClearContextError {
     Failed(String),
 }
 
+/// Error returned when queueing a rolling summary refresh turn fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SummaryRefreshError {
+    Conflict(String),
+    Failed(String),
+}
+
+/// Maximum number of characters kept for a surface summary's `goal`.
+pub const SUMMARY_MAX_GOAL_CHARS: usize = 500;
+/// Maximum number of items kept for each list (`in_progress`, `done`, `next`) in a surface summary.
+pub const SUMMARY_MAX_LIST_ITEMS: usize = 12;
+/// Maximum number of characters kept for an individual list item in a surface summary.
+pub const SUMMARY_MAX_ITEM_CHARS: usize = 500;
+
+/// Prompt sent as an internal turn when the user requests a rolling summary refresh.
+pub const SUMMARY_REFRESH_PROMPT: &str = "Call `update_summary` with a crisp summary of the current goal, in-progress work, completed milestones, and next steps based on this conversation. Do not perform any other actions; reply briefly once updated.";
+
+/// Per-surface rolling summary persisted atomically to `<surface_dir>/summary.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SurfaceSummary {
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default)]
+    pub in_progress: Vec<String>,
+    #[serde(default)]
+    pub done: Vec<String>,
+    #[serde(default)]
+    pub next: Vec<String>,
+    #[serde(default)]
+    pub updated_at: Option<u64>,
+}
+
+/// Partial update applied to a [`SurfaceSummary`]; omitted fields preserve existing values.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SurfaceSummaryPatch {
+    pub goal: Option<String>,
+    pub in_progress: Option<Vec<String>>,
+    pub done: Option<Vec<String>>,
+    pub next: Option<Vec<String>>,
+}
+
+type SummaryUpdateHook = Arc<dyn Fn(&SurfaceSummary) + Send + Sync>;
+
+struct SurfaceSummaryStoreInner {
+    path: Option<PathBuf>,
+    summary: Mutex<SurfaceSummary>,
+    on_update: Mutex<Option<SummaryUpdateHook>>,
+}
+
+/// Shared, thread-safe store for a single surface's rolling [`SurfaceSummary`].
+#[derive(Clone)]
+pub struct SurfaceSummaryStore {
+    inner: Arc<SurfaceSummaryStoreInner>,
+}
+
+impl SurfaceSummaryStore {
+    /// Creates a store backed by an optional `<surface_dir>/summary.json` path.
+    pub fn new(path: Option<PathBuf>, initial: SurfaceSummary) -> Self {
+        Self {
+            inner: Arc::new(SurfaceSummaryStoreInner {
+                path,
+                summary: Mutex::new(initial),
+                on_update: Mutex::new(None),
+            }),
+        }
+    }
+
+    /// Loads an existing summary file if present, returning empty defaults when absent.
+    pub fn load(path: PathBuf, err: &mut dyn Write) -> Self {
+        let initial = load_surface_summary(&path, err);
+        Self::new(Some(path), initial)
+    }
+
+    /// Returns a cloned snapshot of the current summary.
+    pub fn snapshot(&self) -> Result<SurfaceSummary, String> {
+        self.inner
+            .summary
+            .lock()
+            .map(|g| g.clone())
+            .map_err(|_| "surface summary mutex is poisoned".to_string())
+    }
+
+    /// Returns the Unix timestamp of the most recent summary update, if any.
+    pub fn updated_at(&self) -> Result<Option<u64>, String> {
+        self.inner
+            .summary
+            .lock()
+            .map(|g| g.updated_at)
+            .map_err(|_| "surface summary mutex is poisoned".to_string())
+    }
+
+    /// Installs a callback invoked after each successful summary update.
+    pub fn set_on_update(&self, hook: SummaryUpdateHook) {
+        if let Ok(mut slot) = self.inner.on_update.lock() {
+            *slot = Some(hook);
+        }
+    }
+
+    /// Redacts, bounds, merges, and atomically persists a partial update to this surface's summary.
+    pub fn apply_patch(
+        &self,
+        patch: SurfaceSummaryPatch,
+        root: &Path,
+        mcp: Option<&crate::mcp::McpManager>,
+    ) -> Result<SurfaceSummary, String> {
+        let redactor = blyte_agent::redact::Redactor::for_root(root).map_err(|err| {
+            format!(
+                "failed to initialize secret redactor for {}: {err}",
+                root.display()
+            )
+        })?;
+        let sanitized_goal = patch
+            .goal
+            .as_deref()
+            .map(|g| sanitize_summary_string(g, SUMMARY_MAX_GOAL_CHARS, &redactor, mcp, root));
+        let sanitized_in_progress = patch
+            .in_progress
+            .as_deref()
+            .map(|items| sanitize_summary_list(items, &redactor, mcp, root));
+        let sanitized_done = patch
+            .done
+            .as_deref()
+            .map(|items| sanitize_summary_list(items, &redactor, mcp, root));
+        let sanitized_next = patch
+            .next
+            .as_deref()
+            .map(|items| sanitize_summary_list(items, &redactor, mcp, root));
+
+        let updated = {
+            let mut guard = self
+                .inner
+                .summary
+                .lock()
+                .map_err(|_| "surface summary mutex is poisoned".to_string())?;
+            let mut next_summary = guard.clone();
+            if let Some(goal) = sanitized_goal {
+                next_summary.goal = goal;
+            }
+            if let Some(in_progress) = sanitized_in_progress {
+                next_summary.in_progress = in_progress;
+            }
+            if let Some(done) = sanitized_done {
+                next_summary.done = done;
+            }
+            if let Some(next) = sanitized_next {
+                next_summary.next = next;
+            }
+            next_summary.updated_at = Some(now_secs());
+            if let Some(ref path) = self.inner.path {
+                write_surface_summary(path, &next_summary)?;
+            }
+            *guard = next_summary.clone();
+            next_summary
+        };
+
+        let hook = self
+            .inner
+            .on_update
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(hook) = hook {
+            hook(&updated);
+        }
+        Ok(updated)
+    }
+}
+
+/// Computes the `<surface_dir>/summary.json` path corresponding to a session `entries.jsonl` path.
+pub fn summary_path_for_log(log_path: &Path) -> PathBuf {
+    log_path.with_file_name("summary.json")
+}
+
+fn sanitize_summary_string(
+    raw: &str,
+    max_chars: usize,
+    redactor: &blyte_agent::redact::Redactor,
+    mcp: Option<&crate::mcp::McpManager>,
+    root: &Path,
+) -> String {
+    let mut text = redactor.apply(raw);
+    if let Some(mcp) = mcp {
+        text = mcp.redact_text(&text, root);
+    }
+    text.trim().chars().take(max_chars).collect()
+}
+
+fn sanitize_summary_list(
+    items: &[String],
+    redactor: &blyte_agent::redact::Redactor,
+    mcp: Option<&crate::mcp::McpManager>,
+    root: &Path,
+) -> Vec<String> {
+    items
+        .iter()
+        .map(|item| sanitize_summary_string(item, SUMMARY_MAX_ITEM_CHARS, redactor, mcp, root))
+        .filter(|item| !item.is_empty())
+        .take(SUMMARY_MAX_LIST_ITEMS)
+        .collect()
+}
+
+fn parse_optional_summary_list(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<Vec<String>>, String> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(text) = item.as_str() else {
+                    return Err(format!(
+                        "update_summary field `{key}` must be an array of strings"
+                    ));
+                };
+                out.push(text.to_string());
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(format!(
+            "update_summary field `{key}` must be an array of strings"
+        )),
+    }
+}
+
+fn parse_summary_patch(args: &serde_json::Value) -> Result<SurfaceSummaryPatch, String> {
+    let Some(obj) = args.as_object() else {
+        return Err("update_summary arguments must be a JSON object".to_string());
+    };
+    let goal = match obj.get("goal") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err("update_summary field `goal` must be a string".to_string()),
+    };
+    let in_progress = parse_optional_summary_list(obj, "in_progress")?;
+    let done = parse_optional_summary_list(obj, "done")?;
+    let next = parse_optional_summary_list(obj, "next")?;
+    Ok(SurfaceSummaryPatch {
+        goal,
+        in_progress,
+        done,
+        next,
+    })
+}
+
+fn load_surface_summary(path: &Path, err: &mut dyn Write) -> SurfaceSummary {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return SurfaceSummary::default(),
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "blyte: warning: could not read {}: {e}",
+                path.display()
+            );
+            return SurfaceSummary::default();
+        }
+    };
+    match serde_json::from_slice::<SurfaceSummary>(&bytes) {
+        Ok(summary) => summary,
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "blyte: warning: could not parse {}: {e}",
+                path.display()
+            );
+            SurfaceSummary::default()
+        }
+    }
+}
+
+fn write_surface_summary(path: &Path, summary: &SurfaceSummary) -> Result<(), String> {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| {
+            format!(
+                "cannot write surface summary {}: path has no file name",
+                path.display()
+            )
+        })?
+        .to_str()
+        .ok_or_else(|| {
+            format!(
+                "cannot write surface summary {}: file name is not valid UTF-8",
+                path.display()
+            )
+        })?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+    let mut json = serde_json::to_string_pretty(summary)
+        .map_err(|e| format!("failed to serialize {}: {e}", path.display()))?;
+    json.push('\n');
+    let seq = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("failed to create {}: {e}", tmp.display()))?;
+    if let Err(e) = file.write_all(json.as_bytes()).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("failed to write {}: {e}", tmp.display()));
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "failed to rename {} to {}: {e}",
+            tmp.display(),
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Built-in [`blyte_agent::tools::SummaryToolAccess`] backed by a surface's [`SurfaceSummaryStore`].
+pub struct SurfaceSummaryToolAccess {
+    store: SurfaceSummaryStore,
+    mcp: Option<Arc<crate::mcp::McpManager>>,
+}
+
+impl SurfaceSummaryToolAccess {
+    /// Creates a new `update_summary` tool adapter bound to `store`.
+    pub fn new(store: SurfaceSummaryStore) -> Self {
+        Self { store, mcp: None }
+    }
+
+    /// Attaches an optional MCP manager for additional secret redaction before persisting.
+    pub fn with_mcp_manager(mut self, mcp: Option<Arc<crate::mcp::McpManager>>) -> Self {
+        self.mcp = mcp;
+        self
+    }
+}
+
+impl blyte_agent::tools::SummaryToolAccess for SurfaceSummaryToolAccess {
+    fn execute(
+        &self,
+        name: &str,
+        args: &serde_json::Value,
+        root: &Path,
+    ) -> Option<blyte_agent::tools::ToolOutcome> {
+        if name != "update_summary" {
+            return None;
+        }
+        if blyte_agent::tools::blyte_started_by().is_some() {
+            return Some(blyte_agent::tools::ToolOutcome::err(
+                "update_summary tool is disabled during inter-surface peer turns",
+            ));
+        }
+        let patch = match parse_summary_patch(args) {
+            Ok(patch) => patch,
+            Err(err) => return Some(blyte_agent::tools::ToolOutcome::err(err)),
+        };
+        match self.store.apply_patch(patch, root, self.mcp.as_deref()) {
+            Ok(_) => Some(blyte_agent::tools::ToolOutcome::ok("Summary updated.")),
+            Err(err) => Some(blyte_agent::tools::ToolOutcome::err(format!(
+                "failed to update summary: {err}"
+            ))),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SessionInfo {
     pub model: String,
@@ -1186,6 +1558,9 @@ pub enum StreamEvent {
         job_id: String,
         exit_code: i32,
     },
+    SummaryUpdated {
+        updated_at: Option<u64>,
+    },
 }
 
 const STREAM_SUBSCRIBER_CAPACITY: usize = 1024;
@@ -1327,6 +1702,9 @@ pub trait PromptRunner: Send + 'static {
     /// Sets the session's attachments root directory for persisting tool-captured image previews.
     fn set_attachments_root(&mut self, _attachments_root: Option<PathBuf>) {}
 
+    /// Attaches the session's rolling summary store so conversation turns expose `update_summary`.
+    fn set_summary_store(&mut self, _summary_store: SurfaceSummaryStore) {}
+
     fn record_shell_command(&mut self, _record: &ShellCommandRecord<'_>) -> Result<(), String> {
         Ok(())
     }
@@ -1353,6 +1731,7 @@ pub struct AgentRunner {
     web_enabled: Arc<std::sync::atomic::AtomicBool>,
     browser_enabled: Arc<std::sync::atomic::AtomicBool>,
     browser_session: Arc<Mutex<crate::browser::BrowserSession>>,
+    summary_store: Option<SurfaceSummaryStore>,
     attachments_root: Option<PathBuf>,
     yolo: Arc<std::sync::atomic::AtomicBool>,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -1400,6 +1779,7 @@ impl AgentRunner {
             web_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             browser_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             browser_session: Arc::new(Mutex::new(crate::browser::BrowserSession::new())),
+            summary_store: None,
             attachments_root: None,
             yolo: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel: None,
@@ -1435,6 +1815,11 @@ impl AgentRunner {
         browser_session: Arc<Mutex<crate::browser::BrowserSession>>,
     ) {
         self.browser_session = browser_session;
+    }
+
+    /// Attaches this surface's rolling summary store for the `update_summary` conversation tool.
+    pub fn set_summary_store(&mut self, summary_store: SurfaceSummaryStore) {
+        self.summary_store = Some(summary_store);
     }
 
     /// Configures the session's attachments root directory for saving tool screenshot previews.
@@ -1495,6 +1880,10 @@ impl PromptRunner for AgentRunner {
 
     fn set_attachments_root(&mut self, attachments_root: Option<PathBuf>) {
         self.attachments_root = attachments_root;
+    }
+
+    fn set_summary_store(&mut self, summary_store: SurfaceSummaryStore) {
+        self.summary_store = Some(summary_store);
     }
 
     fn run(
@@ -1651,6 +2040,22 @@ impl PromptRunner for AgentRunner {
                 blyte_agent::tools::BrowserToolsGuard::enter(Some(browser_tools))
             } else {
                 blyte_agent::tools::BrowserToolsGuard::enter(None)
+            }
+        };
+        let _summary_guard = {
+            let is_peer_turn = blyte_agent::tools::blyte_started_by().is_some();
+            if !is_peer_turn {
+                if let Some(ref store) = self.summary_store {
+                    let summary_tools: Arc<dyn blyte_agent::tools::SummaryToolAccess> = Arc::new(
+                        SurfaceSummaryToolAccess::new(store.clone())
+                            .with_mcp_manager(self.mcp.clone()),
+                    );
+                    blyte_agent::tools::SummaryToolsGuard::enter(Some(summary_tools))
+                } else {
+                    blyte_agent::tools::SummaryToolsGuard::enter(None)
+                }
+            } else {
+                blyte_agent::tools::SummaryToolsGuard::enter(None)
             }
         };
         let _run_cache_guard =
@@ -2777,6 +3182,7 @@ struct Shared {
     web_enabled: Mutex<Arc<std::sync::atomic::AtomicBool>>,
     browser_enabled: Mutex<Arc<std::sync::atomic::AtomicBool>>,
     browser_session: Mutex<Arc<Mutex<crate::browser::BrowserSession>>>,
+    summary_store: SurfaceSummaryStore,
     yolo: Arc<std::sync::atomic::AtomicBool>,
     log_cv: Condvar,
     work_cv: Condvar,
@@ -2843,6 +3249,7 @@ impl Shared {
             browser_session: Mutex::new(Arc::new(
                 Mutex::new(crate::browser::BrowserSession::new()),
             )),
+            summary_store: SurfaceSummaryStore::new(None, SurfaceSummary::default()),
             yolo: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_cv: Condvar::new(),
             work_cv: Condvar::new(),
@@ -2865,6 +3272,10 @@ impl Shared {
         let notification_state_path = log_path
             .as_ref()
             .map(|p| notification_state_path_for_log(p));
+        let summary_store = match log_path.as_deref() {
+            Some(p) => SurfaceSummaryStore::load(summary_path_for_log(p), err),
+            None => SurfaceSummaryStore::new(None, SurfaceSummary::default()),
+        };
         let (log, entries) = match log_path {
             Some(path) => {
                 let (log, entries) = EntryLog::open(path, err)?;
@@ -2999,6 +3410,7 @@ impl Shared {
             browser_session: Mutex::new(Arc::new(
                 Mutex::new(crate::browser::BrowserSession::new()),
             )),
+            summary_store,
             yolo: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_cv: Condvar::new(),
             work_cv: Condvar::new(),
@@ -3121,6 +3533,12 @@ impl Shared {
         hub.draft.text.clear();
         hub.draft.active_tool = None;
         hub.broadcast(StreamEvent::TurnEnd { turn_id });
+        Ok(())
+    }
+
+    fn stream_summary_updated(&self, updated_at: Option<u64>) -> Result<(), String> {
+        let mut hub = self.lock_stream_hub()?;
+        hub.broadcast(StreamEvent::SummaryUpdated { updated_at });
         Ok(())
     }
 
@@ -3400,6 +3818,15 @@ fn finish_stream_redactor(
 /// Error message returned when a message submission is rejected during a surface reload.
 pub const RELOAD_IN_PROGRESS_ERR: &str = "cannot send a message while reload is in progress";
 
+fn attach_summary_stream_hook(shared: &Arc<Shared>) {
+    let weak = Arc::downgrade(shared);
+    shared.summary_store.set_on_update(Arc::new(move |summary| {
+        if let Some(shared) = weak.upgrade() {
+            let _ = shared.stream_summary_updated(summary.updated_at);
+        }
+    }));
+}
+
 impl Session {
     pub fn discovered_models_cached<F>(&self, discover: F) -> Result<CachedModelsDiscovery, String>
     where
@@ -3446,11 +3873,13 @@ impl Session {
     {
         let (base_model, effort) = parse_model_and_effort(&model);
         let shared = Arc::new(Shared::new(base_model, effort));
+        attach_summary_stream_hook(&shared);
         let approver = Arc::new(SurfaceApprover {
             shared: Arc::clone(&shared),
         });
         let mut runner = build_runner(approver);
         runner.set_yolo_flag(Arc::clone(&shared.yolo));
+        runner.set_summary_store(shared.summary_store.clone());
         shared.lock_state().context_stats = runner.context_stats();
         let worker_shared = Arc::clone(&shared);
         std::thread::spawn(move || worker_loop(runner, worker_shared));
@@ -3519,6 +3948,7 @@ impl Session {
             resume_memory,
             err,
         )?);
+        attach_summary_stream_hook(&shared);
         let approver = Arc::new(SurfaceApprover {
             shared: Arc::clone(&shared),
         });
@@ -3526,6 +3956,7 @@ impl Session {
         runner.set_yolo_flag(Arc::clone(&shared.yolo));
         let attachments_root = shared.lock_state().attachments_root.clone();
         runner.set_attachments_root(attachments_root);
+        runner.set_summary_store(shared.summary_store.clone());
         shared.lock_state().context_stats = runner.context_stats();
         let worker_shared = Arc::clone(&shared);
         std::thread::spawn(move || worker_loop(runner, worker_shared));
@@ -3541,7 +3972,9 @@ impl Session {
     ) -> (Session, std::sync::mpsc::Sender<()>) {
         let (base_model, effort) = parse_model_and_effort(&model);
         let shared = Arc::new(Shared::new(base_model, effort));
+        attach_summary_stream_hook(&shared);
         runner.set_yolo_flag(Arc::clone(&shared.yolo));
+        runner.set_summary_store(shared.summary_store.clone());
         shared.lock_state().context_stats = runner.context_stats();
         let (tx, rx) = std::sync::mpsc::channel();
         let worker_shared = Arc::clone(&shared);
@@ -4426,6 +4859,73 @@ impl Session {
 
     pub fn close_browser(&self) -> Result<(), String> {
         self.guard.shared.close_browser()
+    }
+
+    /// Returns this surface's current rolling [`SurfaceSummary`].
+    pub fn summary(&self) -> Result<SurfaceSummary, String> {
+        self.guard.shared.summary_store.snapshot()
+    }
+
+    /// Returns the Unix timestamp of the most recent rolling summary update, if any.
+    pub fn summary_updated_at(&self) -> Result<Option<u64>, String> {
+        self.guard.shared.summary_store.updated_at()
+    }
+
+    /// Returns a cloned handle to this surface's [`SurfaceSummaryStore`].
+    pub fn summary_store(&self) -> SurfaceSummaryStore {
+        self.guard.shared.summary_store.clone()
+    }
+
+    /// Queues a lightweight internal turn asking the surface model to refresh the rolling summary.
+    ///
+    /// Returns [`SummaryRefreshError::Conflict`] when a turn, shell command, clear, or reload is
+    /// already active or queued.
+    pub fn request_summary_refresh(&self) -> Result<u64, SummaryRefreshError> {
+        let seq = {
+            let mut state = self.guard.shared.lock_state();
+            if state.closed {
+                return Err(SummaryRefreshError::Failed("session is closed".to_string()));
+            }
+            if state.reloading {
+                return Err(SummaryRefreshError::Conflict(
+                    RELOAD_IN_PROGRESS_ERR.to_string(),
+                ));
+            }
+            if state.busy
+                || !state.queue.is_empty()
+                || !state.pending_shells.is_empty()
+                || state.pending_clear.is_some()
+            {
+                return Err(SummaryRefreshError::Conflict(
+                    "cannot refresh summary while a turn or shell command is in progress"
+                        .to_string(),
+                ));
+            }
+            let seq = state.push_entry(EntryBody::UserMessage {
+                text: SUMMARY_REFRESH_PROMPT.to_string(),
+                reports: Vec::new(),
+                queued: false,
+                attachments: Vec::new(),
+                pastes: Vec::new(),
+                source: Some(MessageSource::Harness),
+                event_kind: Some("summary_refresh".to_string()),
+                interrupt: false,
+            });
+            let request_id = state.next_request_id();
+            state.queue.push_back(QueuedMessage {
+                seq: Some(seq),
+                request_id,
+                prompt: SUMMARY_REFRESH_PROMPT.to_string(),
+                reports: Vec::new(),
+                attachments: Vec::new(),
+                pastes: Vec::new(),
+                peer: None,
+            });
+            seq
+        };
+        self.guard.shared.work_cv.notify_one();
+        self.guard.shared.log_cv.notify_all();
+        Ok(seq)
     }
 
     pub fn set_model(&self, model: &str) -> Result<(), String> {

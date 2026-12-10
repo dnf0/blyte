@@ -335,6 +335,7 @@
       <aside id="map-pane" class="pane-right" aria-label="System map">
         <div class="pane-head map-pane-head">
           <div id="map-tabs" role="tablist" aria-label="Map view">
+            <button type="button" class="map-tab" id="tab-summary" role="tab" aria-selected="false" data-map-tab="summary">Summary</button>
             <button type="button" id="tab-runs" class="mode-btn active" data-map-tab="runs" data-tab="runs" role="tab" aria-selected="true">Runs</button>
             <button type="button" id="tab-map" class="mode-btn" data-map-tab="map" data-tab="map" role="tab" aria-selected="false">Map</button>
             <button type="button" id="tab-changes" class="mode-btn" data-map-tab="changes" data-tab="changes" role="tab" aria-selected="false">Changes</button>
@@ -358,6 +359,7 @@
           <div id="map-outside" class="map-outside nums" hidden></div>
           <div id="map-notes" class="map-notes" hidden></div>
         </div>
+        <div id="summary-view" class="summary-view" hidden></div>
         <div id="map"></div>
         <div id="map-system" class="map-panel" hidden></div>
         <div id="map-data" class="map-panel" hidden>
