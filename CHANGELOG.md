@@ -1,3 +1,9 @@
+## v0.147.0 (2026-12-10)
+
+### Feat
+
+- **agent,cli,prompt**: surface configured budget signals, add report_issue tool, unhobble prompts, and default comments to review (#729)
+
 ## v0.146.1 (2026-12-10)
 
 ### Fix
