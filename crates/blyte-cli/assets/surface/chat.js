@@ -2291,6 +2291,19 @@
       );
     }
 
+    const APPROVAL_COMMAND_COLLAPSE_LINES = 8;
+    const APPROVAL_COMMAND_COLLAPSE_CHARS = 600;
+
+    function renderApprovalCommandBlock(rawText) {
+      const text = typeof rawText === "string" ? rawText : "";
+      const lineCount = text ? text.split("\n").length : 0;
+      const showToggle = lineCount > APPROVAL_COMMAND_COLLAPSE_LINES || text.length > APPROVAL_COMMAND_COLLAPSE_CHARS;
+      const toggleHtml = showToggle
+        ? '<button type="button" class="approval-command-toggle" data-toggle-approval-cmd="1" data-approval-lines="' + String(lineCount) + '" aria-expanded="false">Expand (' + String(lineCount) + ' lines)</button>'
+        : "";
+      return '<pre class="approval-command">' + escapeHtml(text) + '</pre>' + toggleHtml;
+    }
+
     function renderEntry(entry, opts) {
       if (!isPlainObject(entry)) {
         return renderEntryError("", "invalid entry: expected object");
@@ -2623,7 +2636,7 @@
                   '<span class="approval-badge approval-badge-pending">Waiting for approval</span>' +
                 '</div>' +
                 '<div class="approval-reason">' + escapeHtml(entry.reason) + '</div>' +
-                '<pre class="approval-command">' + escapeHtml(m.args_summary) + '</pre>' +
+                renderApprovalCommandBlock(m.args_summary) +
                 '<div class="approval-actions">' +
                   '<button type="button" class="btn approval-btn approval-btn-yes" data-approval-id="' + idAttr + '" data-approval-answer="yes"' + disabledAttr + '>Approve once</button>' +
                   '<button type="button" class="btn approval-btn approval-btn-always" data-approval-id="' + idAttr + '" data-approval-answer="always" data-mcp-server="' + serverAttr + '" data-mcp-tool="' + toolAttr + '"' + disabledAttr + '>Always allow this tool</button>' +
@@ -2640,7 +2653,7 @@
                 '<span class="approval-badge approval-badge-pending">Waiting for approval</span>' +
               '</div>' +
               '<div class="approval-reason">' + escapeHtml(entry.reason) + '</div>' +
-              '<pre class="approval-command">' + escapeHtml(entry.command) + '</pre>' +
+              renderApprovalCommandBlock(entry.command) +
               '<div class="approval-actions">' +
                 '<button type="button" class="btn approval-btn approval-btn-yes" data-approval-id="' + idAttr + '" data-approval-answer="yes"' + disabledAttr + '>Approve once</button>' +
                 '<button type="button" class="btn approval-btn approval-btn-no" data-approval-id="' + idAttr + '" data-approval-answer="no"' + disabledAttr + '>Refuse</button>' +
@@ -2671,7 +2684,7 @@
                 '<span class="approval-title">Command outside the sandbox</span>' +
                 '<span class="approval-badge ' + badgeClass + '">' + label + '</span>' +
               '</div>' +
-              '<pre class="approval-command">' + escapeHtml(entry.command) + '</pre>' +
+              renderApprovalCommandBlock(entry.command) +
             '</div>'
           );
         }
