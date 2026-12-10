@@ -1195,8 +1195,7 @@ impl SurfaceSummaryStore {
 
 /// Computes the `<surface_dir>/summary.json` path corresponding to a session `entries.jsonl` path.
 pub fn summary_path_for_log(log_path: &Path) -> PathBuf {
-    let parent = log_path.parent().unwrap_or_else(|| Path::new(""));
-    parent.join("summary.json")
+    log_path.with_file_name("summary.json")
 }
 
 fn sanitize_summary_string(
