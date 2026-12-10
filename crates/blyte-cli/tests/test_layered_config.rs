@@ -701,3 +701,95 @@ fn cli_global_config_flag_and_reload_args_preserve_config() {
         "detached args missing --config: {detached_args:?}"
     );
 }
+
+#[test]
+fn surface_gh_user_merges_trims_and_clears_across_layers() {
+    let tmp = TempDir::new().unwrap();
+    let user_cfg = tmp.path().join("user.toml");
+    let repo_dir = tmp.path().join("repo");
+    let explicit_cfg = tmp.path().join("explicit.toml");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let empty = load_layered_from(&repo_dir, None, None).unwrap();
+    assert_eq!(empty.config.surface.gh_user, None);
+
+    std::fs::write(&user_cfg, "[surface]\ngh_user = \"  dnfcx  \"\n").unwrap();
+    std::fs::write(repo_dir.join("blyte.toml"), "[dispatch]\ngate = \"true\"\n").unwrap();
+    let from_user = load_layered_from(&repo_dir, Some(&user_cfg), None).unwrap();
+    assert_eq!(from_user.config.surface.gh_user.as_deref(), Some("dnfcx"));
+
+    std::fs::write(
+        repo_dir.join("blyte.toml"),
+        "[surface]\ngh_user = \"  dnf0\\t\"\n",
+    )
+    .unwrap();
+    let from_repo = load_layered_from(&repo_dir, Some(&user_cfg), None).unwrap();
+    assert_eq!(from_repo.config.surface.gh_user.as_deref(), Some("dnf0"));
+
+    std::fs::write(repo_dir.join("blyte.toml"), "[surface]\ngh_user = \"\"\n").unwrap();
+    let cleared_by_repo = load_layered_from(&repo_dir, Some(&user_cfg), None).unwrap();
+    assert_eq!(cleared_by_repo.config.surface.gh_user, None);
+
+    std::fs::write(
+        repo_dir.join("blyte.toml"),
+        "[surface]\ngh_user = \"   \\t \"\n",
+    )
+    .unwrap();
+    let cleared_by_spaces = load_layered_from(&repo_dir, Some(&user_cfg), None).unwrap();
+    assert_eq!(cleared_by_spaces.config.surface.gh_user, None);
+
+    std::fs::write(&explicit_cfg, "[surface]\ngh_user = \"  personal  \"\n").unwrap();
+    let set_by_explicit =
+        load_layered_from(&repo_dir, Some(&user_cfg), Some(&explicit_cfg)).unwrap();
+    assert_eq!(
+        set_by_explicit.config.surface.gh_user.as_deref(),
+        Some("personal")
+    );
+
+    std::fs::write(
+        repo_dir.join("blyte.toml"),
+        "[surface]\ngh_user = \"dnf0\"\n",
+    )
+    .unwrap();
+    std::fs::write(&explicit_cfg, "[surface]\ngh_user = \"\"\n").unwrap();
+    let cleared_by_explicit =
+        load_layered_from(&repo_dir, Some(&user_cfg), Some(&explicit_cfg)).unwrap();
+    assert_eq!(cleared_by_explicit.config.surface.gh_user, None);
+}
+
+#[test]
+fn surface_gh_user_rejects_internal_whitespace_and_control_chars() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let repo_toml = repo_dir.join("blyte.toml");
+
+    let bad_values = [
+        "\"dn f0\"",
+        "\"dn\\tf0\"",
+        "\"dn\\u00a0f0\"",
+        "\"dnf0\\n\"",
+        "\"dn\\nf0\"",
+        "\"dn\\rf0\"",
+        "\"dn\\u0000f0\"",
+        "\"\\u001bdnf0\"",
+    ];
+
+    for raw in bad_values {
+        std::fs::write(&repo_toml, format!("[surface]\ngh_user = {raw}\n")).unwrap();
+        let err = load_layered_from(&repo_dir, None, None).unwrap_err();
+        assert!(
+            err.contains(&repo_toml.display().to_string()) && err.contains("gh_user"),
+            "expected config error naming path and gh_user for {raw}, got: {err}"
+        );
+    }
+
+    std::fs::remove_file(&repo_toml).unwrap();
+    let bad_user = tmp.path().join("bad-user.toml");
+    std::fs::write(&bad_user, "[surface]\ngh_user = \"bad user\"\n").unwrap();
+    let user_err = load_layered_from(&repo_dir, Some(&bad_user), None).unwrap_err();
+    assert!(
+        user_err.contains(&bad_user.display().to_string()) && user_err.contains("gh_user"),
+        "expected user config error naming path and gh_user, got: {user_err}"
+    );
+}

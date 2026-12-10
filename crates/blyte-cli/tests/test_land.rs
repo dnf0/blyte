@@ -1840,3 +1840,391 @@ fn run_land_check_errors_when_main_checkout_cannot_be_resolved() {
         "ephemeral worktree must be removed when main checkout resolution fails"
     );
 }
+
+static GH_USER_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct EnvGuard {
+    saved: Vec<(String, Option<std::ffi::OsString>)>,
+}
+
+impl EnvGuard {
+    fn new(keys: &[&str]) -> Self {
+        let saved = keys
+            .iter()
+            .map(|&k| (k.to_string(), std::env::var_os(k)))
+            .collect();
+        Self { saved }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (k, v) in self.saved.iter().rev() {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
+
+#[test]
+fn gh_user_resolves_token_for_view_merge_publish_and_redacts_errors() {
+    let _lock = GH_USER_ENV_LOCK.lock().unwrap();
+    let _env = EnvGuard::new(&["GH_TOKEN", "BLYTE_CONFIG", "XDG_CONFIG_HOME"]);
+
+    let bin_tmp = tempfile::tempdir().unwrap();
+    let empty_xdg = bin_tmp.path().join("empty-xdg");
+    std::fs::create_dir_all(&empty_xdg).unwrap();
+    std::env::remove_var("GH_TOKEN");
+    std::env::remove_var("BLYTE_CONFIG");
+    std::env::set_var("XDG_CONFIG_HOME", &empty_xdg);
+
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+    git(&work, &["remote", "set-head", "origin", "main"]);
+    std::fs::write(work.join("blyte.toml"), "[surface]\ngh_user = \"dnf0\"\n").unwrap();
+    git(&work, &["checkout", "-b", "feat/gh-user"]);
+    std::fs::write(work.join("feature.txt"), "feature\n").unwrap();
+    git(&work, &["add", "feature.txt"]);
+    git(&work, &["commit", "--no-gpg-sign", "-m", "feat: feature"]);
+
+    let log_file = bin_tmp.path().join("gh-calls.log");
+    let fake_gh = bin_tmp.path().join("gh");
+    let token = "mock-secret-token-dnf0-xyz";
+    let pr_json = r#"{"number":77,"state":"OPEN","isDraft":false,"title":"feat: test","headRefName":"feat/gh-user","headRefOid":"0123456789abcdef0123456789abcdef01234567","baseRefName":"main","mergeable":"MERGEABLE"}"#;
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s|%s|%s\n' "$*" "${{GH_PROMPT_DISABLED:-}}" "${{GH_TOKEN:-}}" >> '{log}'
+if [ "$1" = "auth" ] && [ "$2" = "token" ] && [ "$3" = "--user" ] && [ "$4" = "dnf0" ]; then
+  printf '%s\n' '{token}'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  printf '%s\n' '{pr_json}'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "create" ]; then
+  printf 'https://github.com/dnf0/repo/pull/77\n'
+  exit 0
+fi
+echo "unexpected gh args: $*" >&2
+exit 1
+"#,
+        log = log_file.display(),
+        token = token,
+        pr_json = pr_json
+    );
+    write_executable(&fake_gh, &script);
+
+    let url = "https://github.com/dnf0/repo/pull/77";
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+
+    let info = view_pull_request_with_gh(&work, fake_gh.to_str().unwrap(), url).unwrap();
+    assert_eq!(info.number, 77);
+    merge_pull_request_with_gh(&work, fake_gh.to_str().unwrap(), url, commit).unwrap();
+    let opened_url = blyte_cli::publish::open_pull_request_with_gh(
+        &work,
+        "feat/gh-user",
+        "feat: test gh_user",
+        "body",
+        fake_gh.as_os_str(),
+    )
+    .unwrap();
+    assert_eq!(opened_url, url);
+
+    let lines: Vec<String> = std::fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(lines.len(), 6, "expected 3 auth+op pairs, got: {lines:?}");
+    assert_eq!(lines[0], "auth token --user dnf0|1|");
+    assert!(
+        lines[1].starts_with("pr view ") && lines[1].ends_with(&format!("|1|{token}")),
+        "unexpected pr view log: {}",
+        lines[1]
+    );
+    assert_eq!(lines[2], "auth token --user dnf0|1|");
+    assert!(
+        lines[3].starts_with("pr merge ") && lines[3].ends_with(&format!("|1|{token}")),
+        "unexpected pr merge log: {}",
+        lines[3]
+    );
+    assert_eq!(lines[4], "auth token --user dnf0|1|");
+    assert!(
+        lines[5].starts_with("pr create ") && lines[5].ends_with(&format!("|1|{token}")),
+        "unexpected pr create log: {}",
+        lines[5]
+    );
+
+    let leak_gh = bin_tmp.path().join("gh-leak");
+    let leak_token = "mock-secret-token-dnf0-never-leak";
+    let leak_script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "auth" ] && [ "$2" = "token" ]; then
+  printf '%s\n' '{leak_token}'
+  exit 0
+fi
+echo "github rejected bearer $GH_TOKEN for request" >&2
+exit 1
+"#
+    );
+    write_executable(&leak_gh, &leak_script);
+
+    let view_err = view_pull_request_with_gh(&work, leak_gh.to_str().unwrap(), url).unwrap_err();
+    assert!(
+        !view_err.contains(leak_token),
+        "pr view error leaked resolved token: {view_err}"
+    );
+    assert!(
+        view_err.contains("[redacted GH_TOKEN]"),
+        "expected redacted marker in pr view error: {view_err}"
+    );
+
+    let merge_err =
+        merge_pull_request_with_gh(&work, leak_gh.to_str().unwrap(), url, commit).unwrap_err();
+    assert!(
+        !merge_err.contains(leak_token),
+        "pr merge error leaked resolved token: {merge_err}"
+    );
+    assert!(
+        merge_err.contains("[redacted GH_TOKEN]"),
+        "expected redacted marker in pr merge error: {merge_err}"
+    );
+}
+
+#[test]
+fn gh_user_auth_token_failure_and_empty_output_return_actionable_error() {
+    let _lock = GH_USER_ENV_LOCK.lock().unwrap();
+    let _env = EnvGuard::new(&["GH_TOKEN", "BLYTE_CONFIG", "XDG_CONFIG_HOME"]);
+
+    let bin_tmp = tempfile::tempdir().unwrap();
+    let empty_xdg = bin_tmp.path().join("empty-xdg");
+    std::fs::create_dir_all(&empty_xdg).unwrap();
+    std::env::remove_var("GH_TOKEN");
+    std::env::remove_var("BLYTE_CONFIG");
+    std::env::set_var("XDG_CONFIG_HOME", &empty_xdg);
+
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+    std::fs::write(work.join("blyte.toml"), "[surface]\ngh_user = \"dnf0\"\n").unwrap();
+
+    let url = "https://github.com/dnf0/repo/pull/77";
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let downstream_sentinel = bin_tmp.path().join("downstream-ran");
+
+    let fail_gh = bin_tmp.path().join("gh-auth-fail");
+    write_executable(
+        &fail_gh,
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "auth" ] && [ "$2" = "token" ]; then
+  echo 'stdout-secret-must-not-appear'
+  echo 'failed to find account "dnf0" for host "github.com"' >&2
+  exit 1
+fi
+touch '{}'
+exit 0
+"#,
+            downstream_sentinel.display()
+        ),
+    );
+
+    let view_err = view_pull_request_with_gh(&work, fail_gh.to_str().unwrap(), url).unwrap_err();
+    assert!(
+        view_err.contains("dnf0") && view_err.contains("gh auth login"),
+        "expected actionable error naming dnf0 and gh auth login, got: {view_err}"
+    );
+    assert!(
+        !view_err.contains("stdout-secret-must-not-appear"),
+        "auth token failure must never include stdout: {view_err}"
+    );
+    assert!(
+        !downstream_sentinel.exists(),
+        "downstream gh pr view must not run after auth token failure"
+    );
+
+    let merge_err =
+        merge_pull_request_with_gh(&work, fail_gh.to_str().unwrap(), url, commit).unwrap_err();
+    assert!(
+        merge_err.contains("dnf0") && merge_err.contains("gh auth login"),
+        "expected actionable merge error naming dnf0 and gh auth login, got: {merge_err}"
+    );
+    assert!(
+        !downstream_sentinel.exists(),
+        "downstream gh pr merge must not run after auth token failure"
+    );
+
+    let empty_gh = bin_tmp.path().join("gh-auth-empty");
+    write_executable(
+        &empty_gh,
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "auth" ] && [ "$2" = "token" ]; then
+  printf '   \n'
+  exit 0
+fi
+touch '{}'
+exit 0
+"#,
+            downstream_sentinel.display()
+        ),
+    );
+
+    let empty_err = view_pull_request_with_gh(&work, empty_gh.to_str().unwrap(), url).unwrap_err();
+    assert!(
+        empty_err.contains("dnf0")
+            && empty_err.contains("empty")
+            && empty_err.contains("gh auth login"),
+        "expected empty token error naming dnf0 and gh auth login, got: {empty_err}"
+    );
+    assert!(
+        !downstream_sentinel.exists(),
+        "downstream gh must not run when auth token returns empty output"
+    );
+}
+
+#[test]
+fn gh_user_unset_or_explicit_gh_token_never_calls_gh_auth_token() {
+    let _lock = GH_USER_ENV_LOCK.lock().unwrap();
+    let _env = EnvGuard::new(&["GH_TOKEN", "BLYTE_CONFIG", "XDG_CONFIG_HOME"]);
+
+    let bin_tmp = tempfile::tempdir().unwrap();
+    let empty_xdg = bin_tmp.path().join("empty-xdg");
+    std::fs::create_dir_all(&empty_xdg).unwrap();
+    std::env::remove_var("GH_TOKEN");
+    std::env::remove_var("BLYTE_CONFIG");
+    std::env::set_var("XDG_CONFIG_HOME", &empty_xdg);
+
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+
+    let log_file = bin_tmp.path().join("no-auth-calls.log");
+    let fake_gh = bin_tmp.path().join("gh");
+    let pr_json = r#"{"number":88,"state":"OPEN","isDraft":false,"title":"feat: default","headRefName":"feat/default","headRefOid":"0123456789abcdef0123456789abcdef01234567","baseRefName":"main","mergeable":"MERGEABLE"}"#;
+    write_executable(
+        &fake_gh,
+        &format!(
+            r#"#!/bin/sh
+printf '%s|%s\n' "$*" "${{GH_TOKEN:-}}" >> '{}'
+if [ "$1" = "auth" ]; then
+  echo "gh auth must not be called" >&2
+  exit 99
+fi
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  printf '%s\n' '{pr_json}'
+  exit 0
+fi
+exit 0
+"#,
+            log_file.display()
+        ),
+    );
+
+    let url = "https://github.com/example/repo/pull/88";
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+
+    let info = view_pull_request_with_gh(&work, fake_gh.to_str().unwrap(), url).unwrap();
+    assert_eq!(info.number, 88);
+    merge_pull_request_with_gh(&work, fake_gh.to_str().unwrap(), url, commit).unwrap();
+
+    let lines: Vec<String> = std::fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(lines.len(), 2, "expected only 2 gh calls, got: {lines:?}");
+    assert!(lines[0].starts_with("pr view ") && lines[0].ends_with('|'));
+    assert!(lines[1].starts_with("pr merge ") && lines[1].ends_with('|'));
+
+    std::fs::write(work.join("blyte.toml"), "[surface]\ngh_user = \"dnf0\"\n").unwrap();
+    std::env::set_var("GH_TOKEN", "explicit-env-token-999");
+
+    let info2 = view_pull_request_with_gh(&work, fake_gh.to_str().unwrap(), url).unwrap();
+    assert_eq!(info2.number, 88);
+    let lines_after: Vec<String> = std::fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        lines_after.len(),
+        3,
+        "explicit GH_TOKEN must bypass gh auth token, got: {lines_after:?}"
+    );
+    assert!(
+        lines_after[2].starts_with("pr view ")
+            && lines_after[2].ends_with("|explicit-env-token-999"),
+        "expected explicit GH_TOKEN to be preserved, got: {}",
+        lines_after[2]
+    );
+}
+
+#[test]
+fn run_land_check_passes_resolved_gh_token_and_redacts_tail() {
+    let _lock = GH_USER_ENV_LOCK.lock().unwrap();
+    let _env = EnvGuard::new(&["GH_TOKEN", "BLYTE_CONFIG", "XDG_CONFIG_HOME", "PATH"]);
+
+    let bin_tmp = tempfile::tempdir().unwrap();
+    let empty_xdg = bin_tmp.path().join("empty-xdg");
+    let bin_dir = bin_tmp.path().join("bin");
+    std::fs::create_dir_all(&empty_xdg).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    let token = "land-check-secret-token-dnf0";
+    write_executable(
+        &bin_dir.join("gh"),
+        &format!(
+            r#"#!/bin/sh
+if [ "$1" = "auth" ] && [ "$2" = "token" ] && [ "$3" = "--user" ] && [ "$4" = "dnf0" ]; then
+  printf '%s\n' '{token}'
+  exit 0
+fi
+echo "unexpected gh invocation: $*" >&2
+exit 1
+"#
+        ),
+    );
+
+    let current_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![bin_dir];
+    paths.extend(std::env::split_paths(&current_path));
+    let joined_path = std::env::join_paths(paths).unwrap();
+
+    std::env::remove_var("GH_TOKEN");
+    std::env::remove_var("BLYTE_CONFIG");
+    std::env::set_var("XDG_CONFIG_HOME", &empty_xdg);
+    std::env::set_var("PATH", joined_path);
+
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+    std::fs::write(work.join("blyte.toml"), "[surface]\ngh_user = \"dnf0\"\n").unwrap();
+    git(&work, &["add", "-f", "blyte.toml"]);
+    git(&work, &["commit", "--no-gpg-sign", "-m", "chore: gh_user"]);
+    let commit = git(&work, &["rev-parse", "HEAD"]);
+
+    let captured = bin_tmp.path().join("captured-token.txt");
+    let report = run_land_check(
+        &work,
+        &format!("printf '%s' \"$GH_TOKEN\" > '{}'", captured.display()),
+        401,
+        &commit,
+    )
+    .unwrap();
+    assert!(report.passed, "expected land_check pass, got: {report:?}");
+    assert_eq!(std::fs::read_to_string(&captured).unwrap(), token);
+
+    let fail_report =
+        run_land_check(&work, "echo \"err=$GH_TOKEN\"; exit 1", 402, &commit).unwrap();
+    assert!(!fail_report.passed);
+    assert!(
+        !fail_report.output_tail.contains(token),
+        "land_check output_tail leaked GH_TOKEN: {}",
+        fail_report.output_tail
+    );
+    assert!(
+        fail_report.output_tail.contains("[redacted GH_TOKEN]"),
+        "expected redacted marker in land_check output_tail: {}",
+        fail_report.output_tail
+    );
+}
