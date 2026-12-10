@@ -29665,7 +29665,7 @@ const toggleBtn = {
   getAttribute(k) { return attrs.get(k) || null; },
   setAttribute(k, v) { attrs.set(k, String(v)); },
 };
-const handled1 = handleThreadCodeBlockClick({
+const handled1 = handleShellCardClick({
   target: { closest(sel) { return sel === "[data-toggle-approval-cmd]" ? toggleBtn : null; } },
 });
 assert.strictEqual(handled1, true);
@@ -29673,7 +29673,7 @@ assert.strictEqual(cmdEl.classList.contains("is-expanded"), true);
 assert.strictEqual(toggleBtn.textContent, "Collapse");
 assert.strictEqual(attrs.get("aria-expanded"), "true");
 
-const handled2 = handleThreadCodeBlockClick({
+const handled2 = handleShellCardClick({
   target: { closest(sel) { return sel === "[data-toggle-approval-cmd]" ? toggleBtn : null; } },
 });
 assert.strictEqual(handled2, true);
