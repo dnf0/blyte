@@ -11683,3 +11683,669 @@ fn api_session_summary_get_and_refresh_auth_persistence_and_busy_conflict() {
         })
     );
 }
+
+#[test]
+fn api_git_changes_reports_staged_unstaged_untracked_and_additions_booleans() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("changes-booleans-repo");
+    init_repo_with_commit(&repo);
+    write_file(&repo.join("both.txt"), "line1\nline2\n");
+    write_file(&repo.join("unstaged_only.txt"), "alpha\n");
+    assert!(Command::new("git")
+        .args(["add", "both.txt", "unstaged_only.txt"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["commit", "-q", "-m", "seed"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+
+    write_file(&repo.join("both.txt"), "line1\nline2\nstaged-line\n");
+    assert!(Command::new("git")
+        .args(["add", "both.txt"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    write_file(
+        &repo.join("both.txt"),
+        "line1\nline2\nstaged-line\nunstaged-line\n",
+    );
+
+    write_file(&repo.join("staged_only.txt"), "new1\nnew2\n");
+    assert!(Command::new("git")
+        .args(["add", "staged_only.txt"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+
+    write_file(&repo.join("unstaged_only.txt"), "alpha\nbeta\n");
+    write_file(&repo.join("brand_new.txt"), "u1\nu2\nu3\n");
+
+    let (surface, _) = make_surface(repo, Vec::new());
+    let resp = route(
+        &surface,
+        &get(&surface, "/api/git/changes", vec![]),
+        1_700_008_000,
+    );
+    assert_eq!(resp.status, 200);
+    let val = parse_json(&resp);
+    let files = val["files"].as_array().unwrap();
+    let by_path = |p: &str| {
+        files
+            .iter()
+            .find(|f| f["path"].as_str() == Some(p))
+            .unwrap_or_else(|| panic!("missing {p} in {files:?}"))
+    };
+
+    let both = by_path("both.txt");
+    assert_eq!(both["staged"], true);
+    assert_eq!(both["unstaged"], true);
+    assert_eq!(both["untracked"], false);
+    assert_eq!(both["insertions"], 2);
+    assert_eq!(both["additions"], 2);
+    assert_eq!(both["deletions"], 0);
+
+    let staged_only = by_path("staged_only.txt");
+    assert_eq!(staged_only["staged"], true);
+    assert_eq!(staged_only["unstaged"], false);
+    assert_eq!(staged_only["untracked"], false);
+    assert_eq!(staged_only["insertions"], 2);
+    assert_eq!(staged_only["additions"], 2);
+
+    let unstaged_only = by_path("unstaged_only.txt");
+    assert_eq!(unstaged_only["staged"], false);
+    assert_eq!(unstaged_only["unstaged"], true);
+    assert_eq!(unstaged_only["untracked"], false);
+    assert_eq!(unstaged_only["insertions"], 1);
+    assert_eq!(unstaged_only["additions"], 1);
+
+    let untracked = by_path("brand_new.txt");
+    assert_eq!(untracked["status"], "?");
+    assert_eq!(untracked["staged"], false);
+    assert_eq!(untracked["unstaged"], false);
+    assert_eq!(untracked["untracked"], true);
+    assert_eq!(untracked["insertions"], 3);
+    assert_eq!(untracked["additions"], 3);
+    assert_eq!(untracked["deletions"], 0);
+}
+
+#[test]
+fn api_git_write_endpoints_auth_method_validation_and_non_git_rejection() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("git-actions-auth-repo");
+    init_repo_with_commit(&repo);
+    let (surface, _) = make_surface(repo, Vec::new());
+    let wrong = flip_last_hex_char(&surface.token);
+    let t = 1_700_008_100u64;
+
+    for (endpoint, body) in [
+        ("/api/git/stage", serde_json::json!({ "path": "README.md" })),
+        (
+            "/api/git/unstage",
+            serde_json::json!({ "path": "README.md" }),
+        ),
+        (
+            "/api/git/discard",
+            serde_json::json!({ "path": "README.md" }),
+        ),
+        (
+            "/api/git/commit",
+            serde_json::json!({ "message": "feat: test" }),
+        ),
+    ] {
+        let missing = route(&surface, &post_json_headers(endpoint, &body, vec![]), t);
+        assert_eq!(missing.status, 403, "missing token on {endpoint}");
+        assert!(parse_json(&missing)["error"].is_string());
+
+        let bad_tok = route(
+            &surface,
+            &post_json_headers(endpoint, &body, vec![(TOKEN_HEADER, wrong.as_str())]),
+            t,
+        );
+        assert_eq!(bad_tok.status, 403, "wrong token on {endpoint}");
+        assert!(parse_json(&bad_tok)["error"].is_string());
+
+        let get_resp = route(&surface, &get(&surface, endpoint, vec![]), t);
+        assert_eq!(get_resp.status, 405, "GET must be 405 on {endpoint}");
+    }
+
+    for endpoint in ["/api/git/stage", "/api/git/unstage", "/api/git/discard"] {
+        for bad_path in [
+            "",
+            "/etc/passwd",
+            "\\windows\\system32",
+            "../outside.txt",
+            "sub/../../outside.txt",
+            "bad\0name.txt",
+            ".git",
+            ".git/config",
+            "./.git/HEAD",
+            "sub/.git/config",
+            ".wt",
+            ".wt/run.log",
+            "./.wt/run.log",
+            ".",
+            "./",
+        ] {
+            let resp = route(
+                &surface,
+                &post_json(&surface, endpoint, &serde_json::json!({ "path": bad_path })),
+                t,
+            );
+            assert_eq!(
+                resp.status, 400,
+                "expected 400 for {bad_path:?} on {endpoint}, got {}",
+                resp.status
+            );
+            assert!(parse_json(&resp)["error"].is_string());
+        }
+    }
+
+    for bad_diff_path in [".git", ".git/config", ".wt", ".wt/internal.log", "."] {
+        let resp = route(
+            &surface,
+            &get(&surface, "/api/git/diff", vec![("path", bad_diff_path)]),
+            t,
+        );
+        assert_eq!(
+            resp.status, 400,
+            "expected 400 for {bad_diff_path:?} on /api/git/diff"
+        );
+    }
+
+    for endpoint in ["/api/git/stage", "/api/git/unstage"] {
+        for bad_body in [
+            serde_json::json!({}),
+            serde_json::json!({ "all": false }),
+            serde_json::json!({ "all": true, "path": "README.md" }),
+            serde_json::json!({ "all": "yes" }),
+            serde_json::json!({ "path": 42 }),
+        ] {
+            let resp = route(&surface, &post_json(&surface, endpoint, &bad_body), t);
+            assert_eq!(
+                resp.status, 400,
+                "expected 400 for {bad_body} on {endpoint}"
+            );
+        }
+    }
+
+    let bulk_discard = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/git/discard",
+            &serde_json::json!({ "all": true }),
+        ),
+        t,
+    );
+    assert_eq!(bulk_discard.status, 400);
+    assert!(parse_json(&bulk_discard)["error"].is_string());
+
+    let plain_dir = d.path().join("plain-non-git-dir");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    write_file(&plain_dir.join("note.txt"), "hello\n");
+    let (plain_surface, _) = make_surface(plain_dir, Vec::new());
+
+    for (endpoint, body) in [
+        ("/api/git/stage", serde_json::json!({ "path": "note.txt" })),
+        ("/api/git/stage", serde_json::json!({ "all": true })),
+        (
+            "/api/git/unstage",
+            serde_json::json!({ "path": "note.txt" }),
+        ),
+        ("/api/git/unstage", serde_json::json!({ "all": true })),
+        (
+            "/api/git/discard",
+            serde_json::json!({ "path": "note.txt" }),
+        ),
+        (
+            "/api/git/commit",
+            serde_json::json!({ "message": "feat: should fail" }),
+        ),
+    ] {
+        let resp = route(
+            &plain_surface,
+            &post_json(&plain_surface, endpoint, &body),
+            t,
+        );
+        assert_eq!(
+            resp.status, 400,
+            "non-git folder must return 400 for {endpoint} with {body}"
+        );
+        assert!(parse_json(&resp)["error"].is_string());
+    }
+}
+
+#[test]
+fn api_git_stage_and_unstage_single_all_wt_exclusion_and_unborn_head() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("stage-unstage-repo");
+    init_repo_with_commit(&repo);
+    write_file(&repo.join("README.md"), "hello\nmodified\n");
+    write_file(&repo.join("extra.txt"), "extra content\n");
+    write_file(&repo.join(".wt/run.log"), "internal worktree data\n");
+
+    let (surface, _) = make_surface(repo.clone(), Vec::new());
+    let t = 1_700_008_200u64;
+
+    let stage_one = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/git/stage",
+            &serde_json::json!({ "path": "README.md" }),
+        ),
+        t,
+    );
+    assert_eq!(stage_one.status, 200);
+    let stage_one_val = parse_json(&stage_one);
+    assert_eq!(stage_one_val["ok"], true);
+    assert_eq!(stage_one_val["is_git"], true);
+    let stage_one_files = stage_one_val["files"].as_array().unwrap();
+    let readme = stage_one_files
+        .iter()
+        .find(|f| f["path"] == "README.md")
+        .unwrap();
+    assert_eq!(readme["staged"], true);
+    assert_eq!(readme["unstaged"], false);
+    assert_eq!(readme["untracked"], false);
+    let extra = stage_one_files
+        .iter()
+        .find(|f| f["path"] == "extra.txt")
+        .unwrap();
+    assert_eq!(extra["staged"], false);
+    assert_eq!(extra["untracked"], true);
+
+    let unstage_one = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/git/unstage",
+            &serde_json::json!({ "path": "README.md" }),
+        ),
+        t,
+    );
+    assert_eq!(unstage_one.status, 200);
+    assert_eq!(parse_json(&unstage_one), serde_json::json!({ "ok": true }));
+
+    let after_unstage_one = parse_json(&route(
+        &surface,
+        &get(&surface, "/api/git/changes", vec![]),
+        t,
+    ));
+    let readme_after = after_unstage_one["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "README.md")
+        .unwrap();
+    assert_eq!(readme_after["staged"], false);
+    assert_eq!(readme_after["unstaged"], true);
+
+    let stage_all = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/git/stage",
+            &serde_json::json!({ "all": true }),
+        ),
+        t,
+    );
+    assert_eq!(stage_all.status, 200);
+    let stage_all_val = parse_json(&stage_all);
+    assert_eq!(stage_all_val["ok"], true);
+    let staged_names = String::from_utf8(
+        Command::new("git")
+            .args(["diff", "--cached", "--name-only"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let staged_set: BTreeSet<&str> = staged_names.lines().collect();
+    assert!(staged_set.contains("README.md"), "staged={staged_set:?}");
+    assert!(staged_set.contains("extra.txt"), "staged={staged_set:?}");
+    assert!(
+        !staged_set.iter().any(|p| p.starts_with(".wt")),
+        "stage all must never stage .wt/: {staged_set:?}"
+    );
+    assert!(repo.join(".wt/run.log").exists());
+
+    let unstage_all = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/git/unstage",
+            &serde_json::json!({ "all": true }),
+        ),
+        t,
+    );
+    assert_eq!(unstage_all.status, 200);
+    assert_eq!(parse_json(&unstage_all), serde_json::json!({ "ok": true }));
+    let staged_after_all = String::from_utf8(
+        Command::new("git")
+            .args(["diff", "--cached", "--name-only"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(
+        staged_after_all.trim().is_empty(),
+        "expected nothing staged after unstage all, got: {staged_after_all:?}"
+    );
+
+    let unborn = d.path().join("unborn-stage-unstage-repo");
+    init_git_repo(&unborn);
+    write_file(&unborn.join("a.txt"), "aaa\n");
+    write_file(&unborn.join("b.txt"), "bbb\n");
+    write_file(&unborn.join(".wt/ignore.txt"), "wt\n");
+    let (unborn_surface, _) = make_surface(unborn.clone(), Vec::new());
+
+    let unborn_stage_all = route(
+        &unborn_surface,
+        &post_json(
+            &unborn_surface,
+            "/api/git/stage",
+            &serde_json::json!({ "all": true }),
+        ),
+        t,
+    );
+    assert_eq!(unborn_stage_all.status, 200);
+    let unborn_unstage_a = route(
+        &unborn_surface,
+        &post_json(
+            &unborn_surface,
+            "/api/git/unstage",
+            &serde_json::json!({ "path": "a.txt" }),
+        ),
+        t,
+    );
+    assert_eq!(unborn_unstage_a.status, 200);
+    assert_eq!(
+        parse_json(&unborn_unstage_a),
+        serde_json::json!({ "ok": true })
+    );
+    assert!(unborn.join("a.txt").exists());
+    let unborn_staged = String::from_utf8(
+        Command::new("git")
+            .args(["diff", "--cached", "--name-only"])
+            .current_dir(&unborn)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(unborn_staged.trim(), "b.txt");
+
+    let unborn_unstage_all = route(
+        &unborn_surface,
+        &post_json(
+            &unborn_surface,
+            "/api/git/unstage",
+            &serde_json::json!({ "all": true }),
+        ),
+        t,
+    );
+    assert_eq!(unborn_unstage_all.status, 200);
+    let unborn_staged_after = String::from_utf8(
+        Command::new("git")
+            .args(["diff", "--cached", "--name-only"])
+            .current_dir(&unborn)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(unborn_staged_after.trim().is_empty());
+    assert!(unborn.join("b.txt").exists());
+}
+
+#[test]
+fn api_git_discard_tracked_untracked_dir_and_symlink_escape() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("discard-repo");
+    init_repo_with_commit(&repo);
+    write_file(&repo.join("README.md"), "hello\nmodified content\n");
+    write_file(&repo.join("notes/temp.txt"), "discard me\n");
+    write_file(&repo.join("scratch/nested.txt"), "nested\n");
+
+    let (surface, _) = make_surface(repo.clone(), Vec::new());
+    let t = 1_700_008_300u64;
+
+    let discard_tracked = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/git/discard",
+            &serde_json::json!({ "path": "README.md" }),
+        ),
+        t,
+    );
+    assert_eq!(discard_tracked.status, 200);
+    assert_eq!(
+        parse_json(&discard_tracked),
+        serde_json::json!({ "ok": true })
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("README.md")).unwrap(),
+        "hello\n"
+    );
+
+    let discard_untracked = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/git/discard",
+            &serde_json::json!({ "path": "notes/temp.txt" }),
+        ),
+        t,
+    );
+    assert_eq!(discard_untracked.status, 200);
+    assert_eq!(
+        parse_json(&discard_untracked),
+        serde_json::json!({ "ok": true })
+    );
+    assert!(!repo.join("notes/temp.txt").exists());
+
+    let discard_dir = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/git/discard",
+            &serde_json::json!({ "path": "scratch" }),
+        ),
+        t,
+    );
+    assert_eq!(discard_dir.status, 200);
+    assert!(!repo.join("scratch").exists());
+
+    #[cfg(unix)]
+    {
+        let outside_file = d.path().join("outside-keep.txt");
+        write_file(&outside_file, "do not delete\n");
+        std::os::unix::fs::symlink(&outside_file, repo.join("escape_link.txt")).unwrap();
+        let escape_file_resp = route(
+            &surface,
+            &post_json(
+                &surface,
+                "/api/git/discard",
+                &serde_json::json!({ "path": "escape_link.txt" }),
+            ),
+            t,
+        );
+        assert_eq!(escape_file_resp.status, 400);
+        assert!(outside_file.exists());
+        assert!(std::fs::symlink_metadata(repo.join("escape_link.txt")).is_ok());
+
+        let outside_dir = d.path().join("outside-dir");
+        write_file(&outside_dir.join("victim.txt"), "protected\n");
+        std::os::unix::fs::symlink(&outside_dir, repo.join("escape_dir")).unwrap();
+        let escape_parent_resp = route(
+            &surface,
+            &post_json(
+                &surface,
+                "/api/git/discard",
+                &serde_json::json!({ "path": "escape_dir/victim.txt" }),
+            ),
+            t,
+        );
+        assert_eq!(escape_parent_resp.status, 400);
+        assert!(outside_dir.join("victim.txt").exists());
+    }
+}
+
+#[test]
+fn api_git_commit_validation_nothing_staged_success_and_secret_redaction() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("commit-repo");
+    init_repo_with_commit(&repo);
+    write_file(&repo.join("README.md"), "hello\nupdated\n");
+
+    let (surface, _) = make_surface(repo.clone(), Vec::new());
+    let t = 1_700_008_400u64;
+
+    for bad_body in [
+        serde_json::json!({}),
+        serde_json::json!({ "message": "" }),
+        serde_json::json!({ "message": "   \n\t  " }),
+        serde_json::json!({ "message": 123 }),
+        serde_json::json!({ "message": "bad\0msg" }),
+    ] {
+        let resp = route(
+            &surface,
+            &post_json(&surface, "/api/git/commit", &bad_body),
+            t,
+        );
+        assert_eq!(resp.status, 400, "expected 400 for {bad_body}");
+        assert!(parse_json(&resp)["error"].is_string());
+    }
+
+    let nothing_staged = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/git/commit",
+            &serde_json::json!({ "message": "feat: nothing staged yet" }),
+        ),
+        t,
+    );
+    assert_eq!(nothing_staged.status, 409);
+    assert_eq!(
+        parse_json(&nothing_staged)["error"],
+        "nothing staged to commit"
+    );
+
+    let stage_resp = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/git/stage",
+            &serde_json::json!({ "path": "README.md" }),
+        ),
+        t,
+    );
+    assert_eq!(stage_resp.status, 200);
+
+    let commit_resp = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/git/commit",
+            &serde_json::json!({ "message": "feat(surface): update readme\n\nDetailed body." }),
+        ),
+        t,
+    );
+    assert_eq!(
+        commit_resp.status,
+        200,
+        "body={}",
+        String::from_utf8_lossy(&commit_resp.body)
+    );
+    let commit_val = parse_json(&commit_resp);
+    assert_eq!(commit_val["ok"], true);
+    assert_eq!(commit_val["subject"], "feat(surface): update readme");
+    let expected_sha = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "--short", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    assert_eq!(commit_val["sha"], expected_sha);
+
+    let changes_after = parse_json(&route(
+        &surface,
+        &get(&surface, "/api/git/changes", vec![]),
+        t,
+    ));
+    assert_eq!(changes_after["files"], serde_json::json!([]));
+
+    #[cfg(unix)]
+    {
+        let env_secret = "commit-hook-secret-value-9876543210";
+        let gh_secret = format!("{}_{}", "ghp", "abcdef1234567890abcdef1234567890abcd");
+        write_file(&repo.join(".env"), &format!("HOOK_SECRET={env_secret}\n"));
+        let hook_path = repo.join(".git/hooks/pre-commit");
+        write_file(
+            &hook_path,
+            &format!(
+                "#!/bin/sh\necho \"hook failed token={gh_secret} env={env_secret} surface={}\" >&2\nexit 1\n",
+                surface.token
+            ),
+        );
+        std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        write_file(&repo.join("README.md"), "hello\nupdated\nthird line\n");
+        let restage = route(
+            &surface,
+            &post_json(
+                &surface,
+                "/api/git/stage",
+                &serde_json::json!({ "path": "README.md" }),
+            ),
+            t,
+        );
+        assert_eq!(restage.status, 200);
+
+        let hook_fail = route(
+            &surface,
+            &post_json(
+                &surface,
+                "/api/git/commit",
+                &serde_json::json!({ "message": "feat: trigger pre-commit hook" }),
+            ),
+            t,
+        );
+        assert_eq!(hook_fail.status, 500);
+        let err = parse_json(&hook_fail)["error"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("hook failed"), "expected hook stderr: {err}");
+        assert!(
+            !err.contains(env_secret),
+            ".env secret leaked in commit stderr: {err}"
+        );
+        assert!(
+            !err.contains(&gh_secret),
+            "GitHub token leaked in commit stderr: {err}"
+        );
+        assert!(
+            !err.contains(&surface.token),
+            "surface token leaked in commit stderr: {err}"
+        );
+    }
+}

@@ -637,6 +637,15 @@ impl Surface {
         }
     }
 
+    fn invalidate_git_caches(&self) {
+        if let Ok(mut guard) = self.open_codes.git_status_cache.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.open_codes.files_cache.lock() {
+            *guard = None;
+        }
+    }
+
     pub fn join_combine_triggers(&self) -> Result<(), String> {
         self.open_codes.join_combine_triggers()
     }
@@ -2122,15 +2131,27 @@ struct GitChangeEntry {
     path: String,
     status: &'static str,
     staged: bool,
+    unstaged: bool,
+    untracked: bool,
     insertions: u64,
+    additions: u64,
     deletions: u64,
 }
 
-fn classify_porcelain_status(x: char, y: char) -> (&'static str, bool) {
+#[derive(Serialize)]
+struct GitChangesPayload {
+    is_git: bool,
+    branch: Option<String>,
+    files: Vec<GitChangeEntry>,
+    truncated: bool,
+}
+
+fn classify_porcelain_status(x: char, y: char) -> (&'static str, bool, bool, bool) {
     if x == '?' && y == '?' {
-        return ("?", false);
+        return ("?", false, false, true);
     }
     let staged = x != ' ' && x != '?' && x != '!';
+    let unstaged = y != ' ' && y != '?' && y != '!';
     let status = if y == 'D' || (x == 'D' && y == ' ') {
         "D"
     } else if x == 'R' || y == 'R' {
@@ -2140,7 +2161,7 @@ fn classify_porcelain_status(x: char, y: char) -> (&'static str, bool) {
     } else {
         "M"
     };
-    (status, staged)
+    (status, staged, unstaged, false)
 }
 
 fn parse_git_numstat_z(stdout: &[u8]) -> Result<HashMap<String, (u64, u64)>, String> {
@@ -2317,23 +2338,35 @@ fn count_untracked_file_lines(root: &Path, rel_path: &str) -> u64 {
     text.lines().count() as u64
 }
 
-fn handle_git_changes(surface: &Surface) -> Response {
-    let is_repo = match surface.is_repository_cached() {
-        Ok(v) => v,
-        Err(e) => return json_error(500, e),
+fn format_redacted_git_error(
+    surface: &Surface,
+    action: &str,
+    out: &std::process::Output,
+) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let detail = if !stderr.is_empty() { stderr } else { stdout };
+    let raw = if detail.is_empty() {
+        format!("{action} failed with status {}", out.status)
+    } else {
+        format!("{action} failed: {detail}")
     };
+    redact_surface_text(surface, &raw)
+}
+
+fn collect_git_changes(surface: &Surface) -> Result<GitChangesPayload, Response> {
+    let is_repo = surface
+        .is_repository_cached()
+        .map_err(|e| json_error(500, e))?;
     if !is_repo {
-        return Response::json(
-            200,
-            &serde_json::json!({
-                "is_git": false,
-                "branch": serde_json::Value::Null,
-                "files": [],
-                "truncated": false,
-            }),
-        );
+        return Ok(GitChangesPayload {
+            is_git: false,
+            branch: None,
+            files: Vec::new(),
+            truncated: false,
+        });
     }
-    let out = match Command::new("git")
+    let out = Command::new("git")
         .args([
             "-c",
             "core.quotePath=false",
@@ -2345,33 +2378,23 @@ fn handle_git_changes(surface: &Surface) -> Response {
         .env("LC_ALL", "C")
         .current_dir(&surface.root)
         .output()
-    {
-        Ok(out) => out,
-        Err(e) => {
-            return json_error(
+        .map_err(|e| {
+            json_error(
                 500,
                 format!(
                     "failed to run git status in {}: {e}",
                     surface.root.display()
                 ),
-            );
-        }
-    };
-    if !out.status.success() {
-        let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let msg = if detail.is_empty() {
-            format!(
-                "git status failed in {} with status {}",
-                surface.root.display(),
-                out.status
             )
-        } else {
-            format!("git status failed in {}: {detail}", surface.root.display())
-        };
-        return json_error(500, msg);
+        })?;
+    if !out.status.success() {
+        return Err(json_error(
+            500,
+            format_redacted_git_error(surface, "git status", &out),
+        ));
     }
 
-    let mut raw_entries: Vec<(String, &'static str, bool)> = Vec::new();
+    let mut raw_entries: Vec<(String, &'static str, bool, bool, bool)> = Vec::new();
     let mut truncated = false;
     let mut parts = out.stdout.split(|&b| b == 0);
     while let Some(raw) = parts.next() {
@@ -2398,23 +2421,22 @@ fn handle_git_changes(surface: &Surface) -> Response {
             truncated = true;
             break;
         }
-        let (status, staged) = classify_porcelain_status(x, y);
-        raw_entries.push((path, status, staged));
+        let (status, staged, unstaged, untracked) = classify_porcelain_status(x, y);
+        raw_entries.push((path, status, staged, unstaged, untracked));
     }
 
-    let has_tracked = raw_entries.iter().any(|(_, status, _)| *status != "?");
+    let has_tracked = raw_entries
+        .iter()
+        .any(|(_, status, _, _, _)| *status != "?");
     let numstat = if has_tracked {
-        match git_numstat_map(&surface.root) {
-            Ok(map) => map,
-            Err(e) => return json_error(500, e),
-        }
+        git_numstat_map(&surface.root).map_err(|e| json_error(500, e))?
     } else {
         HashMap::new()
     };
 
     let files: Vec<GitChangeEntry> = raw_entries
         .into_iter()
-        .map(|(path, status, staged)| {
+        .map(|(path, status, staged, unstaged, untracked)| {
             let (insertions, deletions) = if status == "?" {
                 (count_untracked_file_lines(&surface.root, &path), 0)
             } else {
@@ -2424,44 +2446,74 @@ fn handle_git_changes(surface: &Surface) -> Response {
                 path,
                 status,
                 staged,
+                unstaged,
+                untracked,
                 insertions,
+                additions: insertions,
                 deletions,
             }
         })
         .collect();
 
     let branch = probe_git_branch(&surface.root);
-    Response::json(
-        200,
-        &serde_json::json!({
-            "is_git": true,
-            "branch": branch,
-            "files": files,
-            "truncated": truncated,
-        }),
-    )
+    Ok(GitChangesPayload {
+        is_git: true,
+        branch,
+        files,
+        truncated,
+    })
 }
 
-fn validate_git_diff_path(raw: Option<&str>) -> Result<&str, Response> {
-    let Some(path) = raw else {
-        return Err(json_error(400, "missing required query parameter: path"));
-    };
+fn handle_git_changes(surface: &Surface) -> Response {
+    match collect_git_changes(surface) {
+        Ok(payload) => Response::json(
+            200,
+            &serde_json::json!({
+                "is_git": payload.is_git,
+                "branch": payload.branch,
+                "files": payload.files,
+                "truncated": payload.truncated,
+            }),
+        ),
+        Err(resp) => resp,
+    }
+}
+
+fn validate_git_rel_path<'a>(path: &'a str, label: &str) -> Result<&'a str, Response> {
     if path.is_empty() {
-        return Err(json_error(400, "query parameter path must not be empty"));
+        return Err(json_error(400, format!("{label} must not be empty")));
     }
     if path.contains('\0') {
         return Err(json_error(
             400,
-            "query parameter path must not contain NUL bytes",
+            format!("{label} must not contain NUL bytes"),
         ));
     }
     if path.starts_with('/') || path.starts_with('\\') {
-        return Err(json_error(400, "query parameter path must be relative"));
+        return Err(json_error(400, format!("{label} must be relative")));
     }
     if path.split(['/', '\\']).any(|seg| seg == "..") {
         return Err(json_error(
             400,
-            "query parameter path must not contain '..' components",
+            format!("{label} must not contain '..' components"),
+        ));
+    }
+    if path
+        .split(['/', '\\'])
+        .any(|seg| seg == ".git" || seg == ".wt")
+    {
+        return Err(json_error(
+            400,
+            format!("{label} must not target .git or .wt"),
+        ));
+    }
+    if path
+        .split(['/', '\\'])
+        .all(|seg| seg.is_empty() || seg == ".")
+    {
+        return Err(json_error(
+            400,
+            format!("{label} must refer to a file inside the repository"),
         ));
     }
     let parsed = Path::new(path);
@@ -2477,10 +2529,433 @@ fn validate_git_diff_path(raw: Option<&str>) -> Result<&str, Response> {
     {
         return Err(json_error(
             400,
-            "query parameter path must be a safe relative path",
+            format!("{label} must be a safe relative path"),
         ));
     }
     Ok(path)
+}
+
+fn validate_git_diff_path(raw: Option<&str>) -> Result<&str, Response> {
+    let Some(path) = raw else {
+        return Err(json_error(400, "missing required query parameter: path"));
+    };
+    validate_git_rel_path(path, "query parameter path")
+}
+
+fn ensure_git_repository(surface: &Surface) -> Result<(), Response> {
+    let is_repo = surface
+        .is_repository_cached()
+        .map_err(|e| json_error(500, e))?;
+    if !is_repo {
+        return Err(json_error(400, "workspace is not a git repository"));
+    }
+    Ok(())
+}
+
+enum GitPathOrAll {
+    Path(String),
+    All,
+}
+
+fn parse_git_path_or_all(body: &[u8]) -> Result<GitPathOrAll, Response> {
+    let obj = parse_json_object(body)?;
+    let all = match obj.get("all") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(v)) => *v,
+        Some(_) => return Err(json_error(400, "field all must be a boolean")),
+    };
+    let path_opt = match obj.get("path") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.as_str()),
+        Some(_) => return Err(json_error(400, "field path must be a string")),
+    };
+    if all && path_opt.is_some() {
+        return Err(json_error(
+            400,
+            "specify either path or all: true, not both",
+        ));
+    }
+    if all {
+        return Ok(GitPathOrAll::All);
+    }
+    let Some(path) = path_opt else {
+        return Err(json_error(400, "specify either path or all: true"));
+    };
+    let valid = validate_git_rel_path(path, "field path")?;
+    Ok(GitPathOrAll::Path(valid.to_string()))
+}
+
+fn git_has_head(root: &Path) -> Result<bool, Response> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .env("LC_ALL", "C")
+        .current_dir(root)
+        .output()
+        .map_err(|e| json_error(500, format!("failed to run git rev-parse HEAD: {e}")))?;
+    Ok(out.status.success())
+}
+
+fn git_is_tracked_in_index(root: &Path, rel_path: &str) -> Result<bool, Response> {
+    let out = Command::new("git")
+        .args(["ls-files", "--error-unmatch", "--", rel_path])
+        .env("LC_ALL", "C")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .current_dir(root)
+        .output()
+        .map_err(|e| json_error(500, format!("failed to run git ls-files: {e}")))?;
+    Ok(out.status.success())
+}
+
+fn git_is_tracked_in_head(root: &Path, rel_path: &str) -> Result<bool, Response> {
+    let out = Command::new("git")
+        .args(["ls-tree", "--name-only", "HEAD", "--", rel_path])
+        .env("LC_ALL", "C")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .current_dir(root)
+        .output()
+        .map_err(|e| json_error(500, format!("failed to run git ls-tree: {e}")))?;
+    Ok(out.status.success() && !out.stdout.iter().all(|b| b.is_ascii_whitespace()))
+}
+
+fn path_has_forbidden_git_or_wt(rel: &Path) -> bool {
+    rel.components().any(|comp| match comp {
+        std::path::Component::Normal(part) => part == ".git" || part == ".wt",
+        _ => false,
+    })
+}
+
+fn remove_safe_untracked_path(root: &Path, rel_path: &str) -> Result<(), Response> {
+    let canon_root = std::fs::canonicalize(root)
+        .map_err(|e| json_error(500, format!("failed to canonicalize repository root: {e}")))?;
+    let candidate = root.join(rel_path);
+    let meta = match std::fs::symlink_metadata(&candidate) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(json_error(404, format!("path not found: {rel_path}")));
+        }
+        Err(err) => {
+            return Err(json_error(
+                500,
+                format!("failed to inspect {rel_path}: {err}"),
+            ));
+        }
+    };
+    let parent = candidate
+        .parent()
+        .ok_or_else(|| json_error(400, "path must have a parent inside repository root"))?;
+    let canon_parent = std::fs::canonicalize(parent)
+        .map_err(|_| json_error(400, "path parent does not resolve inside repository root"))?;
+    if !canon_parent.starts_with(&canon_root) {
+        return Err(json_error(400, "path resolves outside repository root"));
+    }
+    if let Ok(rel_parent) = canon_parent.strip_prefix(&canon_root) {
+        if path_has_forbidden_git_or_wt(rel_parent) {
+            return Err(json_error(400, "path must not target .git or .wt"));
+        }
+    }
+    if meta.file_type().is_symlink() {
+        match std::fs::canonicalize(&candidate) {
+            Ok(canon_target) => {
+                if !canon_target.starts_with(&canon_root) {
+                    return Err(json_error(400, "symlink resolves outside repository root"));
+                }
+            }
+            Err(_) => {
+                let target = std::fs::read_link(&candidate)
+                    .map_err(|_| json_error(400, "symlink resolves outside repository root"))?;
+                if target.is_absolute()
+                    || target
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(json_error(400, "symlink resolves outside repository root"));
+                }
+            }
+        }
+    } else {
+        let canon_candidate = std::fs::canonicalize(&candidate)
+            .map_err(|_| json_error(400, "path does not resolve inside repository root"))?;
+        if !canon_candidate.starts_with(&canon_root) || canon_candidate == canon_root {
+            return Err(json_error(400, "path resolves outside repository root"));
+        }
+        if let Ok(rel_canon) = canon_candidate.strip_prefix(&canon_root) {
+            if path_has_forbidden_git_or_wt(rel_canon) {
+                return Err(json_error(400, "path must not target .git or .wt"));
+            }
+        }
+    }
+    if meta.file_type().is_dir() {
+        std::fs::remove_dir_all(&candidate)
+            .map_err(|e| json_error(500, format!("failed to remove directory {rel_path}: {e}")))?;
+    } else {
+        std::fs::remove_file(&candidate)
+            .map_err(|e| json_error(500, format!("failed to remove file {rel_path}: {e}")))?;
+    }
+    Ok(())
+}
+
+fn probe_git_head_commit(root: &Path, fallback_message: &str) -> (String, String) {
+    let fallback_subject = fallback_message
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if let Ok(out) = Command::new("git")
+        .args(["log", "-1", "--format=%h%x00%s", "HEAD"])
+        .env("LC_ALL", "C")
+        .current_dir(root)
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let trimmed = text.trim_end_matches(['\r', '\n']);
+            if let Some((sha, subject)) = trimmed.split_once('\0') {
+                return (sha.trim().to_string(), subject.to_string());
+            }
+        }
+    }
+    (String::new(), fallback_subject)
+}
+
+fn handle_post_git_stage(surface: &Surface, req: &Request) -> Response {
+    let target = match parse_git_path_or_all(&req.body) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = ensure_git_repository(surface) {
+        return resp;
+    }
+    let out = match target {
+        GitPathOrAll::Path(rel_path) => Command::new("git")
+            .args(["add", "--", &rel_path])
+            .env("LC_ALL", "C")
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .current_dir(&surface.root)
+            .output(),
+        GitPathOrAll::All => Command::new("git")
+            .args(["add", "-A", "--", ".", ":!.wt"])
+            .env("LC_ALL", "C")
+            .current_dir(&surface.root)
+            .output(),
+    };
+    let out = match out {
+        Ok(out) => out,
+        Err(e) => return json_error(500, format!("failed to run git add: {e}")),
+    };
+    if !out.status.success() {
+        return json_error(500, format_redacted_git_error(surface, "git add", &out));
+    }
+    surface.invalidate_git_caches();
+    match collect_git_changes(surface) {
+        Ok(payload) => Response::json(
+            200,
+            &serde_json::json!({
+                "ok": true,
+                "is_git": payload.is_git,
+                "branch": payload.branch,
+                "files": payload.files,
+                "truncated": payload.truncated,
+            }),
+        ),
+        Err(resp) => resp,
+    }
+}
+
+fn handle_post_git_unstage(surface: &Surface, req: &Request) -> Response {
+    let target = match parse_git_path_or_all(&req.body) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = ensure_git_repository(surface) {
+        return resp;
+    }
+    let has_head = match git_has_head(&surface.root) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let (action, out) = match (has_head, target) {
+        (true, GitPathOrAll::Path(rel_path)) => (
+            "git reset HEAD",
+            Command::new("git")
+                .args(["reset", "HEAD", "--", &rel_path])
+                .env("LC_ALL", "C")
+                .env("GIT_LITERAL_PATHSPECS", "1")
+                .current_dir(&surface.root)
+                .output(),
+        ),
+        (true, GitPathOrAll::All) => (
+            "git reset HEAD",
+            Command::new("git")
+                .args(["reset", "HEAD"])
+                .env("LC_ALL", "C")
+                .current_dir(&surface.root)
+                .output(),
+        ),
+        (false, GitPathOrAll::Path(rel_path)) => (
+            "git rm --cached",
+            Command::new("git")
+                .args(["rm", "--cached", "--ignore-unmatch", "--", &rel_path])
+                .env("LC_ALL", "C")
+                .env("GIT_LITERAL_PATHSPECS", "1")
+                .current_dir(&surface.root)
+                .output(),
+        ),
+        (false, GitPathOrAll::All) => (
+            "git rm --cached",
+            Command::new("git")
+                .args(["rm", "--cached", "-r", "--ignore-unmatch", "--", "."])
+                .env("LC_ALL", "C")
+                .current_dir(&surface.root)
+                .output(),
+        ),
+    };
+    let out = match out {
+        Ok(out) => out,
+        Err(e) => return json_error(500, format!("failed to run {action}: {e}")),
+    };
+    if !out.status.success() {
+        return json_error(500, format_redacted_git_error(surface, action, &out));
+    }
+    surface.invalidate_git_caches();
+    Response::json(200, &serde_json::json!({ "ok": true }))
+}
+
+fn handle_post_git_discard(surface: &Surface, req: &Request) -> Response {
+    let obj = match parse_json_object(&req.body) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    if obj.contains_key("all") {
+        return json_error(400, "bulk discard is not allowed; specify a single path");
+    }
+    let raw_path = match obj.get("path") {
+        Some(serde_json::Value::String(s)) => s.as_str(),
+        Some(_) => return json_error(400, "field path must be a string"),
+        None => return json_error(400, "missing required field: path"),
+    };
+    let rel_path = match validate_git_rel_path(raw_path, "field path") {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = ensure_git_repository(surface) {
+        return resp;
+    }
+    let in_index = match git_is_tracked_in_index(&surface.root, rel_path) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if in_index {
+        let out = match Command::new("git")
+            .args(["checkout", "--", rel_path])
+            .env("LC_ALL", "C")
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .current_dir(&surface.root)
+            .output()
+        {
+            Ok(out) => out,
+            Err(e) => return json_error(500, format!("failed to run git checkout: {e}")),
+        };
+        if !out.status.success() {
+            return json_error(
+                500,
+                format_redacted_git_error(surface, "git checkout", &out),
+            );
+        }
+    } else {
+        let in_head = match git_is_tracked_in_head(&surface.root, rel_path) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        if in_head {
+            let out = match Command::new("git")
+                .args(["checkout", "HEAD", "--", rel_path])
+                .env("LC_ALL", "C")
+                .env("GIT_LITERAL_PATHSPECS", "1")
+                .current_dir(&surface.root)
+                .output()
+            {
+                Ok(out) => out,
+                Err(e) => return json_error(500, format!("failed to run git checkout HEAD: {e}")),
+            };
+            if !out.status.success() {
+                return json_error(
+                    500,
+                    format_redacted_git_error(surface, "git checkout HEAD", &out),
+                );
+            }
+        } else if let Err(resp) = remove_safe_untracked_path(&surface.root, rel_path) {
+            return resp;
+        }
+    }
+    surface.invalidate_git_caches();
+    Response::json(200, &serde_json::json!({ "ok": true }))
+}
+
+fn handle_post_git_commit(surface: &Surface, req: &Request) -> Response {
+    let obj = match parse_json_object(&req.body) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let raw_message = match obj.get("message") {
+        Some(serde_json::Value::String(s)) => s.as_str(),
+        Some(_) => return json_error(400, "field message must be a string"),
+        None => return json_error(400, "missing required field: message"),
+    };
+    if raw_message.contains('\0') {
+        return json_error(400, "field message must not contain NUL bytes");
+    }
+    let message = raw_message.trim();
+    if message.is_empty() {
+        return json_error(400, "field message must not be empty");
+    }
+    if let Err(resp) = ensure_git_repository(surface) {
+        return resp;
+    }
+    let diff_out = match Command::new("git")
+        .args(["diff", "--cached", "--quiet"])
+        .env("LC_ALL", "C")
+        .current_dir(&surface.root)
+        .output()
+    {
+        Ok(out) => out,
+        Err(e) => return json_error(500, format!("failed to run git diff --cached: {e}")),
+    };
+    match diff_out.status.code() {
+        Some(0) => return json_error(409, "nothing staged to commit"),
+        Some(1) => {}
+        _ => {
+            return json_error(
+                500,
+                format_redacted_git_error(surface, "git diff --cached", &diff_out),
+            );
+        }
+    }
+    let commit_out = match Command::new("git")
+        .args(["commit", "-m", message])
+        .env("LC_ALL", "C")
+        .current_dir(&surface.root)
+        .output()
+    {
+        Ok(out) => out,
+        Err(e) => return json_error(500, format!("failed to run git commit: {e}")),
+    };
+    if !commit_out.status.success() {
+        return json_error(
+            500,
+            format_redacted_git_error(surface, "git commit", &commit_out),
+        );
+    }
+    surface.invalidate_git_caches();
+    let (sha, subject) = probe_git_head_commit(&surface.root, message);
+    Response::json(
+        200,
+        &serde_json::json!({
+            "ok": true,
+            "sha": sha,
+            "subject": subject,
+        }),
+    )
 }
 
 fn is_untracked_git_path(root: &Path, rel_path: &str) -> bool {
@@ -6254,6 +6729,30 @@ fn route_inner(
     }
 
     match req.path.as_str() {
+        "/api/git/stage" => {
+            if req.method != "POST" {
+                return method_not_allowed(req);
+            }
+            handle_post_git_stage(surface, req)
+        }
+        "/api/git/unstage" => {
+            if req.method != "POST" {
+                return method_not_allowed(req);
+            }
+            handle_post_git_unstage(surface, req)
+        }
+        "/api/git/discard" => {
+            if req.method != "POST" {
+                return method_not_allowed(req);
+            }
+            handle_post_git_discard(surface, req)
+        }
+        "/api/git/commit" => {
+            if req.method != "POST" {
+                return method_not_allowed(req);
+            }
+            handle_post_git_commit(surface, req)
+        }
         "/api/health/provider/reauth" => {
             if req.method != "POST" {
                 return method_not_allowed(req);
