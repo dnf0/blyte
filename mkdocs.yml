@@ -50,6 +50,9 @@ theme:
 extra_css:
   - stylesheets/blyte.css
 
+extra_javascript:
+  - javascripts/surface-demo.js
+
 markdown_extensions:
   - admonition
   - attr_list
