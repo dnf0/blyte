@@ -1,3 +1,9 @@
+## v0.150.1 (2026-12-10)
+
+### Fix
+
+- **surface**: isolate composer drafts per surface across 0 ms in-place switches (#745)
+
 ## v0.150.0 (2026-12-10)
 
 ### Feat
