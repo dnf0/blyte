@@ -1,3 +1,9 @@
+## v0.152.0 (2026-12-10)
+
+### Feat
+
+- **surface**: make approval command scripts scrollable by default with Expand/Collapse toggle (#752)
+
 ## v0.151.1 (2026-12-10)
 
 ### Fix
