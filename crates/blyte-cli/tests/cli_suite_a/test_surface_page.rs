@@ -25434,7 +25434,7 @@ global.fetch = async (url, opts) => {
   assert.strictEqual(getEl("conversation-thread").innerHTML, "");
   assert.strictEqual(getEl("activity-list").innerHTML, "");
   assert.ok(
-    railEl.innerHTML.includes('is-active" role="listitem" aria-current="page" disabled data-surface-id="surf-b"'),
+    railEl.innerHTML.includes('<div class="workspace-rail-row is-active" role="listitem"><button type="button" class="workspace-rail-item is-active" aria-current="page" disabled data-surface-id="surf-b"'),
     "rail must mark surf-b active: " + railEl.innerHTML
   );
 
@@ -28016,6 +28016,308 @@ const assert = require("assert");
   };
   assert.strictEqual(costCmd.run(), true);
   assert.strictEqual(navigatedHref, "/usage");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn workspace_rail_close_button_requires_two_click_confirm_and_stops_surfaces() {
+    let html = load_surface_html();
+    for needle in [
+        ".workspace-rail-row {",
+        ".workspace-rail-row.is-active {",
+        ".workspace-rail-close {",
+        ".workspace-rail-close[data-stop-state=\"confirm\"]",
+        ".workspace-rail-close[data-stop-state=\"force\"]",
+    ] {
+        assert!(html.contains(needle), "surface CSS must contain {needle}");
+    }
+
+    let harness = r##"
+const assert = require("node:assert");
+
+function makeEl(id, tag) {
+  const attrs = new Map();
+  const classes = new Set();
+  const listeners = new Map();
+  const el = {
+    id: id || "",
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    innerHTML: "",
+    textContent: "",
+    hidden: false,
+    disabled: false,
+    value: "",
+    dataset: {},
+    style: {},
+    children: [],
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      toggle(c, f) {
+        const on = f === undefined ? !classes.has(c) : Boolean(f);
+        if (on) classes.add(c); else classes.delete(c);
+        return on;
+      },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute(k, v) {
+      attrs.set(k, String(v));
+      if (k === "data-stop-state") this.dataset.stopState = String(v);
+    },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    removeAttribute(k) { attrs.delete(k); },
+    addEventListener(t, fn) {
+      if (!listeners.has(t)) listeners.set(t, []);
+      listeners.get(t).push(fn);
+    },
+    dispatch(t, evt) {
+      for (const fn of listeners.get(t) || []) {
+        fn(evt || { target: el, preventDefault() {}, stopPropagation() {} });
+      }
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+  };
+  return el;
+}
+
+const els = Object.create(null);
+function getEl(id) {
+  if (!els[id]) els[id] = makeEl(id, "div");
+  return els[id];
+}
+
+const navHrefWrites = [];
+global.window = {
+  location: {
+    origin: "http://127.0.0.1:4100",
+    pathname: "/",
+    search: "",
+    hash: "",
+    get href() { return "http://127.0.0.1:4100/" + this.hash; },
+    set href(v) { navHrefWrites.push(String(v)); },
+  },
+  history: { replaceState() {} },
+  localStorage: { getItem() { return null; }, setItem() {} },
+  addEventListener() {},
+};
+global.localStorage = global.window.localStorage;
+
+global.document = {
+  title: "",
+  visibilityState: "visible",
+  getElementById(id) { return getEl(id); },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  createElement(tag) { return makeEl("", tag); },
+  addEventListener() {},
+};
+
+const fetchCalls = [];
+let busyOnce = true;
+let serverSurfaces = [
+  { id: "surf-active", name: "alpha-app", root: "/repo/alpha", branch: "main", state: "idle", doing: "idle", current: true, url: "http://127.0.0.1:4100/#token=a", error: null },
+  { id: "surf-other", name: "beta-web", root: "/repo/beta", branch: "main", state: "working", doing: "editing", current: false, url: "http://127.0.0.1:4101/#token=b", error: null },
+  { id: "surf-busy", name: "gamma-ops", root: "/repo/gamma", branch: "main", state: "working", doing: "busy", current: false, url: "http://127.0.0.1:4102/#token=g", error: null },
+];
+
+global.fetch = async (url, opts) => {
+  const body = opts && opts.body ? JSON.parse(opts.body) : null;
+  fetchCalls.push({ url: String(url), method: opts && opts.method ? opts.method : "GET", body });
+  if (url === "/api/surfaces/stop") {
+    if (body && body.id === "surf-busy" && !body.force && busyOnce) {
+      busyOnce = false;
+      return {
+        ok: false,
+        status: 409,
+        async text() { return JSON.stringify({ error: "surface has active work" }); },
+      };
+    }
+    serverSurfaces = serverSurfaces.filter(s => s.id !== (body && body.id));
+    return { ok: true, status: 200, async json() { return { stopped: true }; } };
+  }
+  if (url === "/api/stop") {
+    return { ok: true, status: 200, async json() { return { stopped: true }; } };
+  }
+  if (url === "/api/surfaces") {
+    return { ok: true, status: 200, async json() { return { surfaces: serverSurfaces, stopped: [], folders: [] }; } };
+  }
+  return { ok: true, status: 200, async json() { return {}; } };
+};
+
+function makeCloseBtn(id, name, isCurrent) {
+  const btn = makeEl("", "button");
+  btn.className = "workspace-rail-close";
+  btn.textContent = "\u00d7";
+  btn.dataset = {
+    railCloseSurfaceId: id,
+    railCloseSurfaceName: name,
+    railCloseCurrent: isCurrent ? "1" : "0",
+    stopState: "idle",
+  };
+  btn.setAttribute("data-rail-close-surface-id", id);
+  btn.setAttribute("data-rail-close-surface-name", name);
+  btn.setAttribute("data-rail-close-current", isCurrent ? "1" : "0");
+  btn.setAttribute("data-stop-state", "idle");
+  return btn;
+}
+
+(async () => {
+  surfaceToken = "tok-rail-close";
+  hostSurfaceId = "surf-active";
+  activeSurfaceId = "surf-active";
+  pollingStopped = false;
+  bindEvents();
+
+  cachedRunningSurfaces = serverSurfaces.slice();
+  state.surfacesList = serverSurfaces.slice();
+  workspaceRailOpen = true;
+  renderWorkspaceRail(state.surfacesList);
+
+  const railList = getEl("workspace-rail-list");
+  assert.strictEqual(
+    (railList.innerHTML.match(/class="workspace-rail-row/g) || []).length,
+    3,
+    "each running surface must be wrapped in .workspace-rail-row: " + railList.innerHTML
+  );
+  assert.strictEqual(
+    (railList.innerHTML.match(/class="workspace-rail-close"/g) || []).length,
+    3,
+    "each running surface row must render a .workspace-rail-close button"
+  );
+  assert.ok(
+    railList.innerHTML.includes('role="listitem"><button type="button" class="workspace-rail-item is-active"'),
+    "active row wrapper must carry role=listitem with sibling item button"
+  );
+  assert.ok(
+    railList.innerHTML.includes('</button><button type="button" class="workspace-rail-close" data-rail-close-surface-id="surf-active" data-rail-close-surface-name="alpha-app" data-rail-close-current="1" data-stop-state="idle" title="Close surface (chat history stays saved)" aria-label="Close alpha-app">\u00d7</button></div>'),
+    "close button must be sibling of item button with required attributes: " + railList.innerHTML
+  );
+  assert.ok(
+    railList.innerHTML.includes('data-rail-close-surface-id="surf-other" data-rail-close-surface-name="beta-web" data-rail-close-current="0" data-stop-state="idle" title="Close surface (chat history stays saved)" aria-label="Close beta-web">\u00d7</button>'),
+    "other surface close button must render with current=0 and idle state"
+  );
+
+  const otherCloseBtn = makeCloseBtn("surf-other", "beta-web", false);
+  let stoppedProp = false;
+  let preventedDef = false;
+  railList.dispatch("click", {
+    target: { closest(sel) { return sel === "[data-rail-close-surface-id]" ? otherCloseBtn : null; } },
+    stopPropagation() { stoppedProp = true; },
+    preventDefault() { preventedDef = true; },
+  });
+
+  assert.strictEqual(stoppedProp, true, "first click on close button must stop propagation");
+  assert.strictEqual(preventedDef, true, "first click on close button must prevent default");
+  assert.strictEqual(fetchCalls.length, 0, "first click must NOT call /api/surfaces/stop or /api/stop");
+  assert.strictEqual(navHrefWrites.length, 0, "first click must NOT navigate");
+  assert.strictEqual(otherCloseBtn.textContent, "Close?");
+  assert.strictEqual(otherCloseBtn.getAttribute("data-stop-state"), "confirm");
+  assert.strictEqual(surfaceStopStates.get("surf-other"), "confirm");
+  assert.ok(
+    railList.innerHTML.includes('data-rail-close-surface-id="surf-other" data-rail-close-surface-name="beta-web" data-rail-close-current="0" data-stop-state="confirm" title="Close surface (chat history stays saved)" aria-label="Close beta-web">Close?</button>'),
+    "rail markup must flip to Close? on first click: " + railList.innerHTML
+  );
+
+  railList.dispatch("click", {
+    target: { closest() { return null; } },
+  });
+  assert.strictEqual(surfaceStopStates.size, 0, "clicking elsewhere in rail must reset pending confirm state");
+  assert.ok(
+    railList.innerHTML.includes('data-rail-close-surface-id="surf-other" data-rail-close-surface-name="beta-web" data-rail-close-current="0" data-stop-state="idle"'),
+    "rail markup must reset back to idle × after clicking elsewhere"
+  );
+
+  const otherCloseBtn2 = makeCloseBtn("surf-other", "beta-web", false);
+  railList.dispatch("click", {
+    target: { closest(sel) { return sel === "[data-rail-close-surface-id]" ? otherCloseBtn2 : null; } },
+    stopPropagation() {},
+    preventDefault() {},
+  });
+  assert.strictEqual(surfaceStopStates.get("surf-other"), "confirm");
+
+  railList.dispatch("click", {
+    target: { closest(sel) { return sel === "[data-rail-close-surface-id]" ? otherCloseBtn2 : null; } },
+    stopPropagation() {},
+    preventDefault() {},
+  });
+  assert.strictEqual(otherCloseBtn2.disabled, true, "second click must disable button while closing");
+  assert.strictEqual(otherCloseBtn2.textContent, "Closing\u2026");
+
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  const stopOtherCall = fetchCalls.find(c => c.url === "/api/surfaces/stop" && c.body && c.body.id === "surf-other");
+  assert.ok(stopOtherCall, "second click on another surface must POST /api/surfaces/stop");
+  assert.strictEqual(stopOtherCall.body.force, false);
+  assert.ok(!railList.innerHTML.includes("surf-other"), "closed surface must be removed from rail");
+
+  const busyCloseBtn = makeCloseBtn("surf-busy", "gamma-ops", false);
+  railList.dispatch("click", {
+    target: { closest(sel) { return sel === "[data-rail-close-surface-id]" ? busyCloseBtn : null; } },
+    stopPropagation() {},
+    preventDefault() {},
+  });
+  railList.dispatch("click", {
+    target: { closest(sel) { return sel === "[data-rail-close-surface-id]" ? busyCloseBtn : null; } },
+    stopPropagation() {},
+    preventDefault() {},
+  });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  assert.strictEqual(surfaceStopStates.get("surf-busy"), "force", "409 must transition rail button to force state");
+  assert.strictEqual(busyCloseBtn.textContent, "Force close?");
+  assert.strictEqual(busyCloseBtn.disabled, false);
+  assert.ok(
+    railList.innerHTML.includes('data-rail-close-surface-id="surf-busy"') && railList.innerHTML.includes('data-stop-state="force"') && railList.innerHTML.includes(">Force close?</button>"),
+    "409 must render Force close? in rail: " + railList.innerHTML
+  );
+  assert.strictEqual(getEl("status-toast").textContent, "surface has active work");
+
+  railList.dispatch("click", {
+    target: { closest(sel) { return sel === "[data-rail-close-surface-id]" ? busyCloseBtn : null; } },
+    stopPropagation() {},
+    preventDefault() {},
+  });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  const forceStopCall = fetchCalls.find(c => c.url === "/api/surfaces/stop" && c.body && c.body.id === "surf-busy" && c.body.force === true);
+  assert.ok(forceStopCall, "clicking Force close? must POST /api/surfaces/stop with force: true");
+  assert.ok(!railList.innerHTML.includes("surf-busy"), "force-closed surface must be removed from rail");
+
+  const activeCloseBtn = makeCloseBtn("surf-active", "alpha-app", true);
+  railList.dispatch("click", {
+    target: { closest(sel) { return sel === "[data-rail-close-surface-id]" ? activeCloseBtn : null; } },
+    stopPropagation() {},
+    preventDefault() {},
+  });
+  assert.strictEqual(surfaceStopStates.get("surf-active"), "confirm");
+  assert.ok(!fetchCalls.some(c => c.url === "/api/stop"), "first click on active surface must NOT call /api/stop");
+
+  railList.dispatch("click", {
+    target: { closest(sel) { return sel === "[data-rail-close-surface-id]" ? activeCloseBtn : null; } },
+    stopPropagation() {},
+    preventDefault() {},
+  });
+  assert.strictEqual(activeCloseBtn.disabled, true);
+  assert.strictEqual(activeCloseBtn.textContent, "Closing\u2026");
+
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  const stopActiveCall = fetchCalls.find(c => c.url === "/api/stop");
+  assert.ok(stopActiveCall, "second click on active host surface must POST /api/stop");
+  assert.strictEqual(getEl("surface-stopped").hidden, false, "stopping last active surface must show stopped banner");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

@@ -271,6 +271,23 @@
       const railListEl = document.getElementById("workspace-rail-list");
       if (railListEl) {
         railListEl.addEventListener("click", (e) => {
+          const closeBtn = e.target && typeof e.target.closest === "function"
+            ? e.target.closest("[data-rail-close-surface-id]")
+            : null;
+          if (closeBtn) {
+            if (e && typeof e.stopPropagation === "function") {
+              e.stopPropagation();
+            }
+            if (e && typeof e.preventDefault === "function") {
+              e.preventDefault();
+            }
+            handleWorkspaceRailCloseClick(closeBtn);
+            return;
+          }
+          if (surfaceStopStates.size > 0) {
+            clearAllSurfaceStopStates();
+            renderWorkspaceRail();
+          }
           const item = e.target && typeof e.target.closest === "function"
             ? (e.target.closest("[data-rail-surface-url]") || e.target.closest("[data-rail-surface-id]"))
             : null;
@@ -285,6 +302,20 @@
               navigateToSurface(targetUrl, targetId || undefined);
             }
           }
+        });
+      }
+      if (typeof document.addEventListener === "function") {
+        document.addEventListener("click", (e) => {
+          if (surfaceSwitcherOpen || surfaceStopStates.size === 0) return;
+          const listEl = document.getElementById("workspace-rail-list");
+          if (listEl && e && e.target && typeof listEl.contains === "function" && listEl.contains(e.target)) {
+            return;
+          }
+          if (e && e.target && typeof e.target.closest === "function" && e.target.closest("[data-rail-close-surface-id]")) {
+            return;
+          }
+          clearAllSurfaceStopStates();
+          renderWorkspaceRail();
         });
       }
       const railParam = consumeHashParam("rail");
