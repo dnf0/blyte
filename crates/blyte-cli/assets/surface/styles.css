@@ -5256,12 +5256,129 @@
       overflow: hidden;
     }
 
+    .changes-commit-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .changes-commit-input {
+      flex: 1 1 auto;
+      min-width: 0;
+      padding: 5px 8px;
+      border-radius: 4px;
+      border: 1px solid var(--color-line-dark);
+      background: var(--color-card);
+      color: var(--color-strong);
+      font-size: 12px;
+      line-height: 1.3;
+    }
+
+    .changes-commit-input::placeholder {
+      color: var(--color-muted);
+    }
+
+    .changes-commit-input:disabled {
+      opacity: 0.6;
+    }
+
+    .changes-commit-btn {
+      flex-shrink: 0;
+      padding: 5px 10px;
+      font-size: 11.5px;
+      white-space: nowrap;
+    }
+
+    .changes-commit-notice {
+      padding: 5px 8px;
+      border-radius: 4px;
+      border: 1px solid var(--pass);
+      background: var(--pass-soft);
+      color: var(--color-strong);
+      font-family: var(--font-mono);
+      font-size: 11px;
+    }
+
+    .changes-action-error {
+      padding: 5px 8px;
+      border-radius: 4px;
+      border: 1px solid var(--fail);
+      background: var(--fail-soft);
+      color: var(--color-strong);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      word-break: break-word;
+    }
+
+    .changes-section {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .changes-section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 2px 2px 0;
+    }
+
+    .changes-section-title {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--color-muted);
+    }
+
+    .changes-section-count {
+      font-weight: 500;
+    }
+
+    .changes-section-action {
+      padding: 2px 7px;
+      border-radius: 4px;
+      border: 1px solid var(--color-line);
+      background: transparent;
+      color: var(--color-muted);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: color 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+    }
+
+    .changes-section-action:hover:not(:disabled) {
+      color: var(--color-strong);
+      border-color: var(--color-line-dark);
+      background: var(--color-surface-hover);
+    }
+
+    .changes-section-action:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+
+    .changes-file-header {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      min-width: 0;
+    }
+
+    .changes-file-header:hover {
+      background: var(--color-surface-hover);
+    }
+
     .changes-file-row {
       display: flex;
       align-items: center;
       gap: 7px;
-      width: 100%;
-      padding: 6px 9px;
+      flex: 1 1 auto;
+      padding: 6px 8px 6px 9px;
       border: 0;
       background: transparent;
       color: var(--color-text);
@@ -5270,8 +5387,57 @@
       min-width: 0;
     }
 
-    .changes-file-row:hover {
-      background: var(--color-surface-hover);
+    .changes-file-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding-right: 6px;
+      flex-shrink: 0;
+    }
+
+    .changes-action-btn {
+      padding: 2px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--color-line);
+      background: var(--color-page);
+      color: var(--color-muted);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 500;
+      line-height: 1.3;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: color 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+    }
+
+    .changes-action-btn:hover:not(:disabled) {
+      color: var(--color-strong);
+      border-color: var(--color-line-dark);
+    }
+
+    .changes-action-btn:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+
+    .changes-action-discard:hover:not(:disabled) {
+      color: var(--fail);
+      border-color: var(--fail);
+    }
+
+    .changes-action-discard.is-confirm,
+    .changes-action-discard[data-discard-state="confirm"] {
+      color: var(--color-strong);
+      background: var(--amber-soft);
+      border-color: var(--amber);
+      font-weight: 600;
+    }
+
+    .changes-action-discard.is-confirm:hover:not(:disabled),
+    .changes-action-discard[data-discard-state="confirm"]:hover:not(:disabled) {
+      background: var(--status-amber);
+      border-color: var(--status-amber);
+      color: #FFFFFF;
     }
 
     .changes-status {

@@ -212,6 +212,13 @@
     let gitChangesCount = null;
     const gitChangesExpandedPaths = new Set();
     const gitChangesDiffs = new Map();
+    let gitChangesDiscardConfirmPath = null;
+    let gitChangesMutationInFlight = false;
+    let gitChangesCommitInFlight = false;
+    let gitChangesCommitMessage = "";
+    let gitChangesActionError = "";
+    let gitChangesCommitNotice = "";
+    let gitChangesCommitNoticeTimer = null;
     function createInitialSurfaceSummaryState() {
       return {
         status: "idle",
@@ -845,6 +852,10 @@
       if (providerHealthCopyTimer !== null) {
         clearTimeout(providerHealthCopyTimer);
         providerHealthCopyTimer = null;
+      }
+      if (gitChangesCommitNoticeTimer !== null) {
+        clearTimeout(gitChangesCommitNoticeTimer);
+        gitChangesCommitNoticeTimer = null;
       }
       stopRunLogPolling();
       runLogRequestSeq += 1;
@@ -3015,6 +3026,16 @@
         gitChangesCount = null;
         gitChangesExpandedPaths.clear();
         gitChangesDiffs.clear();
+        gitChangesDiscardConfirmPath = null;
+        gitChangesMutationInFlight = false;
+        gitChangesCommitInFlight = false;
+        gitChangesCommitMessage = "";
+        gitChangesActionError = "";
+        gitChangesCommitNotice = "";
+        if (gitChangesCommitNoticeTimer !== null) {
+          clearTimeout(gitChangesCommitNoticeTimer);
+          gitChangesCommitNoticeTimer = null;
+        }
       }
       if (typeof resetSurfaceSummaryState === "function") {
         resetSurfaceSummaryState();

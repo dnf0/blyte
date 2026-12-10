@@ -30288,3 +30288,638 @@ const assert = require("node:assert");
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn inspector_changes_cockpit_stage_unstage_discard_and_commit_flow() {
+    let html = load_surface_html();
+    assert!(
+        html.contains(".changes-commit-bar {"),
+        "surface CSS must style .changes-commit-bar"
+    );
+    assert!(
+        html.contains(".changes-action-discard.is-confirm"),
+        "surface CSS must style amber discard confirmation state"
+    );
+
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  const elements = Object.create(null);
+  function makeEl(tag, id) {
+    const attrs = new Map();
+    const classes = new Set();
+    const listeners = new Map();
+    const el = {
+      tagName: String(tag || "div").toUpperCase(),
+      id: id || "",
+      className: "",
+      value: "",
+      hidden: id === "map-changes" || id === "map-system" || id === "map-data" || id === "map-refresh" || id === "surface-branch",
+      disabled: false,
+      innerHTML: "",
+      textContent: id === "tab-changes" ? "Changes" : "",
+      dataset:
+        id === "tab-changes" ? { mapTab: "changes", tab: "changes" } :
+        id === "tab-runs" ? { mapTab: "runs", tab: "runs" } :
+        id === "tab-map" ? { mapTab: "map", tab: "map" } :
+        id === "tab-summary" ? { mapTab: "summary", tab: "summary" } : {},
+      style: {},
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, on) {
+          const next = on === undefined ? !classes.has(c) : Boolean(on);
+          if (next) classes.add(c); else classes.delete(c);
+          return next;
+        },
+        contains(c) { return classes.has(c); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      querySelector(sel) {
+        if (id === "map-changes" && sel === "[data-change-commit]") {
+          return getEl("changes-commit-btn");
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (id === "map-tabs" && sel === "[data-map-tab]") {
+          return [getEl("tab-summary"), getEl("tab-runs"), getEl("tab-map"), getEl("tab-changes")];
+        }
+        return [];
+      },
+      closest() { return null; },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      listeners,
+    };
+    return el;
+  }
+
+  function getEl(id) {
+    if (!elements[id]) elements[id] = makeEl("div", id);
+    return elements[id];
+  }
+
+  const docListeners = new Map();
+  global.window = {
+    innerHeight: 900,
+    location: { origin: "http://127.0.0.1:4100", href: "http://127.0.0.1:4100/", pathname: "/", search: "", hash: "" },
+    history: { replaceState() {} },
+    sessionStorage: { getItem() { return "tok-cockpit"; }, setItem() {}, removeItem() {} },
+    localStorage: { getItem() { return null; }, setItem() {} },
+    addEventListener() {},
+  };
+  global.localStorage = global.window.localStorage;
+  global.document = {
+    title: "blyte",
+    hidden: false,
+    visibilityState: "visible",
+    createElement(tag) { return makeEl(tag, ""); },
+    getElementById(id) { return getEl(id); },
+    querySelector(sel) {
+      if (sel === ".map-pane-head") return getEl("map-pane-head");
+      if (sel === ".map-controls") return getEl("map-controls");
+      if (sel === ".workspace") return getEl("workspace");
+      if (sel === ".shell") return getEl("app");
+      if (sel === ".pane-right") return getEl("map-pane");
+      return null;
+    },
+    querySelectorAll() { return []; },
+    addEventListener(ev, fn) {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    },
+  };
+
+  let filesState = [
+    { path: "src/staged.rs", status: "A", staged: true, insertions: 15, deletions: 0 },
+    { path: "src/lib.rs", status: "M", staged: false, insertions: 8, deletions: 2 },
+    { path: "notes.txt", status: "?", staged: false, insertions: 3, deletions: 0 },
+  ];
+  let sessionDirty = true;
+  let commitErrorNext = null;
+  let commitShaNext = "abc1234";
+  const calls = [];
+
+  global.fetch = async (url, opts) => {
+    const method = (opts && opts.method ? opts.method : "GET").toUpperCase();
+    const body = opts && typeof opts.body === "string" ? JSON.parse(opts.body) : null;
+    const headers = (opts && opts.headers) || {};
+    calls.push({ method, url: String(url), body, headers });
+
+    if (url.endsWith("/api/git/changes") && method === "GET") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            is_git: true,
+            branch: "feat/cockpit",
+            files: filesState.map(f => Object.assign({}, f)),
+            truncated: false,
+          };
+        },
+      };
+    }
+
+    if (url.endsWith("/api/git/stage") && method === "POST") {
+      if (body && body.all === true) {
+        filesState = filesState.map(f => Object.assign({}, f, { staged: true }));
+      } else if (body && typeof body.path === "string") {
+        filesState = filesState.map(f => f.path === body.path ? Object.assign({}, f, { staged: true }) : f);
+      }
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    }
+
+    if (url.endsWith("/api/git/unstage") && method === "POST") {
+      if (body && body.all === true) {
+        filesState = filesState.map(f => Object.assign({}, f, { staged: false }));
+      } else if (body && typeof body.path === "string") {
+        filesState = filesState.map(f => f.path === body.path ? Object.assign({}, f, { staged: false }) : f);
+      }
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    }
+
+    if (url.endsWith("/api/git/discard") && method === "POST") {
+      if (body && typeof body.path === "string") {
+        filesState = filesState.filter(f => f.path !== body.path);
+      }
+      sessionDirty = filesState.length > 0;
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    }
+
+    if (url.endsWith("/api/git/commit") && method === "POST") {
+      if (commitErrorNext) {
+        const errText = commitErrorNext;
+        commitErrorNext = null;
+        return {
+          ok: false,
+          status: 409,
+          async text() { return JSON.stringify({ error: errText }); },
+          async json() { return { error: errText }; },
+        };
+      }
+      filesState = filesState.filter(f => !f.staged);
+      sessionDirty = filesState.length > 0;
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { ok: true, sha: commitShaNext, subject: body ? body.message : "" }; },
+      };
+    }
+
+    if (url.endsWith("/api/session") && method === "GET") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            session_id: "sess-1",
+            surface_id: "surf-1",
+            surface_name: "surf-1",
+            repo: "repo-one",
+            model: "claude",
+            started_at: 1700000000,
+            effort: null,
+            effort_supported: false,
+            busy: false,
+            queued: 0,
+            last_seq: 1,
+            git_branch: "feat/cockpit",
+            git_dirty: sessionDirty,
+          };
+        },
+      };
+    }
+
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+
+  async function flushMicrotasks() {
+    for (let i = 0; i < 6; i++) {
+      await new Promise(r => setImmediate(r));
+    }
+  }
+
+  function dispatchChangesClick(target) {
+    const mapChangesEl = getEl("map-changes");
+    let stopped = false;
+    const evt = {
+      target,
+      stopPropagation() { stopped = true; },
+    };
+    for (const fn of mapChangesEl.listeners.get("click") || []) {
+      fn(evt);
+    }
+    if (!stopped) {
+      for (const fn of docListeners.get("click") || []) {
+        fn(evt);
+      }
+    }
+    return stopped;
+  }
+
+  surfaceToken = "tok-cockpit";
+  hostSurfaceId = "surf-1";
+  activeSurfaceId = "surf-1";
+  bindEvents();
+
+  const mapChangesEl = getEl("map-changes");
+  const tabChanges = getEl("tab-changes");
+  const branchEl = getEl("surface-branch");
+
+  setMapTab("changes");
+  await flushMicrotasks();
+
+  assert.strictEqual(tabChanges.textContent, "Changes (3)");
+  assert.ok(mapChangesEl.innerHTML.includes('data-changes-section="staged"'), mapChangesEl.innerHTML);
+  assert.ok(mapChangesEl.innerHTML.includes('Staged <span class="changes-section-count nums">(1)</span>'), mapChangesEl.innerHTML);
+  assert.ok(mapChangesEl.innerHTML.includes('data-change-unstage-all="1"'), mapChangesEl.innerHTML);
+  assert.ok(mapChangesEl.innerHTML.includes('data-change-unstage="src/staged.rs"'), mapChangesEl.innerHTML);
+  assert.ok(mapChangesEl.innerHTML.includes('data-changes-section="unstaged"'), mapChangesEl.innerHTML);
+  assert.ok(mapChangesEl.innerHTML.includes('Unstaged / Untracked <span class="changes-section-count nums">(2)</span>'), mapChangesEl.innerHTML);
+  assert.ok(mapChangesEl.innerHTML.includes('data-change-stage-all="1"'), mapChangesEl.innerHTML);
+  assert.ok(mapChangesEl.innerHTML.includes('data-change-stage="src/lib.rs"'), mapChangesEl.innerHTML);
+  assert.ok(mapChangesEl.innerHTML.includes('data-change-discard="src/lib.rs"'), mapChangesEl.innerHTML);
+  assert.ok(mapChangesEl.innerHTML.includes('data-change-commit="1" disabled>Commit</button>'), "Commit must be disabled when message is empty");
+
+  const stageStopped = dispatchChangesClick({
+    closest(sel) {
+      if (sel === "[data-change-stage]") return { dataset: { changeStage: "src/lib.rs" } };
+      return null;
+    },
+  });
+  await flushMicrotasks();
+  assert.strictEqual(stageStopped, true, "clicking Stage must stop click propagation");
+  assert.strictEqual(calls.some(c => c.url.includes("/api/git/diff")), false, "clicking Stage must not open diff");
+  const stageCall = calls.find(c => c.method === "POST" && c.url === "/api/git/stage");
+  assert.ok(stageCall, "Stage must POST /api/git/stage");
+  assert.deepStrictEqual(stageCall.body, { path: "src/lib.rs" });
+  assert.strictEqual(stageCall.headers["X-Blyte-Token"], "tok-cockpit");
+  assert.ok(mapChangesEl.innerHTML.includes('Staged <span class="changes-section-count nums">(2)</span>'), mapChangesEl.innerHTML);
+  assert.ok(mapChangesEl.innerHTML.includes('Unstaged / Untracked <span class="changes-section-count nums">(1)</span>'), mapChangesEl.innerHTML);
+
+  calls.length = 0;
+  dispatchChangesClick({
+    closest(sel) {
+      if (sel === "[data-change-stage-all]") return { dataset: { changeStageAll: "1" } };
+      return null;
+    },
+  });
+  await flushMicrotasks();
+  const stageAllCall = calls.find(c => c.method === "POST" && c.url === "/api/git/stage");
+  assert.ok(stageAllCall, "Stage all must POST /api/git/stage");
+  assert.deepStrictEqual(stageAllCall.body, { all: true });
+  assert.ok(mapChangesEl.innerHTML.includes('Staged <span class="changes-section-count nums">(3)</span>'), mapChangesEl.innerHTML);
+  assert.ok(!mapChangesEl.innerHTML.includes('data-changes-section="unstaged"'), "empty Unstaged section must be omitted");
+
+  calls.length = 0;
+  dispatchChangesClick({
+    closest(sel) {
+      if (sel === "[data-change-unstage]") return { dataset: { changeUnstage: "src/lib.rs" } };
+      return null;
+    },
+  });
+  await flushMicrotasks();
+  const unstageCall = calls.find(c => c.method === "POST" && c.url === "/api/git/unstage");
+  assert.ok(unstageCall, "Unstage must POST /api/git/unstage");
+  assert.deepStrictEqual(unstageCall.body, { path: "src/lib.rs" });
+  assert.ok(mapChangesEl.innerHTML.includes('Staged <span class="changes-section-count nums">(2)</span>'), mapChangesEl.innerHTML);
+  assert.ok(mapChangesEl.innerHTML.includes('Unstaged / Untracked <span class="changes-section-count nums">(1)</span>'), mapChangesEl.innerHTML);
+
+  calls.length = 0;
+  dispatchChangesClick({
+    closest(sel) {
+      if (sel === "[data-change-unstage-all]") return { dataset: { changeUnstageAll: "1" } };
+      return null;
+    },
+  });
+  await flushMicrotasks();
+  const unstageAllCall = calls.find(c => c.method === "POST" && c.url === "/api/git/unstage");
+  assert.ok(unstageAllCall, "Unstage all must POST /api/git/unstage");
+  assert.deepStrictEqual(unstageAllCall.body, { all: true });
+  assert.ok(!mapChangesEl.innerHTML.includes('data-changes-section="staged"'), "empty Staged section must be omitted");
+  assert.ok(mapChangesEl.innerHTML.includes('Unstaged / Untracked <span class="changes-section-count nums">(3)</span>'), mapChangesEl.innerHTML);
+
+  const commitBtnEl = getEl("changes-commit-btn");
+  commitBtnEl.disabled = true;
+  for (const fn of mapChangesEl.listeners.get("input") || []) {
+    fn({ target: { id: "changes-commit-input", value: "feat: cannot commit unstaged" } });
+  }
+  assert.strictEqual(commitBtnEl.disabled, true, "Commit button must stay disabled when nothing is staged");
+  assert.ok(mapChangesEl.innerHTML.includes('data-change-commit="1" disabled>Commit</button>'));
+
+  calls.length = 0;
+  dispatchChangesClick({
+    closest(sel) {
+      if (sel === "[data-change-commit]") return { dataset: { changeCommit: "1" } };
+      return null;
+    },
+  });
+  await flushMicrotasks();
+  assert.strictEqual(calls.some(c => c.url.endsWith("/api/git/commit")), false, "Commit must not POST when nothing is staged");
+
+  calls.length = 0;
+  const firstDiscardStopped = dispatchChangesClick({
+    closest(sel) {
+      if (sel === "[data-change-discard]") return { dataset: { changeDiscard: "notes.txt" } };
+      return null;
+    },
+  });
+  await flushMicrotasks();
+  assert.strictEqual(firstDiscardStopped, true, "clicking Discard must stop click propagation");
+  assert.strictEqual(calls.some(c => c.url.endsWith("/api/git/discard")), false, "first click on Discard must NOT POST /api/git/discard");
+  assert.ok(mapChangesEl.innerHTML.includes('data-change-discard="notes.txt" data-discard-state="confirm"'), mapChangesEl.innerHTML);
+  assert.ok(mapChangesEl.innerHTML.includes('>Discard?</button>'), mapChangesEl.innerHTML);
+
+  for (const fn of docListeners.get("click") || []) {
+    fn({ target: { closest() { return null; } } });
+  }
+  assert.ok(!mapChangesEl.innerHTML.includes('>Discard?</button>'), "clicking elsewhere must reset Discard? back to Discard");
+
+  dispatchChangesClick({
+    closest(sel) {
+      if (sel === "[data-change-discard]") return { dataset: { changeDiscard: "notes.txt" } };
+      return null;
+    },
+  });
+  assert.ok(mapChangesEl.innerHTML.includes('>Discard?</button>'));
+  await fetchGitChanges();
+  assert.ok(!mapChangesEl.innerHTML.includes('>Discard?</button>'), "refreshing must reset Discard? back to Discard");
+
+  calls.length = 0;
+  dispatchChangesClick({
+    closest(sel) {
+      if (sel === "[data-change-discard]") return { dataset: { changeDiscard: "notes.txt" } };
+      return null;
+    },
+  });
+  assert.strictEqual(calls.some(c => c.url.endsWith("/api/git/discard")), false);
+  dispatchChangesClick({
+    closest(sel) {
+      if (sel === "[data-change-discard]") return { dataset: { changeDiscard: "notes.txt" } };
+      return null;
+    },
+  });
+  await flushMicrotasks();
+  const discardCall = calls.find(c => c.method === "POST" && c.url === "/api/git/discard");
+  assert.ok(discardCall, "second click on Discard? must POST /api/git/discard");
+  assert.deepStrictEqual(discardCall.body, { path: "notes.txt" });
+  assert.strictEqual(tabChanges.textContent, "Changes (2)");
+  assert.ok(!mapChangesEl.innerHTML.includes("notes.txt"), "discarded file must be gone after refresh");
+
+  calls.length = 0;
+  dispatchChangesClick({
+    closest(sel) {
+      if (sel === "[data-change-stage-all]") return { dataset: { changeStageAll: "1" } };
+      return null;
+    },
+  });
+  await flushMicrotasks();
+
+  for (const fn of mapChangesEl.listeners.get("input") || []) {
+    fn({ target: { id: "changes-commit-input", value: "feat: ship changes cockpit" } });
+  }
+  assert.strictEqual(commitBtnEl.disabled, false, "Commit button must enable when staged files and message exist");
+
+  commitErrorNext = "Nothing staged <script>alert(1)</script>";
+  calls.length = 0;
+  dispatchChangesClick({
+    closest(sel) {
+      if (sel === "[data-change-commit]") return { dataset: { changeCommit: "1" } };
+      return null;
+    },
+  });
+  await flushMicrotasks();
+  assert.ok(calls.some(c => c.method === "POST" && c.url === "/api/git/commit"), "Commit must POST /api/git/commit");
+  assert.ok(mapChangesEl.innerHTML.includes('data-change-action-error="1"'), mapChangesEl.innerHTML);
+  assert.ok(mapChangesEl.innerHTML.includes("Nothing staged &lt;script&gt;alert(1)&lt;/script&gt;"), mapChangesEl.innerHTML);
+  assert.ok(mapChangesEl.innerHTML.includes('value="feat: ship changes cockpit"'), "failed commit must preserve message draft");
+
+  calls.length = 0;
+  commitShaNext = "deadbeef1234567890";
+  dispatchChangesClick({
+    closest(sel) {
+      if (sel === "[data-change-commit]") return { dataset: { changeCommit: "1" } };
+      return null;
+    },
+  });
+  await flushMicrotasks();
+  const commitCall = calls.find(c => c.method === "POST" && c.url === "/api/git/commit");
+  assert.ok(commitCall, "Commit must POST /api/git/commit");
+  assert.deepStrictEqual(commitCall.body, { message: "feat: ship changes cockpit" });
+  assert.ok(calls.some(c => c.method === "GET" && c.url === "/api/git/changes"), "Commit must refresh /api/git/changes");
+  assert.ok(calls.some(c => c.method === "GET" && c.url === "/api/session"), "Commit must refresh /api/session");
+  assert.ok(mapChangesEl.innerHTML.includes('data-change-commit-notice="1"'), mapChangesEl.innerHTML);
+  assert.ok(mapChangesEl.innerHTML.includes("Committed deadbee"), mapChangesEl.innerHTML);
+  assert.ok(mapChangesEl.innerHTML.includes("Working tree clean"), mapChangesEl.innerHTML);
+  assert.strictEqual(tabChanges.textContent, "Changes");
+  assert.ok(!branchEl.innerHTML.includes("surface-branch-dirty"), "clean session refresh must clear dirty asterisk");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn inspector_summary_tab_auto_refreshes_on_in_place_surface_switch() {
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  const elements = Object.create(null);
+  function makeEl(tag, id) {
+    const attrs = new Map();
+    const classes = new Set();
+    const listeners = new Map();
+    return {
+      tagName: String(tag || "div").toUpperCase(),
+      id: id || "",
+      className: "",
+      value: "",
+      hidden: id === "summary-view" || id === "map-changes" || id === "map-system" || id === "map-data",
+      disabled: false,
+      innerHTML: "",
+      textContent: "",
+      dataset:
+        id === "tab-summary" ? { mapTab: "summary", tab: "summary" } :
+        id === "tab-runs" ? { mapTab: "runs", tab: "runs" } :
+        id === "tab-map" ? { mapTab: "map", tab: "map" } :
+        id === "tab-changes" ? { mapTab: "changes", tab: "changes" } : {},
+      style: {},
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, on) {
+          const next = on === undefined ? !classes.has(c) : Boolean(on);
+          if (next) classes.add(c); else classes.delete(c);
+          return next;
+        },
+        contains(c) { return classes.has(c); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      querySelector() { return null; },
+      querySelectorAll(sel) {
+        if (id === "map-tabs" && sel === "[data-map-tab]") {
+          return [getEl("tab-summary"), getEl("tab-runs"), getEl("tab-map"), getEl("tab-changes")];
+        }
+        return [];
+      },
+      closest() { return null; },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      listeners,
+    };
+  }
+
+  function getEl(id) {
+    if (!elements[id]) elements[id] = makeEl("div", id);
+    return elements[id];
+  }
+
+  global.window = {
+    innerHeight: 900,
+    location: { origin: "http://127.0.0.1:4100", href: "http://127.0.0.1:4100/", pathname: "/", search: "", hash: "" },
+    history: { replaceState() {} },
+    sessionStorage: { getItem() { return "tok-switch"; }, setItem() {}, removeItem() {} },
+    localStorage: { getItem() { return null; }, setItem() {} },
+    addEventListener() {},
+  };
+  global.localStorage = global.window.localStorage;
+  global.document = {
+    title: "blyte",
+    hidden: false,
+    visibilityState: "visible",
+    createElement(tag) { return makeEl(tag, ""); },
+    getElementById(id) { return getEl(id); },
+    querySelector(sel) {
+      if (sel === ".map-pane-head") return getEl("map-pane-head");
+      if (sel === ".map-controls") return getEl("map-controls");
+      if (sel === ".workspace") return getEl("workspace");
+      if (sel === ".shell") return getEl("app");
+      if (sel === ".pane-right") return getEl("map-pane");
+      return null;
+    },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+
+  const fetched = [];
+  global.fetch = async (url, opts) => {
+    const method = (opts && opts.method ? opts.method : "GET").toUpperCase();
+    fetched.push({ method, url: String(url) });
+    if (url === "/api/session/summary" && method === "GET") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { goal: "Alpha surface goal", in_progress: [], done: [], next: [], updated_at: 1796907000 };
+        },
+      };
+    }
+    if (url === "/api/proxy/surf-beta/api/session/summary" && method === "GET") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { goal: "Beta surface goal", in_progress: ["Beta task"], done: [], next: [], updated_at: 1796907600 };
+        },
+      };
+    }
+    if (url.endsWith("/api/session")) {
+      const isBeta = url.startsWith("/api/proxy/surf-beta/");
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            session_id: isBeta ? "sess-beta" : "sess-alpha",
+            surface_id: isBeta ? "surf-beta" : "surf-alpha",
+            surface_name: isBeta ? "surf-beta" : "surf-alpha",
+            repo: isBeta ? "repo-beta" : "repo-alpha",
+            model: "claude",
+            started_at: 1700000000,
+            effort: null,
+            effort_supported: false,
+            busy: false,
+            queued: 0,
+            last_seq: 1,
+          };
+        },
+      };
+    }
+    if (url.includes("/api/session/events")) {
+      return new Promise(() => {});
+    }
+    if (url.endsWith("/api/runs")) {
+      return { ok: true, status: 200, async json() { return { generated_at: 1, repo: "repo", running: [], runs: [], skipped: [] }; } };
+    }
+    if (url.endsWith("/api/requests")) {
+      return { ok: true, status: 200, async json() { return []; } };
+    }
+    if (url.endsWith("/api/git/changes")) {
+      return { ok: true, status: 200, async json() { return { is_git: true, branch: "main", files: [], truncated: false }; } };
+    }
+    return { ok: true, status: 200, async json() { return { models: [], unavailable: [], servers: [], status: "healthy" }; } };
+  };
+
+  async function flushMicrotasks() {
+    for (let i = 0; i < 6; i++) {
+      await new Promise(r => setImmediate(r));
+    }
+  }
+
+  surfaceToken = "tok-switch";
+  hostSurfaceId = "surf-alpha";
+  activeSurfaceId = "surf-alpha";
+  pollingStopped = false;
+  cachedRunningSurfaces = [
+    { id: "surf-alpha", name: "surf-alpha", url: "http://127.0.0.1:4100/", state: "idle", current: true },
+    { id: "surf-beta", name: "surf-beta", url: "http://127.0.0.1:4101/", state: "idle", current: false },
+  ];
+  state.surfacesList = cachedRunningSurfaces.slice();
+  bindEvents();
+
+  const summaryEl = getEl("summary-view");
+  setMapTab("summary");
+  await flushMicrotasks();
+  assert.ok(summaryEl.innerHTML.includes("Alpha surface goal"), summaryEl.innerHTML);
+
+  fetched.length = 0;
+  switchToSurfaceInPlace("surf-beta");
+  await flushMicrotasks();
+
+  assert.strictEqual(activeSurfaceId, "surf-beta");
+  assert.ok(
+    fetched.some(f => f.method === "GET" && f.url === "/api/proxy/surf-beta/api/session/summary"),
+    "switchToSurfaceInPlace while Summary is active must GET /api/proxy/surf-beta/api/session/summary"
+  );
+  assert.ok(summaryEl.innerHTML.includes("Beta surface goal"), summaryEl.innerHTML);
+  assert.ok(!summaryEl.innerHTML.includes("Alpha surface goal"), summaryEl.innerHTML);
+
+  fetched.length = 0;
+  switchToSurfaceInPlace("surf-alpha");
+  await flushMicrotasks();
+  assert.ok(
+    fetched.some(f => f.method === "GET" && f.url === "/api/session/summary"),
+    "switching back to host surface while Summary is active must GET /api/session/summary"
+  );
+  assert.ok(summaryEl.innerHTML.includes("Alpha surface goal"), summaryEl.innerHTML);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
