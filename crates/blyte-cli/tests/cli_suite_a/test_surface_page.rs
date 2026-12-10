@@ -29610,3 +29610,513 @@ assert.strictEqual(
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn inspector_summary_tab_renders_refreshes_updates_and_resets_on_surface_switch() {
+    let html = load_surface_html();
+    let map_tabs_start = html.find("id=\"map-tabs\"").expect("#map-tabs must exist");
+    let map_tabs_end = html[map_tabs_start..].find("</div>").unwrap() + map_tabs_start;
+    let map_tabs_html = &html[map_tabs_start..map_tabs_end];
+    let summary_pos = map_tabs_html
+        .find("id=\"tab-summary\"")
+        .expect("#map-tabs must contain #tab-summary");
+    let runs_pos = map_tabs_html
+        .find("id=\"tab-runs\"")
+        .expect("#map-tabs must contain #tab-runs");
+    assert!(
+        summary_pos < runs_pos,
+        "#tab-summary must appear before #tab-runs in #map-tabs: {map_tabs_html}"
+    );
+    assert!(
+        map_tabs_html.contains("class=\"map-tab\"")
+            && map_tabs_html.contains("data-map-tab=\"summary\"")
+            && map_tabs_html.contains("aria-selected=\"false\""),
+        "#tab-summary must have class=map-tab, data-map-tab=summary, and aria-selected=false: {map_tabs_html}"
+    );
+    assert!(
+        html.contains("<div id=\"summary-view\" class=\"summary-view\" hidden></div>"),
+        "surface HTML must contain hidden #summary-view container"
+    );
+    assert!(
+        html.contains(".summary-view {") && html.contains(".map-tab {"),
+        "surface CSS must style .summary-view and .map-tab"
+    );
+
+    let harness = r##"
+const assert = require("node:assert");
+
+(async () => {
+  function makeEl(tag, id) {
+    const attrs = new Map();
+    const classes = new Set();
+    const listeners = new Map();
+    const dataset = {};
+    if (id === "tab-summary") {
+      dataset.mapTab = "summary";
+    } else if (id === "tab-runs") {
+      dataset.mapTab = "runs";
+      dataset.tab = "runs";
+    } else if (id === "tab-map") {
+      dataset.mapTab = "map";
+      dataset.tab = "map";
+    } else if (id === "tab-changes") {
+      dataset.mapTab = "changes";
+      dataset.tab = "changes";
+    }
+    const el = {
+      tagName: String(tag || "div").toUpperCase(),
+      id: id || "",
+      className: "",
+      value: "",
+      hidden: id === "summary-view" || id === "map-changes" || id === "map-system" || id === "map-data" || id === "map-refresh",
+      disabled: false,
+      innerHTML: "",
+      textContent: id === "tab-summary" ? "Summary" : (id === "tab-runs" ? "Runs" : ""),
+      scrollHeight: 0,
+      scrollTop: 0,
+      clientHeight: 100,
+      children: [],
+      dataset,
+      style: {},
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, on) {
+          const next = on === undefined ? !classes.has(c) : Boolean(on);
+          if (next) classes.add(c); else classes.delete(c);
+          return next;
+        },
+        contains(c) { return classes.has(c); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      appendChild(node) { this.children.push(node); return node; },
+      querySelector() { return null; },
+      querySelectorAll(sel) {
+        if (id === "map-tabs" && sel === "[data-map-tab]") {
+          return [getEl("tab-summary"), getEl("tab-runs"), getEl("tab-map"), getEl("tab-changes")];
+        }
+        return [];
+      },
+      closest() { return null; },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      listeners,
+    };
+    return el;
+  }
+
+  const elements = Object.create(null);
+  function getEl(id) {
+    if (!elements[id]) elements[id] = makeEl("div", id);
+    return elements[id];
+  }
+
+  const docListeners = new Map();
+  const createdSources = [];
+  class FakeEventSource {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.closed = false;
+      this._listeners = new Map();
+      createdSources.push(this);
+    }
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push(fn);
+    }
+    emit(type, payload) {
+      const fns = this._listeners.get(type) || [];
+      const evt = payload === undefined ? {} : { data: JSON.stringify(payload) };
+      for (const fn of fns) fn(evt);
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 2;
+    }
+  }
+  global.EventSource = FakeEventSource;
+
+  const storage = new Map();
+  storage.set(TOKEN_STORAGE_KEY, "tok-summary-test");
+  const windowStorage = {
+    getItem(k) { return storage.has(k) ? storage.get(k) : null; },
+    setItem(k, v) { storage.set(k, String(v)); },
+    removeItem(k) { storage.delete(k); },
+  };
+  global.window = {
+    innerHeight: 900,
+    location: { origin: "http://127.0.0.1:4100", href: "http://127.0.0.1:4100/", pathname: "/", search: "", hash: "" },
+    history: { replaceState() {} },
+    sessionStorage: windowStorage,
+    localStorage: { getItem() { return null; }, setItem() {} },
+    addEventListener() {},
+  };
+  global.localStorage = global.window.localStorage;
+  global.document = {
+    title: "blyte",
+    hidden: false,
+    visibilityState: "visible",
+    createElement(tag) { return makeEl(tag, ""); },
+    getElementById(id) { return getEl(id); },
+    querySelector(sel) {
+      if (sel === ".map-pane-head") return getEl("map-pane-head");
+      if (sel === ".map-controls") return getEl("map-controls");
+      if (sel === ".workspace") return getEl("workspace");
+      if (sel === ".shell") return getEl("app");
+      if (sel === ".pane-right") return getEl("map-pane");
+      return null;
+    },
+    querySelectorAll() { return []; },
+    addEventListener(ev, fn) {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    },
+  };
+
+  let hostSummaryFixture = {
+    goal: "Ship rolling summary <script>alert(1)</script> cleanly.",
+    in_progress: ["Wire Summary tab & <b>escaping</b>"],
+    done: ["Landed PR #42 <img src=x onerror=alert(2)>"],
+    next: ["Verify surface switch & SSE refresh"],
+    updated_at: 1796907000,
+  };
+  let proxySummaryFixture = {
+    goal: "Surface 2 isolated goal",
+    in_progress: ["Surface 2 active item"],
+    done: [],
+    next: ["Surface 2 next step"],
+    updated_at: 1796907600,
+  };
+  let refreshResponseMode = "202";
+  let deferHostSummary = false;
+  const deferredHostSummaryResolvers = [];
+  let deferRefreshPost = false;
+  const deferredRefreshResolvers = [];
+  const fetchLog = [];
+
+  global.fetch = async (url, opts) => {
+    const method = (opts && opts.method ? opts.method : "GET").toUpperCase();
+    fetchLog.push({ method, url: String(url) });
+
+    if (url === "/api/session/summary" && method === "GET") {
+      if (deferHostSummary) {
+        return await new Promise(resolve => {
+          deferredHostSummaryResolvers.push(() => {
+            resolve({ ok: true, status: 200, async json() { return hostSummaryFixture; } });
+          });
+        });
+      }
+      return { ok: true, status: 200, async json() { return hostSummaryFixture; } };
+    }
+
+    if (url === "/api/proxy/surf-2/api/session/summary" && method === "GET") {
+      return { ok: true, status: 200, async json() { return proxySummaryFixture; } };
+    }
+
+    if (url === "/api/session/summary/refresh" && method === "POST") {
+      const buildRefreshResp = () => {
+        if (refreshResponseMode === "409") {
+          return {
+            ok: false,
+            status: 409,
+            async text() { return JSON.stringify({ error: "Refresh busy <script>x</script>" }); },
+            async json() { return { error: "Refresh busy <script>x</script>" }; },
+          };
+        }
+        return {
+          ok: true,
+          status: 202,
+          async json() { return { queued: true }; },
+        };
+      };
+      if (deferRefreshPost) {
+        return await new Promise(resolve => {
+          deferredRefreshResolvers.push(() => resolve(buildRefreshResp()));
+        });
+      }
+      return buildRefreshResp();
+    }
+
+    if (url.endsWith("/api/session")) {
+      const isProxy = url.startsWith("/api/proxy/surf-2/");
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            session_id: isProxy ? "sess-2" : "sess-1",
+            surface_id: isProxy ? "surf-2" : "surf-1",
+            surface_name: isProxy ? "surf-2" : "surf-1",
+            repo: isProxy ? "repo-two" : "repo-one",
+            model: "claude",
+            started_at: 1700000000,
+            effort: null,
+            effort_supported: false,
+            busy: false,
+            queued: 0,
+            last_seq: 1,
+          };
+        },
+      };
+    }
+
+    if (url.includes("/api/session/events")) {
+      return new Promise(() => {});
+    }
+
+    if (url.endsWith("/api/models")) {
+      return { ok: true, status: 200, async json() { return { models: [], unavailable: [] }; } };
+    }
+
+    if (url.endsWith("/api/runs")) {
+      return { ok: true, status: 200, async json() { return { generated_at: 1, repo: "repo", running: [], runs: [], skipped: [] }; } };
+    }
+
+    if (url.endsWith("/api/requests")) {
+      return { ok: true, status: 200, async json() { return []; } };
+    }
+
+    if (url.endsWith("/api/git/changes")) {
+      return { ok: true, status: 200, async json() { return { is_git: true, branch: "main", files: [], truncated: false }; } };
+    }
+
+    if (url.endsWith("/api/mcp") || url.includes("/api/health/provider")) {
+      return { ok: true, status: 200, async json() { return { status: "healthy", servers: [] }; } };
+    }
+
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+
+  surfaceToken = "tok-summary-test";
+  hostSurfaceId = "surf-1";
+  activeSurfaceId = "surf-1";
+  pollingStopped = false;
+  cachedRunningSurfaces = [
+    { id: "surf-1", name: "surf-1", url: "http://127.0.0.1:4100/", state: "idle", current: true },
+    { id: "surf-2", name: "surf-2", url: "http://127.0.0.1:4101/", state: "idle", current: false },
+  ];
+  state.surfacesList = cachedRunningSurfaces.slice();
+  bindEvents();
+
+  assert.strictEqual(mapTab, "runs", "Runs must remain the default active tab on initial boot");
+
+  const paletteItems = buildCommandPaletteItems();
+  const summaryPaletteItem = paletteItems.find(i => i.title === "View Summary");
+  assert.ok(summaryPaletteItem, "Command Palette must include View Summary");
+
+  liveRuns = {
+    generated_at: 1,
+    repo: "repo-one",
+    running: [{ id: "r-live-1", key: "grp/r-live-1", title: "Live run", started_at: 1700000000, turns: 2 }],
+    runs: [
+      { key: "grp/r-wait-1", id: "r-wait-1", title: "Waiting run", kind: "code", status: "done", verdict: null, hold: null, combined: false, already_merged: null, changed_files: ["a.rs"] },
+      { key: "grp/r-wait-2", id: "r-wait-2", title: "Waiting run 2", kind: "code", status: "done", verdict: null, hold: null, combined: false, already_merged: null, changed_files: ["b.rs"] },
+    ],
+    skipped: [],
+  };
+  liveRequests = [
+    { request: "req-open-1", state: "combined" },
+    { request: "req-done-1", state: "landed", landed: true },
+  ];
+  gitChangesCount = 3;
+
+  const mapTabs = getEl("map-tabs");
+  const tabSummary = getEl("tab-summary");
+  const tabRuns = getEl("tab-runs");
+  const summaryEl = getEl("summary-view");
+  const mapEl = getEl("map");
+  const mapRefreshBtn = getEl("map-refresh");
+
+  mapTabs.listeners.get("click")[0]({
+    target: { closest(sel) { return sel.includes("data-map-tab") ? tabSummary : null; } },
+  });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  assert.strictEqual(mapTab, "summary");
+  assert.strictEqual(tabSummary.getAttribute("aria-selected"), "true");
+  assert.strictEqual(tabRuns.getAttribute("aria-selected"), "false");
+  assert.strictEqual(summaryEl.hidden, false);
+  assert.strictEqual(mapEl.hidden, true);
+  assert.strictEqual(mapRefreshBtn.hidden, true);
+  assert.ok(
+    fetchLog.some(f => f.method === "GET" && f.url === "/api/session/summary"),
+    "opening Summary tab must GET /api/session/summary"
+  );
+
+  const expectedHHMM = formatLocalTimeHHMM(1796907000);
+  assert.ok(summaryEl.innerHTML.includes("Updated " + expectedHHMM), summaryEl.innerHTML);
+  assert.ok(summaryEl.innerHTML.includes("Working towards"), summaryEl.innerHTML);
+  assert.ok(summaryEl.innerHTML.includes("In progress"), summaryEl.innerHTML);
+  assert.ok(summaryEl.innerHTML.includes("Done"), summaryEl.innerHTML);
+  assert.ok(summaryEl.innerHTML.includes("Next / Blocked"), summaryEl.innerHTML);
+  assert.ok(summaryEl.innerHTML.includes("Live now"), summaryEl.innerHTML);
+  assert.ok(summaryEl.innerHTML.includes("1</span><span>active run</span>"), summaryEl.innerHTML);
+  assert.ok(summaryEl.innerHTML.includes("2</span><span>waiting reviews</span>"), summaryEl.innerHTML);
+  assert.ok(summaryEl.innerHTML.includes("1</span><span>open PR</span>"), summaryEl.innerHTML);
+  assert.ok(summaryEl.innerHTML.includes("3</span><span>uncommitted changes</span>"), summaryEl.innerHTML);
+  assert.ok(!summaryEl.innerHTML.includes("<script>"), "raw <script> must be escaped");
+  assert.ok(summaryEl.innerHTML.includes("&lt;script&gt;alert(1)&lt;/script&gt;"), summaryEl.innerHTML);
+  assert.ok(!summaryEl.innerHTML.includes("<img src=x"), "raw <img> must be escaped");
+  assert.ok(summaryEl.innerHTML.includes("&lt;img src=x onerror=alert(2)&gt;"), summaryEl.innerHTML);
+
+  summaryEl.listeners.get("click")[0]({
+    target: { closest(sel) { return sel === "[data-summary-nav]" ? { dataset: { summaryNav: "changes" } } : null; } },
+  });
+  assert.strictEqual(mapTab, "changes", "clicking uncommitted changes chip must switch to Changes tab");
+
+  summaryPaletteItem.run();
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(mapTab, "summary", "View Summary palette item must switch to Summary tab");
+
+  summaryEl.listeners.get("click")[0]({
+    target: { closest(sel) { return sel === "[data-summary-nav]" ? { dataset: { summaryNav: "review" } } : null; } },
+  });
+  assert.strictEqual(mode, "review", "clicking waiting reviews chip must switch to Review mode");
+
+  summaryEl.listeners.get("click")[0]({
+    target: { closest(sel) { return sel === "[data-summary-nav]" ? { dataset: { summaryNav: "runs" } } : null; } },
+  });
+  assert.strictEqual(mapTab, "runs", "clicking active runs chip must switch to Runs tab");
+
+  setMapTab("summary");
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  deferRefreshPost = true;
+  refreshResponseMode = "202";
+  summaryEl.listeners.get("click")[0]({
+    target: { closest(sel) { return sel === "[data-summary-refresh]" ? {} : null; } },
+  });
+  assert.strictEqual(surfaceSummaryState.refreshing, true);
+  assert.ok(summaryEl.innerHTML.includes("disabled>Refreshing"), "Refresh button must disable while in-flight");
+  deferredRefreshResolvers.shift()();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.ok(
+    fetchLog.some(f => f.method === "POST" && f.url === "/api/session/summary/refresh"),
+    "clicking Refresh must POST /api/session/summary/refresh"
+  );
+  assert.strictEqual(surfaceSummaryState.refreshing, false);
+  assert.strictEqual(surfaceSummaryState.refreshError, "");
+  assert.ok(summaryEl.innerHTML.includes("Refresh queued"), summaryEl.innerHTML);
+
+  deferRefreshPost = false;
+  refreshResponseMode = "409";
+  summaryEl.listeners.get("click")[0]({
+    target: { closest(sel) { return sel === "[data-summary-refresh]" ? {} : null; } },
+  });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(surfaceSummaryState.refreshing, false);
+  assert.ok(summaryEl.innerHTML.includes("summary-refresh-error"), "409 must surface inline error");
+  assert.ok(summaryEl.innerHTML.includes("Refresh busy &lt;script&gt;x&lt;/script&gt;"), summaryEl.innerHTML);
+
+  const es = connectSessionStream();
+  hostSummaryFixture = {
+    goal: "Updated via SSE event",
+    in_progress: [],
+    done: ["Finished SSE milestone"],
+    next: [],
+    updated_at: 1796907300,
+  };
+  es.emit("summary_updated", {});
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.ok(summaryEl.innerHTML.includes("Updated via SSE event"), "summary_updated SSE must refresh summary");
+  assert.ok(!summaryEl.innerHTML.includes("data-summary-section=\"in_progress\""), "empty In progress section must be omitted");
+  assert.ok(!summaryEl.innerHTML.includes("data-summary-section=\"next\""), "empty Next section must be omitted");
+
+  hostSummaryFixture = {
+    goal: "Updated via session summary_updated_at",
+    in_progress: [],
+    done: [],
+    next: [],
+    updated_at: 1796907900,
+  };
+  applySessionState({
+    session_id: "sess-1",
+    surface_id: "surf-1",
+    surface_name: "surf-1",
+    repo: "repo-one",
+    model: "claude",
+    started_at: 1700000000,
+    effort: null,
+    effort_supported: false,
+    busy: false,
+    queued: 0,
+    last_seq: 2,
+    summary_updated_at: 1796907900,
+  }, false);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.ok(
+    summaryEl.innerHTML.includes("Updated via session summary_updated_at"),
+    "advancing session.summary_updated_at must refresh open Summary tab"
+  );
+
+  liveRuns = { generated_at: 2, repo: "repo-one", running: [], runs: [], skipped: [] };
+  liveRequests = [];
+  gitChangesCount = 0;
+  hostSummaryFixture = { goal: "", in_progress: [], done: [], next: [], updated_at: null };
+  await fetchSurfaceSummary({ force: true });
+  assert.ok(!summaryEl.innerHTML.includes("Live now"), "Live now must be omitted when all 4 counts are zero");
+  assert.ok(summaryEl.innerHTML.includes("Not updated yet"), summaryEl.innerHTML);
+  assert.ok(
+    summaryEl.innerHTML.includes("No rolling summary yet. It updates automatically as you work, or click Refresh to generate one now."),
+    summaryEl.innerHTML
+  );
+
+  liveRuns = {
+    generated_at: 3,
+    repo: "repo-one",
+    running: [{ id: "r-leak", key: "grp/r-leak", title: "Surf 1 run", started_at: 1700000000, turns: 1 }],
+    runs: [],
+    skipped: [],
+  };
+  gitChangesCount = 5;
+  deferHostSummary = true;
+  hostSummaryFixture = {
+    goal: "STALE SURF-1 SUMMARY THAT MUST BE DISCARDED",
+    in_progress: ["Stale item"],
+    done: [],
+    next: [],
+    updated_at: 1796908000,
+  };
+  const staleFetchPromise = fetchSurfaceSummary({ force: true });
+  assert.strictEqual(deferredHostSummaryResolvers.length, 1);
+
+  switchToSurfaceInPlace("surf-2");
+  assert.strictEqual(activeSurfaceId, "surf-2");
+  assert.strictEqual(surfaceSummaryState.data, null, "switching surfaces must reset surfaceSummaryState");
+  assert.ok(!summaryEl.innerHTML.includes("Live now"), "surf-1 live counts must not leak into surf-2");
+
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.ok(
+    fetchLog.some(f => f.method === "GET" && f.url === "/api/proxy/surf-2/api/session/summary"),
+    "switching to surf-2 while Summary tab is open must fetch proxied summary"
+  );
+  assert.ok(summaryEl.innerHTML.includes("Surface 2 isolated goal"), summaryEl.innerHTML);
+
+  deferredHostSummaryResolvers.shift()();
+  await staleFetchPromise;
+  await new Promise(r => setImmediate(r));
+  assert.ok(
+    !summaryEl.innerHTML.includes("STALE SURF-1 SUMMARY THAT MUST BE DISCARDED"),
+    "stale response from prior surfaceSwitchGeneration must be discarded"
+  );
+  assert.ok(summaryEl.innerHTML.includes("Surface 2 isolated goal"), summaryEl.innerHTML);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}

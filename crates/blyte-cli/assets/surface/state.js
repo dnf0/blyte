@@ -212,6 +212,21 @@
     let gitChangesCount = null;
     const gitChangesExpandedPaths = new Set();
     const gitChangesDiffs = new Map();
+    function createInitialSurfaceSummaryState() {
+      return {
+        status: "idle",
+        data: null,
+        error: "",
+        inFlight: false,
+        inFlightGen: null,
+        refreshing: false,
+        refreshQueued: false,
+        refreshError: "",
+        lastKnownUpdatedAt: null,
+        loadSeq: 0,
+      };
+    }
+    let surfaceSummaryState = createInitialSurfaceSummaryState();
     let openMapGroup = null;
     let selectedMapUnit = null;
     let selectedMapStructure = null;
@@ -1023,6 +1038,14 @@
         if (!Array.isArray(data.background_shells) || !data.background_shells.every(isValidShellSnap)) {
           return route + ": invalid field background_shells";
         }
+      }
+      if (
+        hasOwn(data, "summary_updated_at") &&
+        data.summary_updated_at !== null &&
+        data.summary_updated_at !== undefined &&
+        !isTimestamp(data.summary_updated_at)
+      ) {
+        return route + ": invalid field summary_updated_at";
       }
       return null;
     }
@@ -2993,6 +3016,11 @@
         gitChangesExpandedPaths.clear();
         gitChangesDiffs.clear();
       }
+      if (typeof resetSurfaceSummaryState === "function") {
+        resetSurfaceSummaryState();
+      } else {
+        surfaceSummaryState = createInitialSurfaceSummaryState();
+      }
       if (typeof closeSlashCmdPopover === "function") {
         closeSlashCmdPopover();
       }
@@ -3050,6 +3078,8 @@
         if (activityListEl) activityListEl.innerHTML = "";
         const readerEl = document.getElementById("report-reader");
         if (readerEl) readerEl.innerHTML = "";
+        const summaryEl = document.getElementById("summary-view");
+        if (summaryEl) summaryEl.innerHTML = "";
         const stoppedEl = document.getElementById("surface-stopped");
         if (stoppedEl) {
           stoppedEl.textContent = "";
@@ -3171,6 +3201,9 @@
         if (typeof checkProviderHealth === "function") checkProviderHealth(false);
         if ((mapTab === "system" || mapTab === "data") && typeof ensureMapLoaded === "function") {
           ensureMapLoaded();
+        }
+        if (mapTab === "summary" && typeof fetchSurfaceSummary === "function") {
+          fetchSurfaceSummary();
         }
         if (mapTab === "changes" && typeof fetchGitChanges === "function") {
           fetchGitChanges();
@@ -3989,6 +4022,9 @@
       }
       sessionState = data;
       syncTelemetryFromSession(data);
+      if (typeof syncSummaryFromSession === "function") {
+        syncSummaryFromSession(data);
+      }
       if (syncBusy) {
         hasAppliedInitialSession = true;
         if (typeof restoreAwayAttentionState === "function") {
@@ -4435,6 +4471,9 @@
         if (mapTab === "changes" && !gitChangesState && typeof fetchGitChanges === "function") {
           fetchGitChanges();
         }
+        if (mapTab === "summary" && surfaceSummaryState.status === "idle" && typeof fetchSurfaceSummary === "function") {
+          fetchSurfaceSummary();
+        }
         if (typeof renderMapChrome === "function") {
           renderMapChrome();
         }
@@ -4445,6 +4484,8 @@
         ensureMapLoaded();
       } else if (mapTab === "changes" && typeof fetchGitChanges === "function") {
         fetchGitChanges();
+      } else if (mapTab === "summary" && typeof fetchSurfaceSummary === "function") {
+        fetchSurfaceSummary({ background: Boolean(surfaceSummaryState.data) });
       }
       renderAll(true);
     }

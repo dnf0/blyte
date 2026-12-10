@@ -685,6 +685,44 @@
         });
       }
 
+      const summaryViewEl = document.getElementById("summary-view");
+      if (summaryViewEl) {
+        summaryViewEl.addEventListener("click", (e) => {
+          if (!e.target || typeof e.target.closest !== "function") return;
+          if (e.target.closest("[data-summary-refresh]")) {
+            if (typeof refreshSurfaceSummary === "function") {
+              refreshSurfaceSummary();
+            }
+            return;
+          }
+          if (e.target.closest("[data-summary-retry]")) {
+            if (typeof fetchSurfaceSummary === "function") {
+              fetchSurfaceSummary({ force: true });
+            }
+            return;
+          }
+          const navBtn = e.target.closest("[data-summary-nav]");
+          if (navBtn) {
+            const target = (navBtn.dataset && navBtn.dataset.summaryNav) ||
+              (typeof navBtn.getAttribute === "function" ? navBtn.getAttribute("data-summary-nav") : "");
+            if (target === "runs") {
+              setMapTab("runs");
+            } else if (target === "review") {
+              setNarrowPane("chat");
+              switchMode("review", null);
+            } else if (target === "prs") {
+              activeRequestsExpanded = true;
+              if (typeof renderRequestsPanel === "function") {
+                renderRequestsPanel(true);
+              }
+              setMapTab("runs");
+            } else if (target === "changes") {
+              setMapTab("changes");
+            }
+          }
+        });
+      }
+
       const mapChangesEl = document.getElementById("map-changes");
       if (mapChangesEl) {
         mapChangesEl.addEventListener("click", (e) => {
