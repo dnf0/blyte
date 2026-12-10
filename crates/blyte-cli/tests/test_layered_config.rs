@@ -793,3 +793,198 @@ fn surface_gh_user_rejects_internal_whitespace_and_control_chars() {
         "expected user config error naming path and gh_user, got: {user_err}"
     );
 }
+
+#[test]
+fn surface_gh_users_merges_normalizes_case_and_removes_across_layers() {
+    let tmp = TempDir::new().unwrap();
+    let user_cfg = tmp.path().join("user.toml");
+    let repo_dir = tmp.path().join("repo");
+    let explicit_cfg = tmp.path().join("explicit.toml");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let empty = load_layered_from(&repo_dir, None, None).unwrap();
+    assert!(empty.config.surface.gh_users.is_empty());
+
+    std::fs::write(
+        &user_cfg,
+        r#"
+[surface.gh_users]
+"  DNF0  " = "  dnf0  "
+Acme-Corp = "work-acct"
+Legacy-Org = "oldacct"
+"#,
+    )
+    .unwrap();
+    std::fs::write(repo_dir.join("blyte.toml"), "[dispatch]\ngate = \"true\"\n").unwrap();
+
+    let from_user = load_layered_from(&repo_dir, Some(&user_cfg), None).unwrap();
+    assert_eq!(from_user.config.surface.gh_users.len(), 3);
+    assert_eq!(
+        from_user
+            .config
+            .surface
+            .gh_users
+            .get("dnf0")
+            .map(String::as_str),
+        Some("dnf0")
+    );
+    assert_eq!(
+        from_user
+            .config
+            .surface
+            .gh_users
+            .get("acme-corp")
+            .map(String::as_str),
+        Some("work-acct")
+    );
+    assert_eq!(
+        from_user
+            .config
+            .surface
+            .gh_users
+            .get("legacy-org")
+            .map(String::as_str),
+        Some("oldacct")
+    );
+
+    std::fs::write(
+        repo_dir.join("blyte.toml"),
+        r#"
+[surface.gh_users]
+ACME-CORP = "  work-repo\t"
+legacy-org = ""
+Partner-Org = "partner"
+"#,
+    )
+    .unwrap();
+
+    let from_repo = load_layered_from(&repo_dir, Some(&user_cfg), None).unwrap();
+    assert_eq!(from_repo.config.surface.gh_users.len(), 3);
+    assert_eq!(
+        from_repo
+            .config
+            .surface
+            .gh_users
+            .get("dnf0")
+            .map(String::as_str),
+        Some("dnf0")
+    );
+    assert_eq!(
+        from_repo
+            .config
+            .surface
+            .gh_users
+            .get("acme-corp")
+            .map(String::as_str),
+        Some("work-repo")
+    );
+    assert!(!from_repo.config.surface.gh_users.contains_key("legacy-org"));
+    assert_eq!(
+        from_repo
+            .config
+            .surface
+            .gh_users
+            .get("partner-org")
+            .map(String::as_str),
+        Some("partner")
+    );
+
+    std::fs::write(
+        &explicit_cfg,
+        r#"
+[surface.gh_users]
+DNF0 = "   \t "
+partner-org = "partner-override"
+"#,
+    )
+    .unwrap();
+
+    let from_explicit = load_layered_from(&repo_dir, Some(&user_cfg), Some(&explicit_cfg)).unwrap();
+    assert_eq!(from_explicit.config.surface.gh_users.len(), 2);
+    assert!(!from_explicit.config.surface.gh_users.contains_key("dnf0"));
+    assert_eq!(
+        from_explicit
+            .config
+            .surface
+            .gh_users
+            .get("acme-corp")
+            .map(String::as_str),
+        Some("work-repo")
+    );
+    assert_eq!(
+        from_explicit
+            .config
+            .surface
+            .gh_users
+            .get("partner-org")
+            .map(String::as_str),
+        Some("partner-override")
+    );
+
+    std::fs::write(
+        repo_dir.join("blyte.toml"),
+        "[surface.gh_users]\nnonexistent = \"\"\n",
+    )
+    .unwrap();
+    let cleared_only = load_layered_from(&repo_dir, None, None).unwrap();
+    assert!(cleared_only.config.surface.gh_users.is_empty());
+}
+
+#[test]
+fn surface_gh_users_rejects_empty_owner_whitespace_and_control_chars() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let repo_toml = repo_dir.join("blyte.toml");
+
+    let bad_owners = [
+        "\"\" = \"dnf0\"",
+        "\"   \\t \" = \"dnf0\"",
+        "\"my org\" = \"dnf0\"",
+        "\"my\\torg\" = \"dnf0\"",
+        "\"my\\u00a0org\" = \"dnf0\"",
+        "\"org\\n\" = \"dnf0\"",
+        "\"my\\norg\" = \"dnf0\"",
+        "\"my\\rorg\" = \"dnf0\"",
+        "\"my\\u0000org\" = \"dnf0\"",
+        "\"\\u001borg\" = \"dnf0\"",
+    ];
+
+    for entry in bad_owners {
+        std::fs::write(&repo_toml, format!("[surface.gh_users]\n{entry}\n")).unwrap();
+        let err = load_layered_from(&repo_dir, None, None).unwrap_err();
+        assert!(
+            err.contains(&repo_toml.display().to_string()) && err.contains("gh_users"),
+            "expected config error naming path and gh_users for owner entry {entry}, got: {err}"
+        );
+    }
+
+    let bad_users = [
+        "dnf0 = \"dn f0\"",
+        "dnf0 = \"dn\\tf0\"",
+        "dnf0 = \"dn\\u00a0f0\"",
+        "dnf0 = \"dnf0\\n\"",
+        "dnf0 = \"dn\\nf0\"",
+        "dnf0 = \"dn\\rf0\"",
+        "dnf0 = \"dn\\u0000f0\"",
+        "dnf0 = \"\\u001bdnf0\"",
+    ];
+
+    for entry in bad_users {
+        std::fs::write(&repo_toml, format!("[surface.gh_users]\n{entry}\n")).unwrap();
+        let err = load_layered_from(&repo_dir, None, None).unwrap_err();
+        assert!(
+            err.contains(&repo_toml.display().to_string()) && err.contains("gh_users"),
+            "expected config error naming path and gh_users for user entry {entry}, got: {err}"
+        );
+    }
+
+    std::fs::remove_file(&repo_toml).unwrap();
+    let bad_user_cfg = tmp.path().join("bad-user.toml");
+    std::fs::write(&bad_user_cfg, "[surface.gh_users]\ndnf0 = \"bad user\"\n").unwrap();
+    let user_err = load_layered_from(&repo_dir, Some(&bad_user_cfg), None).unwrap_err();
+    assert!(
+        user_err.contains(&bad_user_cfg.display().to_string()) && user_err.contains("gh_users"),
+        "expected user config error naming path and gh_users, got: {user_err}"
+    );
+}
