@@ -30517,3 +30517,74 @@ assert.ok(!threadEl.children[3].innerHTML.includes("entry-error-count"));
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn live_blyte_tool_finished_triggers_immediate_runs_refresh() {
+    let harness = r##"
+let runsFetchCalls = 0;
+const assert = require("assert");
+globalThis.document = {
+  visibilityState: "visible",
+  getElementById() { return null; },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+globalThis.fetch = async (url) => {
+  if (String(url).startsWith("/api/runs")) {
+    runsFetchCalls += 1;
+    return {
+      ok: true,
+      status: 200,
+      headers: { get() { return "application/json"; } },
+      async json() { return { running: [], runs: [], skipped: [] }; },
+    };
+  }
+  return {
+    ok: true,
+    status: 200,
+    headers: { get() { return "application/json"; } },
+    async json() { return {}; },
+  };
+};
+
+(async () => {
+  initialEventsLoaded = true;
+  const flush = () => new Promise(resolve => setTimeout(resolve, 10));
+  const ts = 1796919000;
+  applyLogEntries([
+    { seq: 301, kind: "tool_finished", ts, name: "blyte", summary: "started R1", is_error: false },
+  ], { isReplay: true });
+  await flush();
+  assert.strictEqual(runsFetchCalls, 0, "replayed blyte tool_finished must not trigger immediate fetchRuns");
+
+  applyLogEntries([
+    { seq: 302, kind: "tool_finished", ts, name: "read", summary: "read file", is_error: false },
+  ], { isReplay: false });
+  await flush();
+  assert.strictEqual(runsFetchCalls, 0, "non-run tool_finished must not trigger immediate fetchRuns");
+
+  applyLogEntries([
+    { seq: 303, kind: "tool_finished", ts, name: "blyte", summary: "started R2", is_error: false },
+  ], { isReplay: false });
+  await flush();
+  assert.strictEqual(runsFetchCalls, 1, "live blyte tool_finished must trigger immediate fetchRuns");
+
+  applyLogEntries([
+    { seq: 304, kind: "tool_finished", ts, name: "publish", summary: "https://github.com/o/r/pull/1", is_error: false },
+  ], { isReplay: false });
+  await flush();
+  assert.strictEqual(runsFetchCalls, 2, "live publish tool_finished must trigger immediate fetchRuns");
+
+  applyLogEntries([
+    { seq: 305, kind: "tool_finished", ts, name: "land", summary: "Merged PR #1", is_error: false },
+  ], { isReplay: false });
+  await flush();
+  assert.strictEqual(runsFetchCalls, 3, "live land tool_finished must trigger immediate fetchRuns");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
