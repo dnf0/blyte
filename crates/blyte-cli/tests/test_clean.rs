@@ -2363,3 +2363,130 @@ fn test_clean_keeps_conflict_and_check_failed_combine_worktrees_at_base() {
         "check_failed combine worktree must remain kept even with 0 idle days"
     );
 }
+
+#[test]
+fn test_low_disk_guard_env_disable_and_auto_prune_on_combine_and_dispatch() {
+    let repo = init_repo();
+    let root = repo.path();
+    write_file(&root.join("blyte.toml"), "[dispatch]\ngate = \"true\"\n");
+    git(root, &["add", "-f", "blyte.toml"]);
+    git(root, &["commit", "-qm", "add blyte.toml", "--no-gpg-sign"]);
+    let base = git(root, &["rev-parse", "HEAD"]);
+
+    git(root, &["checkout", "-qb", "wip/R1"]);
+    write_file(&root.join("feature.txt"), "hello\n");
+    git(root, &["add", "feature.txt"]);
+    git(
+        root,
+        &["commit", "-qm", "feat: add feature", "--no-gpg-sign"],
+    );
+    git(root, &["checkout", "-q", "main"]);
+
+    let wt = root.join(".wt");
+    write_file(
+        &wt.join("R1.start.json"),
+        &serde_json::json!({
+            "id": "R1",
+            "request": "req-disk",
+            "base": "main",
+            "base_sha": base,
+            "started_at": 100,
+        })
+        .to_string(),
+    );
+    write_file(
+        &wt.join("R1.json"),
+        &serde_json::json!({
+            "id": "R1",
+            "outcome": "verified",
+            "branch": "wip/R1",
+        })
+        .to_string(),
+    );
+
+    let land_target = wt.join("land-target");
+    let base_target = wt.join("base-check").join("target");
+    let sccache = wt.join("sccache");
+    write_file(&land_target.join("blob.bin"), "land-cache-bytes");
+    write_file(&base_target.join("blob.bin"), "base-cache-bytes");
+    write_file(&sccache.join("blob.bin"), "sccache-bytes");
+
+    let run_with_env = |args: &[&str], env_val: &str| {
+        let env_dir = tempfile::tempdir().unwrap();
+        Command::new(env!("CARGO_BIN_EXE_blyte"))
+            .args(args)
+            .current_dir(root)
+            .env_remove("BLYTE_MODEL_SHELL")
+            .env("BLYTE_NO_UPDATE_CHECK", "1")
+            .env("BLYTE_SKIP_AUTH_HEALTH_CHECK", "1")
+            .env("BLYTE_MIN_FREE_BYTES", env_val)
+            .env("BLYTE_ENV_FILE", "")
+            .env("BLYTE_STATE_DIR", env_dir.path().join("state"))
+            .env("BLYTE_GATE_SLOT_DIR", env_dir.path().join("slots"))
+            .env("HOME", env_dir.path().join("home"))
+            .env("XDG_CONFIG_HOME", env_dir.path().join("home/.config"))
+            .output()
+            .unwrap()
+    };
+
+    let disabled_combine = run_with_env(&["combine", "req-disk"], "0");
+    assert!(
+        disabled_combine.status.success(),
+        "combine with BLYTE_MIN_FREE_BYTES=0 should succeed; stderr: {}",
+        String::from_utf8_lossy(&disabled_combine.stderr)
+    );
+    assert!(
+        land_target.exists() && base_target.exists() && sccache.exists(),
+        "BLYTE_MIN_FREE_BYTES=0 must disable low-disk cache pruning"
+    );
+
+    std::fs::remove_file(wt.join("combined").join("req-disk.json")).unwrap();
+    git(
+        root,
+        &["worktree", "remove", "--force", ".wt/combine-req-disk"],
+    );
+    git(root, &["branch", "-D", "blyte/req-disk"]);
+
+    let low_disk_combine = run_with_env(&["combine", "req-disk"], &u64::MAX.to_string());
+    let low_stderr = String::from_utf8_lossy(&low_disk_combine.stderr);
+    assert!(
+        !land_target.exists() && !base_target.exists() && !sccache.exists(),
+        "low-disk combine should prune all unlocked build caches; stderr: {low_stderr}"
+    );
+    assert!(
+        low_stderr.contains("blyte: low disk space") && low_stderr.contains("pruned"),
+        "low-disk combine should print prune notice to stderr; stderr: {low_stderr}"
+    );
+
+    write_file(&land_target.join("blob.bin"), "land-cache-bytes");
+    write_file(&base_target.join("blob.bin"), "base-cache-bytes");
+    write_file(&sccache.join("blob.bin"), "sccache-bytes");
+
+    let disabled_dispatch = run_with_env(
+        &["dispatch", "D0", "missing-task.md", "--gate", "true"],
+        "0",
+    );
+    assert!(!disabled_dispatch.status.success());
+    assert!(
+        land_target.exists() && base_target.exists() && sccache.exists(),
+        "dispatch with BLYTE_MIN_FREE_BYTES=0 must not prune caches"
+    );
+
+    let low_disk_dispatch = run_with_env(
+        &["dispatch", "D1", "missing-task.md", "--gate", "true"],
+        &u64::MAX.to_string(),
+    );
+    let dispatch_stderr = String::from_utf8_lossy(&low_disk_dispatch.stderr);
+    assert!(
+        !land_target.exists() && !base_target.exists() && !sccache.exists(),
+        "low-disk dispatch should prune unlocked build caches before worktree creation; stderr: {dispatch_stderr}"
+    );
+    assert!(
+        dispatch_stderr.contains("blyte: low disk space") && dispatch_stderr.contains("pruned"),
+        "low-disk dispatch should print prune notice to stderr; stderr: {dispatch_stderr}"
+    );
+    assert!(
+        !wt.join("D1").exists(),
+        "dispatch must not create a worktree when failing pre-flight"
+    );
+}

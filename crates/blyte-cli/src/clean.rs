@@ -3257,6 +3257,228 @@ pub fn clean_caches_with_config(
     (freed_bytes, had_errors)
 }
 
+/// Number of bytes in one gibibyte (`1024^3`).
+pub const GIB_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Default available-disk threshold below which build caches are automatically pruned (5 GiB).
+pub const DEFAULT_MIN_FREE_BYTES: u64 = 5 * GIB_BYTES;
+
+/// Default hard minimum available-disk floor required after cache pruning (2 GiB).
+pub const DEFAULT_HARD_MIN_FREE_BYTES: u64 = 2 * GIB_BYTES;
+
+/// Environment variable overriding the minimum free disk space threshold in bytes (`0` disables).
+pub const MIN_FREE_BYTES_ENV: &str = "BLYTE_MIN_FREE_BYTES";
+
+/// Environment variable overriding the minimum free disk space threshold in GiB (`0` disables).
+pub const MIN_FREE_GIB_ENV: &str = "BLYTE_MIN_FREE_GIB";
+
+/// Returns available disk space in bytes for unprivileged users on the filesystem containing `path`.
+#[cfg(unix)]
+pub fn available_disk_bytes(path: &Path) -> Result<u64, String> {
+    use std::ffi::CString;
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|e| format!("invalid path {}: {e}", path.display()))?;
+    let mut stat = MaybeUninit::<libc::statvfs>::zeroed();
+    // SAFETY: `c_path` is a valid NUL-terminated path and `stat` points to writable `statvfs` storage.
+    let ret = unsafe { libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) };
+    if ret != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("statvfs failed for {}: {err}", path.display()));
+    }
+    // SAFETY: `libc::statvfs` returned 0, so `stat` has been initialized by the OS.
+    let stat = unsafe { stat.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
+    let block_size = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    #[allow(clippy::unnecessary_cast)]
+    let avail_blocks = stat.f_bavail as u64;
+    Ok(avail_blocks.saturating_mul(block_size))
+}
+
+/// Fallback disk space probe on non-Unix platforms (reports unbounded free space).
+#[cfg(not(unix))]
+pub fn available_disk_bytes(_path: &Path) -> Result<u64, String> {
+    Ok(u64::MAX)
+}
+
+fn format_disk_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    let (val, unit) = if b >= GIB {
+        (b / GIB, "GiB")
+    } else if b >= MIB {
+        (b / MIB, "MiB")
+    } else if b >= KIB {
+        (b / KIB, "KiB")
+    } else {
+        return format!("{bytes} B");
+    };
+
+    let s = if val >= 100.0 {
+        format!("{val:.0}")
+    } else {
+        let formatted = format!("{val:.1}");
+        formatted
+            .strip_suffix(".0")
+            .unwrap_or(&formatted)
+            .to_string()
+    };
+    format!("{s} {unit}")
+}
+
+/// Resolves the effective minimum free disk space threshold in bytes using `lookup` for overrides.
+///
+/// Checks `BLYTE_MIN_FREE_BYTES` first, then `BLYTE_MIN_FREE_GIB`, falling back to `default_bytes`.
+/// A resolved value of `0` disables the low-disk guard.
+pub fn resolve_min_free_bytes_with<F>(default_bytes: u64, lookup: F) -> Result<u64, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(raw) = lookup(MIN_FREE_BYTES_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.parse::<u64>().map_err(|_| {
+                format!(
+                    "invalid {MIN_FREE_BYTES_ENV} value {trimmed:?}: expected a non-negative integer number of bytes"
+                )
+            });
+        }
+    }
+    if let Some(raw) = lookup(MIN_FREE_GIB_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if let Ok(gib) = trimmed.parse::<u64>() {
+                return Ok(gib.saturating_mul(GIB_BYTES));
+            }
+            if let Ok(gib) = trimmed.parse::<f64>() {
+                if gib.is_finite() && gib >= 0.0 {
+                    let bytes = gib * (GIB_BYTES as f64);
+                    if bytes >= (u64::MAX as f64) {
+                        return Ok(u64::MAX);
+                    }
+                    return Ok(bytes.round() as u64);
+                }
+            }
+            return Err(format!(
+                "invalid {MIN_FREE_GIB_ENV} value {trimmed:?}: expected a non-negative number of GiB"
+            ));
+        }
+    }
+    Ok(default_bytes)
+}
+
+fn resolve_min_free_bytes(default_bytes: u64) -> Result<u64, String> {
+    let read_env = |name: &str| match std::env::var(name) {
+        Ok(val) => Ok(Some(val)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("invalid {name} value: expected valid UTF-8"))
+        }
+    };
+    let bytes_val = read_env(MIN_FREE_BYTES_ENV)?;
+    let gib_val = read_env(MIN_FREE_GIB_ENV)?;
+    resolve_min_free_bytes_with(default_bytes, |name| {
+        if name == MIN_FREE_BYTES_ENV {
+            bytes_val.clone()
+        } else if name == MIN_FREE_GIB_ENV {
+            gib_val.clone()
+        } else {
+            None
+        }
+    })
+}
+
+/// Checks available disk space for `main_root`, auto-pruning unlocked build caches when low and
+/// failing fast if free space remains below the hard floor.
+///
+/// Honors `BLYTE_MIN_FREE_BYTES` and `BLYTE_MIN_FREE_GIB` environment overrides (with `0` disabling
+/// the guard). Returns `Ok(())` immediately without touching caches when available space is at
+/// least the effective threshold.
+pub fn ensure_disk_space_or_prune_caches(
+    main_root: &Path,
+    min_free_bytes: u64,
+) -> Result<(), String> {
+    let mut stderr = std::io::stderr();
+    ensure_disk_space_or_prune_caches_to(main_root, min_free_bytes, &mut stderr)
+}
+
+/// Like [`ensure_disk_space_or_prune_caches`], writing any prune notice or probe warning to `notice_out`.
+pub fn ensure_disk_space_or_prune_caches_to<W: std::io::Write>(
+    main_root: &Path,
+    min_free_bytes: u64,
+    notice_out: &mut W,
+) -> Result<(), String> {
+    let threshold = resolve_min_free_bytes(min_free_bytes)?;
+    ensure_disk_space_or_prune_caches_with(main_root, threshold, available_disk_bytes, notice_out)
+}
+
+/// Injectable low-disk auto-prune guard used by [`ensure_disk_space_or_prune_caches`] and tests.
+pub fn ensure_disk_space_or_prune_caches_with<F, W>(
+    main_root: &Path,
+    min_free_bytes: u64,
+    mut probe: F,
+    notice_out: &mut W,
+) -> Result<(), String>
+where
+    F: FnMut(&Path) -> Result<u64, String>,
+    W: std::io::Write,
+{
+    if min_free_bytes == 0 {
+        return Ok(());
+    }
+
+    let available_before = match probe(main_root) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let _ = writeln!(
+                notice_out,
+                "blyte: warning: could not check available disk space for {}: {err}",
+                main_root.display()
+            );
+            return Ok(());
+        }
+    };
+
+    if available_before >= min_free_bytes {
+        return Ok(());
+    }
+
+    let (freed_bytes, _had_errors) =
+        clean_caches_with_config(main_root, true, CachePruneConfig::default(), false, true);
+
+    if freed_bytes > 0 {
+        let _ = writeln!(
+            notice_out,
+            "blyte: low disk space ({} free); pruned {} of build caches",
+            format_disk_bytes(available_before),
+            format_disk_bytes(freed_bytes),
+        );
+    }
+
+    let available_after = match probe(main_root) {
+        Ok(bytes) => bytes,
+        Err(_) => available_before.saturating_add(freed_bytes),
+    };
+
+    let hard_floor = DEFAULT_HARD_MIN_FREE_BYTES.min(min_free_bytes);
+    if available_after < hard_floor {
+        return Err(format!(
+            "insufficient disk space ({} free after pruning caches); free space or run 'blyte clean --all --caches' before retrying",
+            format_disk_bytes(available_after),
+        ));
+    }
+
+    Ok(())
+}
+
 /// Cleans one repository, optionally also reclaiming build caches when `include_caches` is true.
 pub fn clean_repo_with_caches(
     root: &Path,
@@ -5224,5 +5446,317 @@ mod tests {
             !wt_dir.join("clean.log").exists(),
             "test binary must not create .wt/clean.log"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn available_disk_bytes_probes_existing_dir_and_errors_on_missing_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let avail = super::available_disk_bytes(tmp.path())
+            .expect("available_disk_bytes should succeed on existing tempdir");
+        assert!(avail > 0, "expected positive available disk bytes");
+
+        let missing = tmp.path().join("does-not-exist-for-statvfs");
+        let err = super::available_disk_bytes(&missing)
+            .expect_err("available_disk_bytes should fail for missing path");
+        assert!(
+            err.contains("statvfs failed"),
+            "unexpected statvfs error: {err}"
+        );
+    }
+
+    #[test]
+    fn resolve_min_free_bytes_with_handles_env_overrides_and_errors() {
+        use super::{
+            resolve_min_free_bytes_with, DEFAULT_MIN_FREE_BYTES, GIB_BYTES, MIN_FREE_BYTES_ENV,
+            MIN_FREE_GIB_ENV,
+        };
+
+        let none = resolve_min_free_bytes_with(DEFAULT_MIN_FREE_BYTES, |_| None).unwrap();
+        assert_eq!(none, DEFAULT_MIN_FREE_BYTES);
+
+        let zero_bytes = resolve_min_free_bytes_with(DEFAULT_MIN_FREE_BYTES, |k| {
+            (k == MIN_FREE_BYTES_ENV).then(|| "0".to_string())
+        })
+        .unwrap();
+        assert_eq!(zero_bytes, 0);
+
+        let custom_bytes = resolve_min_free_bytes_with(DEFAULT_MIN_FREE_BYTES, |k| match k {
+            MIN_FREE_BYTES_ENV => Some("123456".to_string()),
+            MIN_FREE_GIB_ENV => Some("10".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(custom_bytes, 123_456);
+
+        let zero_gib = resolve_min_free_bytes_with(DEFAULT_MIN_FREE_BYTES, |k| {
+            (k == MIN_FREE_GIB_ENV).then(|| "0".to_string())
+        })
+        .unwrap();
+        assert_eq!(zero_gib, 0);
+
+        let int_gib = resolve_min_free_bytes_with(DEFAULT_MIN_FREE_BYTES, |k| {
+            (k == MIN_FREE_GIB_ENV).then(|| "3".to_string())
+        })
+        .unwrap();
+        assert_eq!(int_gib, 3 * GIB_BYTES);
+
+        let frac_gib = resolve_min_free_bytes_with(DEFAULT_MIN_FREE_BYTES, |k| {
+            (k == MIN_FREE_GIB_ENV).then(|| "1.5".to_string())
+        })
+        .unwrap();
+        assert_eq!(frac_gib, GIB_BYTES + GIB_BYTES / 2);
+
+        let bad_bytes = resolve_min_free_bytes_with(DEFAULT_MIN_FREE_BYTES, |k| {
+            (k == MIN_FREE_BYTES_ENV).then(|| "nope".to_string())
+        })
+        .unwrap_err();
+        assert!(bad_bytes.contains(MIN_FREE_BYTES_ENV), "{bad_bytes}");
+
+        let bad_gib = resolve_min_free_bytes_with(DEFAULT_MIN_FREE_BYTES, |k| {
+            (k == MIN_FREE_GIB_ENV).then(|| "-2".to_string())
+        })
+        .unwrap_err();
+        assert!(bad_gib.contains(MIN_FREE_GIB_ENV), "{bad_gib}");
+    }
+
+    fn create_sample_caches(
+        root: &std::path::Path,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let wt = root.join(".wt");
+        let land_target = wt.join("land-target");
+        let base_target = wt.join("base-check").join("target");
+        let sccache = wt.join("sccache");
+        std::fs::create_dir_all(&land_target).unwrap();
+        std::fs::create_dir_all(&base_target).unwrap();
+        std::fs::create_dir_all(&sccache).unwrap();
+        std::fs::write(land_target.join("artifact.bin"), vec![1u8; 4096]).unwrap();
+        std::fs::write(base_target.join("artifact.bin"), vec![2u8; 4096]).unwrap();
+        std::fs::write(sccache.join("entry.bin"), vec![3u8; 4096]).unwrap();
+        (land_target, base_target, sccache)
+    }
+
+    #[test]
+    fn ensure_disk_space_healthy_disk_does_not_touch_caches() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (land_target, base_target, sccache) = create_sample_caches(tmp.path());
+        let mut notice = Vec::new();
+        let mut calls = 0usize;
+
+        let res = super::ensure_disk_space_or_prune_caches_with(
+            tmp.path(),
+            super::DEFAULT_MIN_FREE_BYTES,
+            |_p| {
+                calls += 1;
+                Ok(10 * super::GIB_BYTES)
+            },
+            &mut notice,
+        );
+
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(calls, 1, "healthy disk should probe only once");
+        assert!(notice.is_empty(), "healthy disk should emit no notice");
+        assert!(land_target.exists(), ".wt/land-target must be untouched");
+        assert!(
+            base_target.exists(),
+            ".wt/base-check/target must be untouched"
+        );
+        assert!(sccache.exists(), ".wt/sccache must be untouched");
+    }
+
+    #[test]
+    fn ensure_disk_space_low_disk_prunes_unlocked_caches_and_recovers() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (land_target, base_target, sccache) = create_sample_caches(tmp.path());
+        let mut notice = Vec::new();
+        let mut calls = 0usize;
+
+        let res = super::ensure_disk_space_or_prune_caches_with(
+            tmp.path(),
+            super::DEFAULT_MIN_FREE_BYTES,
+            |_p| {
+                calls += 1;
+                if calls == 1 {
+                    Ok(super::GIB_BYTES)
+                } else {
+                    Ok(3 * super::GIB_BYTES)
+                }
+            },
+            &mut notice,
+        );
+
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(calls, 2, "low disk should re-probe after pruning");
+        assert!(!land_target.exists(), ".wt/land-target should be pruned");
+        assert!(
+            !base_target.exists(),
+            ".wt/base-check/target should be pruned"
+        );
+        assert!(!sccache.exists(), ".wt/sccache should be pruned");
+
+        let notice_str = String::from_utf8(notice).unwrap();
+        assert!(
+            notice_str
+                .contains("blyte: low disk space (1 GiB free); pruned 12 KiB of build caches"),
+            "unexpected notice: {notice_str:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_disk_space_low_disk_preserves_locked_caches_while_pruning_unlocked() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (land_target, base_target, sccache) = create_sample_caches(tmp.path());
+        let land_lock = tmp.path().join(".wt").join("land-check.lock");
+        let base_lock = tmp.path().join(".wt").join("base-check.lock");
+        let _land_guard = super::try_acquire_worktree_lock(&land_lock)
+            .unwrap()
+            .expect("acquire land-check.lock");
+        let _base_guard = super::try_acquire_worktree_lock(&base_lock)
+            .unwrap()
+            .expect("acquire base-check.lock");
+
+        let mut notice = Vec::new();
+        let mut calls = 0usize;
+        let res = super::ensure_disk_space_or_prune_caches_with(
+            tmp.path(),
+            super::DEFAULT_MIN_FREE_BYTES,
+            |_p| {
+                calls += 1;
+                if calls == 1 {
+                    Ok(super::GIB_BYTES)
+                } else {
+                    Ok(3 * super::GIB_BYTES)
+                }
+            },
+            &mut notice,
+        );
+
+        assert!(res.is_ok(), "{res:?}");
+        assert!(
+            land_target.exists(),
+            "locked .wt/land-target must never be removed"
+        );
+        assert!(
+            base_target.exists(),
+            "locked .wt/base-check/target must never be removed"
+        );
+        assert!(!sccache.exists(), "unlocked .wt/sccache should be pruned");
+
+        let notice_str = String::from_utf8(notice).unwrap();
+        assert!(
+            notice_str.contains("pruned 4 KiB of build caches"),
+            "unexpected notice: {notice_str:?}"
+        );
+    }
+
+    #[test]
+    fn ensure_disk_space_still_below_hard_floor_after_pruning_fails_fast() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (land_target, base_target, sccache) = create_sample_caches(tmp.path());
+        let mut notice = Vec::new();
+
+        let err = super::ensure_disk_space_or_prune_caches_with(
+            tmp.path(),
+            super::DEFAULT_MIN_FREE_BYTES,
+            |_p| Ok(super::GIB_BYTES + super::GIB_BYTES / 2),
+            &mut notice,
+        )
+        .expect_err("disk remaining below 2 GiB hard floor must fail fast");
+
+        assert!(
+            !land_target.exists(),
+            "caches should have been pruned before failing"
+        );
+        assert!(
+            !base_target.exists(),
+            "caches should have been pruned before failing"
+        );
+        assert!(
+            !sccache.exists(),
+            "caches should have been pruned before failing"
+        );
+        assert!(
+            err.contains("insufficient disk space (1.5 GiB free after pruning caches)"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.contains("blyte clean --all --caches"),
+            "error must include actionable recovery hint: {err}"
+        );
+    }
+
+    #[test]
+    fn ensure_disk_space_custom_threshold_below_default_hard_floor_uses_custom_floor() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let one_gib = super::GIB_BYTES;
+        let mut notice = Vec::new();
+
+        let ok = super::ensure_disk_space_or_prune_caches_with(
+            tmp.path(),
+            one_gib,
+            |_p| Ok(one_gib + one_gib / 5),
+            &mut notice,
+        );
+        assert!(
+            ok.is_ok(),
+            "above custom 1 GiB threshold should pass: {ok:?}"
+        );
+
+        let mut calls = 0usize;
+        let recovered = super::ensure_disk_space_or_prune_caches_with(
+            tmp.path(),
+            one_gib,
+            |_p| {
+                calls += 1;
+                if calls == 1 {
+                    Ok(one_gib / 2)
+                } else {
+                    Ok(one_gib)
+                }
+            },
+            &mut notice,
+        );
+        assert!(
+            recovered.is_ok(),
+            "recovering to custom 1 GiB threshold (below 2 GiB default floor) should pass: {recovered:?}"
+        );
+
+        let err = super::ensure_disk_space_or_prune_caches_with(
+            tmp.path(),
+            one_gib,
+            |_p| Ok(one_gib / 2),
+            &mut notice,
+        )
+        .expect_err("remaining below custom 1 GiB floor must fail");
+        assert!(
+            err.contains("insufficient disk space (512 MiB free after pruning caches)"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn ensure_disk_space_zero_threshold_disables_check_cleanly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (land_target, base_target, sccache) = create_sample_caches(tmp.path());
+        let mut notice = Vec::new();
+        let mut probe_called = false;
+
+        let res = super::ensure_disk_space_or_prune_caches_with(
+            tmp.path(),
+            0,
+            |_p| {
+                probe_called = true;
+                Ok(0)
+            },
+            &mut notice,
+        );
+
+        assert!(res.is_ok(), "{res:?}");
+        assert!(!probe_called, "disabled guard must not invoke disk probe");
+        assert!(notice.is_empty(), "disabled guard must emit no notice");
+        assert!(land_target.exists());
+        assert!(base_target.exists());
+        assert!(sccache.exists());
     }
 }

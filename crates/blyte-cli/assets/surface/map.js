@@ -1446,6 +1446,9 @@
 
     function invalidateGitChangesState() {
       gitChangesLoadSeq += 1;
+      gitChangesLoadGeneration = null;
+      gitChangesRefreshPromise = null;
+      gitChangesRefreshGeneration = null;
       gitChangesState = null;
       gitChangesCount = null;
       gitChangesExpandedPaths.clear();
@@ -1540,10 +1543,77 @@
       }
     }
 
+    function refreshGitChangesCount() {
+      if (pollingStopped || typeof fetch !== "function") {
+        return Promise.resolve();
+      }
+      const reqGen = surfaceSwitchGeneration;
+      if (gitChangesRefreshPromise && gitChangesRefreshGeneration === reqGen) {
+        return gitChangesRefreshPromise;
+      }
+      if (gitChangesState && gitChangesState.status === "loading" && gitChangesLoadGeneration === reqGen) {
+        return Promise.resolve();
+      }
+      const reqSeq = ++gitChangesLoadSeq;
+      gitChangesRefreshGeneration = reqGen;
+      let promise = null;
+      promise = (async () => {
+        let res;
+        try {
+          res = await authFetch(apiUrl("/api/git/changes"));
+        } catch (_) {
+          return;
+        }
+        if (reqGen !== surfaceSwitchGeneration || reqSeq !== gitChangesLoadSeq || pollingStopped) {
+          return;
+        }
+        if (!res || !res.ok) {
+          return;
+        }
+        let data;
+        try {
+          data = await res.json();
+        } catch (_) {
+          return;
+        }
+        if (reqGen !== surfaceSwitchGeneration || reqSeq !== gitChangesLoadSeq || pollingStopped) {
+          return;
+        }
+        if (!isPlainObject(data) || typeof data.is_git !== "boolean" || !Array.isArray(data.files)) {
+          return;
+        }
+        gitChangesState = { status: "ok", data };
+        gitChangesCount = data.is_git ? data.files.length : 0;
+        const validPaths = new Set(data.files.map(f => isPlainObject(f) && typeof f.path === "string" ? f.path : ""));
+        for (const p of Array.from(gitChangesExpandedPaths)) {
+          if (!validPaths.has(p)) {
+            gitChangesExpandedPaths.delete(p);
+          }
+        }
+        updateChangesTabBadge();
+        if (mapTab === "changes") {
+          gitChangesDiffs.clear();
+          renderMapChrome();
+          renderChangesTab();
+          for (const p of Array.from(gitChangesExpandedPaths)) {
+            fetchGitFileDiff(p);
+          }
+        }
+      })().finally(() => {
+        if (gitChangesRefreshPromise === promise) {
+          gitChangesRefreshPromise = null;
+          gitChangesRefreshGeneration = null;
+        }
+      });
+      gitChangesRefreshPromise = promise;
+      return promise;
+    }
+
     async function fetchGitChanges() {
       if (typeof fetch !== "function") return;
       const reqGen = surfaceSwitchGeneration;
       const reqSeq = ++gitChangesLoadSeq;
+      gitChangesLoadGeneration = reqGen;
       gitChangesState = { status: "loading" };
       gitChangesDiffs.clear();
       renderMapChrome();

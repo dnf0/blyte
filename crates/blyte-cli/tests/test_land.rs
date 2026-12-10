@@ -1801,7 +1801,15 @@ fn run_land_check_errors_when_main_checkout_cannot_be_resolved() {
         err.contains("cannot resolve main checkout") && err.contains("has no main checkout"),
         "expected missing main checkout error, got: {err}"
     );
+    assert!(
+        err.contains(&bare_wt.display().to_string()) && !err.contains(".wt/land-check"),
+        "expected main checkout error for root before creating worktree, got: {err}"
+    );
     let reusable_wt = bare_wt.join(".wt/land-check");
+    assert!(
+        !reusable_wt.exists(),
+        "reusable worktree must not be created when main checkout cannot be resolved"
+    );
     assert!(
         !reusable_wt.join("setup_should_not_run.txt").exists(),
         "setup must not run when main checkout cannot be resolved"
@@ -1812,6 +1820,10 @@ fn run_land_check_errors_when_main_checkout_cannot_be_resolved() {
     );
 
     let lock_path = blyte_cli::land::land_check_lock_path(&bare_wt);
+    assert!(
+        !lock_path.exists(),
+        "reusable land-check lock must not be created when main checkout cannot be resolved"
+    );
     let _held = blyte_cli::clean::try_acquire_worktree_lock(&lock_path)
         .unwrap()
         .expect("reusable land-check lock must be released after main checkout error");

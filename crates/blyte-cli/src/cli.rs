@@ -54,6 +54,8 @@ pub enum Command {
     },
     /// Show conversation model and implementer costs
     Cost(CostArgs),
+    /// Inspect or clear unattended friction reports logged by `report_issue`
+    Issues(IssuesArgs),
     /// Print Claude Code's status line with blyte costs
     Statusline(StatuslineArgs),
     /// List a plan's tasks with their state, or execute pending tasks wave-by-wave with --run
@@ -560,6 +562,33 @@ pub struct CostArgs {
     /// Output totals as JSON
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(clap::Args, Debug, PartialEq, Clone)]
+pub struct IssuesArgs {
+    /// Repository path to filter by
+    #[arg(long, value_name = "PATH")]
+    pub repo: Option<PathBuf>,
+
+    /// Category to filter by: task, environment, tool, or gate
+    #[arg(long, value_name = "CATEGORY")]
+    pub category: Option<String>,
+
+    /// Filter entries at or after this Unix timestamp in seconds
+    #[arg(long, value_name = "UNIX_SECS")]
+    pub since: Option<u64>,
+
+    /// Maximum number of entries to display (default 50)
+    #[arg(long, default_value_t = 50, value_name = "N")]
+    pub limit: usize,
+
+    /// Output issues and summary counts as JSON
+    #[arg(long)]
+    pub json: bool,
+
+    /// Clear the issues log file
+    #[arg(long)]
+    pub clear: bool,
 }
 
 #[derive(clap::Args, Debug, PartialEq, Clone)]
