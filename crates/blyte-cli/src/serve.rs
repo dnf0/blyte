@@ -8045,6 +8045,7 @@ where
 
     if serve_result.is_ok() && reload_requested.load(Ordering::SeqCst) {
         let current_model = surface_for_reload.session.info().model;
+        let current_yolo = surface_for_reload.session.is_yolo();
         let exec_path = surface_for_reload.runtime.binary_fingerprint.path.clone();
         drop(surface_for_reload);
         if let Err(e) = activity_worker_guard.finish() {
@@ -8058,10 +8059,11 @@ where
             let _ = err.flush();
             return 1;
         }
+        let reload_surface_args = surface_args_for_reload(args, current_yolo);
         let reload_args = build_reload_args(
             &reload_surface_id,
             actual_port,
-            args,
+            &reload_surface_args,
             &config,
             &original_allow_read,
             &current_model,
@@ -8168,6 +8170,12 @@ fn read_reused_token_file(path: &Path) -> Result<String, String> {
         ));
     }
     Ok(token)
+}
+
+pub fn surface_args_for_reload(args: &SurfaceArgs, current_yolo: bool) -> SurfaceArgs {
+    let mut next = args.clone();
+    next.yolo = current_yolo;
+    next
 }
 
 pub fn build_reload_args(
