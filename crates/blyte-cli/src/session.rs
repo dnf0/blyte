@@ -15,6 +15,7 @@ const SEEN_GRACE_WINDOW: Duration = Duration::from_secs(2);
 pub const SHELL_TIMEOUT: Duration = Duration::from_secs(300);
 pub const SHELL_MAX_OUTPUT_BYTES: usize = 128 * 1024;
 pub const SHELL_CONTEXT_MAX_OUTPUT_BYTES: usize = 48 * 1024;
+pub const SHELL_FOLLOWUP_COALESCED_MAX_BYTES: usize = 64 * 1024;
 const QUEUED_SHELL_SEQ_BASE: u64 = 1_000_000_000;
 
 pub const RESTART_NOTICE_TEXT: &str =
@@ -2230,6 +2231,12 @@ fn redact_shell_strings(
     Ok((redacted_command, redacted_output))
 }
 
+const SHELL_FOLLOWUP_OK_FOOTER: &str =
+    "\n\nBriefly summarize what happened or address any relevant details.";
+const SHELL_FOLLOWUP_ERR_FOOTER: &str =
+    "\n\nInspect the failure, explain what went wrong, and continue fixing or advising on next steps.";
+const SHELL_FOLLOWUP_SEPARATOR: &str = "\n\n---\n\n";
+
 fn shell_followup_prompt(
     command: &str,
     exit_code: i32,
@@ -2264,17 +2271,58 @@ fn shell_followup_prompt(
         }
         prompt.push_str("[output truncated]\n");
     }
-    if !prompt.ends_with('\n') {
-        prompt.push('\n');
-    }
-    if exit_code == 0 && !timed_out {
-        prompt.push_str("\nBriefly summarize what happened or address any relevant details.");
+    let footer = if exit_code == 0 && !timed_out {
+        SHELL_FOLLOWUP_OK_FOOTER
     } else {
-        prompt.push_str(
-            "\nInspect the failure, explain what went wrong, and continue fixing or advising on next steps.",
-        );
+        SHELL_FOLLOWUP_ERR_FOOTER
+    };
+    if prompt.ends_with('\n') {
+        prompt.push_str(&footer[1..]);
+    } else {
+        prompt.push_str(footer);
     }
     prompt
+}
+
+fn strip_shell_followup_footer(prompt: &str) -> (&str, bool) {
+    if let Some(body) = prompt.strip_suffix(SHELL_FOLLOWUP_ERR_FOOTER) {
+        (body, true)
+    } else if let Some(body) = prompt.strip_suffix(SHELL_FOLLOWUP_OK_FOOTER) {
+        (body, false)
+    } else {
+        (prompt.trim_end_matches('\n'), false)
+    }
+}
+
+fn coalesce_shell_followup_prompt(existing: &mut String, incoming: &str) {
+    let (existing_body, existing_failed) = strip_shell_followup_footer(existing);
+    let (incoming_body, incoming_failed) = strip_shell_followup_footer(incoming);
+    let footer = if existing_failed || incoming_failed {
+        SHELL_FOLLOWUP_ERR_FOOTER
+    } else {
+        SHELL_FOLLOWUP_OK_FOOTER
+    };
+    let mut combined_body = String::with_capacity(
+        existing_body.len() + SHELL_FOLLOWUP_SEPARATOR.len() + incoming_body.len(),
+    );
+    combined_body.push_str(existing_body);
+    combined_body.push_str(SHELL_FOLLOWUP_SEPARATOR);
+    combined_body.push_str(incoming_body);
+
+    let max_body_bytes = SHELL_FOLLOWUP_COALESCED_MAX_BYTES.saturating_sub(footer.len());
+    let bounded_body = if combined_body.len() > max_body_bytes {
+        let elision_budget = max_body_bytes.saturating_sub(64);
+        truncate_head_tail_utf8(&combined_body, elision_budget)
+            .0
+            .into_owned()
+    } else {
+        combined_body
+    };
+
+    existing.clear();
+    existing.reserve(bounded_body.len() + footer.len());
+    existing.push_str(&bounded_body);
+    existing.push_str(footer);
 }
 
 pub use blyte_provider::default_context_window_for_model;
@@ -2525,6 +2573,13 @@ struct ApprovalRecord {
     answer: Option<ApprovalAnswer>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueOrigin {
+    Human,
+    ShellFollowup,
+    PeerTell,
+}
+
 struct QueuedMessage {
     seq: Option<u64>,
     request_id: String,
@@ -2533,6 +2588,7 @@ struct QueuedMessage {
     attachments: Vec<QueuedAttachment>,
     pastes: Vec<Paste>,
     peer: Option<String>,
+    origin: QueueOrigin,
 }
 
 struct EntryLog {
@@ -2959,7 +3015,7 @@ impl SessionState {
         let mut count = self.peer_turns_since_user;
         let mut waiting_peers = 0usize;
         for msg in &self.queue {
-            if msg.peer.is_some() {
+            if msg.origin == QueueOrigin::PeerTell {
                 if count < MAX_PEER_TURNS {
                     count += 1;
                 } else {
@@ -2975,7 +3031,42 @@ impl SessionState {
     }
 
     fn enqueue_human_message(&mut self, item: QueuedMessage) {
-        if let Some(idx) = self.queue.iter().position(|msg| msg.peer.is_some()) {
+        if let Some(idx) = self
+            .queue
+            .iter()
+            .position(|msg| msg.origin != QueueOrigin::Human)
+        {
+            self.queue.insert(idx, item);
+        } else {
+            self.queue.push_back(item);
+        }
+    }
+
+    fn enqueue_shell_followup(&mut self, prompt: String) {
+        if let Some(existing) = self
+            .queue
+            .iter_mut()
+            .find(|msg| msg.origin == QueueOrigin::ShellFollowup)
+        {
+            coalesce_shell_followup_prompt(&mut existing.prompt, &prompt);
+            return;
+        }
+        let request_id = self.next_request_id();
+        let item = QueuedMessage {
+            seq: None,
+            request_id,
+            prompt,
+            reports: Vec::new(),
+            attachments: Vec::new(),
+            pastes: Vec::new(),
+            peer: None,
+            origin: QueueOrigin::ShellFollowup,
+        };
+        if let Some(idx) = self
+            .queue
+            .iter()
+            .position(|msg| msg.origin == QueueOrigin::PeerTell)
+        {
             self.queue.insert(idx, item);
         } else {
             self.queue.push_back(item);
@@ -2983,18 +3074,17 @@ impl SessionState {
     }
 
     fn has_runnable_message(&self) -> bool {
-        self.queue
-            .iter()
-            .any(|msg| msg.peer.is_none() || self.peer_turns_since_user < MAX_PEER_TURNS)
+        self.queue.iter().any(|msg| {
+            msg.origin != QueueOrigin::PeerTell || self.peer_turns_since_user < MAX_PEER_TURNS
+        })
     }
 
     fn take_next_runnable(&mut self) -> Option<QueuedMessage> {
-        let idx = self
-            .queue
-            .iter()
-            .position(|msg| msg.peer.is_none() || self.peer_turns_since_user < MAX_PEER_TURNS)?;
+        let idx = self.queue.iter().position(|msg| {
+            msg.origin != QueueOrigin::PeerTell || self.peer_turns_since_user < MAX_PEER_TURNS
+        })?;
         let msg = self.queue.remove(idx)?;
-        if msg.peer.is_some() {
+        if msg.origin == QueueOrigin::PeerTell {
             self.peer_turns_since_user += 1;
         } else {
             self.peer_turns_since_user = 0;
@@ -4155,6 +4245,7 @@ impl Session {
                 attachments: file_attachments,
                 pastes,
                 peer: None,
+                origin: QueueOrigin::Human,
             };
             let (denied, sync_needed) = if interrupt {
                 state.queue.push_front(item);
@@ -4212,6 +4303,7 @@ impl Session {
             attachments: Vec::new(),
             pastes: Vec::new(),
             peer: Some(from_name.to_string()),
+            origin: QueueOrigin::PeerTell,
         });
         self.guard.shared.work_cv.notify_one();
         self.guard.shared.log_cv.notify_all();
@@ -4920,6 +5012,7 @@ impl Session {
                 attachments: Vec::new(),
                 pastes: Vec::new(),
                 peer: None,
+                origin: QueueOrigin::Human,
             });
             seq
         };
@@ -5011,7 +5104,7 @@ impl Session {
                 interrupt: false,
             });
             let request_id = state.next_request_id();
-            state.queue.push_back(QueuedMessage {
+            state.enqueue_human_message(QueuedMessage {
                 seq: Some(msg_seq),
                 request_id,
                 prompt: msg.to_string(),
@@ -5019,6 +5112,7 @@ impl Session {
                 attachments: Vec::new(),
                 pastes: Vec::new(),
                 peer: None,
+                origin: QueueOrigin::Human,
             });
             self.guard.shared.work_cv.notify_one();
         }
@@ -5047,7 +5141,7 @@ impl Session {
             event_kind: event_kind.map(str::to_string),
             interrupt: false,
         });
-        state.queue.push_back(QueuedMessage {
+        state.enqueue_human_message(QueuedMessage {
             seq: Some(seq),
             request_id: request_id.to_string(),
             prompt: text.to_string(),
@@ -5055,6 +5149,7 @@ impl Session {
             attachments: Vec::new(),
             pastes: Vec::new(),
             peer: None,
+            origin: QueueOrigin::Human,
         });
         self.guard.shared.work_cv.notify_one();
         self.guard.shared.log_cv.notify_all();
@@ -5681,16 +5776,7 @@ fn finish_background_shell(
                     timed_out: out.timed_out,
                 });
                 if let Some(prompt) = followup {
-                    let request_id = state.next_request_id();
-                    state.queue.push_back(QueuedMessage {
-                        seq: None,
-                        request_id,
-                        prompt,
-                        reports: Vec::new(),
-                        attachments: Vec::new(),
-                        pastes: Vec::new(),
-                        peer: None,
-                    });
+                    state.enqueue_shell_followup(prompt);
                 } else {
                     state.pending_shell_records.push_back(PendingShellRecord {
                         root: root.to_path_buf(),
@@ -6105,16 +6191,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                             };
                             state.context_stats = stats;
                             if let Some(followup) = followup {
-                                let request_id = state.next_request_id();
-                                state.queue.push_front(QueuedMessage {
-                                    seq: None,
-                                    request_id,
-                                    prompt: followup,
-                                    reports: Vec::new(),
-                                    attachments: Vec::new(),
-                                    pastes: Vec::new(),
-                                    peer: None,
-                                });
+                                state.enqueue_shell_followup(followup);
                                 state.surface_state = SurfaceState::Working;
                             } else if !state.pending_shells.is_empty()
                                 || state.has_runnable_message()
@@ -6952,7 +7029,7 @@ fn execute_direct_shell_command(
 fn prepare_queued_message(
     msg: &QueuedMessage,
 ) -> Result<(String, Vec<blyte_provider::UserPart>), String> {
-    if msg.peer.is_some() {
+    if msg.origin != QueueOrigin::Human {
         return Ok((msg.prompt.clone(), Vec::new()));
     }
     let expanded = validate_and_expand_pastes(&msg.prompt, &msg.pastes)?;

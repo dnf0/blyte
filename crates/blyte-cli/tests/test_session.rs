@@ -5177,3 +5177,279 @@ fn update_summary_persists_redacted_partial_updates_bounds_emits_sse_and_survive
     .unwrap();
     assert_eq!(reloaded.summary().unwrap(), after_partial);
 }
+
+#[test]
+fn burst_shell_followups_coalesce_into_single_model_turn_and_respect_size_cap() {
+    use blyte_cli::session::{ShellSubmission, SHELL_FOLLOWUP_COALESCED_MAX_BYTES};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+
+    let (entered1_tx, entered1_rx) = mpsc::channel();
+    let (release1_tx, release1_rx) = mpsc::channel();
+    let (entered2_tx, entered2_rx) = mpsc::channel();
+    let (release2_tx, release2_rx) = mpsc::channel();
+    let (runner, calls) = ScriptedRunner::new(vec![
+        ScriptAction::Block {
+            entered: entered1_tx,
+            release: release1_rx,
+            emit: Vec::new(),
+        },
+        ScriptAction::Ok(Vec::new()),
+        ScriptAction::Block {
+            entered: entered2_tx,
+            release: release2_rx,
+            emit: Vec::new(),
+        },
+        ScriptAction::Ok(Vec::new()),
+    ]);
+
+    let session = Session::start(Box::new(runner), "gemini-4-neon".into());
+    session.submit("initial busy turn", Vec::new()).unwrap();
+    entered1_rx
+        .recv_timeout(WAIT)
+        .expect("timed out waiting for initial turn");
+
+    for cmd in [
+        "echo first-burst-output",
+        "echo second-burst-output",
+        "echo third-burst-fail >&2 && exit 2",
+    ] {
+        match session
+            .submit_shell(root.clone(), cmd, None, true, false)
+            .unwrap()
+        {
+            ShellSubmission::Queued(q) => {
+                assert!(q.queued);
+                assert!(!q.quiet);
+            }
+            ShellSubmission::Completed(_) => panic!("expected queued shell command for {cmd}"),
+        }
+    }
+    match session
+        .submit_shell(root.clone(), "echo quiet-fourth-output", None, false, false)
+        .unwrap()
+    {
+        ShellSubmission::Queued(q) => {
+            assert!(q.queued);
+            assert!(q.quiet);
+        }
+        ShellSubmission::Completed(_) => panic!("expected queued quiet shell command"),
+    }
+
+    release1_tx.send(()).unwrap();
+
+    let deadline = Instant::now() + WAIT;
+    while (session.info().busy || session.info().queued > 0 || calls.lock().unwrap().len() < 2)
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!session.info().busy);
+    assert_eq!(session.info().queued, 0);
+
+    {
+        let recorded = calls.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            2,
+            "expected 3 back-to-back ! shell commands to coalesce into 1 model turn, got: {:?}",
+            recorded.iter().map(|c| &c.prompt).collect::<Vec<_>>()
+        );
+        let coalesced = &recorded[1].prompt;
+        assert!(coalesced.contains("echo first-burst-output"), "{coalesced}");
+        assert!(coalesced.contains("first-burst-output"), "{coalesced}");
+        assert!(
+            coalesced.contains("echo second-burst-output"),
+            "{coalesced}"
+        );
+        assert!(coalesced.contains("second-burst-output"), "{coalesced}");
+        assert!(coalesced.contains("echo third-burst-fail"), "{coalesced}");
+        assert!(coalesced.contains("third-burst-fail"), "{coalesced}");
+        assert!(coalesced.contains("exit code 2"), "{coalesced}");
+        assert_eq!(
+            coalesced.matches("\n\n---\n\n").count(),
+            2,
+            "expected two --- separators across 3 coalesced shell commands: {coalesced}"
+        );
+        assert!(
+            coalesced.contains("Inspect the failure"),
+            "coalesced followup containing a failed command should keep failure guidance: {coalesced}"
+        );
+        assert!(
+            !coalesced.contains("quiet-fourth-output"),
+            "quiet !! command must not be included in wake-model followup: {coalesced}"
+        );
+    }
+
+    let entries = session.entries_after(0, Duration::ZERO);
+    let shell_count = entries
+        .iter()
+        .filter(|e| matches!(e.body, EntryBody::ShellCommand { .. }))
+        .count();
+    assert_eq!(shell_count, 4);
+
+    session.submit("second busy turn", Vec::new()).unwrap();
+    entered2_rx
+        .recv_timeout(WAIT)
+        .expect("timed out waiting for second blocking turn");
+
+    for (head, ch, tail) in [
+        ("CAP_HEAD_1", "a", "CAP_TAIL_1"),
+        ("CAP_HEAD_2", "b", "CAP_TAIL_2"),
+    ] {
+        let cmd =
+            format!("python3 -c 'print(\"{head}\"); print(\"{ch}\" * 50000); print(\"{tail}\")'");
+        assert!(matches!(
+            session
+                .submit_shell(root.clone(), &cmd, None, true, false)
+                .unwrap(),
+            ShellSubmission::Queued(_)
+        ));
+    }
+
+    release2_tx.send(()).unwrap();
+
+    let deadline2 = Instant::now() + WAIT;
+    while (session.info().busy || session.info().queued > 0 || calls.lock().unwrap().len() < 4)
+        && Instant::now() < deadline2
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!session.info().busy);
+    assert_eq!(session.info().queued, 0);
+
+    let recorded = calls.lock().unwrap();
+    assert_eq!(recorded.len(), 4);
+    let capped = &recorded[3].prompt;
+    assert!(
+        capped.len() <= SHELL_FOLLOWUP_COALESCED_MAX_BYTES,
+        "coalesced shell followup must stay bounded at <= {SHELL_FOLLOWUP_COALESCED_MAX_BYTES} bytes, got {}",
+        capped.len()
+    );
+    assert!(
+        capped.contains("CAP_HEAD_1"),
+        "missing head: {}",
+        &capped[..capped.len().min(200)]
+    );
+    assert!(capped.contains("CAP_TAIL_2"), "missing tail");
+    assert!(capped.contains("bytes elided ...]"));
+}
+
+#[test]
+fn typed_human_message_prioritizes_ahead_of_queued_shell_followup_and_peer_tell() {
+    use blyte_cli::session::{peer_prompt, PeerDelivery, ShellSubmission};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let gate = root.join("shell2.gate");
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (runner, calls) = ScriptedRunner::new(vec![
+        ScriptAction::Block {
+            entered: entered_tx,
+            release: release_rx,
+            emit: Vec::new(),
+        },
+        ScriptAction::Ok(Vec::new()),
+        ScriptAction::Ok(Vec::new()),
+        ScriptAction::Ok(Vec::new()),
+        ScriptAction::Ok(Vec::new()),
+    ]);
+
+    let session = Session::start(Box::new(runner), "gemini-4-neon".into());
+    session.submit("initial busy turn", Vec::new()).unwrap();
+    entered_rx
+        .recv_timeout(WAIT)
+        .expect("timed out waiting for initial turn");
+
+    assert!(matches!(
+        session
+            .submit_shell(root.clone(), "echo shell-one-output", None, true, false)
+            .unwrap(),
+        ShellSubmission::Queued(_)
+    ));
+    let blocking_shell = format!(
+        "while [ ! -f '{}' ]; do sleep 0.01; done; echo shell-two-output",
+        gate.display()
+    );
+    assert!(matches!(
+        session
+            .submit_shell(root.clone(), &blocking_shell, None, true, false)
+            .unwrap(),
+        ShellSubmission::Queued(_)
+    ));
+
+    release_tx.send(()).unwrap();
+
+    let wait_shell1 = Instant::now() + WAIT;
+    loop {
+        assert!(
+            Instant::now() < wait_shell1,
+            "timed out waiting for first shell command entry"
+        );
+        let entries = session.entries_after(0, Duration::from_millis(20));
+        if entries.iter().any(|e| {
+            matches!(
+                &e.body,
+                EntryBody::ShellCommand { command, .. } if command == "echo shell-one-output"
+            )
+        }) {
+            break;
+        }
+    }
+
+    assert_eq!(
+        session
+            .submit_peer("peer-a", "repo-a", "peer status update")
+            .unwrap(),
+        PeerDelivery::Delivered
+    );
+    session.submit("Is github down?", Vec::new()).unwrap();
+    session.submit("Second human question", Vec::new()).unwrap();
+
+    std::fs::write(&gate, "go").unwrap();
+
+    let deadline = Instant::now() + WAIT;
+    while (session.info().busy || session.info().queued > 0 || calls.lock().unwrap().len() < 5)
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!session.info().busy);
+    assert_eq!(session.info().queued, 0);
+
+    let recorded: Vec<String> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| c.prompt.clone())
+        .collect();
+    assert_eq!(recorded.len(), 5, "recorded calls: {recorded:?}");
+    assert_eq!(recorded[0], "initial busy turn");
+    assert_eq!(recorded[1], "Is github down?");
+    assert_eq!(recorded[2], "Second human question");
+    assert!(
+        recorded[3].contains("shell-one-output"),
+        "expected coalesced shell-one output in turn 4: {}",
+        recorded[3]
+    );
+    assert!(
+        recorded[3].contains("shell-two-output"),
+        "expected coalesced shell-two output in turn 4: {}",
+        recorded[3]
+    );
+    assert!(
+        recorded[3].contains("\n\n---\n\n"),
+        "expected separator in coalesced shell followup: {}",
+        recorded[3]
+    );
+    assert_eq!(
+        recorded[4],
+        peer_prompt("peer-a", "repo-a", "peer status update")
+    );
+}
