@@ -2708,7 +2708,8 @@
       color: var(--color-muted);
     }
 
-    .queued-cancel-btn {
+    .queued-cancel-btn,
+    .queued-edit-btn {
       display: inline-flex;
       align-items: center;
       margin-left: 6px;
@@ -2732,12 +2733,20 @@
       color: var(--fail);
     }
 
-    .queued-cancel-btn:disabled {
+    .queued-edit-btn:hover:not(:disabled) {
+      border-color: var(--brand-rust);
+      background: var(--brand-rust-soft);
+      color: var(--brand-rust);
+    }
+
+    .queued-cancel-btn:disabled,
+    .queued-edit-btn:disabled {
       opacity: 0.6;
       cursor: default;
     }
 
-    .shell-meta .queued-cancel-btn {
+    .shell-meta .queued-cancel-btn,
+    .shell-meta .queued-edit-btn {
       margin-left: 0;
       padding: 2px 7px;
       font-size: 11px;
