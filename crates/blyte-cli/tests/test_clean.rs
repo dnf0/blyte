@@ -2425,6 +2425,10 @@ fn test_low_disk_guard_env_disable_and_auto_prune_on_combine_and_dispatch() {
             .env("BLYTE_GATE_SLOT_DIR", env_dir.path().join("slots"))
             .env("HOME", env_dir.path().join("home"))
             .env("XDG_CONFIG_HOME", env_dir.path().join("home/.config"))
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
             .output()
             .unwrap()
     };

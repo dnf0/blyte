@@ -22205,6 +22205,11 @@ global.fetch = async (url) => {
   assert.strictEqual(consumeHashParam("rail"), "0");
   assert.strictEqual(consumeHashParam("inspector"), "1");
 
+  Object.defineProperty(global, "navigator", {
+    configurable: true,
+    value: { platform: "MacIntel", userAgent: "MacIntel" },
+  });
+
   let prevented = false;
   handleGlobalKeydown({
     key: "\\",
