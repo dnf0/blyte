@@ -231,18 +231,28 @@ pub(crate) fn run_gh(
     args: &[&str],
     label: &str,
 ) -> Result<Output, String> {
-    let out = Command::new(gh_bin)
-        .args(args)
-        .current_dir(root)
-        .env("GH_PROMPT_DISABLED", "1")
-        .output()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                "gh CLI is not installed or not found on PATH".to_string()
-            } else {
-                format!("failed to run {label}: {e}")
+    let mut attempts = 0;
+    let out = loop {
+        match Command::new(gh_bin)
+            .args(args)
+            .current_dir(root)
+            .env("GH_PROMPT_DISABLED", "1")
+            .output()
+        {
+            Ok(out) => break out,
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 5 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
-        })?;
+            Err(e) => {
+                return Err(if e.kind() == std::io::ErrorKind::NotFound {
+                    "gh CLI is not installed or not found on PATH".to_string()
+                } else {
+                    format!("failed to run {label}: {e}")
+                });
+            }
+        }
+    };
 
     if !out.status.success() {
         let detail = output_detail(&out);
