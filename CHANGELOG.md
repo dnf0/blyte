@@ -1,3 +1,9 @@
+## v0.152.1 (2026-12-10)
+
+### Fix
+
+- **surface**: scope shell history per surface and keep Skipped busy out of red header error (#755)
+
 ## v0.152.0 (2026-12-10)
 
 ### Feat
