@@ -30288,3 +30288,232 @@ const assert = require("node:assert");
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn consecutive_identical_error_entries_collapse_with_count_badge() {
+    let html = load_surface_html();
+    assert!(
+        html.contains(".entry-error-count {"),
+        "surface CSS must style .entry-error-count badge"
+    );
+
+    let harness = r##"
+const assert = require("assert");
+
+function unescapeAttr(val) {
+  return String(val)
+    .replace(/&#10;/g, "\n")
+    .replace(/&#13;/g, "\r")
+    .replace(/&#39;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&gt;/g, ">")
+    .replace(/&lt;/g, "<")
+    .replace(/&amp;/g, "&");
+}
+
+function makeFakeThread() {
+  const children = [];
+  const syncSiblings = () => {
+    for (let i = 0; i < children.length; i++) {
+      children[i].parentNode = thread;
+      children[i].previousElementSibling = i > 0 ? children[i - 1] : null;
+      children[i].nextElementSibling = i + 1 < children.length ? children[i + 1] : null;
+    }
+  };
+  const thread = {
+    id: "conversation-thread",
+    children,
+    scrollTop: 0,
+    scrollHeight: 100,
+    clientHeight: 100,
+    get lastElementChild() {
+      return children.length ? children[children.length - 1] : null;
+    },
+    get firstElementChild() {
+      return children.length ? children[0] : null;
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    appendChild(node) {
+      children.push(node);
+      syncSiblings();
+      return node;
+    },
+    insertBefore(node, ref) {
+      const idx = children.indexOf(ref);
+      if (idx >= 0) children.splice(idx, 0, node);
+      else children.push(node);
+      syncSiblings();
+      return node;
+    },
+    removeChild(node) {
+      const idx = children.indexOf(node);
+      if (idx >= 0) {
+        children.splice(idx, 1);
+        syncSiblings();
+      }
+      return node;
+    },
+  };
+  return thread;
+}
+
+const threadEl = makeFakeThread();
+const elements = new Map([["conversation-thread", threadEl]]);
+
+function makeStubEl(id) {
+  return {
+    id: id || "",
+    innerHTML: "",
+    textContent: "",
+    hidden: false,
+    children: [],
+    dataset: {},
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    setAttribute() {},
+    getAttribute() { return null; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+}
+
+global.document = {
+  hidden: false,
+  visibilityState: "visible",
+  title: "blyte",
+  getElementById(id) {
+    if (!elements.has(id)) elements.set(id, makeStubEl(id));
+    return elements.get(id);
+  },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  createElement(tag) {
+    if (tag === "template") {
+      let rawHtml = "";
+      return {
+        set innerHTML(v) { rawHtml = v; },
+        get content() {
+          const clsM = rawHtml.match(/class="([^"]*)"/);
+          const seqM = rawHtml.match(/data-seq="([^"]*)"/);
+          const errCountM = rawHtml.match(/data-error-count="([^"]*)"/);
+          const errMsgM = rawHtml.match(/data-error-message="([^"]*)"/);
+          const attrs = Object.create(null);
+          const dataset = {};
+          if (seqM) {
+            attrs["data-seq"] = unescapeAttr(seqM[1]);
+            dataset.seq = unescapeAttr(seqM[1]);
+          }
+          if (errCountM) {
+            attrs["data-error-count"] = unescapeAttr(errCountM[1]);
+            dataset.errorCount = unescapeAttr(errCountM[1]);
+          }
+          if (errMsgM) {
+            attrs["data-error-message"] = unescapeAttr(errMsgM[1]);
+            dataset.errorMessage = unescapeAttr(errMsgM[1]);
+          }
+          const innerM = rawHtml.match(/^<div[^>]*>([\s\S]*)<\/div>$/);
+          const node = {
+            id: "",
+            className: clsM ? clsM[1] : "",
+            dataset,
+            innerHTML: innerM ? innerM[1] : rawHtml,
+            parentNode: null,
+            previousElementSibling: null,
+            nextElementSibling: null,
+            getAttribute(name) {
+              return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null;
+            },
+            setAttribute(name, val) {
+              attrs[name] = String(val);
+            },
+            remove() {
+              if (this.parentNode) this.parentNode.removeChild(this);
+            },
+          };
+          return { firstElementChild: node };
+        },
+      };
+    }
+    return makeStubEl("");
+  },
+};
+
+global.window = {
+  location: { pathname: "/", search: "", hash: "" },
+  history: { replaceState() {} },
+  sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+  addEventListener() {},
+};
+
+const combineErr = 'combine trigger failed for req-1: run CI_AUDIT_FAST was dispatched from left-out run <T1> "wip/T1"';
+const ts = "2026-12-09T10:00:00Z";
+
+applyLogEntries([
+  { seq: 201, kind: "error", ts, message: combineErr },
+  { seq: 202, kind: "error", ts, message: combineErr },
+  { seq: 203, kind: "error", ts, message: combineErr },
+  { seq: 204, kind: "error", ts, message: combineErr },
+], { isReplay: true });
+
+assert.strictEqual(threadEl.children.length, 1, "4 consecutive identical error entries must collapse into 1 .entry-error");
+assert.ok(threadEl.children[0].className.includes("entry-error"));
+assert.strictEqual(threadEl.children[0].dataset.errorCount, "4");
+assert.strictEqual(threadEl.children[0].dataset.seq, "204");
+assert.ok(
+  threadEl.children[0].innerHTML.includes('<span class="entry-error-count"'),
+  "collapsed error must render compact .entry-error-count badge: " + threadEl.children[0].innerHTML
+);
+assert.ok(
+  threadEl.children[0].innerHTML.includes("\u00d74"),
+  "collapsed error badge must show ×4: " + threadEl.children[0].innerHTML
+);
+assert.ok(
+  !threadEl.children[0].innerHTML.includes("<T1>"),
+  "error message HTML must remain escaped: " + threadEl.children[0].innerHTML
+);
+
+const draftNode = {
+  id: "streaming-draft-card",
+  className: "entry msg-line assistant",
+  dataset: {},
+  getAttribute() { return null; },
+  setAttribute() {},
+};
+threadEl.appendChild(draftNode);
+
+applyLogEntries([
+  { seq: 205, kind: "error", ts, message: combineErr },
+], { isReplay: false });
+
+const errorNodesAfterLive = threadEl.children.filter(c => c.className && c.className.includes("entry-error"));
+assert.strictEqual(errorNodesAfterLive.length, 1, "live identical error past streaming draft must still collapse");
+assert.strictEqual(errorNodesAfterLive[0].dataset.errorCount, "5");
+assert.strictEqual(errorNodesAfterLive[0].dataset.seq, "205");
+assert.ok(errorNodesAfterLive[0].innerHTML.includes("\u00d75"));
+threadEl.removeChild(draftNode);
+
+applyLogEntries([
+  { seq: 199, kind: "error", ts, message: combineErr },
+  { seq: 200, kind: "error", ts, message: combineErr },
+], { isReplay: true, prepend: true });
+
+assert.strictEqual(threadEl.children.length, 1, "prepended identical errors must collapse and merge into leading error");
+assert.strictEqual(threadEl.children[0].dataset.errorCount, "7");
+assert.strictEqual(threadEl.children[0].dataset.seq, "205");
+assert.ok(threadEl.children[0].innerHTML.includes("\u00d77"));
+
+applyLogEntries([
+  { seq: 206, kind: "error", ts, message: "different failure" },
+  { seq: 207, kind: "user_message", ts, text: "retry please", reports: [], queued: false },
+  { seq: 208, kind: "error", ts, message: "different failure" },
+], { isReplay: false });
+
+assert.strictEqual(threadEl.children.length, 4, "distinct error and error separated by user_message must not collapse");
+assert.strictEqual(threadEl.children[1].dataset.errorCount, "1");
+assert.ok(!threadEl.children[1].innerHTML.includes("entry-error-count"));
+assert.strictEqual(threadEl.children[3].dataset.errorCount, "1");
+assert.ok(!threadEl.children[3].innerHTML.includes("entry-error-count"));
+"##;
+    run_surface_script(harness);
+}

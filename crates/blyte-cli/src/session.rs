@@ -5069,6 +5069,34 @@ impl Session {
         self.guard.shared.log_cv.notify_all();
         seq
     }
+
+    /// Appends an error entry unless the same error message already appears in the
+    /// transcript with no intervening `UserMessage`, `Decision`, or `ContextReset`
+    /// (ignoring neutral restart notices appended on `--resume`).
+    pub fn record_error_if_new(&self, message: &str) -> Option<u64> {
+        let mut state = self.guard.shared.lock_state();
+        for entry in state.entries.iter().rev() {
+            match &entry.body {
+                EntryBody::UserMessage { .. }
+                | EntryBody::Decision { .. }
+                | EntryBody::ContextReset => break,
+                EntryBody::Error { message: existing } => {
+                    if is_restart_notice(&entry.body) {
+                        continue;
+                    }
+                    if existing == message {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let seq = state.push_entry(EntryBody::Error {
+            message: message.to_string(),
+        });
+        self.guard.shared.log_cv.notify_all();
+        Some(seq)
+    }
 }
 
 struct McpToolsGuard {
