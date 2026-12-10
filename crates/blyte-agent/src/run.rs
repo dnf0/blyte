@@ -1702,15 +1702,17 @@ impl<'a> Runner<'a> {
                 }
                 None => None,
             };
-            if let Some(signal) = format_budget_signal(
-                self.budget.max_duration,
-                deadline,
-                now(),
-                cost_budget,
-                turn,
-                max_turns,
-            ) {
-                attach_budget_signal(history, &signal);
+            if !is_converse {
+                if let Some(signal) = format_budget_signal(
+                    self.budget.max_duration,
+                    deadline,
+                    now(),
+                    cost_budget,
+                    turn,
+                    max_turns,
+                ) {
+                    attach_budget_signal(history, &signal);
+                }
             }
             let (mut messages, current_folds) = self.context.build_with_folds(state, history);
             if current_folds.len() > prev_fold_count {
