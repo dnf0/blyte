@@ -25423,6 +25423,9 @@ global.fetch = async (url, opts) => {
 
   getEl("conversation-thread").innerHTML = "<div class='old'>alpha-msg</div>";
   getEl("activity-list").innerHTML = "<div class='old'>alpha-act</div>";
+  getEl("conversation-input").value = "! gh auth refresh -h github.com -s workflow";
+  updateComposerMode();
+  assert.strictEqual(getEl("conversation-form").classList.contains("shell-mode"), true);
   lastSeqSeen = 42;
   initialEventsLoaded = true;
   cancelledQueuedSeqs.add(7);
@@ -25455,6 +25458,12 @@ global.fetch = async (url, opts) => {
   );
   assert.strictEqual(currentHash, "#surface=surf-b");
   assert.strictEqual(cancelledQueuedSeqs.size, 0);
+  assert.strictEqual(getEl("conversation-input").value, "", "composer draft from surf-a must not bleed into surf-b");
+  assert.strictEqual(
+    getEl("conversation-form").classList.contains("shell-mode"),
+    false,
+    "shell mode must reset when switching to surf-b with an empty draft"
+  );
   assert.strictEqual(getEl("conversation-thread").innerHTML, "");
   assert.strictEqual(getEl("activity-list").innerHTML, "");
   assert.ok(
@@ -25526,6 +25535,16 @@ global.fetch = async (url, opts) => {
   assert.strictEqual(currentHash, "", "returning to host must clear surface hash param");
   assert.strictEqual(openedEventSources[1].closed, true);
   assert.strictEqual(openedEventSources[2].url, "/api/session/stream?token=host-tok-999");
+  assert.strictEqual(
+    getEl("conversation-input").value,
+    "! gh auth refresh -h github.com -s workflow",
+    "returning to surf-a must restore its saved composer draft"
+  );
+  assert.strictEqual(
+    getEl("conversation-form").classList.contains("shell-mode"),
+    true,
+    "returning to surf-a with a ! draft must re-enable shell mode"
+  );
 
   const afterReturnCalls = fetchCalls.slice(fetchCountBeforeReturn);
   assert.ok(

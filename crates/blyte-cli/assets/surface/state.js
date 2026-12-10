@@ -3077,14 +3077,27 @@
       }
     }
 
+    const composerDraftsBySurface = new Map();
+
     function switchToSurfaceInPlace(surfaceId, options) {
       if (typeof surfaceId !== "string") return false;
       const targetId = surfaceId.trim();
       if (!targetId) return false;
       const force = Boolean(options && options.force);
-      if (!force && targetId === getEffectiveActiveSurfaceId()) {
+      const prevSurfaceId = getEffectiveActiveSurfaceId();
+      if (!force && targetId === prevSurfaceId) {
         closeSurfaceSwitcher();
         return true;
+      }
+
+      const composerEl = typeof document !== "undefined" ? document.getElementById("conversation-input") : null;
+      if (composerEl && prevSurfaceId && prevSurfaceId !== targetId) {
+        const currentDraft = typeof composerEl.value === "string" ? composerEl.value : "";
+        if (currentDraft) {
+          composerDraftsBySurface.set(prevSurfaceId, currentDraft);
+        } else {
+          composerDraftsBySurface.delete(prevSurfaceId);
+        }
       }
 
       closeSurfaceSwitcher();
@@ -3102,6 +3115,11 @@
       }
 
       resetPerSurfaceStateForSwitch();
+      if (composerEl && prevSurfaceId !== targetId) {
+        composerEl.value = composerDraftsBySurface.get(targetId) || "";
+        if (typeof updateComposerMode === "function") updateComposerMode();
+        if (typeof resizeComposer === "function") resizeComposer();
+      }
 
       cachedRunningSurfaces = normalizeSurfacesForActiveView(cachedRunningSurfaces);
       state.surfacesList = normalizeSurfacesForActiveView(state.surfacesList);
