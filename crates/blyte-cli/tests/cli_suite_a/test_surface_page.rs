@@ -29644,6 +29644,17 @@ assert.ok(longHtml.includes('data-toggle-approval-cmd="1"'), longHtml);
 assert.ok(longHtml.includes('data-approval-lines="14"'), longHtml);
 assert.ok(longHtml.includes('Expand (14 lines)</button>'), longHtml);
 
+const longSingleLineHtml = renderEntry({
+  seq: 3,
+  ts: 1700000002,
+  kind: "approval_requested",
+  id: "approval-3",
+  command: "echo " + "x".repeat(650),
+  reason: "Long single-line command",
+});
+assert.ok(longSingleLineHtml.includes('data-toggle-approval-cmd="1"'), longSingleLineHtml);
+assert.ok(longSingleLineHtml.includes('Expand (1 lines)</button>'), longSingleLineHtml);
+
 const classes = new Set();
 const attrs = new Map([["data-approval-lines", "14"], ["aria-expanded", "false"]]);
 const cmdEl = {
