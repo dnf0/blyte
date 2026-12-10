@@ -10111,6 +10111,25 @@ const assert = require("node:assert");
   assert.ok(blocks[3].includes('data-copy-code="1"'), blocks[3]);
   assert.ok(!blocks[3].includes('data-run-code="1"'), blocks[3]);
 
+  const indentedListMd = [
+    "1. Authenticate:",
+    "   ```bash",
+    "   ! gh auth login -h github.com",
+    "   ```",
+    "2. Push:",
+    "   ```bash",
+    "   ! git push -u origin main",
+    "   ```",
+  ].join("\n");
+  const indentedHtml = renderReportMarkdown(indentedListMd);
+  const indentedBlocks = indentedHtml.split('<div class="code-block"').slice(1);
+  assert.strictEqual(indentedBlocks.length, 2, indentedHtml);
+  assert.ok(indentedBlocks[0].includes('data-code-lang="bash"'), indentedBlocks[0]);
+  assert.ok(indentedBlocks[0].includes('data-run-code="1"'), indentedBlocks[0]);
+  assert.ok(indentedBlocks[0].includes('<code>! gh auth login -h github.com</code>'), indentedBlocks[0]);
+  assert.ok(indentedBlocks[1].includes('data-run-code="1"'), indentedBlocks[1]);
+  assert.ok(indentedBlocks[1].includes('<code>! git push -u origin main</code>'), indentedBlocks[1]);
+
   const copied = [];
   Object.defineProperty(global, "navigator", {
     configurable: true,
