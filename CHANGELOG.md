@@ -1,3 +1,9 @@
+## v0.149.1 (2026-12-10)
+
+### Fix
+
+- **surface**: parse indented fenced code blocks inside lists with Run ! and Copy actions (#739)
+
 ## v0.149.0 (2026-12-10)
 
 ### Feat
