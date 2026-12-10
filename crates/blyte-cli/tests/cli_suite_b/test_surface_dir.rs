@@ -9,8 +9,8 @@ use std::time::Duration;
 use blyte_agent::sandbox::validate_surface_id;
 use blyte_cli::surface_dir::{
     folder_store, in_place_lock_path, is_running, list_records_for_root, list_records_in,
-    new_surface_id, pick_name, read_record, run_store, surface_dir, surfaces_dir, tasks_dir,
-    validate_surface_name, write_record_in, SurfaceRecord,
+    migrate_folder_surface_to_repo, new_surface_id, pick_name, read_record, run_store, surface_dir,
+    surfaces_dir, tasks_dir, validate_surface_name, write_record_in, SurfaceRecord,
 };
 
 fn sample_record(id: &str, name: &str, port: u16, started_at: u64) -> SurfaceRecord {
@@ -429,4 +429,106 @@ fn list_records_reports_id_mismatch_as_unreadable() {
         "reason={}",
         listing.unreadable[0].reason
     );
+}
+
+#[test]
+fn migrate_folder_surface_to_repo_moves_all_files_and_is_idempotent() {
+    let state = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let id = "s0123456789abcdef";
+
+    let store = folder_store(state.path(), repo.path()).unwrap();
+    let old_dir = store.join("surfaces").join(id);
+    let rec = sample_record(id, "whizz", 18080, 1_700_000_000);
+    write_record_in(&old_dir, &rec).unwrap();
+    std::fs::write(old_dir.join("record.json"), "{\"legacy\":true}\n").unwrap();
+    std::fs::write(
+        old_dir.join("entries.jsonl"),
+        "{\"seq\":1,\"body\":\"hi\"}\n",
+    )
+    .unwrap();
+    std::fs::write(old_dir.join("summary.json"), "{\"text\":\"rolling\"}\n").unwrap();
+    std::fs::create_dir_all(old_dir.join("attachments").join("sub")).unwrap();
+    std::fs::write(old_dir.join("attachments").join("a1-note.txt"), "note body").unwrap();
+    std::fs::write(
+        old_dir.join("attachments").join("sub").join("img.bin"),
+        b"\x89PNG\r\n",
+    )
+    .unwrap();
+
+    init_git_repo(repo.path());
+
+    let migrated = migrate_folder_surface_to_repo(state.path(), repo.path(), id).unwrap();
+    assert!(migrated);
+    assert!(!old_dir.exists());
+
+    let new_dir = surface_dir(repo.path(), id);
+    assert_eq!(read_record(repo.path(), id).unwrap(), rec);
+    assert_eq!(
+        std::fs::read_to_string(new_dir.join("record.json")).unwrap(),
+        "{\"legacy\":true}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(new_dir.join("entries.jsonl")).unwrap(),
+        "{\"seq\":1,\"body\":\"hi\"}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(new_dir.join("summary.json")).unwrap(),
+        "{\"text\":\"rolling\"}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(new_dir.join("attachments").join("a1-note.txt")).unwrap(),
+        "note body"
+    );
+    assert_eq!(
+        std::fs::read(new_dir.join("attachments").join("sub").join("img.bin")).unwrap(),
+        b"\x89PNG\r\n"
+    );
+
+    let second = migrate_folder_surface_to_repo(state.path(), repo.path(), id).unwrap();
+    assert!(!second);
+
+    std::fs::create_dir_all(&old_dir).unwrap();
+    std::fs::write(old_dir.join("stale.txt"), "stale").unwrap();
+    let with_existing_dest = migrate_folder_surface_to_repo(state.path(), repo.path(), id).unwrap();
+    assert!(!with_existing_dest);
+    assert!(!new_dir.join("stale.txt").exists());
+    assert_eq!(read_record(repo.path(), id).unwrap(), rec);
+}
+
+#[test]
+fn migrate_folder_surface_to_repo_returns_false_when_absent_and_rejects_bad_id() {
+    let state = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    init_git_repo(repo.path());
+
+    let id = "s0123456789abcdef";
+    assert!(!migrate_folder_surface_to_repo(state.path(), repo.path(), id).unwrap());
+    assert!(!repo.path().join(".wt").exists());
+
+    let _ = folder_store(state.path(), repo.path()).unwrap();
+    assert!(!migrate_folder_surface_to_repo(state.path(), repo.path(), id).unwrap());
+    assert!(!repo.path().join(".wt").exists());
+
+    let err = migrate_folder_surface_to_repo(state.path(), repo.path(), "../escape").unwrap_err();
+    assert!(!err.is_empty());
+}
+
+#[test]
+fn list_records_for_root_deduplicates_id_preferring_repo_surface_dir() {
+    let state = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    init_git_repo(repo.path());
+
+    let id = "s0123456789abcdef";
+    let repo_rec = sample_record(id, "repo-copy", 18082, 200);
+    let folder_rec = sample_record(id, "folder-copy", 18081, 100);
+    write_record_in(&surface_dir(repo.path(), id), &repo_rec).unwrap();
+    let store = folder_store(state.path(), repo.path()).unwrap();
+    write_record_in(&store.join("surfaces").join(id), &folder_rec).unwrap();
+
+    let listing = list_records_for_root(repo.path(), Some(state.path())).unwrap();
+    assert_eq!(listing.records.len(), 1);
+    assert_eq!(listing.records[0].record, repo_rec);
+    assert_eq!(listing.records[0].dir, surface_dir(repo.path(), id));
 }

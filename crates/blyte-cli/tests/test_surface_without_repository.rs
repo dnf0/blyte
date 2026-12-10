@@ -651,6 +651,13 @@ fn resume_still_works_after_git_init() {
     let (code1, stderr1) = first.stop_and_join();
     assert_eq!(code1, 0, "stderr={stderr1}");
 
+    let sd = state_dir().unwrap();
+    let store = folder_store(&sd, &folder).unwrap();
+    let old_dir = store.join("surfaces").join(&first_id);
+    std::fs::write(old_dir.join("summary.json"), "{\"summary\":\"pre-git\"}\n").unwrap();
+    std::fs::create_dir_all(old_dir.join("attachments")).unwrap();
+    std::fs::write(old_dir.join("attachments").join("a1.txt"), "attached").unwrap();
+
     git_init_with_commit(&folder, "main");
 
     let resumed = start_with_hooks(
@@ -675,12 +682,23 @@ fn resume_still_works_after_git_init() {
     let session: serde_json::Value = serde_json::from_str(&sess_body).unwrap();
     assert_eq!(session["repository"], serde_json::Value::Bool(true));
 
-    let sd = state_dir().unwrap();
-    let store = folder_store(&sd, &folder).unwrap();
-    let expected_dir = store.join("surfaces").join(&first_id);
-    assert!(expected_dir.join("surface.json").is_file());
-    assert!(expected_dir.join("entries.jsonl").is_file());
-    assert!(!folder.join(".wt").join("surfaces").join(&first_id).exists());
+    let migrated_dir = folder.join(".wt").join("surfaces").join(&first_id);
+    assert!(migrated_dir.join("surface.json").is_file());
+    assert!(migrated_dir.join("entries.jsonl").is_file());
+    assert_eq!(
+        std::fs::read_to_string(migrated_dir.join("summary.json")).unwrap(),
+        "{\"summary\":\"pre-git\"}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(migrated_dir.join("attachments").join("a1.txt")).unwrap(),
+        "attached"
+    );
+    assert!(!old_dir.exists());
+
+    let located = list_records_for_root(&folder, Some(&sd)).unwrap().records;
+    assert_eq!(located.len(), 1);
+    assert_eq!(located[0].record.id, first_id);
+    assert_eq!(located[0].dir, migrated_dir);
 
     let (code2, stderr2) = resumed.stop_and_join();
     assert_eq!(code2, 0, "stderr={stderr2}");

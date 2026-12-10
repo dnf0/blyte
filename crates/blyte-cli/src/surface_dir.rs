@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -246,6 +247,161 @@ pub fn surface_dir(main_checkout: &Path, id: &str) -> PathBuf {
     surfaces_dir(main_checkout).join(id)
 }
 
+fn is_cross_device_error(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::EXDEV)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    let src_meta = std::fs::symlink_metadata(src)
+        .map_err(|e| format!("failed to inspect {}: {e}", src.display()))?;
+    std::fs::create_dir(dst).map_err(|e| format!("failed to create {}: {e}", dst.display()))?;
+    let entries =
+        std::fs::read_dir(src).map_err(|e| format!("failed to read {}: {e}", src.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read {}: {e}", src.display()))?;
+        let entry_src = entry.path();
+        let entry_dst = dst.join(entry.file_name());
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("failed to inspect {}: {e}", entry_src.display()))?;
+        if file_type.is_dir() {
+            copy_dir_recursive(&entry_src, &entry_dst)?;
+        } else if file_type.is_file() {
+            std::fs::copy(&entry_src, &entry_dst).map_err(|e| {
+                format!(
+                    "failed to copy {} to {}: {e}",
+                    entry_src.display(),
+                    entry_dst.display()
+                )
+            })?;
+        } else if file_type.is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = std::fs::read_link(&entry_src)
+                    .map_err(|e| format!("failed to read symlink {}: {e}", entry_src.display()))?;
+                std::os::unix::fs::symlink(&target, &entry_dst).map_err(|e| {
+                    format!(
+                        "failed to create symlink {} -> {}: {e}",
+                        entry_dst.display(),
+                        target.display()
+                    )
+                })?;
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(format!(
+                    "cannot migrate symlink {}: unsupported on this platform",
+                    entry_src.display()
+                ));
+            }
+        } else {
+            return Err(format!(
+                "cannot migrate special file {}",
+                entry_src.display()
+            ));
+        }
+    }
+    std::fs::set_permissions(dst, src_meta.permissions())
+        .map_err(|e| format!("failed to set permissions on {}: {e}", dst.display()))?;
+    Ok(())
+}
+
+fn move_dir_cross_device(src: &Path, dest: &Path) -> Result<(), String> {
+    let dest_parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("surface directory has no parent: {}", dest.display()))?;
+    let staging_parent = dest_parent
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            format!(
+                "surfaces directory has no parent: {}",
+                dest_parent.display()
+            )
+        })?;
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let staging = staging_parent.join(format!(".surface-migrate.{}.{seq}", std::process::id()));
+    if let Err(e) = copy_dir_recursive(src, &staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&staging, dest) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(format!(
+            "failed to rename {} to {}: {e}",
+            staging.display(),
+            dest.display()
+        ));
+    }
+    std::fs::remove_dir_all(src).map_err(|e| {
+        format!(
+            "migrated {} to {}, but failed to remove old directory: {e}",
+            src.display(),
+            dest.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// Migrates a pre-`git init` surface directory from
+/// `<state_dir>/folders/<hash>/surfaces/<id>` into `<root>/.wt/surfaces/<id>`.
+///
+/// Returns `Ok(true)` if the directory was migrated, `Ok(false)` if
+/// `<root>/.wt/surfaces/<id>` already exists or no matching directory exists in
+/// the folder store, and `Err(_)` on validation or I/O failures.
+pub fn migrate_folder_surface_to_repo(
+    state_dir: &Path,
+    root: &Path,
+    id: &str,
+) -> Result<bool, String> {
+    validate_surface_id(id)?;
+    let dest = surface_dir(root, id);
+    match std::fs::symlink_metadata(&dest) {
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("failed to inspect {}: {e}", dest.display())),
+    }
+    let Some(store) = existing_folder_store(state_dir, root)? else {
+        return Ok(false);
+    };
+    let src = store.join("surfaces").join(id);
+    match std::fs::symlink_metadata(&src) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "folder surface path {} exists and is not a directory",
+                src.display()
+            ));
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("failed to inspect {}: {e}", src.display())),
+    }
+    let dest_parent = surfaces_dir(root);
+    std::fs::create_dir_all(&dest_parent)
+        .map_err(|e| format!("failed to create {}: {e}", dest_parent.display()))?;
+    match std::fs::rename(&src, &dest) {
+        Ok(()) => Ok(true),
+        Err(e) if is_cross_device_error(&e) => {
+            move_dir_cross_device(&src, &dest)?;
+            Ok(true)
+        }
+        Err(e) => Err(format!(
+            "failed to move {} to {}: {e}",
+            src.display(),
+            dest.display()
+        )),
+    }
+}
+
 pub fn prepare_starting_dir(dir: &Path) -> Result<(), String> {
     let parent = dir
         .parent()
@@ -450,8 +606,17 @@ pub fn list_records_for_root(
     let mut listing = list_records_in(&surfaces_dir(root))?;
     if let Some(sd) = state_dir {
         if let Some(store) = existing_folder_store(sd, root)? {
+            let repo_ids: HashSet<String> = listing
+                .records
+                .iter()
+                .map(|located| located.record.id.clone())
+                .collect();
             let store_listing = list_records_in(&store.join("surfaces"))?;
-            listing.records.extend(store_listing.records);
+            for located in store_listing.records {
+                if !repo_ids.contains(&located.record.id) {
+                    listing.records.push(located);
+                }
+            }
             listing.unreadable.extend(store_listing.unreadable);
         }
     }
@@ -575,4 +740,64 @@ pub fn pick_name(
         }
     }
     unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn move_dir_cross_device_copies_nested_files_and_removes_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src-surface");
+        let dest_parent = tmp.path().join("repo").join(".wt").join("surfaces");
+        let dest = dest_parent.join("s0123456789abcdef");
+        std::fs::create_dir_all(src.join("attachments").join("nested")).unwrap();
+        std::fs::create_dir_all(&dest_parent).unwrap();
+        std::fs::write(src.join("surface.json"), "{\"id\":\"s0123456789abcdef\"}\n").unwrap();
+        std::fs::write(src.join("entries.jsonl"), "{\"seq\":1}\n").unwrap();
+        std::fs::write(src.join("summary.json"), "{\"summary\":\"ok\"}\n").unwrap();
+        std::fs::write(src.join("attachments").join("a1.txt"), "hello").unwrap();
+        std::fs::write(
+            src.join("attachments").join("nested").join("b2.bin"),
+            b"\x00\x01\x02",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("a1.txt", src.join("attachments").join("link.txt")).unwrap();
+
+        move_dir_cross_device(&src, &dest).unwrap();
+
+        assert!(!src.exists());
+        assert_eq!(
+            std::fs::read_to_string(dest.join("surface.json")).unwrap(),
+            "{\"id\":\"s0123456789abcdef\"}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join("entries.jsonl")).unwrap(),
+            "{\"seq\":1}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join("summary.json")).unwrap(),
+            "{\"summary\":\"ok\"}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join("attachments").join("a1.txt")).unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("attachments").join("nested").join("b2.bin")).unwrap(),
+            b"\x00\x01\x02"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::read_link(dest.join("attachments").join("link.txt")).unwrap(),
+            PathBuf::from("a1.txt")
+        );
+        let wt_entries: Vec<String> = std::fs::read_dir(tmp.path().join("repo").join(".wt"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(wt_entries, vec!["surfaces".to_string()]);
+    }
 }
