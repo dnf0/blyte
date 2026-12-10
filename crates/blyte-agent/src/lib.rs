@@ -30,3 +30,5 @@ pub mod snapshot_fs;
 pub mod state;
 pub mod tools;
 pub mod write_guard;
+
+pub use tools::ReportedIssue;

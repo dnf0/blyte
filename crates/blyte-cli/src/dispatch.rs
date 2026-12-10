@@ -869,6 +869,8 @@ pub struct DispatchSummary {
     pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix_round: Option<crate::fix_round::FixRoundSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<blyte_agent::ReportedIssue>,
 }
 
 pub(crate) struct ImplementerConfig<'a> {
@@ -909,6 +911,7 @@ pub(crate) struct PassReport {
     pub(crate) sandbox: String,
     pub(crate) base_check_passed: Option<bool>,
     pub(crate) base_check_seconds: Option<f64>,
+    pub(crate) issues: Vec<blyte_agent::ReportedIssue>,
 }
 
 fn open_pass_log(log_path: &Path, append_header: Option<&str>) -> Result<std::fs::File, String> {
@@ -1205,6 +1208,11 @@ pub(crate) fn parse_pass_report(
         None => default_sandbox.to_string(),
     };
 
+    let issues: Vec<blyte_agent::ReportedIssue> = rec
+        .get("issues")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+
     Ok(PassReport {
         report_outcome: rec_outcome.to_string(),
         error: summary_error(rec_outcome, rec.get("error").and_then(|v| v.as_str())),
@@ -1225,6 +1233,7 @@ pub(crate) fn parse_pass_report(
         sandbox,
         base_check_passed: rec.get("base_check_passed").and_then(|v| v.as_bool()),
         base_check_seconds: rec.get("base_check_seconds").and_then(|v| v.as_f64()),
+        issues,
     })
 }
 
@@ -1243,6 +1252,7 @@ pub(crate) fn pass_report_from_error(err_msg: String, default_sandbox: &str) -> 
         sandbox: default_sandbox.to_string(),
         base_check_passed: None,
         base_check_seconds: None,
+        issues: Vec::new(),
     }
 }
 
@@ -1423,6 +1433,7 @@ fn build_error_summary(
         base_check_seconds: None,
         warnings,
         fix_round: None,
+        issues: Vec::new(),
     }
 }
 
@@ -1991,6 +2002,111 @@ pub fn load_task_text(
     Ok(None)
 }
 
+#[derive(Debug, Serialize)]
+struct IssueLogEntry<'a> {
+    ts: u64,
+    repo: &'a str,
+    run_id: &'a str,
+    category: &'a str,
+    summary: &'a str,
+    turn: usize,
+}
+
+fn issues_log_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(xdg).join("blyte").join("issues.jsonl"));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+        return Some(
+            PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("blyte")
+                .join("issues.jsonl"),
+        );
+    }
+    None
+}
+
+/// Best-effort append of secret-redacted reported issues to `$XDG_STATE_HOME/blyte/issues.jsonl`.
+pub(crate) fn append_issues_jsonl(
+    root: &Path,
+    run_id: &str,
+    issues: &[blyte_agent::ReportedIssue],
+) {
+    if issues.is_empty() {
+        return;
+    }
+    let Some(path) = issues_log_path() else {
+        return;
+    };
+    let _ = append_issues_jsonl_to(&path, root, run_id, issues);
+}
+
+fn append_issues_jsonl_to(
+    path: &Path,
+    root: &Path,
+    run_id: &str,
+    issues: &[blyte_agent::ReportedIssue],
+) -> std::io::Result<()> {
+    if issues.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let repo = crate::usage_log::repo_of(root);
+    let redactor = blyte_agent::redact::Redactor::for_root(root).ok();
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    for issue in issues {
+        let redacted_summary = match &redactor {
+            Some(r) => r.apply(&issue.summary),
+            None => issue.summary.clone(),
+        };
+        let entry = IssueLogEntry {
+            ts,
+            repo: &repo,
+            run_id,
+            category: &issue.category,
+            summary: &redacted_summary,
+            turn: issue.turn,
+        };
+        let mut line = serde_json::to_string(&entry)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        line.push('\n');
+        std::io::Write::write_all(&mut file, line.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Extracts `issues` from a parsed `.wt/<id>.json` or `.wt/<id>.report.json` value.
+pub(crate) fn extract_reported_issues(val: &serde_json::Value) -> Vec<blyte_agent::ReportedIssue> {
+    val.get("issues")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default()
+}
+
+/// Prints the `== reported issues` review section when `issues` is non-empty.
+pub(crate) fn print_reported_issues(issues: &[blyte_agent::ReportedIssue]) {
+    if issues.is_empty() {
+        return;
+    }
+    println!("== reported issues");
+    for issue in issues {
+        println!(
+            "[{}] (turn {}) {}",
+            issue.category, issue.turn, issue.summary
+        );
+    }
+}
+
 fn finish_summary(summary: &DispatchSummary, root: &Path) -> i32 {
     finish_summary_with_writers(
         summary,
@@ -2008,6 +2124,7 @@ fn finish_summary_with_writers(
 ) -> i32 {
     let wt_parent = root.join(".wt");
     let (write_failed, exit) = write_summary_to_dir(summary, &wt_parent, stdout, stderr);
+    append_issues_jsonl(root, &summary.id, &summary.issues);
     if !write_failed {
         let notify_outcome = crate::surface_notify::notify_runs_changed(root, &summary.id);
         crate::surface_notify::report(&notify_outcome, stderr);
@@ -2849,6 +2966,8 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
                 let commits = git_commits_since(&worktree_dir, &base_sha);
                 let changed_files = git_changed_files_since(&worktree_dir, &base_sha);
                 let kept = fix_summary.kept;
+                let mut combined_issues = pass1.issues;
+                combined_issues.extend(round_report.issues);
                 let summary = DispatchSummary {
                     id: args.id.clone(),
                     worktree: worktree_dir.display().to_string(),
@@ -2877,6 +2996,7 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
                     base_check_seconds: pass1.base_check_seconds,
                     warnings,
                     fix_round: Some(fix_summary),
+                    issues: combined_issues,
                 };
                 return finish_summary(&summary, &root);
             }
@@ -3197,6 +3317,7 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
                     base_check_seconds: None,
                     warnings: Vec::new(),
                     fix_round: None,
+                    issues: Vec::new(),
                 };
                 start_guard.armed = false;
                 worktree_guard.armed = false;
@@ -3489,6 +3610,7 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
     let mut cost_usd = pass1.cost_usd;
     let mut seconds = pass1.seconds;
     let mut summary_model = pass1.model;
+    let mut issues = pass1.issues;
     let mut fix_round_summary: Option<crate::fix_round::FixRoundSummary> = None;
 
     if outcome == "verified" && !args.research {
@@ -3624,6 +3746,7 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
                         round_report.final_message,
                         fix_sum.kept,
                     );
+                    issues.extend(round_report.issues);
                     fix_round_summary = Some(fix_sum);
                 }
                 Err(err_msg) => {
@@ -3669,6 +3792,7 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
         base_check_seconds: pass1.base_check_seconds,
         warnings,
         fix_round: fix_round_summary,
+        issues,
     };
 
     finish_summary(&summary, &root)
@@ -3883,6 +4007,16 @@ pub fn run_review(args: &ReviewArgs) -> i32 {
             }
         }
     }
+
+    let summary_issues: Vec<blyte_agent::ReportedIssue> =
+        std::fs::read_to_string(root.join(".wt").join(format!("{}.json", args.id)))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .map(|v| extract_reported_issues(&v))
+            .filter(|v| !v.is_empty())
+            .or_else(|| report_val.as_ref().map(extract_reported_issues))
+            .unwrap_or_default();
+    print_reported_issues(&summary_issues);
 
     let research_report_file = root.join(".wt").join(format!("{}.report.md", args.id));
     if research_report_file.exists() {
@@ -4676,6 +4810,7 @@ mod tests {
             base_check_seconds: None,
             warnings: Vec::new(),
             fix_round: None,
+            issues: Vec::new(),
         }
     }
 

@@ -633,7 +633,7 @@ fn parallel_mcp_propagates_thread_local_and_serializes_non_readonly() {
             ("m1", "lookup:first"),
             ("m2", "lookup:second"),
             ("m3", "mutate:one"),
-            ("m4", "mutate:two"),
+            ("m4", "mutate:two\n[budget: turn 2 / 4]"),
         ]
     );
 }

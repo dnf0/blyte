@@ -106,14 +106,14 @@ fn big_reads_every_turn_warn_on_third_turn_and_stop_after_fifth_thrash() {
         !requests[1]
             .messages
             .iter()
-            .any(|m| matches!(m, Message::User(s) if s == THRASH_NOTE)),
+            .any(|m| matches!(m, Message::User(s) if s.starts_with(THRASH_NOTE))),
         "thrash note must not appear in 2nd turn's prompt"
     );
     assert!(
         requests[2]
             .messages
             .iter()
-            .any(|m| matches!(m, Message::User(s) if s == THRASH_NOTE)),
+            .any(|m| matches!(m, Message::User(s) if s.starts_with(THRASH_NOTE))),
         "expected 3rd turn's prompt to contain thrash note, got {:?}",
         requests[2].messages
     );
@@ -227,7 +227,7 @@ fn one_big_read_then_small_ones_warns_once_and_does_not_stop() {
                 m,
                 Message::User(s)
                     if s.starts_with("[blyte] Your last turn's tool output was about ")
-                        && s.ends_with(" tokens, more than half of what stays in context (2000). Read narrower ranges so it is not dropped before you use it.")
+                        && s.contains(" tokens, more than half of what stays in context (2000). Read narrower ranges so it is not dropped before you use it.")
             )
         })
         .count();

@@ -194,6 +194,53 @@ impl ToolMode {
     pub fn allows_surface_tools(self) -> bool {
         matches!(self, ToolMode::Conversation)
     }
+
+    pub fn allows_report_issue(self) -> bool {
+        matches!(self, ToolMode::Implementer | ToolMode::Research)
+    }
+}
+
+pub const REPORT_ISSUE_SUMMARY_MAX_CHARS: usize = 1_000;
+pub const REPORT_ISSUE_CATEGORIES: [&str; 4] = ["task", "environment", "tool", "gate"];
+
+/// A friction issue recorded by the agent during an unattended run via `report_issue`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReportedIssue {
+    pub category: String,
+    pub summary: String,
+    pub turn: usize,
+}
+
+/// Validates `report_issue` tool arguments and returns `(category, bounded_summary)`.
+pub fn parse_report_issue_args(args: &Value) -> Result<(String, String), String> {
+    let category = args
+        .get("category")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "report_issue requires a string `category` (one of: {})",
+                REPORT_ISSUE_CATEGORIES.join(", ")
+            )
+        })?;
+    if !REPORT_ISSUE_CATEGORIES.contains(&category) {
+        return Err(format!(
+            "unknown report_issue category `{category}`; expected one of: {}",
+            REPORT_ISSUE_CATEGORIES.join(", ")
+        ));
+    }
+    let raw_summary = args
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "report_issue requires a non-empty string `summary`".to_string())?;
+    let summary: String = raw_summary
+        .chars()
+        .take(REPORT_ISSUE_SUMMARY_MAX_CHARS)
+        .collect();
+    Ok((category.to_string(), summary))
 }
 
 pub const PUBLISH_TITLE_MAX_CHARS: usize = 200;
@@ -1709,6 +1756,27 @@ pub fn specs_for_tool_mode(mode: ToolMode) -> Result<Vec<ToolSpec>, String> {
             }),
         });
     }
+    if mode.allows_report_issue() {
+        tools.push(ToolSpec {
+            name: "report_issue".into(),
+            description: "Record a real problem with the task spec, environment/dependencies, a tool, or a flaky/broken gate step so the operator can review it later. Does not stop the run.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "enum": ["task", "environment", "tool", "gate"],
+                        "description": "Category of the problem encountered"
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Concise description of the problem (up to 1,000 characters)"
+                    }
+                },
+                "required": ["category", "summary"]
+            }),
+        });
+    }
     if mode.allows_surface_tools() {
         let mut seen: std::collections::HashSet<String> =
             tools.iter().map(|t| t.name.clone()).collect();
@@ -1810,7 +1878,7 @@ pub(crate) fn is_parallel_safe_tool(name: &str, allow_mcp: bool) -> bool {
     match name {
         "read" | "grep" | "glob" => true,
         "bash" | "write" | "edit" | "blyte" | "publish" | "land" | "tell" | "surfaces"
-        | "dispatch" | "browser" => false,
+        | "dispatch" | "browser" | "report_issue" => false,
         _ if allow_mcp => {
             if blyte_started_by().is_none()
                 && web_tools()
@@ -2703,6 +2771,12 @@ fn execute_unbounded(
                 Err(text) => ToolOutcome::err(text),
             }
         }
+        "report_issue" if !allow_mcp => match parse_report_issue_args(args) {
+            Ok((category, _summary)) => ToolOutcome::ok(format!(
+                "Recorded issue ({category}). Continue if you can, or stop if blocked."
+            )),
+            Err(err) => ToolOutcome::err(err),
+        },
         other => {
             if allow_mcp {
                 if blyte_started_by().is_none() {

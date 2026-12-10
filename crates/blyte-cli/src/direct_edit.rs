@@ -809,6 +809,7 @@ pub fn run_edit_finish_in(
         claim_check_skipped: None,
         base_check_passed: None,
         base_check_seconds: None,
+        issues: Vec::new(),
     };
     if let Err(e) = crate::report::write(&report_path, &report_record) {
         eprintln!("error: {e}");
@@ -968,6 +969,7 @@ pub fn run_edit_finish_in(
         research_report: None,
         base_check_seconds: None,
         warnings: Vec::new(),
+        issues: Vec::new(),
     };
 
     if let Err(e) = write_json_atomic(&summary_path, &summary) {

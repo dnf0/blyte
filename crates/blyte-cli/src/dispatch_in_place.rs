@@ -715,6 +715,7 @@ pub fn run(args: &DispatchArgs) -> i32 {
         base_check_seconds: None,
         warnings: Vec::new(),
         fix_round: None,
+        issues: pass.issues,
     };
 
     let (_, exit) = write_summary_to_dir(
@@ -723,6 +724,7 @@ pub fn run(args: &DispatchArgs) -> i32 {
         &mut std::io::stdout(),
         &mut std::io::stderr(),
     );
+    crate::dispatch::append_issues_jsonl(&root, &summary.id, &summary.issues);
     drop(_lock);
     let notify_outcome = crate::surface_notify::notify_runs_changed(&root, &summary.id);
     crate::surface_notify::report(&notify_outcome, &mut std::io::stderr());
