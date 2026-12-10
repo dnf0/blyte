@@ -1,3 +1,9 @@
+## v0.150.0 (2026-12-10)
+
+### Feat
+
+- **surface**: add Edit button on queued cards and prioritize human messages over peer tells (#741)
+
 ## v0.149.1 (2026-12-10)
 
 ### Fix
