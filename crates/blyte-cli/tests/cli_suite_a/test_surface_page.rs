@@ -29660,7 +29660,8 @@ assert.deepStrictEqual(readPersistedShellHistory(), ["! gh pr checks 123"], "sur
       };
     },
   });
-  await reloadAllStaleSurfaces();
+  const fakeBtn = { disabled: false, textContent: "Reload all" };
+  await handleReloadAllStale(fakeBtn, null);
   assert.strictEqual(headerErrEl.hidden, true, "Skipped N busy must not show in red #header-error");
   assert.strictEqual(headerErrEl.textContent, "");
   assert.strictEqual(reloadAllStaleSummary, "Skipped 2 busy");
@@ -29677,7 +29678,7 @@ assert.deepStrictEqual(readPersistedShellHistory(), ["! gh pr checks 123"], "sur
       };
     },
   });
-  await reloadAllStaleSurfaces();
+  await handleReloadAllStale(fakeBtn, null);
   assert.strictEqual(headerErrEl.hidden, false, "actual reload failures must still surface in #header-error");
   assert.ok(headerErrEl.textContent.includes("Failed to reload 1 surface"), headerErrEl.textContent);
 })().catch(err => {
