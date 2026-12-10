@@ -1,3 +1,9 @@
+## v0.151.1 (2026-12-10)
+
+### Fix
+
+- **surface**: preserve live YOLO toggle state across surface reloads (#751)
+
 ## v0.151.0 (2026-12-10)
 
 ### Feat
