@@ -1391,6 +1391,7 @@
 
     .surface-switcher-complete-item {
       display: block;
+      flex: 0 0 auto;
       width: 100%;
       min-width: 0;
       padding: 3px 6px;
