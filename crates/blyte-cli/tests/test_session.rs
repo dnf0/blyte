@@ -4927,3 +4927,253 @@ fn human_messages_prioritize_ahead_of_queued_peer_messages_while_preserving_fifo
         ]
     );
 }
+
+#[test]
+fn update_summary_persists_redacted_partial_updates_bounds_emits_sse_and_survives_reload() {
+    use blyte_agent::shell::Shell;
+    use blyte_agent::tools::{
+        blyte_started_by, execute_with_timeout_for_tool_mode, set_blyte_started_by,
+        specs_for_tool_mode, SummaryToolAccess, SummaryToolsGuard, ToolMode,
+    };
+    use blyte_cli::session::{
+        summary_path_for_log, StreamEvent, SurfaceSummary, SurfaceSummaryToolAccess,
+        SUMMARY_MAX_GOAL_CHARS, SUMMARY_MAX_LIST_ITEMS,
+    };
+
+    struct StubShell;
+    impl Shell for StubShell {
+        fn exec(
+            &self,
+            _command: &str,
+            _cwd: &std::path::Path,
+            _timeout: Duration,
+        ) -> Result<blyte_agent::shell::Output, String> {
+            Ok(blyte_agent::shell::Output {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+
+        fn describe(&self) -> String {
+            "stub".to_string()
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let env_secret = "summary-secret-token-9876543210";
+    let github_secret = format!("{}_{}", "ghp", "1234567890abcdef1234567890abcdef1234");
+    std::fs::write(repo.join(".env"), format!("SUMMARY_SECRET={env_secret}\n")).unwrap();
+
+    let surface_dir = tmp.path().join("surface");
+    std::fs::create_dir_all(&surface_dir).unwrap();
+    let log_path = surface_dir.join("entries.jsonl");
+    let summary_path = summary_path_for_log(&log_path);
+    assert_eq!(summary_path, surface_dir.join("summary.json"));
+
+    let (peer_tx, peer_rx) = mpsc::channel();
+    struct PeerSummaryCheckRunner {
+        repo: std::path::PathBuf,
+        store: Option<blyte_cli::session::SurfaceSummaryStore>,
+        tx: mpsc::Sender<(bool, bool, String)>,
+    }
+    impl PromptRunner for PeerSummaryCheckRunner {
+        fn set_summary_store(&mut self, store: blyte_cli::session::SurfaceSummaryStore) {
+            self.store = Some(store);
+        }
+
+        fn run(
+            &mut self,
+            _prompt: &str,
+            _model: &str,
+            _emit: &(dyn Fn(EntryBody) + Sync),
+        ) -> Result<(), String> {
+            let store = self.store.clone().expect("summary store attached");
+            let access: Arc<dyn SummaryToolAccess> = Arc::new(SurfaceSummaryToolAccess::new(store));
+            let _guard = SummaryToolsGuard::enter(Some(access));
+            let exposed = specs_for_tool_mode(ToolMode::Conversation)
+                .unwrap()
+                .iter()
+                .any(|s| s.name == "update_summary");
+            let outcome = execute_with_timeout_for_tool_mode(
+                &self.repo,
+                &StubShell,
+                &blyte_agent::fs::LocalFs,
+                "update_summary",
+                &serde_json::json!({ "goal": "peer overwrite" }),
+                Duration::from_secs(5),
+                ToolMode::Conversation,
+            );
+            let _ = self.tx.send((exposed, outcome.is_error, outcome.content));
+            Ok(())
+        }
+    }
+
+    let repo_for_peer = repo.clone();
+    let session = Session::start_with_log("gemini-4-neon".into(), Some(log_path.clone()), |_| {
+        Box::new(PeerSummaryCheckRunner {
+            repo: repo_for_peer,
+            store: None,
+            tx: peer_tx,
+        })
+    })
+    .unwrap();
+
+    assert_eq!(session.summary().unwrap(), SurfaceSummary::default());
+    assert_eq!(session.summary_updated_at().unwrap(), None);
+    assert!(!summary_path.exists());
+
+    let (_draft, stream_sub) = session.subscribe_stream().unwrap();
+    let prev_started = blyte_started_by();
+    set_blyte_started_by(None);
+
+    let access: Arc<dyn SummaryToolAccess> =
+        Arc::new(SurfaceSummaryToolAccess::new(session.summary_store()));
+    let _guard = SummaryToolsGuard::enter(Some(access));
+
+    let conv_names: Vec<String> = specs_for_tool_mode(ToolMode::Conversation)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(conv_names.iter().any(|n| n == "update_summary"));
+
+    for mode in [ToolMode::Implementer, ToolMode::Research] {
+        let names: Vec<String> = specs_for_tool_mode(mode)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(
+            !names.iter().any(|n| n == "update_summary"),
+            "update_summary must not be exposed in {mode:?}"
+        );
+        let outcome = execute_with_timeout_for_tool_mode(
+            &repo,
+            &StubShell,
+            &blyte_agent::fs::LocalFs,
+            "update_summary",
+            &serde_json::json!({ "goal": "should fail" }),
+            Duration::from_secs(5),
+            mode,
+        );
+        assert!(outcome.is_error);
+        assert!(outcome.content.contains("unknown tool"));
+    }
+
+    let long_goal = format!(
+        "Ship summary backend using {env_secret} and {github_secret} {}",
+        "a".repeat(600)
+    );
+    let mut many_in_progress = vec![
+        format!("Audit token {env_secret}"),
+        "   ".to_string(),
+        format!("Rotate {github_secret}"),
+    ];
+    for idx in 0..15 {
+        many_in_progress.push(format!("Task {idx}"));
+    }
+
+    let first_outcome = execute_with_timeout_for_tool_mode(
+        &repo,
+        &StubShell,
+        &blyte_agent::fs::LocalFs,
+        "update_summary",
+        &serde_json::json!({
+            "goal": long_goal,
+            "in_progress": many_in_progress,
+            "done": ["Landed initial setup"],
+            "next": [format!("Verify {env_secret} redaction")]
+        }),
+        Duration::from_secs(5),
+        ToolMode::Conversation,
+    );
+    assert!(!first_outcome.is_error, "{}", first_outcome.content);
+    assert_eq!(first_outcome.content, "Summary updated.");
+
+    let first_ev = stream_sub
+        .recv_timeout(WAIT)
+        .expect("expected SummaryUpdated stream event");
+    let first_ts = match first_ev {
+        StreamEvent::SummaryUpdated {
+            updated_at: Some(ts),
+        } => ts,
+        other => panic!("expected SummaryUpdated with timestamp, got {other:?}"),
+    };
+
+    let after_first = session.summary().unwrap();
+    assert_eq!(after_first.updated_at, Some(first_ts));
+    assert_eq!(after_first.goal.chars().count(), SUMMARY_MAX_GOAL_CHARS);
+    assert!(!after_first.goal.contains(env_secret));
+    assert!(!after_first.goal.contains(&github_secret));
+    assert_eq!(after_first.in_progress.len(), SUMMARY_MAX_LIST_ITEMS);
+    assert!(!after_first.in_progress[0].contains(env_secret));
+    assert!(!after_first.in_progress[1].contains(&github_secret));
+    assert_eq!(after_first.done, vec!["Landed initial setup".to_string()]);
+    assert_eq!(after_first.next.len(), 1);
+    assert!(!after_first.next[0].contains(env_secret));
+
+    let raw_disk = std::fs::read_to_string(&summary_path).unwrap();
+    assert!(!raw_disk.contains(env_secret));
+    assert!(!raw_disk.contains(&github_secret));
+    let parsed_disk: SurfaceSummary = serde_json::from_str(&raw_disk).unwrap();
+    assert_eq!(parsed_disk, after_first);
+
+    let partial_outcome = execute_with_timeout_for_tool_mode(
+        &repo,
+        &StubShell,
+        &blyte_agent::fs::LocalFs,
+        "update_summary",
+        &serde_json::json!({
+            "done": ["Landed initial setup", "Wired summary API"],
+            "in_progress": []
+        }),
+        Duration::from_secs(5),
+        ToolMode::Conversation,
+    );
+    assert!(!partial_outcome.is_error, "{}", partial_outcome.content);
+    assert_eq!(partial_outcome.content, "Summary updated.");
+
+    let after_partial = session.summary().unwrap();
+    assert_eq!(after_partial.goal, after_first.goal);
+    assert!(after_partial.in_progress.is_empty());
+    assert_eq!(
+        after_partial.done,
+        vec![
+            "Landed initial setup".to_string(),
+            "Wired summary API".to_string()
+        ]
+    );
+    assert_eq!(after_partial.next, after_first.next);
+    assert!(after_partial.updated_at.is_some());
+
+    drop(_guard);
+    set_blyte_started_by(prev_started);
+
+    session
+        .submit_peer("other-surface", "other-repo", "please update summary")
+        .unwrap();
+    let (peer_exposed, peer_is_err, peer_content) = peer_rx
+        .recv_timeout(WAIT)
+        .expect("timed out waiting for peer turn");
+    assert!(
+        !peer_exposed,
+        "update_summary must not be exposed during incoming peer tell turns"
+    );
+    assert!(peer_is_err);
+    assert!(
+        peer_content.contains("inter-surface"),
+        "expected inter-surface refusal, got: {peer_content}"
+    );
+    assert_eq!(session.summary().unwrap(), after_partial);
+
+    drop(session);
+    let (reload_runner, _) = ScriptedRunner::new(Vec::new());
+    let reloaded = Session::start_with_log("gemini-4-neon".into(), Some(log_path), |_| {
+        Box::new(reload_runner)
+    })
+    .unwrap();
+    assert_eq!(reloaded.summary().unwrap(), after_partial);
+}

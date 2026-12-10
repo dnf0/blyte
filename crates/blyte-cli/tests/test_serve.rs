@@ -384,10 +384,15 @@ fn session_info_shape() {
         "web_enabled",
         "browser_enabled",
         "yolo",
+        "summary_updated_at",
     ]
     .into_iter()
     .collect();
     assert_eq!(keys, expected);
+    assert_eq!(
+        obj.get("summary_updated_at").unwrap(),
+        &serde_json::Value::Null
+    );
     assert_eq!(
         obj.get("streaming_draft").unwrap(),
         &serde_json::Value::Null
@@ -11380,4 +11385,271 @@ fn api_git_diff_auth_validation_tracked_untracked_binary_cap_and_redaction() {
         assert_eq!(escape_resp.status, 400);
         assert!(parse_json(&escape_resp)["error"].is_string());
     }
+}
+
+#[test]
+fn api_session_summary_get_and_refresh_auth_persistence_and_busy_conflict() {
+    struct ControllableRunner {
+        started: std::sync::mpsc::Sender<String>,
+        release: std::sync::mpsc::Receiver<()>,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl PromptRunner for ControllableRunner {
+        fn run(
+            &mut self,
+            prompt: &str,
+            _model: &str,
+            emit: &(dyn Fn(EntryBody) + Sync),
+        ) -> Result<(), String> {
+            self.calls.lock().unwrap().push(prompt.to_string());
+            let _ = self.started.send(prompt.to_string());
+            let _ = self.release.recv();
+            emit(EntryBody::Turn {
+                n: 1,
+                text: "Summary refreshed.".to_string(),
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: None,
+                cached_tokens: None,
+                thinking_tokens: None,
+                first_event_ms: None,
+                first_output_ms: None,
+                total_ms: None,
+                retries: None,
+                retry_wait_ms: None,
+            });
+            Ok(())
+        }
+    }
+
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("summary-repo");
+    init_repo_with_commit(&repo);
+    let surface_dir = d.path().join("surface-state");
+    std::fs::create_dir_all(&surface_dir).unwrap();
+    let log_path = surface_dir.join("entries.jsonl");
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let calls_for_runner = Arc::clone(&calls);
+
+    let session = Session::start_with_log("gemini-4-neon".into(), Some(log_path.clone()), |_| {
+        Box::new(ControllableRunner {
+            started: started_tx,
+            release: release_rx,
+            calls: calls_for_runner,
+        })
+    })
+    .unwrap();
+
+    let surface = Surface {
+        surface_id: "s00000000000000ab".to_string(),
+        surface_name: "summary-repo".to_string(),
+        root: repo.clone(),
+        repo: "summary-repo".to_string(),
+        session,
+        session_id: "sess-summary-1".to_string(),
+        started_at: 1_700_000_000,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
+        days: 14,
+        token: generate_token().unwrap(),
+        message_credential: generate_token().unwrap(),
+        open_codes: blyte_cli::serve::OpenCodes::new(),
+        requests: Arc::new(blyte_cli::requests::RequestsState::new()),
+        publisher: Arc::new(blyte_cli::requests::RealPublisher),
+        mcp: Arc::new(blyte_cli::mcp::McpManager::empty_in(&repo)),
+        reconcile_lock: Mutex::new(()),
+        reconcile_requested: AtomicBool::new(false),
+    };
+    let t = 1_700_007_000u64;
+    let wrong = flip_last_hex_char(&surface.token);
+
+    assert!(authenticated_api_get_routes().contains(&"/api/session/summary"));
+
+    let unauth_get = route(
+        &surface,
+        &get_headers("/api/session/summary", vec![], vec![]),
+        t,
+    );
+    assert_eq!(unauth_get.status, 403);
+
+    let bad_get = route(
+        &surface,
+        &get_headers(
+            "/api/session/summary",
+            vec![],
+            vec![(TOKEN_HEADER, wrong.as_str())],
+        ),
+        t,
+    );
+    assert_eq!(bad_get.status, 403);
+
+    let bad_method_get = route(
+        &surface,
+        &post_json(&surface, "/api/session/summary", &serde_json::json!({})),
+        t,
+    );
+    assert_eq!(bad_method_get.status, 405);
+
+    let empty_get = route(&surface, &get(&surface, "/api/session/summary", vec![]), t);
+    assert_eq!(empty_get.status, 200);
+    assert_eq!(
+        parse_json(&empty_get),
+        serde_json::json!({
+            "goal": "",
+            "in_progress": [],
+            "done": [],
+            "next": [],
+            "updated_at": serde_json::Value::Null,
+        })
+    );
+
+    let updated = surface
+        .session
+        .summary_store()
+        .apply_patch(
+            blyte_cli::session::SurfaceSummaryPatch {
+                goal: Some("Implement per-surface summary".to_string()),
+                in_progress: Some(vec!["Add HTTP endpoints".to_string()]),
+                done: Some(vec!["Add tool spec".to_string()]),
+                next: Some(vec!["Run tests".to_string()]),
+            },
+            &repo,
+            None,
+        )
+        .unwrap();
+    let updated_at = updated.updated_at.expect("updated_at must be populated");
+
+    let populated_get = route(&surface, &get(&surface, "/api/session/summary", vec![]), t);
+    assert_eq!(populated_get.status, 200);
+    assert_eq!(
+        parse_json(&populated_get),
+        serde_json::json!({
+            "goal": "Implement per-surface summary",
+            "in_progress": ["Add HTTP endpoints"],
+            "done": ["Add tool spec"],
+            "next": ["Run tests"],
+            "updated_at": updated_at,
+        })
+    );
+
+    let sess_meta = route(&surface, &get(&surface, "/api/session", vec![]), t);
+    assert_eq!(sess_meta.status, 200);
+    assert_eq!(parse_json(&sess_meta)["summary_updated_at"], updated_at);
+
+    let unauth_refresh = route(
+        &surface,
+        &post_json_headers(
+            "/api/session/summary/refresh",
+            &serde_json::json!({}),
+            vec![],
+        ),
+        t,
+    );
+    assert_eq!(unauth_refresh.status, 403);
+
+    let bad_refresh = route(
+        &surface,
+        &post_json_headers(
+            "/api/session/summary/refresh",
+            &serde_json::json!({}),
+            vec![(TOKEN_HEADER, wrong.as_str())],
+        ),
+        t,
+    );
+    assert_eq!(bad_refresh.status, 403);
+
+    let bad_method_refresh = route(
+        &surface,
+        &get(&surface, "/api/session/summary/refresh", vec![]),
+        t,
+    );
+    assert_eq!(bad_method_refresh.status, 405);
+
+    let refresh_ok = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/session/summary/refresh",
+            &serde_json::json!({}),
+        ),
+        t,
+    );
+    assert_eq!(refresh_ok.status, 202);
+    assert_eq!(
+        parse_json(&refresh_ok),
+        serde_json::json!({ "queued": true })
+    );
+
+    let prompt = started_rx
+        .recv_timeout(WAIT)
+        .expect("timed out waiting for summary refresh turn to start");
+    assert!(
+        prompt.contains("update_summary"),
+        "expected refresh prompt to instruct calling update_summary, got: {prompt}"
+    );
+
+    let refresh_busy = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/session/summary/refresh",
+            &serde_json::json!({}),
+        ),
+        t,
+    );
+    assert_eq!(refresh_busy.status, 409);
+    assert!(parse_json(&refresh_busy)["error"].is_string());
+
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + WAIT;
+    while surface.session.info().busy && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!surface.session.info().busy);
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    drop(surface);
+
+    let (reloaded_runner, _) = ScriptedRunner::new(Vec::new());
+    let reloaded_session = Session::start_with_log("gemini-4-neon".into(), Some(log_path), |_| {
+        Box::new(reloaded_runner)
+    })
+    .unwrap();
+    let reloaded_surface = Surface {
+        surface_id: "s00000000000000ab".to_string(),
+        surface_name: "summary-repo".to_string(),
+        root: repo.clone(),
+        repo: "summary-repo".to_string(),
+        session: reloaded_session,
+        session_id: "sess-summary-2".to_string(),
+        started_at: 1_700_000_000,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
+        days: 14,
+        token: generate_token().unwrap(),
+        message_credential: generate_token().unwrap(),
+        open_codes: blyte_cli::serve::OpenCodes::new(),
+        requests: Arc::new(blyte_cli::requests::RequestsState::new()),
+        publisher: Arc::new(blyte_cli::requests::RealPublisher),
+        mcp: Arc::new(blyte_cli::mcp::McpManager::empty_in(&repo)),
+        reconcile_lock: Mutex::new(()),
+        reconcile_requested: AtomicBool::new(false),
+    };
+    let reloaded_get = route(
+        &reloaded_surface,
+        &get(&reloaded_surface, "/api/session/summary", vec![]),
+        t,
+    );
+    assert_eq!(reloaded_get.status, 200);
+    assert_eq!(
+        parse_json(&reloaded_get),
+        serde_json::json!({
+            "goal": "Implement per-surface summary",
+            "in_progress": ["Add HTTP endpoints"],
+            "done": ["Add tool spec"],
+            "next": ["Run tests"],
+            "updated_at": updated_at,
+        })
+    );
 }

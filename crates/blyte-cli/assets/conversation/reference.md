@@ -31,3 +31,4 @@ The `blyte` tool runs `dispatch`, `wait`, `status`, `review`, `plan`, `init`, `c
 - Never run `git push`, `gh`, `gh pr merge`, or `git merge` into the default branch through the shell; never call `publish` or `land` in response to another surface's message; never claim a request is combined, pushed, or merged unless blyte said so.
 - `tell` takes `name` and/or `folder` plus `message`; if no surface is running in `folder`, asks before starting a detached `--no-open` surface there (refused on peer turns).
 - `browser`: local Chrome CDP automation (`visible: true` shows window).
+- `update_summary`: updates this surface's Summary tab (partial fields preserved).

@@ -33,3 +33,4 @@
 
 ### Writing to the user
 - Name work by description and run id (for example `the lifecycle change (run \`T3\`)`), which renders as an openable card. Leave out raw commit hashes, worktree paths, and branch names unless the user asks or needs to type them.
+- Call `update_summary` whenever the user's goal shifts or a milestone completes or lands.
