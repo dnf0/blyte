@@ -225,21 +225,35 @@ pub(crate) fn is_gh_auth_error(out: &Output) -> bool {
     .any(|needle| combined.contains(needle))
 }
 
-pub(crate) fn run_gh(
+fn gh_token_env_is_set() -> bool {
+    std::env::var_os("GH_TOKEN").is_some_and(|v| !v.is_empty())
+}
+
+pub(crate) fn redact_token(text: &str, token: Option<&str>) -> String {
+    match token {
+        Some(t) if !t.is_empty() => text.replace(t, "[redacted GH_TOKEN]"),
+        _ => text.to_string(),
+    }
+}
+
+fn spawn_gh_with_retry(
     root: &Path,
     gh_bin: &OsStr,
     args: &[&str],
+    gh_token: Option<&str>,
     label: &str,
 ) -> Result<Output, String> {
     let mut attempts = 0;
-    let out = loop {
-        match Command::new(gh_bin)
-            .args(args)
+    loop {
+        let mut cmd = Command::new(gh_bin);
+        cmd.args(args)
             .current_dir(root)
-            .env("GH_PROMPT_DISABLED", "1")
-            .output()
-        {
-            Ok(out) => break out,
+            .env("GH_PROMPT_DISABLED", "1");
+        if let Some(token) = gh_token {
+            cmd.env("GH_TOKEN", token);
+        }
+        match cmd.output() {
+            Ok(out) => return Ok(out),
             Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 5 => {
                 attempts += 1;
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -252,10 +266,74 @@ pub(crate) fn run_gh(
                 });
             }
         }
-    };
+    }
+}
+
+/// Resolves a GitHub token for `user` via `gh auth token --user <user>` unless `GH_TOKEN` is
+/// already set in the process environment.
+pub(crate) fn resolve_gh_token_if_unset(
+    root: &Path,
+    gh_bin: &OsStr,
+    user: &str,
+) -> Result<Option<String>, String> {
+    if gh_token_env_is_set() {
+        return Ok(None);
+    }
+    let label = format!("gh auth token --user {user}");
+    let out = spawn_gh_with_retry(
+        root,
+        gh_bin,
+        &["auth", "token", "--user", user],
+        None,
+        &label,
+    )?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("exit status {}", out.status)
+        } else {
+            stderr
+        };
+        return Err(format!(
+            "could not obtain GitHub token for [surface] gh_user '{user}' (run `gh auth login` to authenticate '{user}'): {detail}"
+        ));
+    }
+    let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if token.is_empty() {
+        return Err(format!(
+            "gh auth token returned an empty token for [surface] gh_user '{user}' (run `gh auth login` to authenticate '{user}')"
+        ));
+    }
+    if token.contains(['\0', '\n', '\r']) {
+        return Err(format!(
+            "gh auth token returned an invalid token for [surface] gh_user '{user}' (run `gh auth login` to authenticate '{user}')"
+        ));
+    }
+    Ok(Some(token))
+}
+
+fn resolve_gh_token(root: &Path, gh_bin: &OsStr) -> Result<Option<String>, String> {
+    if gh_token_env_is_set() {
+        return Ok(None);
+    }
+    let gh_user = crate::config::load_with_fallback(root)?.and_then(|(cfg, _)| cfg.surface.gh_user);
+    match gh_user.as_deref() {
+        Some(user) => resolve_gh_token_if_unset(root, gh_bin, user),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn run_gh(
+    root: &Path,
+    gh_bin: &OsStr,
+    args: &[&str],
+    label: &str,
+) -> Result<Output, String> {
+    let resolved_token = resolve_gh_token(root, gh_bin)?;
+    let out = spawn_gh_with_retry(root, gh_bin, args, resolved_token.as_deref(), label)?;
 
     if !out.status.success() {
-        let detail = output_detail(&out);
+        let detail = redact_token(&output_detail(&out), resolved_token.as_deref());
         if is_gh_auth_error(&out) {
             return Err(format!(
                 "gh is not signed in (run `gh auth login`): {detail}"
@@ -698,7 +776,11 @@ pub fn edit_pull_request_with_gh(
     ) {
         Ok(_) => Ok(pr_url.to_string()),
         Err(e) => {
-            if e.starts_with("gh CLI is not installed") || e.starts_with("gh is not signed in") {
+            if e.starts_with("gh CLI is not installed")
+                || e.starts_with("gh is not signed in")
+                || e.starts_with("gh auth token")
+                || e.starts_with("could not obtain GitHub token")
+            {
                 return Err(e);
             }
             let lower = e.to_ascii_lowercase();

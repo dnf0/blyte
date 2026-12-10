@@ -582,9 +582,13 @@ pub fn run_land_check_with_timeout(
         &disk_root,
         crate::clean::DEFAULT_MIN_FREE_BYTES,
     )?;
-    let dispatch_cfg = crate::config::load_with_fallback(root)?
-        .map(|(cfg, _)| cfg.dispatch)
+    let (dispatch_cfg, surface_cfg) = crate::config::load_with_fallback(root)?
+        .map(|(cfg, _)| (cfg.dispatch, cfg.surface))
         .unwrap_or_default();
+    let gh_token = match surface_cfg.gh_user.as_deref() {
+        Some(user) => crate::publish::resolve_gh_token_if_unset(root, OsStr::new("gh"), user)?,
+        None => None,
+    };
 
     let lock_path = land_check_lock_path(root);
     let reusable_lock = crate::clean::try_acquire_worktree_lock(&lock_path)?;
@@ -630,15 +634,16 @@ pub fn run_land_check_with_timeout(
                     let expanded = expand_check_command(command, number);
                     let output_log = land_check_log_path(root, number);
                     let tree_verified = tree_verified_for_land(root, commit);
-                    let res = execute_check(
-                        &wt_path,
-                        &main_checkout,
-                        &expanded,
+                    let res = execute_check(CheckExecOptions {
+                        wt_path: &wt_path,
+                        main_checkout: &main_checkout,
+                        expanded: &expanded,
                         output_log,
                         tree_verified,
-                        &dispatch_cfg.env,
+                        dispatch_env: &dispatch_cfg.env,
+                        gh_token: gh_token.as_deref(),
                         timeout,
-                    );
+                    });
                     match res {
                         Ok(report) if report.passed => match record_land_passed(root, commit) {
                             Ok(()) => Ok(report),
@@ -742,15 +747,28 @@ fn format_timeout(duration: Duration) -> String {
     }
 }
 
-fn execute_check(
-    wt_path: &Path,
-    main_checkout: &Path,
-    expanded: &str,
+struct CheckExecOptions<'a> {
+    wt_path: &'a Path,
+    main_checkout: &'a Path,
+    expanded: &'a str,
     output_log: PathBuf,
     tree_verified: bool,
-    dispatch_env: &BTreeMap<String, String>,
+    dispatch_env: &'a BTreeMap<String, String>,
+    gh_token: Option<&'a str>,
     timeout: Duration,
-) -> Result<CheckReport, String> {
+}
+
+fn execute_check(opts: CheckExecOptions<'_>) -> Result<CheckReport, String> {
+    let CheckExecOptions {
+        wt_path,
+        main_checkout,
+        expanded,
+        output_log,
+        tree_verified,
+        dispatch_env,
+        gh_token,
+        timeout,
+    } = opts;
     blyte_agent::gate_slots::enable();
     let _slot_guard = if blyte_agent::gate_slots::nested() {
         None
@@ -806,6 +824,9 @@ fn execute_check(
     }
     for (k, v) in dispatch_env {
         command.env(k, v);
+    }
+    if let Some(token) = gh_token {
+        command.env("GH_TOKEN", token);
     }
     let sccache_cfg = crate::dispatch::apply_build_politeness_and_sccache(
         &mut command,
@@ -908,7 +929,8 @@ fn execute_check(
         crate::dispatch::stop_sccache_server(sccache);
     }
 
-    let output_tail = tail_utf8(streamed.tail.make_contiguous(), CHECK_OUTPUT_TAIL_BYTES);
+    let raw_output_tail = tail_utf8(streamed.tail.make_contiguous(), CHECK_OUTPUT_TAIL_BYTES);
+    let output_tail = crate::publish::redact_token(&raw_output_tail, gh_token);
 
     if timed_out {
         let mut msg = format!(

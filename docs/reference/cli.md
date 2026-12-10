@@ -191,6 +191,7 @@ Omitted fields in higher layers never clobber lower layers (including booleans).
 |---|---|---|
 | `publish` | `"auto"` | `"auto"` pushes combined branches & opens PRs without asking; `"ask"` prompts first |
 | `land_check` | `scripts/land.sh --check {pr}` if `scripts/land.sh` exists, else `gh pr checks {pr} --watch` | Shell command required before `land` merges a PR (`{pr}` expands to PR number; set `""` to disable landing) |
+| `gh_user` | unset | GitHub CLI username used via `gh auth token --user <user>` to set `GH_TOKEN` for `publish`, `land`, and `land_check` when `GH_TOKEN` is unset (set `""` in a higher layer to clear) |
 | `web` | `true` | Enable surface-only `web_fetch` and `web_search` (never exposed to implementers or `tell` turns) |
 | `browser` | `true` | Enable surface-only pure-Rust CDP `browser` tool (`open`, `snapshot`, `click`, `hover`, `select`, `upload`, `type`, `press`, `scroll`, `wait`, `eval`, `console`, `network`, `tabs`, `screenshot`, `close`; persistent profile `~/.local/state/blyte/browser-profile`; toggleable in **Integrations**; never exposed to implementers or `tell` turns) |
 | `include_default_process` | `true` | Include built-in `process.md` workflow prompt (`false` relies on tool reference + `AGENTS.md`) |

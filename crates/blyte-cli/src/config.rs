@@ -154,6 +154,10 @@ pub struct SurfaceConfig {
     pub publish: PublishApproval,
     #[serde(default)]
     pub land_check: Option<String>,
+    /// Optional GitHub CLI username used to resolve `GH_TOKEN` via `gh auth token --user <user>`
+    /// when `GH_TOKEN` is not already set in the environment.
+    #[serde(default)]
+    pub gh_user: Option<String>,
     #[serde(default)]
     pub auth_checks: Vec<CustomAuthCheckConfig>,
     #[serde(default = "default_true")]
@@ -174,6 +178,7 @@ impl Default for SurfaceConfig {
         Self {
             publish: PublishApproval::default(),
             land_check: None,
+            gh_user: None,
             auth_checks: Vec::new(),
             web: true,
             browser: true,
@@ -242,6 +247,7 @@ struct PartialReviewConfig {
 struct PartialSurfaceConfig {
     publish: Option<PublishApproval>,
     land_check: Option<String>,
+    gh_user: Option<String>,
     #[serde(default)]
     auth_checks: Vec<CustomAuthCheckConfig>,
     web: Option<bool>,
@@ -316,6 +322,13 @@ fn apply_partial(target: &mut RepoConfig, layer: PartialRepoConfig) {
     if let Some(land_check) = layer.surface.land_check {
         target.surface.land_check = Some(land_check);
     }
+    if let Some(gh_user) = layer.surface.gh_user {
+        if gh_user.is_empty() {
+            target.surface.gh_user = None;
+        } else {
+            target.surface.gh_user = Some(gh_user);
+        }
+    }
     if !layer.surface.auth_checks.is_empty() {
         let existing = std::mem::take(&mut target.surface.auth_checks);
         target.surface.auth_checks = merge_auth_checks(existing, layer.surface.auth_checks);
@@ -377,7 +390,25 @@ fn load_partial_file(
         &path.display().to_string(),
         "[[surface.auth_checks]]",
     )?;
+    if let Some(raw_gh_user) = partial.surface.gh_user.as_deref() {
+        partial.surface.gh_user = Some(validate_gh_user(raw_gh_user, &path.display().to_string())?);
+    }
     Ok(Some((partial, content)))
+}
+
+fn validate_gh_user(raw: &str, source: &str) -> Result<String, String> {
+    if raw.chars().any(|c| c.is_control() && c != '\t') {
+        return Err(format!(
+            "{source}: [surface] gh_user must not contain control characters"
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "{source}: [surface] gh_user must not contain whitespace or control characters"
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Resolves the user global config path from explicit `XDG_CONFIG_HOME` / `HOME` values.
