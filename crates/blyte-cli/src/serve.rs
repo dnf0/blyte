@@ -7516,10 +7516,26 @@ where
             );
             return 1;
         }
+        let record_dir = if is_repo {
+            match crate::surface_dir::migrate_folder_surface_to_repo(
+                &state_dir,
+                &main_checkout,
+                &located.record.id,
+            ) {
+                Ok(true) => crate::surface_dir::surface_dir(&main_checkout, &located.record.id),
+                Ok(false) => located.dir.clone(),
+                Err(e) => {
+                    let _ = writeln!(err, "blyte: {e}");
+                    return 1;
+                }
+            }
+        } else {
+            located.dir.clone()
+        };
         (
             located.record.id.clone(),
             located.record.name.clone(),
-            located.dir.clone(),
+            record_dir,
         )
     } else {
         let id = match crate::surface_dir::new_surface_id() {

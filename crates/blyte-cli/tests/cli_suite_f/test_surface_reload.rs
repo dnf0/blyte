@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use blyte_cli::http::Request;
 use blyte_cli::serve::{generate_token, route, OpenCodes, Surface, TOKEN_HEADER};
 use blyte_cli::session::{EntryBody, PromptRunner, Session};
-use blyte_cli::surface_dir::{list_records_in, surfaces_dir};
+use blyte_cli::surface_dir::{folder_store, list_records_for_root, list_records_in, surfaces_dir};
 use blyte_cli::surface_registry::read_entries;
 use blyte_cli::surface_version::SurfaceRuntimeInfo;
 
@@ -602,5 +602,69 @@ mod unix_e2e {
 
         drop(surf_one.guard);
         drop(surf_two.guard);
+    }
+
+    #[test]
+    fn reload_after_git_init_migrates_folder_surface_into_wt_surfaces() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("pre-git-reload");
+        let home = tmp.path().join("home");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let running = spawn_surface(&folder, &home, &state_dir);
+        let (status1, sess1) = http_json("GET", running.port, "/api/session", &running.token)
+            .expect("initial GET /api/session failed");
+        assert_eq!(status1, 200);
+        assert_eq!(sess1["repository"], serde_json::Value::Bool(false));
+        let boot1 = sess1["boot_id"].as_str().unwrap().to_string();
+
+        let (_, health1) = http_json("GET", running.port, "/api/health", &running.token).unwrap();
+        let surface_id = health1["surface_id"].as_str().unwrap().to_string();
+
+        let store = folder_store(&state_dir, &folder).unwrap();
+        let old_dir = store.join("surfaces").join(&surface_id);
+        assert!(old_dir.join("surface.json").is_file());
+        std::fs::write(old_dir.join("summary.json"), "{\"summary\":\"before\"}\n").unwrap();
+        std::fs::create_dir_all(old_dir.join("attachments")).unwrap();
+        std::fs::write(old_dir.join("attachments").join("a1.txt"), "hello").unwrap();
+
+        init_repo_with_commit(&folder);
+
+        let (reload_status, reload_body) =
+            http_json("POST", running.port, "/api/reload", &running.token)
+                .expect("POST /api/reload failed");
+        assert_eq!(reload_status, 200);
+        assert_eq!(reload_body["reloading"], true);
+
+        let sess2 = wait_for_new_boot_id(
+            running.port,
+            &running.token,
+            &boot1,
+            Duration::from_secs(15),
+        );
+        assert_ne!(sess2["boot_id"].as_str().unwrap(), boot1);
+        assert_eq!(sess2["repository"], serde_json::Value::Bool(true));
+
+        let new_dir = surfaces_dir(&folder).join(&surface_id);
+        assert!(new_dir.join("surface.json").is_file());
+        assert!(new_dir.join("entries.jsonl").is_file());
+        assert_eq!(
+            std::fs::read_to_string(new_dir.join("summary.json")).unwrap(),
+            "{\"summary\":\"before\"}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(new_dir.join("attachments").join("a1.txt")).unwrap(),
+            "hello"
+        );
+        assert!(!old_dir.exists());
+
+        let listing = list_records_for_root(&folder, Some(&state_dir)).unwrap();
+        assert_eq!(listing.records.len(), 1);
+        assert_eq!(listing.records[0].record.id, surface_id);
+        assert_eq!(listing.records[0].dir, new_dir);
+
+        drop(running.guard);
     }
 }
