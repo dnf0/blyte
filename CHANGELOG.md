@@ -1,3 +1,9 @@
+## v0.148.0 (2026-12-10)
+
+### Feat
+
+- **surface**: add quick × close button with two-click confirm to workspace rail surface rows (#732)
+
 ## v0.147.0 (2026-12-10)
 
 ### Feat
