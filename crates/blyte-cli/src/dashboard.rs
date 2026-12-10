@@ -1324,6 +1324,7 @@ struct RawJob {
     task: String,
     task_file: Option<String>,
     pid: Option<i64>,
+    dispatch_pid: Option<i64>,
     started_at: Option<u64>,
     research: bool,
     start_plan: Option<String>,
@@ -1467,6 +1468,9 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
                     }
 
                     let started_at = start_val.as_ref().and_then(|v| v["started_at"].as_u64());
+                    let dispatch_pid = start_val
+                        .as_ref()
+                        .and_then(|v| v["dispatch_pid"].as_i64());
                     let research = start_val
                         .as_ref()
                         .and_then(|v| v.get("research"))
@@ -1590,6 +1594,7 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
                         task,
                         task_file,
                         pid,
+                        dispatch_pid,
                         started_at,
                         research,
                         start_plan,
@@ -1759,6 +1764,7 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
                                     task,
                                     task_file: None,
                                     pid,
+                                    dispatch_pid: None,
                                     started_at,
                                     research: false,
                                     start_plan: None,
@@ -2023,11 +2029,13 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
                 )
             }
             OptionalFile::Missing => {
-                let is_alive = raw.pid.is_some_and(|p| {
+                let pid_alive = |p: i64| {
                     p > 0
                         && unsafe { libc::kill(p as libc::pid_t, 0) == 0 }
                         && (!raw.is_runs_dir || started_with_job(p, raw.started_at, now))
-                });
+                };
+                let is_alive =
+                    raw.pid.is_some_and(pid_alive) || raw.dispatch_pid.is_some_and(pid_alive);
                 let status = if is_alive {
                     "running".to_string()
                 } else {
@@ -2552,6 +2560,39 @@ mod tests {
         assert!(!is_hex_commit_sha("HEAD"));
         assert!(!is_hex_commit_sha("wip/UX3_TITLES_META"));
         assert!(!is_hex_commit_sha(&"a".repeat(41)));
+    }
+
+    #[test]
+    fn collect_jobs_marks_run_running_when_inner_pid_exited_but_dispatch_pid_is_alive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join(".wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let start = serde_json::json!({
+            "id": "REV1",
+            "pid": 999_999_999,
+            "dispatch_pid": std::process::id(),
+            "started_at": now.saturating_sub(30),
+        });
+        std::fs::write(
+            wt.join("REV1.start.json"),
+            serde_json::to_string(&start).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(wt.join("REV1.log"), "turn 12\n").unwrap();
+
+        let src = Sources {
+            roots: vec![tmp.path().to_path_buf()],
+            runs_dirs: Vec::new(),
+            hours: 24,
+        };
+        let jobs = collect_jobs(&src, now);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, "REV1");
+        assert_eq!(jobs[0].status, "running");
     }
 
     #[test]
