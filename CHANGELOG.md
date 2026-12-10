@@ -1,3 +1,9 @@
+## v0.149.0 (2026-12-10)
+
+### Feat
+
+- **clean,cli,surface**: add low-disk cache auto-prune guard, blyte issues CLI, and live Changes badge (#736)
+
 ## v0.148.1 (2026-12-10)
 
 ### Fix
