@@ -52,7 +52,7 @@ blyte init [--force] [--print] [--no-verify] [--sandbox on|off] [--step-timeout 
 | `[dispatch] gate` | string | Sealed verification command (one step per line; warns if `.github/workflows/` steps are uncovered) |
 | `[dispatch] setup` | string | Runs once per new worktree outside sandbox with `[dispatch.env]` & `BLYTE_MAIN_CHECKOUT` (failure → `blocked`; e.g. `uv sync` or symlinking `$BLYTE_MAIN_CHECKOUT/.venv` with `allow_read`) |
 | `[dispatch] base_check` | bool (`true`) | Verifies untouched base commit in `.wt/<id>.base` alongside first turns (skipped if already passed; failure → `blocked`) |
-| `[dispatch] comments` | string (`"gate"`) | `"gate"` prepends `blyte comments --base <sha>` (exempts doc comments, `#!`, tool directives); `"review"` flags only; `"off"` disables |
+| `[dispatch] comments` | string (`"review"`) | `"review"` flags added non-doc comments in review; `"gate"` prepends `blyte comments --base <sha>` (exempts doc comments, `#!`, tool directives); `"off"` disables |
 | `[dispatch] fix_round` | bool (`true`) | One automatic implementer fix round in the same worktree if fresh model review confirms fallbacks/concerns (resumable via `.wt/<id>.fixround.json`) |
 | `[dispatch] allow_read` | string[] (`[]`) | Extra sandbox read paths (`~/` and `$BLYTE_MAIN_CHECKOUT/` expand) |
 | `[dispatch] model` | string | Implementer model identifier |

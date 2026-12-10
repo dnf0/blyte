@@ -81,10 +81,11 @@ pub enum CommentMode {
     Off,
 }
 
+/// Resolves `[dispatch] comments`, defaulting to [`CommentMode::Review`] when omitted.
 pub fn comment_mode(value: Option<&str>) -> Result<CommentMode, String> {
     match value {
-        None | Some("gate") => Ok(CommentMode::Gate),
-        Some("review") => Ok(CommentMode::Review),
+        None | Some("review") => Ok(CommentMode::Review),
+        Some("gate") => Ok(CommentMode::Gate),
         Some("off") => Ok(CommentMode::Off),
         Some(value) => Err(format!(
             "blyte.toml: [dispatch] comments must be \"gate\", \"review\" or \"off\", not \"{value}\""

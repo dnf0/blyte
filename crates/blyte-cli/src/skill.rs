@@ -34,7 +34,7 @@ what a session costs.
   `grep`/`tail` only for what `== checks` flags.
 - Write tasks as `### Task <ID>` sections of the plan and dispatch with `--plan`/`--plan-task`;
   do not write task files that copy the plan.
-- An investigation needing more than about five file reads goes to `blyte dispatch --research`;
+- Cross-subsystem investigations go to `blyte dispatch --research`;
   read its report, not the files.
 - One session per piece of work. When the status line shows the context past about 60% of its
   window, tell the user to `/compact` or start a new session before going on.

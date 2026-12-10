@@ -641,7 +641,7 @@ fn edit_finish_integrates_with_request_readiness_and_combine() {
 #[test]
 fn edit_start_honours_explicit_base_and_edit_finish_runs_comment_step_and_env() {
     let repo = setup_repo(
-        "[dispatch]\ngate = \"test \\\"$EDIT_ENV_FLAG\\\" = ok\"\n\n[dispatch.env]\nEDIT_ENV_FLAG = \"ok\"\n",
+        "[dispatch]\ngate = \"test \\\"$EDIT_ENV_FLAG\\\" = ok\"\ncomments = \"gate\"\n\n[dispatch.env]\nEDIT_ENV_FLAG = \"ok\"\n",
     );
     let root = repo.path();
     let first_sha = git(root, &["rev-parse", "HEAD"]);
@@ -701,6 +701,49 @@ fn edit_start_honours_explicit_base_and_edit_finish_runs_comment_step_and_env() 
         "stderr: {}",
         String::from_utf8_lossy(&pass_out.stderr)
     );
+}
+
+#[test]
+fn edit_finish_defaults_comments_to_review_without_failing_gate() {
+    let repo = setup_repo("[dispatch]\ngate = \"true\"\n");
+    let root = repo.path();
+
+    let start_out = run_blyte(
+        root,
+        &[
+            "edit-start",
+            "e-review-default",
+            "--task",
+            "Add sample.rs with a note",
+        ],
+    );
+    assert!(
+        start_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    let wt = root.join(".wt/e-review-default");
+    std::fs::write(
+        wt.join("sample.rs"),
+        "pub fn f() -> i32 {\n    // explanatory note\n    1\n}\n",
+    )
+    .unwrap();
+    git(&wt, &["add", "sample.rs"]);
+    git(&wt, &["commit", "-m", "feat: add sample"]);
+
+    let finish_out = run_blyte(root, &["edit-finish", "e-review-default"]);
+    assert_eq!(
+        finish_out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&finish_out.stdout),
+        String::from_utf8_lossy(&finish_out.stderr)
+    );
+    let start_rec: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join(".wt/e-review-default.start.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(start_rec["comments"], "review");
 }
 
 #[test]
