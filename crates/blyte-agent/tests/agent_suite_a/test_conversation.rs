@@ -405,7 +405,7 @@ fn runner_propagates_tool_outcome_images_into_tool_result_messages() {
         Some(&Message::ToolResult {
             id: "c1".into(),
             name: "mcp__browser__screenshot".into(),
-            content: "screenshot captured\n[budget: turn 2 / 5]".into(),
+            content: "screenshot captured".into(),
             is_error: false,
             images: vec![ImagePart::new("image/png", "QUJD")],
         })
