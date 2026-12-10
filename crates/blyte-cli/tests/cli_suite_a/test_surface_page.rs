@@ -28424,3 +28424,564 @@ assert.strictEqual(fetchCalls.length, 0, "error cases must not trigger fetch cal
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn queued_cards_render_edit_button_and_restore_item_to_composer() {
+    let html = load_surface_html();
+    for css_needle in [
+        ".queued-edit-btn",
+        ".queued-edit-btn:hover:not(:disabled)",
+        ".shell-meta .queued-edit-btn",
+    ] {
+        assert!(
+            html.contains(css_needle),
+            "surface CSS must style {css_needle}"
+        );
+    }
+
+    let harness = r##"
+const assert = require("node:assert");
+
+const ts = 1700000300;
+
+const multilineText = "first line with <tag> & \"quotes\"\nsecond line";
+const queuedUserHtml = renderEntry({
+  seq: 51,
+  ts,
+  kind: "user_message",
+  text: multilineText,
+  reports: [],
+  queued: true,
+});
+assert.ok(queuedUserHtml.includes('class="queued-cancel-btn" data-cancel-seq="51"'), queuedUserHtml);
+assert.ok(
+  queuedUserHtml.includes('class="queued-edit-btn" data-edit-queued-seq="51" data-edit-queued-kind="message"'),
+  "queued user_message must render sibling Edit button: " + queuedUserHtml
+);
+assert.ok(
+  queuedUserHtml.includes('data-edit-queued-text="first line with &lt;tag&gt; &amp; &quot;quotes&quot;&#10;second line"'),
+  "queued user_message Edit button must safely encode multiline text: " + queuedUserHtml
+);
+assert.ok(queuedUserHtml.includes('>Edit</button>'), queuedUserHtml);
+
+const notQueuedUserHtml = renderEntry({
+  seq: 52,
+  ts,
+  kind: "user_message",
+  text: "immediate",
+  reports: [],
+  queued: false,
+});
+assert.ok(!notQueuedUserHtml.includes("queued-edit-btn"), notQueuedUserHtml);
+
+const startedUserHtml = renderEntry(
+  {
+    seq: 51,
+    ts,
+    kind: "user_message",
+    text: multilineText,
+    reports: [],
+    queued: true,
+  },
+  { stillQueued: false }
+);
+assert.ok(!startedUserHtml.includes("queued-edit-btn"), startedUserHtml);
+assert.ok(!startedUserHtml.includes("queued-cancel-btn"), startedUserHtml);
+
+const cancelledUserHtml = renderEntry(
+  {
+    seq: 51,
+    ts,
+    kind: "user_message",
+    text: multilineText,
+    reports: [],
+    queued: true,
+  },
+  { cancelled: true }
+);
+assert.ok(!cancelledUserHtml.includes("queued-edit-btn"), cancelledUserHtml);
+assert.ok(!cancelledUserHtml.includes("queued-cancel-btn"), cancelledUserHtml);
+
+const queuedShellHtml = renderEntry({
+  seq: 61,
+  ts,
+  kind: "shell_command",
+  command: "cargo test --lib",
+  queued: true,
+  quiet: false,
+});
+assert.ok(queuedShellHtml.includes('class="queued-cancel-btn" data-cancel-seq="61"'), queuedShellHtml);
+assert.ok(
+  queuedShellHtml.includes(
+    'class="queued-edit-btn" data-edit-queued-seq="61" data-edit-queued-kind="shell" data-edit-queued-quiet="0" data-edit-queued-text="cargo test --lib" title="Edit queued item">Edit</button>'
+  ),
+  "queued ! shell card must render Edit button with quiet=0: " + queuedShellHtml
+);
+
+const queuedQuietShellHtml = renderEntry({
+  seq: 62,
+  ts,
+  kind: "shell_command",
+  command: "git status -sb",
+  queued: true,
+  quiet: true,
+});
+assert.ok(queuedQuietShellHtml.includes('class="queued-cancel-btn" data-cancel-seq="62"'), queuedQuietShellHtml);
+assert.ok(
+  queuedQuietShellHtml.includes(
+    'class="queued-edit-btn" data-edit-queued-seq="62" data-edit-queued-kind="shell" data-edit-queued-quiet="1" data-edit-queued-text="git status -sb" title="Edit queued item">Edit</button>'
+  ),
+  "queued !! shell card must render Edit button with quiet=1: " + queuedQuietShellHtml
+);
+
+const finishedShellHtml = renderEntry({
+  seq: 63,
+  ts,
+  kind: "shell_command",
+  command: "git status -sb",
+  exit_code: 0,
+  output: "clean\n",
+  duration_ms: 8,
+  truncated: false,
+  timed_out: false,
+});
+assert.ok(!finishedShellHtml.includes("queued-edit-btn"), finishedShellHtml);
+assert.ok(!finishedShellHtml.includes("queued-cancel-btn"), finishedShellHtml);
+
+function makeDomNode(tag, className, attrsMap) {
+  const attrs = new Map(Object.entries(attrsMap || {}));
+  const classes = new Set((className || "").split(/\s+/).filter(Boolean));
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    textContent: "",
+    innerHTML: "",
+    hidden: false,
+    disabled: false,
+    scrollHeight: 64,
+    value: "",
+    selectionStart: 0,
+    selectionEnd: 0,
+    focused: false,
+    style: {},
+    parentNode: null,
+    children: [],
+    dataset: {},
+    focus() { node.focused = true; },
+    setSelectionRange(start, end) {
+      node.selectionStart = start;
+      node.selectionEnd = end;
+    },
+    get className() {
+      return Array.from(classes).join(" ");
+    },
+    set className(v) {
+      classes.clear();
+      for (const c of String(v || "").split(/\s+/).filter(Boolean)) classes.add(c);
+    },
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      contains(c) { return classes.has(c); },
+      toggle(c, force) {
+        const on = force === undefined ? !classes.has(c) : Boolean(force);
+        if (on) classes.add(c); else classes.delete(c);
+        return on;
+      },
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    removeAttribute(k) { attrs.delete(k); },
+    appendChild(child) {
+      child.parentNode = node;
+      node.children.push(child);
+      return child;
+    },
+    remove() {
+      if (node.parentNode) {
+        const idx = node.parentNode.children.indexOf(node);
+        if (idx !== -1) node.parentNode.children.splice(idx, 1);
+        node.parentNode = null;
+      }
+    },
+    matches(sel) {
+      for (const part of sel.split(",").map(s => s.trim())) {
+        if (part.startsWith(".")) {
+          if (classes.has(part.slice(1))) return true;
+        } else if (part.startsWith("[") && part.endsWith("]")) {
+          const inner = part.slice(1, -1);
+          const eq = inner.indexOf("=");
+          if (eq === -1) {
+            if (attrs.has(inner)) return true;
+          } else {
+            const k = inner.slice(0, eq);
+            const v = inner.slice(eq + 1).replace(/^"|"$/g, "");
+            if (attrs.get(k) === v) return true;
+          }
+        }
+      }
+      return false;
+    },
+    closest(sel) {
+      let cur = node;
+      while (cur) {
+        if (cur.matches(sel)) return cur;
+        cur = cur.parentNode;
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      const out = [];
+      function walk(n) {
+        for (const ch of n.children) {
+          if (ch.matches(sel)) out.push(ch);
+          walk(ch);
+        }
+      }
+      walk(node);
+      return out;
+    },
+    querySelector(sel) {
+      return node.querySelectorAll(sel)[0] || null;
+    },
+  };
+  return node;
+}
+
+function buildQueuedMessageCard(seq, text) {
+  const card = makeDomNode("div", "entry msg-line user", { "data-seq": String(seq) });
+  const meta = makeDomNode("div", "msg-meta");
+  const badge = makeDomNode("span", "msg-queued-badge");
+  badge.textContent = "queued";
+  const cancelBtn = makeDomNode("button", "queued-cancel-btn", {
+    "data-cancel-seq": String(seq),
+    title: "Cancel queued item",
+  });
+  cancelBtn.dataset.cancelSeq = String(seq);
+  cancelBtn.textContent = "Cancel";
+  const editBtn = makeDomNode("button", "queued-edit-btn", {
+    "data-edit-queued-seq": String(seq),
+    "data-edit-queued-kind": "message",
+    "data-edit-queued-text": text,
+    title: "Edit queued item",
+  });
+  editBtn.dataset.editQueuedSeq = String(seq);
+  editBtn.dataset.editQueuedKind = "message";
+  editBtn.dataset.editQueuedText = text;
+  editBtn.textContent = "Edit";
+  meta.appendChild(badge);
+  meta.appendChild(cancelBtn);
+  meta.appendChild(editBtn);
+  card.appendChild(meta);
+  return { card, meta, badge, cancelBtn, editBtn };
+}
+
+function buildQueuedShellCard(seq, command, quiet) {
+  const card = makeDomNode("div", "entry entry-shell shell-queued", {
+    "data-seq": String(seq),
+    "data-shell-queued": "1",
+    "data-shell-command": command,
+  });
+  const header = makeDomNode("div", "shell-header");
+  const meta = makeDomNode("span", "shell-meta");
+  const badge = makeDomNode("span", "shell-exit-pill shell-exit-queued");
+  badge.textContent = "queued";
+  const cancelBtn = makeDomNode("button", "queued-cancel-btn", {
+    "data-cancel-seq": String(seq),
+    title: "Cancel queued item",
+  });
+  cancelBtn.dataset.cancelSeq = String(seq);
+  cancelBtn.textContent = "Cancel";
+  const editBtn = makeDomNode("button", "queued-edit-btn", {
+    "data-edit-queued-seq": String(seq),
+    "data-edit-queued-kind": "shell",
+    "data-edit-queued-quiet": quiet ? "1" : "0",
+    "data-edit-queued-text": command,
+    title: "Edit queued item",
+  });
+  editBtn.dataset.editQueuedSeq = String(seq);
+  editBtn.dataset.editQueuedKind = "shell";
+  editBtn.dataset.editQueuedQuiet = quiet ? "1" : "0";
+  editBtn.dataset.editQueuedText = command;
+  editBtn.textContent = "Edit";
+  meta.appendChild(badge);
+  meta.appendChild(cancelBtn);
+  meta.appendChild(editBtn);
+  header.appendChild(meta);
+  card.appendChild(header);
+  return { card, meta, badge, cancelBtn, editBtn };
+}
+
+(async () => {
+  const threadEl = makeDomNode("div", "thread", { id: "conversation-thread" });
+  const formEl = makeDomNode("form", "composer", { id: "conversation-form" });
+  const inputEl = makeDomNode("textarea", "", { id: "conversation-input" });
+  inputEl.value = "";
+  const sendBtn = makeDomNode("button", "", { id: "conversation-send" });
+  const errEl = makeDomNode("div", "", { id: "composer-error" });
+  const indicatorEl = makeDomNode("div", "composer-shell-indicator", { id: "composer-shell-indicator" });
+  indicatorEl.hidden = true;
+  const indicatorBadge = makeDomNode("span", "composer-shell-badge");
+  const indicatorNote = makeDomNode("span", "composer-shell-note");
+  indicatorEl.appendChild(indicatorBadge);
+  indicatorEl.appendChild(indicatorNote);
+
+  const byId = {
+    "conversation-thread": threadEl,
+    "conversation-form": formEl,
+    "conversation-input": inputEl,
+    "conversation-send": sendBtn,
+    "composer-error": errEl,
+    "composer-shell-indicator": indicatorEl,
+  };
+
+  global.window = {
+    innerHeight: 800,
+    addEventListener() {},
+    location: { hash: "", pathname: "/", search: "" },
+  };
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return byId[id] || null; },
+    createElement(tag) {
+      const el = makeDomNode(tag);
+      Object.defineProperty(el, "firstElementChild", {
+        get() {
+          const child = makeDomNode("div");
+          child.innerHTML = el.innerHTML;
+          return child;
+        },
+      });
+      return el;
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+
+  surfaceToken = "tok-edit-test";
+  pollingStopped = false;
+  sessionBusy = true;
+  mode = "design";
+  sessionState = {
+    session_id: "sess-edit",
+    repo: "demo",
+    model: "m1",
+    started_at: ts,
+    effort: null,
+    effort_supported: false,
+    busy: true,
+    queued: 3,
+    last_seq: 70,
+  };
+
+  const fetchCalls = [];
+  let resolveMsgEdit = null;
+  global.fetch = (url, opts) => {
+    const s = String(url);
+    fetchCalls.push({ url: s, opts });
+    if (s === "/api/session/queue/71/cancel") {
+      return new Promise(resolve => {
+        resolveMsgEdit = resolve;
+      });
+    }
+    if (s === "/api/session/queue/72/cancel") {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        async json() { return { cancelled: true, seq: 72, queued: 1 }; },
+      });
+    }
+    if (s === "/api/session/queue/73/cancel") {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        async json() { return { cancelled: true, seq: 73, queued: 0 }; },
+      });
+    }
+    if (s === "/api/session/queue/74/cancel") {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        async json() { return { cancelled: true, seq: 74, queued: 0 }; },
+      });
+    }
+    if (s === "/api/session/queue/75/cancel") {
+      return Promise.resolve({
+        ok: false,
+        status: 409,
+        async text() { return JSON.stringify({ error: "queued item already started" }); },
+      });
+    }
+    if (s === "/api/session/queue/76/cancel") {
+      return Promise.resolve({
+        ok: false,
+        status: 500,
+        async text() { return JSON.stringify({ error: "queue store unavailable" }); },
+      });
+    }
+    if (s === "/api/shell") {
+      return Promise.resolve({
+        ok: true,
+        status: 202,
+        async json() { return { seq: 1000000009, queued: true, command: "echo hi", quiet: true }; },
+      });
+    }
+    if (s === "/api/session") {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            session_id: "sess-edit",
+            repo: "demo",
+            model: "m1",
+            started_at: ts,
+            effort: null,
+            effort_supported: false,
+            busy: true,
+            queued: 0,
+            last_seq: 80,
+          };
+        },
+      });
+    }
+    throw new Error("unexpected fetch: " + s);
+  };
+
+  inputEl.value = "!! echo hi";
+  await submitMessage();
+  assert.strictEqual(threadEl.children.length, 1);
+  assert.ok(
+    threadEl.children[0].innerHTML.includes('class="queued-edit-btn" data-edit-queued-seq="1000000009" data-edit-queued-kind="shell" data-edit-queued-quiet="1" data-edit-queued-text="echo hi"'),
+    "optimistic 202 /api/shell card must render Edit button: " + threadEl.children[0].innerHTML
+  );
+  threadEl.children.length = 0;
+  queuedShellCards.length = 0;
+
+  const msg71 = buildQueuedMessageCard(71, multilineText);
+  threadEl.appendChild(msg71.card);
+  queuedUserSeqs.push(71);
+  queuedReplies.push(createReply(multilineText, ts, 71));
+
+  inputEl.value = "";
+  inputEl.focused = false;
+  const handled71 = handleShellCardClick({
+    target: msg71.editBtn,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  assert.strictEqual(handled71, true, "Edit click must be handled by handleShellCardClick");
+  assert.strictEqual(msg71.editBtn.disabled, true, "Edit button must disable while in flight");
+  assert.strictEqual(msg71.editBtn.textContent, "Editing\u2026");
+  assert.strictEqual(msg71.cancelBtn.disabled, true, "Cancel button must also disable while Edit is in flight");
+
+  const req71 = fetchCalls.find(c => c.url === "/api/session/queue/71/cancel");
+  assert.ok(req71, "Edit must POST /api/session/queue/71/cancel");
+  assert.strictEqual(req71.opts.method, "POST");
+  assert.strictEqual(req71.opts.headers["X-Blyte-Token"], "tok-edit-test");
+
+  resolveMsgEdit({
+    ok: true,
+    status: 200,
+    async json() { return { cancelled: true, seq: 71, queued: 2 }; },
+  });
+  await new Promise(r => setTimeout(r, 15));
+
+  assert.strictEqual(msg71.card.classList.contains("entry-queued-cancelled"), true);
+  assert.strictEqual(msg71.card.getAttribute("data-queued-cancelled"), "1");
+  assert.strictEqual(msg71.card.querySelector(".queued-edit-btn"), null, "Edit button must be removed on 200 OK");
+  assert.strictEqual(msg71.card.querySelector(".queued-cancel-btn"), null, "Cancel button must be removed on 200 OK");
+  assert.strictEqual(msg71.card.querySelector(".msg-cancelled-badge").textContent, "cancelled");
+  assert.strictEqual(queuedUserSeqs.includes(71), false);
+  assert.strictEqual(inputEl.value, multilineText, "composer must be populated with original multiline message");
+  assert.strictEqual(inputEl.focused, true, "composer must be focused after Edit");
+  assert.strictEqual(inputEl.selectionStart, multilineText.length, "cursor must be placed at end of composer");
+  assert.strictEqual(inputEl.selectionEnd, multilineText.length);
+  assert.strictEqual(inputEl.style.height, "64px", "composer must be resized");
+  assert.strictEqual(formEl.classList.contains("shell-mode"), false);
+
+  const shell72 = buildQueuedShellCard(72, "git status -sb", true);
+  threadEl.appendChild(shell72.card);
+  queuedShellCards.push({ command: "git status -sb", seq: 72, el: shell72.card });
+
+  inputEl.value = "";
+  inputEl.focused = false;
+  handleShellCardClick({
+    target: shell72.editBtn,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  await new Promise(r => setTimeout(r, 15));
+
+  const req72 = fetchCalls.find(c => c.url === "/api/session/queue/72/cancel");
+  assert.ok(req72 && req72.opts.method === "POST");
+  assert.strictEqual(shell72.card.classList.contains("shell-cancelled"), true);
+  assert.strictEqual(shell72.card.classList.contains("entry-queued-cancelled"), true);
+  assert.strictEqual(shell72.card.querySelector(".queued-edit-btn"), null);
+  assert.strictEqual(shell72.card.querySelector(".queued-cancel-btn"), null);
+  assert.strictEqual(inputEl.value, "!! git status -sb", "quiet shell edit must populate composer with !! <cmd>");
+  assert.strictEqual(inputEl.focused, true);
+  assert.strictEqual(inputEl.selectionStart, "!! git status -sb".length);
+  assert.strictEqual(formEl.classList.contains("shell-mode"), true, "quiet shell edit must activate shell mode");
+  assert.strictEqual(formEl.classList.contains("shell-quiet"), true, "quiet shell edit must activate quiet shell mode");
+  assert.strictEqual(indicatorEl.hidden, false);
+  assert.strictEqual(indicatorEl.classList.contains("shell-quiet"), true);
+  assert.strictEqual(indicatorBadge.textContent, "Shell (quiet)");
+
+  const shell73 = buildQueuedShellCard(73, "cargo test", false);
+  threadEl.appendChild(shell73.card);
+  queuedShellCards.push({ command: "cargo test", seq: 73, el: shell73.card });
+
+  inputEl.value = "";
+  inputEl.focused = false;
+  await editQueuedItem(73, shell73.editBtn);
+  assert.strictEqual(inputEl.value, "! cargo test", "non-quiet shell edit must populate composer with ! <cmd>");
+  assert.strictEqual(formEl.classList.contains("shell-mode"), true);
+  assert.strictEqual(formEl.classList.contains("shell-quiet"), false);
+  assert.strictEqual(indicatorBadge.textContent, "$ shell");
+
+  const msg74 = buildQueuedMessageCard(74, "second draft part");
+  threadEl.appendChild(msg74.card);
+  inputEl.value = "unsent draft";
+  await editQueuedItem(74, msg74.editBtn);
+  assert.strictEqual(
+    inputEl.value,
+    "unsent draft\n\nsecond draft part",
+    "non-empty composer draft must be preserved with blank-line separator"
+  );
+  assert.strictEqual(inputEl.selectionStart, inputEl.value.length);
+
+  const msg75 = buildQueuedMessageCard(75, "already started msg");
+  threadEl.appendChild(msg75.card);
+  inputEl.value = "keep my draft";
+  await editQueuedItem(75, msg75.editBtn);
+  assert.strictEqual(inputEl.value, "keep my draft", "409 must not clobber composer");
+  assert.strictEqual(msg75.card.querySelector(".queued-edit-btn"), null, "409 must remove Edit button");
+  assert.strictEqual(msg75.card.querySelector(".queued-cancel-btn"), null, "409 must remove Cancel button");
+  assert.strictEqual(msg75.card.querySelector(".msg-queued-badge"), null, "409 must remove queued badge");
+
+  const msg76 = buildQueuedMessageCard(76, "failing edit msg");
+  threadEl.appendChild(msg76.card);
+  inputEl.value = "keep my draft";
+  await editQueuedItem(76, msg76.editBtn);
+  assert.strictEqual(inputEl.value, "keep my draft", "500 error must not clobber composer");
+  assert.strictEqual(msg76.editBtn.disabled, false, "500 error must re-enable Edit button");
+  assert.strictEqual(msg76.editBtn.textContent, "Edit");
+  assert.strictEqual(msg76.cancelBtn.disabled, false, "500 error must re-enable Cancel button");
+  assert.strictEqual(msg76.cancelBtn.textContent, "Cancel");
+  const err76 = msg76.card.querySelector(".queued-cancel-error");
+  assert.ok(err76 && !err76.hidden && err76.textContent.includes("queue store unavailable"), "500 error must show inline error");
+
+  const msg77 = buildQueuedMessageCard(77, "transitions to running");
+  threadEl.appendChild(msg77.card);
+  clearQueuedControlsOnCard(msg77.card);
+  assert.strictEqual(msg77.card.querySelector(".queued-edit-btn"), null, "transitioning out of queued must remove Edit button");
+  assert.strictEqual(msg77.card.querySelector(".queued-cancel-btn"), null, "transitioning out of queued must remove Cancel button");
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}

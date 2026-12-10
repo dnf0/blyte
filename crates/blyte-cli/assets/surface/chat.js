@@ -17,6 +17,7 @@
     const queuedShellCards = [];
     const cancelledQueuedSeqs = new Set();
     const cancelQueuedInFlight = new Set();
+    const queuedEditableItemsBySeq = new Map();
     const EVENTS_TAIL_LIMIT = 120;
     const EVENTS_BEFORE_LIMIT = 120;
     let hasMoreEarlierEvents = false;
@@ -207,9 +208,37 @@
       return null;
     }
 
+    function escapeHtmlAttrValue(str) {
+      return escapeHtml(str).replace(/\r/g, "&#13;").replace(/\n/g, "&#10;");
+    }
+
     function renderQueuedCancelButtonHtml(seq) {
       if (typeof seq !== "number" || !Number.isFinite(seq)) return "";
       return '<button type="button" class="queued-cancel-btn" data-cancel-seq="' + escapeHtml(String(seq)) + '" title="Cancel queued item">Cancel</button>';
+    }
+
+    function renderQueuedEditButtonHtml(seq, kind, text, quiet) {
+      if (typeof seq !== "number" || !Number.isFinite(seq)) return "";
+      const normalizedKind = kind === "shell" ? "shell" : "message";
+      const normalizedText = typeof text === "string" ? text : "";
+      const isQuiet = normalizedKind === "shell" && Boolean(quiet);
+      queuedEditableItemsBySeq.set(seq, {
+        gen: surfaceSwitchGeneration,
+        kind: normalizedKind,
+        text: normalizedText,
+        quiet: isQuiet,
+      });
+      const quietAttr = normalizedKind === "shell"
+        ? ' data-edit-queued-quiet="' + (isQuiet ? "1" : "0") + '"'
+        : "";
+      return (
+        '<button type="button" class="queued-edit-btn"' +
+        ' data-edit-queued-seq="' + escapeHtml(String(seq)) + '"' +
+        ' data-edit-queued-kind="' + escapeHtml(normalizedKind) + '"' +
+        quietAttr +
+        ' data-edit-queued-text="' + escapeHtmlAttrValue(normalizedText) + '"' +
+        ' title="Edit queued item">Edit</button>'
+      );
     }
 
     function removeNodeSafe(node) {
@@ -236,12 +265,13 @@
     function clearQueuedControlsOnCard(cardEl) {
       if (!cardEl) return;
       if (typeof cardEl.querySelectorAll === "function") {
-        for (const el of cardEl.querySelectorAll(".msg-queued-badge, .shell-exit-queued, .queued-cancel-btn, .queued-cancel-error")) {
+        for (const el of cardEl.querySelectorAll(".msg-queued-badge, .shell-exit-queued, .queued-edit-btn, .queued-cancel-btn, .queued-cancel-error")) {
           removeNodeSafe(el);
         }
       } else if (typeof cardEl.querySelector === "function") {
         removeNodeSafe(cardEl.querySelector(".msg-queued-badge"));
         removeNodeSafe(cardEl.querySelector(".shell-exit-queued"));
+        removeNodeSafe(cardEl.querySelector(".queued-edit-btn"));
         removeNodeSafe(cardEl.querySelector(".queued-cancel-btn"));
         removeNodeSafe(cardEl.querySelector(".queued-cancel-error"));
       }
@@ -310,10 +340,11 @@
         cardEl.setAttribute("data-queued-cancelled", "1");
       }
       if (typeof cardEl.querySelectorAll === "function") {
-        for (const el of cardEl.querySelectorAll(".queued-cancel-btn, .queued-cancel-error")) {
+        for (const el of cardEl.querySelectorAll(".queued-edit-btn, .queued-cancel-btn, .queued-cancel-error")) {
           removeNodeSafe(el);
         }
       } else if (typeof cardEl.querySelector === "function") {
+        removeNodeSafe(cardEl.querySelector(".queued-edit-btn"));
         removeNodeSafe(cardEl.querySelector(".queued-cancel-btn"));
         removeNodeSafe(cardEl.querySelector(".queued-cancel-error"));
       }
@@ -364,6 +395,7 @@
 
     function removeSeqFromQueuedTracking(seq) {
       if (typeof seq !== "number" || !Number.isFinite(seq)) return;
+      queuedEditableItemsBySeq.delete(seq);
       const seqIdx = queuedUserSeqs.indexOf(seq);
       if (seqIdx !== -1) {
         queuedUserSeqs.splice(seqIdx, 1);
@@ -378,27 +410,155 @@
       }
     }
 
-    async function cancelQueuedItem(seq, btnEl) {
+    function readButtonAttr(btnEl, attrName, datasetKey) {
+      if (!btnEl) return null;
+      if (btnEl.dataset && datasetKey && btnEl.dataset[datasetKey] !== undefined) {
+        return String(btnEl.dataset[datasetKey]);
+      }
+      if (typeof btnEl.getAttribute === "function") {
+        const attr = btnEl.getAttribute(attrName);
+        if (attr !== null && attr !== undefined) return String(attr);
+      }
+      return null;
+    }
+
+    function extractQueuedEditPayload(btnEl, seq, cardEl) {
+      const stored = queuedEditableItemsBySeq.get(seq);
+      const validStored = stored && stored.gen === surfaceSwitchGeneration ? stored : null;
+      const rawKind = readButtonAttr(btnEl, "data-edit-queued-kind", "editQueuedKind");
+      const kind = rawKind === "shell" || rawKind === "message"
+        ? rawKind
+        : (validStored ? validStored.kind : "message");
+      const rawQuiet = readButtonAttr(btnEl, "data-edit-queued-quiet", "editQueuedQuiet");
+      const quiet = kind === "shell"
+        ? (rawQuiet !== null ? (rawQuiet === "1" || rawQuiet === "true") : Boolean(validStored && validStored.quiet))
+        : false;
+      const rawText = readButtonAttr(btnEl, "data-edit-queued-text", "editQueuedText");
+      let text;
+      if (rawText !== null) {
+        text = rawText;
+      } else if (validStored && typeof validStored.text === "string") {
+        text = validStored.text;
+      } else if (kind === "shell" && cardEl && typeof cardEl.getAttribute === "function") {
+        text = cardEl.getAttribute("data-shell-command") || "";
+      } else {
+        text = "";
+      }
+      return { kind, text, quiet };
+    }
+
+    function formatQueuedEditComposerText(payload) {
+      if (!payload) return "";
+      if (payload.kind === "shell") {
+        const cmd = String(payload.text || "").trim();
+        if (!cmd) return payload.quiet ? "!! " : "! ";
+        return (payload.quiet ? "!! " : "! ") + cmd;
+      }
+      return typeof payload.text === "string" ? payload.text : "";
+    }
+
+    function populateComposerFromQueuedEdit(textToInsert) {
+      if (typeof document === "undefined") return;
+      if (typeof mode !== "undefined" && mode !== "design" && typeof switchMode === "function") {
+        switchMode("design");
+      }
+      const input = document.getElementById("conversation-input");
+      if (!input) return;
+      const existing = typeof input.value === "string" ? input.value : "";
+      let nextValue;
+      if (existing.trim().length === 0) {
+        nextValue = textToInsert;
+      } else if (!textToInsert) {
+        nextValue = existing;
+      } else {
+        nextValue = existing.replace(/\s+$/, "") + "\n\n" + textToInsert;
+      }
+      input.value = nextValue;
+      if (typeof resetComposerHistoryNavigation === "function") {
+        resetComposerHistoryNavigation(false);
+      }
+      if (typeof setComposerError === "function") {
+        setComposerError("");
+      }
+      if (typeof resizeComposer === "function") {
+        resizeComposer();
+      }
+      if (typeof updateComposerMode === "function") {
+        updateComposerMode();
+      }
+      if (typeof input.focus === "function") {
+        input.focus();
+      }
+      if (typeof setComposerSelection === "function") {
+        setComposerSelection(input, input.value.length);
+      }
+    }
+
+    function findQueuedActionButtons(cardEl, triggerBtnEl) {
+      const cancelBtn =
+        (cardEl && typeof cardEl.querySelector === "function" ? cardEl.querySelector(".queued-cancel-btn") : null) ||
+        (triggerBtnEl && triggerBtnEl.classList && typeof triggerBtnEl.classList.contains === "function" && triggerBtnEl.classList.contains("queued-cancel-btn")
+          ? triggerBtnEl
+          : null);
+      const editBtn =
+        (cardEl && typeof cardEl.querySelector === "function" ? cardEl.querySelector(".queued-edit-btn") : null) ||
+        (triggerBtnEl && triggerBtnEl.classList && typeof triggerBtnEl.classList.contains === "function" && triggerBtnEl.classList.contains("queued-edit-btn")
+          ? triggerBtnEl
+          : null);
+      return { cancelBtn, editBtn };
+    }
+
+    function setQueuedActionButtonsBusy(buttons, actionKind) {
+      if (!buttons) return;
+      if (buttons.cancelBtn) {
+        buttons.cancelBtn.disabled = true;
+        if (actionKind === "cancel") {
+          buttons.cancelBtn.textContent = "Cancelling\u2026";
+        }
+      }
+      if (buttons.editBtn) {
+        buttons.editBtn.disabled = true;
+        if (actionKind === "edit") {
+          buttons.editBtn.textContent = "Editing\u2026";
+        }
+      }
+    }
+
+    function restoreQueuedActionButtons(buttons) {
+      if (!buttons) return;
+      if (buttons.cancelBtn) {
+        buttons.cancelBtn.disabled = false;
+        buttons.cancelBtn.textContent = "Cancel";
+      }
+      if (buttons.editBtn) {
+        buttons.editBtn.disabled = false;
+        buttons.editBtn.textContent = "Edit";
+      }
+    }
+
+    async function performQueuedItemCancel(seq, btnEl, actionKind) {
       if (typeof seq !== "number" || !Number.isFinite(seq)) return false;
       if (cancelQueuedInFlight.has(seq)) return false;
+      const isEdit = actionKind === "edit";
+      const failPrefix = isEdit ? "Edit failed" : "Cancel failed";
+      const unavailableMsg = isEdit ? "Edit unavailable" : "Cancel unavailable";
       const threadEl = typeof document !== "undefined" ? document.getElementById("conversation-thread") : null;
       const cardEl =
         (btnEl && typeof btnEl.closest === "function" ? btnEl.closest(".entry") : null) ||
         findQueuedCardBySeq(threadEl, seq);
+      const buttons = findQueuedActionButtons(cardEl, btnEl);
+      const editPayload = isEdit ? extractQueuedEditPayload(buttons.editBtn || btnEl, seq, cardEl) : null;
       if (!surfaceToken) {
         setQueuedCancelError(cardEl, btnEl, MISSING_TOKEN_MSG);
         return false;
       }
       if (typeof fetch !== "function") {
-        setQueuedCancelError(cardEl, btnEl, "Cancel unavailable");
+        setQueuedCancelError(cardEl, btnEl, unavailableMsg);
         return false;
       }
       cancelQueuedInFlight.add(seq);
       setQueuedCancelError(cardEl, btnEl, "");
-      if (btnEl) {
-        btnEl.disabled = true;
-        btnEl.textContent = "Cancelling\u2026";
-      }
+      setQueuedActionButtonsBusy(buttons, isEdit ? "edit" : "cancel");
       const reqGen = surfaceSwitchGeneration;
       const route = "/api/session/queue/" + encodeURIComponent(String(seq)) + "/cancel";
       try {
@@ -407,11 +567,8 @@
         });
         if (reqGen !== surfaceSwitchGeneration) return false;
         if (!res) {
-          if (btnEl) {
-            btnEl.disabled = false;
-            btnEl.textContent = "Cancel";
-          }
-          setQueuedCancelError(cardEl, btnEl, "Cancel failed");
+          restoreQueuedActionButtons(buttons);
+          setQueuedCancelError(cardEl, btnEl, failPrefix);
           return false;
         }
         if (res.status === 200 || res.ok) {
@@ -426,6 +583,7 @@
               data = null;
             }
           }
+          if (reqGen !== surfaceSwitchGeneration) return false;
           if (sessionState && isPlainObject(data) && typeof data.queued === "number" && Number.isFinite(data.queued)) {
             sessionState.queued = data.queued;
           }
@@ -434,6 +592,9 @@
           }
           if (typeof refreshSessionState === "function" && !pollingStopped) {
             refreshSessionState();
+          }
+          if (isEdit) {
+            populateComposerFromQueuedEdit(formatQueuedEditComposerText(editPayload));
           }
           return true;
         }
@@ -452,22 +613,24 @@
           clearSurfaceToken();
         }
         const errMsg = await parseErrorPayload(res, route);
-        if (btnEl) {
-          btnEl.disabled = false;
-          btnEl.textContent = "Cancel";
-        }
+        restoreQueuedActionButtons(buttons);
         setQueuedCancelError(cardEl, btnEl, errMsg);
         return false;
       } catch (err) {
-        if (btnEl) {
-          btnEl.disabled = false;
-          btnEl.textContent = "Cancel";
-        }
-        setQueuedCancelError(cardEl, btnEl, "Cancel failed: " + (err && err.message ? err.message : String(err)));
+        restoreQueuedActionButtons(buttons);
+        setQueuedCancelError(cardEl, btnEl, failPrefix + ": " + (err && err.message ? err.message : String(err)));
         return false;
       } finally {
         cancelQueuedInFlight.delete(seq);
       }
+    }
+
+    async function cancelQueuedItem(seq, btnEl) {
+      return performQueuedItemCancel(seq, btnEl, "cancel");
+    }
+
+    async function editQueuedItem(seq, btnEl) {
+      return performQueuedItemCancel(seq, btnEl, "edit");
     }
 
     function handleQueuedCancelClick(e) {
@@ -477,13 +640,24 @@
       if (typeof e.preventDefault === "function") e.preventDefault();
       if (typeof e.stopPropagation === "function") e.stopPropagation();
       if (cancelBtn.disabled) return true;
-      const rawSeq =
-        (cancelBtn.dataset && cancelBtn.dataset.cancelSeq !== undefined)
-          ? cancelBtn.dataset.cancelSeq
-          : (typeof cancelBtn.getAttribute === "function" ? cancelBtn.getAttribute("data-cancel-seq") : null);
+      const rawSeq = readButtonAttr(cancelBtn, "data-cancel-seq", "cancelSeq");
       const seq = Number(rawSeq);
       if (!Number.isFinite(seq)) return true;
       cancelQueuedItem(seq, cancelBtn);
+      return true;
+    }
+
+    function handleQueuedEditClick(e) {
+      if (!e || !e.target || typeof e.target.closest !== "function") return false;
+      const editBtn = e.target.closest("[data-edit-queued-seq]");
+      if (!editBtn) return false;
+      if (typeof e.preventDefault === "function") e.preventDefault();
+      if (typeof e.stopPropagation === "function") e.stopPropagation();
+      if (editBtn.disabled) return true;
+      const rawSeq = readButtonAttr(editBtn, "data-edit-queued-seq", "editQueuedSeq");
+      const seq = Number(rawSeq);
+      if (!Number.isFinite(seq)) return true;
+      editQueuedItem(seq, editBtn);
       return true;
     }
 
@@ -503,7 +677,10 @@
       if (isCancelled) {
         statusControls = '<span class="shell-exit-pill shell-exit-cancelled">cancelled</span>';
       } else if (stillQueued) {
-        statusControls = '<span class="shell-exit-pill shell-exit-queued">queued</span>' + renderQueuedCancelButtonHtml(seq);
+        statusControls =
+          '<span class="shell-exit-pill shell-exit-queued">queued</span>' +
+          renderQueuedCancelButtonHtml(seq) +
+          renderQueuedEditButtonHtml(seq, "shell", command, Boolean(quiet));
       }
       const cardClass = isCancelled
         ? "entry entry-shell shell-cancelled entry-queued-cancelled"
@@ -999,6 +1176,9 @@
 
     function handleShellCardClick(e) {
       if (handleQueuedCancelClick(e)) {
+        return true;
+      }
+      if (handleQueuedEditClick(e)) {
         return true;
       }
       if (!e || !e.target || typeof e.target.closest !== "function") return false;
@@ -2147,7 +2327,11 @@
             : ((opts && typeof opts.stillQueued === "boolean") ? opts.stillQueued : entry.queued);
           const queuedBadge = isCancelled
             ? '<span class="msg-cancelled-badge">cancelled</span>'
-            : (stillQueued ? '<span class="msg-queued-badge">queued</span>' + renderQueuedCancelButtonHtml(entry.seq) : "");
+            : (stillQueued
+                ? '<span class="msg-queued-badge">queued</span>' +
+                  renderQueuedCancelButtonHtml(entry.seq) +
+                  renderQueuedEditButtonHtml(entry.seq, "message", entry.text, false)
+                : "");
           const cancelledClass = isCancelled ? " entry-queued-cancelled" : "";
           const cancelledAttr = isCancelled ? ' data-queued-cancelled="1"' : "";
           if (isHarnessUserMessageEntry(entry)) {
