@@ -4919,6 +4919,7 @@
         return batchReply;
       };
       let sawDecision = false;
+      let sawRunsTrigger = false;
       let sawGitChangeTrigger = false;
       let sawPendingApproval = false;
       let sawActivityEntry = false;
@@ -4959,6 +4960,9 @@
         }
 
         if (isPlainObject(entry) && entry.kind === "tool_finished" && typeof entry.name === "string" && typeof entry.summary === "string" && typeof entry.is_error === "boolean" && isValidOptionalAttachments(entry) && hasValidSeq && isTimestamp(entry.ts)) {
+          if (!isPrepend && !isReplay && (entry.name === "blyte" || entry.name === "publish" || entry.name === "land")) {
+            sawRunsTrigger = true;
+          }
           const queue = batchOpenTools.get(entry.name);
           if (queue && queue.length > 0) {
             const started = queue.shift();
@@ -5467,7 +5471,7 @@
           activityEl.scrollTop = 0;
         }
       }
-      if (!isPrepend && sawDecision && initialEventsLoaded) {
+      if (!isPrepend && ((sawDecision && initialEventsLoaded) || (!isReplay && sawRunsTrigger))) {
         fetchRuns();
       }
       if (!isPrepend && !isReplay && sawGitChangeTrigger && typeof refreshGitChangesCount === "function") {
