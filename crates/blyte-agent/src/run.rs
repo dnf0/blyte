@@ -1687,20 +1687,26 @@ impl<'a> Runner<'a> {
                 Ok(specs) => specs,
                 Err(err) => return (Outcome::Error(err), report),
             };
-            let spent_usd = state
-                .brief
-                .max_cost_usd
-                .and_then(|_| {
-                    blyte_provider::pricing(&self.provider.model_id())
-                        .map(|p| p.cost(&report.usage))
-                })
-                .unwrap_or(0.0);
+            let cost_budget = match state.brief.max_cost_usd {
+                Some(cap) => {
+                    let model_id = self.provider.model_id();
+                    let Some(price) = blyte_provider::pricing(&model_id) else {
+                        return (
+                            Outcome::Error(format!(
+                                "unknown pricing for model {model_id}; cannot compute spent cost for max_cost_usd"
+                            )),
+                            report,
+                        );
+                    };
+                    Some((price.cost(&report.usage), cap))
+                }
+                None => None,
+            };
             if let Some(signal) = format_budget_signal(
                 self.budget.max_duration,
                 deadline,
                 now(),
-                state.brief.max_cost_usd,
-                spent_usd,
+                cost_budget,
                 turn,
                 max_turns,
             ) {
@@ -2918,8 +2924,7 @@ fn format_budget_signal(
     max_duration: Option<Duration>,
     deadline: Option<std::time::Instant>,
     now: std::time::Instant,
-    max_cost_usd: Option<f64>,
-    spent_usd: f64,
+    cost_budget: Option<(f64, f64)>,
     turn: u32,
     max_turns: Option<u32>,
 ) -> Option<String> {
@@ -2933,7 +2938,7 @@ fn format_budget_signal(
             format_budget_duration(limit)
         ));
     }
-    if let Some(cap) = max_cost_usd {
+    if let Some((spent_usd, cap)) = cost_budget {
         parts.push(format!("${spent_usd:.2} / ${cap:.2}"));
     }
     if let Some(limit) = max_turns {

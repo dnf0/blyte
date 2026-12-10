@@ -600,3 +600,50 @@ fn report_issue_works_in_research_mode_and_is_refused_in_conversation_mode() {
         } if id == "conv1" && content.contains("unknown tool: report_issue")
     )));
 }
+
+#[test]
+fn budget_signal_errors_when_max_cost_set_for_model_with_unknown_pricing() {
+    let d = tempfile::tempdir().unwrap();
+    let p = ScriptedProvider::new(
+        "unknown/unpriced-model",
+        two_turn_responses(Usage::default()),
+    );
+    let runner = Runner {
+        provider: &p,
+        shell: &StubShell,
+        fs: &LocalFs,
+        context: &Conversational,
+        root: d.path().to_path_buf(),
+        budget: Budget {
+            max_turns: Budget::UNLIMITED_TURNS,
+            max_gate_attempts: 1,
+            max_duration: None,
+        },
+        rollback: false,
+        on_event: None,
+        research: false,
+        claim_check: false,
+        base_check: BaseCheck::None,
+    };
+    let mut state = State::new("task", "");
+    state.brief.max_cost_usd = Some(10.0);
+
+    let (outcome, _) = runner.run(&mut state);
+    match outcome {
+        Outcome::Error(msg) => {
+            assert!(
+                msg.contains("unknown/unpriced-model"),
+                "error should name model: {msg}"
+            );
+            assert!(
+                msg.contains("pricing"),
+                "error should mention pricing: {msg}"
+            );
+        }
+        other => panic!("expected Outcome::Error for unknown pricing, got {other:?}"),
+    }
+    assert!(
+        p.requests.lock().unwrap().is_empty(),
+        "provider must not be called when max_cost_usd pricing is unknown"
+    );
+}

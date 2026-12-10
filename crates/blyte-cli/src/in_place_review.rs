@@ -376,7 +376,7 @@ fn review_inner(args: &ReviewArgs) -> Result<(), String> {
         }
     }
 
-    let reported_issues = crate::dispatch::extract_reported_issues(&summary_val);
+    let reported_issues = crate::dispatch::extract_reported_issues(&summary_val, &summary_path)?;
     crate::dispatch::print_reported_issues(&reported_issues);
 
     if !checks.hcmds.is_empty() {

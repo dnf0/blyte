@@ -293,3 +293,76 @@ fn review_omits_reported_issues_section_for_legacy_summary_without_issues() {
     );
     assert!(!xdg_state.path().join("blyte/issues.jsonl").exists());
 }
+
+#[test]
+fn review_fails_loudly_on_corrupt_summary_json_even_when_report_exists() {
+    let repo = init_repo();
+    let home = tempfile::tempdir().unwrap();
+    let xdg_state = tempfile::tempdir().unwrap();
+    git(
+        repo.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "wip/CORRUPT1",
+            ".wt/CORRUPT1",
+        ],
+    );
+    std::fs::write(
+        repo.path().join(".wt/CORRUPT1.report.json"),
+        serde_json::json!({
+            "outcome": "verified",
+            "turns": 1
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let summary_path = repo.path().join(".wt/CORRUPT1.json");
+    std::fs::write(&summary_path, "{corrupt json").unwrap();
+
+    let review_out = blyte_cmd(repo.path(), home.path(), xdg_state.path(), None)
+        .args(["review", "CORRUPT1"])
+        .output()
+        .unwrap();
+    assert_eq!(review_out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&review_out.stderr);
+    assert!(
+        stderr.contains("CORRUPT1.json"),
+        "expected summary filename in stderr: {stderr}"
+    );
+}
+
+#[test]
+fn review_fails_loudly_on_malformed_issues_field_in_summary() {
+    let repo = init_repo();
+    let home = tempfile::tempdir().unwrap();
+    let xdg_state = tempfile::tempdir().unwrap();
+    git(
+        repo.path(),
+        &["worktree", "add", "-q", "-b", "wip/BADISS1", ".wt/BADISS1"],
+    );
+    std::fs::write(
+        repo.path().join(".wt/BADISS1.json"),
+        serde_json::json!({
+            "id": "BADISS1",
+            "outcome": "verified",
+            "turns": 1,
+            "issues": "not-an-array"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let review_out = blyte_cmd(repo.path(), home.path(), xdg_state.path(), None)
+        .args(["review", "BADISS1"])
+        .output()
+        .unwrap();
+    assert_eq!(review_out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&review_out.stderr);
+    assert!(
+        stderr.contains("issues") && stderr.contains("BADISS1.json"),
+        "expected issues field and summary filename in stderr: {stderr}"
+    );
+}
