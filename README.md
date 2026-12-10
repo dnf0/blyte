@@ -67,7 +67,7 @@ Prefer the terminal? Run `blyte --terminal`. Pass `--open-in browser` to open in
   <tr>
     <td valign="top">
       <strong>Workstation Speed</strong><br/>
-      0 ms single-tab multi-surface switching, live SSE streaming, <code>@</code> file autocomplete, <code>/</code> slash commands, live <code>Changes (N)</code> git diff tab, keyboard-first workflow (<code>Cmd+K</code>, <code>[</code>/<code>]</code>, <code>Cmd+J</code>, <code>?</code>), <code>!</code>/<code>!!</code> host shell with <code>Ctrl+B</code> backgrounding, <code>Escape</code> cancel, live reload, and <code>/usage</code> USD spend.
+      0 ms single-tab multi-surface switching, live SSE streaming, <code>@</code> file autocomplete, <code>/</code> slash commands, rolling <code>Summary</code> + live <code>Changes (N)</code> git diff tabs, keyboard-first workflow (<code>Cmd+K</code>, <code>[</code>/<code>]</code>, <code>Cmd+J</code>, <code>?</code>), <code>!</code>/<code>!!</code> host shell with <code>Ctrl+B</code> backgrounding, <code>Escape</code> cancel, live reload, and <code>/usage</code> USD spend.
     </td>
     <td valign="top">
       <strong>Native Browser &amp; MCP Integrations</strong><br/>
@@ -119,10 +119,11 @@ Pass `--project` for a repo-local install, `--model <id>` to set the default imp
 
 ## Benchmarks
 
-54/54 paired evaluation and fold-budget ablation on `blyte-eval`'s `--core` corpus (`n=9` SWE repositories, identical model `gemini-4-neon-high`, task-declared timeouts, `--no-lease-extensions`, 0 skips/timeouts/cost caps):
+63/63 paired evaluation and fold-budget ablation on `blyte-eval`'s `--core` corpus (`n=9` SWE repositories, identical model `gemini-4-neon-high`, task-declared timeouts, `--no-lease-extensions`, 0 skips/timeouts/cost caps):
 
 | Harness | Pass rate | Total cost (per pass) | Wall time (median) | Turns (cache busts) | Fresh / cached in | Out + think |
 |---|---:|---:|---:|---:|---:|---:|
+| **`blyte` `200k` (`v0.152.0`, default)** | **7 / 9 (77.8%)** | **$28.67 ($4.10)** | **178.4 m (1194 s)** | **382 (1)** | **2.67 M / 57.6 M** | **802 k** |
 | **`blyte` `200k` (`v0.120.1`, default)** | **7 / 9 (77.8%)** | **$26.11 ($3.73)** | **170.4 m (1133 s)** | **390 (0)** | **2.36 M / 55.0 M** | **718 k** |
 | `blyte` `48k` (`v0.112.0`) | 7 / 9 (77.8%) | $26.69 ($3.81) | 177.6 m (1266 s) | 558 (33) | 3.93 M / 30.3 M | 690 k |
 | `blyte` `100k` (`v0.120.1`) | 6 / 9 (66.7%) | $26.49 ($4.42) | 172.0 m (1189 s) | 424 (10) | 3.15 M / 42.1 M | 715 k |
@@ -130,9 +131,9 @@ Pass `--project` for a repo-local install, `--model <id>` to set the default imp
 | `agy` (`1.5.25`) | 7 / 9 (77.8%) | $29.53 ($4.22) | 232.2 m (1404 s) | — | 2.93 M / 59.5 M | 788 k |
 | `dsh` (`0.2.2-rc.5`) | 7 / 9 (77.8%) | $31.03 ($4.43) | 188.8 m (1347 s) | — | 2.74 M / 69.9 M | 822 k |
 
-- **Why `200k` is now the default** (clamped to `context_window / 2` for smaller-context models): on Gemini 4 Neon (20× uncached-to-cached input ratio: `$3.00` vs `$0.15`/M), folding at `48k` caused 33 prefix-cache busts and 43% more turns (`558` vs `390`; e.g., `python-statemachine` dropped from `107` turns / `$4.54` to `46` turns / `$3.50`).
-- **Standing vs. peers:** at `200k`, `blyte` had 0 cache busts while beating `pi`, `agy`, and `dsh` on every axis — **8.6%–15.9% cheaper**, **10%–27% faster**, and **9%–13% fewer output+thinking tokens**.
-- **Caveats:** `n=9` `--core` corpus (`results/core_neon_5way_20261206.jsonl` + `.md`); `48k` ran on `v0.112.0` while `100k`/`200k` ran on `v0.120.1`. See [docs/benchmarks.md](docs/benchmarks.md) for full methodology and the capability comparison.
+- **Latest `v0.152.0` (`200k`) run:** holds `7 / 9 (77.8%)` with the **lowest turn count (`382`)**, faster than all three peers (`178.4 m` / `1194 s` median), best `meriyah` score (`48/49` F2P), and honest +$2.56 thinking/input variance vs `v0.120.1` (`261 k` out + `541 k` think).
+- **Why `200k` is the default** (clamped to `context_window / 2` for smaller-context models): on Gemini 4 Neon (20× uncached-to-cached input ratio: `$3.00` vs `$0.15`/M), folding at `48k` caused 33 prefix-cache busts and 43% more turns (`558` vs `390`).
+- **Caveats:** `n=9` `--core` corpus (`results/core_neon_5way_20261206.jsonl` + `.md` plus `v0.152.0` verification run); `48k` ran on `v0.112.0`, `100k`/`200k` on `v0.120.1`, and the latest `200k` run on `v0.152.0`. See [docs/benchmarks.md](docs/benchmarks.md) for full methodology and capability comparison.
 
 ## Documentation
 

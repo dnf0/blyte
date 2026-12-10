@@ -23,7 +23,7 @@ blyte [--terminal] [--port N] [--no-open] [--open-in app|browser] [--days N] \
 | `blyte rebuild [--reload]` | Reinstall from current checkout via Cargo and reload stale surfaces |
 
 - **Built-in `browser` tool (`[surface] browser = true`):** Pure-Rust CDP automation (`open`, `snapshot`, `click`, `hover`, `select`, `upload`, `type`, `press`, `scroll`, `wait`, `eval`, `console`, `network`, `tabs`, `screenshot`, `close`) with multimodal PNG vision, inline screenshot previews in chat, a persistent locked profile (`~/.local/state/blyte/browser-profile`), `visible: true` watch/sign-in window with animated cursor & `blyte is working here` overlay, and an **Integrations** toggle. Override the Chrome/Chromium binary via `BLYTE_BROWSER_BIN`. Never exposed to implementers or `tell` turns.
-- **0 ms single-tab switching & composer ergonomics:** Switch surfaces in one tab via the collapsible `SURFACES` rail (`Cmd+\`, `×` quick-close, inline `+` form with `Tab` folder completion & two-click folder creation), `[`/`]` or `Ctrl+Shift+↑/↓`, `Cmd+J` (next waiting), `Cmd+Shift+O` (new surface), or `Cmd+K` (palette & resume stopped surfaces). In chat, use `@` for file autocomplete, `/` for slash commands, `Edit`/`Cancel` on queued cards, `Ctrl+B` to background (or `Kill`) live `!` shell commands, and `Alt+1..5` for Inspector tabs including live `Changes (N)` git diffs. Press `?` / `Cmd+/` for the full shortcuts modal (see [Surface keyboard shortcuts](getting-started.md#surface-keyboard-shortcuts)).
+- **0 ms single-tab switching & composer ergonomics:** Switch surfaces in one tab via the collapsible `SURFACES` rail (`Cmd+\`, `×` quick-close, inline `+` form with `Tab` folder completion & two-click folder creation), `[`/`]` or `Ctrl+Shift+↑/↓`, `Cmd+J` (next waiting), `Cmd+Shift+O` (new surface), or `Cmd+K` (palette & resume stopped surfaces). In chat, use `@` for file autocomplete, `/` for slash commands, `Edit`/`Cancel` on queued cards, `Ctrl+B` to background (or `Kill`) live `!` shell commands, and the Inspector (`Summary · Runs · Map · Changes`, with rolling `Summary` + one-click `Refresh` and live `Changes (N)` git diffs; `Alt+1..5` switches views). Press `?` / `Cmd+/` for the full shortcuts modal (see [Surface keyboard shortcuts](getting-started.md#surface-keyboard-shortcuts)).
 
 ## Layered configuration (`config.toml`, `blyte.toml`, `--config`)
 
@@ -36,8 +36,19 @@ blyte [--terminal] [--port N] [--no-open] [--open-in app|browser] [--days N] \
 | 3 | Explicit caller config | `--config <PATH>` or `BLYTE_CONFIG` (`--config` wins) | Fails fast |
 | 4 | CLI flags | `--gate`, `--model`, `--yolo`, etc. | — |
 
-- Scalars/booleans set in lower layers stay active unless overridden; `[dispatch.env]` merges key-by-key; `[dispatch] allow_read` and `[review] risky` append and deduplicate; `[[surface.auth_checks]]` merges across legacy `~/.config/blyte/auth-checks.toml` + all TOML layers (case-insensitive `name`, higher layer wins). Invalid TOML fails fast.
+- Scalars/booleans set in lower layers stay active unless overridden; `[dispatch.env]` and `[surface.gh_users]` merge key-by-key (set `""` in a higher layer to remove a `[surface.gh_users]` entry); `[dispatch] allow_read` and `[review] risky` append and deduplicate; `[[surface.auth_checks]]` merges across legacy `~/.config/blyte/auth-checks.toml` + all TOML layers (case-insensitive `name`, higher layer wins). Invalid TOML fails fast.
 - Programmatic callers can pass `--config /path/to/config.toml` without touching the target repo; `--config` persists across reloads, and implementers cannot override the sealed gate.
+
+Example user defaults (`~/.config/blyte/config.toml`) with per-owner GitHub account routing:
+
+```toml
+[surface]
+publish = "auto"
+
+[surface.gh_users]
+personal-org = "personal-acct"
+acme-corp = "work-acct"
+```
 
 Generate `<repo>/blyte.toml` from CI workflows or toolchain defaults:
 
@@ -65,6 +76,8 @@ blyte init [--force] [--print] [--no-verify] [--sandbox on|off] [--step-timeout 
 | `[review] risky` | string[] (`[]`) | Path globs that always trigger fresh model review (stored in `.wt/<id>.checks.json`) |
 | `[surface] publish` | string (`"auto"`) | `"auto"` pushes & opens PR; `"ask"` prompts first |
 | `[surface] land_check` | string | Pre-merge check command (`{pr}` expands to PR number); required for `land` |
+| `[surface] gh_user` | string (unset) | Explicit `gh` CLI username (`gh auth token --user <user>`) used for `GH_TOKEN` on `publish`, `land`, and `land_check` when `GH_TOKEN` is unset (set `""` in a higher layer to clear) |
+| `[surface.gh_users]` | table (`{}`) | Lowercase GitHub `origin` owner → `gh` username map used when `gh_user` and `GH_TOKEN` are unset (merges key-by-key across layers; set `""` to remove an owner) |
 | `[surface] web` | bool (`true`) | Enables built-in SSRF-safe `web_fetch` and `web_search` |
 | `[surface] browser` | bool (`true`) | Enables built-in pure-Rust CDP `browser` tool (persistent profile `~/.local/state/blyte/browser-profile`; toggleable in **Integrations**; never exposed to implementers or `tell` turns) |
 | `[surface] include_default_process` | bool (`true`) | Includes built-in `process.md` workflow; set `false` for prompt ablation / `AGENTS.md`-only workflows |
