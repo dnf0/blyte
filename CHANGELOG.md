@@ -1,3 +1,9 @@
+## v0.152.3 (2026-12-10)
+
+### Fix
+
+- **dashboard**: treat alive dispatch_pid as running during review and fix rounds (#759)
+
 ## v0.152.2 (2026-12-10)
 
 ### Fix
