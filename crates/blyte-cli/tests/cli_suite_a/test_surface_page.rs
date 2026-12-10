@@ -29622,6 +29622,7 @@ const assert = require("node:assert");
 
 const shortHtml = renderEntry({
   seq: 1,
+  ts: 1700000000,
   kind: "approval_requested",
   id: "approval-1",
   command: "echo hi",
@@ -29633,6 +29634,7 @@ assert.ok(!shortHtml.includes('data-toggle-approval-cmd="1"'), "short command mu
 const longLines = Array.from({ length: 14 }, (_, i) => "echo line_" + (i + 1)).join("\n");
 const longHtml = renderEntry({
   seq: 2,
+  ts: 1700000001,
   kind: "approval_requested",
   id: "approval-2",
   command: longLines,
