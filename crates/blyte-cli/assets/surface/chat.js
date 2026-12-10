@@ -440,7 +440,11 @@
       } else if (validStored && typeof validStored.text === "string") {
         text = validStored.text;
       } else if (kind === "shell" && cardEl && typeof cardEl.getAttribute === "function") {
-        text = cardEl.getAttribute("data-shell-command") || "";
+        const shellCommand = cardEl.getAttribute("data-shell-command");
+        if (typeof shellCommand !== "string" || shellCommand.trim().length === 0) {
+          throw new Error("queued shell card is missing data-shell-command");
+        }
+        text = shellCommand;
       } else {
         text = "";
       }
@@ -450,8 +454,10 @@
     function formatQueuedEditComposerText(payload) {
       if (!payload) return "";
       if (payload.kind === "shell") {
-        const cmd = String(payload.text || "").trim();
-        if (!cmd) return payload.quiet ? "!! " : "! ";
+        if (typeof payload.text !== "string" || payload.text.trim().length === 0) {
+          throw new Error("queued shell edit payload is missing payload.text");
+        }
+        const cmd = payload.text.trim();
         return (payload.quiet ? "!! " : "! ") + cmd;
       }
       return typeof payload.text === "string" ? payload.text : "";

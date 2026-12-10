@@ -28985,3 +28985,107 @@ function buildQueuedShellCard(seq, command, quiet) {
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn queued_shell_edit_fails_loudly_on_missing_command_or_payload_text() {
+    let harness = r##"
+const assert = require("node:assert");
+
+function makeStubEl(attrs, dataset) {
+  const map = new Map(Object.entries(attrs || {}));
+  return {
+    dataset: dataset || {},
+    getAttribute(k) { return map.has(k) ? map.get(k) : null; },
+  };
+}
+
+const shellEditBtn = makeStubEl({
+  "data-edit-queued-seq": "901",
+  "data-edit-queued-kind": "shell",
+  "data-edit-queued-quiet": "0",
+});
+
+assert.throws(
+  () => extractQueuedEditPayload(shellEditBtn, 901, makeStubEl({})),
+  /data-shell-command/,
+  "missing data-shell-command on shell card must throw"
+);
+
+assert.throws(
+  () => extractQueuedEditPayload(shellEditBtn, 902, makeStubEl({ "data-shell-command": "" })),
+  /data-shell-command/,
+  "empty data-shell-command on shell card must throw"
+);
+
+assert.throws(
+  () => extractQueuedEditPayload(shellEditBtn, 903, makeStubEl({ "data-shell-command": "   " })),
+  /data-shell-command/,
+  "whitespace data-shell-command on shell card must throw"
+);
+
+assert.deepStrictEqual(
+  extractQueuedEditPayload(shellEditBtn, 904, makeStubEl({ "data-shell-command": "git status" })),
+  { kind: "shell", text: "git status", quiet: false }
+);
+
+assert.throws(
+  () => formatQueuedEditComposerText({ kind: "shell", quiet: false }),
+  /payload\.text/,
+  "missing payload.text on shell edit payload must throw"
+);
+
+assert.throws(
+  () => formatQueuedEditComposerText({ kind: "shell", text: null, quiet: true }),
+  /payload\.text/,
+  "null payload.text on shell edit payload must throw"
+);
+
+assert.throws(
+  () => formatQueuedEditComposerText({ kind: "shell", text: "", quiet: false }),
+  /payload\.text/,
+  "empty payload.text on shell edit payload must throw"
+);
+
+assert.throws(
+  () => formatQueuedEditComposerText({ kind: "shell", text: "   ", quiet: true }),
+  /payload\.text/,
+  "whitespace payload.text on shell edit payload must throw"
+);
+
+assert.strictEqual(
+  formatQueuedEditComposerText({ kind: "shell", text: "  git diff  ", quiet: false }),
+  "! git diff"
+);
+assert.strictEqual(
+  formatQueuedEditComposerText({ kind: "shell", text: "git diff", quiet: true }),
+  "!! git diff"
+);
+
+(async () => {
+  surfaceToken = "tok-fallback-test";
+  const fetchCalls = [];
+  global.fetch = async (url, opts) => {
+    fetchCalls.push({ url: String(url), opts });
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+  const cardWithoutCmd = makeStubEl({ "data-seq": "905" });
+  cardWithoutCmd.querySelector = () => null;
+  const btn = makeStubEl({
+    "data-edit-queued-seq": "905",
+    "data-edit-queued-kind": "shell",
+    "data-edit-queued-quiet": "1",
+  });
+  btn.closest = () => cardWithoutCmd;
+  await assert.rejects(
+    () => editQueuedItem(905, btn),
+    /data-shell-command/,
+    "editQueuedItem must reject when queued shell card is missing data-shell-command"
+  );
+  assert.strictEqual(fetchCalls.length, 0, "missing data-shell-command must fail before calling fetch");
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
