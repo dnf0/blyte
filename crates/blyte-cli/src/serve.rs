@@ -458,6 +458,14 @@ impl OpenCodes {
             .map_err(|e| format!("cached_is_repo lock poisoned: {e}"))
     }
 
+    fn lock_reconcile_errors(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, ReconcileErrorTracker>, String> {
+        self.reconcile_errors
+            .lock()
+            .map_err(|e| format!("reconcile_errors lock poisoned: {e}"))
+    }
+
     pub(crate) fn set_cached_is_repo(&self, root: &Path, is_repo: bool) -> Result<(), String> {
         let fingerprint = git_marker_fingerprint(root);
         let mut guard = self.lock_cached_is_repo()?;
@@ -588,15 +596,11 @@ impl Surface {
     ///
     /// Clears any previously active error missing from `errors` so a later recurrence
     /// surfaces once again, and returns the messages newly written to the session log.
-    pub fn record_reconcile_errors(&self, errors: &[String]) -> Vec<String> {
+    pub fn record_reconcile_errors(&self, errors: &[String]) -> Result<Vec<String>, String> {
         let current: HashSet<&str> = errors.iter().map(String::as_str).collect();
         let mut to_record: Vec<(String, bool)> = Vec::new();
         {
-            let mut tracker = self
-                .open_codes
-                .reconcile_errors
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut tracker = self.open_codes.lock_reconcile_errors()?;
             let mut disappeared = Vec::new();
             tracker.active.retain(|existing| {
                 if current.contains(existing.as_str()) {
@@ -628,26 +632,22 @@ impl Surface {
                 recorded.push(msg);
             }
         }
-        recorded
+        Ok(recorded)
     }
 
     /// Records a single reconcile/combine error unless it is already active for this surface.
-    pub fn record_reconcile_error(&self, message: &str) -> Option<u64> {
+    pub fn record_reconcile_error(&self, message: &str) -> Result<Option<u64>, String> {
         let was_cleared = {
-            let mut tracker = self
-                .open_codes
-                .reconcile_errors
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut tracker = self.open_codes.lock_reconcile_errors()?;
             if !tracker.active.insert(message.to_string()) {
-                return None;
+                return Ok(None);
             }
             tracker.cleared.remove(message)
         };
         if was_cleared {
-            Some(self.session.record_error(message))
+            Ok(Some(self.session.record_error(message)))
         } else {
-            self.session.record_error_if_new(message)
+            Ok(self.session.record_error_if_new(message))
         }
     }
 
@@ -3781,7 +3781,9 @@ fn handle_runs(surface: &Surface, now: u64) -> Response {
             run.last_tool = Some(redact_surface_text(surface, tool));
         }
     }
-    surface.record_reconcile_errors(&errors);
+    if let Err(e) = surface.record_reconcile_errors(&errors) {
+        return json_error(500, e);
+    }
 
     let mut runs_with_hold = Vec::with_capacity(live.runs.len());
     if is_repo {
@@ -4199,9 +4201,12 @@ fn handle_run_decision(
                         .name(format!("blyte-combine-{req_id_bg}"))
                         .spawn(move || {
                             if let Err(e) = crate::requests::maybe_combine(&bg, &req_id_bg) {
-                                bg.record_reconcile_error(&format!(
+                                if let Err(record_err) = bg.record_reconcile_error(&format!(
                                     "combine trigger failed for {req_id_bg}: {e}"
-                                ));
+                                )) {
+                                    bg.session.record_error(&record_err);
+                                    eprintln!("blyte: {record_err}");
+                                }
                             }
                         }) {
                         Ok(handle) => {
@@ -4218,9 +4223,11 @@ fn handle_run_decision(
                         }
                     }
                 } else if let Err(e) = crate::requests::maybe_combine(surface, &req_id) {
-                    surface.record_reconcile_error(&format!(
+                    if let Err(record_err) = surface.record_reconcile_error(&format!(
                         "combine trigger failed for {req_id}: {e}"
-                    ));
+                    )) {
+                        return json_error(500, record_err);
+                    }
                 }
             }
             Ok(None) => {}
@@ -7288,11 +7295,18 @@ fn spawn_reconcile_timer(surface: Arc<Surface>) -> ReconcileTimerGuard {
             let requested = surface.reconcile_requested.swap(false, Ordering::AcqRel);
             if went_idle || requested || Instant::now() >= next_tick {
                 match now_duration().and_then(|d| reconcile_runs(&surface, d.as_secs())) {
-                    Ok((_, errors)) => {
-                        for msg in surface.record_reconcile_errors(&errors) {
-                            eprintln!("blyte: {msg}");
+                    Ok((_, errors)) => match surface.record_reconcile_errors(&errors) {
+                        Ok(recorded) => {
+                            for msg in recorded {
+                                eprintln!("blyte: {msg}");
+                            }
                         }
-                    }
+                        Err(e) => {
+                            if seen_errors.insert(e.clone()) {
+                                eprintln!("blyte: {e}");
+                            }
+                        }
+                    },
                     Err(e) => {
                         if seen_errors.insert(e.clone()) {
                             eprintln!("blyte: {e}");
@@ -8601,6 +8615,90 @@ mod tests {
         let err = surface.is_repository_cached().unwrap_err();
         assert!(err.contains("cached_is_repo"), "unexpected error: {err}");
         assert!(err.contains("poison"), "unexpected error: {err}");
+    }
+
+    fn poisoned_reconcile_errors_codes() -> OpenCodes {
+        let codes = OpenCodes::new();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = codes.reconcile_errors.lock().unwrap();
+            panic!("poison");
+        }));
+        codes
+    }
+
+    #[test]
+    fn reconcile_errors_methods_and_handle_runs_fail_when_lock_poisoned() {
+        struct NoopRunner;
+        impl crate::session::PromptRunner for NoopRunner {
+            fn run(
+                &mut self,
+                _prompt: &str,
+                _model: &str,
+                _emit: &(dyn Fn(crate::session::EntryBody) + Sync),
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let init_status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(init_status.success(), "git init failed");
+        let codes = poisoned_reconcile_errors_codes();
+        let surface = Surface {
+            surface_id: "s0000000000000002".to_string(),
+            surface_name: "reconcile-poison-test".to_string(),
+            root: dir.path().to_path_buf(),
+            repo: "reconcile-poison-test".to_string(),
+            session: Session::start(Box::new(NoopRunner), "test-model".to_string()),
+            session_id: "sess-reconcile-poison".to_string(),
+            started_at: 1_700_000_000,
+            runtime: crate::surface_version::SurfaceRuntimeInfo::current().unwrap(),
+            days: 14,
+            token: "tok".to_string(),
+            message_credential: "cred".to_string(),
+            open_codes: codes,
+            requests: Arc::new(RequestsState::new()),
+            publisher: Arc::new(RealPublisher),
+            mcp: Arc::new(crate::mcp::McpManager::empty_in(dir.path())),
+            reconcile_lock: Mutex::new(()),
+            reconcile_requested: AtomicBool::new(false),
+        };
+
+        let batch_err = surface
+            .record_reconcile_errors(&["combine trigger failed".to_string()])
+            .unwrap_err();
+        assert!(
+            batch_err.contains("reconcile_errors"),
+            "unexpected error: {batch_err}"
+        );
+        assert!(
+            batch_err.contains("poison"),
+            "unexpected error: {batch_err}"
+        );
+
+        let single_err = surface
+            .record_reconcile_error("combine trigger failed")
+            .unwrap_err();
+        assert!(
+            single_err.contains("reconcile_errors"),
+            "unexpected error: {single_err}"
+        );
+        assert!(
+            single_err.contains("poison"),
+            "unexpected error: {single_err}"
+        );
+
+        let resp = handle_runs(&surface, 1_700_000_001);
+        assert_eq!(resp.status, 500);
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(
+            body.contains("reconcile_errors") && body.contains("poison"),
+            "expected poisoned reconcile_errors 500 body, got: {body}"
+        );
     }
 
     #[test]

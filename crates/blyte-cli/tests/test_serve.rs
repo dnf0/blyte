@@ -11732,7 +11732,10 @@ fn repeated_runs_polls_deduplicate_failing_combine_errors_and_reemit_after_clear
         "5 identical failing polls must record the error once, got: {first_errors:?}"
     );
     assert!(
-        surface.record_reconcile_error(&first_errors[0]).is_none(),
+        surface
+            .record_reconcile_error(&first_errors[0])
+            .unwrap()
+            .is_none(),
         "background combine error with the same active message must be suppressed"
     );
     assert_eq!(combine_errors(&surface).len(), 1);
