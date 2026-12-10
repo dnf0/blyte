@@ -411,3 +411,24 @@ fn runner_propagates_tool_outcome_images_into_tool_result_messages() {
         })
     );
 }
+
+#[test]
+fn conversation_mode_omits_budget_signal_even_with_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = MockProvider::new(vec![Response::text("hi")]);
+    let mut state = RunState::new(Brief::conversation("you are a surface", "hello"));
+    let mut runner = Runner::new(&provider, dir.path())
+        .with_budget(Budget::default().with_turns(1000).with_seconds(3600));
+    let (outcome, _) = runner.run(&mut state);
+    assert_eq!(outcome, Outcome::Finished);
+    let seen = provider.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    for msg in &seen[0].messages {
+        if let Message::User(text) = msg {
+            assert!(
+                !text.contains("[budget:"),
+                "conversation mode must not append [budget:] signal: {text:?}"
+            );
+        }
+    }
+}
