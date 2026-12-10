@@ -12,7 +12,7 @@ blyte --yolo --port 7070              # launch with YOLO auto-approvals on a fix
 blyte -g "cargo test" "Fix parser"    # headless single-shot run with sealed gate
 ```
 
-Bare `blyte` detaches the surface server, logs to `$XDG_STATE_HOME/blyte/surface/<id>.log` (default `~/.local/state/blyte/surface/<id>.log`), and opens a window unless `--no-open`. On a TTY without `--resume`, `--new`, or `--foreground`, it opens a pre-launch picker to open a running surface, resume a stopped one, or start fresh. See [Surface keyboard shortcuts](../getting-started.md#surface-keyboard-shortcuts) for in-surface hotkeys (`[`/`]`, `Ctrl+Shift+↑/↓`, `Cmd+J`, `Cmd+Shift+O`, `Cmd+\`, `Cmd+.`, `Cmd+K`, `Cmd+Shift+F`, `/`, `?`/`Cmd+/`, `Ctrl+Enter`, `Escape`).
+Bare `blyte` detaches the surface server, logs to `$XDG_STATE_HOME/blyte/surface/<id>.log` (default `~/.local/state/blyte/surface/<id>.log`), and opens a window unless `--no-open`. On a TTY without `--resume`, `--new`, or `--foreground`, it opens a pre-launch picker to open a running surface, resume a stopped one, or start fresh. See [Surface keyboard shortcuts](../getting-started.md#surface-keyboard-shortcuts) for in-surface hotkeys (`[`/`]`, `Ctrl+Shift+↑/↓`, `Cmd+J`, `Cmd+Shift+O`, `Cmd+\`, `Cmd+.`, `Cmd+K`, `Cmd+Shift+F`, `Alt+1..5`, `/`, `?`/`Cmd+/`, `Ctrl+Enter`, `Ctrl+B`, `Escape`).
 
 ### Surface flags
 
@@ -85,6 +85,7 @@ Runs a task in an isolated git worktree (`.wt/<id>`, branch `wip/<id>`) and prin
 | `--no-brief-check`, `--no-claim-check` | off | Research: skip brief-section warning & unverified-report check / skip `report.md` claim check |
 
 - **CI gate-drift notice:** When using `blyte.toml`'s gate (not `--gate` or `--research`), `dispatch` compares gate steps (and `blyte.toml` comment lines) against `.github/workflows/*.y(a)ml` after stripping common wrappers (`uv run`, `npx`, `python -m`, etc.). Uncovered steps print a single non-fatal stderr notice suggesting `blyte init --force`.
+- **Unattended budget signals & `report_issue`:** On unattended implementer and research runs, configured caps surface each turn as `[budget: ...]` (elapsed/limit, spent/cap, turn/max — unconfigured caps omitted), and the non-blocking `report_issue` tool (`task` | `environment` | `tool` | `gate`) appends secret-redacted friction reports to `$XDG_STATE_HOME/blyte/issues.jsonl` (inspectable via `blyte issues`).
 
 ## Direct edits, review & task workflow
 
@@ -191,7 +192,7 @@ Omitted fields in higher layers never clobber lower layers (including booleans).
 | `publish` | `"auto"` | `"auto"` pushes combined branches & opens PRs without asking; `"ask"` prompts first |
 | `land_check` | `scripts/land.sh --check {pr}` if `scripts/land.sh` exists, else `gh pr checks {pr} --watch` | Shell command required before `land` merges a PR (`{pr}` expands to PR number; set `""` to disable landing) |
 | `web` | `true` | Enable surface-only `web_fetch` and `web_search` (never exposed to implementers or `tell` turns) |
-| `browser` | `true` | Enable surface-only pure-Rust CDP `browser` tool (`open`, `snapshot`, `click`, `type`, `press`, `scroll`, `eval`, `console`, `tabs`, `network`, `screenshot`, `close`; persistent profile `~/.local/state/blyte/browser-profile`; toggleable in **Integrations**; never exposed to implementers or `tell` turns) |
+| `browser` | `true` | Enable surface-only pure-Rust CDP `browser` tool (`open`, `snapshot`, `click`, `hover`, `select`, `upload`, `type`, `press`, `scroll`, `wait`, `eval`, `console`, `network`, `tabs`, `screenshot`, `close`; persistent profile `~/.local/state/blyte/browser-profile`; toggleable in **Integrations**; never exposed to implementers or `tell` turns) |
 | `include_default_process` | `true` | Include built-in `process.md` workflow prompt (`false` relies on tool reference + `AGENTS.md`) |
 | `yolo` | `false` | Start surface in YOLO mode (auto-approves direct user turns; never weakens `tell`, sandboxes, gates, or redaction) |
 | `[[surface.auth_checks]]` | `[]` | Custom CLI authentication health checks (see below) |
@@ -227,6 +228,7 @@ timeout_secs = 15
 | `BLYTE_STATE_DIR` | State directory for registry and surface logs (default `$XDG_STATE_HOME/blyte` or `~/.local/state/blyte`) |
 | `BLYTE_USAGE_LOG` | JSONL usage log path for `blyte cost` and `/usage` (default `$XDG_STATE_HOME/blyte/usage.jsonl` or `~/.local/state/blyte/usage.jsonl`; `off` disables) |
 | `BLYTE_GATE_SLOTS` | Max concurrent gates on this machine (default `max(2, cores/4)`) |
+| `BLYTE_MIN_FREE_BYTES`, `BLYTE_MIN_FREE_GIB` | Low-disk cache auto-prune threshold before `dispatch`, `combine`, and `land` (default `5 GiB`, hard floor `2 GiB`; `BLYTE_MIN_FREE_BYTES` takes precedence; `0` disables) |
 | `BLYTE_MODEL_TIMEOUT_SECS`, `BLYTE_MODEL_IDLE_TIMEOUT_SECS` | Per-call timeout (`180 s`, `1800 s` streamed Gemini) and streamed Gemini idle timeout (`300 s`) |
 | `BLYTE_GEMINI_THOUGHT_SUMMARIES` | `1`/`true`/`on` enables Gemini thought summaries (`includeThoughts`) |
 | `BLYTE_VERTEX_EXPLICIT_CACHE`, `BLYTE_VERTEX_CACHE_TTL_SECS` | `0`/`false`/`off` disables Vertex AI explicit caching (on by default); TTL in seconds (`1800`) |

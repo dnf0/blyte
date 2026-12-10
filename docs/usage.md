@@ -22,8 +22,8 @@ blyte [--terminal] [--port N] [--no-open] [--open-in app|browser] [--days N] \
 | `blyte stop [NAME \| --all] [--force]` | Stop surfaces (`--force` interrupts active turns) |
 | `blyte rebuild [--reload]` | Reinstall from current checkout via Cargo and reload stale surfaces |
 
-- **Built-in `browser` tool (`[surface] browser = true`):** Pure-Rust CDP automation (`open`, `snapshot`, `click`, `type`, `press`, `scroll`, `eval`, `console`, `tabs`, `network`, `screenshot`, `close`) with multimodal PNG vision, a persistent locked profile (`~/.local/state/blyte/browser-profile`), `visible: true` watch/sign-in window with animated cursor & `blyte is working here` overlay, and an **Integrations** toggle. Override the Chrome/Chromium binary via `BLYTE_BROWSER_BIN`. Never exposed to implementers or `tell` turns.
-- **0 ms single-tab switching & shortcuts:** Switch surfaces in one tab via the collapsible `SURFACES` rail (`Cmd+\`), `[`/`]` or `Ctrl+Shift+↑/↓`, `Cmd+J` (next waiting), `Cmd+Shift+O` (new surface), or `Cmd+K` (palette & resume stopped surfaces). Press `?` / `Cmd+/` for the full shortcuts modal (see [Surface keyboard shortcuts](getting-started.md#surface-keyboard-shortcuts)).
+- **Built-in `browser` tool (`[surface] browser = true`):** Pure-Rust CDP automation (`open`, `snapshot`, `click`, `hover`, `select`, `upload`, `type`, `press`, `scroll`, `wait`, `eval`, `console`, `network`, `tabs`, `screenshot`, `close`) with multimodal PNG vision, inline screenshot previews in chat, a persistent locked profile (`~/.local/state/blyte/browser-profile`), `visible: true` watch/sign-in window with animated cursor & `blyte is working here` overlay, and an **Integrations** toggle. Override the Chrome/Chromium binary via `BLYTE_BROWSER_BIN`. Never exposed to implementers or `tell` turns.
+- **0 ms single-tab switching & composer ergonomics:** Switch surfaces in one tab via the collapsible `SURFACES` rail (`Cmd+\`, `×` quick-close, inline `+` form with `Tab` folder completion & two-click folder creation), `[`/`]` or `Ctrl+Shift+↑/↓`, `Cmd+J` (next waiting), `Cmd+Shift+O` (new surface), or `Cmd+K` (palette & resume stopped surfaces). In chat, use `@` for file autocomplete, `/` for slash commands, `Edit`/`Cancel` on queued cards, `Ctrl+B` to background (or `Kill`) live `!` shell commands, and `Alt+1..5` for Inspector tabs including live `Changes (N)` git diffs. Press `?` / `Cmd+/` for the full shortcuts modal (see [Surface keyboard shortcuts](getting-started.md#surface-keyboard-shortcuts)).
 
 ## Layered configuration (`config.toml`, `blyte.toml`, `--config`)
 
@@ -104,6 +104,7 @@ blyte "<task>" --gate "<cmd>" [--model M] [--max-turns N] [--max-gates N] \
 | `--max-seconds N` | **unlimited** (opt-in) | `N` wall-clock seconds pass (reports within 30 s) |
 | `--max-cost USD` | none (`25` in dispatch) | Known list-price spend reaches `USD` |
 
+- **Visible budget signals & `report_issue` (unattended runs):** On unattended implementer and research runs, configured caps surface each turn as `[budget: <elapsed> / <limit> · $<spent> / $<cap> · turn <n> / <max>]` (omitting unconfigured caps). Those runs also expose the non-blocking `report_issue` tool (`category`: `task` | `environment` | `tool` | `gate`) to record secret-redacted friction in `$XDG_STATE_HOME/blyte/issues.jsonl` — inspect or clear via `blyte issues`.
 - **Context folding:** `--context folded` (default) stays append-only for prompt-cache hits, folding older turns into a digest past `--fold-budget` (`200000` by default, automatically clamped to `min(200000, context_window / 2)` for models with `< 400k` context windows so e.g. 200k models fold at `100000` and 128k models fold at `64000`; explicit `--fold-budget` or `[dispatch] fold_budget` overrides verbatim). `--context conversational` keeps all turns verbatim.
 - **Containers:** `--container <id> [--container-workdir /workspace]` executes all commands and file ops via persistent `docker exec` without inheriting host env or host sandbox — isolate the container directly.
 - **`AGENTS.md` rules:** Loads `~/.config/blyte/AGENTS.md` then `<repo>/AGENTS.md` (skipped in `--research` and containers; strips `<!-- blyte:default -->` / `<!-- blyte:context -->`; caps at 12,000 chars per file). Surface sessions live-reload on file metadata changes between turns.
@@ -122,11 +123,11 @@ blyte dispatch Q1 question.md --research [--report-to path.md] [--no-brief-check
 ## Dashboard, cleanup & utility commands
 
 - **Cross-repo dashboard:** `blyte dashboard [--open] [--root DIR] [--runs-dir DIR] [--hours 24] [--port N]` serves a `127.0.0.1` monitor (5 s refresh) reading `$BLYTE_STATE_DIR/repos` and `~/.config/blyte/dashboard.toml` (`roots`, `runs_dirs`). Includes **Needs attention** (unverdicted failures <3 d old with live worktrees) and **Plans** lane views.
-- **Worktree cleanup:** `blyte clean [--dry-run] [--older-than 14] [--all]` removes clean worktrees that are merged (ancestry, `cherry-pick -x`, `git cherry`, `git merge-tree`, squash subjects), `redone`/`no_changes`, copied research runs, or older than `--older-than` days (preserving branches on age removal and all `.wt/<id>.*` records), plus stale merged linked session worktrees >7 d old.
+- **Worktree cleanup & low-disk cache auto-prune:** `blyte clean [--dry-run] [--older-than 14] [--all] [--caches]` removes clean worktrees that are merged (ancestry, `cherry-pick -x`, `git cherry`, `git merge-tree`, squash subjects), `redone`/`no_changes`, copied research runs, or older than `--older-than` days (preserving branches on age removal and all `.wt/<id>.*` records), plus stale merged linked session worktrees >7 d old (`--caches` reclaims `.wt/land-target` and `.wt/base-check/target`). Before `dispatch`, `combine`, and `land`, `blyte` automatically prunes unlocked build caches if free disk space drops below `5 GiB` (failing fast under `2 GiB`); override with `BLYTE_MIN_FREE_BYTES` or `BLYTE_MIN_FREE_GIB` (`0` disables).
 
 | Command | Purpose |
 |---|---|
-| `blyte plan <plan.md> [--json]` | List task states (`merged`, `review`, `running`, `dead`, `ready`, `waiting`) and ready dispatch commands |
+| `blyte plan <plan.md> [--json] [--run] [--max-parallel 4] [--dry-run]` | List task states (`merged`, `review`, `running`, `dead`, `ready`, `waiting`) and ready dispatch commands; `--run` executes pending tasks wave-by-wave in parallel (`--dry-run` previews waves and `--base` flags) |
 | `blyte status <id> [--json]` / `blyte wait <ids...> [--any] [--timeout 280]` | Inspect live state or block until completion (exit `2` on timeout) |
 | `blyte review <id> [--diff] [--model-review] [--verdict accepted\|fixed\|redone --notes "..."]` | Inspect diff/checks (fallback scans, external env checks, risky paths) and record verdict |
 | `blyte combine <request>` | Cherry-pick verified runs onto `blyte/<request>` and run the gate |
@@ -135,6 +136,7 @@ blyte dispatch Q1 question.md --research [--report-to path.md] [--no-brief-check
 | `blyte comments --base <sha>` | Run the added-comments check manually |
 | `blyte instructions [--default-process] [--one-shot] [--dispatch-tool] [--sandbox on\|off]` | Print assembled conversation model instructions |
 | `blyte cost [--session ID] [--by-session] [--since SECS] [--repo PATH] [--json]` | Report conversation + implementer USD spend |
+| `blyte issues [--repo PATH] [--category CAT] [--since SECS] [--limit 50] [--json] [--clear]` | Inspect or clear unattended `report_issue` friction logs in `$XDG_STATE_HOME/blyte/issues.jsonl` |
 | `blyte statusline [--after CMD]` | Compact status line with USD spend (`BLYTE_STATUSLINE_AFTER_TIMEOUT_MS`) |
 | `blyte skill install\|uninstall\|print` | Manage Claude Code / Codex CLI implementer skill |
 | `blyte update [--check \| --rollback]` | Update release binary or roll back to `blyte.prev` |

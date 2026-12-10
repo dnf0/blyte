@@ -1,6 +1,6 @@
 # Roadmap
 
-What is planned next for blyte, what has shipped through `v0.138.0`, and what is parked. Full
+What is planned next for blyte, what has shipped through `v0.150.0`, and what is parked. Full
 release notes for every version live in `CHANGELOG.md`.
 
 ## Next
@@ -15,10 +15,28 @@ blyte's own repository. Current priorities:
 - **Surface extensibility:** refine MCP integration UX, deferred tool discovery, and custom auth
   check diagnostics across larger repositories and tool catalogs.
 
-## Shipped (through v0.138.0)
+## Shipped (through v0.150.0)
 
 Major milestones delivered in recent releases (see `CHANGELOG.md` for version-by-version details):
 
+- **Live Inspector diffs, queue controls & background `!` shell (`v0.143–v0.150`):** live Inspector
+  `Changes (N)` git diff tab (`Alt+1..5`), two-click `×` quick-close on workspace rail rows,
+  `Edit`/`Cancel` on queued cards, human-first queue priority, and `Background` (`Ctrl+B`) + `Kill`
+  controls on live `!` host shell commands.
+- **Harness unhobbling, friction telemetry & low-disk guard (`v0.146–v0.149`):** visible `[budget:]`
+  signals on configured unattended implementer/research runs, `report_issue` friction tool logged
+  to `$XDG_STATE_HOME/blyte/issues.jsonl` + `blyte issues` CLI, default
+  `[dispatch] comments = "review"`, and low-disk build-cache auto-prune guard
+  (`BLYTE_MIN_FREE_BYTES` / `BLYTE_MIN_FREE_GIB`).
+- **Programmatic parallel plan runner (`v0.144`):** `blyte plan --run <plan.md>` (`--max-parallel`,
+  `--dry-run`) executes pending plan tasks wave-by-wave in parallel worktrees with stacked `--base`
+  chaining.
+- **Composer autocomplete, slash commands & folder creation (`v0.139–v0.143`):** `@` workspace file
+  autocomplete, `/` slash commands (`/clear`, `/model`, `/effort`, `/yolo`, `/reload`, `/cost`,
+  `/new`, `/shortcuts`), shell-style `Tab` folder completion, and two-click missing-folder creation
+  in the inline rail new-surface form.
+- **Browser interaction & inline previews (`v0.139–v0.140`):** native CDP `browser` `wait`,
+  `upload`, `select`, and `hover` actions plus inline screenshot previews in chat.
 - **Built-in pure-Rust CDP browser automation (`v0.130–v0.138`):** zero-Node/Playwright `browser`
   tool (`open`, `snapshot`, `click`, `type`, `press`, `scroll`, `eval`, `console`, `tabs`,
   `network`, `screenshot`, `close`), multimodal PNG vision across all 5 providers, persistent locked
