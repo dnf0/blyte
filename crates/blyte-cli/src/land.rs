@@ -577,7 +577,7 @@ pub fn run_land_check_with_timeout(
     timeout: Duration,
 ) -> Result<CheckReport, String> {
     verify_commit_exists(root, commit)?;
-    let disk_root = resolve_main_checkout(root).unwrap_or_else(|_| root.to_path_buf());
+    let disk_root = resolve_main_checkout(root)?;
     crate::clean::ensure_disk_space_or_prune_caches(
         &disk_root,
         crate::clean::DEFAULT_MIN_FREE_BYTES,
