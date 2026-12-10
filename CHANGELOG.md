@@ -1,3 +1,9 @@
+## v0.146.0 (2026-12-10)
+
+### Feat
+
+- **surface**: add Background (Ctrl+B) and Kill controls for long-running ! shell commands (#726)
+
 ## v0.145.0 (2026-12-09)
 
 ### Feat
