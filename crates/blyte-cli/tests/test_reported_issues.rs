@@ -22,6 +22,8 @@ fn git(dir: &Path, args: &[&str]) {
 fn init_repo() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     git(d.path(), &["init", "-q"]);
+    git(d.path(), &["config", "user.name", "t"]);
+    git(d.path(), &["config", "user.email", "t@t"]);
     std::fs::write(d.path().join("f.txt"), "initial\n").unwrap();
     git(d.path(), &["add", "."]);
     git(d.path(), &["commit", "-qm", "init", "--no-gpg-sign"]);
