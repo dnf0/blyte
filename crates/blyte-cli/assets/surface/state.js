@@ -137,6 +137,7 @@
     const state = {
       streamingDraft: null,
       streamingShell: null,
+      backgroundShells: new Map(),
       surfacesList: [],
     };
 
@@ -154,6 +155,15 @@
     let streamingShellRenderedOutput = "";
     let streamingShellPendingRender = false;
     let streamingShellEl = null;
+    const backgroundShellEls = new Map();
+    const backgroundShellRenderedKeys = new Map();
+    const backgroundShellRenderedOutputs = new Map();
+    let backgroundShellFrameId = null;
+    let backgroundShellThrottleTimer = null;
+    let backgroundShellLastRenderAt = 0;
+    let backgroundShellPendingRender = false;
+    let backgroundActiveShellInFlight = false;
+    const killBackgroundShellInFlight = new Set();
     let streamingDraftTurnEndRefreshInFlight = false;
     let streamingDraftTurnEndRefreshGeneration = null;
     let streamingDraftTurnEndRefreshNeeded = false;
@@ -832,6 +842,9 @@
       disconnectSessionStream();
       cancelStreamingDraftFrame();
       cancelStreamingShellFrame();
+      if (typeof cancelBackgroundShellFrame === "function") {
+        cancelBackgroundShellFrame();
+      }
       if (typeof closeAtFilePopover === "function") {
         closeAtFilePopover();
       }
@@ -989,16 +1002,23 @@
           return route + ": invalid field streaming_draft";
         }
       }
+      const isValidShellSnap = (s) => (
+        isPlainObject(s) &&
+        typeof s.id === "number" &&
+        Number.isFinite(s.id) &&
+        (!hasOwn(s, "job_id") || s.job_id === undefined || s.job_id === null || typeof s.job_id === "string") &&
+        typeof s.command === "string" &&
+        typeof s.output === "string" &&
+        (!hasOwn(s, "quiet") || typeof s.quiet === "boolean")
+      );
       if (hasOwn(data, "streaming_shell") && data.streaming_shell !== null && data.streaming_shell !== undefined) {
-        if (
-          !isPlainObject(data.streaming_shell) ||
-          typeof data.streaming_shell.id !== "number" ||
-          !Number.isFinite(data.streaming_shell.id) ||
-          typeof data.streaming_shell.command !== "string" ||
-          typeof data.streaming_shell.output !== "string" ||
-          (hasOwn(data.streaming_shell, "quiet") && typeof data.streaming_shell.quiet !== "boolean")
-        ) {
+        if (!isValidShellSnap(data.streaming_shell)) {
           return route + ": invalid field streaming_shell";
+        }
+      }
+      if (hasOwn(data, "background_shells") && data.background_shells !== undefined) {
+        if (!Array.isArray(data.background_shells) || !data.background_shells.every(isValidShellSnap)) {
+          return route + ": invalid field background_shells";
         }
       }
       return null;
@@ -2734,8 +2754,12 @@
 
       if (typeof clearStreamingDraft === "function") clearStreamingDraft();
       if (typeof clearStreamingShell === "function") clearStreamingShell();
+      if (typeof clearAllBackgroundShells === "function") clearAllBackgroundShells();
       if (typeof cancelStreamingDraftFrame === "function") cancelStreamingDraftFrame();
       if (typeof cancelStreamingShellFrame === "function") cancelStreamingShellFrame();
+      if (typeof cancelBackgroundShellFrame === "function") cancelBackgroundShellFrame();
+      backgroundActiveShellInFlight = false;
+      killBackgroundShellInFlight.clear();
       if (typeof removePendingShellCard === "function") removePendingShellCard();
       if (typeof revokeAllMessageObjectUrls === "function") revokeAllMessageObjectUrls();
       if (typeof closeAtFilePopover === "function") closeAtFilePopover();
@@ -3904,6 +3928,9 @@
       }
       if (hasOwn(data, "streaming_shell")) {
         syncStreamingShellFromSession(data.streaming_shell);
+      }
+      if (hasOwn(data, "background_shells") && typeof syncBackgroundShellsFromSession === "function") {
+        syncBackgroundShellsFromSession(data.background_shells);
       }
       updateWorkingState();
     }

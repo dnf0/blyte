@@ -1065,10 +1065,13 @@ fn shell_live_stream_redacts_across_chunks_tracks_snapshot_and_keeps_entries_jso
     });
 
     let start_ev = sub.recv_timeout(Duration::from_secs(5)).unwrap();
-    let shell_id = match start_ev {
-        blyte_cli::session::StreamEvent::ShellStart { id, quiet, .. } => {
+    let (shell_id, shell_job_id) = match start_ev {
+        blyte_cli::session::StreamEvent::ShellStart {
+            id, job_id, quiet, ..
+        } => {
             assert!(quiet);
-            id
+            assert!(job_id.starts_with("sh-"));
+            (id, job_id)
         }
         other => panic!("expected ShellStart, got {other:?}"),
     };
@@ -1078,8 +1081,9 @@ fn shell_live_stream_redacts_across_chunks_tracks_snapshot_and_keeps_entries_jso
     while Instant::now() < deadline && !received.contains("partB") {
         if let Ok(ev) = sub.recv_timeout(Duration::from_millis(100)) {
             match ev {
-                blyte_cli::session::StreamEvent::ShellDelta { id, chunk } => {
+                blyte_cli::session::StreamEvent::ShellDelta { id, job_id, chunk } => {
                     assert_eq!(id, shell_id);
+                    assert_eq!(job_id, shell_job_id);
                     assert!(
                         !chunk.contains("split-env-secret-"),
                         "secret prefix leaked across chunk boundary: {chunk}"
@@ -1110,6 +1114,7 @@ fn shell_live_stream_redacts_across_chunks_tracks_snapshot_and_keeps_entries_jso
         .unwrap()
         .expect("streaming_shell snapshot must be active mid-flight");
     assert_eq!(mid_snap.id, shell_id);
+    assert_eq!(mid_snap.job_id, shell_job_id);
     assert!(mid_snap.quiet);
     assert!(mid_snap.output.contains("[redacted SPLIT_KEY]"));
     assert!(!mid_snap.output.contains(secret));
@@ -1128,12 +1133,18 @@ fn shell_live_stream_redacts_across_chunks_tracks_snapshot_and_keeps_entries_jso
     while Instant::now() < end_deadline && !saw_end {
         if let Ok(ev) = sub.recv_timeout(Duration::from_millis(100)) {
             match ev {
-                blyte_cli::session::StreamEvent::ShellDelta { id, chunk } => {
+                blyte_cli::session::StreamEvent::ShellDelta { id, job_id, chunk } => {
                     assert_eq!(id, shell_id);
+                    assert_eq!(job_id, shell_job_id);
                     after_release.push_str(&chunk);
                 }
-                blyte_cli::session::StreamEvent::ShellEnd { id, exit_code } => {
+                blyte_cli::session::StreamEvent::ShellEnd {
+                    id,
+                    job_id,
+                    exit_code,
+                } => {
                     assert_eq!(id, shell_id);
+                    assert_eq!(job_id, shell_job_id);
                     assert_eq!(exit_code, 0);
                     saw_end = true;
                 }
@@ -1161,4 +1172,262 @@ fn shell_live_stream_redacts_across_chunks_tracks_snapshot_and_keeps_entries_jso
     assert!(final_disk.contains("\"kind\":\"shell_command\""));
     assert!(!final_disk.contains("shell_delta"));
     assert!(!final_disk.contains(secret));
+}
+
+#[test]
+fn shell_background_unblocks_turn_worker_streams_and_kills_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let entries_path = tmp.path().join("entries.jsonl");
+
+    let (runner, calls, seen_prompts) = CountingRunner::new();
+    let mut err_buf = Vec::new();
+    let session = Session::start_with_log_io(
+        "gemini-4-neon".to_string(),
+        Some(entries_path.clone()),
+        &mut err_buf,
+        |_| Box::new(runner),
+    )
+    .unwrap();
+    let mcp = Arc::new(McpManager::empty_in(&root));
+    let surface = Arc::new(make_surface(root.clone(), session, mcp));
+
+    let bg_when_idle = route(
+        &surface,
+        &req(
+            "POST",
+            "/api/session/shell/background",
+            Some(&surface.token),
+            Some(json!({})),
+        ),
+        1_700_000_090,
+    );
+    assert_eq!(bg_when_idle.status, 409);
+
+    let kill_missing = route(
+        &surface,
+        &req(
+            "POST",
+            "/api/session/shell/sh-999/kill",
+            Some(&surface.token),
+            Some(json!({})),
+        ),
+        1_700_000_091,
+    );
+    assert_eq!(kill_missing.status, 404);
+
+    let (_, sub) = surface.session.subscribe_stream_snapshot().unwrap();
+
+    let surface_bg = Arc::clone(&surface);
+    let tok = surface.token.clone();
+    let sleep_handle = thread::spawn(move || {
+        route(
+            &surface_bg,
+            &req(
+                "POST",
+                "/api/shell",
+                Some(&tok),
+                Some(json!({ "command": "echo started-bg && sleep 30", "quiet": true })),
+            ),
+            1_700_000_092,
+        )
+    });
+
+    let start_ev = sub.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (shell_id, start_job_id) = match start_ev {
+        blyte_cli::session::StreamEvent::ShellStart { id, job_id, .. } => (id, job_id),
+        other => panic!("expected ShellStart, got {other:?}"),
+    };
+
+    let bg_resp = route(
+        &surface,
+        &req(
+            "POST",
+            "/api/session/shell/background",
+            Some(&surface.token),
+            Some(json!({})),
+        ),
+        1_700_000_093,
+    );
+    assert_eq!(bg_resp.status, 200);
+    let bg_json = parse_json(&bg_resp);
+    assert_eq!(bg_json["ok"], true);
+    let job_id = bg_json["job_id"].as_str().unwrap().to_string();
+    assert_eq!(job_id, start_job_id);
+
+    let post_shell_resp = sleep_handle.join().unwrap();
+    assert_eq!(post_shell_resp.status, 202);
+    let post_shell_json = parse_json(&post_shell_resp);
+    assert_eq!(post_shell_json["backgrounded"], true);
+    assert_eq!(post_shell_json["job_id"], job_id);
+
+    let bg_again = route(
+        &surface,
+        &req(
+            "POST",
+            "/api/session/shell/background",
+            Some(&surface.token),
+            Some(json!({})),
+        ),
+        1_700_000_094,
+    );
+    assert_eq!(bg_again.status, 409);
+
+    let bg_snaps = surface.session.background_shells().unwrap();
+    assert_eq!(bg_snaps.len(), 1);
+    assert_eq!(bg_snaps[0].job_id, job_id);
+    assert!(surface.session.streaming_shell().unwrap().is_none());
+
+    let chat_resp = route(
+        &surface,
+        &req(
+            "POST",
+            "/api/session/messages",
+            Some(&surface.token),
+            Some(json!({ "text": "hello while shell sleeps" })),
+        ),
+        1_700_000_095,
+    );
+    assert_eq!(chat_resp.status, 200);
+    let chat_deadline = Instant::now() + Duration::from_secs(5);
+    while (calls.load(Ordering::SeqCst) == 0 || surface.session.info().busy)
+        && Instant::now() < chat_deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        seen_prompts.lock().unwrap().as_slice(),
+        ["hello while shell sleeps"]
+    );
+    assert_eq!(
+        surface.session.background_shells().unwrap().len(),
+        1,
+        "background sleep must still be running after chat turn completes"
+    );
+
+    let kill_resp = route(
+        &surface,
+        &req(
+            "POST",
+            &format!("/api/session/shell/{job_id}/kill"),
+            Some(&surface.token),
+            Some(json!({})),
+        ),
+        1_700_000_096,
+    );
+    assert_eq!(kill_resp.status, 200);
+    assert_eq!(parse_json(&kill_resp)["ok"], true);
+
+    let kill_again = route(
+        &surface,
+        &req(
+            "POST",
+            &format!("/api/session/shell/{job_id}/kill"),
+            Some(&surface.token),
+            Some(json!({})),
+        ),
+        1_700_000_097,
+    );
+    assert_eq!(kill_again.status, 404);
+
+    let mut saw_end = false;
+    let end_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end_deadline && !saw_end {
+        if let Ok(blyte_cli::session::StreamEvent::ShellEnd {
+            id,
+            job_id: end_jid,
+            exit_code,
+        }) = sub.recv_timeout(Duration::from_millis(50))
+        {
+            if id == shell_id {
+                assert_eq!(end_jid, job_id);
+                assert_eq!(exit_code, 130);
+                saw_end = true;
+            }
+        }
+    }
+    assert!(saw_end, "expected ShellEnd after kill");
+    assert!(surface.session.background_shells().unwrap().is_empty());
+
+    let entries = surface.session.entries_after(0, Duration::ZERO);
+    assert!(
+        entries.iter().any(|e| matches!(
+            &e.body,
+            EntryBody::ShellCommand {
+                exit_code: 130,
+                output,
+                ..
+            } if output.contains("[cancelled]")
+        )),
+        "killed background shell must persist shell_command entry with [cancelled]"
+    );
+
+    let release_file = root.join(".bg-wake-release");
+    let script_path = root.join("bg_wake.py");
+    let py = [
+        "import pathlib, sys, time".to_string(),
+        "sys.stdout.write(\"bg-wake-ready\\n\")".to_string(),
+        "sys.stdout.flush()".to_string(),
+        "deadline = time.time() + 10".to_string(),
+        format!(
+            "while not pathlib.Path({:?}).exists() and time.time() < deadline:",
+            release_file.to_string_lossy()
+        ),
+        "    time.sleep(0.02)".to_string(),
+        "sys.stdout.write(\"bg-wake-done\\n\")".to_string(),
+        "sys.stdout.flush()".to_string(),
+    ]
+    .join("\n");
+    std::fs::write(&script_path, py).unwrap();
+
+    let surface_bg2 = Arc::clone(&surface);
+    let tok2 = surface.token.clone();
+    let wake_handle = thread::spawn(move || {
+        route(
+            &surface_bg2,
+            &req(
+                "POST",
+                "/api/shell",
+                Some(&tok2),
+                Some(json!({ "command": "python3 -u bg_wake.py", "quiet": false })),
+            ),
+            1_700_000_098,
+        )
+    });
+
+    let wait_start = Instant::now() + Duration::from_secs(5);
+    while surface.session.streaming_shell().unwrap().is_none() && Instant::now() < wait_start {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let bg2_resp = route(
+        &surface,
+        &req(
+            "POST",
+            "/api/session/shell/background",
+            Some(&surface.token),
+            Some(json!({})),
+        ),
+        1_700_000_099,
+    );
+    assert_eq!(bg2_resp.status, 200);
+    assert_eq!(wake_handle.join().unwrap().status, 202);
+
+    std::fs::write(&release_file, "go").unwrap();
+    let followup_deadline = Instant::now() + Duration::from_secs(5);
+    while (calls.load(Ordering::SeqCst) < 2 || surface.session.info().busy)
+        && Instant::now() < followup_deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "non-quiet backgrounded shell must trigger auto-followup turn on completion"
+    );
+    assert!(
+        seen_prompts.lock().unwrap()[1].contains("bg-wake-done"),
+        "auto-followup prompt must include background shell output"
+    );
 }

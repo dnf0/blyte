@@ -3394,10 +3394,18 @@
       border-left-color: var(--amber);
     }
 
+    .entry-shell.shell-background {
+      border-left-color: var(--research);
+    }
+
     .entry-shell.shell-streaming {
       border-style: dashed;
       border-left-style: solid;
       border-left-color: var(--amber);
+    }
+
+    .entry-shell.shell-background.shell-streaming {
+      border-left-color: var(--research);
     }
 
     .shell-output-live {
@@ -3493,6 +3501,23 @@
     .shell-exit-running {
       background: var(--amber-soft);
       color: var(--amber);
+    }
+
+    .shell-exit-background {
+      background: var(--research-soft);
+      color: var(--research);
+    }
+
+    .shell-bg-btn:disabled,
+    .shell-kill-btn:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+
+    .shell-kill-btn:hover:not(:disabled) {
+      border-color: var(--fail);
+      color: var(--fail);
+      background: var(--fail-soft);
     }
 
     .shell-exit-queued {

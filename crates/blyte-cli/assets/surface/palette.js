@@ -404,6 +404,7 @@
           items: [
             { keys: ["/"], description: "Focus composer" },
             { keys: ["Ctrl+Enter"], description: "Interrupt & send" },
+            { keys: ["Ctrl+B"], description: "Background running ! command" },
             { keys: ["Escape"], description: "Close modal or stop active turn / ! command" },
             { keys: ["?", mod + "+/"], joiner: "or", description: "Keyboard shortcuts" }
           ]
@@ -1386,6 +1387,23 @@
       }
 
       if (shortcutsModalOpen) {
+        return;
+      }
+
+      if (
+        (keyLower === "b" || code === "KeyB") &&
+        e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        !hasOtherModalOpen() &&
+        typeof canBackgroundActiveShell === "function" &&
+        canBackgroundActiveShell()
+      ) {
+        preventEventDefault(e);
+        if (typeof backgroundActiveShell === "function") {
+          backgroundActiveShell();
+        }
         return;
       }
 
