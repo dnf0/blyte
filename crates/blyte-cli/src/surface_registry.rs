@@ -132,7 +132,9 @@ fn probe_peer_health(port: u16, timeout: Duration) -> PeerHealth {
     let Some((head, body)) = text.split_once("\r\n\r\n") else {
         return PeerHealth::NotRunning;
     };
-    let status_line = head.lines().next().unwrap_or("");
+    let Some(status_line) = head.lines().next() else {
+        return PeerHealth::NotRunning;
+    };
     if !(status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200")) {
         return PeerHealth::NotRunning;
     }
@@ -158,7 +160,7 @@ fn probe_peers_concurrently_with<F>(
     self_id: Option<&str>,
     timeout: Duration,
     probe_fn: F,
-) -> HashMap<PeerEndpoint, PeerHealth>
+) -> Result<HashMap<PeerEndpoint, PeerHealth>, String>
 where
     F: Fn(u16, Duration) -> PeerHealth + Sync,
 {
@@ -192,12 +194,12 @@ where
     if to_probe.len() == 1 {
         let endpoint = to_probe[0];
         results.insert(endpoint, probe_fn(endpoint.port, timeout));
-        return results;
+        return Ok(results);
     }
 
     if !to_probe.is_empty() {
         let probe_ref = &probe_fn;
-        let probed: Vec<(PeerEndpoint, PeerHealth)> = std::thread::scope(|scope| {
+        let probed: Vec<(PeerEndpoint, Result<PeerHealth, String>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = to_probe
                 .into_iter()
                 .map(|endpoint| {
@@ -208,17 +210,32 @@ where
             handles
                 .into_iter()
                 .map(|(endpoint, handle)| {
-                    let health = handle.join().unwrap_or(PeerHealth::Unknown);
+                    let health = handle.join().map_err(|payload| {
+                        let detail = payload
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+                        match detail {
+                            Some(msg) => format!(
+                                "peer health probe thread panicked for pid {} port {}: {msg}",
+                                endpoint.pid, endpoint.port
+                            ),
+                            None => format!(
+                                "peer health probe thread panicked for pid {} port {}",
+                                endpoint.pid, endpoint.port
+                            ),
+                        }
+                    });
                     (endpoint, health)
                 })
                 .collect()
         });
         for (endpoint, health) in probed {
-            results.insert(endpoint, health);
+            results.insert(endpoint, health?);
         }
     }
 
-    results
+    Ok(results)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -478,7 +495,7 @@ where
         .iter()
         .map(|entry| (entry.pid, entry.port, entry.id.as_str()))
         .collect();
-    let probed = probe_peers_concurrently_with(&peers, self_id, PEER_PROBE_TIMEOUT, probe_fn);
+    let probed = probe_peers_concurrently_with(&peers, self_id, PEER_PROBE_TIMEOUT, probe_fn)?;
 
     let now = Instant::now();
     let mut live = Vec::with_capacity(read.entries.len());
@@ -954,5 +971,107 @@ mod tests {
             elapsed < Duration::from_millis(1200),
             "expected concurrent probes (~250ms) instead of serial (~1500ms+), took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn probe_peer_health_rejects_response_missing_status_line() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let target_id = "s00000000000005a1";
+        let raw_response = format!("\r\n\r\n{{\"surface_id\":\"{target_id}\"}}");
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut req = Vec::new();
+                let mut buf = [0u8; 512];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                stream.write_all(raw_response.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        assert_eq!(
+            probe_peer_health(port, PEER_PROBE_TIMEOUT),
+            PeerHealth::NotRunning
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write_entry(
+            dir,
+            &sample_entry(dir, target_id, "missing-status", std::process::id(), port),
+        )
+        .unwrap();
+        assert_eq!(live_entry(dir, target_id).unwrap(), None);
+        assert!(!entry_path(dir, target_id).exists());
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn probe_peers_concurrently_and_live_entries_parallel_fail_when_probe_thread_panics() {
+        let pid = std::process::id();
+        let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let panic_port = l1.local_addr().unwrap().port();
+        let ok_port = l2.local_addr().unwrap().port();
+        drop((l1, l2));
+        let panic_id = "s00000000000006a1";
+        let ok_id = "s00000000000006a2";
+
+        let peers = [(pid, panic_port, panic_id), (pid, ok_port, ok_id)];
+        let err =
+            probe_peers_concurrently_with(&peers, None, Duration::from_millis(50), |port, _| {
+                if port == panic_port {
+                    panic!("simulated probe panic");
+                }
+                PeerHealth::Alive(ok_id.to_string())
+            })
+            .expect_err("panicking probe thread must return an error");
+        assert!(err.contains("panicked"), "unexpected error: {err}");
+        assert!(err.contains(&pid.to_string()), "unexpected error: {err}");
+        assert!(
+            err.contains(&panic_port.to_string()),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.contains("simulated probe panic"),
+            "unexpected error: {err}"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write_entry(
+            dir,
+            &sample_entry(dir, panic_id, "panicking-peer", pid, panic_port),
+        )
+        .unwrap();
+        write_entry(dir, &sample_entry(dir, ok_id, "healthy-peer", pid, ok_port)).unwrap();
+
+        let err = live_entries_parallel_with(dir, None, |port, _| {
+            if port == panic_port {
+                panic!("simulated probe panic");
+            }
+            PeerHealth::Alive(ok_id.to_string())
+        })
+        .expect_err("live_entries_parallel_with must fail when a probe thread panics");
+        assert!(err.contains("panicked"), "unexpected error: {err}");
+        assert!(err.contains(&pid.to_string()), "unexpected error: {err}");
+        assert!(
+            err.contains(&panic_port.to_string()),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.contains("simulated probe panic"),
+            "unexpected error: {err}"
+        );
+        assert!(entry_path(dir, panic_id).exists());
+        assert!(entry_path(dir, ok_id).exists());
     }
 }
