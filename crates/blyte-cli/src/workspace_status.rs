@@ -314,13 +314,20 @@ fn collect_open_edits(root: &Path) -> Result<Vec<OpenEdit>, String> {
             continue;
         }
         let worktree_dir = wt_dir.join(&rec.id);
-        let resolved_path = std::fs::canonicalize(&worktree_dir).map_err(|e| {
-            format!(
-                "open edit {} worktree {} cannot be resolved: {e}",
-                rec.id,
-                worktree_dir.display()
-            )
-        })?;
+        let resolved_path = match std::fs::canonicalize(&worktree_dir) {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "open edit {} worktree {} cannot be resolved: {e}",
+                    rec.id,
+                    worktree_dir.display()
+                ));
+            }
+        };
+        if !resolved_path.is_dir() {
+            continue;
+        }
         edits.push(OpenEdit {
             id: rec.id,
             base: rec.base,
@@ -573,7 +580,7 @@ mod tests {
     }
 
     #[test]
-    fn collect_open_edits_fails_when_worktree_dir_is_missing() {
+    fn collect_open_edits_ignores_stale_marker_when_worktree_dir_is_missing() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let wt = tmp.path().join(".wt");
         std::fs::create_dir_all(&wt).expect("create .wt");
@@ -587,17 +594,73 @@ mod tests {
             })
             .to_string(),
         )
+        .expect("write stale edit record");
+
+        let only_stale = collect_open_edits(tmp.path())
+            .expect("stale edit marker without worktree dir must not fail");
+        assert!(
+            only_stale.is_empty(),
+            "expected empty open_edits, got {only_stale:?}"
+        );
+
+        std::fs::write(wt.join("ED_FILE"), "not a dir").expect("write non-dir");
+        std::fs::write(
+            wt.join("ED_FILE.edit.json"),
+            serde_json::json!({
+                "id": "ED_FILE",
+                "base": "HEAD",
+                "base_sha": "0123456789abcdef",
+                "started_at": 1_800_000_005u64,
+            })
+            .to_string(),
+        )
+        .expect("write non-dir edit record");
+
+        std::fs::create_dir_all(wt.join("ED_LIVE")).expect("create live worktree dir");
+        std::fs::write(
+            wt.join("ED_LIVE.edit.json"),
+            serde_json::json!({
+                "id": "ED_LIVE",
+                "base": "HEAD",
+                "base_sha": "fedcba9876543210",
+                "started_at": 1_800_000_010u64,
+            })
+            .to_string(),
+        )
+        .expect("write live edit record");
+
+        let edits = collect_open_edits(tmp.path())
+            .expect("collect_open_edits should return live edits while ignoring stale markers");
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].id, "ED_LIVE");
+        assert!(
+            edits[0].path.ends_with("/.wt/ED_LIVE") || edits[0].path.ends_with("\\.wt\\ED_LIVE"),
+            "unexpected path: {}",
+            edits[0].path
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_open_edits_still_errors_on_non_not_found_resolution_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wt = tmp.path().join(".wt");
+        std::fs::create_dir_all(&wt).expect("create .wt");
+        std::os::unix::fs::symlink("ED_LOOP", wt.join("ED_LOOP")).expect("create symlink loop");
+        std::fs::write(
+            wt.join("ED_LOOP.edit.json"),
+            serde_json::json!({
+                "id": "ED_LOOP",
+                "base": "HEAD",
+                "base_sha": "0123456789abcdef",
+                "started_at": 1_800_000_000u64,
+            })
+            .to_string(),
+        )
         .expect("write edit record");
 
         let err = collect_open_edits(tmp.path())
-            .expect_err("expected error when open edit worktree directory is missing");
-        assert!(
-            err.contains("ED_MISSING"),
-            "error should name edit id: {err}"
-        );
-        assert!(
-            err.contains(".wt/ED_MISSING") || err.contains(".wt\\ED_MISSING"),
-            "error should name missing worktree path: {err}"
-        );
+            .expect_err("expected error for non-NotFound canonicalize failure");
+        assert!(err.contains("ED_LOOP"), "error should name edit id: {err}");
     }
 }
