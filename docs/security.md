@@ -13,9 +13,9 @@
 | **Credential reads** | Denies `file-read-data` (`stat` still works) on `~/.ssh`, `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.config/gh`, `~/.config/blyte/env`, surface token dir, `~/.kube`, `~/.gnupg`, `~/.docker/config.json`, `~/.git-credentials`, `~/.netrc`, `~/.pypirc`, cargo creds, `~/.codex`, keychains, browser profiles, and `.env` | Allowlist-only reads (system dirs, workspace, tool caches) omitting all credential stores; fails fast if workspace/granted dir contains a protected path | `--allow-read PATH` grants back (never surface token dir or `~/.config/blyte/env`). Linux shell can read workspace `.env`; `read`/`glob`/`grep` refuse `.env` on both OSes |
 | **Environment** | Strips provider keys, `BLYTE_*` (except `BLYTE_SESSION`, `BLYTE_SURFACE_ID`, and `BLYTE_SURFACE_NAME`), AWS profile vars, inline-password URLs, and names containing `TOKEN`, `SECRET(S)`, `PASS(WD\|WORD)`, `KEY`, `CREDENTIAL(S)`, `AUTH`, `COOKIE`, `SESSION` | Same | `--pass-env NAME` keeps credential-like vars (lifting macOS `SSH_AUTH_SOCK` socket deny); never passes provider keys or stripped `BLYTE_*` |
 | **Network (`--network=off`)** | Blocks non-local TCP/UDP + Docker sockets (localhost & DNS allowed) | Blocks all TCP `connect()` incl. localhost (kernel 6.7+); UDP/Unix sockets not covered (warned) | Refused if sandbox off/unavailable or `--container`; model API calls unaffected |
-| **Sealed gate** | Harness-owned, outside model tools; `--rollback` resets tree on failure | Same | Implementers cannot invoke, alter, or bypass the gate; never overridden by YOLO |
-| **Secret redaction** | Scrubs known, encoded, line-wrapped, pattern, and opaque assigned secrets from tool results, gate output, logs, and outgoing LLM prompts | Same | Always on (including YOLO, browser, web, and MCP outputs) |
-| **Surface `tell` turns** | Cannot invoke `web_fetch`/`web_search`, `browser`, `!`/`!!`, `publish`, `land`, MCP approvals, or unsandboxed commands | Same | Hard invariant — enforced even in YOLO mode |
+| **Sealed gate** | Harness-owned, outside model tools; `--rollback` resets tree on failure | Same | Implementers cannot invoke, alter, or bypass the gate; never overridden by `Trusted` or `Auto` (YOLO) |
+| **Secret redaction** | Scrubs known, encoded, line-wrapped, pattern, and opaque assigned secrets from tool results, gate output, logs, and outgoing LLM prompts | Same | Always on (including `Trusted`/`Auto`, browser, web, and MCP outputs) |
+| **Surface `tell` turns** | Cannot invoke `web_fetch`/`web_search`, `browser`, `!`/`!!`, `publish`, `land`, MCP approvals, or unsandboxed commands | Same | Hard invariant — enforced in every permission mode (`ask`, `trusted`, `auto`) |
 
 ## Filesystem sandbox details
 
@@ -32,15 +32,19 @@ Applied to every tool result, gate step, log, and outgoing model request (main m
 - **Opaque assigned secrets:** High-entropy ≥20-char values assigned directly to secret keys (`API_KEY`, `SECRET_KEY`, `ACCESS_TOKEN`, `PRIVATE_KEY`, `CLIENT_SECRET`, `PASSWORD`, `BEARER_TOKEN`, etc.) → `[redacted secret]`, filtering out UUIDs, URLs, commit hashes, paths, and placeholders.
 - **Boundaries:** Bare unlabeled unknown tokens outside secret assignments/headers, custom encodings/compression, and short (<8 B known / <20 chars opaque) values are not caught.
 
-## Surface approvals, `tell` isolation, and YOLO mode
+## Surface approvals, `tell` isolation, and permission modes
 
 - **Conversation sandbox:** `--converse` / surface `bash` runs sandboxed with `--network=off` by default. `blyte` orchestration tools run on the host in the main checkout so child implementers can start their own sandboxes. Unsandboxed shell commands require explicit approval (or prefix allowlisting in `~/.config/blyte/allow-unsandboxed`, absent by default).
 - **Publish and land:** `[surface] publish = "auto"` pushes combined `blyte/<request>` branches and opens PRs (set `"ask"` to prompt first); nothing touches the default branch without `land`, which verifies PR state, runs `[surface] land_check`, asks approval, and squash-merges with `--match-head-commit`.
-- **YOLO mode (`--yolo`, `[surface] yolo = true`, or top-bar toggle):** Auto-approves unsandboxed commands, writes, MCP tools, `publish`, and `land` for **direct user turns only** while still logging and redacting. Four hard invariants always hold:
-  1. **`tell` isolation:** Inter-surface `tell` turns never use YOLO and always refuse `unsandboxed`, MCP approvals, `publish`, `land`, `!`/`!!`, `browser`, and web tools.
-  2. **Sandboxed dispatches:** Implementer and research runs remain sandboxed in isolated worktrees.
-  3. **Sealed checks:** Verification gates and `[surface] land_check` always run and abort on failure.
-  4. **Secret redaction and SSRF checks:** Remain fully enforced.
+- **Permission modes (`--mode <ask|trusted|auto>`, `[surface] permission_mode`, composer footer pill, `Shift+Tab`, or `/mode`; `--yolo` / `[surface] yolo = true` / `/yolo` remain backward-compatible aliases for `auto`):**
+  - **`ask`** *(default)*: Prompts before unsandboxed commands, writes, mutating MCP tools, `publish` (when set to `"ask"`), and `land`.
+  - **`trusted`**: Auto-approves workspace writes, repo commands, and read-only tools on direct user turns while still asking before `publish`, `land`, and risky actions.
+  - **`auto`** *(YOLO)*: Auto-approves unsandboxed commands, writes, MCP tools, `publish`, and `land` for **direct user turns only** while still logging and redacting.
+  - Four hard invariants always hold across all permission modes:
+    1. **`tell` isolation:** Inter-surface `tell` turns never inherit `trusted` or `auto` permissions and always refuse `unsandboxed`, MCP approvals, `publish`, `land`, `!`/`!!`, `browser`, and web tools.
+    2. **Sandboxed dispatches:** Implementer and research runs remain sandboxed in isolated worktrees.
+    3. **Sealed checks:** Verification gates and `[surface] land_check` always run and abort on failure.
+    4. **Secret redaction and SSRF checks:** Remain fully enforced.
 
 ## SSRF-safe web tools (`web_fetch` and `web_search`)
 

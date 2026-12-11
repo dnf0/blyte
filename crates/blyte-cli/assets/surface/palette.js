@@ -403,6 +403,7 @@
           title: "Chat & Actions",
           items: [
             { keys: ["/"], description: "Focus composer" },
+            { keys: ["Shift+Tab"], description: "Cycle permission mode" },
             { keys: ["Ctrl+Enter"], description: "Interrupt & send" },
             { keys: ["Ctrl+B"], description: "Background running ! command" },
             { keys: ["Escape"], description: "Close modal or stop active turn / ! command" },
@@ -770,24 +771,23 @@
       } else if (surfaceReloading) {
         reloadHint = "Reloading...";
       }
-      const yoloDisabled = !surfaceToken || yoloToggleInFlight;
-      let yoloHint = "";
+      const modeDisabled = !surfaceToken || permissionModeInFlight;
+      const modeMeta = PERMISSION_MODE_META[surfacePermissionMode] || PERMISSION_MODE_META.ask;
+      let modeHint = modeMeta.label;
       if (!surfaceToken) {
-        yoloHint = "Token required";
-      } else if (yoloToggleInFlight) {
-        yoloHint = "Updating...";
-      } else if (surfaceYoloEnabled) {
-        yoloHint = "Active";
+        modeHint = "Token required";
+      } else if (permissionModeInFlight) {
+        modeHint = "Updating...";
       }
       items.push({
-        id: "action-toggle-yolo",
+        id: "action-cycle-permission-mode",
         group: "Session Actions",
-        title: surfaceYoloEnabled ? "Disable YOLO mode" : "Enable YOLO mode",
-        shortcut: "",
-        keywords: "toggle yolo mode auto approve unsandboxed commands writes mcp publish land",
-        disabled: yoloDisabled,
-        hint: yoloHint,
-        run: () => postSurfaceYolo(!surfaceYoloEnabled)
+        title: "Cycle permission mode",
+        shortcut: "Shift+Tab",
+        keywords: "cycle permission mode ask trusted auto yolo approve unsandboxed commands writes mcp publish land",
+        disabled: modeDisabled,
+        hint: modeHint,
+        run: () => cycleSurfacePermissionMode()
       });
       items.push({
         id: "action-reload-surface",
@@ -1274,11 +1274,6 @@
         preventEventDefault(e);
         selectedMapStructure = null;
         renderAll(true);
-        return true;
-      }
-      if (yoloConfirmPending) {
-        preventEventDefault(e);
-        cancelYoloConfirm();
         return true;
       }
       if (hasActiveSessionWork() && !cancelActiveInFlight && surfaceToken) {

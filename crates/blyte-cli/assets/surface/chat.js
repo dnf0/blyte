@@ -6616,13 +6616,38 @@
         },
       },
       {
+        name: "mode",
+        argHint: "[ask|trusted|auto]",
+        takesArg: true,
+        description: "Cycle or set permission mode (ask, trusted, auto)",
+        run(arg) {
+          const query = String(arg || "").trim().toLowerCase();
+          if (!query) {
+            if (typeof cycleSurfacePermissionMode === "function") {
+              return cycleSurfacePermissionMode();
+            }
+            return false;
+          }
+          const target = typeof normalizePermissionMode === "function"
+            ? normalizePermissionMode(query)
+            : null;
+          if (target && typeof postSurfacePermissionMode === "function") {
+            return postSurfacePermissionMode(target);
+          }
+          if (typeof showStatusToast === "function") {
+            showStatusToast("Unknown mode: " + query + " (use ask, trusted, or auto)");
+          }
+          return false;
+        },
+      },
+      {
         name: "yolo",
         argHint: "",
         takesArg: false,
-        description: "Toggle YOLO auto-approve mode",
+        description: "Toggle Auto (YOLO) permission mode",
         run() {
-          if (typeof postSurfaceYolo === "function") {
-            return postSurfaceYolo(!surfaceYoloEnabled);
+          if (typeof postSurfacePermissionMode === "function") {
+            return postSurfacePermissionMode(surfacePermissionMode === "auto" ? "ask" : "auto");
           }
           return false;
         },
@@ -6731,16 +6756,19 @@
     function filterSlashCommands(token) {
       const q = String(token || "").toLowerCase();
       if (!q) return SLASH_COMMANDS.slice();
+      const exact = [];
       const prefix = [];
       const contains = [];
       for (const cmd of SLASH_COMMANDS) {
-        if (cmd.name.startsWith(q)) {
+        if (cmd.name === q) {
+          exact.push(cmd);
+        } else if (cmd.name.startsWith(q)) {
           prefix.push(cmd);
         } else if (cmd.name.includes(q) || cmd.description.toLowerCase().includes(q)) {
           contains.push(cmd);
         }
       }
-      return prefix.concat(contains);
+      return exact.concat(prefix, contains);
     }
 
     function closeSlashCmdPopover() {
@@ -6964,6 +6992,21 @@
           closeAtFilePopover();
           return;
         }
+      }
+      if (
+        e.key === "Tab" &&
+        e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !slashCmdPopoverOpen &&
+        !atFilePopoverOpen
+      ) {
+        e.preventDefault();
+        if (typeof cycleSurfacePermissionMode === "function") {
+          cycleSurfacePermissionMode();
+        }
+        return;
       }
       if (e.key === "Enter") {
         if (e.ctrlKey && !e.shiftKey && !e.metaKey && !e.altKey) {

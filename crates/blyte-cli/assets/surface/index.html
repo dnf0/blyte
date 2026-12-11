@@ -116,14 +116,6 @@
             <span id="integrations-badge" class="integrations-badge nums">0</span>
             <span id="integrations-alert-dot" class="integrations-alert-dot" role="img" aria-label="integration needs attention" hidden></span>
           </button>
-          <button
-            type="button"
-            class="yolo-toggle"
-            id="yolo-toggle"
-            data-yolo="off"
-            aria-pressed="false"
-            title="Auto-approve unsandboxed commands, writes, MCP tools, publish, and land in this surface"
-          >YOLO</button>
           <div id="more-menu-wrap" class="more-menu-wrap">
             <button id="more-menu-btn" class="more-menu-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="more-menu-popover" aria-label="More options" title="More options">&#8943;</button>
             <div id="more-menu-popover" class="more-menu-popover" role="menu" aria-label="More options" hidden>
@@ -316,9 +308,17 @@
               <div class="composer-footer-left">
                 <input type="file" id="composer-file-input" multiple hidden>
                 <button type="button" id="composer-attach" class="btn btn-ghost composer-attach-btn" aria-label="Attach files">Attach</button>
+                <button
+                  type="button"
+                  id="permission-mode-btn"
+                  class="btn btn-ghost permission-mode-btn"
+                  data-mode="ask"
+                  aria-label="Permission mode: Ask"
+                  title="Ask: prompts before unsandboxed commands, writes, MCP tools, publish, and land (Shift+Tab to cycle)"
+                ><span class="permission-mode-dot" aria-hidden="true"></span><span class="permission-mode-label">Ask</span></button>
               </div>
               <div class="composer-footer-right">
-                <span class="composer-hint">Enter send · Shift+Enter newline · Ctrl+Enter interrupt · ! shell · !! quiet</span>
+                <span class="composer-hint">Enter send · Shift+Enter newline · Ctrl+Enter interrupt · Shift+Tab mode · ! shell · !! quiet</span>
               </div>
             </div>
           </form>

@@ -8,7 +8,7 @@ Authoritative reference for `blyte` commands, flags, TOML configuration keys, en
 
 ```bash
 blyte                                 # launch live surface (detaches; prints URL + log path)
-blyte --yolo --port 7070              # launch with YOLO auto-approvals on a fixed port
+blyte --mode auto --port 7070         # launch in Auto (YOLO) permission mode on a fixed port
 blyte -g "cargo test" "Fix parser"    # headless single-shot run with sealed gate
 ```
 
@@ -27,7 +27,8 @@ Bare `blyte` detaches the surface server, writes logs to `$XDG_STATE_HOME/blyte/
 | `--resume <NAME>` | none | Restart a stopped surface by name or ID with its transcript (conflicts with `--name`, `--new`) |
 | `--foreground` | off | Keep attached to terminal instead of detaching |
 | `--new` | off | Bypass TTY picker and start a fresh surface |
-| `--yolo` | off | Auto-approve unsandboxed commands, writes, MCP tools, publish, and land for direct user turns |
+| `--mode <ask\|trusted\|auto>` | `ask` | Permission mode for direct user turns: `ask` (prompt before risky/mutating actions), `trusted` (auto-approve workspace writes and repo commands; still ask for publish/land), or `auto` (auto-approve all direct-turn actions) |
+| `--yolo` | off | Backward-compatible alias for `--mode auto` (auto-approves unsandboxed commands, writes, MCP tools, publish, and land for direct user turns) |
 | `--config <PATH>` | `$BLYTE_CONFIG` | Global explicit TOML config file (preserved across reload and detach) |
 
 ### Headless and conversation flags
@@ -195,7 +196,8 @@ Settings merge field-by-field across four precedence layers (lowest to highest):
 | `[surface] web` | bool (`true`) | Enables surface-only SSRF-safe `web_fetch` and `web_search` (never exposed to implementers or `tell` turns) |
 | `[surface] browser` | bool (`true`) | Enables surface-only pure-Rust CDP `browser` tool (persistent profile `~/.local/state/blyte/browser-profile`; toggleable in **Integrations**; never exposed to implementers or `tell` turns) |
 | `[surface] include_default_process` | bool (`true`) | Includes built-in `process.md` workflow prompt (`false` relies on tool reference + `AGENTS.md`) |
-| `[surface] yolo` | bool (`false`) | Start surface in YOLO mode (auto-approves direct user turns; never weakens `tell`, sandboxes, gates, or redaction) |
+| `[surface] permission_mode` | string (`"ask"`) | Default permission mode for direct user turns (`"ask"`, `"trusted"`, or `"auto"`); never weakens `tell`, sandboxes, gates, or redaction |
+| `[surface] yolo` | bool (`false`) | Backward-compatible alias for `[surface] permission_mode = "auto"` (auto-approves direct user turns; never weakens `tell`, sandboxes, gates, or redaction) |
 | `[[surface.auth_checks]]` | table[] (`[]`) | Custom CLI authentication health checks (see below) |
 
 ### Custom CLI auth checks
