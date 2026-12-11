@@ -1,3 +1,9 @@
+## v0.157.0 (2026-12-11)
+
+### Feat
+
+- **status**: add single-call workspace snapshot when id is omitted (#782)
+
 ## v0.156.3 (2026-12-11)
 
 ### Fix
