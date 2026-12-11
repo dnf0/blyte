@@ -805,11 +805,7 @@
 
     function renderRequestCard(req, uiState) {
       const ui = isPlainObject(uiState) ? uiState : {};
-      const pushInFlight = Boolean(ui.pushInFlight);
-      const prInFlight = Boolean(ui.prInFlight);
       const archiveInFlight = Boolean(ui.archiveInFlight);
-      const prFormOpen = Boolean(ui.prFormOpen);
-      const prDraft = isPlainObject(ui.prDraft) ? ui.prDraft : null;
       const cardError = typeof ui.cardError === "string" ? ui.cardError : "";
 
       const validationErrors = validateRequestCard(req);
@@ -896,48 +892,16 @@
             '</div>'
           : '<div class="request-muted mono">No commits.</div>';
 
-        const pushDisabled = req.pushed || pushInFlight;
-        const pushLabel = req.pushed ? "Pushed" : "Push branch";
-        const pushBtnHtml = '<button type="button" class="btn btn-primary" data-request-push="' + escapeHtml(reqId) + '"' + (pushDisabled ? ' disabled' : '') + '>' + pushLabel + '</button>';
-
-        const hasPrUrl = typeof req.pull_request_url === "string" && req.pull_request_url.length > 0;
-        const prControlHtml = hasPrUrl
-          ? renderPullRequestLink(req.pull_request_url)
-          : '<button type="button" class="btn" data-request-open-pr="' + escapeHtml(reqId) + '"' + (!req.pushed || prInFlight ? ' disabled' : '') + '>Open pull request</button>';
-
-        let prFormHtml = "";
-        if (!hasPrUrl && req.pushed && prFormOpen) {
-          const draftTitle = prDraft && typeof prDraft.title === "string"
-            ? prDraft.title
-            : (typeof req.suggested_title === "string" ? req.suggested_title : "");
-          const draftBody = prDraft && typeof prDraft.body === "string"
-            ? prDraft.body
-            : (typeof req.suggested_body === "string" ? req.suggested_body : "");
-          const submitDisabled = draftTitle.trim().length === 0 || prInFlight;
-          prFormHtml = '<form class="request-pr-form" data-request-pr-form="' + escapeHtml(reqId) + '">' +
-            '<label class="request-pr-label">Title' +
-              '<input type="text" class="request-pr-title" data-request-pr-title="' + escapeHtml(reqId) + '" data-preserve-id="pr-title:' + escapeHtml(reqId) + '" value="' + escapeHtml(draftTitle) + '" placeholder="Pull request title">' +
-            '</label>' +
-            '<label class="request-pr-label">Body' +
-              '<textarea class="request-pr-body" rows="4" data-request-pr-body="' + escapeHtml(reqId) + '" data-preserve-id="pr-body:' + escapeHtml(reqId) + '" placeholder="Pull request description">' + escapeHtml(draftBody) + '</textarea>' +
-            '</label>' +
-            '<div class="row-actions">' +
-              '<button type="submit" class="btn btn-primary" data-request-pr-submit="' + escapeHtml(reqId) + '"' + (submitDisabled ? ' disabled' : '') + '>Submit pull request</button>' +
-              '<button type="button" class="btn btn-ghost" data-request-pr-cancel="' + escapeHtml(reqId) + '"' + (prInFlight ? ' disabled' : '') + '>Cancel</button>' +
-            '</div>' +
-          '</form>';
-        }
+        const prLinkHtml = typeof req.pull_request_url === "string" && req.pull_request_url.length > 0
+          ? '<div class="row-actions request-actions">' + renderPullRequestLink(req.pull_request_url) + '</div>'
+          : "";
 
         bodyHtml = '<div class="request-meta-row">' +
             '<span class="request-branch mono">' + escapeHtml(req.branch) + '</span>' +
             '<span class="request-check-passed">check passed</span>' +
           '</div>' +
           commitsHtml +
-          '<div class="row-actions request-actions">' +
-            pushBtnHtml +
-            prControlHtml +
-          '</div>' +
-          prFormHtml;
+          prLinkHtml;
       } else if (stateName === "done") {
         const metaRowHtml = typeof req.branch === "string" && req.branch.length > 0
           ? '<div class="request-meta-row"><span class="request-branch mono">' + escapeHtml(req.branch) + '</span></div>'
@@ -1067,11 +1031,7 @@
       const cardsHtml = ordered.map(req => {
         const reqId = isPlainObject(req) && typeof req.request === "string" ? req.request : "";
         return renderRequestCard(req, {
-          pushInFlight: hasStateEntry(state.pushInFlight, reqId),
-          prInFlight: hasStateEntry(state.prInFlight, reqId),
           archiveInFlight: hasStateEntry(state.archiveInFlight, reqId),
-          prFormOpen: hasStateEntry(state.prFormOpen, reqId),
-          prDraft: lookupStateEntry(state.prDrafts, reqId) || null,
           cardError: lookupStateEntry(state.cardErrors, reqId) || ""
         });
       }).join("");
@@ -1103,10 +1063,7 @@
         requests: activeReqs,
         error: requestsError,
         expanded: activeRequestsExpanded,
-        pushInFlight: Array.from(requestPushInFlight),
-        prInFlight: Array.from(requestPrInFlight),
         archiveInFlight: Array.from(requestArchiveInFlight),
-        prFormOpen: Array.from(requestPrFormOpen),
         cardErrors: Array.from(requestCardErrors.entries())
       });
       if (!force && sig === lastRequestsSig) return;
@@ -1124,11 +1081,7 @@
 
       el.innerHTML = renderRequestsList(activeReqs, {
         error: requestsError,
-        pushInFlight: requestPushInFlight,
-        prInFlight: requestPrInFlight,
         archiveInFlight: requestArchiveInFlight,
-        prFormOpen: requestPrFormOpen,
-        prDrafts: requestPrDrafts,
         cardErrors: requestCardErrors
       });
 
@@ -1293,105 +1246,6 @@
             fetchRequests();
           }
         }
-      }
-    }
-
-    async function postRequestPush(requestId) {
-      if (requestPushInFlight.has(requestId)) {
-        return false;
-      }
-      if (!surfaceToken) {
-        requestCardErrors.set(requestId, MISSING_TOKEN_MSG);
-        renderRequestsPanel(true);
-        return false;
-      }
-      requestPushInFlight.add(requestId);
-      requestCardErrors.delete(requestId);
-      renderRequestsPanel(true);
-      const route = "/api/requests/" + encodeURIComponent(requestId) + "/push";
-      try {
-        const res = await fetchWithRetry(route, { method: "POST" });
-        if (!res.ok) {
-          const errMsg = await parseErrorPayload(res, route);
-          requestCardErrors.set(requestId, errMsg);
-          return false;
-        }
-        let data;
-        try {
-          data = await res.json();
-        } catch (err) {
-          requestCardErrors.set(requestId, route + " returned invalid JSON: " + (err && err.message ? err.message : String(err)));
-          return false;
-        }
-        if (!isPlainObject(data) || data.pushed !== true) {
-          requestCardErrors.set(requestId, route + ": missing or invalid field pushed");
-          return false;
-        }
-        requestCardErrors.delete(requestId);
-        await fetchRequests();
-        return true;
-      } catch (err) {
-        requestCardErrors.set(requestId, route + " failed: " + (err && err.message ? err.message : String(err)));
-        return false;
-      } finally {
-        requestPushInFlight.delete(requestId);
-        renderRequestsPanel(true);
-      }
-    }
-
-    async function postRequestPullRequest(requestId, title, body) {
-      if (requestPrInFlight.has(requestId)) {
-        return false;
-      }
-      const trimmedTitle = typeof title === "string" ? title.trim() : "";
-      if (trimmedTitle.length === 0) {
-        requestCardErrors.set(requestId, "Pull request title is required.");
-        renderRequestsPanel(true);
-        return false;
-      }
-      if (!surfaceToken) {
-        requestCardErrors.set(requestId, MISSING_TOKEN_MSG);
-        renderRequestsPanel(true);
-        return false;
-      }
-      const bodyText = typeof body === "string" ? body : "";
-      requestPrInFlight.add(requestId);
-      requestCardErrors.delete(requestId);
-      renderRequestsPanel(true);
-      const route = "/api/requests/" + encodeURIComponent(requestId) + "/pull-request";
-      try {
-        const res = await fetchWithRetry(route, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ title: trimmedTitle, body: bodyText })
-        });
-        if (!res.ok) {
-          const errMsg = await parseErrorPayload(res, route);
-          requestCardErrors.set(requestId, errMsg);
-          return false;
-        }
-        let data;
-        try {
-          data = await res.json();
-        } catch (err) {
-          requestCardErrors.set(requestId, route + " returned invalid JSON: " + (err && err.message ? err.message : String(err)));
-          return false;
-        }
-        if (!isPlainObject(data) || typeof data.url !== "string" || data.url.length === 0) {
-          requestCardErrors.set(requestId, route + ": missing or invalid field url");
-          return false;
-        }
-        requestCardErrors.delete(requestId);
-        requestPrFormOpen.delete(requestId);
-        requestPrDrafts.delete(requestId);
-        await fetchRequests();
-        return true;
-      } catch (err) {
-        requestCardErrors.set(requestId, route + " failed: " + (err && err.message ? err.message : String(err)));
-        return false;
-      } finally {
-        requestPrInFlight.delete(requestId);
-        renderRequestsPanel(true);
       }
     }
 

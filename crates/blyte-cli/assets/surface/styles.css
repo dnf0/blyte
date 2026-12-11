@@ -6407,42 +6407,6 @@
       word-break: break-all;
     }
 
-    .request-pr-form {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      padding: 10px 12px;
-      border-radius: 4px;
-      border: 1px solid var(--brand-rust);
-      background: var(--color-page);
-    }
-
-    .request-pr-label {
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-      font-family: var(--font-mono);
-      font-size: 11px;
-      color: var(--color-muted);
-    }
-
-    .request-pr-title,
-    .request-pr-body {
-      width: 100%;
-      padding: 6px 8px;
-      border-radius: 4px;
-      border: 1px solid var(--color-line-dark);
-      background: var(--color-card);
-      color: var(--color-strong);
-      font-family: var(--font-sans);
-      font-size: 12.5px;
-    }
-
-    .request-pr-body {
-      resize: vertical;
-      min-height: 72px;
-    }
-
     .request-detail-line {
       display: flex;
       align-items: baseline;
@@ -6523,7 +6487,22 @@
       }
 
       .bar-row {
-        gap: 6px;
+        flex-wrap: wrap;
+        gap: 6px 8px;
+      }
+
+      .bar-group {
+        flex-wrap: wrap;
+        gap: 4px;
+      }
+
+      .bar-group:first-child,
+      .bar-group:last-child {
+        flex: 0 1 auto;
+      }
+
+      #surface-version {
+        display: none;
       }
 
       .surface-branch {
@@ -6532,6 +6511,7 @@
 
       select.ctrl-select {
         max-width: 16ch;
+        flex-shrink: 0;
       }
     }
 
