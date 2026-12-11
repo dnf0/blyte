@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,15 +13,6 @@ const MAX_BLOCKED_FINAL_MESSAGE_LINES: usize = 20;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-struct StartInfo {
-    id: String,
-    exact_id_match: bool,
-    request: Option<String>,
-    surface: Option<String>,
-    started_at: u64,
-    is_research: bool,
-}
-
 struct ParsedSummary {
     outcome: String,
     turns: u32,
@@ -36,111 +26,6 @@ struct ParsedSummary {
 struct ReportedMarker<'a> {
     outcome: &'a str,
     ts: u64,
-}
-
-fn is_research_start(wt_dir: &Path, id: &str, val: &serde_json::Value) -> bool {
-    val.get("research")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-        || val
-            .get("tags")
-            .and_then(|v| v.as_array())
-            .is_some_and(|arr| arr.iter().any(|t| t.as_str() == Some("research")))
-        || wt_dir.join(format!("{id}.report.md")).exists()
-}
-
-fn list_start_files(wt_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let read_dir = match std::fs::read_dir(wt_dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("failed to read {}: {e}", wt_dir.display())),
-    };
-    let mut entries = Vec::new();
-    for entry in read_dir {
-        let entry =
-            entry.map_err(|e| format!("failed to read entry in {}: {e}", wt_dir.display()))?;
-        let path = entry.path();
-        if path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with(".start.json"))
-        {
-            entries.push(path);
-        }
-    }
-    entries.sort();
-    Ok(entries)
-}
-
-fn parse_start_file(wt_dir: &Path, path: &Path) -> Result<StartInfo, String> {
-    let file_id = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(|n| n.strip_suffix(".start.json"))
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("invalid start file name: {}", path.display()))?;
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| format!("run {file_id}: failed to read {}: {e}", path.display()))?;
-    let val: serde_json::Value = serde_json::from_str(&content)
-        .map_err(|e| format!("run {file_id}: failed to parse {}: {e}", path.display()))?;
-    let canonical_id = if let Some(id_val) = val.get("id") {
-        let field_id = id_val.as_str().ok_or_else(|| {
-            format!(
-                "run {file_id}: start file {} has non-string id",
-                path.display()
-            )
-        })?;
-        if field_id != file_id && !field_id.eq_ignore_ascii_case(file_id) {
-            return Err(format!(
-                "run {file_id}: start file {} has id {field_id} which differs from file name id {file_id}",
-                path.display()
-            ));
-        }
-        field_id
-    } else {
-        file_id
-    };
-    let exact_id_match = canonical_id == file_id;
-    let request = match val.get("request") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
-        Some(serde_json::Value::String(_)) => None,
-        Some(_) => {
-            return Err(format!(
-                "run {file_id}: start file {} has non-string request field",
-                path.display()
-            ));
-        }
-    };
-    let surface = match val.get("surface") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(s)) => Some(s.clone()),
-        Some(_) => {
-            return Err(format!(
-                "run {file_id}: start file {} has non-string surface field",
-                path.display()
-            ));
-        }
-    };
-    let is_research = is_research_start(wt_dir, canonical_id, &val)
-        || (!exact_id_match && wt_dir.join(format!("{file_id}.report.md")).exists());
-    let started_at = match val.get("started_at") {
-        Some(v) => v.as_u64().ok_or_else(|| {
-            format!(
-                "run {file_id}: start file {} has non-numeric started_at",
-                path.display()
-            )
-        })?,
-        None => 0,
-    };
-    Ok(StartInfo {
-        id: canonical_id.to_string(),
-        exact_id_match,
-        request,
-        surface,
-        started_at,
-        is_research,
-    })
 }
 
 fn parse_summary_file(run_id: &str, path: &Path, raw: &str) -> Result<ParsedSummary, String> {
@@ -498,51 +383,45 @@ fn report_finished_runs_impl(
     records_dir: &Path,
     in_place: bool,
 ) -> Result<(), String> {
-    let start_files = list_start_files(records_dir)?;
-    let mut candidates: Vec<(u64, String, String, bool, bool)> = Vec::new();
-    let mut seen_lower: HashMap<String, usize> = HashMap::new();
-    let mut errors = Vec::new();
+    let (index, errors) = crate::requests::load_start_runs_cached(records_dir)?;
+    report_finished_runs_from_index(surface, records_dir, in_place, &index, errors)
+}
 
-    for path in start_files {
-        match parse_start_file(records_dir, &path) {
-            Ok(info) => {
-                if info.surface.as_deref() == Some(surface.surface_id.as_str()) {
-                    if let Some(request) = info.request {
-                        let key = info.id.to_ascii_lowercase();
-                        let entry = (
-                            info.started_at,
-                            info.id,
-                            request,
-                            info.is_research,
-                            info.exact_id_match,
-                        );
-                        if let Some(&idx) = seen_lower.get(&key) {
-                            let existing = &candidates[idx];
-                            if (entry.4, entry.0) > (existing.4, existing.0) {
-                                candidates[idx] = entry;
-                            }
-                        } else {
-                            seen_lower.insert(key, candidates.len());
-                            candidates.push(entry);
-                        }
-                    }
-                }
+#[cfg(test)]
+fn report_finished_runs_with_metrics(
+    surface: &Surface,
+    records_dir: &Path,
+    in_place: bool,
+    metrics: &mut crate::requests::PollMetrics,
+) -> Result<(), String> {
+    let (index, errors) =
+        crate::requests::load_start_runs_cached_with_metrics(records_dir, metrics)?;
+    report_finished_runs_from_index(surface, records_dir, in_place, &index, errors)
+}
+
+fn report_finished_runs_from_index(
+    surface: &Surface,
+    records_dir: &Path,
+    in_place: bool,
+    index: &crate::requests::StartIndex,
+    mut errors: Vec<String>,
+) -> Result<(), String> {
+    let mut candidates: Vec<(u64, &str, &str, bool)> = Vec::new();
+
+    for info in &index.runs {
+        if info.surface.as_deref() == Some(surface.surface_id.as_str()) {
+            if let Some(request) = info.request.as_deref().filter(|s| !s.trim().is_empty()) {
+                candidates.push((info.started_at, info.id.as_str(), request, info.is_research));
             }
-            Err(e) => errors.push(e),
         }
     }
 
-    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
 
-    for (_, run_id, request, is_research, _) in candidates {
-        if let Err(e) = report_single_run(
-            surface,
-            records_dir,
-            &run_id,
-            &request,
-            is_research,
-            in_place,
-        ) {
+    for (_, run_id, request, is_research) in candidates {
+        if let Err(e) =
+            report_single_run(surface, records_dir, run_id, request, is_research, in_place)
+        {
             errors.push(e);
         }
     }
@@ -551,5 +430,82 @@ fn report_finished_runs_impl(
         Ok(())
     } else {
         Err(errors.join("; "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::report_finished_runs_with_metrics;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, SystemTime};
+
+    use crate::requests::{PollMetrics, RealPublisher, RequestsState};
+    use crate::serve::{OpenCodes, Surface};
+    use crate::session::{EntryBody, PromptRunner, Session};
+
+    struct NoopRunner;
+
+    impl PromptRunner for NoopRunner {
+        fn run(
+            &mut self,
+            _prompt: &str,
+            _model: &str,
+            _emit: &(dyn Fn(EntryBody) + Sync),
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn report_finished_runs_reuses_cached_start_index() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wt_dir = tmp.path().join(".wt");
+        std::fs::create_dir_all(&wt_dir).expect("mkdir .wt");
+        let start = serde_json::json!({
+            "id": "CACHED1",
+            "request": "req-cached",
+            "surface": "s00000000000000cc",
+            "base": "main",
+            "started_at": 100
+        });
+        std::fs::write(
+            wt_dir.join("CACHED1.start.json"),
+            serde_json::to_string_pretty(&start).unwrap() + "\n",
+        )
+        .unwrap();
+        let aged = SystemTime::now() - Duration::from_secs(10);
+        std::fs::File::open(&wt_dir)
+            .expect("open .wt")
+            .set_modified(aged)
+            .expect("age .wt mtime");
+
+        let surface = Surface {
+            surface_id: "s00000000000000cc".to_string(),
+            surface_name: "test".to_string(),
+            root: tmp.path().to_path_buf(),
+            repo: "test".to_string(),
+            session: Session::start(Box::new(NoopRunner), "test-model".to_string()),
+            session_id: "sess-cached-test".to_string(),
+            started_at: 1_700_000_000,
+            runtime: crate::surface_version::SurfaceRuntimeInfo::current().expect("runtime"),
+            days: 14,
+            token: "tok".to_string(),
+            message_credential: "cred".to_string(),
+            open_codes: OpenCodes::new(),
+            requests: Arc::new(RequestsState::new()),
+            publisher: Arc::new(RealPublisher),
+            mcp: Arc::new(crate::mcp::McpManager::empty_in(tmp.path())),
+            reconcile_lock: Mutex::new(()),
+            reconcile_requested: std::sync::atomic::AtomicBool::new(false),
+        };
+
+        let mut m1 = PollMetrics::default();
+        report_finished_runs_with_metrics(&surface, &wt_dir, false, &mut m1).expect("first call");
+        assert_eq!(m1.start_dir_scans, 1);
+
+        let mut m2 = PollMetrics::default();
+        report_finished_runs_with_metrics(&surface, &wt_dir, false, &mut m2).expect("second call");
+        assert_eq!(m2.start_dir_scans, 0);
+        assert_eq!(m2.start_file_parses, 0);
     }
 }
