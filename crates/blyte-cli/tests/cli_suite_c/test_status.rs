@@ -962,7 +962,7 @@ fn workspace_status_json_in_non_git_folder_reports_in_place_runs_without_mutatin
 }
 
 #[test]
-fn workspace_status_fails_when_open_edit_worktree_dir_is_missing() {
+fn workspace_status_ignores_stale_open_edit_with_missing_worktree() {
     let r = repo();
     let root = r.path();
     let wt = root.join(".wt");
@@ -982,14 +982,52 @@ fn workspace_status_fails_when_open_edit_worktree_dir_is_missing() {
     )
     .unwrap();
 
-    let out = blyte(root, &["status", "--json"]);
-    assert_eq!(out.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("ED_MISSING"), "stderr: {stderr}");
-    assert!(
-        stderr.contains(".wt/ED_MISSING") || stderr.contains(".wt\\ED_MISSING"),
-        "stderr: {stderr}"
+    let out_only_stale = blyte(root, &["status", "--json"]);
+    assert_eq!(
+        out_only_stale.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_only_stale.stderr)
     );
+    let v_only_stale: serde_json::Value = serde_json::from_slice(&out_only_stale.stdout).unwrap();
+    assert_eq!(v_only_stale["open_edits"], serde_json::json!([]));
+
+    let text_only_stale = blyte(root, &["status"]);
+    assert_eq!(
+        text_only_stale.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&text_only_stale.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&text_only_stale.stdout),
+        "no active runs, edits, or requests\n"
+    );
+
+    std::fs::create_dir_all(wt.join("ED_LIVE")).unwrap();
+    std::fs::write(
+        wt.join("ED_LIVE.edit.json"),
+        serde_json::json!({
+            "id": "ED_LIVE",
+            "base": "HEAD",
+            "base_sha": base_sha,
+            "started_at": now.saturating_sub(10),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let out = blyte(root, &["status", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let edits = v["open_edits"].as_array().unwrap();
+    assert_eq!(edits.len(), 1, "open_edits: {edits:?}");
+    assert_eq!(edits[0]["id"], "ED_LIVE");
 }
 
 #[test]
