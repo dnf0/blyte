@@ -6487,7 +6487,22 @@
       }
 
       .bar-row {
-        gap: 6px;
+        flex-wrap: wrap;
+        gap: 6px 8px;
+      }
+
+      .bar-group {
+        flex-wrap: wrap;
+        gap: 4px;
+      }
+
+      .bar-group:first-child,
+      .bar-group:last-child {
+        flex: 0 1 auto;
+      }
+
+      #surface-version {
+        display: none;
       }
 
       .surface-branch {
@@ -6496,6 +6511,7 @@
 
       select.ctrl-select {
         max-width: 16ch;
+        flex-shrink: 0;
       }
     }
 
