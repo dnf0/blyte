@@ -1,3 +1,9 @@
+## v0.157.4 (2026-12-11)
+
+### Fix
+
+- **surface**: eliminate proxy probe stalls, stuck sends, and 5s poll storms (#788)
+
 ## v0.157.3 (2026-12-11)
 
 ### Fix
