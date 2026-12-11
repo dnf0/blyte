@@ -87,8 +87,7 @@ fn page_calls_every_route() {
         "/diff",
         "/api/map",
         "/api/requests",
-        "/push",
-        "/pull-request",
+        "/archive",
     ] {
         assert!(html.contains(route), "surface page must call route {route}");
     }
@@ -512,6 +511,13 @@ assert.ok(combinedHtml.includes("feat: first commit"), combinedHtml);
 assert.ok(combinedHtml.includes("9876543"), combinedHtml);
 assert.ok(combinedHtml.includes("fix: second commit"), combinedHtml);
 assert.ok(combinedHtml.includes("check passed"), combinedHtml);
+assert.ok(combinedHtml.includes('data-request-archive="req-done">Archive</button>'), combinedHtml);
+assert.ok(!combinedHtml.includes("Push branch"), combinedHtml);
+assert.ok(!combinedHtml.includes("Pushed"), combinedHtml);
+assert.ok(!combinedHtml.includes("Open pull request"), combinedHtml);
+assert.ok(!combinedHtml.includes("data-request-push"), combinedHtml);
+assert.ok(!combinedHtml.includes("data-request-open-pr"), combinedHtml);
+assert.ok(!combinedHtml.includes("data-request-pr-form"), combinedHtml);
 
 const conflictHtml = renderRequestCard({
   request: "req-conf",
@@ -592,7 +598,7 @@ assert.ok(!failedFetchHtml.includes("No requests"), failedFetchHtml);
 }
 
 #[test]
-fn requests_panel_combined_buttons_pr_form_and_escaping() {
+fn requests_panel_combined_cards_informational_archive_and_escaping() {
     let harness = r#"
 const assert = require("assert");
 
@@ -610,62 +616,46 @@ const baseCombined = {
   started_by: null,
 };
 
+function assertNoManualGitControls(html) {
+  assert.ok(!html.includes("Push branch"), html);
+  assert.ok(!html.includes("Pushed"), html);
+  assert.ok(!html.includes("Open pull request"), html);
+  assert.ok(!html.includes("Submit pull request"), html);
+  assert.ok(!html.includes("data-request-push"), html);
+  assert.ok(!html.includes("data-request-open-pr"), html);
+  assert.ok(!html.includes("data-request-pr-form"), html);
+  assert.ok(!html.includes("request-pr-form"), html);
+}
+
 const notPushedHtml = renderRequestCard(baseCombined);
+assert.ok(notPushedHtml.includes(">combined</span>"), notPushedHtml);
+assert.ok(notPushedHtml.includes(">check passed</span>"), notPushedHtml);
+assert.ok(notPushedHtml.includes("blyte/req-1"), notPushedHtml);
+assert.ok(notPushedHtml.includes("1234567"), notPushedHtml);
 assert.ok(
-  notPushedHtml.includes('data-request-push="req-1">Push branch</button>'),
-  notPushedHtml
-);
-assert.ok(
-  notPushedHtml.includes('data-request-open-pr="req-1" disabled>Open pull request</button>'),
+  notPushedHtml.includes('data-request-archive="req-1">Archive</button>'),
   notPushedHtml
 );
 assert.ok(!notPushedHtml.includes("<script>"), notPushedHtml);
 assert.ok(notPushedHtml.includes("&lt;script&gt;alert(1)&lt;/script&gt;"), notPushedHtml);
+assertNoManualGitControls(notPushedHtml);
 
-const pushInFlightHtml = renderRequestCard(baseCombined, { pushInFlight: true });
+const archiveInFlightHtml = renderRequestCard(baseCombined, { archiveInFlight: true });
 assert.ok(
-  pushInFlightHtml.includes('data-request-push="req-1" disabled>Push branch</button>'),
-  pushInFlightHtml
+  archiveInFlightHtml.includes('data-request-archive="req-1" disabled>Archiving...</button>'),
+  archiveInFlightHtml
 );
+assertNoManualGitControls(archiveInFlightHtml);
 
 const pushedNoUrlHtml = renderRequestCard(Object.assign({}, baseCombined, { pushed: true }));
+assert.ok(pushedNoUrlHtml.includes(">combined</span>"), pushedNoUrlHtml);
+assert.ok(pushedNoUrlHtml.includes(">check passed</span>"), pushedNoUrlHtml);
+assert.ok(pushedNoUrlHtml.includes("1234567"), pushedNoUrlHtml);
 assert.ok(
-  pushedNoUrlHtml.includes('data-request-push="req-1" disabled>Pushed</button>'),
+  pushedNoUrlHtml.includes('data-request-archive="req-1">Archive</button>'),
   pushedNoUrlHtml
 );
-assert.ok(
-  pushedNoUrlHtml.includes('data-request-open-pr="req-1">Open pull request</button>'),
-  pushedNoUrlHtml
-);
-
-const prFormOpenHtml = renderRequestCard(
-  Object.assign({}, baseCombined, { pushed: true }),
-  { prFormOpen: true }
-);
-assert.ok(prFormOpenHtml.includes('value="Suggested PR Title"'), prFormOpenHtml);
-assert.ok(prFormOpenHtml.includes('>Suggested PR Body</textarea>'), prFormOpenHtml);
-assert.ok(
-  prFormOpenHtml.includes('data-request-pr-submit="req-1">Submit pull request</button>'),
-  prFormOpenHtml
-);
-
-const emptyTitleFormHtml = renderRequestCard(
-  Object.assign({}, baseCombined, { pushed: true }),
-  { prFormOpen: true, prDraft: { title: "   ", body: "User body" } }
-);
-assert.ok(
-  emptyTitleFormHtml.includes('data-request-pr-submit="req-1" disabled>Submit pull request</button>'),
-  emptyTitleFormHtml
-);
-assert.ok(emptyTitleFormHtml.includes('>User body</textarea>'), emptyTitleFormHtml);
-
-const preservedDraftHtml = renderRequestCard(
-  Object.assign({}, baseCombined, { pushed: true }),
-  { prFormOpen: true, prDraft: { title: "Edited title", body: "Edited body" } }
-);
-assert.ok(preservedDraftHtml.includes('value="Edited title"'), preservedDraftHtml);
-assert.ok(preservedDraftHtml.includes('>Edited body</textarea>'), preservedDraftHtml);
-assert.ok(!preservedDraftHtml.includes("Suggested PR Title"), preservedDraftHtml);
+assertNoManualGitControls(pushedNoUrlHtml);
 
 const withHttpsUrlHtml = renderRequestCard(
   Object.assign({}, baseCombined, {
@@ -673,12 +663,18 @@ const withHttpsUrlHtml = renderRequestCard(
     pull_request_url: "https://github.com/example/repo/pull/42",
   })
 );
+assert.ok(withHttpsUrlHtml.includes(">combined</span>"), withHttpsUrlHtml);
+assert.ok(withHttpsUrlHtml.includes(">check passed</span>"), withHttpsUrlHtml);
+assert.ok(withHttpsUrlHtml.includes("1234567"), withHttpsUrlHtml);
+assert.ok(
+  withHttpsUrlHtml.includes('data-request-archive="req-1">Archive</button>'),
+  withHttpsUrlHtml
+);
 assert.ok(
   withHttpsUrlHtml.includes('<a class="request-pr-link" href="https://github.com/example/repo/pull/42"'),
   withHttpsUrlHtml
 );
-assert.ok(!withHttpsUrlHtml.includes("data-request-open-pr"), withHttpsUrlHtml);
-assert.ok(!withHttpsUrlHtml.includes("Open pull request"), withHttpsUrlHtml);
+assertNoManualGitControls(withHttpsUrlHtml);
 
 const withNonHttpsUrlHtml = renderRequestCard(
   Object.assign({}, baseCombined, {
@@ -691,6 +687,7 @@ assert.ok(
   withNonHttpsUrlHtml.includes('<span class="request-pr-url-text">javascript:alert(1)</span>'),
   withNonHttpsUrlHtml
 );
+assertNoManualGitControls(withNonHttpsUrlHtml);
 
 const withHttpUrlHtml = renderRequestCard(
   Object.assign({}, baseCombined, {
@@ -703,6 +700,7 @@ assert.ok(
   withHttpUrlHtml.includes('<span class="request-pr-url-text">http://example.com/pr/1</span>'),
   withHttpUrlHtml
 );
+assertNoManualGitControls(withHttpUrlHtml);
 
 const boldErrHtml = renderRequestCard({
   request: "req-err-html",
@@ -723,36 +721,25 @@ fn requests_post_helpers_send_secret_header_handle_errors_and_refetch() {
 const assert = require("assert");
 
 (async () => {
+  assert.strictEqual(typeof postRequestPush, "undefined");
+  assert.strictEqual(typeof postRequestPullRequest, "undefined");
+
   surfaceToken = "secret-token-123";
   const calls = [];
   global.fetch = async (url, options) => {
     calls.push({ url, options });
-    if (url === "/api/requests/req-1/push") {
+    if (url === "/api/requests/req-1/archive") {
       return {
         ok: true,
         status: 200,
-        async json() { return { pushed: true }; },
+        async json() { return { state: "archived" }; },
       };
     }
-    if (url === "/api/requests/req-1/pull-request") {
-      return {
-        ok: true,
-        status: 200,
-        async json() { return { url: "https://github.com/org/repo/pull/7" }; },
-      };
-    }
-    if (url === "/api/requests/req-fail/push") {
+    if (url === "/api/requests/req-fail/archive") {
       return {
         ok: false,
         status: 409,
-        async json() { return { error: "branch already diverged" }; },
-      };
-    }
-    if (url === "/api/requests/req-fail-pr/pull-request") {
-      return {
-        ok: false,
-        status: 500,
-        async json() { return { error: "gh pr create failed" }; },
+        async json() { return { error: "request cannot be archived" }; },
       };
     }
     if (url === "/api/requests") {
@@ -765,68 +752,32 @@ const assert = require("assert");
     throw new Error("unexpected fetch url: " + url);
   };
 
-  let inFlightObservedPush = false;
+  let inFlightObservedArchive = false;
   const origFetch = global.fetch;
   global.fetch = async (url, options) => {
-    if (url === "/api/requests/req-1/push") {
-      inFlightObservedPush = requestPushInFlight.has("req-1");
+    if (url === "/api/requests/req-1/archive") {
+      inFlightObservedArchive = requestArchiveInFlight.has("req-1");
     }
     return origFetch(url, options);
   };
 
-  const pushOk = await postRequestPush("req-1");
-  assert.strictEqual(pushOk, true);
-  assert.strictEqual(inFlightObservedPush, true);
+  const archiveOk = await postRequestArchive("req-1");
+  assert.strictEqual(archiveOk, true);
+  assert.strictEqual(inFlightObservedArchive, true);
   assert.strictEqual(calls.length, 2);
-  assert.strictEqual(calls[0].url, "/api/requests/req-1/push");
-  assert.strictEqual(calls[0].options.method, "POST");
-  assert.strictEqual(calls[0].options.headers["X-Blyte-Token"], "secret-token-123");
-  assert.strictEqual(calls[1].url, "/api/requests");
-  assert.strictEqual(requestPushInFlight.has("req-1"), false);
-
-  calls.length = 0;
-  let inFlightObservedPr = false;
-  global.fetch = async (url, options) => {
-    if (url === "/api/requests/req-1/pull-request") {
-      inFlightObservedPr = requestPrInFlight.has("req-1");
-    }
-    return origFetch(url, options);
-  };
-  requestPrFormOpen.add("req-1");
-  requestPrDrafts.set("req-1", { title: "Add feature", body: "Details here" });
-  const prOk = await postRequestPullRequest("req-1", "Add feature", "Details here");
-  assert.strictEqual(prOk, true);
-  assert.strictEqual(inFlightObservedPr, true);
-  assert.strictEqual(calls.length, 2);
-  assert.strictEqual(calls[0].url, "/api/requests/req-1/pull-request");
+  assert.strictEqual(calls[0].url, "/api/requests/req-1/archive");
   assert.strictEqual(calls[0].options.method, "POST");
   assert.strictEqual(calls[0].options.headers["X-Blyte-Token"], "secret-token-123");
   assert.strictEqual(calls[0].options.headers["Content-Type"], "application/json");
-  assert.deepStrictEqual(JSON.parse(calls[0].options.body), {
-    title: "Add feature",
-    body: "Details here",
-  });
   assert.strictEqual(calls[1].url, "/api/requests");
-  assert.strictEqual(requestPrInFlight.has("req-1"), false);
-  assert.strictEqual(requestPrFormOpen.has("req-1"), false);
+  assert.strictEqual(requestArchiveInFlight.has("req-1"), false);
 
   calls.length = 0;
-  const pushErr = await postRequestPush("req-fail");
-  assert.strictEqual(pushErr, false);
+  const archiveErr = await postRequestArchive("req-fail");
+  assert.strictEqual(archiveErr, false);
   assert.strictEqual(calls.length, 1);
-  assert.strictEqual(requestPushInFlight.has("req-fail"), false);
-  assert.strictEqual(requestCardErrors.get("req-fail"), "branch already diverged");
-
-  calls.length = 0;
-  requestPrFormOpen.add("req-fail-pr");
-  requestPrDrafts.set("req-fail-pr", { title: "Keep me", body: "Keep body" });
-  const prErr = await postRequestPullRequest("req-fail-pr", "Keep me", "Keep body");
-  assert.strictEqual(prErr, false);
-  assert.strictEqual(calls.length, 1);
-  assert.strictEqual(requestPrInFlight.has("req-fail-pr"), false);
-  assert.strictEqual(requestCardErrors.get("req-fail-pr"), "gh pr create failed");
-  assert.strictEqual(requestPrFormOpen.has("req-fail-pr"), true);
-  assert.deepStrictEqual(requestPrDrafts.get("req-fail-pr"), { title: "Keep me", body: "Keep body" });
+  assert.strictEqual(requestArchiveInFlight.has("req-fail"), false);
+  assert.strictEqual(requestCardErrors.get("req-fail"), "request cannot be archived");
 
   global.fetch = async (url) => {
     if (url === "/api/requests") {
@@ -19423,17 +19374,10 @@ const assert = require("assert");
   assert.ok(getEl("header-error").textContent.includes("connection refused"));
 
   fetchCalls = [];
-  const pushOk = await postRequestPush("req-1");
-  assert.strictEqual(pushOk, false);
+  const archiveOk = await postRequestArchive("req-1");
+  assert.strictEqual(archiveOk, false);
   assert.strictEqual(fetchCalls.length, 1);
-  assert.strictEqual(requestPushInFlight.has("req-1"), false);
-  assert.ok(requestCardErrors.get("req-1").includes("connection refused"));
-
-  fetchCalls = [];
-  const prOk = await postRequestPullRequest("req-1", "My PR", "Body");
-  assert.strictEqual(prOk, false);
-  assert.strictEqual(fetchCalls.length, 1);
-  assert.strictEqual(requestPrInFlight.has("req-1"), false);
+  assert.strictEqual(requestArchiveInFlight.has("req-1"), false);
   assert.ok(requestCardErrors.get("req-1").includes("connection refused"));
 })().catch(err => {
   console.error(err);

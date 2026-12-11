@@ -188,11 +188,7 @@
     let requestsFetchGeneration = null;
     let requestsRefetchNeeded = false;
     let requestsPollTimer = null;
-    const requestPushInFlight = new Set();
-    const requestPrInFlight = new Set();
     const requestArchiveInFlight = new Set();
-    const requestPrFormOpen = new Set();
-    const requestPrDrafts = new Map();
     const requestCardErrors = new Map();
     let activeRequestsExpanded = true;
     let lastRequestsSig = "";
@@ -2997,11 +2993,7 @@
       liveRequests = [];
       requestsError = "";
       requestsRefetchNeeded = false;
-      requestPushInFlight.clear();
-      requestPrInFlight.clear();
       requestArchiveInFlight.clear();
-      requestPrFormOpen.clear();
-      requestPrDrafts.clear();
       requestCardErrors.clear();
       lastRequestsSig = "";
 
