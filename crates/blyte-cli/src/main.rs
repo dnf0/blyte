@@ -167,8 +167,19 @@ fn main() {
             blyte_cli::cli::Command::Clean(args) => {
                 std::process::exit(blyte_cli::clean::run(&args));
             }
-            blyte_cli::cli::Command::Status { id, json } => {
-                std::process::exit(blyte_cli::dispatch::run_status(&id, json));
+            blyte_cli::cli::Command::Status {
+                id,
+                json,
+                all,
+                days,
+            } => {
+                if let Some(id) = id {
+                    std::process::exit(blyte_cli::dispatch::run_status(&id, json));
+                } else {
+                    std::process::exit(blyte_cli::workspace_status::run_workspace_status(
+                        json, all, days,
+                    ));
+                }
             }
             blyte_cli::cli::Command::Wait { ids, any, timeout } => {
                 std::process::exit(blyte_cli::wait::run(&ids, any, timeout));

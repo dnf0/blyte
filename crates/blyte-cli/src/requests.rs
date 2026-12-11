@@ -468,7 +468,11 @@ struct StartIndex {
 
 impl StartIndex {
     fn load(wt_dir: &Path, metrics: &mut PollMetrics) -> Result<Self, String> {
-        Self::load_inner(wt_dir, None, metrics)
+        Self::load_inner(wt_dir, None, false, metrics)
+    }
+
+    fn load_lenient(wt_dir: &Path, metrics: &mut PollMetrics) -> Result<Self, String> {
+        Self::load_inner(wt_dir, None, true, metrics)
     }
 
     fn load_for_request(
@@ -476,12 +480,13 @@ impl StartIndex {
         target_request: &str,
         metrics: &mut PollMetrics,
     ) -> Result<Self, String> {
-        Self::load_inner(wt_dir, Some(target_request), metrics)
+        Self::load_inner(wt_dir, Some(target_request), false, metrics)
     }
 
     fn load_inner(
         wt_dir: &Path,
         target_request: Option<&str>,
+        lenient: bool,
         metrics: &mut PollMetrics,
     ) -> Result<Self, String> {
         metrics.start_dir_scans += 1;
@@ -519,6 +524,9 @@ impl StartIndex {
             let raw = match parse_start_file_cached(&path, metrics) {
                 Ok(raw) => raw,
                 Err(err) => {
+                    if lenient {
+                        continue;
+                    }
                     if let Some(target_req) = target_request {
                         if let Some(file_req) = start_file_request_if_parseable(&path) {
                             if file_req.as_deref() != Some(target_req) {
@@ -2371,7 +2379,7 @@ fn list_requests_for_with_metrics(
     metrics: &mut PollMetrics,
 ) -> Result<Vec<RequestStatus>, String> {
     let wt_dir = surface.root.join(".wt");
-    let index = StartIndex::load_inner(&wt_dir, target_request, metrics)?;
+    let index = StartIndex::load_inner(&wt_dir, target_request, false, metrics)?;
     let mut groups: BTreeMap<String, RequestGroup> = BTreeMap::new();
     for info in &index.runs {
         let Some(ref req_id) = info.request else {
@@ -2463,8 +2471,11 @@ fn list_requests_for_with_metrics(
             .sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let run_ids: Vec<String> = group.runs.into_iter().map(|(_, id)| id).collect();
         let started_by = group.started_bys.into_iter().next().flatten();
+        let is_combining = surface.requests.is_combining(&group.request);
         result.push(build_request_status(
-            surface,
+            &surface.root,
+            is_combining,
+            true,
             group.request,
             run_ids,
             started_by,
@@ -2494,6 +2505,221 @@ fn status_for_request(surface: &Surface, request: &str) -> Result<RequestStatus,
 pub fn list_requests(surface: &Surface) -> Result<Vec<RequestStatus>, String> {
     let mut metrics = PollMetrics::default();
     list_requests_with_metrics(surface, &mut metrics)
+}
+
+/// Lists all requests in a repository without requiring an active `Surface` or mutating state.
+pub fn list_workspace_requests(root: &Path) -> Result<Vec<RequestStatus>, String> {
+    let wt_dir = root.join(".wt");
+    if !wt_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let mut metrics = PollMetrics::default();
+    let index = StartIndex::load_lenient(&wt_dir, &mut metrics)?;
+    let mut groups: BTreeMap<String, RequestGroup> = BTreeMap::new();
+    for info in &index.runs {
+        let Some(ref req_id) = info.request else {
+            continue;
+        };
+        let entry = groups
+            .entry(req_id.clone())
+            .or_insert_with(|| RequestGroup {
+                request: req_id.clone(),
+                max_started_at: 0,
+                runs: Vec::new(),
+                owners: HashSet::new(),
+                started_bys: HashSet::new(),
+            });
+        entry.owners.insert(info.surface.clone());
+        entry.started_bys.insert(info.started_by.clone());
+        if info.is_research {
+            continue;
+        }
+        if info.started_at > entry.max_started_at {
+            entry.max_started_at = info.started_at;
+        }
+        entry.runs.push((info.started_at, info.id.clone()));
+    }
+
+    let mut seen_requests: HashSet<String> = HashSet::new();
+    let mut ordered: Vec<RequestGroup> = Vec::new();
+    for group in groups.into_values() {
+        if group.runs.is_empty() {
+            continue;
+        }
+        seen_requests.insert(group.request.clone());
+        ordered.push(group);
+    }
+    ordered.sort_by(|a, b| {
+        b.max_started_at
+            .cmp(&a.max_started_at)
+            .then_with(|| b.request.cmp(&a.request))
+    });
+
+    let mut records: Vec<Result<Option<CombineRecord>, String>> = Vec::with_capacity(ordered.len());
+    for group in &ordered {
+        records.push(load_combine_record(root, &group.request));
+    }
+
+    let mut disk = RunDiskCache::default();
+    let mut branches = LazyGitBranches::default();
+    let mut subjects = CommitSubjectBatch::default();
+    let mut ctx = RequestBuildContext {
+        index: &index,
+        disk: &mut disk,
+        branches: &mut branches,
+        subjects: &mut subjects,
+        metrics: &mut metrics,
+    };
+
+    let mut result = Vec::with_capacity(ordered.len());
+    for (mut group, record_res) in ordered.into_iter().zip(records) {
+        group
+            .runs
+            .sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let run_ids: Vec<String> = group.runs.into_iter().map(|(_, id)| id).collect();
+        let started_by = group.started_bys.into_iter().next().flatten();
+        result.push(build_request_status(
+            root,
+            false,
+            false,
+            group.request,
+            run_ids,
+            started_by,
+            false,
+            record_res,
+            &mut ctx,
+        ));
+    }
+
+    let combined_dir = wt_dir.join("combined");
+    if let Ok(entries) = std::fs::read_dir(&combined_dir) {
+        let mut standalone_reqs: Vec<String> = Vec::new();
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if fname.ends_with(".attempt.json") || fname.ends_with(".published.json") {
+                continue;
+            }
+            let Some(req_id) = fname.strip_suffix(".json") else {
+                continue;
+            };
+            if req_id.is_empty()
+                || seen_requests.contains(req_id)
+                || crate::dispatch::validate_request_id(req_id).is_err()
+            {
+                continue;
+            }
+            standalone_reqs.push(req_id.to_string());
+        }
+        standalone_reqs.sort();
+        for req_id in standalone_reqs {
+            result.push(build_standalone_combine_status(root, req_id));
+        }
+    }
+
+    Ok(result)
+}
+
+fn build_standalone_combine_status(root: &Path, request: String) -> RequestStatus {
+    let record_res = load_combine_record(root, &request);
+    let published_res = load_published_record(root, &request);
+
+    let mut status = RequestStatus {
+        request,
+        runs: Vec::new(),
+        left_out: Vec::new(),
+        state: String::new(),
+        waiting_reasons: Vec::new(),
+        branch: None,
+        base: None,
+        commits: Vec::new(),
+        check: None,
+        conflicting_run: None,
+        conflicting_files: Vec::new(),
+        failing_step: None,
+        output_tail: None,
+        error: None,
+        suggested_title: None,
+        suggested_body: None,
+        pushed: false,
+        landed: false,
+        landed_reason: None,
+        archived_at: None,
+        pull_request_url: None,
+        started_by: None,
+    };
+
+    let published = match published_res {
+        Ok(p) => p,
+        Err(e) => {
+            status.state = "error".to_string();
+            status.error = Some(e);
+            return status;
+        }
+    };
+    let record = match record_res {
+        Ok(Some(rec)) => rec,
+        Ok(None) => {
+            status.state = "waiting".to_string();
+            return status;
+        }
+        Err(e) => {
+            status.state = "error".to_string();
+            status.error = Some(e);
+            return status;
+        }
+    };
+
+    status.runs = record.runs.iter().map(|r| r.id.clone()).collect();
+    status.branch = Some(record.branch.clone());
+    status.base = Some(record.base.clone());
+    status.commits = record
+        .commits
+        .iter()
+        .map(|sha| CommitSummary {
+            sha: sha.clone(),
+            subject: String::new(),
+        })
+        .collect();
+    status.check = Some(record.check);
+    status.conflicting_run = record.conflicting_run.clone();
+    status.conflicting_files = record.conflicting_files.clone();
+    status.failing_step = record.failing_step.clone();
+    status.pushed = record.state == CombineState::Combined && is_record_pushed(&published, &record);
+    status.landed = published.landed_head.is_some();
+    status.pull_request_url = published.pull_request_url.clone();
+    status.archived_at = published.archived_at;
+
+    if published.archived_at.is_some() {
+        status.state = "archived".to_string();
+    } else if published.landed_head.is_some() {
+        status.state = "landed".to_string();
+    } else {
+        match record.state {
+            CombineState::Combined => match is_combined_record_merged(root, &record) {
+                Ok(true) => {
+                    status.state = "landed".to_string();
+                    status.landed = true;
+                    status.landed_reason = Some("merged_in_main".to_string());
+                }
+                Ok(false) => {
+                    status.state = "combined".to_string();
+                }
+                Err(e) => {
+                    status.state = "error".to_string();
+                    status.error = Some(e);
+                }
+            },
+            CombineState::Conflict => {
+                status.state = "conflict".to_string();
+            }
+            CombineState::CheckFailed => {
+                status.state = "check_failed".to_string();
+            }
+        }
+    }
+
+    status
 }
 
 fn is_combined_record_merged(root: &Path, rec: &CombineRecord) -> Result<bool, String> {
@@ -2632,8 +2858,11 @@ pub fn unarchive_request(
     Ok(record)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_request_status(
-    surface: &Surface,
+    root: &Path,
+    is_combining: bool,
+    resolve_subjects: bool,
     request: String,
     runs: Vec<String>,
     started_by: Option<String>,
@@ -2641,13 +2870,11 @@ fn build_request_status(
     record_res: Result<Option<CombineRecord>, String>,
     ctx: &mut RequestBuildContext<'_>,
 ) -> RequestStatus {
-    let is_combining = surface.requests.is_combining(&request);
-
-    let published_res = load_published_record(&surface.root, &request);
-    let attempt_res = load_attempt_record(&surface.root, &request);
+    let published_res = load_published_record(root, &request);
+    let attempt_res = load_attempt_record(root, &request);
     let left_out_res: Result<Vec<String>, String> = runs
         .iter()
-        .filter_map(|id| match ctx.disk.is_left_out(&surface.root, id) {
+        .filter_map(|id| match ctx.disk.is_left_out(root, id) {
             Ok(true) => Some(Ok(id.clone())),
             Ok(false) => None,
             Err(e) => Some(Err(e)),
@@ -2699,7 +2926,7 @@ fn build_request_status(
     if is_combining {
         status.state = "combining".to_string();
         if let Ok(Some(rec)) = record_res {
-            populate_record_metadata(&surface.root, &rec, &mut status, ctx);
+            populate_record_metadata(root, &rec, &mut status, resolve_subjects, ctx);
         }
         return status;
     }
@@ -2740,7 +2967,7 @@ fn build_request_status(
     if published.archived_at.is_some() {
         status.state = "archived".to_string();
         if let Some(ref rec) = record {
-            populate_record_metadata(&surface.root, rec, &mut status, ctx);
+            populate_record_metadata(root, rec, &mut status, resolve_subjects, ctx);
         }
         return status;
     }
@@ -2748,12 +2975,12 @@ fn build_request_status(
     if published.landed_head.is_some() {
         status.state = "landed".to_string();
         if let Some(ref rec) = record {
-            populate_record_metadata(&surface.root, rec, &mut status, ctx);
+            populate_record_metadata(root, rec, &mut status, resolve_subjects, ctx);
         }
         return status;
     }
 
-    match request_readiness_with_index(&surface.root, &request, ctx.index, ctx.disk) {
+    match request_readiness_with_index(root, &request, ctx.index, ctx.disk) {
         Err(e) => {
             status.state = "error".to_string();
             status.error = Some(e);
@@ -2762,13 +2989,13 @@ fn build_request_status(
         Ok(Readiness::Redone) => {
             status.state = "redone".to_string();
             if let Some(ref rec) = record {
-                populate_record_metadata(&surface.root, rec, &mut status, ctx);
+                populate_record_metadata(root, rec, &mut status, resolve_subjects, ctx);
             }
             status
         }
         Ok(Readiness::Waiting { reasons }) => {
             if let Some(ref rec) = record {
-                let wt_dir = surface.root.join(".wt");
+                let wt_dir = root.join(".wt");
                 let rec_map: HashMap<&str, &CombinedRun> =
                     rec.runs.iter().map(|r| (r.id.as_str(), r)).collect();
                 let active_ids: Vec<&String> = status
@@ -2801,7 +3028,7 @@ fn build_request_status(
                             return status;
                         }
                     }
-                    match crate::clean::is_run_currently_running(&surface.root, id) {
+                    match crate::clean::is_run_currently_running(root, id) {
                         Ok(true) => {
                             all_active_match_rec = false;
                             break;
@@ -2814,7 +3041,7 @@ fn build_request_status(
                         }
                     }
                     match ctx.branches.check_recorded_run_branch(
-                        &surface.root,
+                        root,
                         &wt_dir,
                         recorded_run,
                         ctx.disk,
@@ -2835,12 +3062,12 @@ fn build_request_status(
                     }
                 }
                 if all_active_match_rec {
-                    match is_combined_record_merged(&surface.root, rec) {
+                    match is_combined_record_merged(root, rec) {
                         Ok(true) => {
                             status.state = "landed".to_string();
                             status.landed = true;
                             status.landed_reason = Some("merged_in_main".to_string());
-                            populate_record_metadata(&surface.root, rec, &mut status, ctx);
+                            populate_record_metadata(root, rec, &mut status, resolve_subjects, ctx);
                             return status;
                         }
                         Ok(false) => {}
@@ -2855,14 +3082,14 @@ fn build_request_status(
             status.state = "waiting".to_string();
             status.waiting_reasons = reasons;
             if let Some(ref rec) = record {
-                populate_record_metadata(&surface.root, rec, &mut status, ctx);
+                populate_record_metadata(root, rec, &mut status, resolve_subjects, ctx);
             }
             status
         }
         Ok(Readiness::Ready) => {
             if let Some(ref rec) = record {
                 match request_is_done_with_index(
-                    &surface.root,
+                    root,
                     &request,
                     rec,
                     ctx.index,
@@ -2871,7 +3098,7 @@ fn build_request_status(
                     ctx.metrics,
                 ) {
                     Ok(true) => {
-                        match is_combined_record_merged(&surface.root, rec) {
+                        match is_combined_record_merged(root, rec) {
                             Ok(true) => {
                                 status.state = "landed".to_string();
                                 status.landed = true;
@@ -2886,7 +3113,7 @@ fn build_request_status(
                                 return status;
                             }
                         }
-                        populate_record_metadata(&surface.root, rec, &mut status, ctx);
+                        populate_record_metadata(root, rec, &mut status, resolve_subjects, ctx);
                         return status;
                     }
                     Ok(false) => {}
@@ -2898,7 +3125,7 @@ fn build_request_status(
                 }
             }
             let current_runs = match resolve_current_run_tips_with_index(
-                &surface.root,
+                root,
                 &request,
                 ctx.index,
                 ctx.disk,
@@ -2914,12 +3141,12 @@ fn build_request_status(
             };
             if let Some(ref rec) = record {
                 if rec.runs == current_runs {
-                    match is_combined_record_merged(&surface.root, rec) {
+                    match is_combined_record_merged(root, rec) {
                         Ok(true) => {
                             status.state = "landed".to_string();
                             status.landed = true;
                             status.landed_reason = Some("merged_in_main".to_string());
-                            populate_record_metadata(&surface.root, rec, &mut status, ctx);
+                            populate_record_metadata(root, rec, &mut status, resolve_subjects, ctx);
                             return status;
                         }
                         Ok(false) => {}
@@ -2931,13 +3158,13 @@ fn build_request_status(
                     }
                 }
             }
-            match are_active_runs_merged(&surface.root, &current_runs) {
+            match are_active_runs_merged(root, &current_runs) {
                 Ok(true) => {
                     status.state = "landed".to_string();
                     status.landed = true;
                     status.landed_reason = Some("merged_in_main".to_string());
                     if let Some(ref rec) = record {
-                        populate_record_metadata(&surface.root, rec, &mut status, ctx);
+                        populate_record_metadata(root, rec, &mut status, resolve_subjects, ctx);
                     }
                     return status;
                 }
@@ -2963,20 +3190,27 @@ fn build_request_status(
             if !record_runs_match_tips(&rec, &current_runs) {
                 status.state = "waiting".to_string();
                 status.waiting_reasons = vec![ready_waiting_reason(conversation_busy)];
-                populate_record_metadata(&surface.root, &rec, &mut status, ctx);
+                populate_record_metadata(root, &rec, &mut status, resolve_subjects, ctx);
                 return status;
             }
 
-            let commits = match ctx
-                .subjects
-                .resolve(&surface.root, &rec.commits, ctx.metrics)
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    status.state = "error".to_string();
-                    status.error = Some(e);
-                    return status;
+            let commits = if resolve_subjects {
+                match ctx.subjects.resolve(root, &rec.commits, ctx.metrics) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        status.state = "error".to_string();
+                        status.error = Some(e);
+                        return status;
+                    }
                 }
+            } else {
+                rec.commits
+                    .iter()
+                    .map(|sha| CommitSummary {
+                        sha: sha.clone(),
+                        subject: String::new(),
+                    })
+                    .collect()
             };
 
             status.branch = Some(rec.branch.clone());
@@ -2990,14 +3224,13 @@ fn build_request_status(
 
             match rec.state {
                 CombineState::Combined => {
-                    if ctx
-                        .branches
-                        .branch_matches_record(&surface.root, &rec, ctx.metrics)
-                    {
+                    if ctx.branches.branch_matches_record(root, &rec, ctx.metrics) {
                         status.state = "combined".to_string();
-                        let (title, body) = suggested_pr_fields(&status.commits);
-                        status.suggested_title = title;
-                        status.suggested_body = body;
+                        if resolve_subjects {
+                            let (title, body) = suggested_pr_fields(&status.commits);
+                            status.suggested_title = title;
+                            status.suggested_body = body;
+                        }
                     } else {
                         status.state = "waiting".to_string();
                         status.waiting_reasons = vec![ready_waiting_reason(conversation_busy)];
@@ -3019,12 +3252,24 @@ fn populate_record_metadata(
     root: &Path,
     rec: &CombineRecord,
     status: &mut RequestStatus,
+    resolve_subjects: bool,
     ctx: &mut RequestBuildContext<'_>,
 ) {
     status.branch = Some(rec.branch.clone());
     status.base = Some(rec.base.clone());
-    if let Ok(commits) = ctx.subjects.resolve(root, &rec.commits, ctx.metrics) {
-        status.commits = commits;
+    if resolve_subjects {
+        if let Ok(commits) = ctx.subjects.resolve(root, &rec.commits, ctx.metrics) {
+            status.commits = commits;
+        }
+    } else {
+        status.commits = rec
+            .commits
+            .iter()
+            .map(|sha| CommitSummary {
+                sha: sha.clone(),
+                subject: String::new(),
+            })
+            .collect();
     }
     status.check = Some(rec.check);
     status.conflicting_run = rec.conflicting_run.clone();

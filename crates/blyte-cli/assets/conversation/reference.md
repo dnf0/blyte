@@ -1,4 +1,4 @@
-The `blyte` tool runs `dispatch`, `wait`, `status`, `review`, `plan`, `init`, `clean`, `edit-start`, and `edit-finish` on the host. Pass everything after `blyte` as `args`. Foreground calls time out after 300 s (except `edit-finish`, which allows 3600 s).
+The `blyte` tool runs `dispatch`, `wait`, `status`, `review`, `plan`, `init`, `clean`, `edit-start`, and `edit-finish` on the host (pass args after `blyte`; 300 s foreground timeout, 3600 s for `edit-finish`).
 
 ### Dispatching
 - `blyte dispatch <id> <task.md>` runs one implementer in `.wt/<id>` on branch `wip/<id>`. Pass `task` on the `blyte` tool to write the task file for you, or write task/question files in `.wt/tasks/<name>.md`. The implementer sees only the task text and its workspace.
@@ -16,9 +16,9 @@ The `blyte` tool runs `dispatch`, `wait`, `status`, `review`, `plan`, `init`, `c
 
 ### Running and inspecting
 - Start dispatches in the background: `{"args": ["dispatch", "T1", ".wt/tasks/T1.md"], "background": true}`.
-- Notifications: blyte delivers passed implementer reports directly to the user and messages you only on failure. For research runs, blyte always messages you with `.wt/<id>.report.md` (or `.wt/<id>.log` on failure).
+- Notifications: passed implementer reports go to the user; blyte messages you on failure, and always for research runs with `.wt/<id>.report.md` (or `.log` on failure).
 - `blyte wait --any <ids>` waits for any listed run to finish (only for dependent splits; exits 2 on 280 s timeout).
-- `blyte status <id>` reports the running turn/command, or `dead`.
+- `blyte status --json` snapshots running runs, open edits, request/combine states, and recent runs; `blyte status <id>` inspects one run.
 - `blyte review <id>` (`--diff` for full diff) prints `== checks` (unlisted files, unexpected commit messages, suspected fallbacks, comments, host commands, outside-repo reads/environments) and unresolved model-review concerns (passed runs get one automatic fix round).
 - `blyte review <id> --verdict redone --notes "<text>"` excludes a replaced run from its request.
 - Run files: `.wt/<id>.json` (outcomes: `verified`, `no_changes`, `gate_failed`, `budget_exhausted`, `blocked`, `error`), `.wt/<id>.log`, `.wt/<id>.task.md`, `.wt/<id>.report.md`.
