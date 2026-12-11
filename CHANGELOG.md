@@ -1,3 +1,9 @@
+## v0.157.1 (2026-12-11)
+
+### Perf
+
+- **requests**: cache StartIndex by .wt directory mtime (#784)
+
 ## v0.157.0 (2026-12-11)
 
 ### Feat
