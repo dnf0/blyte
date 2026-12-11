@@ -1,3 +1,9 @@
+## v0.156.2 (2026-12-11)
+
+### Fix
+
+- **surface**: persist surface auth token in localStorage for seamless browser tab restore (#778)
+
 ## v0.156.1 (2026-12-11)
 
 ### Fix
