@@ -1,3 +1,9 @@
+## v0.157.2 (2026-12-11)
+
+### Fix
+
+- **status**: ignore stale open edit markers with missing worktrees (#787)
+
 ## v0.157.1 (2026-12-11)
 
 ### Perf
