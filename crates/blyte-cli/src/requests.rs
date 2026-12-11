@@ -2694,18 +2694,29 @@ fn build_standalone_combine_status(root: &Path, request: String) -> RequestStatu
         status.state = "archived".to_string();
     } else if published.landed_head.is_some() {
         status.state = "landed".to_string();
-    } else if record.state == CombineState::Combined
-        && is_combined_record_merged(root, &record).unwrap_or(false)
-    {
-        status.state = "landed".to_string();
-        status.landed = true;
-        status.landed_reason = Some("merged_in_main".to_string());
     } else {
-        status.state = match record.state {
-            CombineState::Combined => "combined".to_string(),
-            CombineState::Conflict => "conflict".to_string(),
-            CombineState::CheckFailed => "check_failed".to_string(),
-        };
+        match record.state {
+            CombineState::Combined => match is_combined_record_merged(root, &record) {
+                Ok(true) => {
+                    status.state = "landed".to_string();
+                    status.landed = true;
+                    status.landed_reason = Some("merged_in_main".to_string());
+                }
+                Ok(false) => {
+                    status.state = "combined".to_string();
+                }
+                Err(e) => {
+                    status.state = "error".to_string();
+                    status.error = Some(e);
+                }
+            },
+            CombineState::Conflict => {
+                status.state = "conflict".to_string();
+            }
+            CombineState::CheckFailed => {
+                status.state = "check_failed".to_string();
+            }
+        }
     }
 
     status

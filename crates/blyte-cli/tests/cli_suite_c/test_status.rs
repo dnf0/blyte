@@ -744,6 +744,7 @@ fn workspace_status_text_renders_sections_and_handles_empty_workspace() {
     let base_sha = git_stdout(root, &["rev-parse", "HEAD"]);
     let now = now_secs();
 
+    std::fs::create_dir_all(wt.join("ED1")).unwrap();
     std::fs::write(
         wt.join("ED1.edit.json"),
         serde_json::json!({
@@ -958,4 +959,97 @@ fn workspace_status_json_in_non_git_folder_reports_in_place_runs_without_mutatin
     assert_eq!(runs[0]["turns"], 3);
     assert!(runs[0].get("task").is_none());
     assert!(runs[0].get("final_message").is_none());
+}
+
+#[test]
+fn workspace_status_fails_when_open_edit_worktree_dir_is_missing() {
+    let r = repo();
+    let root = r.path();
+    let wt = root.join(".wt");
+    std::fs::create_dir_all(&wt).unwrap();
+    let base_sha = git_stdout(root, &["rev-parse", "HEAD"]);
+    let now = now_secs();
+
+    std::fs::write(
+        wt.join("ED_MISSING.edit.json"),
+        serde_json::json!({
+            "id": "ED_MISSING",
+            "base": "HEAD",
+            "base_sha": base_sha,
+            "started_at": now.saturating_sub(30),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let out = blyte(root, &["status", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("ED_MISSING"), "stderr: {stderr}");
+    assert!(
+        stderr.contains(".wt/ED_MISSING") || stderr.contains(".wt\\ED_MISSING"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn workspace_status_surfaces_standalone_combine_merge_check_error() {
+    let r = repo();
+    let root = r.path();
+    let wt = root.join(".wt");
+    let combined_dir = wt.join("combined");
+    std::fs::create_dir_all(&combined_dir).unwrap();
+    let base_sha = git_stdout(root, &["rev-parse", "HEAD"]);
+    let run_tip = create_branch_commit(
+        root,
+        "wip/BADRUN",
+        "badrun.txt",
+        "badrun\n",
+        "feat: unmerged commit",
+    );
+    let combined_tip = create_branch_commit(
+        root,
+        "blyte/req-broken-merge",
+        "badrun-combined.txt",
+        "badrun\n",
+        "feat: unmerged combined commit",
+    );
+
+    std::fs::write(wt.join("BADRUN.start.json"), "{ not valid json").unwrap();
+    std::fs::write(
+        combined_dir.join("req-broken-merge.json"),
+        serde_json::json!({
+            "request": "req-broken-merge",
+            "state": "combined",
+            "branch": "blyte/req-broken-merge",
+            "base": base_sha,
+            "runs": [{"id": "BADRUN", "tip": run_tip}],
+            "commits": [combined_tip],
+            "check": "ran",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let out = blyte(root, &["status", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let requests = v["requests"].as_array().unwrap();
+    let broken = requests
+        .iter()
+        .find(|item| item["request"] == "req-broken-merge")
+        .expect("standalone request should be present");
+    assert_eq!(broken["state"], "error");
+    let err = broken["error"]
+        .as_str()
+        .expect("error message should be populated");
+    assert!(
+        err.contains("BADRUN.start.json"),
+        "error should name unreadable/corrupt start record: {err}"
+    );
 }

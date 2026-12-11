@@ -95,6 +95,31 @@ pub struct CompactFinishedRun {
     pub finished_at: u64,
 }
 
+fn unix_secs_from_system_time(now: SystemTime) -> Result<u64, String> {
+    now.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|e| format!("system clock is before UNIX_EPOCH: {e}"))
+}
+
+fn run_workspace_status_at(
+    cwd: &Path,
+    now: SystemTime,
+    json: bool,
+    all: bool,
+    days: Option<u64>,
+) -> Result<String, String> {
+    let now_secs = unix_secs_from_system_time(now)?;
+    let status = collect_workspace_status(cwd, now_secs, all, days)?;
+    if json {
+        let mut serialized = serde_json::to_string_pretty(&status)
+            .map_err(|e| format!("failed to serialize workspace status: {e}"))?;
+        serialized.push('\n');
+        Ok(serialized)
+    } else {
+        Ok(format_workspace_status(&status))
+    }
+}
+
 /// CLI entrypoint for `blyte status` when `<id>` is omitted.
 pub fn run_workspace_status(json: bool, all: bool, days: Option<u64>) -> i32 {
     let cwd = match std::env::current_dir() {
@@ -104,23 +129,9 @@ pub fn run_workspace_status(json: bool, all: bool, days: Option<u64>) -> i32 {
             return 2;
         }
     };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    match collect_workspace_status(&cwd, now, all, days) {
-        Ok(status) => {
-            if json {
-                match serde_json::to_string_pretty(&status) {
-                    Ok(serialized) => println!("{serialized}"),
-                    Err(e) => {
-                        eprintln!("error: failed to serialize workspace status: {e}");
-                        return 2;
-                    }
-                }
-            } else {
-                print!("{}", format_workspace_status(&status));
-            }
+    match run_workspace_status_at(&cwd, SystemTime::now(), json, all, days) {
+        Ok(output) => {
+            print!("{output}");
             0
         }
         Err(e) => {
@@ -151,7 +162,7 @@ pub fn collect_workspace_status(
             .into_iter()
             .map(|r| compact_running_run(r, now))
             .collect();
-        let open_edits = collect_open_edits(&root);
+        let open_edits = collect_open_edits(&root)?;
         let raw_requests = crate::requests::list_workspace_requests(&root)?;
         let requests = raw_requests
             .into_iter()
@@ -276,10 +287,10 @@ fn resolve_workspace_root(cwd: &Path) -> Result<(PathBuf, bool), String> {
     Ok((main_root, true))
 }
 
-fn collect_open_edits(root: &Path) -> Vec<OpenEdit> {
+fn collect_open_edits(root: &Path) -> Result<Vec<OpenEdit>, String> {
     let wt_dir = root.join(".wt");
     let Ok(entries) = std::fs::read_dir(&wt_dir) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut edits = Vec::new();
     for entry in entries.flatten() {
@@ -303,7 +314,13 @@ fn collect_open_edits(root: &Path) -> Vec<OpenEdit> {
             continue;
         }
         let worktree_dir = wt_dir.join(&rec.id);
-        let resolved_path = std::fs::canonicalize(&worktree_dir).unwrap_or(worktree_dir);
+        let resolved_path = std::fs::canonicalize(&worktree_dir).map_err(|e| {
+            format!(
+                "open edit {} worktree {} cannot be resolved: {e}",
+                rec.id,
+                worktree_dir.display()
+            )
+        })?;
         edits.push(OpenEdit {
             id: rec.id,
             base: rec.base,
@@ -317,7 +334,7 @@ fn collect_open_edits(root: &Path) -> Vec<OpenEdit> {
             .cmp(&b.started_at)
             .then_with(|| a.id.cmp(&b.id))
     });
-    edits
+    Ok(edits)
 }
 
 fn is_archived_or_landed(req: &RequestStatus) -> bool {
@@ -521,4 +538,66 @@ pub fn format_workspace_status(status: &WorkspaceStatus) -> String {
     }
 
     sections.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{collect_open_edits, run_workspace_status_at, unix_secs_from_system_time};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn unix_secs_from_system_time_rejects_pre_epoch_time() {
+        let pre_epoch = UNIX_EPOCH
+            .checked_sub(Duration::from_secs(1))
+            .expect("pre-epoch SystemTime");
+        let err = unix_secs_from_system_time(pre_epoch)
+            .expect_err("expected error for time before UNIX_EPOCH");
+        assert!(
+            err.contains("UNIX_EPOCH"),
+            "error should name UNIX_EPOCH: {err}"
+        );
+    }
+
+    #[test]
+    fn run_workspace_status_at_fails_on_pre_epoch_clock() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pre_epoch = UNIX_EPOCH
+            .checked_sub(Duration::from_secs(1))
+            .expect("pre-epoch SystemTime");
+        let err = run_workspace_status_at(tmp.path(), pre_epoch, true, false, None)
+            .expect_err("expected error for time before UNIX_EPOCH");
+        assert!(
+            err.contains("UNIX_EPOCH"),
+            "error should name UNIX_EPOCH: {err}"
+        );
+    }
+
+    #[test]
+    fn collect_open_edits_fails_when_worktree_dir_is_missing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wt = tmp.path().join(".wt");
+        std::fs::create_dir_all(&wt).expect("create .wt");
+        std::fs::write(
+            wt.join("ED_MISSING.edit.json"),
+            serde_json::json!({
+                "id": "ED_MISSING",
+                "base": "HEAD",
+                "base_sha": "0123456789abcdef",
+                "started_at": 1_800_000_000u64,
+            })
+            .to_string(),
+        )
+        .expect("write edit record");
+
+        let err = collect_open_edits(tmp.path())
+            .expect_err("expected error when open edit worktree directory is missing");
+        assert!(
+            err.contains("ED_MISSING"),
+            "error should name edit id: {err}"
+        );
+        assert!(
+            err.contains(".wt/ED_MISSING") || err.contains(".wt\\ED_MISSING"),
+            "error should name missing worktree path: {err}"
+        );
+    }
 }
