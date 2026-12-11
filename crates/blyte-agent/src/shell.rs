@@ -550,9 +550,13 @@ impl LocalShell {
 
     /// Overrides `TMPDIR` for commands executed by this shell when `tmpdir` is `Some`.
     pub fn with_tmpdir(mut self, tmpdir: Option<PathBuf>) -> Self {
-        let guard = tmpdir
-            .as_deref()
-            .and_then(crate::sandbox::retain_private_temp_dir);
+        let guard = match tmpdir.as_deref() {
+            Some(dir) => match crate::sandbox::retain_private_temp_dir(dir) {
+                Ok(guard) => guard,
+                Err(err) => panic!("{err}"),
+            },
+            None => None,
+        };
         self.tmpdir = tmpdir;
         self._tmpdir_guard = guard;
         self
@@ -1419,7 +1423,10 @@ impl PersistentShell {
         let tmpdir_guard = match &launcher {
             Launcher::Local {
                 tmpdir: Some(dir), ..
-            } => crate::sandbox::retain_private_temp_dir(dir),
+            } => match crate::sandbox::retain_private_temp_dir(dir) {
+                Ok(guard) => guard,
+                Err(err) => panic!("{err}"),
+            },
             _ => None,
         };
         let fallback = launcher.fallback();
@@ -1451,9 +1458,13 @@ impl PersistentShell {
             ..
         } = self.launcher
         {
-            let guard = tmpdir
-                .as_deref()
-                .and_then(crate::sandbox::retain_private_temp_dir);
+            let guard = match tmpdir.as_deref() {
+                Some(dir) => match crate::sandbox::retain_private_temp_dir(dir) {
+                    Ok(guard) => guard,
+                    Err(err) => panic!("{err}"),
+                },
+                None => None,
+            };
             *slot = tmpdir;
             self._tmpdir_guard = guard;
             self.fallback = self.launcher.fallback_with_cancel(self.cancel.clone());

@@ -1086,40 +1086,51 @@ fn create_private_temp_dir(path: &Path) -> Result<bool, String> {
     }
 }
 
-static PRIVATE_TMPDIR_REFS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+type PrivateTmpDirRefs = Arc<Mutex<HashMap<PathBuf, usize>>>;
 
-fn private_tmpdir_refs() -> &'static Mutex<HashMap<PathBuf, usize>> {
-    PRIVATE_TMPDIR_REFS.get_or_init(|| Mutex::new(HashMap::new()))
+static PRIVATE_TMPDIR_REFS: OnceLock<PrivateTmpDirRefs> = OnceLock::new();
+
+fn private_tmpdir_refs() -> &'static PrivateTmpDirRefs {
+    PRIVATE_TMPDIR_REFS.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
 }
 
-fn normalize_private_tmpdir_key(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+fn lock_private_tmpdir_refs(
+    registry: &PrivateTmpDirRefs,
+) -> Result<std::sync::MutexGuard<'_, HashMap<PathBuf, usize>>, String> {
+    registry
+        .lock()
+        .map_err(|_| "private temp directory refcount lock is poisoned".to_string())
+}
+
+fn normalize_private_tmpdir_key(path: &Path) -> Result<PathBuf, String> {
+    path.canonicalize().map_err(|e| {
+        format!(
+            "cannot canonicalize private temp directory {}: {e}",
+            path.display()
+        )
+    })
 }
 
 #[derive(Debug)]
 pub(crate) struct OwnedTmpDir {
     path: PathBuf,
+    refs: PrivateTmpDirRefs,
 }
 
-impl Clone for OwnedTmpDir {
-    fn clone(&self) -> Self {
-        let mut refs = private_tmpdir_refs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+impl OwnedTmpDir {
+    fn try_clone(&self) -> Result<Self, String> {
+        let mut refs = lock_private_tmpdir_refs(&self.refs)?;
         if let Some(count) = refs.get_mut(&self.path) {
             *count += 1;
         }
-        Self {
+        Ok(Self {
             path: self.path.clone(),
-        }
+            refs: Arc::clone(&self.refs),
+        })
     }
-}
 
-impl Drop for OwnedTmpDir {
-    fn drop(&mut self) {
-        let mut refs = private_tmpdir_refs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+    fn release(&self) -> Result<(), String> {
+        let mut refs = lock_private_tmpdir_refs(&self.refs)?;
         if let Some(count) = refs.get_mut(&self.path) {
             *count -= 1;
             if *count == 0 {
@@ -1127,34 +1138,99 @@ impl Drop for OwnedTmpDir {
                 let _ = std::fs::remove_dir_all(&self.path);
             }
         }
+        Ok(())
     }
 }
 
-fn acquire_private_temp_dir(path: &Path) -> Result<(bool, Option<OwnedTmpDir>), String> {
-    let mut refs = private_tmpdir_refs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+impl Clone for OwnedTmpDir {
+    fn clone(&self) -> Self {
+        match self.try_clone() {
+            Ok(cloned) => cloned,
+            Err(err) => panic!("{err}"),
+        }
+    }
+}
+
+impl Drop for OwnedTmpDir {
+    fn drop(&mut self) {
+        if let Err(err) = self.release() {
+            if std::thread::panicking() {
+                eprintln!("blyte: failed to release private temp directory during unwind: {err}");
+            } else {
+                panic!("{err}");
+            }
+        }
+    }
+}
+
+fn create_unmanaged_private_temp_dir_in(
+    registry: &PrivateTmpDirRefs,
+    path: &Path,
+) -> Result<bool, String> {
+    let _lock = lock_private_tmpdir_refs(registry)?;
+    create_private_temp_dir(path)
+}
+
+fn acquire_private_temp_dir_in(
+    registry: &PrivateTmpDirRefs,
+    path: &Path,
+) -> Result<(bool, Option<OwnedTmpDir>), String> {
+    let mut refs = lock_private_tmpdir_refs(registry)?;
     let created = create_private_temp_dir(path)?;
-    let key = normalize_private_tmpdir_key(path);
+    let key = match normalize_private_tmpdir_key(path) {
+        Ok(key) => key,
+        Err(err) => {
+            if created {
+                let _ = std::fs::remove_dir_all(path);
+            }
+            return Err(err);
+        }
+    };
     if created {
         *refs.entry(key.clone()).or_insert(0) += 1;
-        Ok((true, Some(OwnedTmpDir { path: key })))
+        Ok((
+            true,
+            Some(OwnedTmpDir {
+                path: key,
+                refs: Arc::clone(registry),
+            }),
+        ))
     } else if let Some(count) = refs.get_mut(&key) {
         *count += 1;
-        Ok((false, Some(OwnedTmpDir { path: key })))
+        Ok((
+            false,
+            Some(OwnedTmpDir {
+                path: key,
+                refs: Arc::clone(registry),
+            }),
+        ))
     } else {
         Ok((false, None))
     }
 }
 
-pub(crate) fn retain_private_temp_dir(path: &Path) -> Option<OwnedTmpDir> {
-    let mut refs = private_tmpdir_refs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let key = normalize_private_tmpdir_key(path);
-    let count = refs.get_mut(&key)?;
+fn acquire_private_temp_dir(path: &Path) -> Result<(bool, Option<OwnedTmpDir>), String> {
+    acquire_private_temp_dir_in(private_tmpdir_refs(), path)
+}
+
+fn retain_private_temp_dir_in(
+    registry: &PrivateTmpDirRefs,
+    path: &Path,
+) -> Result<Option<OwnedTmpDir>, String> {
+    let mut refs = lock_private_tmpdir_refs(registry)?;
+    let key = normalize_private_tmpdir_key(path)?;
+    let Some(count) = refs.get_mut(&key) else {
+        return Ok(None);
+    };
     *count += 1;
-    Some(OwnedTmpDir { path: key })
+    Ok(Some(OwnedTmpDir {
+        path: key,
+        refs: Arc::clone(registry),
+    }))
+}
+
+pub(crate) fn retain_private_temp_dir(path: &Path) -> Result<Option<OwnedTmpDir>, String> {
+    retain_private_temp_dir_in(private_tmpdir_refs(), path)
 }
 
 /// Returns the `.wt/tasks` directory under the main checkout for `root`.
@@ -1277,12 +1353,10 @@ fn conversation_paths_inner(
         };
         let (created, guard) = match mode {
             PrivateTmpMode::ComputeOnly => (false, None),
-            PrivateTmpMode::CreateUnmanaged => {
-                let _lock = private_tmpdir_refs()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                (create_private_temp_dir(&private_tmp)?, None)
-            }
+            PrivateTmpMode::CreateUnmanaged => (
+                create_unmanaged_private_temp_dir_in(private_tmpdir_refs(), &private_tmp)?,
+                None,
+            ),
             PrivateTmpMode::CreateManaged => acquire_private_temp_dir(&private_tmp)?,
         };
         allowed.push(private_tmp.clone());
@@ -2180,5 +2254,126 @@ mod tests {
                 "{excluded} must not be in {allowed:?}"
             );
         }
+    }
+
+    fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+        if let Some(msg) = payload.downcast_ref::<String>() {
+            msg.clone()
+        } else if let Some(msg) = payload.downcast_ref::<&str>() {
+            (*msg).to_string()
+        } else {
+            "<non-string panic>".to_string()
+        }
+    }
+
+    fn poison_private_tmpdir_refs(registry: &PrivateTmpDirRefs) {
+        let poisoned = Arc::clone(registry);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().expect("lock before poison");
+            panic!("intentional private tmpdir refs poison");
+        })
+        .join();
+    }
+
+    #[test]
+    fn normalize_and_retain_private_tmpdir_error_when_canonicalization_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("missing-private-tmpdir");
+        let err = normalize_private_tmpdir_key(&missing).unwrap_err();
+        assert!(
+            err.contains(&missing.display().to_string()),
+            "expected missing path in error, got: {err}"
+        );
+
+        let registry: PrivateTmpDirRefs = Arc::new(Mutex::new(HashMap::new()));
+        let retain_err = retain_private_temp_dir_in(&registry, &missing).unwrap_err();
+        assert!(
+            retain_err.contains(&missing.display().to_string()),
+            "expected missing path in retain error, got: {retain_err}"
+        );
+
+        #[cfg(unix)]
+        {
+            let loop_a = tmp.path().join("loop-a");
+            let loop_b = tmp.path().join("loop-b");
+            std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+            std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+            let loop_err = normalize_private_tmpdir_key(&loop_a).unwrap_err();
+            assert!(
+                loop_err.contains(&loop_a.display().to_string()),
+                "expected symlink loop path in error, got: {loop_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn private_tmpdir_registry_operations_fail_when_lock_is_poisoned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let existing_dir = tmp.path().join("blyte-owned");
+        let new_dir = tmp.path().join("blyte-uncreated");
+        let registry: PrivateTmpDirRefs = Arc::new(Mutex::new(HashMap::new()));
+
+        let (created, owned) = acquire_private_temp_dir_in(&registry, &existing_dir).unwrap();
+        assert!(created);
+        let owned = owned.expect("expected owned temp dir guard");
+        assert!(existing_dir.is_dir());
+
+        poison_private_tmpdir_refs(&registry);
+
+        let acquire_err = acquire_private_temp_dir_in(&registry, &new_dir).unwrap_err();
+        assert!(
+            acquire_err.contains("private temp directory refcount lock")
+                && acquire_err.contains("poisoned"),
+            "unexpected acquire error: {acquire_err}"
+        );
+        assert!(!new_dir.exists());
+
+        let retain_err = retain_private_temp_dir_in(&registry, &existing_dir).unwrap_err();
+        assert!(
+            retain_err.contains("private temp directory refcount lock")
+                && retain_err.contains("poisoned"),
+            "unexpected retain error: {retain_err}"
+        );
+
+        let unmanaged_err = create_unmanaged_private_temp_dir_in(&registry, &new_dir).unwrap_err();
+        assert!(
+            unmanaged_err.contains("private temp directory refcount lock")
+                && unmanaged_err.contains("poisoned"),
+            "unexpected unmanaged create error: {unmanaged_err}"
+        );
+        assert!(!new_dir.exists());
+
+        let try_clone_err = owned.try_clone().unwrap_err();
+        assert!(
+            try_clone_err.contains("private temp directory refcount lock")
+                && try_clone_err.contains("poisoned"),
+            "unexpected try_clone error: {try_clone_err}"
+        );
+
+        let clone_panic =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| owned.clone())).unwrap_err();
+        let clone_msg = panic_message(clone_panic);
+        assert!(
+            clone_msg.contains("private temp directory refcount lock")
+                && clone_msg.contains("poisoned"),
+            "unexpected clone panic: {clone_msg}"
+        );
+
+        let release_err = owned.release().unwrap_err();
+        assert!(
+            release_err.contains("private temp directory refcount lock")
+                && release_err.contains("poisoned"),
+            "unexpected release error: {release_err}"
+        );
+
+        let drop_panic =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(owned))).unwrap_err();
+        let drop_msg = panic_message(drop_panic);
+        assert!(
+            drop_msg.contains("private temp directory refcount lock")
+                && drop_msg.contains("poisoned"),
+            "unexpected drop panic: {drop_msg}"
+        );
+        assert!(existing_dir.is_dir());
     }
 }
