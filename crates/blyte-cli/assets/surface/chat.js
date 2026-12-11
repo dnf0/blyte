@@ -6117,6 +6117,7 @@
         setComposerError(MISSING_TOKEN_MSG);
         return false;
       }
+      const reqGen = surfaceSwitchGeneration;
       const rawName = file && typeof file.name === "string" && file.name.trim()
         ? file.name.trim()
         : defaultAttachmentName(file);
@@ -6134,11 +6135,18 @@
             body: file
           });
         } catch (err) {
-          setComposerError("/api/session/attachments failed: " + (err && err.message ? err.message : String(err)));
+          if (reqGen !== surfaceSwitchGeneration) return false;
+          if (isTimeoutAbortError(err)) {
+            setComposerError("Attachment upload timed out \u2014 please try again");
+          } else {
+            setComposerError("/api/session/attachments failed: " + (err && err.message ? err.message : String(err)));
+          }
           return false;
         }
+        if (reqGen !== surfaceSwitchGeneration) return false;
         if (!res.ok) {
           const errMsg = await parseErrorPayload(res, "/api/session/attachments");
+          if (reqGen !== surfaceSwitchGeneration) return false;
           setComposerError(errMsg);
           return false;
         }
@@ -6146,9 +6154,11 @@
         try {
           data = await res.json();
         } catch (err) {
+          if (reqGen !== surfaceSwitchGeneration) return false;
           setComposerError("/api/session/attachments returned invalid JSON: " + (err && err.message ? err.message : String(err)));
           return false;
         }
+        if (reqGen !== surfaceSwitchGeneration) return false;
         if (!isValidAttachmentMeta(data)) {
           setComposerError("/api/session/attachments: invalid attachment metadata");
           return false;
@@ -6157,16 +6167,20 @@
         renderAttachedReports();
         return true;
       } finally {
-        uploadsInFlight = Math.max(0, uploadsInFlight - 1);
-        if (attachBtn) attachBtn.disabled = !surfaceToken || uploadsInFlight > 0;
-        updateComposerMode();
+        if (reqGen === surfaceSwitchGeneration) {
+          uploadsInFlight = Math.max(0, uploadsInFlight - 1);
+          if (attachBtn) attachBtn.disabled = !surfaceToken || uploadsInFlight > 0;
+          updateComposerMode();
+        }
       }
     }
 
     async function uploadAttachmentFiles(files) {
       if (!files || files.length === 0) return;
+      const reqGen = surfaceSwitchGeneration;
       setComposerError("");
       for (const file of files) {
+        if (reqGen !== surfaceSwitchGeneration) return;
         await uploadAttachmentFile(file);
       }
     }
@@ -7538,6 +7552,7 @@
         return;
       }
       if (uploadsInFlight > 0) return;
+      const reqGen = surfaceSwitchGeneration;
       const sendBtn = document.getElementById("conversation-send");
       if (isShellModeValue(rawInput)) {
         if (shellInFlight) return;
@@ -7549,6 +7564,7 @@
         }
         const willQueue = sessionBusy && !interrupt;
         const restoreShellInput = () => {
+          if (reqGen !== surfaceSwitchGeneration) return;
           if (input.value === "") {
             input.value = rawInput;
             resizeComposer();
@@ -7572,10 +7588,13 @@
           const res = await fetchWithRetry("/api/shell", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload)
+            body: JSON.stringify(payload),
+            timeoutMs: 0
           });
+          if (reqGen !== surfaceSwitchGeneration) return;
           if (!res.ok) {
             const errMsg = await parseErrorPayload(res, "/api/shell");
+            if (reqGen !== surfaceSwitchGeneration) return;
             setComposerError(errMsg);
             restoreShellInput();
             return;
@@ -7584,10 +7603,12 @@
           try {
             data = await res.json();
           } catch (err) {
+            if (reqGen !== surfaceSwitchGeneration) return;
             setComposerError("/api/shell returned invalid JSON: " + (err && err.message ? err.message : String(err)));
             restoreShellInput();
             return;
           }
+          if (reqGen !== surfaceSwitchGeneration) return;
           const historyText = (quiet ? "!! " : "! ") + command;
           if (isPlainObject(data) && data.backgrounded === true) {
             removePendingShellCard();
@@ -7627,12 +7648,15 @@
           resetComposerHistoryNavigation(true);
           setComposerError("");
         } catch (err) {
+          if (reqGen !== surfaceSwitchGeneration) return;
           setComposerError("/api/shell failed: " + (err && err.message ? err.message : String(err)));
           restoreShellInput();
         } finally {
-          shellInFlight = false;
-          removePendingShellCard();
-          updateComposerMode();
+          if (reqGen === surfaceSwitchGeneration) {
+            shellInFlight = false;
+            removePendingShellCard();
+            updateComposerMode();
+          }
         }
         return;
       }
@@ -7654,8 +7678,10 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload)
         });
+        if (reqGen !== surfaceSwitchGeneration) return;
         if (!res.ok) {
           const errMsg = await parseErrorPayload(res, "/api/session/messages");
+          if (reqGen !== surfaceSwitchGeneration) return;
           setComposerError(errMsg);
           return;
         }
@@ -7663,9 +7689,11 @@
         try {
           data = await res.json();
         } catch (err) {
+          if (reqGen !== surfaceSwitchGeneration) return;
           setComposerError("/api/session/messages returned invalid JSON: " + (err && err.message ? err.message : String(err)));
           return;
         }
+        if (reqGen !== surfaceSwitchGeneration) return;
         if (!isPlainObject(data) || typeof data.seq !== "number" || !Number.isFinite(data.seq)) {
           setComposerError("/api/session/messages: missing or invalid field seq");
           return;
@@ -7683,9 +7711,16 @@
         nextPasteNumber = 0;
         renderAttachedReports();
       } catch (err) {
-        setComposerError("/api/session/messages failed: " + (err && err.message ? err.message : String(err)));
+        if (reqGen !== surfaceSwitchGeneration) return;
+        if (isTimeoutAbortError(err)) {
+          setComposerError("Sending timed out \u2014 please try again");
+        } else {
+          setComposerError("/api/session/messages failed: " + (err && err.message ? err.message : String(err)));
+        }
       } finally {
-        sendBtn.disabled = !surfaceToken || uploadsInFlight > 0 || shellInFlight;
+        if (reqGen === surfaceSwitchGeneration && sendBtn) {
+          sendBtn.disabled = !surfaceToken || uploadsInFlight > 0 || shellInFlight;
+        }
       }
     }
 

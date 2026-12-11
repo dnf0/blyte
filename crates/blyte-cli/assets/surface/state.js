@@ -2,6 +2,9 @@
     const RESEARCH_GROUP = "research reports";
     const IN_PROGRESS_GROUP = "in progress";
     const RETRY_DELAYS_MS = [1000, 2000, 4000, 8000];
+    let DEFAULT_FETCH_TIMEOUT_MS = 15000;
+    let LONG_POLL_FETCH_TIMEOUT_MS = 35000;
+    let REFETCH_BACKOFF_MS = 1000;
     const RUNS_POLL_MS = 5000;
     const SURFACES_POLL_MS = 15000;
     const PROVIDER_HEALTH_POLL_MS = 60000;
@@ -143,6 +146,7 @@
     let runsFetchInFlight = false;
     let runsFetchGeneration = null;
     let runsRefetchNeeded = false;
+    let runsRefetchTimer = null;
     let runsPollTimer = null;
     let eventsPollRunning = false;
     let eventsPollGeneration = null;
@@ -187,6 +191,7 @@
     let requestsFetchInFlight = false;
     let requestsFetchGeneration = null;
     let requestsRefetchNeeded = false;
+    let requestsRefetchTimer = null;
     let requestsPollTimer = null;
     const requestArchiveInFlight = new Set();
     const requestCardErrors = new Map();
@@ -693,15 +698,267 @@
       return headers;
     }
 
+    function isPerSurfaceApiPath(resolvedUrl) {
+      if (typeof resolvedUrl !== "string") return false;
+      const pathname = resolvedUrl.split("?")[0].split("#")[0];
+      if (!pathname.startsWith("/api/")) return false;
+      if (pathname === "/api/open") return false;
+      if (pathname === "/api/surfaces" || pathname.startsWith("/api/surfaces/")) return false;
+      if (pathname === "/api/folders" || pathname.startsWith("/api/folders/")) return false;
+      return true;
+    }
+
+    function shouldAttachSurfaceSignal(resolvedUrl, options) {
+      if (options) {
+        if (options.hostGlobal === true || options.perSurface === false) {
+          return false;
+        }
+        if (options.perSurface === true) {
+          return true;
+        }
+      }
+      return isPerSurfaceApiPath(resolvedUrl);
+    }
+
+    function resolveFetchTimeoutMs(resolvedUrl, options) {
+      if (options && typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs)) {
+        return options.timeoutMs > 0 ? options.timeoutMs : 0;
+      }
+      if (typeof resolvedUrl === "string" && resolvedUrl.includes("wait_ms=")) {
+        const match = resolvedUrl.match(/[?&]wait_ms=(\d+)/);
+        if (!match || Number(match[1]) > 0) {
+          return LONG_POLL_FETCH_TIMEOUT_MS;
+        }
+      }
+      return DEFAULT_FETCH_TIMEOUT_MS;
+    }
+
+    function ensureActiveSurfaceAbortController() {
+      if (!activeSurfaceAbortController && typeof AbortController === "function") {
+        activeSurfaceAbortController = new AbortController();
+      }
+      return activeSurfaceAbortController;
+    }
+
+    function getSurfaceAbortSignal(resolvedUrl, options) {
+      if (!shouldAttachSurfaceSignal(resolvedUrl, options)) {
+        return null;
+      }
+      const controller = pollingStopped
+        ? activeSurfaceAbortController
+        : ensureActiveSurfaceAbortController();
+      return controller && controller.signal ? controller.signal : null;
+    }
+
+    function stripInternalFetchOptions(options) {
+      if (!options || typeof options !== "object") return undefined;
+      const clean = {};
+      for (const key of Object.keys(options)) {
+        if (key === "timeoutMs" || key === "hostGlobal" || key === "perSurface") continue;
+        clean[key] = options[key];
+      }
+      return clean;
+    }
+
+    function createAbortError(message, code) {
+      const err = new Error(message || "The operation was aborted");
+      err.name = "AbortError";
+      if (code) {
+        err.code = code;
+      }
+      return err;
+    }
+
+    function createTimeoutAbortError(timeoutMs) {
+      const err = createAbortError("Request timed out after " + String(timeoutMs) + "ms", "FETCH_TIMEOUT");
+      err.isTimeout = true;
+      return err;
+    }
+
+    function isTimeoutAbortError(err) {
+      return Boolean(err && (err.isTimeout === true || err.code === "FETCH_TIMEOUT" || err.name === "TimeoutError"));
+    }
+
+    function isAbortTriggeredError(err) {
+      return Boolean(err && (err.abortedBySurface === true || err.abortedByCaller === true));
+    }
+
+    function performFetchAttempt(resolvedUrl, baseReqOptions, meta) {
+      const callerSignal = meta && meta.callerSignal ? meta.callerSignal : null;
+      const surfaceSignal = meta && meta.surfaceSignal ? meta.surfaceSignal : null;
+      const timeoutMs = meta && typeof meta.timeoutMs === "number" && meta.timeoutMs > 0 ? meta.timeoutMs : 0;
+
+      if (surfaceSignal && surfaceSignal.aborted) {
+        const err = createAbortError("Surface request aborted", "SURFACE_ABORT");
+        err.abortedBySurface = true;
+        return Promise.reject(err);
+      }
+      if (callerSignal && callerSignal.aborted) {
+        const err = createAbortError("Request aborted", "CALLER_ABORT");
+        err.abortedByCaller = true;
+        return Promise.reject(err);
+      }
+
+      const needsAbortWrap = Boolean(timeoutMs > 0 || surfaceSignal || callerSignal);
+      if (!needsAbortWrap) {
+        return fetch(resolvedUrl, baseReqOptions);
+      }
+
+      const attemptController = typeof AbortController === "function" ? new AbortController() : null;
+      let settled = false;
+      let timedOut = false;
+      let abortedBySurface = false;
+      let abortedByCaller = false;
+      let timeoutId = null;
+      let rejectAbort = null;
+      const abortPromise = new Promise((_, reject) => {
+        rejectAbort = reject;
+      });
+
+      const triggerAbort = (kind) => {
+        if (settled) return;
+        settled = true;
+        let err;
+        if (kind === "timeout") {
+          timedOut = true;
+          err = createTimeoutAbortError(timeoutMs);
+        } else if (kind === "surface") {
+          abortedBySurface = true;
+          err = createAbortError("Surface request aborted", "SURFACE_ABORT");
+          err.abortedBySurface = true;
+        } else {
+          abortedByCaller = true;
+          err = createAbortError("Request aborted", "CALLER_ABORT");
+          err.abortedByCaller = true;
+        }
+        if (attemptController && !attemptController.signal.aborted) {
+          try {
+            attemptController.abort(err);
+          } catch (_) {
+            attemptController.abort();
+          }
+        }
+        if (rejectAbort) {
+          rejectAbort(err);
+        }
+      };
+
+      const onSurfaceAbort = () => triggerAbort("surface");
+      const onCallerAbort = () => triggerAbort("caller");
+
+      if (surfaceSignal && typeof surfaceSignal.addEventListener === "function") {
+        surfaceSignal.addEventListener("abort", onSurfaceAbort, { once: true });
+      }
+      if (callerSignal && callerSignal !== surfaceSignal && typeof callerSignal.addEventListener === "function") {
+        callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+      if (timeoutMs > 0) {
+        timeoutId = setTimeout(() => triggerAbort("timeout"), timeoutMs);
+      }
+
+      const cleanup = () => {
+        settled = true;
+        if (timeoutId !== null) {
+          clearTimeout(timeoutId);
+          timeoutId = null;
+        }
+        if (surfaceSignal && typeof surfaceSignal.removeEventListener === "function") {
+          surfaceSignal.removeEventListener("abort", onSurfaceAbort);
+        }
+        if (callerSignal && callerSignal !== surfaceSignal && typeof callerSignal.removeEventListener === "function") {
+          callerSignal.removeEventListener("abort", onCallerAbort);
+        }
+      };
+
+      const fetchOptions = attemptController
+        ? Object.assign({}, baseReqOptions || {}, { signal: attemptController.signal })
+        : baseReqOptions;
+
+      let fetchPromise;
+      try {
+        fetchPromise = Promise.resolve(fetch(resolvedUrl, fetchOptions));
+      } catch (syncErr) {
+        cleanup();
+        return Promise.reject(syncErr);
+      }
+
+      return Promise.race([fetchPromise, abortPromise]).then(
+        (res) => {
+          cleanup();
+          return res;
+        },
+        (err) => {
+          cleanup();
+          if (timedOut) {
+            throw isTimeoutAbortError(err) ? err : createTimeoutAbortError(timeoutMs);
+          }
+          if (abortedBySurface) {
+            if (err && typeof err === "object") {
+              err.abortedBySurface = true;
+              throw err;
+            }
+            const abortErr = createAbortError("Surface request aborted", "SURFACE_ABORT");
+            abortErr.abortedBySurface = true;
+            throw abortErr;
+          }
+          if (abortedByCaller) {
+            if (err && typeof err === "object") {
+              err.abortedByCaller = true;
+              throw err;
+            }
+            const abortErr = createAbortError("Request aborted", "CALLER_ABORT");
+            abortErr.abortedByCaller = true;
+            throw abortErr;
+          }
+          throw err;
+        }
+      );
+    }
+
+    function waitRetryDelay(delayMs, surfaceSignal, callerSignal) {
+      if ((surfaceSignal && surfaceSignal.aborted) || (callerSignal && callerSignal.aborted)) {
+        return Promise.resolve();
+      }
+      return new Promise((resolve) => {
+        let done = false;
+        let timerId = null;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          if (timerId !== null) {
+            clearTimeout(timerId);
+            timerId = null;
+          }
+          if (surfaceSignal && typeof surfaceSignal.removeEventListener === "function") {
+            surfaceSignal.removeEventListener("abort", finish);
+          }
+          if (callerSignal && callerSignal !== surfaceSignal && typeof callerSignal.removeEventListener === "function") {
+            callerSignal.removeEventListener("abort", finish);
+          }
+          resolve();
+        };
+        if (surfaceSignal && typeof surfaceSignal.addEventListener === "function") {
+          surfaceSignal.addEventListener("abort", finish, { once: true });
+        }
+        if (callerSignal && callerSignal !== surfaceSignal && typeof callerSignal.addEventListener === "function") {
+          callerSignal.addEventListener("abort", finish, { once: true });
+        }
+        timerId = setTimeout(finish, delayMs);
+      });
+    }
+
     function authFetch(url, options) {
       const resolvedUrl = apiUrl(url);
       const isApi = typeof resolvedUrl === "string" && resolvedUrl.startsWith("/api/");
-      let reqOptions = options;
+      let reqOptions = stripInternalFetchOptions(options);
       if (isApi) {
         const headers = buildAuthHeaders(options && options.headers, resolvedUrl);
-        reqOptions = Object.assign({}, options || {}, { headers });
+        reqOptions = Object.assign({}, reqOptions || {}, { headers });
       }
-      return fetch(resolvedUrl, reqOptions);
+      const callerSignal = options && options.signal ? options.signal : null;
+      const surfaceSignal = getSurfaceAbortSignal(resolvedUrl, options);
+      const timeoutMs = resolveFetchTimeoutMs(resolvedUrl, options);
+      return performFetchAttempt(resolvedUrl, reqOptions, { callerSignal, surfaceSignal, timeoutMs });
     }
 
     function consumeHashParam(name) {
@@ -857,6 +1114,14 @@
       pollingStopped = true;
       runsRefetchNeeded = false;
       requestsRefetchNeeded = false;
+      if (runsRefetchTimer !== null) {
+        clearTimeout(runsRefetchTimer);
+        runsRefetchTimer = null;
+      }
+      if (requestsRefetchTimer !== null) {
+        clearTimeout(requestsRefetchTimer);
+        requestsRefetchTimer = null;
+      }
       if (runsPollTimer !== null) {
         clearInterval(runsPollTimer);
         runsPollTimer = null;
@@ -916,17 +1181,24 @@
         : "GET";
       const isMutation = method === "POST" || method === "DELETE";
       const isApi = typeof resolvedUrl === "string" && resolvedUrl.startsWith("/api/");
-      let reqOptions = options;
+      let reqOptions = stripInternalFetchOptions(options);
       if (isApi || isMutation) {
         const headers = buildAuthHeaders(options && options.headers, resolvedUrl);
-        reqOptions = Object.assign({}, options || {}, { headers });
+        reqOptions = Object.assign({}, reqOptions || {}, { headers });
       }
+      const callerSignal = options && options.signal ? options.signal : null;
+      const surfaceSignal = getSurfaceAbortSignal(resolvedUrl, options);
+      const timeoutMs = resolveFetchTimeoutMs(resolvedUrl, options);
       let attempt = 0;
       while (true) {
         try {
           const wasLost = serverLost;
-          const res = await fetch(resolvedUrl, reqOptions);
-          if (startGen !== surfaceSwitchGeneration) {
+          const res = await performFetchAttempt(resolvedUrl, reqOptions, {
+            callerSignal,
+            surfaceSignal,
+            timeoutMs,
+          });
+          if (startGen !== surfaceSwitchGeneration || (surfaceSignal && surfaceSignal.aborted)) {
             return res;
           }
           setServerLost(false);
@@ -940,14 +1212,26 @@
           }
           return res;
         } catch (err) {
-          if (pollingStopped || isMutation || startGen !== surfaceSwitchGeneration) {
+          if (
+            pollingStopped ||
+            isMutation ||
+            startGen !== surfaceSwitchGeneration ||
+            isAbortTriggeredError(err) ||
+            (surfaceSignal && surfaceSignal.aborted) ||
+            (callerSignal && callerSignal.aborted)
+          ) {
             throw err;
           }
           setServerLost(true);
           const delay = RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)];
           attempt += 1;
-          await new Promise(resolve => setTimeout(resolve, delay));
-          if (pollingStopped || startGen !== surfaceSwitchGeneration) {
+          await waitRetryDelay(delay, surfaceSignal, callerSignal);
+          if (
+            pollingStopped ||
+            startGen !== surfaceSwitchGeneration ||
+            (surfaceSignal && surfaceSignal.aborted) ||
+            (callerSignal && callerSignal.aborted)
+          ) {
             throw err;
           }
         }
@@ -3008,9 +3292,17 @@
       allGroups = [];
       runsError = "";
       runsRefetchNeeded = false;
+      if (runsRefetchTimer !== null) {
+        clearTimeout(runsRefetchTimer);
+        runsRefetchTimer = null;
+      }
       liveRequests = [];
       requestsError = "";
       requestsRefetchNeeded = false;
+      if (requestsRefetchTimer !== null) {
+        clearTimeout(requestsRefetchTimer);
+        requestsRefetchTimer = null;
+      }
       requestArchiveInFlight.clear();
       requestCardErrors.clear();
       lastRequestsSig = "";
@@ -3130,6 +3422,10 @@
         if (typeof setHeaderError === "function") setHeaderError("");
         if (typeof setComposerError === "function") setComposerError("");
         if (typeof setQueueError === "function") setQueueError("");
+        const sendBtn = document.getElementById("conversation-send");
+        if (sendBtn) sendBtn.disabled = !surfaceToken || uploadsInFlight > 0 || shellInFlight;
+        const attachBtn = document.getElementById("composer-attach");
+        if (attachBtn) attachBtn.disabled = !surfaceToken || uploadsInFlight > 0;
         if (typeof renderAttachedReports === "function") renderAttachedReports();
         if (typeof renderLoadEarlierButton === "function") renderLoadEarlierButton();
         if (typeof renderPermissionModeButton === "function") renderPermissionModeButton();

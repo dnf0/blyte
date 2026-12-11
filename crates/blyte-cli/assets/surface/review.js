@@ -1114,6 +1114,10 @@
         runsRefetchNeeded = true;
         return;
       }
+      if (runsRefetchTimer !== null) {
+        clearTimeout(runsRefetchTimer);
+        runsRefetchTimer = null;
+      }
       runsFetchInFlight = true;
       runsFetchGeneration = reqGen;
       const fetchStartEpoch = runsDecisionEpoch;
@@ -1175,15 +1179,22 @@
           checkCurrentSurfaceRunsAttention(liveRuns.runs);
         }
       } catch (err) {
-        if (pollingStopped || reqGen !== surfaceSwitchGeneration) return;
+        if (pollingStopped || reqGen !== surfaceSwitchGeneration || (err && err.abortedBySurface)) return;
         setRunsError("/api/runs failed: " + (err && err.message ? err.message : String(err)));
       } finally {
         if (runsFetchGeneration === reqGen) {
           runsFetchInFlight = false;
           runsFetchGeneration = null;
-          if (runsRefetchNeeded && !pollingStopped) {
+          if (runsRefetchNeeded && !pollingStopped && reqGen === surfaceSwitchGeneration) {
             runsRefetchNeeded = false;
-            fetchRuns();
+            if (runsRefetchTimer === null) {
+              runsRefetchTimer = setTimeout(() => {
+                runsRefetchTimer = null;
+                if (reqGen === surfaceSwitchGeneration && !pollingStopped) {
+                  fetchRuns();
+                }
+              }, REFETCH_BACKOFF_MS);
+            }
           }
         }
       }
@@ -1197,6 +1208,10 @@
       if (requestsFetchInFlight && requestsFetchGeneration === reqGen) {
         requestsRefetchNeeded = true;
         return;
+      }
+      if (requestsRefetchTimer !== null) {
+        clearTimeout(requestsRefetchTimer);
+        requestsRefetchTimer = null;
       }
       requestsFetchInFlight = true;
       requestsFetchGeneration = reqGen;
@@ -1234,16 +1249,23 @@
           checkCurrentSurfaceRequestsAttention(liveRequests);
         }
       } catch (err) {
-        if (pollingStopped || reqGen !== surfaceSwitchGeneration) return;
+        if (pollingStopped || reqGen !== surfaceSwitchGeneration || (err && err.abortedBySurface)) return;
         requestsError = "/api/requests failed: " + (err && err.message ? err.message : String(err));
         renderRequestsPanel(false);
       } finally {
         if (requestsFetchGeneration === reqGen) {
           requestsFetchInFlight = false;
           requestsFetchGeneration = null;
-          if (requestsRefetchNeeded && !pollingStopped) {
+          if (requestsRefetchNeeded && !pollingStopped && reqGen === surfaceSwitchGeneration) {
             requestsRefetchNeeded = false;
-            fetchRequests();
+            if (requestsRefetchTimer === null) {
+              requestsRefetchTimer = setTimeout(() => {
+                requestsRefetchTimer = null;
+                if (reqGen === surfaceSwitchGeneration && !pollingStopped) {
+                  fetchRequests();
+                }
+              }, REFETCH_BACKOFF_MS);
+            }
           }
         }
       }

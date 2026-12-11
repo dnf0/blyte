@@ -868,11 +868,24 @@ const assert = require("node:assert");
   const reqsTimerId = requestsPollTimer;
 
   const pollCalls = [];
-  let timeoutCalls = 0;
+  const activeTimeouts = new Set();
+  let retryTimeoutCalls = 0;
   const origSetTimeout = global.setTimeout;
+  const origClearTimeout = global.clearTimeout;
   global.setTimeout = (fn, ms) => {
-    timeoutCalls += 1;
-    return origSetTimeout(fn, ms);
+    if (ms !== DEFAULT_FETCH_TIMEOUT_MS && ms !== LONG_POLL_FETCH_TIMEOUT_MS) {
+      retryTimeoutCalls += 1;
+    }
+    const id = origSetTimeout(() => {
+      activeTimeouts.delete(id);
+      fn();
+    }, ms);
+    activeTimeouts.add(id);
+    return id;
+  };
+  global.clearTimeout = (id) => {
+    activeTimeouts.delete(id);
+    return origClearTimeout(id);
   };
   global.fetch = async (url, options) => {
     pollCalls.push({ url, options });
@@ -888,7 +901,8 @@ const assert = require("node:assert");
   assert.strictEqual(pollCalls.length, 1);
   assert.ok(pollCalls[0].url.startsWith("/api/session/events?"));
   assert.strictEqual(pollCalls[0].options.headers["X-Blyte-Token"], "tok-abc-999");
-  assert.strictEqual(timeoutCalls, 0);
+  assert.strictEqual(retryTimeoutCalls, 0);
+  assert.strictEqual(activeTimeouts.size, 0);
   assert.strictEqual(pollingStopped, true);
   assert.strictEqual(runsPollTimer, null);
   assert.strictEqual(requestsPollTimer, null);
@@ -30410,6 +30424,7 @@ const assert = require("node:assert");
     "stale response from prior surfaceSwitchGeneration must be discarded"
   );
   assert.ok(summaryEl.innerHTML.includes("Surface 2 isolated goal"), summaryEl.innerHTML);
+  stopAllPolling();
 })().catch((err) => {
   console.error(err);
   process.exit(1);
@@ -30759,6 +30774,604 @@ clearSurfaceToken();
 assert.strictEqual(ssMap.has(TOKEN_STORAGE_KEY), false);
 assert.strictEqual(lsMap.has(TOKEN_STORAGE_KEY), false);
 assert.strictEqual(readSurfaceToken(), null);
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn submit_message_and_upload_timeout_reenables_controls_and_reports_error() {
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  const elements = new Map();
+  function makeEl(id) {
+    const classes = new Set();
+    return {
+      id,
+      value: "",
+      disabled: false,
+      hidden: false,
+      textContent: "",
+      innerHTML: "",
+      scrollHeight: 24,
+      style: {},
+      dataset: {},
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, force) {
+          if (force === undefined) {
+            if (classes.has(c)) classes.delete(c);
+            else classes.add(c);
+          } else if (force) {
+            classes.add(c);
+          } else {
+            classes.delete(c);
+          }
+        },
+        contains(c) { return classes.has(c); },
+      },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      replaceChildren() {},
+      addEventListener() {},
+    };
+  }
+  function getEl(id) {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  }
+  global.window = {
+    innerHeight: 800,
+    location: { pathname: "/", search: "", hash: "" },
+    history: { replaceState() {} },
+    sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+    addEventListener() {},
+  };
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    createElement(tag) { return makeEl(tag); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+
+  assert.strictEqual(DEFAULT_FETCH_TIMEOUT_MS, 15000);
+  assert.strictEqual(LONG_POLL_FETCH_TIMEOUT_MS, 35000);
+  assert.strictEqual(resolveFetchTimeoutMs("/api/session", undefined), 15000);
+  assert.strictEqual(resolveFetchTimeoutMs("/api/session/events?after=5&wait_ms=25000", undefined), 35000);
+  assert.strictEqual(resolveFetchTimeoutMs("/api/session/events?after=5&wait_ms=0", undefined), 15000);
+  assert.strictEqual(resolveFetchTimeoutMs("/api/shell", { timeoutMs: 0 }), 0);
+
+  DEFAULT_FETCH_TIMEOUT_MS = 35;
+  surfaceToken = "tok-timeout";
+  pollingStopped = false;
+  serverLost = false;
+  getEl("lost-server").hidden = true;
+
+  const fetchCalls = [];
+  let shellResolve = null;
+  global.fetch = (url, opts) => {
+    const entry = { url: String(url), opts: opts || {}, aborted: false };
+    fetchCalls.push(entry);
+    if (opts && opts.signal) {
+      opts.signal.addEventListener("abort", () => {
+        entry.aborted = true;
+      });
+    }
+    if (String(url) === "/api/shell") {
+      return new Promise((resolve) => {
+        shellResolve = resolve;
+      });
+    }
+    return new Promise((_resolve, reject) => {
+      if (opts && opts.signal) {
+        opts.signal.addEventListener("abort", () => {
+          const err = new Error("aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      }
+    });
+  };
+
+  getEl("conversation-input").value = "message that stalls";
+  await submitMessage();
+  assert.strictEqual(fetchCalls.length, 1, "POST /api/session/messages must not retry after timeout");
+  assert.strictEqual(fetchCalls[0].aborted, true, "timed out fetch signal must be aborted");
+  assert.strictEqual(getEl("conversation-send").disabled, false, "sendBtn must re-enable after timeout");
+  assert.strictEqual(getEl("conversation-input").value, "message that stalls", "composer input must be preserved on timeout");
+  assert.ok(
+    getEl("composer-error").textContent.includes("Sending timed out"),
+    "composer error must report timeout: " + getEl("composer-error").textContent
+  );
+  assert.strictEqual(serverLost, false, "timed out POST must not trigger serverLost");
+
+  const uploadOk = await uploadAttachmentFile({ name: "report.txt", size: 12 });
+  assert.strictEqual(uploadOk, false);
+  assert.strictEqual(fetchCalls.length, 2);
+  assert.strictEqual(fetchCalls[1].aborted, true, "timed out attachment upload signal must be aborted");
+  assert.strictEqual(uploadsInFlight, 0);
+  assert.strictEqual(getEl("composer-attach").disabled, false);
+  assert.strictEqual(getEl("conversation-send").disabled, false);
+  assert.ok(
+    getEl("composer-error").textContent.includes("Attachment upload timed out"),
+    "composer error must report upload timeout: " + getEl("composer-error").textContent
+  );
+
+  getEl("conversation-input").value = "! sleep 1";
+  const shellPromise = submitMessage();
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.strictEqual(fetchCalls.length, 3);
+  assert.strictEqual(fetchCalls[2].aborted, false, "/api/shell must opt out of default 15s timeout via timeoutMs: 0");
+  shellResolve({
+    ok: true,
+    status: 200,
+    async json() { return { seq: 42 }; },
+  });
+  await shellPromise;
+  assert.strictEqual(shellInFlight, false);
+  assert.strictEqual(getEl("conversation-send").disabled, false);
+  stopAllPolling();
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn submit_message_and_upload_ignore_stale_response_after_surface_switch() {
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  const elements = new Map();
+  function makeEl(id) {
+    const classes = new Set();
+    return {
+      id,
+      value: "",
+      disabled: false,
+      hidden: false,
+      textContent: "",
+      innerHTML: "",
+      scrollHeight: 24,
+      style: {},
+      dataset: {},
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, force) {
+          if (force === undefined) {
+            if (classes.has(c)) classes.delete(c);
+            else classes.add(c);
+          } else if (force) {
+            classes.add(c);
+          } else {
+            classes.delete(c);
+          }
+        },
+        contains(c) { return classes.has(c); },
+      },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      setAttribute() {},
+      getAttribute() { return null; },
+      removeAttribute() {},
+      appendChild() {},
+      replaceChildren() {},
+      addEventListener() {},
+    };
+  }
+  function getEl(id) {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  }
+  global.window = {
+    innerHeight: 800,
+    location: { pathname: "/", search: "", hash: "" },
+    history: { replaceState() {} },
+    sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+    addEventListener() {},
+  };
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    createElement(tag) { return makeEl(tag); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+
+  surfaceToken = "tok-gen-guard";
+  pollingStopped = false;
+  hostSurfaceId = "surf-a";
+  activeSurfaceId = "surf-a";
+
+  let resolveMsg = null;
+  let resolveUpload = null;
+  global.fetch = (url) => {
+    const s = String(url);
+    if (s.endsWith("/api/session/messages")) {
+      return new Promise((resolve) => {
+        resolveMsg = resolve;
+      });
+    }
+    if (s.includes("/api/session/attachments")) {
+      return new Promise((resolve) => {
+        resolveUpload = resolve;
+      });
+    }
+    return Promise.resolve({ ok: true, status: 200, async json() { return {}; } });
+  };
+
+  getEl("conversation-input").value = "message from surface A";
+  const submitPromise = submitMessage();
+  assert.strictEqual(getEl("conversation-send").disabled, true);
+
+  surfaceSwitchGeneration += 1;
+  activeSurfaceId = "surf-b";
+  resetPerSurfaceStateForSwitch();
+  assert.strictEqual(getEl("conversation-send").disabled, false, "switch must unlock sendBtn for new surface");
+
+  getEl("conversation-input").value = "draft on surface B";
+  pendingAttachments.push({ id: "att-b", name: "b.png", mime_type: "image/png", size: 10 });
+  attachedReports.push({ id: "rep-b", label: "B" });
+
+  resolveMsg({
+    ok: true,
+    status: 200,
+    async json() { return { seq: 100 }; },
+  });
+  await submitPromise;
+
+  assert.strictEqual(
+    getEl("conversation-input").value,
+    "draft on surface B",
+    "stale submitMessage response must not clear surface B composer"
+  );
+  assert.strictEqual(pendingAttachments.length, 1, "stale submitMessage response must not wipe surface B attachments");
+  assert.strictEqual(pendingAttachments[0].id, "att-b");
+  assert.strictEqual(attachedReports.length, 1, "stale submitMessage response must not wipe surface B reports");
+  assert.strictEqual(getEl("composer-error").textContent, "", "stale submitMessage abort must not write error on surface B");
+  assert.strictEqual(getEl("conversation-send").disabled, false);
+
+  const uploadPromise = uploadAttachmentFile({ name: "from-b.txt", size: 8 });
+  assert.strictEqual(uploadsInFlight, 1);
+  assert.strictEqual(getEl("composer-attach").disabled, true);
+
+  surfaceSwitchGeneration += 1;
+  activeSurfaceId = "surf-c";
+  resetPerSurfaceStateForSwitch();
+  assert.strictEqual(uploadsInFlight, 0);
+  assert.strictEqual(getEl("composer-attach").disabled, false);
+  assert.strictEqual(getEl("conversation-send").disabled, false);
+
+  resolveUpload({
+    ok: true,
+    status: 200,
+    async json() { return { id: "att-stale", name: "from-b.txt", mime_type: "text/plain", size: 8 }; },
+  });
+  await uploadPromise;
+
+  assert.strictEqual(pendingAttachments.length, 0, "stale uploadAttachmentFile must not add attachment to surface C");
+  assert.strictEqual(uploadsInFlight, 0);
+  assert.strictEqual(getEl("composer-error").textContent, "");
+  stopAllPolling();
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn per_surface_fetches_abort_on_surface_switch_and_unload_without_server_lost() {
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  const elements = new Map();
+  const winListeners = new Map();
+  function makeEl(id) {
+    const classes = new Set();
+    return {
+      id,
+      value: "",
+      disabled: false,
+      hidden: false,
+      textContent: "",
+      innerHTML: "",
+      scrollHeight: 24,
+      style: {},
+      dataset: {},
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, force) {
+          if (force === undefined) {
+            if (classes.has(c)) classes.delete(c);
+            else classes.add(c);
+          } else if (force) {
+            classes.add(c);
+          } else {
+            classes.delete(c);
+          }
+        },
+        contains(c) { return classes.has(c); },
+      },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      setAttribute() {},
+      getAttribute() { return null; },
+      removeAttribute() {},
+      appendChild() {},
+      replaceChildren() {},
+      addEventListener() {},
+    };
+  }
+  function getEl(id) {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  }
+  global.window = {
+    innerHeight: 800,
+    location: { pathname: "/", search: "", hash: "" },
+    history: { replaceState() {} },
+    sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+    addEventListener(evt, fn) {
+      if (!winListeners.has(evt)) winListeners.set(evt, []);
+      winListeners.get(evt).push(fn);
+    },
+    dispatch(evt) {
+      for (const fn of (winListeners.get(evt) || [])) fn({});
+    },
+  };
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    createElement(tag) { return makeEl(tag); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+
+  bindEvents();
+  surfaceToken = "tok-abort";
+  pollingStopped = false;
+  serverLost = false;
+  getEl("lost-server").hidden = true;
+  hostSurfaceId = "surf-a";
+  activeSurfaceId = "surf-a";
+
+  const records = [];
+  global.fetch = (url, opts) => {
+    const rec = { url: String(url), aborted: false, resolve: null };
+    records.push(rec);
+    return new Promise((resolve, reject) => {
+      rec.resolve = resolve;
+      if (opts && opts.signal) {
+        opts.signal.addEventListener("abort", () => {
+          rec.aborted = true;
+          const err = new Error("aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      }
+    });
+  };
+
+  const runsReq = fetchWithRetry("/api/runs");
+  const modelsReq = fetchWithRetry("/api/models");
+  const mcpReq = authFetch("/api/mcp/servers");
+  const gitReq = authFetch(apiUrl("/api/git/changes"));
+  const foldersReq = authFetch("/api/folders/complete?prefix=%7E%2F");
+  const hostOptOutReq = fetchWithRetry("/api/session", { hostGlobal: true });
+
+  assert.strictEqual(records.length, 6);
+
+  resetPerSurfaceStateForSwitch();
+
+  const settled = await Promise.allSettled([runsReq, modelsReq, mcpReq, gitReq]);
+  for (const s of settled) {
+    assert.strictEqual(s.status, "rejected", "per-surface fetch must reject when activeSurfaceAbortController aborts");
+  }
+  assert.strictEqual(records[0].aborted, true, "/api/runs must abort on surface switch");
+  assert.strictEqual(records[1].aborted, true, "/api/models must abort on surface switch");
+  assert.strictEqual(records[2].aborted, true, "/api/mcp/servers must abort on surface switch");
+  assert.strictEqual(records[3].aborted, true, "/api/git/changes must abort on surface switch");
+  assert.strictEqual(records[4].aborted, false, "host-global /api/folders/complete must NOT abort on surface switch");
+  assert.strictEqual(records[5].aborted, false, "hostGlobal: true fetch must NOT abort on surface switch");
+  assert.strictEqual(records.length, 6, "aborted per-surface fetches must NOT retry");
+  assert.strictEqual(serverLost, false, "surface abort must NOT trigger setServerLost(true)");
+  assert.strictEqual(getEl("lost-server").hidden, true);
+
+  records[4].resolve({ ok: true, status: 200, async json() { return {}; } });
+  records[5].resolve({ ok: true, status: 200, async json() { return {}; } });
+  await Promise.all([foldersReq, hostOptOutReq]);
+
+  activeSurfaceId = "surf-b";
+  const proxiedReq = fetchWithRetry("/api/runs");
+  assert.strictEqual(records[6].url, "/api/proxy/surf-b/api/runs");
+  resetPerSurfaceStateForSwitch();
+  await assert.rejects(() => proxiedReq);
+  assert.strictEqual(records[6].aborted, true, "proxied /api/proxy/<id>/api/* fetch must abort on surface switch");
+  assert.strictEqual(serverLost, false);
+
+  const unloadReq = fetchWithRetry("/api/session/events?after=1&wait_ms=25000");
+  assert.strictEqual(records[7].aborted, false);
+  window.dispatch("beforeunload");
+  await assert.rejects(() => unloadReq);
+  assert.strictEqual(records[7].aborted, true, "beforeunload must abort activeSurfaceAbortController and in-flight fetches");
+  assert.strictEqual(serverLost, false);
+
+  const pagehideReq = authFetch("/api/health/provider");
+  assert.strictEqual(records[8].aborted, false);
+  window.dispatch("pagehide");
+  await assert.rejects(() => pagehideReq);
+  assert.strictEqual(records[8].aborted, true, "pagehide must abort activeSurfaceAbortController and in-flight fetches");
+  stopAllPolling();
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
+
+#[test]
+fn runs_and_requests_refetch_needed_uses_backoff_and_cancels_on_surface_switch() {
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  const elements = new Map();
+  function makeEl(id) {
+    const classes = new Set();
+    return {
+      id,
+      value: "",
+      disabled: false,
+      hidden: false,
+      textContent: "",
+      innerHTML: "",
+      style: {},
+      dataset: {},
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, force) {
+          if (force === undefined) {
+            if (classes.has(c)) classes.delete(c);
+            else classes.add(c);
+          } else if (force) {
+            classes.add(c);
+          } else {
+            classes.delete(c);
+          }
+        },
+        contains(c) { return classes.has(c); },
+      },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      setAttribute() {},
+      getAttribute() { return null; },
+      removeAttribute() {},
+      appendChild() {},
+      replaceChildren() {},
+      addEventListener() {},
+    };
+  }
+  function getEl(id) {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  }
+  global.window = {
+    innerHeight: 800,
+    location: { pathname: "/", search: "", hash: "" },
+    history: { replaceState() {} },
+    sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+    addEventListener() {},
+  };
+  global.document = {
+    title: "",
+    visibilityState: "visible",
+    getElementById(id) { return getEl(id); },
+    createElement(tag) { return makeEl(tag); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  };
+
+  assert.strictEqual(REFETCH_BACKOFF_MS, 1000, "default refetch backoff must be 1000ms");
+  REFETCH_BACKOFF_MS = 40;
+  surfaceToken = "tok-backoff";
+  pollingStopped = false;
+
+  let runsCalls = 0;
+  let requestsCalls = 0;
+  const runsResolvers = [];
+  const requestsResolvers = [];
+  global.fetch = (url) => {
+    const s = String(url);
+    if (s.endsWith("/api/runs")) {
+      runsCalls += 1;
+      if (runsCalls === 1 || runsCalls === 3) {
+        return new Promise((resolve) => {
+          runsResolvers.push(() => resolve({
+            ok: true,
+            status: 200,
+            async json() { return { generated_at: runsCalls, repo: "demo", running: [], runs: [], skipped: [] }; },
+          }));
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        async json() { return { generated_at: runsCalls, repo: "demo", running: [], runs: [], skipped: [] }; },
+      });
+    }
+    if (s.endsWith("/api/requests")) {
+      requestsCalls += 1;
+      if (requestsCalls === 1) {
+        return new Promise((resolve) => {
+          requestsResolvers.push(() => resolve({
+            ok: true,
+            status: 200,
+            async json() { return []; },
+          }));
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        async json() { return []; },
+      });
+    }
+    return Promise.resolve({ ok: true, status: 200, async json() { return {}; } });
+  };
+
+  const firstRuns = fetchRuns();
+  await fetchRuns();
+  assert.strictEqual(runsRefetchNeeded, true);
+  runsResolvers.shift()();
+  await firstRuns;
+  assert.strictEqual(runsCalls, 1, "runsRefetchNeeded must NOT re-fire synchronously with 0ms delay");
+  await new Promise(resolve => setTimeout(resolve, 70));
+  assert.strictEqual(runsCalls, 2, "runsRefetchNeeded must fire after backoff delay");
+
+  const firstReqs = fetchRequests();
+  await fetchRequests();
+  assert.strictEqual(requestsRefetchNeeded, true);
+  requestsResolvers.shift()();
+  await firstReqs;
+  assert.strictEqual(requestsCalls, 1, "requestsRefetchNeeded must NOT re-fire synchronously with 0ms delay");
+  await new Promise(resolve => setTimeout(resolve, 70));
+  assert.strictEqual(requestsCalls, 2, "requestsRefetchNeeded must fire after backoff delay");
+
+  const thirdRuns = fetchRuns();
+  await fetchRuns();
+  runsResolvers.shift()();
+  await thirdRuns;
+  assert.strictEqual(runsCalls, 3);
+  surfaceSwitchGeneration += 1;
+  resetPerSurfaceStateForSwitch();
+  await new Promise(resolve => setTimeout(resolve, 70));
+  assert.strictEqual(runsCalls, 3, "pending runs backoff refetch must be cancelled on surface switch");
+
+  stopAllPolling();
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
 "##;
     run_surface_script(harness);
 }
