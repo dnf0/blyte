@@ -4,6 +4,182 @@ Your daily guide to the `blyte` workstation: navigating the two-pane layout, jug
 
 Looking for headless CLI runs, task or research templates, or Claude Code / Codex CLI skills? See [Config & Automation](automation.md). For exact CLI flags and TOML keys, see [CLI, Config & Reports](reference/cli.md).
 
+<div class="blyte-demo" data-blyte-demo>
+  <div class="blyte-demo-walkthrough">
+    <div class="blyte-demo-walkthrough-top">
+      <div class="blyte-demo-steps" role="tablist" aria-label="Surface walkthrough steps">
+        <button type="button" class="blyte-demo-step-pill is-active" data-demo-step="1" role="tab" aria-selected="true">1. Parallel runs</button>
+        <button type="button" class="blyte-demo-step-pill" data-demo-step="2" role="tab" aria-selected="false">2. Inline ! shell</button>
+        <button type="button" class="blyte-demo-step-pill" data-demo-step="3" role="tab" aria-selected="false">3. Review diff</button>
+        <button type="button" class="blyte-demo-step-pill" data-demo-step="4" role="tab" aria-selected="false">4. Summary &amp; Land</button>
+        <button type="button" class="blyte-demo-step-pill" data-demo-step="5" role="tab" aria-selected="false">5. Multi-repo</button>
+      </div>
+      <div class="blyte-demo-nav">
+        <button type="button" class="blyte-demo-nav-btn" data-demo-prev disabled>Prev</button>
+        <span class="blyte-demo-step-count" data-demo-step-count>Step 1 of 5</span>
+        <button type="button" class="blyte-demo-nav-btn blyte-demo-nav-btn-primary" data-demo-next>Next</button>
+      </div>
+    </div>
+    <div class="blyte-demo-caption" data-demo-caption><strong>Step 1 — Chat &amp; parallel dispatch:</strong> Ask for two independent changes and the model launches disjoint background runs (<code>RATE_LIMIT</code>, <code>DOCS_UPDATE</code>) in isolated worktrees while chat stays unblocked.</div>
+  </div>
+  <div class="blyte-demo-window" role="region" aria-label="Interactive blyte workstation simulation">
+    <div class="blyte-demo-chrome">
+      <span class="blyte-demo-dots" aria-hidden="true">
+        <span class="blyte-demo-dot blyte-demo-dot-close"></span>
+        <span class="blyte-demo-dot blyte-demo-dot-min"></span>
+        <span class="blyte-demo-dot blyte-demo-dot-max"></span>
+      </span>
+      <span class="blyte-demo-url" data-demo-url>localhost:7331/s/acme-api</span>
+      <span class="blyte-demo-chrome-hint">Interactive preview · click tabs, repos, or Accept</span>
+    </div>
+    <div class="blyte-demo-app">
+      <aside class="blyte-demo-rail" aria-label="SURFACES rail">
+        <div class="blyte-demo-rail-head">
+          <span class="blyte-demo-rail-title">SURFACES</span>
+          <span class="blyte-demo-rail-plus" aria-hidden="true">+</span>
+        </div>
+        <div class="blyte-demo-rail-list" data-demo-rail-list>
+          <button type="button" class="blyte-demo-rail-item is-active" data-demo-repo="acme-api" aria-current="true">
+            <span class="blyte-demo-rail-top">
+              <span class="blyte-demo-status-dot is-running" aria-hidden="true"></span>
+              <span class="blyte-demo-rail-name">acme-api</span>
+            </span>
+            <span class="blyte-demo-rail-branch">feat/rate-limit</span>
+          </button>
+          <button type="button" class="blyte-demo-rail-item" data-demo-repo="acme-web">
+            <span class="blyte-demo-rail-top">
+              <span class="blyte-demo-status-dot is-waiting" aria-hidden="true"></span>
+              <span class="blyte-demo-rail-name">acme-web</span>
+            </span>
+            <span class="blyte-demo-rail-branch">feat/checkout-ui</span>
+          </button>
+          <button type="button" class="blyte-demo-rail-item" data-demo-repo="docs-site">
+            <span class="blyte-demo-rail-top">
+              <span class="blyte-demo-status-dot" aria-hidden="true"></span>
+              <span class="blyte-demo-rail-name">docs-site</span>
+            </span>
+            <span class="blyte-demo-rail-branch">main</span>
+          </button>
+        </div>
+      </aside>
+      <div class="blyte-demo-shell">
+        <header class="blyte-demo-bar">
+          <div class="blyte-demo-bar-left">
+            <span class="blyte-demo-brand">
+              <svg viewBox="0 0 100 100" width="16" height="16" aria-hidden="true">
+                <rect class="m-i" x="10" y="10" width="24" height="24" rx="3"/>
+                <rect class="m-i" x="38" y="10" width="24" height="24" rx="3"/>
+                <rect class="m-i" x="66" y="10" width="24" height="24" rx="3"/>
+                <rect class="m-i" x="10" y="38" width="24" height="24" rx="3"/>
+                <rect class="m-s" x="38" y="38" width="24" height="24" rx="3"/>
+                <rect class="m-r" x="66" y="38" width="24" height="24" rx="3"/>
+                <rect class="m-i" x="10" y="66" width="24" height="24" rx="3"/>
+                <rect class="m-r" x="38" y="66" width="24" height="24" rx="3"/>
+                <rect class="m-r" x="66" y="66" width="24" height="24" rx="3"/>
+              </svg>
+              <span class="blyte-demo-brand-word">blyte</span>
+            </span>
+            <span class="blyte-demo-repo-pill" data-demo-active-repo>acme-api</span>
+            <span class="blyte-demo-branch" data-demo-active-branch>feat/rate-limit</span>
+          </div>
+          <div class="blyte-demo-bar-right">
+            <span class="blyte-demo-ctx" title="Context window usage">
+              <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
+                <circle class="blyte-demo-ctx-track" cx="10" cy="10" r="7" fill="none" stroke-width="2.5"></circle>
+                <circle class="blyte-demo-ctx-fill" data-demo-ctx-fill cx="10" cy="10" r="7" fill="none" stroke-width="2.5" stroke-dasharray="43.982" stroke-dashoffset="36.065" transform="rotate(-90 10 10)"></circle>
+              </svg>
+              <span data-demo-ctx-text>18%</span>
+            </span>
+            <span class="blyte-demo-chip">gemini-4-neon</span>
+            <span class="blyte-demo-chip">medium</span>
+            <button type="button" class="blyte-demo-chip blyte-demo-chip-btn" data-demo-integrations aria-expanded="false">Integrations <span class="blyte-demo-badge">2</span></button>
+            <button type="button" class="blyte-demo-yolo" data-demo-yolo data-yolo="off" aria-pressed="false">YOLO</button>
+          </div>
+          <div class="blyte-demo-popover" data-demo-integrations-popover hidden>
+            <span class="blyte-demo-popover-title">Connected integrations</span>
+            <div class="blyte-demo-popover-row"><span>Web search &amp; fetch</span><span class="blyte-demo-pill-on">on</span></div>
+            <div class="blyte-demo-popover-row"><span>Chrome browser</span><span class="blyte-demo-pill-on">on</span></div>
+            <div class="blyte-demo-popover-row"><span>Notion · Slack MCP</span><span class="blyte-demo-pill-muted">preset</span></div>
+          </div>
+        </header>
+        <div class="blyte-demo-workspace">
+          <section class="blyte-demo-main" aria-label="Main workspace pane">
+            <div class="blyte-demo-pane-head">
+              <div class="blyte-demo-tabs" role="tablist" aria-label="Main workspace views">
+                <button type="button" class="blyte-demo-tab is-active" data-demo-main-tab="design" role="tab" aria-selected="true">Design</button>
+                <button type="button" class="blyte-demo-tab has-alert" data-demo-main-tab="review" role="tab" aria-selected="false">Review (1)</button>
+                <button type="button" class="blyte-demo-tab" data-demo-main-tab="activity" role="tab" aria-selected="false">Activity</button>
+              </div>
+            </div>
+            <div class="blyte-demo-main-body" data-demo-main-body>
+              <div class="blyte-demo-msg blyte-demo-msg-user">
+                <div class="blyte-demo-msg-head">
+                  <span class="blyte-demo-msg-role">you</span>
+                  <span>09:41</span>
+                </div>
+                <p class="blyte-demo-msg-text">Add per-IP sliding-window rate limiting to <code>/v1/events</code> and update the API reference docs.</p>
+              </div>
+              <div class="blyte-demo-msg">
+                <div class="blyte-demo-msg-head">
+                  <span class="blyte-demo-msg-role is-model">blyte · gemini-4-neon</span>
+                  <span>09:41</span>
+                </div>
+                <p class="blyte-demo-msg-text">Starting 2 disjoint background runs in isolated worktrees while keeping this chat unblocked:</p>
+                <div class="blyte-demo-dispatch-row">
+                  <span class="blyte-demo-run-pill is-running">RATE_LIMIT · turn 4/6</span>
+                  <span class="blyte-demo-run-pill is-running">DOCS_UPDATE · turn 2/4</span>
+                </div>
+              </div>
+            </div>
+            <form class="blyte-demo-composer" data-demo-composer>
+              <div class="blyte-demo-composer-row">
+                <input type="text" class="blyte-demo-input" data-demo-input placeholder="Message acme-api or run ! command..." autocomplete="off" aria-label="Simulated composer input">
+                <button type="submit" class="blyte-demo-send">Send</button>
+              </div>
+              <div class="blyte-demo-composer-hint">! shell · !! quiet · @ file · / cmds</div>
+            </form>
+          </section>
+          <aside class="blyte-demo-inspector" aria-label="Inspector pane">
+            <div class="blyte-demo-pane-head">
+              <div class="blyte-demo-tabs" role="tablist" aria-label="Inspector views">
+                <button type="button" class="blyte-demo-tab" data-demo-inspector-tab="summary" role="tab" aria-selected="false">Summary</button>
+                <button type="button" class="blyte-demo-tab is-active" data-demo-inspector-tab="runs" role="tab" aria-selected="true">Runs</button>
+                <button type="button" class="blyte-demo-tab" data-demo-inspector-tab="map" role="tab" aria-selected="false">Map</button>
+                <button type="button" class="blyte-demo-tab" data-demo-inspector-tab="changes" role="tab" aria-selected="false">Changes (2)</button>
+              </div>
+            </div>
+            <div class="blyte-demo-inspector-body" data-demo-inspector-body>
+              <div class="blyte-demo-card">
+                <div class="blyte-demo-card-head">
+                  <span class="blyte-demo-card-title">RATE_LIMIT</span>
+                  <span class="blyte-demo-pill-muted">running</span>
+                </div>
+                <div class="blyte-demo-progress"><div class="blyte-demo-progress-bar" style="width:68%"></div></div>
+                <span class="blyte-demo-meta">turn 4/6 · editing src/middleware/rate_limit.rs</span>
+              </div>
+              <div class="blyte-demo-card">
+                <div class="blyte-demo-card-head">
+                  <span class="blyte-demo-card-title">DOCS_UPDATE</span>
+                  <span class="blyte-demo-pill-muted">running</span>
+                </div>
+                <div class="blyte-demo-progress"><div class="blyte-demo-progress-bar" style="width:45%"></div></div>
+                <span class="blyte-demo-meta">turn 2/4 · updating docs/api.md</span>
+              </div>
+              <div class="blyte-demo-card">
+                <div class="blyte-demo-card-head">
+                  <span class="blyte-demo-section-label">Active Request</span>
+                  <span class="blyte-demo-meta">blyte/rate-limit</span>
+                </div>
+                <span class="blyte-demo-meta">Disjoint file scopes · 0 merge conflicts</span>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
 ## The two-pane rhythm
 
 Launch `blyte` inside any git repository or plain folder (or pass `--terminal` for the interactive terminal view). On startup, `blyte` checks your provider credentials without spending tokens and surfaces a one-click **Re-authenticate** banner if a login has expired.
