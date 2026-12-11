@@ -496,18 +496,31 @@ pub fn nice_command(program: impl AsRef<std::ffi::OsStr>, nice: i32) -> Command 
 }
 
 /// Commands run on this machine, in the workspace directory.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone)]
 pub struct LocalShell {
     pub profile: Option<Profile>,
     pub tmpdir: Option<PathBuf>,
+    _tmpdir_guard: Option<crate::sandbox::OwnedTmpDir>,
     pub extra_env: Option<Vec<(String, String)>>,
     pub nice: Option<i32>,
 }
+
+impl PartialEq for LocalShell {
+    fn eq(&self, other: &Self) -> bool {
+        self.profile == other.profile
+            && self.tmpdir == other.tmpdir
+            && self.extra_env == other.extra_env
+            && self.nice == other.nice
+    }
+}
+
+impl Eq for LocalShell {}
 
 #[allow(non_upper_case_globals)]
 pub const LocalShell: LocalShell = LocalShell {
     profile: None,
     tmpdir: None,
+    _tmpdir_guard: None,
     extra_env: None,
     nice: None,
 };
@@ -518,6 +531,7 @@ impl LocalShell {
         Self {
             profile: None,
             tmpdir: None,
+            _tmpdir_guard: None,
             extra_env: None,
             nice: None,
         }
@@ -528,6 +542,7 @@ impl LocalShell {
         Self {
             profile: Some(profile.into()),
             tmpdir: None,
+            _tmpdir_guard: None,
             extra_env: None,
             nice: None,
         }
@@ -535,7 +550,11 @@ impl LocalShell {
 
     /// Overrides `TMPDIR` for commands executed by this shell when `tmpdir` is `Some`.
     pub fn with_tmpdir(mut self, tmpdir: Option<PathBuf>) -> Self {
+        let guard = tmpdir
+            .as_deref()
+            .and_then(crate::sandbox::retain_private_temp_dir);
         self.tmpdir = tmpdir;
+        self._tmpdir_guard = guard;
         self
     }
 
@@ -1392,10 +1411,17 @@ pub struct PersistentShell {
     harness: Mutex<Option<Session>>,
     user: Mutex<Option<UserSession>>,
     fallback: Box<dyn Shell>,
+    _tmpdir_guard: Option<crate::sandbox::OwnedTmpDir>,
 }
 
 impl PersistentShell {
     pub fn new(launcher: Launcher) -> Self {
+        let tmpdir_guard = match &launcher {
+            Launcher::Local {
+                tmpdir: Some(dir), ..
+            } => crate::sandbox::retain_private_temp_dir(dir),
+            _ => None,
+        };
         let fallback = launcher.fallback();
         Self {
             launcher,
@@ -1404,6 +1430,7 @@ impl PersistentShell {
             harness: Mutex::new(None),
             user: Mutex::new(None),
             fallback,
+            _tmpdir_guard: tmpdir_guard,
         }
     }
 
@@ -1424,7 +1451,11 @@ impl PersistentShell {
             ..
         } = self.launcher
         {
+            let guard = tmpdir
+                .as_deref()
+                .and_then(crate::sandbox::retain_private_temp_dir);
             *slot = tmpdir;
+            self._tmpdir_guard = guard;
             self.fallback = self.launcher.fallback_with_cancel(self.cancel.clone());
         }
         self

@@ -1086,6 +1086,77 @@ fn create_private_temp_dir(path: &Path) -> Result<bool, String> {
     }
 }
 
+static PRIVATE_TMPDIR_REFS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+
+fn private_tmpdir_refs() -> &'static Mutex<HashMap<PathBuf, usize>> {
+    PRIVATE_TMPDIR_REFS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn normalize_private_tmpdir_key(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[derive(Debug)]
+pub(crate) struct OwnedTmpDir {
+    path: PathBuf,
+}
+
+impl Clone for OwnedTmpDir {
+    fn clone(&self) -> Self {
+        let mut refs = private_tmpdir_refs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = refs.get_mut(&self.path) {
+            *count += 1;
+        }
+        Self {
+            path: self.path.clone(),
+        }
+    }
+}
+
+impl Drop for OwnedTmpDir {
+    fn drop(&mut self) {
+        let mut refs = private_tmpdir_refs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = refs.get_mut(&self.path) {
+            *count -= 1;
+            if *count == 0 {
+                refs.remove(&self.path);
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+    }
+}
+
+fn acquire_private_temp_dir(path: &Path) -> Result<(bool, Option<OwnedTmpDir>), String> {
+    let mut refs = private_tmpdir_refs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let created = create_private_temp_dir(path)?;
+    let key = normalize_private_tmpdir_key(path);
+    if created {
+        *refs.entry(key.clone()).or_insert(0) += 1;
+        Ok((true, Some(OwnedTmpDir { path: key })))
+    } else if let Some(count) = refs.get_mut(&key) {
+        *count += 1;
+        Ok((false, Some(OwnedTmpDir { path: key })))
+    } else {
+        Ok((false, None))
+    }
+}
+
+pub(crate) fn retain_private_temp_dir(path: &Path) -> Option<OwnedTmpDir> {
+    let mut refs = private_tmpdir_refs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let key = normalize_private_tmpdir_key(path);
+    let count = refs.get_mut(&key)?;
+    *count += 1;
+    Some(OwnedTmpDir { path: key })
+}
+
 /// Returns the `.wt/tasks` directory under the main checkout for `root`.
 pub fn conversation_tasks_dir(root: &Path) -> PathBuf {
     main_checkout_root(root).join(".wt").join("tasks")
@@ -1101,16 +1172,31 @@ pub struct ConversationPaths {
 }
 
 /// Sandbox profile and optional private `TMPDIR` for a conversation shell.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ConversationSandbox {
     pub profile: Profile,
     pub tmpdir: Option<PathBuf>,
+    _tmpdir_guard: Option<OwnedTmpDir>,
 }
 
-/// Computes the writable directories for the `--converse` sandbox and creates a private temp
-/// directory under `<root>/.wt/tmp/<pid>` whenever an ancestor of `root` (or `root` itself) had to
-/// be removed from the default list.
-pub fn conversation_paths(root: &Path) -> Result<ConversationPaths, String> {
+impl PartialEq for ConversationSandbox {
+    fn eq(&self, other: &Self) -> bool {
+        self.profile == other.profile && self.tmpdir == other.tmpdir
+    }
+}
+
+impl Eq for ConversationSandbox {}
+
+enum PrivateTmpMode {
+    ComputeOnly,
+    CreateUnmanaged,
+    CreateManaged,
+}
+
+fn conversation_paths_inner(
+    root: &Path,
+    mode: PrivateTmpMode,
+) -> Result<(ConversationPaths, Option<OwnedTmpDir>), String> {
     let root_cmp = canonicalize_or_missing(root)?;
     let common_dir = git_common_dir(root);
     let is_repo = common_dir.is_some();
@@ -1153,7 +1239,7 @@ pub fn conversation_paths(root: &Path) -> Result<ConversationPaths, String> {
         }
     }
 
-    let (tmpdir, created_tmpdir) = if removed {
+    let (tmpdir, created_tmpdir, tmpdir_guard) = if removed {
         let private_tmp = if is_repo {
             root_cmp
                 .join(".wt")
@@ -1189,25 +1275,46 @@ pub fn conversation_paths(root: &Path) -> Result<ConversationPaths, String> {
             };
             grant.join(format!("blyte-{}", std::process::id()))
         };
-        let created = create_private_temp_dir(&private_tmp)?;
+        let (created, guard) = match mode {
+            PrivateTmpMode::ComputeOnly => (false, None),
+            PrivateTmpMode::CreateUnmanaged => {
+                let _lock = private_tmpdir_refs()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                (create_private_temp_dir(&private_tmp)?, None)
+            }
+            PrivateTmpMode::CreateManaged => acquire_private_temp_dir(&private_tmp)?,
+        };
         allowed.push(private_tmp.clone());
-        (Some(private_tmp), created)
+        (Some(private_tmp), created, guard)
     } else {
-        (None, false)
+        (None, false, None)
     };
 
-    Ok(ConversationPaths {
-        allowed,
-        tmpdir,
-        created_tmpdir,
-    })
+    Ok((
+        ConversationPaths {
+            allowed,
+            tmpdir,
+            created_tmpdir,
+        },
+        tmpdir_guard,
+    ))
+}
+
+/// Computes the writable directories for the `--converse` sandbox and creates a private temp
+/// directory under `<root>/.wt/tmp/<pid>` whenever an ancestor of `root` (or `root` itself) had to
+/// be removed from the default list.
+pub fn conversation_paths(root: &Path) -> Result<ConversationPaths, String> {
+    Ok(conversation_paths_inner(root, PrivateTmpMode::CreateUnmanaged)?.0)
 }
 
 /// Returns the writable directories allowed for the `--converse` sandboxed shell:
 /// `.wt/tasks` under the main checkout, system temporary directories, and common developer caches,
 /// excluding any entry that is `root` or an ancestor of it.
 pub fn conversation_allowed(root: &Path) -> Result<Vec<PathBuf>, String> {
-    Ok(conversation_paths(root)?.allowed)
+    Ok(conversation_paths_inner(root, PrivateTmpMode::ComputeOnly)?
+        .0
+        .allowed)
 }
 
 fn path_exists(path: &Path) -> Result<bool, String> {
@@ -1309,6 +1416,7 @@ fn confine_linux_sandbox(
     allow_read: &[PathBuf],
     network: bool,
     existing_tmpdir: Option<PathBuf>,
+    existing_tmpdir_guard: Option<OwnedTmpDir>,
 ) -> Result<ConversationSandbox, String> {
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
@@ -1386,7 +1494,7 @@ fn confine_linux_sandbox(
     };
     let mut confined = grants::confine_grants(write, read, &rules)?;
 
-    let tmpdir = if !confined.dropped_temp.is_empty() && existing_tmpdir.is_none() {
+    let (tmpdir, tmpdir_guard) = if !confined.dropped_temp.is_empty() && existing_tmpdir.is_none() {
         let mut candidates = Vec::new();
         if let Some(tmp) = env_tmpdir {
             candidates.push(tmp);
@@ -1394,11 +1502,11 @@ fn confine_linux_sandbox(
         candidates.push(PathBuf::from("/tmp"));
         candidates.push(PathBuf::from("/var/tmp"));
         let chosen = grants::choose_private_tmp(&candidates, &confined.dropped_temp, &protected)?;
-        create_private_temp_dir(&chosen)?;
+        let (_, guard) = acquire_private_temp_dir(&chosen)?;
         confined.write.push(chosen.clone());
-        Some(chosen)
+        (Some(chosen), guard)
     } else {
-        existing_tmpdir
+        (existing_tmpdir, existing_tmpdir_guard)
     };
 
     Ok(ConversationSandbox {
@@ -1408,6 +1516,7 @@ fn confine_linux_sandbox(
             block_tcp: !network,
         },
         tmpdir,
+        _tmpdir_guard: tmpdir_guard,
     })
 }
 
@@ -1419,7 +1528,7 @@ pub fn conversation_sandbox_with_edits(
     network: bool,
     edit_worktrees: &[PathBuf],
 ) -> Result<ConversationSandbox, String> {
-    let paths = conversation_paths(root)?;
+    let (paths, tmpdir_guard) = conversation_paths_inner(root, PrivateTmpMode::CreateManaged)?;
     #[cfg(target_os = "macos")]
     {
         let deny_read = match std::env::var_os("HOME") {
@@ -1442,6 +1551,7 @@ pub fn conversation_sandbox_with_edits(
         Ok(ConversationSandbox {
             profile: Profile::Seatbelt(deny_unix_sockets(profiled, &current_agent_sockets())),
             tmpdir: paths.tmpdir,
+            _tmpdir_guard: tmpdir_guard,
         })
     }
     #[cfg(not(target_os = "macos"))]
@@ -1460,7 +1570,7 @@ pub fn conversation_sandbox_with_edits(
         let mut write = paths.allowed;
         write.extend(edit_worktrees.iter().cloned());
         let read = read_allowed(home_path, &extra_read);
-        confine_linux_sandbox(write, read, allow_read, network, paths.tmpdir)
+        confine_linux_sandbox(write, read, allow_read, network, paths.tmpdir, tmpdir_guard)
     }
 }
 
@@ -1857,6 +1967,7 @@ pub fn default_sandbox_net(
         Ok(ConversationSandbox {
             profile: default_profile_net(root, allow_read, network),
             tmpdir: None,
+            _tmpdir_guard: None,
         })
     }
     #[cfg(not(target_os = "macos"))]
@@ -1865,7 +1976,7 @@ pub fn default_sandbox_net(
         let home_path = home.as_ref().filter(|h| !h.is_empty()).map(Path::new);
         let write = default_allowed(root);
         let read = read_allowed(home_path, allow_read);
-        confine_linux_sandbox(write, read, allow_read, network, None)
+        confine_linux_sandbox(write, read, allow_read, network, None, None)
     }
 }
 
