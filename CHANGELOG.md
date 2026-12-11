@@ -1,3 +1,9 @@
+## v0.156.0 (2026-12-11)
+
+### Feat
+
+- **surface,config**: replace boolean YOLO with Ask, Trusted, and Auto permission modes (#774)
+
 ## v0.155.0 (2026-12-10)
 
 ### Feat
