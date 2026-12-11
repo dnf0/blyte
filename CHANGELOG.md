@@ -1,3 +1,9 @@
+## v0.156.1 (2026-12-11)
+
+### Fix
+
+- **surface**: remove manual Push/Open PR buttons from Inspector and prevent narrow top-bar overlap (#776)
+
 ## v0.156.0 (2026-12-11)
 
 ### Feat
