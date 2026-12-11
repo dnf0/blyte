@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -255,18 +255,41 @@ struct CachedStartFile {
     info: RawStartRunInfo,
 }
 
+const START_INDEX_MTIME_SAFETY_WINDOW: Duration = Duration::from_secs(2);
+const START_INDEX_CACHE_MAX_ENTRIES: usize = 256;
+
+#[derive(Clone)]
+struct CachedStartIndex {
+    dir_mtime: SystemTime,
+    index: Arc<StartIndex>,
+}
+
+type StartIndexCacheMap = HashMap<(PathBuf, bool), CachedStartIndex>;
+
 static START_FILE_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedStartFile>>> = OnceLock::new();
+static START_INDEX_CACHE: OnceLock<Mutex<StartIndexCacheMap>> = OnceLock::new();
 static COMMIT_SUBJECT_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
 fn start_file_cache() -> &'static Mutex<HashMap<PathBuf, CachedStartFile>> {
     START_FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn start_index_cache() -> &'static Mutex<StartIndexCacheMap> {
+    START_INDEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn commit_subject_cache() -> &'static Mutex<HashMap<String, String>> {
     COMMIT_SUBJECT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-#[derive(Clone)]
+#[cfg(test)]
+fn clear_start_index_cache() {
+    if let Ok(mut cache) = start_index_cache().lock() {
+        cache.clear();
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct StartRunInfo {
     id: String,
     request: Option<String>,
@@ -395,6 +418,19 @@ fn lock_start_file_cache(
         .map_err(|_| "start file cache lock is poisoned".to_string())
 }
 
+fn lock_start_index_cache(
+    cache: &Mutex<StartIndexCacheMap>,
+) -> Result<MutexGuard<'_, StartIndexCacheMap>, String> {
+    cache
+        .lock()
+        .map_err(|_| "start index cache lock is poisoned".to_string())
+}
+
+fn is_dir_mtime_stable(dir_mtime: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(dir_mtime)
+        .is_ok_and(|age| age >= START_INDEX_MTIME_SAFETY_WINDOW)
+}
+
 fn lock_commit_subject_cache(
     cache: &Mutex<HashMap<String, String>>,
 ) -> Result<MutexGuard<'_, HashMap<String, String>>, String> {
@@ -461,17 +497,18 @@ fn parse_start_file(wt_dir: &Path, path: &Path) -> Result<StartRunInfo, String> 
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct StartIndex {
     runs: Vec<StartRunInfo>,
     by_request: BTreeMap<String, Vec<usize>>,
 }
 
 impl StartIndex {
-    fn load(wt_dir: &Path, metrics: &mut PollMetrics) -> Result<Self, String> {
+    fn load(wt_dir: &Path, metrics: &mut PollMetrics) -> Result<Arc<Self>, String> {
         Self::load_inner(wt_dir, None, false, metrics)
     }
 
-    fn load_lenient(wt_dir: &Path, metrics: &mut PollMetrics) -> Result<Self, String> {
+    fn load_lenient(wt_dir: &Path, metrics: &mut PollMetrics) -> Result<Arc<Self>, String> {
         Self::load_inner(wt_dir, None, true, metrics)
     }
 
@@ -479,7 +516,7 @@ impl StartIndex {
         wt_dir: &Path,
         target_request: &str,
         metrics: &mut PollMetrics,
-    ) -> Result<Self, String> {
+    ) -> Result<Arc<Self>, String> {
         Self::load_inner(wt_dir, Some(target_request), false, metrics)
     }
 
@@ -488,15 +525,54 @@ impl StartIndex {
         target_request: Option<&str>,
         lenient: bool,
         metrics: &mut PollMetrics,
-    ) -> Result<Self, String> {
+    ) -> Result<Arc<Self>, String> {
+        Self::load_inner_with_cache(
+            start_index_cache(),
+            wt_dir,
+            target_request,
+            lenient,
+            SystemTime::now(),
+            metrics,
+        )
+    }
+
+    fn load_inner_with_cache(
+        cache_lock: &Mutex<StartIndexCacheMap>,
+        wt_dir: &Path,
+        target_request: Option<&str>,
+        lenient: bool,
+        now: SystemTime,
+        metrics: &mut PollMetrics,
+    ) -> Result<Arc<Self>, String> {
+        let dir_mtime = std::fs::metadata(wt_dir)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        let stable_mtime = dir_mtime.filter(|&mtime| is_dir_mtime_stable(mtime, now));
+
+        if let Some(mtime) = stable_mtime {
+            let cache = lock_start_index_cache(cache_lock)?;
+            if let Some(entry) = cache.get(&(wt_dir.to_path_buf(), lenient)) {
+                if entry.dir_mtime == mtime {
+                    return Ok(Arc::clone(&entry.index));
+                }
+            }
+            if lenient {
+                if let Some(entry) = cache.get(&(wt_dir.to_path_buf(), false)) {
+                    if entry.dir_mtime == mtime {
+                        return Ok(Arc::clone(&entry.index));
+                    }
+                }
+            }
+        }
+
         metrics.start_dir_scans += 1;
         let read_dir = match std::fs::read_dir(wt_dir) {
             Ok(rd) => rd,
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Ok(Self {
+                return Ok(Arc::new(Self {
                     runs: Vec::new(),
                     by_request: BTreeMap::new(),
-                });
+                }));
             }
             Err(e) => return Err(format!("failed to read {}: {e}", wt_dir.display())),
         };
@@ -520,11 +596,13 @@ impl StartIndex {
 
         let mut deduped: Vec<RawStartRunInfo> = Vec::with_capacity(start_paths.len());
         let mut seen_lower: HashMap<String, usize> = HashMap::new();
+        let mut skipped_broken = false;
         for path in start_paths {
             let raw = match parse_start_file_cached(&path, metrics) {
                 Ok(raw) => raw,
                 Err(err) => {
                     if lenient {
+                        skipped_broken = true;
                         continue;
                     }
                     if let Some(target_req) = target_request {
@@ -534,6 +612,7 @@ impl StartIndex {
                                     "blyte: warning: skipping broken start file {} (unrelated to request {target_req}): {err}",
                                     path.display()
                                 );
+                                skipped_broken = true;
                                 continue;
                             }
                         }
@@ -574,7 +653,25 @@ impl StartIndex {
                 is_research,
             });
         }
-        Ok(Self { runs, by_request })
+        let index = Arc::new(Self { runs, by_request });
+        if let Some(mtime) = stable_mtime {
+            let can_cache = target_request.is_none() || (!lenient && !skipped_broken);
+            if can_cache {
+                let mut cache = lock_start_index_cache(cache_lock)?;
+                let cache_key = (wt_dir.to_path_buf(), lenient);
+                if cache.len() >= START_INDEX_CACHE_MAX_ENTRIES && !cache.contains_key(&cache_key) {
+                    cache.clear();
+                }
+                cache.insert(
+                    cache_key,
+                    CachedStartIndex {
+                        dir_mtime: mtime,
+                        index: Arc::clone(&index),
+                    },
+                );
+            }
+        }
+        Ok(index)
     }
 
     fn request_runs(&self, request: &str) -> Vec<&StartRunInfo> {
@@ -1127,9 +1224,9 @@ pub fn owned_run_ids_in(records_dir: &Path, surface_id: &str) -> Result<HashSet<
     let mut metrics = PollMetrics::default();
     let index = StartIndex::load(records_dir, &mut metrics)?;
     let mut ids = HashSet::new();
-    for info in index.runs {
+    for info in &index.runs {
         if info.surface.as_deref() == Some(surface_id) {
-            ids.insert(info.id);
+            ids.insert(info.id.clone());
         }
     }
     Ok(ids)
@@ -4419,6 +4516,360 @@ mod tests {
             err.contains("reconcile lock")
                 && err.contains("poisoned")
                 && err.contains("req-poison"),
+            "unexpected error: {err}"
+        );
+    }
+
+    fn set_dir_mtime(dir: &Path, mtime: SystemTime) {
+        std::fs::File::open(dir)
+            .expect("open dir")
+            .set_modified(mtime)
+            .expect("set dir mtime");
+    }
+
+    #[test]
+    fn start_index_cache_hits_past_safety_window_and_skips_within_window() {
+        let repo = init_repo();
+        let surface_id = "s0000000000000010";
+        write_start_record(repo.path(), "SI1", "req-cache-1", surface_id, 100);
+        write_start_record(repo.path(), "SI2", "req-cache-2", surface_id, 200);
+        let wt_dir = repo.path().join(".wt");
+        let dir_mtime = std::fs::metadata(&wt_dir)
+            .expect("wt metadata")
+            .modified()
+            .expect("wt mtime");
+        let cache = Mutex::new(StartIndexCacheMap::new());
+
+        let within_window = dir_mtime + Duration::from_secs(1);
+        let mut metrics_in_window_1 = PollMetrics::default();
+        let idx_in_window_1 = StartIndex::load_inner_with_cache(
+            &cache,
+            &wt_dir,
+            None,
+            false,
+            within_window,
+            &mut metrics_in_window_1,
+        )
+        .expect("first within-window load");
+        assert_eq!(metrics_in_window_1.start_dir_scans, 1);
+        assert_eq!(metrics_in_window_1.start_file_parses, 2);
+
+        let mut metrics_in_window_2 = PollMetrics::default();
+        let idx_in_window_2 = StartIndex::load_inner_with_cache(
+            &cache,
+            &wt_dir,
+            None,
+            false,
+            within_window,
+            &mut metrics_in_window_2,
+        )
+        .expect("second within-window load");
+        assert_eq!(metrics_in_window_2.start_dir_scans, 1);
+        assert_eq!(metrics_in_window_2.start_file_parses, 0);
+        assert_eq!(idx_in_window_1.as_ref(), idx_in_window_2.as_ref());
+
+        let past_window = dir_mtime + START_INDEX_MTIME_SAFETY_WINDOW + Duration::from_secs(1);
+        let mut metrics_cold = PollMetrics::default();
+        let idx_cold = StartIndex::load_inner_with_cache(
+            &cache,
+            &wt_dir,
+            None,
+            false,
+            past_window,
+            &mut metrics_cold,
+        )
+        .expect("cold stable load");
+        assert_eq!(metrics_cold.start_dir_scans, 1);
+        assert_eq!(metrics_cold.start_file_parses, 0);
+
+        let mut metrics_hit = PollMetrics::default();
+        let idx_hit = StartIndex::load_inner_with_cache(
+            &cache,
+            &wt_dir,
+            None,
+            false,
+            past_window,
+            &mut metrics_hit,
+        )
+        .expect("cached stable load");
+        assert_eq!(metrics_hit.start_dir_scans, 0);
+        assert_eq!(metrics_hit.start_file_parses, 0);
+        assert_eq!(idx_cold.as_ref(), idx_hit.as_ref());
+        assert!(Arc::ptr_eq(&idx_cold, &idx_hit));
+
+        let aged_mtime = SystemTime::now() - Duration::from_secs(10);
+        set_dir_mtime(&wt_dir, aged_mtime);
+        clear_start_index_cache();
+
+        let mut global_m1 = PollMetrics::default();
+        let global_1 = StartIndex::load(&wt_dir, &mut global_m1).expect("global load 1");
+        assert_eq!(global_m1.start_dir_scans, 1);
+
+        let mut global_m2 = PollMetrics::default();
+        let global_2 = StartIndex::load(&wt_dir, &mut global_m2).expect("global load 2");
+        assert_eq!(global_m2.start_dir_scans, 0);
+        assert_eq!(global_m2.start_file_parses, 0);
+        assert_eq!(global_1.as_ref(), global_2.as_ref());
+
+        clear_start_index_cache();
+        let mut global_m3 = PollMetrics::default();
+        let _ = StartIndex::load(&wt_dir, &mut global_m3).expect("global load after clear");
+        assert_eq!(global_m3.start_dir_scans, 1);
+    }
+
+    #[test]
+    fn start_index_cache_invalidates_on_new_start_or_report_file() {
+        let repo = init_repo();
+        let surface_id = "s0000000000000011";
+        write_start_record(repo.path(), "INV1", "req-inv-1", surface_id, 100);
+        let wt_dir = repo.path().join(".wt");
+        let cache = Mutex::new(StartIndexCacheMap::new());
+
+        let old_mtime = SystemTime::now() - Duration::from_secs(10);
+        set_dir_mtime(&wt_dir, old_mtime);
+
+        let mut m1 = PollMetrics::default();
+        let idx1 = StartIndex::load_inner_with_cache(
+            &cache,
+            &wt_dir,
+            None,
+            false,
+            SystemTime::now(),
+            &mut m1,
+        )
+        .expect("initial load");
+        assert_eq!(m1.start_dir_scans, 1);
+        assert_eq!(idx1.runs.len(), 1);
+        assert!(!idx1.runs[0].is_research);
+
+        let mut m2 = PollMetrics::default();
+        let idx2 = StartIndex::load_inner_with_cache(
+            &cache,
+            &wt_dir,
+            None,
+            false,
+            SystemTime::now(),
+            &mut m2,
+        )
+        .expect("cached load");
+        assert_eq!(m2.start_dir_scans, 0);
+        assert_eq!(m2.start_file_parses, 0);
+        assert_eq!(idx1.as_ref(), idx2.as_ref());
+
+        write_start_record(repo.path(), "INV2", "req-inv-2", surface_id, 200);
+        let new_mtime = std::fs::metadata(&wt_dir)
+            .expect("wt metadata after INV2")
+            .modified()
+            .expect("wt mtime after INV2");
+        assert_ne!(new_mtime, old_mtime);
+
+        let mut m3 = PollMetrics::default();
+        let idx3 = StartIndex::load_inner_with_cache(
+            &cache,
+            &wt_dir,
+            None,
+            false,
+            SystemTime::now(),
+            &mut m3,
+        )
+        .expect("load after new start file");
+        assert_eq!(m3.start_dir_scans, 1);
+        assert_eq!(idx3.runs.len(), 2);
+        assert!(idx3.runs.iter().any(|r| r.id == "INV2"));
+
+        let aged_mtime = SystemTime::now() - Duration::from_secs(10);
+        set_dir_mtime(&wt_dir, aged_mtime);
+
+        let mut m4 = PollMetrics::default();
+        let _ = StartIndex::load_inner_with_cache(
+            &cache,
+            &wt_dir,
+            None,
+            false,
+            SystemTime::now(),
+            &mut m4,
+        )
+        .expect("populate cache before report");
+        assert_eq!(m4.start_dir_scans, 1);
+
+        let mut m5 = PollMetrics::default();
+        let idx5 = StartIndex::load_inner_with_cache(
+            &cache,
+            &wt_dir,
+            None,
+            false,
+            SystemTime::now(),
+            &mut m5,
+        )
+        .expect("cache hit before report");
+        assert_eq!(m5.start_dir_scans, 0);
+        assert_eq!(m5.start_file_parses, 0);
+        assert!(idx5
+            .runs
+            .iter()
+            .find(|r| r.id == "INV1")
+            .is_some_and(|r| !r.is_research));
+
+        std::fs::write(wt_dir.join("INV1.report.md"), "# Research Report\n")
+            .expect("write report.md");
+        let after_report_mtime = std::fs::metadata(&wt_dir)
+            .expect("wt metadata after report")
+            .modified()
+            .expect("wt mtime after report");
+        assert_ne!(after_report_mtime, aged_mtime);
+
+        let mut m6 = PollMetrics::default();
+        let idx6 = StartIndex::load_inner_with_cache(
+            &cache,
+            &wt_dir,
+            None,
+            false,
+            SystemTime::now(),
+            &mut m6,
+        )
+        .expect("load after report.md");
+        assert_eq!(m6.start_dir_scans, 1);
+        assert!(idx6
+            .runs
+            .iter()
+            .find(|r| r.id == "INV1")
+            .is_some_and(|r| r.is_research));
+    }
+
+    #[test]
+    fn start_index_load_for_request_reuses_cached_index_and_skips_unrelated_broken_on_miss() {
+        let repo = init_repo();
+        let surface_id = "s0000000000000012";
+        write_start_record(repo.path(), "FR1", "req-target", surface_id, 100);
+        write_start_record(repo.path(), "FR2", "req-other", surface_id, 200);
+        let wt_dir = repo.path().join(".wt");
+        let cache = Mutex::new(StartIndexCacheMap::new());
+
+        let old_mtime = SystemTime::now() - Duration::from_secs(10);
+        set_dir_mtime(&wt_dir, old_mtime);
+
+        let mut m_full = PollMetrics::default();
+        let full = StartIndex::load_inner_with_cache(
+            &cache,
+            &wt_dir,
+            None,
+            false,
+            SystemTime::now(),
+            &mut m_full,
+        )
+        .expect("full load");
+        assert_eq!(m_full.start_dir_scans, 1);
+        assert_eq!(m_full.start_file_parses, 2);
+
+        let mut m_req_hit = PollMetrics::default();
+        let req_hit = StartIndex::load_inner_with_cache(
+            &cache,
+            &wt_dir,
+            Some("req-target"),
+            false,
+            SystemTime::now(),
+            &mut m_req_hit,
+        )
+        .expect("load_for_request cache hit");
+        assert_eq!(m_req_hit.start_dir_scans, 0);
+        assert_eq!(m_req_hit.start_file_parses, 0);
+        assert_eq!(full.as_ref(), req_hit.as_ref());
+        assert!(Arc::ptr_eq(&full, &req_hit));
+
+        std::fs::write(
+            wt_dir.join("BROKEN.start.json"),
+            r#"{"id":"BROKEN","request":"req-other","started_at":"invalid"}"#,
+        )
+        .expect("write broken start");
+        let aged_after_broken = SystemTime::now() - Duration::from_secs(5);
+        set_dir_mtime(&wt_dir, aged_after_broken);
+
+        let mut m_req_miss = PollMetrics::default();
+        let req_miss = StartIndex::load_inner_with_cache(
+            &cache,
+            &wt_dir,
+            Some("req-target"),
+            false,
+            SystemTime::now(),
+            &mut m_req_miss,
+        )
+        .expect("load_for_request should skip unrelated broken file");
+        assert_eq!(m_req_miss.start_dir_scans, 1);
+        let target_ids: Vec<&str> = req_miss
+            .request_runs("req-target")
+            .into_iter()
+            .map(|r| r.id.as_str())
+            .collect();
+        assert_eq!(target_ids, vec!["FR1"]);
+
+        let mut m_full_err = PollMetrics::default();
+        let full_err = StartIndex::load_inner_with_cache(
+            &cache,
+            &wt_dir,
+            None,
+            false,
+            SystemTime::now(),
+            &mut m_full_err,
+        )
+        .expect_err("full load must still fail on broken start file");
+        assert_eq!(m_full_err.start_dir_scans, 1);
+        assert!(
+            full_err.contains("BROKEN.start.json"),
+            "unexpected error: {full_err}"
+        );
+
+        let mut m_other_err = PollMetrics::default();
+        let other_err = StartIndex::load_inner_with_cache(
+            &cache,
+            &wt_dir,
+            Some("req-other"),
+            false,
+            SystemTime::now(),
+            &mut m_other_err,
+        )
+        .expect_err("load_for_request for broken file's request must fail");
+        assert_eq!(m_other_err.start_dir_scans, 1);
+        assert!(
+            other_err.contains("BROKEN.start.json"),
+            "unexpected error: {other_err}"
+        );
+    }
+
+    #[test]
+    fn poisoned_start_index_cache_returns_error() {
+        let repo = init_repo();
+        write_start_record(
+            repo.path(),
+            "PI1",
+            "req-poison-idx",
+            "s0000000000000013",
+            10,
+        );
+        let wt_dir = repo.path().join(".wt");
+        let dir_mtime = std::fs::metadata(&wt_dir)
+            .expect("wt metadata")
+            .modified()
+            .expect("wt mtime");
+        let poisoned = Arc::new(Mutex::new(StartIndexCacheMap::new()));
+        let poisoned_t = Arc::clone(&poisoned);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_t.lock().expect("lock before panic");
+            panic!("poison start index cache");
+        })
+        .join();
+
+        let mut metrics = PollMetrics::default();
+        let err = StartIndex::load_inner_with_cache(
+            &poisoned,
+            &wt_dir,
+            None,
+            false,
+            dir_mtime + START_INDEX_MTIME_SAFETY_WINDOW + Duration::from_secs(1),
+            &mut metrics,
+        )
+        .expect_err("poisoned start index cache must fail");
+        assert!(
+            err.contains("start index cache") && err.contains("poisoned"),
             "unexpected error: {err}"
         );
     }
