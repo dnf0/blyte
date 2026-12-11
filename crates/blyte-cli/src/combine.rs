@@ -312,7 +312,8 @@ fn run_combine_inner(
     let record_path = combined_dir.join(format!("{request}.json"));
 
     let repo_dirs = dirs.unwrap_or_else(|| resolve_repo_dirs(root));
-    let starting = resolve_starting_refs(root, runs, &branch)?;
+    let existing_record = load_record(&record_path)?;
+    let starting = resolve_starting_refs(root, runs, &branch, existing_record.as_ref())?;
     let ordered = starting.ordered;
     let group_base = starting.group_base;
     let base_shas = starting.base_shas;
@@ -320,8 +321,6 @@ fn run_combine_inner(
     let mut precomputed_commits = starting.precomputed_commits;
     let combined_runs = starting.combined_runs;
     let existing_branch_tip = starting.existing_branch_tip;
-
-    let existing_record = load_record(&record_path)?;
 
     if existing_branch_tip.is_some() && existing_record.is_none() {
         return Err(format!(
@@ -815,6 +814,143 @@ fn parent_run_id<'a>(run: &'a RunMeta, run_ids: &BTreeSet<&str>) -> Option<&'a s
     }
 }
 
+fn is_own_combined_branch_base(
+    run: &RunMeta,
+    branch: &str,
+    base_sha: &str,
+    existing_commits: &HashSet<&str>,
+) -> bool {
+    if let Some(base) = run.base.as_deref() {
+        let clean = base.strip_prefix("refs/heads/").unwrap_or(base);
+        if clean == branch {
+            return true;
+        }
+    }
+    existing_commits.contains(base_sha)
+}
+
+fn add_same_request_combined_parents<'a>(
+    runs: &'a [RunMeta],
+    run_ids: &BTreeSet<&'a str>,
+    branch: &str,
+    base_shas: &HashMap<String, String>,
+    existing_record: Option<&CombineRecord>,
+    extra_parents: &mut HashMap<String, BTreeSet<String>>,
+) {
+    let existing_commits: HashSet<&str> = existing_record
+        .map(|rec| rec.commits.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+
+    let followup_ids: HashSet<&'a str> = runs
+        .iter()
+        .filter(|run| {
+            is_own_combined_branch_base(run, branch, &base_shas[&run.id], &existing_commits)
+        })
+        .map(|run| run.id.as_str())
+        .collect();
+    if followup_ids.is_empty() {
+        return;
+    }
+
+    let mut children: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+    for run in runs {
+        if let Some(parent) = parent_run_id(run, run_ids) {
+            if let Some(&parent_ref) = run_ids.get(parent) {
+                children
+                    .entry(parent_ref)
+                    .or_default()
+                    .push(run.id.as_str());
+            }
+        }
+        if let Some(parents) = extra_parents.get(&run.id) {
+            for parent in parents {
+                if let Some(&parent_ref) = run_ids.get(parent.as_str()) {
+                    children
+                        .entry(parent_ref)
+                        .or_default()
+                        .push(run.id.as_str());
+                }
+            }
+        }
+    }
+
+    let mut followup_closure: HashSet<&'a str> = HashSet::new();
+    let mut stack: Vec<&'a str> = followup_ids.iter().copied().collect();
+    while let Some(id) = stack.pop() {
+        if followup_closure.insert(id) {
+            if let Some(kids) = children.get(id) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+    }
+
+    let earlier_ids: Vec<&'a str> = runs
+        .iter()
+        .map(|r| r.id.as_str())
+        .filter(|id| !followup_closure.contains(id))
+        .collect();
+
+    for &fid in &followup_ids {
+        for &parent_id in &earlier_ids {
+            if extra_parents
+                .entry(fid.to_string())
+                .or_default()
+                .insert(parent_id.to_string())
+            {
+                children.entry(parent_id).or_default().push(fid);
+            }
+        }
+    }
+
+    if let Some(rec) = existing_record {
+        let prev_pos: HashMap<&str, usize> = rec
+            .runs
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.id.as_str(), i))
+            .collect();
+        let mut followups_ordered: Vec<&'a str> = followup_ids.iter().copied().collect();
+        followups_ordered.sort_by_key(|id| (prev_pos.get(id).copied().unwrap_or(usize::MAX), *id));
+        for fid in followups_ordered {
+            let candidates: Vec<&'a str> = if let Some(&f_pos) = prev_pos.get(fid) {
+                rec.runs[..f_pos]
+                    .iter()
+                    .filter_map(|r| run_ids.get(r.id.as_str()).copied())
+                    .collect()
+            } else if existing_commits.contains(base_shas[fid].as_str()) {
+                rec.runs
+                    .iter()
+                    .filter_map(|r| run_ids.get(r.id.as_str()).copied())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if candidates.is_empty() {
+                continue;
+            }
+            let mut reachable: HashSet<&'a str> = HashSet::new();
+            let mut dfs: Vec<&'a str> = vec![fid];
+            while let Some(node) = dfs.pop() {
+                if reachable.insert(node) {
+                    if let Some(kids) = children.get(node) {
+                        dfs.extend(kids.iter().copied());
+                    }
+                }
+            }
+            for parent_id in candidates {
+                if !reachable.contains(parent_id)
+                    && extra_parents
+                        .entry(fid.to_string())
+                        .or_default()
+                        .insert(parent_id.to_string())
+                {
+                    children.entry(parent_id).or_default().push(fid);
+                }
+            }
+        }
+    }
+}
+
 fn order_runs(
     runs: Vec<RunMeta>,
     extra_parents: &HashMap<String, BTreeSet<String>>,
@@ -897,6 +1033,7 @@ fn resolve_starting_refs(
     root: &Path,
     runs: Vec<RunMeta>,
     branch: &str,
+    existing_record: Option<&CombineRecord>,
 ) -> Result<StartingRefs, String> {
     let run_ids: BTreeSet<&str> = runs.iter().map(|r| r.id.as_str()).collect();
     let mut base_specs: Vec<(String, String, String)> = Vec::new();
@@ -1020,6 +1157,15 @@ fn resolve_starting_refs(
                 }
             }
         }
+
+        add_same_request_combined_parents(
+            &runs,
+            &run_ids,
+            branch,
+            &base_shas,
+            existing_record,
+            &mut extra_parents,
+        );
 
         let (ordered, root_ids) = order_runs(runs, &extra_parents)?;
         let root_bases: Vec<(String, u64, String)> = ordered

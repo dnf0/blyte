@@ -493,3 +493,403 @@ fn unrelated_orphan_bases_fail_with_error() {
     );
     assert!(!root.join(".wt/combined/req-orphan.json").exists());
 }
+
+#[test]
+fn same_request_followup_on_combined_branch_keeps_main_base_without_duplicating_commits() {
+    let (dir, c1) = init_repo("test -f a.txt && test -f b.txt");
+    let root = dir.path();
+
+    create_run_branch(
+        root,
+        "R1",
+        "req-self-base",
+        "main",
+        100,
+        &[("a.txt", "from r1\n", "add a")],
+    );
+    create_run_branch(
+        root,
+        "R2",
+        "req-self-base",
+        "main",
+        150,
+        &[("b.txt", "from r2\n", "add b")],
+    );
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code1 = combine_in(root, "req-self-base", &mut out, &mut err);
+    assert_eq!(code1, 0, "stderr: {}", String::from_utf8_lossy(&err));
+
+    create_run_branch(
+        root,
+        "F1",
+        "req-self-base",
+        "blyte/req-self-base",
+        200,
+        &[
+            ("a.txt", "from r1\nfollowup f1\n", "extend a in f1"),
+            ("c.txt", "from f1\n", "add c"),
+        ],
+    );
+
+    out.clear();
+    err.clear();
+    let code2 = combine_in(root, "req-self-base", &mut out, &mut err);
+    assert_eq!(code2, 0, "stderr: {}", String::from_utf8_lossy(&err));
+
+    let record: CombineRecord = serde_json::from_str(
+        &std::fs::read_to_string(root.join(".wt/combined/req-self-base.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record.state, CombineState::Combined);
+    assert_eq!(record.base, c1);
+    assert_eq!(record.commits.len(), 4);
+    let ids: Vec<&str> = record.runs.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["R1", "R2", "F1"]);
+
+    let subjects = git(
+        root,
+        &[
+            "log",
+            "--reverse",
+            "--format=%s",
+            &format!("{c1}..blyte/req-self-base"),
+        ],
+    );
+    assert_eq!(subjects, "add a\nadd b\nextend a in f1\nadd c");
+
+    let combine_wt = root.join(".wt/combine-req-self-base");
+    assert_eq!(
+        std::fs::read_to_string(combine_wt.join("a.txt")).unwrap(),
+        "from r1\nfollowup f1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(combine_wt.join("b.txt")).unwrap(),
+        "from r2\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(combine_wt.join("c.txt")).unwrap(),
+        "from f1\n"
+    );
+}
+
+#[test]
+fn sequential_same_request_followups_on_combined_branch_combine_in_order() {
+    let (dir, c1) = init_repo("test -f a.txt");
+    let root = dir.path();
+
+    create_run_branch(
+        root,
+        "R1",
+        "req-multi-self",
+        "main",
+        100,
+        &[("a.txt", "v1\n", "add a v1")],
+    );
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    assert_eq!(
+        combine_in(root, "req-multi-self", &mut out, &mut err),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+
+    create_run_branch(
+        root,
+        "Z1",
+        "req-multi-self",
+        "blyte/req-multi-self",
+        200,
+        &[("a.txt", "v1\nv2\n", "update a v2")],
+    );
+
+    out.clear();
+    err.clear();
+    assert_eq!(
+        combine_in(root, "req-multi-self", &mut out, &mut err),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+
+    create_run_branch(
+        root,
+        "A2",
+        "req-multi-self",
+        "refs/heads/blyte/req-multi-self",
+        200,
+        &[("a.txt", "v1\nv2\nv3\n", "update a v3")],
+    );
+
+    out.clear();
+    err.clear();
+    assert_eq!(
+        combine_in(root, "req-multi-self", &mut out, &mut err),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+
+    let record: CombineRecord = serde_json::from_str(
+        &std::fs::read_to_string(root.join(".wt/combined/req-multi-self.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record.state, CombineState::Combined);
+    assert_eq!(record.base, c1);
+    assert_eq!(record.commits.len(), 3);
+    let ids: Vec<&str> = record.runs.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["R1", "Z1", "A2"]);
+
+    let subjects = git(
+        root,
+        &[
+            "log",
+            "--reverse",
+            "--format=%s",
+            &format!("{c1}..blyte/req-multi-self"),
+        ],
+    );
+    assert_eq!(subjects, "add a v1\nupdate a v2\nupdate a v3");
+
+    let combine_wt = root.join(".wt/combine-req-multi-self");
+    assert_eq!(
+        std::fs::read_to_string(combine_wt.join("a.txt")).unwrap(),
+        "v1\nv2\nv3\n"
+    );
+
+    let tip_before = git(root, &["rev-parse", "blyte/req-multi-self"]);
+    out.clear();
+    err.clear();
+    assert_eq!(combine_in(root, "req-multi-self", &mut out, &mut err), 0);
+    assert_eq!(
+        git(root, &["rev-parse", "blyte/req-multi-self"]),
+        tip_before
+    );
+}
+
+#[test]
+fn followup_stacked_on_wip_of_combined_branch_followup_combines_in_order() {
+    let (dir, c1) = init_repo("test -f a.txt");
+    let root = dir.path();
+
+    create_run_branch(
+        root,
+        "R1",
+        "req-wip-on-self",
+        "main",
+        100,
+        &[("a.txt", "line1\n", "add a")],
+    );
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    assert_eq!(
+        combine_in(root, "req-wip-on-self", &mut out, &mut err),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+
+    create_run_branch(
+        root,
+        "F1",
+        "req-wip-on-self",
+        "blyte/req-wip-on-self",
+        200,
+        &[("a.txt", "line1\nline2\n", "f1 extends a")],
+    );
+    create_run_branch(
+        root,
+        "F2",
+        "req-wip-on-self",
+        "wip/F1",
+        300,
+        &[
+            ("a.txt", "line1\nline2\nline3\n", "f2 extends a"),
+            ("c.txt", "from f2\n", "add c"),
+        ],
+    );
+
+    out.clear();
+    err.clear();
+    assert_eq!(
+        combine_in(root, "req-wip-on-self", &mut out, &mut err),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+
+    let record: CombineRecord = serde_json::from_str(
+        &std::fs::read_to_string(root.join(".wt/combined/req-wip-on-self.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record.state, CombineState::Combined);
+    assert_eq!(record.base, c1);
+    assert_eq!(record.commits.len(), 4);
+    let ids: Vec<&str> = record.runs.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["R1", "F1", "F2"]);
+
+    let subjects = git(
+        root,
+        &[
+            "log",
+            "--reverse",
+            "--format=%s",
+            &format!("{c1}..blyte/req-wip-on-self"),
+        ],
+    );
+    assert_eq!(subjects, "add a\nf1 extends a\nf2 extends a\nadd c");
+
+    let combine_wt = root.join(".wt/combine-req-wip-on-self");
+    assert_eq!(
+        std::fs::read_to_string(combine_wt.join("a.txt")).unwrap(),
+        "line1\nline2\nline3\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(combine_wt.join("c.txt")).unwrap(),
+        "from f2\n"
+    );
+}
+
+#[test]
+fn same_request_followup_by_existing_combine_commit_sha_keeps_main_base() {
+    let (dir, c1) = init_repo("test -f a.txt");
+    let root = dir.path();
+
+    create_run_branch(
+        root,
+        "R1",
+        "req-self-sha",
+        "main",
+        100,
+        &[("a.txt", "from r1\n", "add a")],
+    );
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    assert_eq!(
+        combine_in(root, "req-self-sha", &mut out, &mut err),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+    let combined_tip = git(root, &["rev-parse", "blyte/req-self-sha"]);
+
+    create_run_branch(
+        root,
+        "F1",
+        "req-self-sha",
+        &combined_tip,
+        200,
+        &[("b.txt", "from f1\n", "add b")],
+    );
+
+    out.clear();
+    err.clear();
+    assert_eq!(
+        combine_in(root, "req-self-sha", &mut out, &mut err),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+
+    let record: CombineRecord = serde_json::from_str(
+        &std::fs::read_to_string(root.join(".wt/combined/req-self-sha.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record.state, CombineState::Combined);
+    assert_eq!(record.base, c1);
+    assert_eq!(record.commits.len(), 2);
+    let ids: Vec<&str> = record.runs.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["R1", "F1"]);
+
+    let subjects = git(
+        root,
+        &[
+            "log",
+            "--reverse",
+            "--format=%s",
+            &format!("{c1}..blyte/req-self-sha"),
+        ],
+    );
+    assert_eq!(subjects, "add a\nadd b");
+
+    let combine_wt = root.join(".wt/combine-req-self-sha");
+    assert!(combine_wt.join("a.txt").exists());
+    assert!(combine_wt.join("b.txt").exists());
+}
+
+#[test]
+fn only_self_combined_followups_remaining_after_redone_act_as_roots_without_cycle() {
+    let (dir, _c1) = init_repo("test -f a.txt");
+    let root = dir.path();
+
+    create_run_branch(
+        root,
+        "R1",
+        "req-redone-root",
+        "main",
+        100,
+        &[("a.txt", "from r1\n", "add a")],
+    );
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    assert_eq!(
+        combine_in(root, "req-redone-root", &mut out, &mut err),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+    let first_tip = git(root, &["rev-parse", "blyte/req-redone-root"]);
+
+    create_run_branch(
+        root,
+        "F1",
+        "req-redone-root",
+        "blyte/req-redone-root",
+        200,
+        &[("b.txt", "from f1\n", "add b")],
+    );
+    create_run_branch(
+        root,
+        "F2",
+        "req-redone-root",
+        "wip/F1",
+        300,
+        &[("c.txt", "from f2\n", "add c")],
+    );
+
+    std::fs::write(
+        root.join(".wt/R1.verdict.json"),
+        r#"{"verdict":"redone","notes":"replaced","ts":10}"#,
+    )
+    .unwrap();
+
+    out.clear();
+    err.clear();
+    assert_eq!(
+        combine_in(root, "req-redone-root", &mut out, &mut err),
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+
+    let record: CombineRecord = serde_json::from_str(
+        &std::fs::read_to_string(root.join(".wt/combined/req-redone-root.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record.state, CombineState::Combined);
+    assert_eq!(record.base, first_tip);
+    assert_eq!(record.commits.len(), 2);
+    let ids: Vec<&str> = record.runs.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["F1", "F2"]);
+
+    let combine_wt = root.join(".wt/combine-req-redone-root");
+    assert!(combine_wt.join("a.txt").exists());
+    assert!(combine_wt.join("b.txt").exists());
+    assert!(combine_wt.join("c.txt").exists());
+}
