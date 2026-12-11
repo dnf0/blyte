@@ -17,6 +17,8 @@ fn page_has_its_parts() {
     for id in [
         "conversation",
         "conversation-form",
+        "composer-attach",
+        "permission-mode-btn",
         "model-select",
         "effort-select",
         "running-pill",
@@ -59,6 +61,10 @@ fn page_has_its_parts() {
         !html.contains("id=\"map-tab-requests\""),
         "standalone Requests tab button must be removed from #map-tabs"
     );
+    assert!(
+        !html.contains("id=\"yolo-toggle\""),
+        "legacy top-bar #yolo-toggle must be removed in favor of #permission-mode-btn"
+    );
 }
 
 #[test]
@@ -75,6 +81,7 @@ fn page_calls_every_route() {
         "/api/models",
         "/api/session/model",
         "/api/session/effort",
+        "/api/surface/mode",
         "/api/runs",
         "/decision",
         "/diff",
@@ -16285,16 +16292,44 @@ fn surface_switcher_stop_non_current_redirect_on_current_and_reload_all_stale() 
 }
 
 #[test]
-fn yolo_toggle_two_click_confirm_one_click_disable_and_command_palette() {
+fn permission_mode_pill_cycling_optimistic_rollback_shift_tab_and_command_palette() {
     let html = load_surface_html();
     assert!(
-        html.contains("id=\"yolo-toggle\""),
-        "surface page must include #yolo-toggle button"
+        !html.contains("id=\"yolo-toggle\""),
+        "legacy top-bar #yolo-toggle must be removed"
     );
     assert!(
-        html.contains("/api/surface/yolo"),
-        "surface page must call /api/surface/yolo"
+        html.contains("id=\"permission-mode-btn\""),
+        "surface page must include #permission-mode-btn button"
     );
+    assert!(
+        html.contains("/api/surface/mode"),
+        "surface page must call /api/surface/mode"
+    );
+    let footer_start = html
+        .find("class=\"composer-footer-left\"")
+        .expect("surface page must include .composer-footer-left");
+    let footer_end = html[footer_start..]
+        .find("</div>")
+        .expect(".composer-footer-left must close");
+    let footer_left = &html[footer_start..footer_start + footer_end];
+    let attach_pos = footer_left
+        .find("id=\"composer-attach\"")
+        .expect("#composer-attach must be inside .composer-footer-left");
+    let mode_pos = footer_left
+        .find("id=\"permission-mode-btn\"")
+        .expect("#permission-mode-btn must be inside .composer-footer-left");
+    assert!(
+        mode_pos > attach_pos,
+        "#permission-mode-btn must appear right next to #composer-attach"
+    );
+    for selector in [
+        ".permission-mode-btn[data-mode=\"ask\"]",
+        ".permission-mode-btn[data-mode=\"trusted\"]",
+        ".permission-mode-btn[data-mode=\"auto\"]",
+    ] {
+        assert!(html.contains(selector), "surface CSS must style {selector}");
+    }
 
     let harness = r##"
 const assert = require("assert");
@@ -16306,6 +16341,7 @@ const assert = require("assert");
   function makeEl(id, tag) {
     const attrs = new Map();
     const listeners = new Map();
+    const labelSpan = id === "permission-mode-btn" ? { textContent: "Ask" } : null;
     const el = {
       id,
       tagName: String(tag || "BUTTON").toUpperCase(),
@@ -16334,13 +16370,24 @@ const assert = require("assert");
       dispatch(type, evt) {
         const event = Object.assign({
           target: el,
+          defaultPrevented: false,
           stopPropagation() {},
-          preventDefault() {},
+          preventDefault() { this.defaultPrevented = true; },
         }, evt || {});
         for (const fn of listeners.get(type) || []) fn(event);
+        return event;
       },
-      querySelector() { return null; },
+      querySelector(sel) {
+        if (sel === ".permission-mode-label" && labelSpan) return labelSpan;
+        return null;
+      },
       querySelectorAll() { return []; },
+      appendChild(child) {
+        if (!el.children) el.children = [];
+        el.children.push(child);
+        return child;
+      },
+      _labelSpan: labelSpan,
     };
     return el;
   }
@@ -16350,16 +16397,17 @@ const assert = require("assert");
     return elements.get(id);
   }
 
-  const yoloBtn = makeEl("yolo-toggle", "BUTTON");
-  yoloBtn.textContent = "YOLO";
-  yoloBtn.setAttribute("data-yolo", "off");
-  yoloBtn.setAttribute("aria-pressed", "false");
-  elements.set("yolo-toggle", yoloBtn);
+  const modeBtn = makeEl("permission-mode-btn", "BUTTON");
+  modeBtn.setAttribute("data-mode", "ask");
+  elements.set("permission-mode-btn", modeBtn);
+  const composerInput = makeEl("conversation-input", "TEXTAREA");
+  elements.set("conversation-input", composerInput);
 
   global.document = {
     title: "blyte",
     visibilityState: "visible",
     getElementById: getEl,
+    createElement(tag) { return makeEl("", tag); },
     querySelector() { return null; },
     querySelectorAll() { return []; },
     addEventListener(type, fn) {
@@ -16368,39 +16416,67 @@ const assert = require("assert");
     },
   };
   global.window = {
-    location: { hash: "#token=tok-yolo", href: "http://127.0.0.1:4100/#token=tok-yolo", origin: "http://127.0.0.1:4100" },
+    location: { hash: "#token=tok-mode", href: "http://127.0.0.1:4100/#token=tok-mode", origin: "http://127.0.0.1:4100" },
     addEventListener() {},
   };
 
-  function dispatchDoc(type, evt) {
-    for (const fn of docListeners.get(type) || []) fn(evt || {});
-  }
-
   const fetchCalls = [];
-  global.fetch = async (url, init) => {
+  let nextModeError = null;
+  let holdResolver = null;
+  global.fetch = (url, init) => {
     const method = (init && init.method) || "GET";
     const headers = (init && init.headers) || {};
     const body = init && init.body ? JSON.parse(init.body) : null;
     fetchCalls.push({ url, method, headers, body });
-    if (url === "/api/surface/yolo" && method === "POST") {
-      return {
-        ok: true,
-        status: 200,
-        async json() { return { yolo: Boolean(body && body.enabled) }; },
+    if (url === "/api/surface/mode" && method === "POST") {
+      const makeResponse = () => {
+        if (nextModeError === "http500") {
+          nextModeError = null;
+          return {
+            ok: false,
+            status: 500,
+            async text() { return JSON.stringify({ error: "mode update rejected" }); },
+            async json() { return { error: "mode update rejected" }; },
+          };
+        }
+        if (nextModeError === "network") {
+          nextModeError = null;
+          return Promise.reject(new Error("connection dropped"));
+        }
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              ok: true,
+              permission_mode: body.mode,
+              yolo: body.mode === "auto",
+            };
+          },
+        };
       };
+      if (holdResolver === "arm") {
+        return new Promise((resolve, reject) => {
+          holdResolver = () => {
+            Promise.resolve().then(makeResponse).then(resolve, reject);
+          };
+        });
+      }
+      return Promise.resolve().then(makeResponse);
     }
-    return {
+    return Promise.resolve({
       ok: true,
       status: 200,
       async json() { return {}; },
-    };
+    });
   };
 
-  surfaceToken = "tok-yolo";
-  bindYoloToggleEvents();
+  surfaceToken = "tok-mode";
+  bindPermissionModeEvents();
+  composerInput.addEventListener("keydown", handleComposerKeydown);
 
-  applySessionState({
-    session_id: "sess-yolo",
+  const baseSession = {
+    session_id: "sess-mode",
     repo: "blyte",
     model: "gemini-4-neon",
     started_at: 1700000000,
@@ -16409,76 +16485,146 @@ const assert = require("assert");
     busy: false,
     queued: 0,
     last_seq: 0,
-    yolo: false,
-  }, true);
+  };
 
-  assert.strictEqual(yoloBtn.textContent, "YOLO");
-  assert.strictEqual(yoloBtn.getAttribute("data-yolo"), "off");
-  assert.strictEqual(yoloBtn.getAttribute("aria-pressed"), "false");
-  assert.strictEqual(yoloBtn.getAttribute("data-yolo-confirm"), null);
+  assert.strictEqual(validateSession(Object.assign({}, baseSession, { permission_mode: "trusted", yolo: false }), "/api/session"), null);
+  assert.ok(validateSession(Object.assign({}, baseSession, { permission_mode: "bogus" }), "/api/session"));
 
-  yoloBtn.dispatch("click");
-  assert.strictEqual(fetchCalls.length, 0, "first click must only arm confirmation without POSTing");
-  assert.strictEqual(yoloBtn.textContent, "Enable YOLO?");
-  assert.strictEqual(yoloBtn.getAttribute("data-yolo"), "off");
-  assert.strictEqual(yoloBtn.getAttribute("data-yolo-confirm"), "1");
+  applySessionState(Object.assign({}, baseSession, { yolo: true }), true);
+  assert.strictEqual(surfacePermissionMode, "auto", "legacy yolo:true without permission_mode must map to auto");
+  assert.strictEqual(modeBtn.getAttribute("data-mode"), "auto");
+  assert.strictEqual(modeBtn._labelSpan.textContent, "Auto");
 
-  dispatchDoc("keydown", { key: "Escape" });
-  assert.strictEqual(yoloBtn.textContent, "YOLO");
-  assert.strictEqual(yoloBtn.getAttribute("data-yolo-confirm"), null);
+  applySessionState(Object.assign({}, baseSession, { yolo: false }), false);
+  assert.strictEqual(surfacePermissionMode, "ask", "legacy yolo:false without permission_mode must map to ask");
+  assert.strictEqual(modeBtn.getAttribute("data-mode"), "ask");
+  assert.strictEqual(modeBtn._labelSpan.textContent, "Ask");
 
-  yoloBtn.dispatch("click");
-  assert.strictEqual(yoloBtn.textContent, "Enable YOLO?");
-  dispatchDoc("click", { target: getEl("other-element") });
-  assert.strictEqual(yoloBtn.textContent, "YOLO");
-  assert.strictEqual(yoloBtn.getAttribute("data-yolo-confirm"), null);
+  applySessionState(Object.assign({}, baseSession, { permission_mode: "ask", yolo: false }), false);
+  assert.strictEqual(modeBtn.getAttribute("data-mode"), "ask");
+  assert.strictEqual(modeBtn._labelSpan.textContent, "Ask");
+  assert.ok(modeBtn.getAttribute("title").includes("Ask"), modeBtn.getAttribute("title"));
 
-  yoloBtn.dispatch("click");
-  assert.strictEqual(yoloBtn.textContent, "Enable YOLO?");
-  yoloBtn.dispatch("click");
-  await Promise.resolve();
-  await Promise.resolve();
-  await Promise.resolve();
+  holdResolver = "arm";
+  modeBtn.dispatch("click");
+  assert.strictEqual(modeBtn.getAttribute("data-mode"), "trusted", "optimistic update must switch immediately to trusted");
+  assert.strictEqual(modeBtn._labelSpan.textContent, "Trusted");
+  assert.strictEqual(modeBtn.disabled, true, "pill must disable while request is in flight");
+  holdResolver();
+  holdResolver = null;
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
 
   assert.strictEqual(fetchCalls.length, 1);
-  assert.strictEqual(fetchCalls[0].url, "/api/surface/yolo");
+  assert.strictEqual(fetchCalls[0].url, "/api/surface/mode");
   assert.strictEqual(fetchCalls[0].method, "POST");
-  assert.strictEqual(fetchCalls[0].headers["X-Blyte-Token"], "tok-yolo");
-  assert.deepStrictEqual(fetchCalls[0].body, { enabled: true });
-  assert.strictEqual(yoloBtn.textContent, "YOLO ON");
-  assert.strictEqual(yoloBtn.getAttribute("data-yolo"), "on");
-  assert.strictEqual(yoloBtn.getAttribute("aria-pressed"), "true");
-  assert.strictEqual(yoloBtn.getAttribute("data-yolo-confirm"), null);
+  assert.strictEqual(fetchCalls[0].headers["X-Blyte-Token"], "tok-mode");
+  assert.deepStrictEqual(fetchCalls[0].body, { mode: "trusted" });
+  assert.strictEqual(modeBtn.disabled, false);
+  assert.strictEqual(modeBtn.getAttribute("data-mode"), "trusted");
+  assert.strictEqual(modeBtn._labelSpan.textContent, "Trusted");
+  assert.strictEqual(surfaceYoloEnabled, false);
 
-  const onPalette = buildCommandPaletteItems();
-  const disableCmd = onPalette.find(item => item.id === "action-toggle-yolo");
-  assert.ok(disableCmd, "Cmd+K palette must include action-toggle-yolo");
-  assert.strictEqual(disableCmd.title, "Disable YOLO mode");
+  modeBtn.dispatch("click");
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(fetchCalls.length, 2);
+  assert.deepStrictEqual(fetchCalls[1].body, { mode: "auto" });
+  assert.strictEqual(modeBtn.getAttribute("data-mode"), "auto");
+  assert.strictEqual(modeBtn._labelSpan.textContent, "Auto");
+  assert.strictEqual(surfaceYoloEnabled, true);
 
-  yoloBtn.dispatch("click");
-  await Promise.resolve();
-  await Promise.resolve();
-  await Promise.resolve();
-
-  assert.strictEqual(fetchCalls.length, 2, "disabling YOLO must take only one click");
-  assert.deepStrictEqual(fetchCalls[1].body, { enabled: false });
-  assert.strictEqual(yoloBtn.textContent, "YOLO");
-  assert.strictEqual(yoloBtn.getAttribute("data-yolo"), "off");
-  assert.strictEqual(yoloBtn.getAttribute("aria-pressed"), "false");
-
-  const offPalette = buildCommandPaletteItems();
-  const enableCmd = offPalette.find(item => item.id === "action-toggle-yolo");
-  assert.ok(enableCmd, "Cmd+K palette must include action-toggle-yolo when off");
-  assert.strictEqual(enableCmd.title, "Enable YOLO mode");
-  enableCmd.run();
-  await Promise.resolve();
-  await Promise.resolve();
-  await Promise.resolve();
-
+  modeBtn.dispatch("click");
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
   assert.strictEqual(fetchCalls.length, 3);
-  assert.deepStrictEqual(fetchCalls[2].body, { enabled: true });
-  assert.strictEqual(yoloBtn.textContent, "YOLO ON");
-  assert.strictEqual(yoloBtn.getAttribute("data-yolo"), "on");
+  assert.deepStrictEqual(fetchCalls[2].body, { mode: "ask" });
+  assert.strictEqual(modeBtn.getAttribute("data-mode"), "ask");
+  assert.strictEqual(modeBtn._labelSpan.textContent, "Ask");
+  assert.strictEqual(surfaceYoloEnabled, false);
+
+  nextModeError = "http500";
+  holdResolver = "arm";
+  modeBtn.dispatch("click");
+  assert.strictEqual(modeBtn.getAttribute("data-mode"), "trusted", "optimistic update precedes server error");
+  assert.strictEqual(modeBtn._labelSpan.textContent, "Trusted");
+  holdResolver();
+  holdResolver = null;
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(surfacePermissionMode, "ask", "HTTP error must roll back permission mode");
+  assert.strictEqual(modeBtn.getAttribute("data-mode"), "ask");
+  assert.strictEqual(modeBtn._labelSpan.textContent, "Ask");
+  assert.strictEqual(modeBtn.disabled, false);
+
+  nextModeError = "network";
+  modeBtn.dispatch("click");
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(surfacePermissionMode, "ask", "network error must roll back permission mode");
+  assert.strictEqual(modeBtn.getAttribute("data-mode"), "ask");
+  assert.strictEqual(modeBtn._labelSpan.textContent, "Ask");
+
+  const shiftTab1 = composerInput.dispatch("keydown", { key: "Tab", shiftKey: true });
+  assert.strictEqual(shiftTab1.defaultPrevented, true, "Shift+Tab in composer must prevent focus jump");
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(surfacePermissionMode, "trusted", "Shift+Tab must cycle ask -> trusted");
+  assert.strictEqual(modeBtn.getAttribute("data-mode"), "trusted");
+
+  const shiftTab2 = composerInput.dispatch("keydown", { key: "Tab", shiftKey: true });
+  assert.strictEqual(shiftTab2.defaultPrevented, true);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(surfacePermissionMode, "auto", "Shift+Tab must cycle trusted -> auto");
+
+  const shiftTab3 = composerInput.dispatch("keydown", { key: "Tab", shiftKey: true });
+  assert.strictEqual(shiftTab3.defaultPrevented, true);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(surfacePermissionMode, "ask", "Shift+Tab must cycle auto -> ask");
+
+  const callsBeforePopover = fetchCalls.length;
+  slashCmdPopoverOpen = true;
+  slashCmdItems = SLASH_COMMANDS.slice();
+  composerInput.dispatch("keydown", { key: "Tab", shiftKey: true });
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(fetchCalls.length, callsBeforePopover, "Shift+Tab must not cycle mode when slash menu is open");
+  slashCmdPopoverOpen = false;
+  slashCmdItems = [];
+
+  atFilePopoverOpen = true;
+  atFileItems = ["src/main.rs"];
+  composerInput.dispatch("keydown", { key: "Tab", shiftKey: true });
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(fetchCalls.length, callsBeforePopover, "Shift+Tab must not cycle mode when @-file menu is open");
+  atFilePopoverOpen = false;
+  atFileItems = [];
+
+  const askPalette = buildCommandPaletteItems();
+  const cycleCmd = askPalette.find(item => item.id === "action-cycle-permission-mode");
+  assert.ok(cycleCmd, "Cmd+K palette must include action-cycle-permission-mode");
+  assert.strictEqual(cycleCmd.title, "Cycle permission mode");
+  assert.strictEqual(cycleCmd.shortcut, "Shift+Tab");
+  assert.strictEqual(cycleCmd.hint, "Ask");
+  assert.ok(!askPalette.some(item => item.id === "action-toggle-yolo"), "legacy action-toggle-yolo must be replaced");
+
+  cycleCmd.run();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(surfacePermissionMode, "trusted", "Cmd+K action must cycle ask -> trusted");
+  const trustedPalette = buildCommandPaletteItems();
+  assert.strictEqual(
+    trustedPalette.find(item => item.id === "action-cycle-permission-mode").hint,
+    "Trusted"
+  );
+
+  const shortcutsSections = buildShortcutsSections();
+  const chatSection = shortcutsSections.find(s => s.title === "Chat & Actions");
+  assert.ok(
+    chatSection && chatSection.items.some(item => item.keys.includes("Shift+Tab") && item.description === "Cycle permission mode"),
+    "Keyboard shortcuts modal must list Shift+Tab — Cycle permission mode"
+  );
 })().catch(err => {
   console.error(err);
   process.exit(1);
@@ -17545,7 +17691,7 @@ const assert = require("node:assert");
     "chat-search-bar", "chat-search-input", "chat-search-count", "chat-search-prev",
     "chat-search-next", "context-popover", "context-trigger", "surface-switcher",
     "surface-switcher-menu", "integrations-backdrop", "run-log-drawer", "report-reader",
-    "yolo-toggle", "conversation-input", "conversation-send", "conversation-thread",
+    "permission-mode-btn", "conversation-input", "conversation-send", "conversation-thread",
     "status-toast", "mode-tabs"
   ].forEach(id => getEl(id));
 
@@ -17644,7 +17790,6 @@ const assert = require("node:assert");
   getEl("context-popover").hidden = false;
   chatSearchOpen = true;
   getEl("chat-search-bar").hidden = false;
-  yoloConfirmPending = true;
   openCommandPalette();
   assert.strictEqual(commandPaletteOpen, true);
 
@@ -17657,7 +17802,6 @@ const assert = require("node:assert");
     ["Run log drawer", () => openRunLogId === null],
     ["Report reader", () => openReportKey === null],
     ["Map module detail", () => selectedMapUnit === null],
-    ["YOLO confirm", () => yoloConfirmPending === false],
   ];
   for (const [label, check] of expectedCloses) {
     const evt = global.document.dispatch("keydown", { key: "Escape" });
@@ -17753,7 +17897,7 @@ function makeEl(id, tag = "DIV") {
     "map-tabs": { left: 760, top: 70, width: 240, height: 32, right: 1000, bottom: 102 },
     "surface-switcher-wrap": { left: 120, top: 12, width: 180, height: 28, right: 300, bottom: 40 },
     "integrations-btn": { left: 960, top: 12, width: 110, height: 28, right: 1070, bottom: 40 },
-    "yolo-toggle": { left: 1080, top: 12, width: 64, height: 28, right: 1144, bottom: 40 },
+    "permission-mode-btn": { left: 100, top: 728, width: 72, height: 24, right: 172, bottom: 752 },
     "bar": { left: 0, top: 0, width: 1280, height: 52, right: 1280, bottom: 52 },
     "tour-popover": { left: 0, top: 0, width: 340, height: 210, right: 340, bottom: 210 },
   };
@@ -17929,7 +18073,7 @@ global.fetch = async (url) => {
     "map-tabs",
     "surface-switcher-wrap",
     "integrations-btn",
-    "yolo-toggle",
+    "permission-mode-btn",
     "bar",
   ];
   for (let i = 1; i < expectedTargets.length; i++) {
@@ -17950,19 +18094,19 @@ global.fetch = async (url) => {
 
   getEl("tour-prev").dispatch("click");
   assert.strictEqual(getEl("tour-step-counter").textContent, "6 / 7");
-  assert.strictEqual(getEl("yolo-toggle").classList.contains("tour-highlight"), true);
+  assert.strictEqual(getEl("permission-mode-btn").classList.contains("tour-highlight"), true);
   assert.strictEqual(getEl("bar").classList.contains("tour-highlight"), false);
 
   global.document.dispatch("keydown", { key: "ArrowLeft" });
   assert.strictEqual(getEl("tour-step-counter").textContent, "5 / 7");
   assert.strictEqual(getEl("integrations-btn").classList.contains("tour-highlight"), true);
 
-  getEl("yolo-toggle").hidden = true;
+  getEl("permission-mode-btn").hidden = true;
   global.document.dispatch("keydown", { key: "ArrowRight" });
   assert.strictEqual(getEl("tour-step-counter").textContent, "6 / 7");
-  assert.strictEqual(getEl("yolo-toggle").classList.contains("tour-highlight"), false, "hidden target must not be highlighted");
+  assert.strictEqual(getEl("permission-mode-btn").classList.contains("tour-highlight"), false, "hidden target must not be highlighted");
   assert.strictEqual(getEl("tour-popover").classList.contains("tour-popover-centered"), true, "hidden target must fall back to centered popover");
-  getEl("yolo-toggle").hidden = false;
+  getEl("permission-mode-btn").hidden = false;
 
   global.document.dispatch("keydown", { key: "ArrowRight" });
   assert.strictEqual(getEl("tour-step-counter").textContent, "7 / 7");
@@ -23758,7 +23902,6 @@ fn calm_workstation_borderless_assistant_prose_and_ghost_top_bar_controls() {
         "#model-select",
         "#effort-select",
         "#integrations-btn",
-        "#yolo-toggle[data-yolo=\"off\"]",
         "#more-menu-btn",
         "#workspace-rail-toggle",
         "#inspector-toggle",
@@ -23781,7 +23924,7 @@ fn calm_workstation_borderless_assistant_prose_and_ghost_top_bar_controls() {
     );
 
     for alert_selector in [
-        ".yolo-toggle[data-yolo=\"on\"] {",
+        ".permission-mode-btn[data-mode=\"auto\"] {",
         ".btn-warn {",
         ".metric-running {",
         ".working-pill {",
@@ -27549,9 +27692,15 @@ const assert = require("assert");
     if (url === "/api/session/clear") {
       return { ok: true, status: 200, async json() { return baseSession; } };
     }
-    if (url === "/api/surface/yolo") {
+    if (url === "/api/surface/mode") {
       const body = JSON.parse(opts.body);
-      return { ok: true, status: 200, async json() { return { yolo: Boolean(body.enabled) }; } };
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ok: true, permission_mode: body.mode, yolo: body.mode === "auto" };
+        },
+      };
     }
     if (url === "/api/session/model") {
       const body = JSON.parse(opts.body);
@@ -27658,15 +27807,51 @@ const assert = require("assert");
     "/effort high must POST /api/session/effort"
   );
 
-  setInputAndFire("/yolo");
+  setInputAndFire("/mode");
   fireKey("Enter");
+  await new Promise(r => setImmediate(r));
   await new Promise(r => setImmediate(r));
   assert.strictEqual(input.value, "");
   assert.ok(
-    calls.some(c => c.url === "/api/surface/yolo" && JSON.parse(c.opts.body).enabled === true),
-    "/yolo must toggle YOLO mode"
+    calls.some(c => c.url === "/api/surface/mode" && JSON.parse(c.opts.body).mode === "trusted"),
+    "/mode with no arg must cycle ask -> trusted"
   );
+  assert.strictEqual(surfacePermissionMode, "trusted");
+
+  input.value = "/mode auto";
+  fireKey("Enter");
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(surfacePermissionMode, "auto");
   assert.strictEqual(surfaceYoloEnabled, true);
+
+  setInputAndFire("/yolo");
+  fireKey("Enter");
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(input.value, "");
+  assert.strictEqual(surfacePermissionMode, "ask", "/yolo must toggle auto -> ask");
+  assert.strictEqual(surfaceYoloEnabled, false);
+
+  setInputAndFire("/yolo");
+  fireKey("Enter");
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(surfacePermissionMode, "auto", "/yolo must toggle ask -> auto");
+  assert.strictEqual(surfaceYoloEnabled, true);
+
+  input.value = "/mode ask";
+  fireKey("Enter");
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(surfacePermissionMode, "ask");
+
+  const callsBeforeBadMode = calls.length;
+  input.value = "/mode invalid";
+  fireKey("Enter");
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(calls.length, callsBeforeBadMode, "invalid /mode arg must not POST /api/surface/mode");
+  assert.ok(getEl("status-toast").textContent.includes("Unknown mode: invalid"));
 
   setInputAndFire("/shortcuts");
   fireKey("Enter");

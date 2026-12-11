@@ -1337,3 +1337,79 @@ fn land_with_yolo_still_runs_and_aborts_on_failed_check_then_auto_approves_on_pa
         "inter-surface tell turn must still refuse land even with yolo on, got: {tell_err}"
     );
 }
+
+#[test]
+fn land_in_trusted_mode_still_prompts_for_approval_while_auto_approves_after_check() {
+    use blyte_cli::config::PermissionMode;
+    use blyte_cli::session::ApprovalAnswer;
+
+    let _guard = ToolLockGuard::acquire();
+    let toml =
+        format!("[dispatch]\ngate = \"true\"\n\n[surface]\nland_check = {LAND_CHECK_CMD:?}\n");
+    let dir = init_repo_with_toml(Some(&toml));
+    let root = dir.path();
+    seed_published_request(root, "req-trusted", "surf-a");
+
+    let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+    session.set_permission_mode(PermissionMode::Trusted);
+    let surface = make_surface(root, "surf-a", session);
+    let lander = FakeLander::ready();
+
+    let tool = Arc::new(SurfaceLandTool::with_lander(
+        Arc::clone(&surface),
+        surface.session.approver(),
+        Arc::clone(&lander) as Arc<dyn Lander>,
+    ));
+
+    let tool_bg = Arc::clone(&tool);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let _ = done_tx.send(tool_bg.land("req-trusted"));
+    });
+
+    let (approval_id, _) = wait_for_nth_land_approval(&surface.session, 1);
+    assert!(
+        !lander
+            .calls()
+            .iter()
+            .any(|c| matches!(c, LandCall::Merge { .. })),
+        "Trusted mode must wait for explicit approval before merging"
+    );
+    surface
+        .session
+        .answer_approval(&approval_id, ApprovalAnswer::No)
+        .unwrap();
+    let err = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap_err();
+    handle.join().unwrap();
+    assert!(err.contains("declined"), "{err}");
+    assert!(!lander
+        .calls()
+        .iter()
+        .any(|c| matches!(c, LandCall::Merge { .. })));
+
+    let tool_bg = Arc::clone(&tool);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let _ = done_tx.send(tool_bg.land("req-trusted"));
+    });
+    let (approval_id_2, _) = wait_for_nth_land_approval(&surface.session, 2);
+    surface
+        .session
+        .answer_approval(&approval_id_2, ApprovalAnswer::Yes)
+        .unwrap();
+    let out = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    handle.join().unwrap();
+    assert!(out.contains("Merged pull request #42"), "{out}");
+
+    seed_published_request(root, "req-trusted-tell", "surf-a");
+    set_blyte_started_by(Some("peer-surface".to_string()));
+    let tell_err = tool.land("req-trusted-tell").unwrap_err();
+    set_blyte_started_by(None);
+    assert!(tell_err.contains("another surface"), "{tell_err}");
+}

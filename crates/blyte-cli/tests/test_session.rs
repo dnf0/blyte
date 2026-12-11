@@ -3299,6 +3299,145 @@ fn yolo_mode_auto_approves_ask_and_mcp_but_refuses_during_tell_turns() {
 }
 
 #[test]
+fn permission_modes_ask_trusted_and_auto_matrix_and_peer_turn_refusal() {
+    use blyte_cli::config::PermissionMode;
+
+    let (runner, _) = ScriptedRunner::new(Vec::new());
+    let session = Session::start(Box::new(runner), "gemini-4-neon".into());
+    assert_eq!(session.permission_mode(), PermissionMode::Ask);
+    assert!(!session.is_yolo());
+
+    let approver = session.approver();
+    let mcp_details = blyte_agent::approval::McpToolDetails {
+        server: "github".to_string(),
+        tool: "create_issue".to_string(),
+        args_summary: r#"{"title":"hi"}"#.to_string(),
+        policy: "ask".to_string(),
+    };
+    let land_details = blyte_agent::approval::LandDetails {
+        request: "req-1".to_string(),
+        pull_request_url: "https://github.com/example/repo/pull/1".to_string(),
+        number: 1,
+        title: "feat: demo".to_string(),
+        branch: "blyte/req-1".to_string(),
+        base: "main".to_string(),
+        commit: "abc123".to_string(),
+        check_command: "true".to_string(),
+    };
+    let publish_details = blyte_agent::approval::PublishDetails {
+        request: "req-1".to_string(),
+        remote_url: "https://github.com/example/repo.git".to_string(),
+        branch: "blyte/req-1".to_string(),
+        base: "main".to_string(),
+        commit: "abc123".to_string(),
+        commits: vec!["feat: demo".to_string()],
+        title: "feat: demo".to_string(),
+        body: "Body".to_string(),
+    };
+
+    session.set_permission_mode(PermissionMode::Trusted);
+    assert_eq!(session.permission_mode(), PermissionMode::Trusted);
+    assert!(!session.is_yolo());
+
+    assert_eq!(
+        approver.ask("cargo install ripgrep", "needs network"),
+        Approval::Approved
+    );
+    assert_eq!(
+        approver.ask("write /tmp/outside.txt", "outside sandbox"),
+        Approval::Approved
+    );
+    assert!(blyte_cli::session::approve_start_surface_for_tell(
+        approver.as_ref(),
+        std::path::Path::new("/tmp/peer-repo"),
+    )
+    .is_ok());
+    assert_eq!(approver.ask_publish(&publish_details), Approval::Approved);
+    assert!(
+        session.entries_after(0, Duration::ZERO).is_empty(),
+        "Trusted mode must auto-approve bash, writes, tell folder-start, and publish without prompting"
+    );
+
+    let (mcp_tx, mcp_rx) = mpsc::channel();
+    let approver_mcp = Arc::clone(&approver);
+    let mcp_clone = mcp_details.clone();
+    let t_mcp = std::thread::spawn(move || {
+        let _ = mcp_tx.send(approver_mcp.ask_mcp_tool(&mcp_clone));
+    });
+    let with_mcp = wait_for_entries(&session, 1);
+    let mcp_approval_id = match &with_mcp[0].body {
+        EntryBody::McpToolApprovalRequested { id, .. } => id.clone(),
+        other => panic!("expected McpToolApprovalRequested in Trusted mode, got {other:?}"),
+    };
+    session
+        .answer_approval(&mcp_approval_id, ApprovalAnswer::No)
+        .unwrap();
+    assert_eq!(mcp_rx.recv_timeout(WAIT).unwrap(), Approval::Denied);
+    t_mcp.join().unwrap();
+
+    let (land_tx, land_rx) = mpsc::channel();
+    let approver_land = Arc::clone(&approver);
+    let land_clone = land_details.clone();
+    let t_land = std::thread::spawn(move || {
+        let _ = land_tx.send(approver_land.ask_land(&land_clone));
+    });
+    let entries_before_land = session.entries_after(0, Duration::ZERO).len();
+    let with_land = wait_for_entries(&session, entries_before_land + 1);
+    let land_approval_id = match &with_land.last().unwrap().body {
+        EntryBody::LandApprovalRequested { id, .. } => id.clone(),
+        other => panic!("expected LandApprovalRequested in Trusted mode, got {other:?}"),
+    };
+    session
+        .answer_approval(&land_approval_id, ApprovalAnswer::Yes)
+        .unwrap();
+    assert_eq!(land_rx.recv_timeout(WAIT).unwrap(), Approval::Approved);
+    t_land.join().unwrap();
+
+    let count_before_auto = session.entries_after(0, Duration::ZERO).len();
+    session.set_permission_mode(PermissionMode::Auto);
+    assert_eq!(session.permission_mode(), PermissionMode::Auto);
+    assert!(session.is_yolo());
+    assert_eq!(
+        approver.ask("git push origin main", "needs network"),
+        Approval::Approved
+    );
+    assert_eq!(approver.ask_publish(&publish_details), Approval::Approved);
+    assert_eq!(approver.ask_mcp_tool(&mcp_details), Approval::Approved);
+    assert_eq!(approver.ask_land(&land_details), Approval::Approved);
+    assert_eq!(
+        session.entries_after(0, Duration::ZERO).len(),
+        count_before_auto,
+        "Auto mode must auto-approve all direct-turn approvals without prompting"
+    );
+
+    for mode in [
+        PermissionMode::Ask,
+        PermissionMode::Trusted,
+        PermissionMode::Auto,
+    ] {
+        session.set_permission_mode(mode);
+        blyte_agent::tools::set_blyte_started_by(Some("peer-surface".to_string()));
+        let a_cmd = approver.ask("git push", "from peer");
+        let a_pub = approver.ask_publish(&publish_details);
+        let a_mcp = approver.ask_mcp_tool(&mcp_details);
+        let a_land = approver.ask_land(&land_details);
+        let a_tell = blyte_cli::session::approve_start_surface_for_tell(
+            approver.as_ref(),
+            std::path::Path::new("/tmp/peer-repo"),
+        );
+        blyte_agent::tools::set_blyte_started_by(None);
+        assert_eq!(a_cmd, Approval::Denied, "peer ask denied in {mode:?}");
+        assert_eq!(a_pub, Approval::Denied, "peer publish denied in {mode:?}");
+        assert_eq!(a_mcp, Approval::Denied, "peer mcp denied in {mode:?}");
+        assert_eq!(a_land, Approval::Denied, "peer land denied in {mode:?}");
+        assert!(
+            a_tell.is_err(),
+            "peer tell folder-start refused in {mode:?}"
+        );
+    }
+}
+
+#[test]
 fn submit_shell_quiet_skips_model_while_non_quiet_wakes_model() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
@@ -4323,8 +4462,8 @@ fn yolo_toggle_updates_conversation_instructions_on_next_turn() {
     }
 
     impl PromptRunner for YoloRecordingRunner {
-        fn set_yolo_flag(&mut self, yolo: Arc<std::sync::atomic::AtomicBool>) {
-            self.inner.set_yolo_flag(yolo);
+        fn set_permission_mode_flag(&mut self, mode: Arc<std::sync::atomic::AtomicU8>) {
+            self.inner.set_permission_mode_flag(mode);
         }
 
         fn run(
@@ -4406,28 +4545,38 @@ fn yolo_toggle_updates_conversation_instructions_on_next_turn() {
         panic!("timed out waiting for turn {expected_turns}");
     };
 
-    let (changed1, text1) = submit_and_wait("turn 1 yolo off", 1);
+    let (changed1, text1) = submit_and_wait("turn 1 ask", 1);
     assert!(!changed1);
     assert!(text1.contains(blyte_cli::conversation_text::SANDBOX_ON_PARAGRAPH));
     assert!(text1.contains("needs the user's approval"));
-    assert!(!text1.contains(blyte_cli::conversation_text::YOLO_MODE_PARAGRAPH));
+    assert!(!text1.contains(blyte_cli::conversation_text::TRUSTED_MODE_PARAGRAPH));
+    assert!(!text1.contains(blyte_cli::conversation_text::AUTO_MODE_PARAGRAPH));
 
-    session.set_yolo(true);
-    let (changed2, text2) = submit_and_wait("turn 2 yolo on", 2);
+    session.set_permission_mode(blyte_cli::config::PermissionMode::Trusted);
+    let (changed2, text2) = submit_and_wait("turn 2 trusted", 2);
     assert!(changed2);
-    assert!(text2.contains(blyte_cli::conversation_text::YOLO_MODE_PARAGRAPH));
+    assert!(text2.contains(blyte_cli::conversation_text::TRUSTED_MODE_PARAGRAPH));
+    assert!(!text2.contains(blyte_cli::conversation_text::AUTO_MODE_PARAGRAPH));
     assert!(!text2.contains("needs the user's approval"));
 
-    let (changed3, text3) = submit_and_wait("turn 3 yolo still on", 3);
-    assert!(!changed3);
-    assert_eq!(text3, text2);
+    session.set_yolo(true);
+    let (changed3, text3) = submit_and_wait("turn 3 auto", 3);
+    assert!(changed3);
+    assert!(text3.contains(blyte_cli::conversation_text::AUTO_MODE_PARAGRAPH));
+    assert!(!text3.contains(blyte_cli::conversation_text::TRUSTED_MODE_PARAGRAPH));
+    assert!(!text3.contains("needs the user's approval"));
+
+    let (changed4, text4) = submit_and_wait("turn 4 auto unchanged", 4);
+    assert!(!changed4);
+    assert_eq!(text4, text3);
 
     session.set_yolo(false);
-    let (changed4, text4) = submit_and_wait("turn 4 yolo off again", 4);
-    assert!(changed4);
-    assert_eq!(text4, text1);
-    assert!(text4.contains(blyte_cli::conversation_text::SANDBOX_ON_PARAGRAPH));
-    assert!(!text4.contains(blyte_cli::conversation_text::YOLO_MODE_PARAGRAPH));
+    let (changed5, text5) = submit_and_wait("turn 5 ask again", 5);
+    assert!(changed5);
+    assert_eq!(text5, text1);
+    assert!(text5.contains(blyte_cli::conversation_text::SANDBOX_ON_PARAGRAPH));
+    assert!(!text5.contains(blyte_cli::conversation_text::AUTO_MODE_PARAGRAPH));
+    assert!(!text5.contains(blyte_cli::conversation_text::TRUSTED_MODE_PARAGRAPH));
 }
 
 #[test]

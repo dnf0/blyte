@@ -196,7 +196,7 @@ The workspace splits into two calm panes:
   - **Map:** A navigable `System` and `Data` code map of the repository.
   - **Changes:** Live git diff of your current working tree.
 
-Across the top bar you'll find the model and thinking-effort picker, a context ring (showing active tokens, cache hit rate, and a **Reset context** button that keeps your scrollback), the `N running` pill, the **Integrations** drawer, the YOLO toggle, and `/usage` for spend history.
+Across the top bar you'll find the model and thinking-effort picker, a context ring (showing active tokens, cache hit rate, and a **Reset context** button that keeps your scrollback), the `N running` pill, the **Integrations** drawer, and `/usage` for spend history. Right next to **Attach** in the composer footer sits the clickable permission mode pill (`Ask` / `Trusted` / `Auto`).
 
 !!! tip "Interactive welcome tour"
     First-time visitors get a short, non-blocking walkthrough. Replay the 7-step spotlight tour anytime from the top-bar menu or via `Cmd+K` → **Welcome to blyte tour**.
@@ -223,7 +223,7 @@ Prefer working entirely in your terminal? Run `blyte --terminal` for the same li
 ## Built-in tools and integrations
 
 - **`@` file autocomplete:** Type `@` in the composer to fuzzy-search and attach repository files or screenshots to your message.
-- **`/` slash commands:** Type `/` for quick session actions: `/clear`, `/model`, `/effort`, `/yolo`, `/reload`, `/cost`, `/new`, and `/shortcuts`.
+- **`/` slash commands:** Type `/` for quick session actions: `/clear`, `/model`, `/effort`, `/mode`, `/yolo`, `/reload`, `/cost`, `/new`, and `/shortcuts`.
 - **Live-reloaded `AGENTS.md`:** Personal rules (`~/.config/blyte/AGENTS.md`) and repo rules (`AGENTS.md`, up to `48,000` characters per file) load automatically and hot-reload between turns whenever you edit them — no restart required.
 - **Built-in web search and fetch:** Ready out of the box with no API keys required (`web_search` and `web_fetch`). Toggle anytime in **Integrations** (`Alt+I`); never exposed to background implementers or peer `tell` messages.
 - **Built-in Chrome `browser`:** Automate web pages, inspect console and network logs, and take screenshots that render inline in chat — powered by a dedicated managed Chrome profile with no Node or Playwright setup. Ask the model to pass `visible: true` whenever you want to watch or sign in manually; logins stay in `blyte`'s isolated profile between runs. See [Built-in Browser isolation](security.md#built-in-browser-browser-tool).
@@ -238,16 +238,18 @@ Background runs work in isolated worktrees and cannot push branches or merge PRs
 3. **Publish:** Ask the model to publish (or leave `[surface] publish = "auto"` enabled) to push `blyte/<request>` and open or update a PR via `gh`.
 4. **Land:** Say "land it" when you're ready to merge. `blyte` verifies PR state, runs your repo's land check (defaulting automatically to `scripts/land.sh --check {pr}` if present, otherwise `gh pr checks {pr} --watch`), asks your approval, squash-merges via `gh`, fast-forwards your local default branch, and removes the finished worktrees.
 
-### YOLO mode
+### Permission modes (Ask / Trusted / Auto)
 
-Enable **YOLO mode** with `--yolo`, `[surface] yolo = true`, or the top-bar toggle when you want a hands-free session without approval prompts.
+Switch permission modes anytime via the clickable pill next to **Attach** in the composer footer, `Shift+Tab` while focused in the composer, `/mode [ask|trusted|auto]`, `Cmd+K` → **Cycle permission mode**, `--mode <ask|trusted|auto>`, or `[surface] permission_mode`. (`--yolo`, `[surface] yolo = true`, and `/yolo` remain available as aliases for `auto`.)
 
-| Area | In YOLO mode |
+| Mode | Behavior on your direct turns |
 |---|---|
-| **Auto-approved on your direct turns** | Unsandboxed shell commands, writes, MCP tool calls, `publish`, and `land` |
-| **Always protected (never bypassed)** | Peer `tell` messages stay restricted; background implementers remain sandboxed in isolated worktrees; sealed verification gates and `[surface] land_check` still run and abort on failure; secret redaction and SSRF checks stay active |
+| **`Ask`** *(default)* | Prompts before unsandboxed shell commands, writes, mutating MCP tools, `publish` (when set to `"ask"`), and `land` |
+| **`Trusted`** | Auto-approves workspace writes, repo commands, and read-only tools; still asks before `publish`, `land`, and risky actions |
+| **`Auto`** *(YOLO)* | Auto-approves unsandboxed shell commands, writes, MCP tool calls, `publish`, and `land` |
+| **Always protected (all modes)** | Peer `tell` messages stay restricted; background implementers remain sandboxed in isolated worktrees; sealed verification gates and `[surface] land_check` still run and abort on failure; secret redaction and SSRF checks stay active |
 
-See [Security](security.md#surface-approvals-tell-isolation-and-yolo-mode) for the full boundary breakdown.
+See [Security](security.md#surface-approvals-tell-isolation-and-permission-modes) for the full boundary breakdown.
 
 ## Keyboard shortcuts
 
@@ -265,6 +267,7 @@ Use `Cmd` on macOS and `Ctrl` on Linux/Windows (except `Ctrl+Shift+↑/↓`, `Ct
 | `Alt+1` .. `Alt+5` | Switch views: `Alt+1` **Design**, `Alt+2` **Review**, `Alt+3` **Activity**, `Alt+4` **Runs**, `Alt+5` **Changes** |
 | `Alt+I` | Open the **Integrations** drawer |
 | `/` | Focus the composer (or open slash commands) |
+| `Shift+Tab` | Cycle permission mode (`Ask` → `Trusted` → `Auto`) in the composer |
 | `?` or `Cmd+/` | Open the keyboard shortcuts modal |
 | `Enter` / `Shift+Enter` / `Ctrl+Enter` | Send message / newline / interrupt active turn and send |
 | `Ctrl+B` | Move a running `!` shell command to the background |

@@ -3463,14 +3463,17 @@ pub fn publish_request_with_approval(
     let publish_approval = crate::config::load_with_fallback(&surface.root)?
         .map(|(cfg, _)| cfg.surface.publish)
         .unwrap_or_default();
-    let yolo_publish =
-        surface.session.is_yolo() && blyte_agent::tools::blyte_started_by().is_none();
+    let permission_mode = surface.session.permission_mode();
+    let auto_publish = matches!(
+        permission_mode,
+        crate::config::PermissionMode::Trusted | crate::config::PermissionMode::Auto
+    ) && blyte_agent::tools::blyte_started_by().is_none();
 
     let branch = status
         .branch
         .ok_or_else(|| format!("request {request} has no combined branch"))?;
 
-    let (_publish_guard, commit) = match (publish_approval, yolo_publish) {
+    let (_publish_guard, commit) = match (publish_approval, auto_publish) {
         (crate::config::PublishApproval::Ask, false) => {
             if surface.session.has_pending_publish(request) {
                 return Err(format!(
@@ -3546,8 +3549,13 @@ pub fn publish_request_with_approval(
             };
             if publish_approval == crate::config::PublishApproval::Auto {
                 notice.push_str(" (not asked: [surface] publish = \"auto\")");
-            } else if yolo_publish {
-                notice.push_str(" (not asked: YOLO mode)");
+            } else if auto_publish {
+                let mode_label = match permission_mode {
+                    crate::config::PermissionMode::Auto => "Auto mode",
+                    crate::config::PermissionMode::Trusted => "Trusted mode",
+                    crate::config::PermissionMode::Ask => "Ask mode",
+                };
+                notice.push_str(&format!(" (not asked: {mode_label})"));
             }
             if let Err(e) = surface
                 .session

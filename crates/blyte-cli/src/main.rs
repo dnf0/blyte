@@ -119,10 +119,11 @@ fn main() {
         || cli.foreground
         || cli.new
         || cli.terminal
-        || cli.yolo;
+        || cli.yolo
+        || cli.mode.is_some();
     if has_surface_flags && (cli.prompt.is_some() || cli.command.is_some()) {
         eprintln!(
-            "error: --port, --no-open, --open-in, --days, --name, --resume, --foreground, --new, --terminal, and --yolo cannot be used with a prompt or a subcommand"
+            "error: --port, --no-open, --open-in, --days, --name, --resume, --foreground, --new, --terminal, --yolo, and --mode cannot be used with a prompt or a subcommand"
         );
         std::process::exit(2);
     }
@@ -618,6 +619,7 @@ fn main() {
         name: cli.name,
         resume: cli.resume,
         yolo: cli.yolo,
+        mode: cli.mode,
     };
     let cwd = match std::env::current_dir() {
         Ok(d) => d,

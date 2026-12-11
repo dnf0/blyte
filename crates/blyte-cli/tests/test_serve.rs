@@ -383,6 +383,7 @@ fn session_info_shape() {
         "stale",
         "web_enabled",
         "browser_enabled",
+        "permission_mode",
         "yolo",
         "summary_updated_at",
     ]
@@ -8073,7 +8074,9 @@ fn surface_yolo_endpoint_requires_auth_validates_payload_and_toggles_session() {
 
     let s0 = route(&surface, &get(&surface, "/api/session", vec![]), t);
     assert_eq!(s0.status, 200);
-    assert_eq!(parse_json(&s0)["yolo"], false);
+    let s0_json = parse_json(&s0);
+    assert_eq!(s0_json["yolo"], false);
+    assert_eq!(s0_json["permission_mode"], "ask");
 
     let unauth = route(
         &surface,
@@ -8141,12 +8144,20 @@ fn surface_yolo_endpoint_requires_auth_validates_payload_and_toggles_session() {
         t,
     );
     assert_eq!(enable.status, 200);
-    assert_eq!(parse_json(&enable)["yolo"], true);
+    let enable_json = parse_json(&enable);
+    assert_eq!(enable_json["yolo"], true);
+    assert_eq!(enable_json["permission_mode"], "auto");
     assert!(surface.session.is_yolo());
+    assert_eq!(
+        surface.session.permission_mode(),
+        blyte_cli::config::PermissionMode::Auto
+    );
 
     let s1 = route(&surface, &get(&surface, "/api/session", vec![]), t);
     assert_eq!(s1.status, 200);
-    assert_eq!(parse_json(&s1)["yolo"], true);
+    let s1_json = parse_json(&s1);
+    assert_eq!(s1_json["yolo"], true);
+    assert_eq!(s1_json["permission_mode"], "auto");
 
     let disable = route(
         &surface,
@@ -8158,16 +8169,148 @@ fn surface_yolo_endpoint_requires_auth_validates_payload_and_toggles_session() {
         t,
     );
     assert_eq!(disable.status, 200);
-    assert_eq!(parse_json(&disable)["yolo"], false);
+    let disable_json = parse_json(&disable);
+    assert_eq!(disable_json["yolo"], false);
+    assert_eq!(disable_json["permission_mode"], "ask");
     assert!(!surface.session.is_yolo());
+    assert_eq!(
+        surface.session.permission_mode(),
+        blyte_cli::config::PermissionMode::Ask
+    );
 
     let s2 = route(&surface, &get(&surface, "/api/session", vec![]), t);
     assert_eq!(s2.status, 200);
-    assert_eq!(parse_json(&s2)["yolo"], false);
+    let s2_json = parse_json(&s2);
+    assert_eq!(s2_json["yolo"], false);
+    assert_eq!(s2_json["permission_mode"], "ask");
 }
 
 #[test]
-fn yolo_config_defaults_and_reload_args_preserve_yolo_flag() {
+fn surface_mode_endpoint_requires_auth_validates_payload_and_updates_mode() {
+    use blyte_cli::config::PermissionMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    init_repo_with_commit(dir.path());
+    let (surface, _calls) = make_surface(dir.path().to_path_buf(), vec![]);
+    let t = now_secs();
+
+    let unauth = route(
+        &surface,
+        &post_json_headers(
+            "/api/surface/mode",
+            &serde_json::json!({ "mode": "trusted" }),
+            vec![],
+        ),
+        t,
+    );
+    assert_eq!(unauth.status, 403);
+
+    let wrong_tok = route(
+        &surface,
+        &post_json_headers(
+            "/api/surface/mode",
+            &serde_json::json!({ "mode": "trusted" }),
+            vec![(TOKEN_HEADER, "wrong-token")],
+        ),
+        t,
+    );
+    assert_eq!(wrong_tok.status, 403);
+
+    let wrong_method = route(&surface, &get(&surface, "/api/surface/mode", vec![]), t);
+    assert_eq!(wrong_method.status, 405);
+
+    let bad_json = route(
+        &surface,
+        &Request {
+            method: "POST".to_string(),
+            path: "/api/surface/mode".to_string(),
+            query: Vec::new(),
+            headers: vec![(TOKEN_HEADER.to_string(), surface.token.clone())],
+            body: b"{not json".to_vec(),
+        },
+        t,
+    );
+    assert_eq!(bad_json.status, 400);
+
+    for invalid_payload in [
+        serde_json::json!({}),
+        serde_json::json!({ "mode": "yolo" }),
+        serde_json::json!({ "mode": "TRUSTED" }),
+        serde_json::json!({ "mode": "" }),
+        serde_json::json!({ "mode": true }),
+    ] {
+        let resp = route(
+            &surface,
+            &post_json(&surface, "/api/surface/mode", &invalid_payload),
+            t,
+        );
+        assert_eq!(
+            resp.status, 400,
+            "expected 400 for payload {invalid_payload}"
+        );
+    }
+
+    let set_trusted = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/surface/mode",
+            &serde_json::json!({ "mode": "trusted" }),
+        ),
+        t,
+    );
+    assert_eq!(set_trusted.status, 200);
+    let trusted_json = parse_json(&set_trusted);
+    assert_eq!(trusted_json["ok"], true);
+    assert_eq!(trusted_json["permission_mode"], "trusted");
+    assert_eq!(trusted_json["yolo"], false);
+    assert_eq!(surface.session.permission_mode(), PermissionMode::Trusted);
+    assert!(!surface.session.is_yolo());
+
+    let s1 = route(&surface, &get(&surface, "/api/session", vec![]), t);
+    let s1_json = parse_json(&s1);
+    assert_eq!(s1_json["permission_mode"], "trusted");
+    assert_eq!(s1_json["yolo"], false);
+
+    let set_auto = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/surface/mode",
+            &serde_json::json!({ "mode": "auto" }),
+        ),
+        t,
+    );
+    assert_eq!(set_auto.status, 200);
+    let auto_json = parse_json(&set_auto);
+    assert_eq!(auto_json["ok"], true);
+    assert_eq!(auto_json["permission_mode"], "auto");
+    assert_eq!(auto_json["yolo"], true);
+    assert_eq!(surface.session.permission_mode(), PermissionMode::Auto);
+    assert!(surface.session.is_yolo());
+
+    let set_ask = route(
+        &surface,
+        &post_json(
+            &surface,
+            "/api/surface/mode",
+            &serde_json::json!({ "mode": "ask" }),
+        ),
+        t,
+    );
+    assert_eq!(set_ask.status, 200);
+    let ask_json = parse_json(&set_ask);
+    assert_eq!(ask_json["ok"], true);
+    assert_eq!(ask_json["permission_mode"], "ask");
+    assert_eq!(ask_json["yolo"], false);
+    assert_eq!(surface.session.permission_mode(), PermissionMode::Ask);
+    assert!(!surface.session.is_yolo());
+}
+
+#[test]
+fn yolo_config_defaults_and_reload_args_preserve_permission_mode() {
+    use blyte_cli::config::PermissionMode;
+
     let dir = tempfile::tempdir().unwrap();
     init_repo_with_commit(dir.path());
 
@@ -8175,18 +8318,39 @@ fn yolo_config_defaults_and_reload_args_preserve_yolo_flag() {
         .unwrap()
         .unwrap_or_default();
     assert!(!default_cfg.surface.yolo);
+    assert_eq!(default_cfg.surface.permission_mode, None);
+    assert_eq!(
+        default_cfg.surface.effective_permission_mode(),
+        PermissionMode::Ask
+    );
 
     write_file(&dir.path().join("blyte.toml"), "[surface]\nyolo = true\n");
     let loaded_cfg = blyte_cli::config::load(dir.path()).unwrap().unwrap();
     assert!(loaded_cfg.surface.yolo);
+    assert_eq!(
+        loaded_cfg.surface.effective_permission_mode(),
+        PermissionMode::Auto
+    );
+
+    let has_mode_pair = |args: &[std::ffi::OsString], expected: &str| {
+        args.windows(2)
+            .any(|w| w[0] == "--mode" && w[1] == expected)
+    };
 
     let repl_cfg = default_repl_config(dir.path().to_path_buf());
     let off_args = SurfaceArgs {
         yolo: false,
+        mode: None,
         ..Default::default()
     };
     let on_args = SurfaceArgs {
         yolo: true,
+        mode: None,
+        ..Default::default()
+    };
+    let trusted_args = SurfaceArgs {
+        yolo: false,
+        mode: Some(PermissionMode::Trusted),
         ..Default::default()
     };
 
@@ -8200,6 +8364,7 @@ fn yolo_config_defaults_and_reload_args_preserve_yolo_flag() {
         false,
     );
     assert!(!reload_off.iter().any(|a| a == "--yolo"));
+    assert!(!reload_off.iter().any(|a| a == "--mode"));
 
     let reload_on = blyte_cli::serve::build_reload_args(
         "surf-1",
@@ -8214,38 +8379,58 @@ fn yolo_config_defaults_and_reload_args_preserve_yolo_flag() {
 
     let detach_off = blyte_cli::serve::build_detached_args(&off_args, &repl_cfg);
     assert!(!detach_off.iter().any(|a| a == "--yolo"));
+    assert!(!detach_off.iter().any(|a| a == "--mode"));
 
     let detach_on = blyte_cli::serve::build_detached_args(&on_args, &repl_cfg);
     assert!(detach_on.iter().any(|a| a == "--yolo"));
 
-    let live_toggled_on = blyte_cli::serve::surface_args_for_reload(&off_args, true);
-    let reload_live_on = blyte_cli::serve::build_reload_args(
+    let detach_trusted = blyte_cli::serve::build_detached_args(&trusted_args, &repl_cfg);
+    assert!(has_mode_pair(&detach_trusted, "trusted"));
+    assert!(!detach_trusted.iter().any(|a| a == "--yolo"));
+
+    let live_auto = blyte_cli::serve::surface_args_for_reload(&off_args, PermissionMode::Auto);
+    let reload_live_auto = blyte_cli::serve::build_reload_args(
         "surf-1",
         4000,
-        &live_toggled_on,
+        &live_auto,
         &repl_cfg,
         &[],
         "gemini-4-neon",
         false,
     );
+    assert!(has_mode_pair(&reload_live_auto, "auto"));
+    assert!(!reload_live_auto.iter().any(|a| a == "--yolo"));
+
+    let live_trusted = blyte_cli::serve::surface_args_for_reload(&on_args, PermissionMode::Trusted);
+    let reload_live_trusted = blyte_cli::serve::build_reload_args(
+        "surf-1",
+        4000,
+        &live_trusted,
+        &repl_cfg,
+        &[],
+        "gemini-4-neon",
+        false,
+    );
+    assert!(has_mode_pair(&reload_live_trusted, "trusted"));
     assert!(
-        reload_live_on.iter().any(|a| a == "--yolo"),
-        "live top-bar YOLO ON toggle must pass --yolo on reload even when started without --yolo"
+        !reload_live_trusted.iter().any(|a| a == "--yolo"),
+        "toggling away from Auto must clear stale --yolo on reload"
     );
 
-    let live_toggled_off = blyte_cli::serve::surface_args_for_reload(&on_args, false);
-    let reload_live_off = blyte_cli::serve::build_reload_args(
+    let live_ask = blyte_cli::serve::surface_args_for_reload(&on_args, PermissionMode::Ask);
+    let reload_live_ask = blyte_cli::serve::build_reload_args(
         "surf-1",
         4000,
-        &live_toggled_off,
+        &live_ask,
         &repl_cfg,
         &[],
         "gemini-4-neon",
         false,
     );
+    assert!(has_mode_pair(&reload_live_ask, "ask"));
     assert!(
-        !reload_live_off.iter().any(|a| a == "--yolo"),
-        "live top-bar YOLO OFF toggle must omit --yolo on reload even when started with --yolo"
+        !reload_live_ask.iter().any(|a| a == "--yolo"),
+        "toggling to Ask must clear stale --yolo on reload"
     );
 }
 

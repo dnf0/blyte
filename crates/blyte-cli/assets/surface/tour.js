@@ -37,11 +37,11 @@
         why: "External tools stay isolated strictly to the surface conversation and are never exposed to offline worktree runs."
       },
       {
-        id: "yolo",
-        selector: "#yolo-toggle",
-        title: "YOLO & safety boundaries",
-        what: "Opt-in auto-approval for direct user turns (commands, writes, MCP tools, publish, and land).",
-        why: "Cuts repetitive approvals in trusted sessions while keeping sealed gates, landing checks, OS sandboxes, and tell isolation enforced."
+        id: "permission-mode",
+        selector: "#permission-mode-btn",
+        title: "Permission modes & safety boundaries",
+        what: "Click the composer mode pill (or press Shift+Tab) to cycle between Ask, Trusted, and Auto (YOLO) for direct user turns.",
+        why: "Lets you dial approval friction up or down per session while keeping sealed gates, landing checks, OS sandboxes, and tell isolation enforced."
       },
       {
         id: "shortcuts",

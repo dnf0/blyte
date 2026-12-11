@@ -108,6 +108,62 @@ pub enum PublishApproval {
     Ask,
 }
 
+/// Direct-turn permission mode for a surface.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+    clap::ValueEnum,
+)]
+#[value(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionMode {
+    #[default]
+    Ask,
+    Trusted,
+    Auto,
+}
+
+impl PermissionMode {
+    /// Returns the canonical lowercase string name of this mode (`"ask"`, `"trusted"`, or `"auto"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Trusted => "trusted",
+            Self::Auto => "auto",
+        }
+    }
+
+    /// Encodes this mode as an integer for lock-free atomic storage (`0 = Ask`, `1 = Trusted`, `2 = Auto`).
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Ask => 0,
+            Self::Trusted => 1,
+            Self::Auto => 2,
+        }
+    }
+
+    /// Decodes an atomic integer back into a [`PermissionMode`], defaulting unknown values to `Ask`.
+    pub fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Trusted,
+            2 => Self::Auto,
+            _ => Self::Ask,
+        }
+    }
+}
+
+impl std::fmt::Display for PermissionMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Default check timeout in seconds when `timeout_secs` is omitted on a custom auth check.
 pub const DEFAULT_CUSTOM_AUTH_CHECK_TIMEOUT_SECS: u64 = 15;
 /// Minimum allowed check timeout in seconds for a custom auth check.
@@ -175,6 +231,21 @@ pub struct SurfaceConfig {
     /// Auto-approve unsandboxed commands, writes, MCP tools, publish, and land in this surface.
     #[serde(default)]
     pub yolo: bool,
+    /// Structured direct-turn permission mode (`ask`, `trusted`, or `auto`). Overrides `yolo` when set.
+    #[serde(default)]
+    pub permission_mode: Option<PermissionMode>,
+}
+
+impl SurfaceConfig {
+    /// Returns the effective permission mode from this configuration:
+    /// `permission_mode` when set, otherwise `Auto` if `yolo` is true, else `Ask`.
+    pub fn effective_permission_mode(&self) -> PermissionMode {
+        self.permission_mode.unwrap_or(if self.yolo {
+            PermissionMode::Auto
+        } else {
+            PermissionMode::Ask
+        })
+    }
 }
 
 impl Default for SurfaceConfig {
@@ -189,6 +260,7 @@ impl Default for SurfaceConfig {
             browser: true,
             include_default_process: true,
             yolo: false,
+            permission_mode: None,
         }
     }
 }
@@ -261,6 +333,8 @@ struct PartialSurfaceConfig {
     browser: Option<bool>,
     include_default_process: Option<bool>,
     yolo: Option<bool>,
+    #[serde(default)]
+    permission_mode: Option<PermissionMode>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, serde::Deserialize)]
@@ -358,6 +432,9 @@ fn apply_partial(target: &mut RepoConfig, layer: PartialRepoConfig) {
     }
     if let Some(yolo) = layer.surface.yolo {
         target.surface.yolo = yolo;
+    }
+    if let Some(permission_mode) = layer.surface.permission_mode {
+        target.surface.permission_mode = Some(permission_mode);
     }
 }
 

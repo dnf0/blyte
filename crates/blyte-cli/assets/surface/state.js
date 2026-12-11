@@ -92,9 +92,24 @@
     let chatSearchActiveIndex = -1;
     let chatSearchReturnFocus = null;
     let statusToastTimer = null;
+    const PERMISSION_MODES = ["ask", "trusted", "auto"];
+    const PERMISSION_MODE_META = {
+      ask: {
+        label: "Ask",
+        tooltip: "Ask: prompts before unsandboxed commands, writes, MCP tools, publish, and land (Shift+Tab to cycle)",
+      },
+      trusted: {
+        label: "Trusted",
+        tooltip: "Trusted: auto-approves workspace writes, repo commands, and read-only tools; still asks for publish, land, and risky actions (Shift+Tab to cycle)",
+      },
+      auto: {
+        label: "Auto",
+        tooltip: "Auto (YOLO): auto-approves unsandboxed commands, writes, MCP tools, publish, and land on direct user turns (Shift+Tab to cycle)",
+      },
+    };
+    let surfacePermissionMode = "ask";
     let surfaceYoloEnabled = false;
-    let yoloConfirmPending = false;
-    let yoloToggleInFlight = false;
+    let permissionModeInFlight = false;
     let mcpServers = [];
     let mcpPanelOpen = false;
     let mcpError = "";
@@ -793,6 +808,8 @@
       if (sendBtn) sendBtn.disabled = missing || uploadsInFlight > 0 || shellInFlight;
       const attachBtn = document.getElementById("composer-attach");
       if (attachBtn) attachBtn.disabled = missing || uploadsInFlight > 0;
+      const modeBtn = document.getElementById("permission-mode-btn");
+      if (modeBtn) modeBtn.disabled = missing || permissionModeInFlight;
       updateComposerMode();
       const modelEl = document.getElementById("model-select");
       if (modelEl) modelEl.disabled = missing;
@@ -994,6 +1011,13 @@
       }
       if (hasOwn(data, "yolo") && data.yolo !== undefined && typeof data.yolo !== "boolean") {
         return route + ": invalid field yolo";
+      }
+      if (
+        hasOwn(data, "permission_mode") &&
+        data.permission_mode !== undefined &&
+        normalizePermissionMode(data.permission_mode) === null
+      ) {
+        return route + ": invalid field permission_mode";
       }
       if (
         hasOwn(data, "git_branch") &&
@@ -2927,9 +2951,9 @@
       initialEventsLoaded = false;
       chatJumpLatestVisible = false;
       chatJumpLatestUnread = false;
+      surfacePermissionMode = "ask";
       surfaceYoloEnabled = false;
-      yoloConfirmPending = false;
-      yoloToggleInFlight = false;
+      permissionModeInFlight = false;
 
       if (typeof shellInFlight !== "undefined") shellInFlight = false;
       if (typeof queuedShellCards !== "undefined") queuedShellCards.length = 0;
@@ -3098,7 +3122,7 @@
         if (typeof setQueueError === "function") setQueueError("");
         if (typeof renderAttachedReports === "function") renderAttachedReports();
         if (typeof renderLoadEarlierButton === "function") renderLoadEarlierButton();
-        if (typeof renderYoloToggle === "function") renderYoloToggle();
+        if (typeof renderPermissionModeButton === "function") renderPermissionModeButton();
         if (typeof renderIntegrationsPanel === "function") renderIntegrationsPanel();
         if (typeof renderContextRing === "function") renderContextRing();
         if (typeof renderContextPopover === "function") renderContextPopover();
@@ -4117,8 +4141,9 @@
       if (typeof data.browser_enabled === "boolean" && typeof syncSurfaceBrowserState === "function") {
         syncSurfaceBrowserState(data.browser_enabled);
       }
-      if (typeof data.yolo === "boolean") {
-        syncSurfaceYoloState(data.yolo);
+      const resolvedPermissionMode = resolveSessionPermissionMode(data);
+      if (resolvedPermissionMode !== null) {
+        syncSurfacePermissionMode(resolvedPermissionMode);
       }
       if (hasOwn(data, "streaming_draft")) {
         syncStreamingDraftFromSession(data.streaming_draft);
@@ -4132,142 +4157,183 @@
       updateWorkingState();
     }
 
-    function renderYoloToggle() {
-      const btn = document.getElementById("yolo-toggle");
+    function normalizePermissionMode(value) {
+      if (typeof value !== "string") return null;
+      const trimmed = value.trim().toLowerCase();
+      if (trimmed === "ask" || trimmed === "trusted" || trimmed === "auto") {
+        return trimmed;
+      }
+      return null;
+    }
+
+    function resolveSessionPermissionMode(data) {
+      if (!isPlainObject(data)) return null;
+      if (typeof data.permission_mode === "string") {
+        const normalized = normalizePermissionMode(data.permission_mode);
+        if (normalized !== null) {
+          return normalized;
+        }
+      }
+      if (typeof data.yolo === "boolean") {
+        return data.yolo ? "auto" : "ask";
+      }
+      return null;
+    }
+
+    function nextPermissionMode(currentMode) {
+      const idx = PERMISSION_MODES.indexOf(currentMode);
+      const safeIdx = idx >= 0 ? idx : 0;
+      return PERMISSION_MODES[(safeIdx + 1) % PERMISSION_MODES.length];
+    }
+
+    function renderPermissionModeButton() {
+      if (typeof document === "undefined") {
+        return;
+      }
+      const btn = document.getElementById("permission-mode-btn");
       if (!btn) {
         return;
       }
+      const meta = PERMISSION_MODE_META[surfacePermissionMode] || PERMISSION_MODE_META.ask;
       const setAttr = typeof btn.setAttribute === "function"
         ? (k, v) => btn.setAttribute(k, v)
         : () => {};
-      const rmAttr = typeof btn.removeAttribute === "function"
-        ? (k) => btn.removeAttribute(k)
-        : () => {};
-      btn.disabled = yoloToggleInFlight;
-      if (surfaceYoloEnabled) {
-        yoloConfirmPending = false;
-        setAttr("data-yolo", "on");
-        setAttr("aria-pressed", "true");
-        rmAttr("data-yolo-confirm");
-        btn.textContent = "YOLO ON";
-      } else if (yoloConfirmPending) {
-        setAttr("data-yolo", "off");
-        setAttr("aria-pressed", "false");
-        setAttr("data-yolo-confirm", "1");
-        btn.textContent = "Enable YOLO?";
+      btn.disabled = !surfaceToken || permissionModeInFlight;
+      setAttr("data-mode", surfacePermissionMode);
+      setAttr("title", meta.tooltip);
+      setAttr("aria-label", "Permission mode: " + meta.label);
+      const labelEl = typeof btn.querySelector === "function"
+        ? btn.querySelector(".permission-mode-label")
+        : null;
+      if (labelEl) {
+        labelEl.textContent = meta.label;
       } else {
-        setAttr("data-yolo", "off");
-        setAttr("aria-pressed", "false");
-        rmAttr("data-yolo-confirm");
-        btn.textContent = "YOLO";
+        btn.textContent = meta.label;
       }
     }
 
-    function syncSurfaceYoloState(enabled) {
-      surfaceYoloEnabled = Boolean(enabled);
-      if (surfaceYoloEnabled) {
-        yoloConfirmPending = false;
+    function syncSurfacePermissionMode(nextMode) {
+      const normalized = normalizePermissionMode(nextMode);
+      if (!normalized) {
+        return;
       }
-      renderYoloToggle();
+      surfacePermissionMode = normalized;
+      surfaceYoloEnabled = normalized === "auto";
+      if (isPlainObject(sessionState)) {
+        sessionState.permission_mode = normalized;
+        sessionState.yolo = surfaceYoloEnabled;
+      }
+      renderPermissionModeButton();
       if (commandPaletteOpen && typeof renderCommandPaletteList === "function") {
         renderCommandPaletteList();
       }
     }
 
-    function cancelYoloConfirm() {
-      if (!yoloConfirmPending) {
-        return;
+    async function postSurfacePermissionMode(nextMode) {
+      const targetMode = normalizePermissionMode(nextMode);
+      if (!targetMode || permissionModeInFlight) {
+        return false;
       }
-      yoloConfirmPending = false;
-      renderYoloToggle();
-    }
-
-    async function postSurfaceYolo(enabled) {
-      if (yoloToggleInFlight) {
-        return;
+      if (!surfaceToken) {
+        appendConversationError(MISSING_TOKEN_MSG);
+        return false;
       }
-      yoloToggleInFlight = true;
-      yoloConfirmPending = false;
-      renderYoloToggle();
+      const prevMode = surfacePermissionMode;
+      const reqGen = surfaceSwitchGeneration;
+      permissionModeInFlight = true;
+      surfacePermissionMode = targetMode;
+      surfaceYoloEnabled = targetMode === "auto";
+      renderPermissionModeButton();
+      if (commandPaletteOpen && typeof renderCommandPaletteList === "function") {
+        renderCommandPaletteList();
+      }
+      const rollback = () => {
+        if (reqGen !== surfaceSwitchGeneration) return;
+        surfacePermissionMode = prevMode;
+        surfaceYoloEnabled = prevMode === "auto";
+        if (isPlainObject(sessionState)) {
+          sessionState.permission_mode = prevMode;
+          sessionState.yolo = prevMode === "auto";
+        }
+      };
       try {
         let res;
         try {
-          res = await fetchWithRetry("/api/surface/yolo", {
+          res = await fetchWithRetry("/api/surface/mode", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ enabled: Boolean(enabled) }),
+            body: JSON.stringify({ mode: targetMode }),
           });
         } catch (err) {
-          appendConversationError("/api/surface/yolo request failed: " + (err && err.message ? err.message : String(err)));
-          return;
+          rollback();
+          if (reqGen === surfaceSwitchGeneration) {
+            appendConversationError("/api/surface/mode request failed: " + (err && err.message ? err.message : String(err)));
+          }
+          return false;
+        }
+        if (reqGen !== surfaceSwitchGeneration) {
+          return false;
         }
         if (res.status === 403) {
-          return;
+          rollback();
+          return false;
         }
         if (!res.ok) {
-          appendConversationError(await parseErrorPayload(res, "/api/surface/yolo"));
-          return;
+          rollback();
+          appendConversationError(await parseErrorPayload(res, "/api/surface/mode"));
+          return false;
         }
         let data;
         try {
           data = await res.json();
         } catch (err) {
-          appendConversationError("/api/surface/yolo returned invalid JSON: " + (err && err.message ? err.message : String(err)));
-          return;
+          rollback();
+          appendConversationError("/api/surface/mode returned invalid JSON: " + (err && err.message ? err.message : String(err)));
+          return false;
         }
-        if (isPlainObject(data) && typeof data.yolo === "boolean") {
-          surfaceYoloEnabled = data.yolo;
-        } else {
-          surfaceYoloEnabled = Boolean(enabled);
+        if (reqGen !== surfaceSwitchGeneration) {
+          return false;
         }
+        const confirmedMode = resolveSessionPermissionMode(data) || targetMode;
+        surfacePermissionMode = confirmedMode;
+        surfaceYoloEnabled = isPlainObject(data) && typeof data.yolo === "boolean"
+          ? data.yolo
+          : (confirmedMode === "auto");
+        if (isPlainObject(sessionState)) {
+          sessionState.permission_mode = surfacePermissionMode;
+          sessionState.yolo = surfaceYoloEnabled;
+        }
+        return true;
       } finally {
-        yoloToggleInFlight = false;
-        renderYoloToggle();
-        if (commandPaletteOpen && typeof renderCommandPaletteList === "function") {
-          renderCommandPaletteList();
+        if (reqGen === surfaceSwitchGeneration) {
+          permissionModeInFlight = false;
+          renderPermissionModeButton();
+          if (commandPaletteOpen && typeof renderCommandPaletteList === "function") {
+            renderCommandPaletteList();
+          }
         }
       }
     }
 
-    function handleYoloToggleClick() {
-      if (yoloToggleInFlight) {
-        return;
+    function cycleSurfacePermissionMode() {
+      if (permissionModeInFlight) {
+        return false;
       }
-      if (surfaceYoloEnabled) {
-        postSurfaceYolo(false);
-      } else if (!yoloConfirmPending) {
-        yoloConfirmPending = true;
-        renderYoloToggle();
-      } else {
-        yoloConfirmPending = false;
-        postSurfaceYolo(true);
-      }
+      return postSurfacePermissionMode(nextPermissionMode(surfacePermissionMode));
     }
 
-    function bindYoloToggleEvents() {
-      const btn = document.getElementById("yolo-toggle");
+    function bindPermissionModeEvents() {
+      const btn = document.getElementById("permission-mode-btn");
       if (!btn) {
         return;
       }
-      renderYoloToggle();
+      renderPermissionModeButton();
       if (typeof btn.addEventListener === "function") {
         btn.addEventListener("click", (e) => {
           if (e && typeof e.stopPropagation === "function") {
             e.stopPropagation();
           }
-          handleYoloToggleClick();
-        });
-      }
-      if (typeof document.addEventListener === "function") {
-        document.addEventListener("click", (e) => {
-          if (yoloConfirmPending && (typeof btn.contains !== "function" || !btn.contains(e.target))) {
-            cancelYoloConfirm();
-          }
-        });
-        document.addEventListener("keydown", (e) => {
-          if (e.key === "Escape" && !e.defaultPrevented && yoloConfirmPending) {
-            cancelYoloConfirm();
-          }
+          cycleSurfacePermissionMode();
         });
       }
     }
