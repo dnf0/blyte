@@ -1689,25 +1689,12 @@ fn verify_steps(
         }
     }
 
-    struct TmpDirGuard(Option<PathBuf>);
-    impl Drop for TmpDirGuard {
-        fn drop(&mut self) {
-            if let Some(ref path) = self.0 {
-                let _ = std::fs::remove_dir_all(path);
-            }
-        }
-    }
-
     use blyte_agent::shell::Shell;
-    let (shell, _tmp_guard) = if sandbox_on {
+    let shell = if sandbox_on {
         let sandbox = blyte_agent::sandbox::default_sandbox_net(&wt_dir, &[], true)?;
-        (
-            blyte_agent::shell::LocalShell::sandboxed(sandbox.profile)
-                .with_tmpdir(sandbox.tmpdir.clone()),
-            TmpDirGuard(sandbox.tmpdir),
-        )
+        blyte_agent::shell::LocalShell::sandboxed(sandbox.profile).with_tmpdir(sandbox.tmpdir)
     } else {
-        (blyte_agent::shell::LocalShell::new(), TmpDirGuard(None))
+        blyte_agent::shell::LocalShell::new()
     };
 
     for step in &mut steps {

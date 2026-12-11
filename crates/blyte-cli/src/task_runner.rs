@@ -163,29 +163,22 @@ impl Drop for TempDirGuard {
 }
 
 pub fn build_sandbox_profile(config: &TaskConfig) -> Result<blyte_agent::sandbox::Profile, String> {
-    let (profile, tmpdir) = build_sandbox_for_root(config, &config.root)?;
-    if !config.converse && config.in_place.is_none() {
-        if let Some(path) = tmpdir {
-            let _ = std::fs::remove_dir_all(path);
-        }
-    }
-    Ok(profile)
+    Ok(build_sandbox_for_root(config, &config.root)?.profile)
 }
 
 fn build_sandbox_for_root(
     config: &TaskConfig,
     root: &Path,
-) -> Result<(blyte_agent::sandbox::Profile, Option<PathBuf>), String> {
-    let sandbox = if config.converse || config.in_place.is_some() {
+) -> Result<blyte_agent::sandbox::ConversationSandbox, String> {
+    if config.converse || config.in_place.is_some() {
         blyte_agent::sandbox::conversation_sandbox_net(
             root,
             &config.allow_read,
             config.network == "on",
-        )?
+        )
     } else {
-        blyte_agent::sandbox::default_sandbox_net(root, &config.allow_read, config.network == "on")?
-    };
-    Ok((sandbox.profile, sandbox.tmpdir))
+        blyte_agent::sandbox::default_sandbox_net(root, &config.allow_read, config.network == "on")
+    }
 }
 
 pub struct ConversePolicy {
@@ -294,44 +287,30 @@ impl BackgroundBaseCheck {
     ) -> Result<Self, String> {
         let cancel = Arc::new(blyte_agent::shell::CancelHandle::new());
         check_in_place_sandbox(config)?;
-        let (shell, tmp_guard): (Box<dyn blyte_agent::shell::Shell + Send>, TempDirGuard) =
-            match &config.container {
-                Some(cid) => (
-                    Box::new(blyte_agent::shell::CancellableContainerShell {
-                        inner: blyte_agent::shell::ContainerShell {
-                            container_id: cid.clone(),
-                            workdir: base_dir.clone(),
-                        },
-                        cancel: Arc::clone(&cancel),
-                    }),
-                    TempDirGuard(None),
-                ),
-                None => {
-                    let (inner, tmpdir) =
-                        if config.sandbox == "on" && blyte_agent::sandbox::available() {
-                            let (profile, tmpdir) = build_sandbox_for_root(config, &base_dir)?;
-                            (
-                                blyte_agent::shell::LocalShell::sandboxed(profile)
-                                    .with_tmpdir(tmpdir.clone())
-                                    .with_nice(Some(blyte_agent::shell::BACKGROUND_NICE_PRIORITY)),
-                                tmpdir,
-                            )
-                        } else {
-                            (
-                                blyte_agent::shell::LocalShell::new()
-                                    .with_nice(Some(blyte_agent::shell::BACKGROUND_NICE_PRIORITY)),
-                                None,
-                            )
-                        };
-                    (
-                        Box::new(blyte_agent::shell::CancellableLocalShell {
-                            inner,
-                            cancel: Arc::clone(&cancel),
-                        }),
-                        TempDirGuard(tmpdir),
-                    )
-                }
-            };
+        let shell: Box<dyn blyte_agent::shell::Shell + Send> = match &config.container {
+            Some(cid) => Box::new(blyte_agent::shell::CancellableContainerShell {
+                inner: blyte_agent::shell::ContainerShell {
+                    container_id: cid.clone(),
+                    workdir: base_dir.clone(),
+                },
+                cancel: Arc::clone(&cancel),
+            }),
+            None => {
+                let inner = if config.sandbox == "on" && blyte_agent::sandbox::available() {
+                    let sandbox = build_sandbox_for_root(config, &base_dir)?;
+                    blyte_agent::shell::LocalShell::sandboxed(sandbox.profile)
+                        .with_tmpdir(sandbox.tmpdir)
+                        .with_nice(Some(blyte_agent::shell::BACKGROUND_NICE_PRIORITY))
+                } else {
+                    blyte_agent::shell::LocalShell::new()
+                        .with_nice(Some(blyte_agent::shell::BACKGROUND_NICE_PRIORITY))
+                };
+                Box::new(blyte_agent::shell::CancellableLocalShell {
+                    inner,
+                    cancel: Arc::clone(&cancel),
+                })
+            }
+        };
         let shared = Arc::new((
             Mutex::new(BackgroundBaseCheckData {
                 state: blyte_agent::run::BaseCheckState::Pending,
@@ -342,7 +321,6 @@ impl BackgroundBaseCheck {
         let thread_shared = Arc::clone(&shared);
         let thread_cancel = Arc::clone(&cancel);
         let join = std::thread::spawn(move || {
-            let _tmp_guard = tmp_guard;
             let started = std::time::Instant::now();
             let mut deadline = deadline;
             let result = blyte_agent::run::run_gate_steps_cancellable(
@@ -462,27 +440,26 @@ pub fn check_in_place_sandbox(config: &TaskConfig) -> Result<(), String> {
 pub fn build_local_shell(
     config: &TaskConfig,
 ) -> Result<blyte_agent::shell::PersistentShell, String> {
-    Ok(build_local_shell_with_tmpdir(config)?.0)
-}
-
-fn build_local_shell_with_tmpdir(
-    config: &TaskConfig,
-) -> Result<(blyte_agent::shell::PersistentShell, Option<PathBuf>), String> {
     check_in_place_sandbox(config)?;
     if config.sandbox == "on" {
         if blyte_agent::sandbox::available() {
-            let (profile, tmpdir) = build_sandbox_for_root(config, &config.root)?;
-            if matches!(profile, blyte_agent::sandbox::Profile::Landlock(_)) {
+            let sandbox = build_sandbox_for_root(config, &config.root)?;
+            if matches!(sandbox.profile, blyte_agent::sandbox::Profile::Landlock(_)) {
                 eprintln!(
                     "blyte: on Linux the sandbox restricts writes only; credential reads are not blocked"
                 );
             }
-            if matches!(profile, blyte_agent::sandbox::Profile::LandlockOffline(_)) {
+            if matches!(
+                sandbox.profile,
+                blyte_agent::sandbox::Profile::LandlockOffline(_)
+            ) {
                 eprintln!(
                     "blyte: on Linux --network=off blocks TCP connections only (localhost included); UDP and the Docker socket are not blocked"
                 );
             }
-            if let blyte_agent::sandbox::Profile::LandlockConfined { block_tcp, .. } = &profile {
+            if let blyte_agent::sandbox::Profile::LandlockConfined { block_tcp, .. } =
+                &sandbox.profile
+            {
                 eprintln!(
                     "blyte: on Linux, commands can read only system directories, the workspace, tool caches and --allow-read paths"
                 );
@@ -492,35 +469,32 @@ fn build_local_shell_with_tmpdir(
                     );
                 }
             }
-            let shell =
-                blyte_agent::shell::PersistentShell::local_sandboxed(config.root.clone(), profile)
-                    .with_tmpdir(tmpdir.clone());
+            let shell = blyte_agent::shell::PersistentShell::local_sandboxed(
+                config.root.clone(),
+                sandbox.profile,
+            )
+            .with_tmpdir(sandbox.tmpdir);
             if config.converse {
                 let root = config.root.clone();
                 let allow_read = config.allow_read.clone();
                 let network = config.network == "on";
-                Ok((
-                    shell.with_profile_builder(
-                        blyte_agent::sandbox::cached_conversation_profile_builder(
-                            root, allow_read, network,
-                        ),
+                Ok(shell.with_profile_builder(
+                    blyte_agent::sandbox::cached_conversation_profile_builder(
+                        root, allow_read, network,
                     ),
-                    tmpdir,
                 ))
             } else {
-                Ok((shell, tmpdir))
+                Ok(shell)
             }
         } else {
             eprintln!("warning: sandbox unavailable; running unsandboxed");
-            Ok((
-                blyte_agent::shell::PersistentShell::local(config.root.clone()),
-                None,
+            Ok(blyte_agent::shell::PersistentShell::local(
+                config.root.clone(),
             ))
         }
     } else {
-        Ok((
-            blyte_agent::shell::PersistentShell::local(config.root.clone()),
-            None,
+        Ok(blyte_agent::shell::PersistentShell::local(
+            config.root.clone(),
         ))
     }
 }
@@ -929,7 +903,7 @@ fn run_task_with_event_callback(
     check_network_mode(config)?;
     check_in_place_sandbox(config)?;
     let started = std::time::Instant::now();
-    let (conversation_owned_tmpdir, _one_shot_tmp_guard) = if config.converse {
+    let _one_shot_tmp_guard = if config.converse {
         if std::env::var("BLYTE_SESSION")
             .map(|v| v.is_empty())
             .unwrap_or(true)
@@ -944,10 +918,10 @@ fn run_task_with_event_callback(
         let sandbox_on = config.sandbox == "on";
         let policy =
             configure_converse_policy_with_paths(true, sandbox_on, &config.root, approver)?;
-        let (owned_tmpdir, guard) = if state.runtime.conversation.is_none() {
-            (None, policy.private_tmpdir.map(|p| TempDirGuard(Some(p))))
+        let guard = if state.runtime.conversation.is_none() {
+            policy.private_tmpdir.map(|p| TempDirGuard(Some(p)))
         } else {
-            (policy.private_tmpdir, None)
+            None
         };
         if state.brief.instructions.is_none() {
             let lines = crate::conversation_text::set_state_instructions(
@@ -979,14 +953,14 @@ fn run_task_with_event_callback(
             blyte_agent::tools::set_blyte_run_store(Some(run_store));
             blyte_agent::tools::set_in_place_lock_path(Some(lock_path));
         }
-        (owned_tmpdir, guard)
+        guard
     } else {
         configure_converse_policy(false, false, &config.root, None)?;
         blyte_agent::tools::set_blyte_tool(None);
         blyte_agent::tools::set_blyte_tasks_dir(None);
         blyte_agent::tools::set_blyte_run_store(None);
         blyte_agent::tools::set_in_place_lock_path(None);
-        (None, None)
+        None
     };
     blyte_agent::tools::set_dispatch_cmd(config.dispatch_cmd.clone());
     // 1. Initialize LLM provider from environment credentials or model specification.
@@ -1033,7 +1007,6 @@ fn run_task_with_event_callback(
         )?),
         None => None,
     };
-    let mut _private_tmp_guard = TempDirGuard(None);
     let (mut persistent, session_fs, root) = match &config.container {
         Some(cid) => (
             blyte_agent::shell::PersistentShell::container(
@@ -1063,10 +1036,7 @@ fn run_task_with_event_callback(
                     withheld.join(", ")
                 );
             }
-            let (shell, tmpdir) = build_local_shell_with_tmpdir(config)?;
-            if tmpdir.is_some() && tmpdir != conversation_owned_tmpdir {
-                _private_tmp_guard.0 = tmpdir;
-            }
+            let shell = build_local_shell(config)?;
             (shell, None, config.root.clone())
         }
     };
