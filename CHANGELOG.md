@@ -1,3 +1,9 @@
+## v0.156.3 (2026-12-11)
+
+### Fix
+
+- **combine**: handle same-request follow-ups based on blyte/<request> (#780)
+
 ## v0.156.2 (2026-12-11)
 
 ### Fix
