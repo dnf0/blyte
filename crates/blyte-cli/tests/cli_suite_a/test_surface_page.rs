@@ -30717,3 +30717,48 @@ globalThis.fetch = async (url) => {
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn surface_token_persists_in_localstorage_across_tab_restore_and_clears_on_403() {
+    let harness = r##"
+const assert = require("assert");
+const ssMap = new Map();
+const lsMap = new Map();
+globalThis.window = {
+  location: { pathname: "/", search: "", hash: "#token=tok-restore-123" },
+  history: {
+    replaceState(_s, _t, url) {
+      const idx = url.indexOf("#");
+      window.location.hash = idx >= 0 ? url.slice(idx) : "";
+    },
+  },
+  sessionStorage: {
+    getItem(k) { return ssMap.has(k) ? ssMap.get(k) : null; },
+    setItem(k, v) { ssMap.set(k, String(v)); },
+    removeItem(k) { ssMap.delete(k); },
+  },
+  localStorage: {
+    getItem(k) { return lsMap.has(k) ? lsMap.get(k) : null; },
+    setItem(k, v) { lsMap.set(k, String(v)); },
+    removeItem(k) { lsMap.delete(k); },
+  },
+};
+
+const first = readSurfaceToken();
+assert.strictEqual(first, "tok-restore-123");
+assert.strictEqual(window.location.hash, "");
+assert.strictEqual(ssMap.get(TOKEN_STORAGE_KEY), "tok-restore-123");
+assert.strictEqual(lsMap.get(TOKEN_STORAGE_KEY), "tok-restore-123");
+
+ssMap.clear();
+const restored = readSurfaceToken();
+assert.strictEqual(restored, "tok-restore-123", "restored tab without sessionStorage must recover token from localStorage");
+assert.strictEqual(ssMap.get(TOKEN_STORAGE_KEY), "tok-restore-123");
+
+clearSurfaceToken();
+assert.strictEqual(ssMap.has(TOKEN_STORAGE_KEY), false);
+assert.strictEqual(lsMap.has(TOKEN_STORAGE_KEY), false);
+assert.strictEqual(readSurfaceToken(), null);
+"##;
+    run_surface_script(harness);
+}
