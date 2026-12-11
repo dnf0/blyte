@@ -588,6 +588,9 @@
     function storeSurfaceToken(token) {
       if (typeof window === "undefined") return;
       requireSessionStorage("storeSurfaceToken").setItem(TOKEN_STORAGE_KEY, token);
+      if (window.localStorage && typeof window.localStorage.setItem === "function") {
+        window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
+      }
     }
 
     function readHashParam(name) {
@@ -736,7 +739,19 @@
       }
       if (!token) {
         const stored = requireSessionStorage("readSurfaceToken").getItem(TOKEN_STORAGE_KEY);
-        if (stored) token = stored;
+        if (stored) {
+          token = stored;
+          if (window.localStorage && typeof window.localStorage.setItem === "function") {
+            window.localStorage.setItem(TOKEN_STORAGE_KEY, stored);
+          }
+        }
+      }
+      if (!token && window.localStorage && typeof window.localStorage.getItem === "function") {
+        const persisted = window.localStorage.getItem(TOKEN_STORAGE_KEY);
+        if (persisted) {
+          token = persisted;
+          requireSessionStorage("readSurfaceToken").setItem(TOKEN_STORAGE_KEY, persisted);
+        }
       }
       return token;
     }
@@ -781,6 +796,9 @@
       surfaceToken = null;
       if (typeof window !== "undefined") {
         requireSessionStorage("clearSurfaceToken").removeItem(TOKEN_STORAGE_KEY);
+        if (window.localStorage && typeof window.localStorage.removeItem === "function") {
+          window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+        }
       }
       updateMissingTokenUI();
     }
