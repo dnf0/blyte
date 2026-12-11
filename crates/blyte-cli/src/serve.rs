@@ -429,6 +429,10 @@ pub struct OpenCodes {
     surface_control_ops: Mutex<Option<SurfaceControlOps>>,
     files_cache: Mutex<Option<CachedWorkspaceFiles>>,
     git_status_cache: Mutex<Option<CachedGitStatus>>,
+    #[cfg(test)]
+    registry_dir_override: Mutex<Option<PathBuf>>,
+    #[cfg(test)]
+    token_dir_override: Mutex<Option<PathBuf>>,
 }
 
 impl OpenCodes {
@@ -449,6 +453,10 @@ impl OpenCodes {
             surface_control_ops: Mutex::new(None),
             files_cache: Mutex::new(None),
             git_status_cache: Mutex::new(None),
+            #[cfg(test)]
+            registry_dir_override: Mutex::new(None),
+            #[cfg(test)]
+            token_dir_override: Mutex::new(None),
         }
     }
 
@@ -673,13 +681,77 @@ impl Surface {
         }
     }
 
-    fn surface_control_ops(&self) -> SurfaceControlOps {
-        if let Ok(guard) = self.open_codes.surface_control_ops.lock() {
-            if let Some(ops) = guard.as_ref() {
-                return ops.clone();
+    #[cfg(test)]
+    fn set_registry_dir_for_test(&self, dir: PathBuf) {
+        if let Ok(mut guard) = self.open_codes.registry_dir_override.lock() {
+            *guard = Some(dir);
+        }
+    }
+
+    #[cfg(test)]
+    fn set_token_dir_for_test(&self, dir: PathBuf) {
+        if let Ok(mut guard) = self.open_codes.token_dir_override.lock() {
+            *guard = Some(dir);
+        }
+    }
+
+    fn resolve_registry_dir(&self) -> Result<PathBuf, String> {
+        #[cfg(test)]
+        if let Ok(guard) = self.open_codes.registry_dir_override.lock() {
+            if let Some(dir) = guard.as_ref() {
+                return Ok(dir.clone());
             }
         }
-        default_surface_control_ops()
+        crate::surface_registry::registry_dir()
+    }
+
+    fn peer_token_path(&self, surface_id: &str) -> Result<PathBuf, String> {
+        #[cfg(test)]
+        if let Ok(guard) = self.open_codes.token_dir_override.lock() {
+            if let Some(dir) = guard.as_ref() {
+                blyte_agent::sandbox::validate_surface_id(surface_id)?;
+                return Ok(dir.join(format!("{surface_id}.token")));
+            }
+        }
+        blyte_agent::sandbox::surface_token_path_for_id(surface_id)
+    }
+
+    fn custom_surface_control_ops(&self) -> Option<SurfaceControlOps> {
+        self.open_codes
+            .surface_control_ops
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    fn surface_control_ops(&self) -> SurfaceControlOps {
+        if let Some(ops) = self.custom_surface_control_ops() {
+            return ops;
+        }
+        #[cfg(test)]
+        let registry_dir_override = self
+            .open_codes
+            .registry_dir_override
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        default_surface_control_ops(
+            Some(self.surface_id.clone()),
+            #[cfg(test)]
+            registry_dir_override,
+        )
+    }
+
+    fn lookup_live_surface(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::surface_registry::RegistryEntry>, String> {
+        if let Some(ops) = self.custom_surface_control_ops() {
+            let entries = (ops.list_live)()?;
+            return Ok(entries.into_iter().find(|entry| entry.id == id));
+        }
+        let dir = self.resolve_registry_dir()?;
+        crate::surface_registry::live_entry_for_self(&dir, id, Some(self.surface_id.as_str()))
     }
 
     /// Installs a custom CLI authentication checker for this surface and clears any cached status.
@@ -1058,11 +1130,11 @@ fn handle_surfaces(surface: &Surface) -> Response {
     }
 }
 
-fn read_peer_surface_token(
+fn read_peer_surface_token_from_path(
     entry: &crate::surface_registry::RegistryEntry,
+    token_path: &Path,
 ) -> Result<String, String> {
-    let token_path = blyte_agent::sandbox::surface_token_path_for_id(&entry.id)?;
-    let raw_token = std::fs::read_to_string(&token_path).map_err(|_| {
+    let raw_token = std::fs::read_to_string(token_path).map_err(|_| {
         format!(
             "surface {} has no usable token at {}",
             entry.name,
@@ -1078,6 +1150,21 @@ fn read_peer_surface_token(
         ));
     }
     Ok(token.to_string())
+}
+
+fn read_peer_surface_token(
+    entry: &crate::surface_registry::RegistryEntry,
+) -> Result<String, String> {
+    let token_path = blyte_agent::sandbox::surface_token_path_for_id(&entry.id)?;
+    read_peer_surface_token_from_path(entry, &token_path)
+}
+
+fn read_peer_surface_token_for(
+    surface: &Surface,
+    entry: &crate::surface_registry::RegistryEntry,
+) -> Result<String, String> {
+    let token_path = surface.peer_token_path(&entry.id)?;
+    read_peer_surface_token_from_path(entry, &token_path)
 }
 
 fn wait_for_peer_stopped_briefly(entry: &crate::surface_registry::RegistryEntry) {
@@ -1102,11 +1189,20 @@ fn wait_for_peer_stopped_briefly(entry: &crate::surface_registry::RegistryEntry)
     }
 }
 
-fn default_surface_control_ops() -> SurfaceControlOps {
+fn default_surface_control_ops(
+    self_id: Option<String>,
+    #[cfg(test)] registry_dir_override: Option<PathBuf>,
+) -> SurfaceControlOps {
     SurfaceControlOps {
-        list_live: Arc::new(|| {
+        list_live: Arc::new(move || {
+            #[cfg(test)]
+            let dir = match registry_dir_override.clone() {
+                Some(dir) => dir,
+                None => crate::surface_registry::registry_dir()?,
+            };
+            #[cfg(not(test))]
             let dir = crate::surface_registry::registry_dir()?;
-            let listing = crate::surface_registry::live_entries(&dir)?;
+            let listing = crate::surface_registry::live_entries_parallel(&dir, self_id.as_deref())?;
             Ok(listing.entries)
         }),
         is_stale: Arc::new(|entry| entry.runtime.is_stale()),
@@ -1190,14 +1286,12 @@ fn handle_post_surfaces_stop(
     if id == surface.surface_id {
         return handle_post_api_stop(surface, req, stop_trigger);
     }
-    let ops = surface.surface_control_ops();
-    let entries = match (ops.list_live)() {
-        Ok(entries) => entries,
+    let target = match surface.lookup_live_surface(id) {
+        Ok(Some(entry)) => entry,
+        Ok(None) => return json_error(404, format!("no running surface with id {id}")),
         Err(e) => return json_error(500, e),
     };
-    let Some(target) = entries.into_iter().find(|entry| entry.id == id) else {
-        return json_error(404, format!("no running surface with id {id}"));
-    };
+    let ops = surface.surface_control_ops();
     match (ops.stop_peer)(&target, force) {
         PeerStopOutcome::Stopped => Response::json(
             200,
@@ -6096,6 +6190,7 @@ fn build_proxy_upstream_target(rest: &str, query: &[(String, String)]) -> String
 }
 
 struct ResolvedProxyTarget {
+    surface_id: String,
     port: u16,
     token: String,
     upstream_target: String,
@@ -6138,11 +6233,9 @@ fn resolve_proxy_target(surface: &Surface, req: &Request) -> Result<ResolvedProx
         return Err(method_not_allowed(req));
     }
 
-    let ops = surface.surface_control_ops();
-    let entries = (ops.list_live)().map_err(|e| json_error(500, e))?;
-    let Some(entry) = entries
-        .into_iter()
-        .find(|entry| entry.id == target_path.surface_id)
+    let Some(entry) = surface
+        .lookup_live_surface(target_path.surface_id)
+        .map_err(|e| json_error(500, e))?
     else {
         return Err(json_error(
             404,
@@ -6160,7 +6253,7 @@ fn resolve_proxy_target(surface: &Surface, req: &Request) -> Result<ResolvedProx
     let token = if entry.id == surface.surface_id {
         surface.token.clone()
     } else {
-        read_peer_surface_token(&entry).map_err(|e| json_error(502, e))?
+        read_peer_surface_token_for(surface, &entry).map_err(|e| json_error(502, e))?
     };
     if token.is_empty() || token.contains(['\r', '\n']) {
         return Err(json_error(
@@ -6171,6 +6264,7 @@ fn resolve_proxy_target(surface: &Surface, req: &Request) -> Result<ResolvedProx
 
     let upstream_target = build_proxy_upstream_target(target_path.rest, &req.query);
     Ok(ResolvedProxyTarget {
+        surface_id: entry.id,
         port: entry.port,
         token,
         upstream_target,
@@ -6199,7 +6293,10 @@ fn forward_proxy_buffered(req: &Request, target: &ResolvedProxyTarget, bearer: &
         &req.body,
     ) {
         Ok(resp) => resp,
-        Err(err) => json_error(502, err),
+        Err(err) => {
+            crate::surface_registry::invalidate_live_entry_cache(&target.surface_id);
+            json_error(502, err)
+        }
     }
 }
 
@@ -6217,7 +6314,10 @@ fn handle_proxy_handled(surface: &Surface, req: &Request) -> HandledResponse {
         ];
         match crate::http::proxy_loopback_sse(target.port, &target.upstream_target, &headers) {
             Ok(handled) => handled,
-            Err(err) => HandledResponse::Buffered(json_error(502, err)),
+            Err(err) => {
+                crate::surface_registry::invalidate_live_entry_cache(&target.surface_id);
+                HandledResponse::Buffered(json_error(502, err))
+            }
         }
     } else {
         HandledResponse::Buffered(forward_proxy_buffered(req, &target, &bearer))
@@ -9363,6 +9463,374 @@ mod tests {
         assert_eq!(
             frame,
             "event: summary_updated\ndata: {\"updated_at\":1796907000}\n\n"
+        );
+    }
+
+    struct NoopPromptRunner;
+
+    impl crate::session::PromptRunner for NoopPromptRunner {
+        fn run(
+            &mut self,
+            _prompt: &str,
+            _model: &str,
+            _emit: &(dyn Fn(crate::session::EntryBody) + Sync),
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct TestSilentPeer {
+        port: u16,
+        accepted: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl TestSilentPeer {
+        fn start() -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let accepted_bg = Arc::clone(&accepted);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                let mut held = Vec::new();
+                for stream in listener.incoming() {
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(stream) = stream else {
+                        break;
+                    };
+                    accepted_bg.fetch_add(1, Ordering::Relaxed);
+                    held.push(stream);
+                }
+                drop(held);
+            });
+            Self {
+                port,
+                accepted,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn accepted_count(&self) -> usize {
+            self.accepted.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Drop for TestSilentPeer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    struct TestTargetServer {
+        port: u16,
+        health_probes: Arc<AtomicUsize>,
+        proxy_requests: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl TestTargetServer {
+        fn start(surface_id: &str) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let health_probes = Arc::new(AtomicUsize::new(0));
+            let health_bg = Arc::clone(&health_probes);
+            let proxy_requests = Arc::new(AtomicUsize::new(0));
+            let proxy_bg = Arc::clone(&proxy_requests);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let id = surface_id.to_string();
+            let handle = std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else {
+                        break;
+                    };
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let first_line = std::str::from_utf8(&req)
+                        .unwrap_or("")
+                        .lines()
+                        .next()
+                        .unwrap_or("");
+                    let body = if first_line.starts_with("GET /api/health ") {
+                        health_bg.fetch_add(1, Ordering::Relaxed);
+                        format!(r#"{{"surface_id":"{id}"}}"#)
+                    } else {
+                        proxy_bg.fetch_add(1, Ordering::Relaxed);
+                        r#"{"ok":true}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            Self {
+                port,
+                health_probes,
+                proxy_requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn shutdown(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for TestTargetServer {
+        fn drop(&mut self) {
+            self.shutdown();
+        }
+    }
+
+    fn test_surface_for_proxy(root: &Path, surface_id: &str) -> Surface {
+        let session = Session::start(Box::new(NoopPromptRunner), "gemini-4-neon".to_string());
+        let mcp = Arc::new(crate::mcp::McpManager::empty_in(root));
+        Surface {
+            surface_id: surface_id.to_string(),
+            surface_name: "host".to_string(),
+            root: root.to_path_buf(),
+            repo: "host".to_string(),
+            session,
+            session_id: "sess-proxy-test".to_string(),
+            started_at: 1_700_000_000,
+            runtime: crate::surface_version::SurfaceRuntimeInfo::current().unwrap(),
+            days: 14,
+            token: generate_token().unwrap(),
+            message_credential: generate_token().unwrap(),
+            open_codes: OpenCodes::new(),
+            requests: Arc::new(RequestsState::new()),
+            publisher: Arc::new(crate::requests::RealPublisher),
+            mcp,
+            reconcile_lock: Mutex::new(()),
+            reconcile_requested: AtomicBool::new(false),
+        }
+    }
+
+    fn test_registry_entry(
+        root: &Path,
+        id: &str,
+        name: &str,
+        pid: u32,
+        port: u16,
+    ) -> crate::surface_registry::RegistryEntry {
+        crate::surface_registry::RegistryEntry {
+            id: id.to_string(),
+            name: name.to_string(),
+            root: root.to_path_buf(),
+            branch: Some("main".to_string()),
+            pid,
+            port,
+            started_at: 1_700_000_000,
+            doing: "idle".to_string(),
+            state: crate::surface_registry::SurfaceState::Idle,
+            runtime: crate::surface_version::SurfaceRuntimeInfo::current().unwrap(),
+        }
+    }
+
+    fn proxy_get_request(surface: &Surface, target_id: &str, rest: &str) -> Request {
+        Request {
+            method: "GET".to_string(),
+            path: format!("/api/proxy/{target_id}/api/{rest}"),
+            query: Vec::new(),
+            headers: vec![(
+                "Authorization".to_string(),
+                format!("Bearer {}", surface.token),
+            )],
+            body: Vec::new(),
+        }
+    }
+
+    fn spawn_dead_pid() -> u32 {
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn true");
+        let pid = child.id();
+        let _ = child.wait();
+        pid
+    }
+
+    #[test]
+    fn resolve_proxy_target_looks_up_target_directly_without_probing_peers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg_dir = tmp.path().join("registry");
+        let token_dir = tmp.path().join("tokens");
+        std::fs::create_dir_all(&reg_dir).unwrap();
+        std::fs::create_dir_all(&token_dir).unwrap();
+
+        let host_id = "s00000000000009a0";
+        let target_id = "s00000000000009a1";
+        let surface = test_surface_for_proxy(tmp.path(), host_id);
+        surface.set_registry_dir_for_test(reg_dir.clone());
+        surface.set_token_dir_for_test(token_dir.clone());
+
+        let target_token = generate_token().unwrap();
+        std::fs::write(token_dir.join(format!("{target_id}.token")), &target_token).unwrap();
+
+        let mut target_server = TestTargetServer::start(target_id);
+        let pid = std::process::id();
+        crate::surface_registry::write_entry(
+            &reg_dir,
+            &test_registry_entry(tmp.path(), target_id, "target", pid, target_server.port),
+        )
+        .unwrap();
+
+        let silent_peers: Vec<TestSilentPeer> = (0..4).map(|_| TestSilentPeer::start()).collect();
+        for (idx, peer) in silent_peers.iter().enumerate() {
+            let id = format!("s00000000000009b{idx}");
+            crate::surface_registry::write_entry(
+                &reg_dir,
+                &test_registry_entry(tmp.path(), &id, &format!("silent-{idx}"), pid, peer.port),
+            )
+            .unwrap();
+        }
+        let dead_peer_id = "s00000000000009c0";
+        crate::surface_registry::write_entry(
+            &reg_dir,
+            &test_registry_entry(tmp.path(), dead_peer_id, "dead-peer", spawn_dead_pid(), 1),
+        )
+        .unwrap();
+
+        let req = proxy_get_request(&surface, target_id, "session");
+        let started = Instant::now();
+        let resolved = resolve_proxy_target(&surface, &req).unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(resolved.port, target_server.port);
+        assert_eq!(resolved.token, target_token);
+        assert_eq!(target_server.health_probes.load(Ordering::Relaxed), 1);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "direct proxy lookup should not block on silent peers, took {elapsed:?}"
+        );
+        for peer in &silent_peers {
+            assert_eq!(peer.accepted_count(), 0);
+        }
+        assert!(crate::surface_registry::entry_path(&reg_dir, dead_peer_id).exists());
+
+        let resp = handle_proxy_buffered(&surface, &req);
+        assert_eq!(resp.status, 200);
+        assert_eq!(target_server.health_probes.load(Ordering::Relaxed), 1);
+        assert_eq!(target_server.proxy_requests.load(Ordering::Relaxed), 1);
+
+        target_server.shutdown();
+        let failed = handle_proxy_buffered(&surface, &req);
+        assert_eq!(failed.status, 502);
+
+        let after_invalidation = resolve_proxy_target(&surface, &req)
+            .err()
+            .expect("dead target must return 404 after cache invalidation");
+        assert_eq!(after_invalidation.status, 404);
+        assert!(!crate::surface_registry::entry_path(&reg_dir, target_id).exists());
+    }
+
+    #[test]
+    fn resolve_proxy_target_returns_404_for_missing_or_dead_target_and_cleans_up_dead_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg_dir = tmp.path().join("registry");
+        std::fs::create_dir_all(&reg_dir).unwrap();
+
+        let surface = test_surface_for_proxy(tmp.path(), "s00000000000009d0");
+        surface.set_registry_dir_for_test(reg_dir.clone());
+
+        let missing_req = proxy_get_request(&surface, "s00000000000009d1", "session");
+        let missing_resp = resolve_proxy_target(&surface, &missing_req)
+            .err()
+            .expect("missing target must return 404");
+        assert_eq!(missing_resp.status, 404);
+
+        let dead_id = "s00000000000009d2";
+        let silent = TestSilentPeer::start();
+        crate::surface_registry::write_entry(
+            &reg_dir,
+            &test_registry_entry(
+                tmp.path(),
+                dead_id,
+                "dead-target",
+                spawn_dead_pid(),
+                silent.port,
+            ),
+        )
+        .unwrap();
+        let dead_req = proxy_get_request(&surface, dead_id, "session");
+        let dead_resp = resolve_proxy_target(&surface, &dead_req)
+            .err()
+            .expect("dead target must return 404");
+        assert_eq!(dead_resp.status, 404);
+        assert!(!crate::surface_registry::entry_path(&reg_dir, dead_id).exists());
+        assert_eq!(silent.accepted_count(), 0);
+    }
+
+    #[test]
+    fn default_surface_control_ops_list_live_probes_peers_in_parallel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg_dir = tmp.path().join("registry");
+        std::fs::create_dir_all(&reg_dir).unwrap();
+
+        let self_id = "s00000000000009e0";
+        let surface = test_surface_for_proxy(tmp.path(), self_id);
+        surface.set_registry_dir_for_test(reg_dir.clone());
+
+        let pid = std::process::id();
+        let self_peer = TestSilentPeer::start();
+        crate::surface_registry::write_entry(
+            &reg_dir,
+            &test_registry_entry(tmp.path(), self_id, "self", pid, self_peer.port),
+        )
+        .unwrap();
+
+        let stalled: Vec<TestSilentPeer> = (0..5).map(|_| TestSilentPeer::start()).collect();
+        for (idx, peer) in stalled.iter().enumerate() {
+            let id = format!("s00000000000009f{idx}");
+            crate::surface_registry::write_entry(
+                &reg_dir,
+                &test_registry_entry(tmp.path(), &id, &format!("p{idx}"), pid, peer.port),
+            )
+            .unwrap();
+        }
+
+        let ops = surface.surface_control_ops();
+        let started = Instant::now();
+        let entries = (ops.list_live)().unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(entries.len(), 6);
+        assert_eq!(self_peer.accepted_count(), 0);
+        for peer in &stalled {
+            assert_eq!(peer.accepted_count(), 1);
+        }
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "expected parallel probes (~250ms) instead of serial, took {elapsed:?}"
         );
     }
 }

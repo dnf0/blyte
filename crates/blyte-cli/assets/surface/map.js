@@ -560,7 +560,7 @@
           response = await fetchWithRetry("/api/map");
         } catch (err) {
           if (reqGen !== surfaceSwitchGeneration || reqSeq !== mapLoadSeq) return;
-          if (pollingStopped) {
+          if (pollingStopped || (err && err.abortedBySurface)) {
             mapState = null;
             return;
           }

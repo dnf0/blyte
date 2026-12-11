@@ -909,6 +909,14 @@
       });
 
       const handleSurfaceUnload = () => {
+        if (activeSurfaceAbortController) {
+          const controller = activeSurfaceAbortController;
+          activeSurfaceAbortController = null;
+          if (typeof controller.abort !== "function") {
+            throw new Error("activeSurfaceAbortController is missing abort()");
+          }
+          controller.abort();
+        }
         disconnectSessionStream();
         revokeAllMessageObjectUrls();
       };
@@ -1122,7 +1130,7 @@
             const fetchOpts = abortController ? { signal: abortController.signal } : undefined;
             res = await fetchWithRetry(url, fetchOpts);
           } catch (err) {
-            if (pollingStopped || pollGen !== surfaceSwitchGeneration) {
+            if (pollingStopped || pollGen !== surfaceSwitchGeneration || (err && err.abortedBySurface)) {
               return;
             }
             appendConversationError("Failed to fetch /api/session/events: " + (err && err.message ? err.message : String(err)));
@@ -1190,7 +1198,7 @@
       try {
         res = await fetchWithRetry("/api/session");
       } catch (err) {
-        if (pollingStopped || reqGen !== surfaceSwitchGeneration) {
+        if (pollingStopped || reqGen !== surfaceSwitchGeneration || (err && err.abortedBySurface)) {
           return;
         }
         appendConversationError("Failed to fetch /api/session: " + (err && err.message ? err.message : String(err)));
@@ -1233,7 +1241,7 @@
       try {
         res = await fetchWithRetry("/api/models");
       } catch (err) {
-        if (reqGen !== surfaceSwitchGeneration) return;
+        if (reqGen !== surfaceSwitchGeneration || (err && err.abortedBySurface)) return;
         const msg = err && err.message ? err.message : String(err);
         modelsLoadError = msg;
         modelsList = [];

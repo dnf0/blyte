@@ -227,12 +227,13 @@ pub enum RequestActionError {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct PollMetrics {
-    start_dir_scans: usize,
-    start_file_parses: usize,
-    git_branch_batch_calls: usize,
-    git_subject_batch_calls: usize,
-    git_subject_cache_hits: usize,
+pub(crate) struct PollMetrics {
+    pub(crate) start_dir_scans: usize,
+    pub(crate) start_file_parses: usize,
+    pub(crate) git_branch_batch_calls: usize,
+    pub(crate) git_subject_batch_calls: usize,
+    pub(crate) git_subject_cache_hits: usize,
+    pub(crate) ref_tips_snapshot_loads: usize,
 }
 
 #[derive(Clone)]
@@ -290,14 +291,14 @@ fn clear_start_index_cache() {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct StartRunInfo {
-    id: String,
-    request: Option<String>,
-    surface: Option<String>,
-    started_by: Option<String>,
-    base: Option<String>,
-    started_at: u64,
-    is_research: bool,
+pub(crate) struct StartRunInfo {
+    pub(crate) id: String,
+    pub(crate) request: Option<String>,
+    pub(crate) surface: Option<String>,
+    pub(crate) started_by: Option<String>,
+    pub(crate) base: Option<String>,
+    pub(crate) started_at: u64,
+    pub(crate) is_research: bool,
 }
 
 fn is_research_field(val: &serde_json::Value) -> bool {
@@ -498,8 +499,8 @@ fn parse_start_file(wt_dir: &Path, path: &Path) -> Result<StartRunInfo, String> 
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct StartIndex {
-    runs: Vec<StartRunInfo>,
+pub(crate) struct StartIndex {
+    pub(crate) runs: Vec<StartRunInfo>,
     by_request: BTreeMap<String, Vec<usize>>,
 }
 
@@ -674,12 +675,115 @@ impl StartIndex {
         Ok(index)
     }
 
+    fn load_collecting_errors(
+        wt_dir: &Path,
+        metrics: &mut PollMetrics,
+    ) -> Result<(Arc<Self>, Vec<String>), String> {
+        metrics.start_dir_scans += 1;
+        let read_dir = match std::fs::read_dir(wt_dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Ok((
+                    Arc::new(Self {
+                        runs: Vec::new(),
+                        by_request: BTreeMap::new(),
+                    }),
+                    Vec::new(),
+                ));
+            }
+            Err(e) => return Err(format!("failed to read {}: {e}", wt_dir.display())),
+        };
+        let mut start_paths = Vec::new();
+        let mut report_ids: HashSet<String> = HashSet::new();
+        for entry in read_dir {
+            let entry =
+                entry.map_err(|e| format!("failed to read entry in {}: {e}", wt_dir.display()))?;
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name.ends_with(".start.json") {
+                    start_paths.push(path);
+                } else if let Some(id) = name.strip_suffix(".report.md") {
+                    if !id.is_empty() {
+                        report_ids.insert(id.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        start_paths.sort();
+
+        let mut deduped: Vec<RawStartRunInfo> = Vec::with_capacity(start_paths.len());
+        let mut seen_lower: HashMap<String, usize> = HashMap::new();
+        let mut errors = Vec::new();
+        for path in start_paths {
+            let raw = match parse_start_file_cached(&path, metrics) {
+                Ok(raw) => raw,
+                Err(err) => {
+                    errors.push(err);
+                    continue;
+                }
+            };
+            let key = raw.id.to_ascii_lowercase();
+            if let Some(&existing_idx) = seen_lower.get(&key) {
+                let existing = &deduped[existing_idx];
+                if (raw.exact_id_match, raw.started_at)
+                    > (existing.exact_id_match, existing.started_at)
+                {
+                    deduped[existing_idx] = raw;
+                }
+            } else {
+                seen_lower.insert(key, deduped.len());
+                deduped.push(raw);
+            }
+        }
+
+        let mut runs = Vec::with_capacity(deduped.len());
+        let mut by_request: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for raw in deduped {
+            let is_research =
+                raw.is_research_field || report_ids.contains(&raw.id.to_ascii_lowercase());
+            let idx = runs.len();
+            if let Some(ref req) = raw.request {
+                by_request.entry(req.clone()).or_default().push(idx);
+            }
+            runs.push(StartRunInfo {
+                id: raw.id,
+                request: raw.request,
+                surface: raw.surface,
+                started_by: raw.started_by,
+                base: raw.base,
+                started_at: raw.started_at,
+                is_research,
+            });
+        }
+        Ok((Arc::new(Self { runs, by_request }), errors))
+    }
+
     fn request_runs(&self, request: &str) -> Vec<&StartRunInfo> {
         self.by_request
             .get(request)
             .map(|indices| indices.iter().map(|&i| &self.runs[i]).collect())
             .unwrap_or_default()
     }
+}
+
+/// Loads cached start run metadata for `records_dir`, falling back to collecting per-file parse
+/// errors when a broken start file is present so valid runs can still be processed.
+pub(crate) fn load_start_runs_cached_with_metrics(
+    records_dir: &Path,
+    metrics: &mut PollMetrics,
+) -> Result<(Arc<StartIndex>, Vec<String>), String> {
+    match StartIndex::load(records_dir, metrics) {
+        Ok(index) => Ok((index, Vec::new())),
+        Err(_) => StartIndex::load_collecting_errors(records_dir, metrics),
+    }
+}
+
+/// Loads cached start run metadata for `records_dir` using the process-wide `StartIndex` cache.
+pub(crate) fn load_start_runs_cached(
+    records_dir: &Path,
+) -> Result<(Arc<StartIndex>, Vec<String>), String> {
+    let mut metrics = PollMetrics::default();
+    load_start_runs_cached_with_metrics(records_dir, &mut metrics)
 }
 
 #[derive(Default)]
@@ -2098,12 +2202,28 @@ fn combine_ready_request_on_demand(
             &mut metrics,
         )?;
 
+        let mut ref_tips = LazyRefTipsSnapshot::default();
+        let mut clean_ctx = None;
         if let Some(ref rec) = existing_record {
-            if rec.runs == current_runs && is_combined_record_merged(&surface.root, rec)? {
+            if rec.runs == current_runs
+                && is_combined_record_merged_lazy(
+                    &surface.root,
+                    &mut ref_tips,
+                    &mut clean_ctx,
+                    &mut metrics,
+                    rec,
+                )?
+            {
                 return Ok(OnDemandCombineOutcome::NotReady);
             }
         }
-        if are_active_runs_merged(&surface.root, &current_runs)? {
+        if are_active_runs_merged_lazy(
+            &surface.root,
+            &mut ref_tips,
+            &mut clean_ctx,
+            &mut metrics,
+            &current_runs,
+        )? {
             return Ok(OnDemandCombineOutcome::NotReady);
         }
 
@@ -2264,12 +2384,28 @@ pub fn maybe_combine(surface: &Surface, request: &str) -> Result<bool, String> {
         &mut metrics,
     )?;
 
+    let mut ref_tips = LazyRefTipsSnapshot::default();
+    let mut clean_ctx = None;
     if let Some(ref rec) = existing_record {
-        if rec.runs == current_runs && is_combined_record_merged(&surface.root, rec)? {
+        if rec.runs == current_runs
+            && is_combined_record_merged_lazy(
+                &surface.root,
+                &mut ref_tips,
+                &mut clean_ctx,
+                &mut metrics,
+                rec,
+            )?
+        {
             return Ok(false);
         }
     }
-    if are_active_runs_merged(&surface.root, &current_runs)? {
+    if are_active_runs_merged_lazy(
+        &surface.root,
+        &mut ref_tips,
+        &mut clean_ctx,
+        &mut metrics,
+        &current_runs,
+    )? {
         return Ok(false);
     }
 
@@ -2462,11 +2598,35 @@ struct RequestGroup {
     started_bys: HashSet<Option<String>>,
 }
 
-struct RequestBuildContext<'a> {
+#[derive(Default)]
+struct LazyRefTipsSnapshot {
+    loaded: Option<Result<crate::clean::RefTipsSnapshot, String>>,
+}
+
+impl LazyRefTipsSnapshot {
+    fn load<'a>(
+        &'a mut self,
+        root: &Path,
+        metrics: &mut PollMetrics,
+    ) -> Result<&'a crate::clean::RefTipsSnapshot, String> {
+        if self.loaded.is_none() {
+            metrics.ref_tips_snapshot_loads += 1;
+            self.loaded = Some(crate::clean::RefTipsSnapshot::load(root));
+        }
+        match self.loaded.as_ref().unwrap() {
+            Ok(snapshot) => Ok(snapshot),
+            Err(e) => Err(e.clone()),
+        }
+    }
+}
+
+struct RequestBuildContext<'a, 'r> {
     index: &'a StartIndex,
     disk: &'a mut RunDiskCache,
     branches: &'a mut LazyGitBranches,
     subjects: &'a mut CommitSubjectBatch,
+    ref_tips: &'a mut LazyRefTipsSnapshot,
+    clean_ctx: &'a mut Option<crate::clean::CleanContext<'r>>,
     metrics: &'a mut PollMetrics,
 }
 
@@ -2549,6 +2709,8 @@ fn list_requests_for_with_metrics(
     let mut disk = RunDiskCache::default();
     let mut branches = LazyGitBranches::default();
     let mut subjects = CommitSubjectBatch::default();
+    let mut ref_tips = LazyRefTipsSnapshot::default();
+    let mut clean_ctx = None;
     if !all_commit_shas.is_empty() {
         subjects.prefetch(&surface.root, &all_commit_shas, metrics)?;
     }
@@ -2559,6 +2721,8 @@ fn list_requests_for_with_metrics(
         disk: &mut disk,
         branches: &mut branches,
         subjects: &mut subjects,
+        ref_tips: &mut ref_tips,
+        clean_ctx: &mut clean_ctx,
         metrics,
     };
     let mut result = Vec::with_capacity(ordered.len());
@@ -2661,11 +2825,15 @@ pub fn list_workspace_requests(root: &Path) -> Result<Vec<RequestStatus>, String
     let mut disk = RunDiskCache::default();
     let mut branches = LazyGitBranches::default();
     let mut subjects = CommitSubjectBatch::default();
+    let mut ref_tips = LazyRefTipsSnapshot::default();
+    let mut clean_ctx = None;
     let mut ctx = RequestBuildContext {
         index: &index,
         disk: &mut disk,
         branches: &mut branches,
         subjects: &mut subjects,
+        ref_tips: &mut ref_tips,
+        clean_ctx: &mut clean_ctx,
         metrics: &mut metrics,
     };
 
@@ -2710,14 +2878,26 @@ pub fn list_workspace_requests(root: &Path) -> Result<Vec<RequestStatus>, String
         }
         standalone_reqs.sort();
         for req_id in standalone_reqs {
-            result.push(build_standalone_combine_status(root, req_id));
+            result.push(build_standalone_combine_status(
+                root,
+                req_id,
+                ctx.ref_tips,
+                ctx.clean_ctx,
+                ctx.metrics,
+            ));
         }
     }
 
     Ok(result)
 }
 
-fn build_standalone_combine_status(root: &Path, request: String) -> RequestStatus {
+fn build_standalone_combine_status<'r>(
+    root: &'r Path,
+    request: String,
+    ref_tips: &mut LazyRefTipsSnapshot,
+    clean_ctx: &mut Option<crate::clean::CleanContext<'r>>,
+    metrics: &mut PollMetrics,
+) -> RequestStatus {
     let record_res = load_combine_record(root, &request);
     let published_res = load_published_record(root, &request);
 
@@ -2793,20 +2973,22 @@ fn build_standalone_combine_status(root: &Path, request: String) -> RequestStatu
         status.state = "landed".to_string();
     } else {
         match record.state {
-            CombineState::Combined => match is_combined_record_merged(root, &record) {
-                Ok(true) => {
-                    status.state = "landed".to_string();
-                    status.landed = true;
-                    status.landed_reason = Some("merged_in_main".to_string());
+            CombineState::Combined => {
+                match is_combined_record_merged_lazy(root, ref_tips, clean_ctx, metrics, &record) {
+                    Ok(true) => {
+                        status.state = "landed".to_string();
+                        status.landed = true;
+                        status.landed_reason = Some("merged_in_main".to_string());
+                    }
+                    Ok(false) => {
+                        status.state = "combined".to_string();
+                    }
+                    Err(e) => {
+                        status.state = "error".to_string();
+                        status.error = Some(e);
+                    }
                 }
-                Ok(false) => {
-                    status.state = "combined".to_string();
-                }
-                Err(e) => {
-                    status.state = "error".to_string();
-                    status.error = Some(e);
-                }
-            },
+            }
             CombineState::Conflict => {
                 status.state = "conflict".to_string();
             }
@@ -2819,19 +3001,18 @@ fn build_standalone_combine_status(root: &Path, request: String) -> RequestStatu
     status
 }
 
-fn is_combined_record_merged(root: &Path, rec: &CombineRecord) -> Result<bool, String> {
+fn is_combined_record_merged<'r>(
+    root: &'r Path,
+    snapshot: &crate::clean::RefTipsSnapshot,
+    clean_ctx: &mut Option<crate::clean::CleanContext<'r>>,
+    rec: &CombineRecord,
+) -> Result<bool, String> {
     if rec.state != CombineState::Combined || (rec.commits.is_empty() && rec.runs.is_empty()) {
         return Ok(false);
     }
-    let snapshot = crate::clean::RefTipsSnapshot::load(root)?;
-    let mut cache = crate::clean::global_merge_cache()
-        .lock()
-        .map_err(|_| "merge cache lock poisoned".to_string())?;
-    let mut clean_ctx = None;
     if let Some(tip) = snapshot.branch_tip(&rec.branch) {
         if tip != rec.base
-            && cache
-                .branch_merged_kind(root, &snapshot, &rec.branch, &mut clean_ctx)
+            && crate::clean::cached_branch_merged_kind(root, snapshot, &rec.branch, clean_ctx)?
                 .is_some()
         {
             return Ok(true);
@@ -2839,9 +3020,7 @@ fn is_combined_record_merged(root: &Path, rec: &CombineRecord) -> Result<bool, S
     }
     if let Some(head) = rec.commits.last() {
         if head != &rec.base
-            && cache
-                .commit_merged_kind(root, &snapshot, head, &mut clean_ctx)
-                .is_some()
+            && crate::clean::cached_commit_merged_kind(root, snapshot, head, clean_ctx)?.is_some()
         {
             return Ok(true);
         }
@@ -2853,37 +3032,59 @@ fn is_combined_record_merged(root: &Path, rec: &CombineRecord) -> Result<bool, S
         if crate::clean::run_start_base_sha(root, &r.id)?.as_deref() == Some(r.tip.as_str()) {
             return Ok(false);
         }
-        if cache
-            .commit_merged_kind(root, &snapshot, &r.tip, &mut clean_ctx)
-            .is_none()
-        {
+        if crate::clean::cached_commit_merged_kind(root, snapshot, &r.tip, clean_ctx)?.is_none() {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-fn are_active_runs_merged(root: &Path, current_runs: &[CombinedRun]) -> Result<bool, String> {
+fn is_combined_record_merged_lazy<'r>(
+    root: &'r Path,
+    ref_tips: &mut LazyRefTipsSnapshot,
+    clean_ctx: &mut Option<crate::clean::CleanContext<'r>>,
+    metrics: &mut PollMetrics,
+    rec: &CombineRecord,
+) -> Result<bool, String> {
+    if rec.state != CombineState::Combined || (rec.commits.is_empty() && rec.runs.is_empty()) {
+        return Ok(false);
+    }
+    let snapshot = ref_tips.load(root, metrics)?;
+    is_combined_record_merged(root, snapshot, clean_ctx, rec)
+}
+
+fn are_active_runs_merged<'r>(
+    root: &'r Path,
+    snapshot: &crate::clean::RefTipsSnapshot,
+    clean_ctx: &mut Option<crate::clean::CleanContext<'r>>,
+    current_runs: &[CombinedRun],
+) -> Result<bool, String> {
     if current_runs.is_empty() {
         return Ok(false);
     }
-    let snapshot = crate::clean::RefTipsSnapshot::load(root)?;
-    let mut cache = crate::clean::global_merge_cache()
-        .lock()
-        .map_err(|_| "merge cache lock poisoned".to_string())?;
-    let mut clean_ctx = None;
     for r in current_runs {
         if crate::clean::run_start_base_sha(root, &r.id)?.as_deref() == Some(r.tip.as_str()) {
             return Ok(false);
         }
-        if cache
-            .commit_merged_kind(root, &snapshot, &r.tip, &mut clean_ctx)
-            .is_none()
-        {
+        if crate::clean::cached_commit_merged_kind(root, snapshot, &r.tip, clean_ctx)?.is_none() {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+fn are_active_runs_merged_lazy<'r>(
+    root: &'r Path,
+    ref_tips: &mut LazyRefTipsSnapshot,
+    clean_ctx: &mut Option<crate::clean::CleanContext<'r>>,
+    metrics: &mut PollMetrics,
+    current_runs: &[CombinedRun],
+) -> Result<bool, String> {
+    if current_runs.is_empty() {
+        return Ok(false);
+    }
+    let snapshot = ref_tips.load(root, metrics)?;
+    are_active_runs_merged(root, snapshot, clean_ctx, current_runs)
 }
 
 /// Records `archived_at` in `.wt/combined/<request>.published.json` and returns the updated record.
@@ -2956,8 +3157,8 @@ pub fn unarchive_request(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_request_status(
-    root: &Path,
+fn build_request_status<'r>(
+    root: &'r Path,
     is_combining: bool,
     resolve_subjects: bool,
     request: String,
@@ -2965,7 +3166,7 @@ fn build_request_status(
     started_by: Option<String>,
     conversation_busy: bool,
     record_res: Result<Option<CombineRecord>, String>,
-    ctx: &mut RequestBuildContext<'_>,
+    ctx: &mut RequestBuildContext<'_, 'r>,
 ) -> RequestStatus {
     let published_res = load_published_record(root, &request);
     let attempt_res = load_attempt_record(root, &request);
@@ -3159,7 +3360,13 @@ fn build_request_status(
                     }
                 }
                 if all_active_match_rec {
-                    match is_combined_record_merged(root, rec) {
+                    match is_combined_record_merged_lazy(
+                        root,
+                        ctx.ref_tips,
+                        ctx.clean_ctx,
+                        ctx.metrics,
+                        rec,
+                    ) {
                         Ok(true) => {
                             status.state = "landed".to_string();
                             status.landed = true;
@@ -3195,7 +3402,13 @@ fn build_request_status(
                     ctx.metrics,
                 ) {
                     Ok(true) => {
-                        match is_combined_record_merged(root, rec) {
+                        match is_combined_record_merged_lazy(
+                            root,
+                            ctx.ref_tips,
+                            ctx.clean_ctx,
+                            ctx.metrics,
+                            rec,
+                        ) {
                             Ok(true) => {
                                 status.state = "landed".to_string();
                                 status.landed = true;
@@ -3238,7 +3451,13 @@ fn build_request_status(
             };
             if let Some(ref rec) = record {
                 if rec.runs == current_runs {
-                    match is_combined_record_merged(root, rec) {
+                    match is_combined_record_merged_lazy(
+                        root,
+                        ctx.ref_tips,
+                        ctx.clean_ctx,
+                        ctx.metrics,
+                        rec,
+                    ) {
                         Ok(true) => {
                             status.state = "landed".to_string();
                             status.landed = true;
@@ -3255,7 +3474,13 @@ fn build_request_status(
                     }
                 }
             }
-            match are_active_runs_merged(root, &current_runs) {
+            match are_active_runs_merged_lazy(
+                root,
+                ctx.ref_tips,
+                ctx.clean_ctx,
+                ctx.metrics,
+                &current_runs,
+            ) {
                 Ok(true) => {
                     status.state = "landed".to_string();
                     status.landed = true;
@@ -3350,7 +3575,7 @@ fn populate_record_metadata(
     rec: &CombineRecord,
     status: &mut RequestStatus,
     resolve_subjects: bool,
-    ctx: &mut RequestBuildContext<'_>,
+    ctx: &mut RequestBuildContext<'_, '_>,
 ) {
     status.branch = Some(rec.branch.clone());
     status.base = Some(rec.base.clone());
@@ -4355,6 +4580,7 @@ mod tests {
         assert_eq!(first_metrics.start_file_parses, 3);
         assert_eq!(first_metrics.git_branch_batch_calls, 1);
         assert_eq!(first_metrics.git_subject_batch_calls, 1);
+        assert_eq!(first_metrics.ref_tips_snapshot_loads, 1);
 
         let mut second_metrics = PollMetrics::default();
         let second = list_requests_with_metrics(&surface, &mut second_metrics).expect("second");
@@ -4367,6 +4593,7 @@ mod tests {
         assert_eq!(second_metrics.git_branch_batch_calls, 1);
         assert_eq!(second_metrics.git_subject_batch_calls, 0);
         assert_eq!(second_metrics.git_subject_cache_hits, 6);
+        assert_eq!(second_metrics.ref_tips_snapshot_loads, 1);
     }
 
     #[test]
@@ -4872,5 +5099,40 @@ mod tests {
             err.contains("start index cache") && err.contains("poisoned"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn load_start_runs_cached_reuses_start_index_and_collects_errors_on_broken_file() {
+        let repo = init_repo();
+        let surface_id = "s0000000000000014";
+        write_start_record(repo.path(), "RR1", "req-rr-1", surface_id, 100);
+        write_start_record(repo.path(), "RR2", "req-rr-2", surface_id, 200);
+        let wt_dir = repo.path().join(".wt");
+        let aged_mtime = SystemTime::now() - Duration::from_secs(10);
+        set_dir_mtime(&wt_dir, aged_mtime);
+        clear_start_index_cache();
+
+        let mut m1 = PollMetrics::default();
+        let (idx1, errs1) =
+            load_start_runs_cached_with_metrics(&wt_dir, &mut m1).expect("first load");
+        assert!(errs1.is_empty());
+        assert_eq!(idx1.runs.len(), 2);
+        assert_eq!(m1.start_dir_scans, 1);
+
+        let mut m2 = PollMetrics::default();
+        let (idx2, errs2) =
+            load_start_runs_cached_with_metrics(&wt_dir, &mut m2).expect("second cached load");
+        assert!(errs2.is_empty());
+        assert_eq!(m2.start_dir_scans, 0);
+        assert_eq!(m2.start_file_parses, 0);
+        assert!(Arc::ptr_eq(&idx1, &idx2));
+
+        std::fs::write(wt_dir.join("BROKEN.start.json"), "{not valid json").expect("write broken");
+        let mut m3 = PollMetrics::default();
+        let (idx3, errs3) =
+            load_start_runs_cached_with_metrics(&wt_dir, &mut m3).expect("broken fallback load");
+        assert_eq!(idx3.runs.len(), 2);
+        assert_eq!(errs3.len(), 1);
+        assert!(errs3[0].contains("BROKEN.start.json"), "{}", errs3[0]);
     }
 }

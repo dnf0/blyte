@@ -5274,6 +5274,35 @@ impl RefTipMergeCache {
         kind
     }
 
+    /// Looks up a cached merge result for `sha` under `snapshot` without running git.
+    pub fn get_commit_merged_kind(
+        &self,
+        snapshot: &RefTipsSnapshot,
+        sha: &str,
+    ) -> Option<Option<String>> {
+        let key = (
+            snapshot.default_branch_tip.clone(),
+            snapshot.origin_default_tip.clone(),
+            sha.to_string(),
+        );
+        self.entries.get(&key).cloned()
+    }
+
+    /// Inserts a computed merge result for `sha` under `snapshot`.
+    pub fn insert_commit_merged_kind(
+        &mut self,
+        snapshot: &RefTipsSnapshot,
+        sha: &str,
+        kind: Option<String>,
+    ) {
+        let key = (
+            snapshot.default_branch_tip.clone(),
+            snapshot.origin_default_tip.clone(),
+            sha.to_string(),
+        );
+        self.entries.insert(key, kind);
+    }
+
     /// Returns the number of cached entries (for diagnostics and testing).
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -5308,6 +5337,71 @@ pub fn global_merge_cache() -> &'static std::sync::Mutex<RefTipMergeCache> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<RefTipMergeCache>> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(RefTipMergeCache::new()))
+}
+
+/// Returns the merge kind for `sha` using `cache`, acquiring the mutex only for cache lookup and
+/// insertion so `CleanContext` git subprocesses never run while holding the lock.
+pub fn cached_commit_merged_kind_in<'a>(
+    cache: &std::sync::Mutex<RefTipMergeCache>,
+    root: &'a Path,
+    snapshot: &RefTipsSnapshot,
+    sha: &str,
+    ctx: &mut Option<CleanContext<'a>>,
+) -> Result<Option<String>, String> {
+    {
+        let guard = cache
+            .lock()
+            .map_err(|_| "merge cache lock poisoned".to_string())?;
+        if let Some(cached) = guard.get_commit_merged_kind(snapshot, sha) {
+            return Ok(cached);
+        }
+    }
+    let clean_ctx = ctx.get_or_insert_with(|| CleanContext::new(root));
+    let kind = clean_ctx.is_commit_merged_kind(sha).map(str::to_string);
+    {
+        let mut guard = cache
+            .lock()
+            .map_err(|_| "merge cache lock poisoned".to_string())?;
+        guard.insert_commit_merged_kind(snapshot, sha, kind.clone());
+    }
+    Ok(kind)
+}
+
+/// Returns the merge kind for `branch` using `cache`, acquiring the mutex only for cache lookup
+/// and insertion so `CleanContext` git subprocesses never run while holding the lock.
+pub fn cached_branch_merged_kind_in<'a>(
+    cache: &std::sync::Mutex<RefTipMergeCache>,
+    root: &'a Path,
+    snapshot: &RefTipsSnapshot,
+    branch: &str,
+    ctx: &mut Option<CleanContext<'a>>,
+) -> Result<Option<String>, String> {
+    let Some(tip) = snapshot.branch_tip(branch) else {
+        return Ok(None);
+    };
+    cached_commit_merged_kind_in(cache, root, snapshot, tip, ctx)
+}
+
+/// Returns the merge kind for `sha` using the process-wide merge cache without holding its lock
+/// across `CleanContext` git subprocesses.
+pub fn cached_commit_merged_kind<'a>(
+    root: &'a Path,
+    snapshot: &RefTipsSnapshot,
+    sha: &str,
+    ctx: &mut Option<CleanContext<'a>>,
+) -> Result<Option<String>, String> {
+    cached_commit_merged_kind_in(global_merge_cache(), root, snapshot, sha, ctx)
+}
+
+/// Returns the merge kind for `branch` using the process-wide merge cache without holding its lock
+/// across `CleanContext` git subprocesses.
+pub fn cached_branch_merged_kind<'a>(
+    root: &'a Path,
+    snapshot: &RefTipsSnapshot,
+    branch: &str,
+    ctx: &mut Option<CleanContext<'a>>,
+) -> Result<Option<String>, String> {
+    cached_branch_merged_kind_in(global_merge_cache(), root, snapshot, branch, ctx)
 }
 
 #[cfg(test)]
@@ -5758,5 +5852,82 @@ mod tests {
         assert!(land_target.exists());
         assert!(base_target.exists());
         assert!(sccache.exists());
+    }
+
+    #[test]
+    fn cached_merge_kind_in_hits_cache_and_invalidates_on_tip_change() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(root.join("base.txt"), "base\n").unwrap();
+        run_git(&["add", "base.txt"]);
+        run_git(&["commit", "--no-gpg-sign", "-m", "initial"]);
+
+        run_git(&["checkout", "-b", "wip/R1"]);
+        std::fs::write(root.join("feat.txt"), "feat\n").unwrap();
+        run_git(&["add", "feat.txt"]);
+        run_git(&["commit", "--no-gpg-sign", "-m", "feat"]);
+        let tip = run_git(&["rev-parse", "HEAD"]);
+        run_git(&["checkout", "main"]);
+
+        let cache = std::sync::Mutex::new(super::RefTipMergeCache::new());
+        let snap1 = super::RefTipsSnapshot::load(root).expect("load snap1");
+
+        let mut ctx1 = None;
+        let unmerged =
+            super::cached_branch_merged_kind_in(&cache, root, &snap1, "wip/R1", &mut ctx1)
+                .expect("first lookup");
+        assert_eq!(unmerged, None);
+        assert!(ctx1.is_some());
+        assert_eq!(cache.lock().unwrap().len(), 1);
+
+        let mut ctx_hit = None;
+        let hit = super::cached_commit_merged_kind_in(&cache, root, &snap1, &tip, &mut ctx_hit)
+            .expect("cached lookup");
+        assert_eq!(hit, None);
+        assert!(ctx_hit.is_none());
+
+        run_git(&[
+            "merge",
+            "--no-ff",
+            "--no-gpg-sign",
+            "wip/R1",
+            "-m",
+            "merge wip/R1",
+        ]);
+        let snap2 = super::RefTipsSnapshot::load(root).expect("load snap2");
+
+        let mut ctx2 = None;
+        let merged = super::cached_branch_merged_kind_in(&cache, root, &snap2, "wip/R1", &mut ctx2)
+            .expect("post-merge lookup");
+        assert_eq!(merged.as_deref(), Some("ancestor"));
+        assert!(ctx2.is_some());
+        assert_eq!(cache.lock().unwrap().len(), 2);
+
+        let mut ctx2_hit = None;
+        let merged_hit =
+            super::cached_branch_merged_kind_in(&cache, root, &snap2, "wip/R1", &mut ctx2_hit)
+                .expect("post-merge cache hit");
+        assert_eq!(merged_hit.as_deref(), Some("ancestor"));
+        assert!(ctx2_hit.is_none());
     }
 }

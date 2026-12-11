@@ -5,7 +5,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub struct Sources {
@@ -1023,12 +1023,28 @@ fn plain_line(line: &str) -> String {
         .to_string()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct LogInfo {
     turns: u64,
     last_tool: Option<String>,
     gate_attempts: u64,
     gate_running: bool,
     mtime: Option<u64>,
+}
+
+const LOG_INFO_CACHE_MAX_ENTRIES: usize = 2048;
+
+#[derive(Clone)]
+struct CachedLogInfo {
+    mtime: SystemTime,
+    len: u64,
+    info: LogInfo,
+}
+
+static LOG_INFO_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedLogInfo>>> = OnceLock::new();
+
+fn log_info_cache() -> &'static Mutex<HashMap<PathBuf, CachedLogInfo>> {
+    LOG_INFO_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 enum OptionalFile<T> {
@@ -1093,18 +1109,8 @@ fn read_required_u64(
     }
 }
 
-fn parse_log(path: &Path, problems: &mut Vec<String>) -> LogInfo {
-    let mtime = std::fs::metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs());
-
-    let raw = match read_optional_string(path, problems) {
-        OptionalFile::Ok(s) => s,
-        OptionalFile::Missing | OptionalFile::Err => String::new(),
-    };
-    let text = strip_ansi(&raw);
+fn parse_log_content(raw: &str, mtime: Option<u64>) -> LogInfo {
+    let text = strip_ansi(raw);
 
     let mut max_turn = 0u64;
     let mut last_tool = None;
@@ -1154,6 +1160,68 @@ fn parse_log(path: &Path, problems: &mut Vec<String>) -> LogInfo {
         gate_running,
         mtime,
     }
+}
+
+fn parse_log_with_cache(
+    cache: &Mutex<HashMap<PathBuf, CachedLogInfo>>,
+    path: &Path,
+    problems: &mut Vec<String>,
+    mut on_parse: impl FnMut(),
+) -> LogInfo {
+    let stamp = std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok().map(|mtime| (mtime, m.len())));
+    if let Some((mtime, len)) = stamp {
+        if let Ok(guard) = cache.lock() {
+            if let Some(entry) = guard.get(path) {
+                if entry.mtime == mtime && entry.len == len {
+                    return entry.info.clone();
+                }
+            }
+        }
+    }
+
+    let mtime_secs = stamp
+        .and_then(|(t, _)| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+
+    let raw = match read_optional_string(path, problems) {
+        OptionalFile::Ok(s) => s,
+        OptionalFile::Missing | OptionalFile::Err => {
+            return LogInfo {
+                turns: 0,
+                last_tool: None,
+                gate_attempts: 0,
+                gate_running: false,
+                mtime: mtime_secs,
+            };
+        }
+    };
+
+    on_parse();
+    let info = parse_log_content(&raw, mtime_secs);
+
+    if let Some((mtime, len)) = stamp {
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= LOG_INFO_CACHE_MAX_ENTRIES && !guard.contains_key(path) {
+                guard.clear();
+            }
+            guard.insert(
+                path.to_path_buf(),
+                CachedLogInfo {
+                    mtime,
+                    len,
+                    info: info.clone(),
+                },
+            );
+        }
+    }
+
+    info
+}
+
+fn parse_log(path: &Path, problems: &mut Vec<String>) -> LogInfo {
+    parse_log_with_cache(log_info_cache(), path, problems, || {})
 }
 
 fn file_mtime(path: &Path) -> Option<u64> {
@@ -2659,5 +2727,93 @@ mod tests {
 
         let stat_explicit_same_first = cached_git_diffstat(repo, Some(&c1), &two_commits);
         assert_eq!(stat_explicit_same_first, Some((2, 0)));
+    }
+
+    #[test]
+    fn parse_log_caches_by_mtime_and_len_and_invalidates_on_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("R1.log");
+        std::fs::write(
+            &log_path,
+            "\x1b[32m[Turn 1]\x1b[0m\n● read foo\n⏳ Gate running\n",
+        )
+        .unwrap();
+
+        let cache = Mutex::new(HashMap::new());
+        let mut parses = 0usize;
+        let mut problems = Vec::new();
+
+        let first = parse_log_with_cache(&cache, &log_path, &mut problems, || parses += 1);
+        assert!(problems.is_empty());
+        assert_eq!(parses, 1);
+        assert_eq!(first.turns, 1);
+        assert_eq!(first.last_tool.as_deref(), Some("read foo"));
+        assert_eq!(first.gate_attempts, 0);
+        assert!(first.gate_running);
+
+        let second = parse_log_with_cache(&cache, &log_path, &mut problems, || parses += 1);
+        assert!(problems.is_empty());
+        assert_eq!(parses, 1);
+        assert_eq!(second, first);
+
+        let grown =
+            "\x1b[32m[Turn 1]\x1b[0m\n● read foo\n[Turn 2]\n● bash cargo test\n✓ Gate passed\n";
+        std::fs::write(&log_path, grown).unwrap();
+        let third = parse_log_with_cache(&cache, &log_path, &mut problems, || parses += 1);
+        assert!(problems.is_empty());
+        assert_eq!(parses, 2);
+        assert_eq!(third.turns, 2);
+        assert_eq!(third.last_tool.as_deref(), Some("bash cargo test"));
+        assert_eq!(third.gate_attempts, 1);
+        assert!(!third.gate_running);
+
+        let fourth = parse_log_with_cache(&cache, &log_path, &mut problems, || parses += 1);
+        assert_eq!(parses, 2);
+        assert_eq!(fourth, third);
+
+        let same_len_updated =
+            "\x1b[32m[Turn 1]\x1b[0m\n● read foo\n[Turn 9]\n● bash cargo test\n✓ Gate passed\n";
+        assert_eq!(same_len_updated.len(), grown.len());
+        std::fs::write(&log_path, same_len_updated).unwrap();
+        let bumped_mtime = SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(&log_path)
+            .unwrap()
+            .set_modified(bumped_mtime)
+            .unwrap();
+
+        let fifth = parse_log_with_cache(&cache, &log_path, &mut problems, || parses += 1);
+        assert_eq!(parses, 3);
+        assert_eq!(fifth.turns, 9);
+    }
+
+    #[test]
+    fn parse_log_does_not_cache_missing_or_unreadable_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Mutex::new(HashMap::new());
+        let mut parses = 0usize;
+
+        let missing = tmp.path().join("missing.log");
+        let mut problems = Vec::new();
+        let missing_info = parse_log_with_cache(&cache, &missing, &mut problems, || parses += 1);
+        assert!(problems.is_empty());
+        assert_eq!(parses, 0);
+        assert_eq!(missing_info.turns, 0);
+        assert!(missing_info.mtime.is_none());
+        assert!(cache.lock().unwrap().is_empty());
+
+        let dir_as_log = tmp.path().join("dir.log");
+        std::fs::create_dir(&dir_as_log).unwrap();
+        let mut problems1 = Vec::new();
+        let _ = parse_log_with_cache(&cache, &dir_as_log, &mut problems1, || parses += 1);
+        assert_eq!(problems1.len(), 1);
+        assert_eq!(parses, 0);
+        assert!(cache.lock().unwrap().is_empty());
+
+        let mut problems2 = Vec::new();
+        let _ = parse_log_with_cache(&cache, &dir_as_log, &mut problems2, || parses += 1);
+        assert_eq!(problems2.len(), 1);
+        assert_eq!(parses, 0);
     }
 }
