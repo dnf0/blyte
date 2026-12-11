@@ -1,3 +1,9 @@
+## v0.157.3 (2026-12-11)
+
+### Fix
+
+- **sandbox**: clean up private blyte-<pid> temp directories (#786)
+
 ## v0.157.2 (2026-12-11)
 
 ### Fix
