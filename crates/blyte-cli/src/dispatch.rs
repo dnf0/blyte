@@ -4485,6 +4485,8 @@ pub struct StatusOutput {
     pub final_message: Option<String>,
 }
 
+pub use crate::workspace_status::run_workspace_status;
+
 pub fn run_status(id: &str, json: bool) -> i32 {
     let cwd = match std::env::current_dir() {
         Ok(d) => d,

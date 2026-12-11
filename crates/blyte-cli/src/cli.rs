@@ -23,11 +23,18 @@ pub enum Command {
     Review(ReviewArgs),
     /// Remove finished worktrees and merged branches
     Clean(CleanArgs),
-    /// Show what a dispatch is doing
+    /// Show workspace status (active runs, open edits, requests, recent runs) or one dispatch by id
     Status {
-        id: String,
+        /// Optional run id; omit for a workspace-wide snapshot
+        id: Option<String>,
         #[arg(long)]
         json: bool,
+        /// Include archived/landed requests and older finished runs when id is omitted
+        #[arg(long)]
+        all: bool,
+        /// Lookback window in days for finished runs (default 7; unlimited when --all is set)
+        #[arg(long, value_name = "N")]
+        days: Option<u64>,
     },
     /// Wait until dispatched runs finish (all of them, or the first with --any) and print one line per finished run
     Wait {
