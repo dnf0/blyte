@@ -2829,6 +2829,7 @@ fn session_response(surface: &Surface, now: u64) -> Response {
         Ok(v) => v,
         Err(err) => return json_error(500, err),
     };
+    let permission_mode = surface.session.permission_mode();
     Response::json(
         200,
         &serde_json::json!({
@@ -2852,7 +2853,8 @@ fn session_response(surface: &Surface, now: u64) -> Response {
             "state": info.state,
             "web_enabled": web_enabled,
             "browser_enabled": browser_enabled,
-            "yolo": surface.session.is_yolo(),
+            "permission_mode": permission_mode,
+            "yolo": permission_mode == crate::config::PermissionMode::Auto,
             "summary_updated_at": summary_updated_at,
             "context": context_json(surface),
             "streaming_draft": streaming_draft,
@@ -4592,6 +4594,37 @@ fn handle_post_surface_browser(surface: &Surface, req: &Request) -> Response {
     Response::json(200, &serde_json::json!({ "browser_enabled": enabled }))
 }
 
+fn handle_post_surface_mode(surface: &Surface, req: &Request) -> Response {
+    let body: serde_json::Value = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(e) => return json_error(400, format!("invalid JSON body: {e}")),
+    };
+    let Some(mode_val) = body.get("mode") else {
+        return json_error(
+            400,
+            "field mode must be one of \"ask\", \"trusted\", or \"auto\"",
+        );
+    };
+    let mode: crate::config::PermissionMode = match serde_json::from_value(mode_val.clone()) {
+        Ok(m) => m,
+        Err(_) => {
+            return json_error(
+                400,
+                "field mode must be one of \"ask\", \"trusted\", or \"auto\"",
+            );
+        }
+    };
+    surface.session.set_permission_mode(mode);
+    Response::json(
+        200,
+        &serde_json::json!({
+            "ok": true,
+            "permission_mode": mode,
+            "yolo": mode == crate::config::PermissionMode::Auto,
+        }),
+    )
+}
+
 fn handle_post_surface_yolo(surface: &Surface, req: &Request) -> Response {
     let body: serde_json::Value = match serde_json::from_slice(&req.body) {
         Ok(v) => v,
@@ -4601,7 +4634,14 @@ fn handle_post_surface_yolo(surface: &Surface, req: &Request) -> Response {
         return json_error(400, "field enabled must be a boolean");
     };
     surface.session.set_yolo(enabled);
-    Response::json(200, &serde_json::json!({ "yolo": enabled }))
+    let mode = surface.session.permission_mode();
+    Response::json(
+        200,
+        &serde_json::json!({
+            "yolo": enabled,
+            "permission_mode": mode,
+        }),
+    )
 }
 
 fn parse_oauth_patch_object(
@@ -6472,6 +6512,12 @@ fn route_inner(
             }
             handle_post_surface_browser(surface, req)
         }
+        "/api/surface/mode" => {
+            if req.method != "POST" {
+                return method_not_allowed(req);
+            }
+            handle_post_surface_mode(surface, req)
+        }
         "/api/surface/yolo" => {
             if req.method != "POST" {
                 return method_not_allowed(req);
@@ -7791,17 +7837,17 @@ where
             blyte_agent::tools::set_global_summary_tools(self.prev.take());
         }
     }
-    let (initial_web_enabled, initial_browser_enabled, config_yolo) =
+    let (initial_web_enabled, initial_browser_enabled, initial_surface_cfg) =
         match crate::config::load_with_fallback(&main_checkout) {
-            Ok(Some((cfg, _))) => (cfg.surface.web, cfg.surface.browser, cfg.surface.yolo),
-            Ok(None) => (true, true, false),
+            Ok(Some((cfg, _))) => (cfg.surface.web, cfg.surface.browser, cfg.surface),
+            Ok(None) => (true, true, crate::config::SurfaceConfig::default()),
             Err(e) => {
                 let _ = writeln!(err, "blyte: failed to load repository configuration: {e}");
                 let _ = err.flush();
                 return 1;
             }
         };
-    let initial_yolo = args.yolo || config_yolo;
+    let initial_mode = resolve_initial_permission_mode(args, &initial_surface_cfg);
     let web_enabled_flag = Arc::new(std::sync::atomic::AtomicBool::new(initial_web_enabled));
     let web_enabled_for_session = Arc::clone(&web_enabled_flag);
     let browser_enabled_flag =
@@ -7921,7 +7967,7 @@ where
                     return 1;
                 }
             }
-            s.set_yolo(initial_yolo);
+            s.set_permission_mode(initial_mode);
             s
         }
         Err(e) => {
@@ -8145,7 +8191,7 @@ where
 
     if serve_result.is_ok() && reload_requested.load(Ordering::SeqCst) {
         let current_model = surface_for_reload.session.info().model;
-        let current_yolo = surface_for_reload.session.is_yolo();
+        let current_mode = surface_for_reload.session.permission_mode();
         let exec_path = surface_for_reload.runtime.binary_fingerprint.path.clone();
         drop(surface_for_reload);
         if let Err(e) = activity_worker_guard.finish() {
@@ -8159,7 +8205,7 @@ where
             let _ = err.flush();
             return 1;
         }
-        let reload_surface_args = surface_args_for_reload(args, current_yolo);
+        let reload_surface_args = surface_args_for_reload(args, current_mode);
         let reload_args = build_reload_args(
             &reload_surface_id,
             actual_port,
@@ -8272,9 +8318,28 @@ fn read_reused_token_file(path: &Path) -> Result<String, String> {
     Ok(token)
 }
 
-pub fn surface_args_for_reload(args: &SurfaceArgs, current_yolo: bool) -> SurfaceArgs {
+/// Resolves the startup permission mode using precedence:
+/// `--mode` > `--yolo` (`Auto`) > `cfg.effective_permission_mode()`.
+pub fn resolve_initial_permission_mode(
+    args: &SurfaceArgs,
+    cfg: &crate::config::SurfaceConfig,
+) -> crate::config::PermissionMode {
+    if let Some(mode) = args.mode {
+        mode
+    } else if args.yolo {
+        crate::config::PermissionMode::Auto
+    } else {
+        cfg.effective_permission_mode()
+    }
+}
+
+pub fn surface_args_for_reload(
+    args: &SurfaceArgs,
+    current_mode: crate::config::PermissionMode,
+) -> SurfaceArgs {
     let mut next = args.clone();
-    next.yolo = current_yolo;
+    next.mode = Some(current_mode);
+    next.yolo = false;
     next
 }
 
@@ -8309,7 +8374,10 @@ pub fn build_reload_args(
     }
     out.push(OsString::from("--days"));
     out.push(OsString::from(args.days.to_string()));
-    if args.yolo {
+    if let Some(mode) = args.mode {
+        out.push(OsString::from("--mode"));
+        out.push(OsString::from(mode.as_str()));
+    } else if args.yolo {
         out.push(OsString::from("--yolo"));
     }
     if !current_model.trim().is_empty() {
@@ -8377,7 +8445,10 @@ pub fn build_detached_args(args: &SurfaceArgs, config: &ReplConfig) -> Vec<std::
     out.push(OsString::from(open_in));
     out.push(OsString::from("--days"));
     out.push(OsString::from(args.days.to_string()));
-    if args.yolo {
+    if let Some(mode) = args.mode {
+        out.push(OsString::from("--mode"));
+        out.push(OsString::from(mode.as_str()));
+    } else if args.yolo {
         out.push(OsString::from("--yolo"));
     }
     if let Some(ref resume) = args.resume {

@@ -307,6 +307,7 @@ pub struct SurfaceArgs {
     pub name: Option<String>,
     pub resume: Option<String>,
     pub yolo: bool,
+    pub mode: Option<crate::config::PermissionMode>,
 }
 
 impl Default for SurfaceArgs {
@@ -319,6 +320,7 @@ impl Default for SurfaceArgs {
             name: None,
             resume: None,
             yolo: false,
+            mode: None,
         }
     }
 }
@@ -933,6 +935,13 @@ pub struct Cli {
         help = "Auto-approve unsandboxed commands, writes, MCP tools, publish, and land in this surface"
     )]
     pub yolo: bool,
+
+    #[arg(
+        long,
+        value_enum,
+        help = "Direct-turn permission mode for this surface: ask, trusted, or auto"
+    )]
+    pub mode: Option<crate::config::PermissionMode>,
 
     /// Explicit configuration file (highest file precedence; overrides BLYTE_CONFIG and repo blyte.toml)
     #[arg(long = "config", value_name = "PATH", global = true)]

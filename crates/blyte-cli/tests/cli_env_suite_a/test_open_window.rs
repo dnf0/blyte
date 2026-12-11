@@ -538,6 +538,7 @@ fn real_surface_opens_with_open_code_never_token_and_enforces_origin_on_api_open
             resume: None,
             open_in: OpenIn::App,
             yolo: false,
+            mode: None,
         };
         let cfg = default_repl_config(repo_bg);
         run_with_hooks(&args, cfg, &mut out, &mut err, &mut opener, stop_bg)

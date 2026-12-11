@@ -1322,6 +1322,61 @@ fn publish_with_yolo_auto_approves_ask_policy_but_still_refuses_peer_turn() {
 }
 
 #[test]
+fn publish_with_trusted_mode_auto_approves_ask_policy_and_refuses_peer_turn() {
+    use blyte_cli::config::PermissionMode;
+
+    let (dir, base_sha, _) =
+        init_repo_with_origin_toml("[dispatch]\ngate = \"true\"\n\n[surface]\npublish = \"ask\"\n");
+    let root = dir.path();
+
+    write_completed_run(
+        root,
+        "R1",
+        "req-trusted-pub",
+        Some("surf-a"),
+        &base_sha,
+        "trusted.txt",
+        "trusted\n",
+        "Trusted publish commit",
+    );
+
+    let pr_url = "https://github.com/example/blyte-test/pull/151";
+    let publisher = FakePublisher::ok(pr_url);
+    let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+    session.set_permission_mode(PermissionMode::Trusted);
+    let surface = make_surface(root, "surf-a", publisher.clone(), session);
+    assert!(maybe_combine(&surface, "req-trusted-pub").unwrap());
+    surface.requests.wait_for_idle("req-trusted-pub");
+
+    let tool = SurfacePublishTool::new(Arc::clone(&surface));
+
+    blyte_agent::tools::set_blyte_started_by(Some("other-surface".to_string()));
+    let err_peer = tool
+        .publish("req-trusted-pub", "feat: peer blocked", "Body")
+        .unwrap_err();
+    blyte_agent::tools::set_blyte_started_by(None);
+    assert!(err_peer.contains("other-surface"), "{err_peer}");
+    assert!(publisher.push_calls().is_empty());
+
+    let url = tool
+        .publish("req-trusted-pub", "feat: trusted publish", "Body")
+        .unwrap();
+    assert_eq!(url, pr_url);
+    assert_eq!(publisher.push_calls().len(), 1);
+    assert_eq!(publisher.pr_calls().len(), 1);
+
+    let entries = surface.session.entries_after(0, Duration::ZERO);
+    assert!(!entries.iter().any(|e| matches!(
+        e.body,
+        EntryBody::ApprovalRequested { .. } | EntryBody::PublishApprovalRequested { .. }
+    )));
+    assert!(entries.iter().any(|e| matches!(
+        &e.body,
+        EntryBody::Decision { note: Some(n), .. } if n.contains("(not asked: Trusted mode)")
+    )));
+}
+
+#[test]
 fn publish_rejects_invalid_conventional_title_before_approval_push_or_pr() {
     let (dir, base_sha, _) = init_repo_with_origin_toml("[dispatch]\ngate = \"true\"\n");
     let root = dir.path();

@@ -661,6 +661,7 @@ fn cli_global_config_flag_and_reload_args_preserve_config() {
         name: None,
         resume: None,
         yolo: false,
+        mode: None,
     };
     let repl = ReplConfig {
         repo_root: PathBuf::from("/tmp/repo"),
@@ -986,5 +987,122 @@ fn surface_gh_users_rejects_empty_owner_whitespace_and_control_chars() {
     assert!(
         user_err.contains(&bad_user_cfg.display().to_string()) && user_err.contains("gh_users"),
         "expected user config error naming path and gh_users, got: {user_err}"
+    );
+}
+
+#[test]
+fn surface_permission_mode_and_yolo_layered_precedence_and_cli_parsing() {
+    use blyte_cli::config::{PermissionMode, SurfaceConfig};
+    use blyte_cli::serve::resolve_initial_permission_mode;
+
+    let tmp = TempDir::new().unwrap();
+    let user_cfg = tmp.path().join("user.toml");
+    let repo_dir = tmp.path().join("repo");
+    let explicit_cfg = tmp.path().join("explicit.toml");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let empty = load_layered_from(&repo_dir, None, None).unwrap();
+    assert_eq!(empty.config.surface.permission_mode, None);
+    assert!(!empty.config.surface.yolo);
+    assert_eq!(
+        empty.config.surface.effective_permission_mode(),
+        PermissionMode::Ask
+    );
+
+    std::fs::write(&user_cfg, "[surface]\nyolo = true\n").unwrap();
+    let user_yolo = load_layered_from(&repo_dir, Some(&user_cfg), None).unwrap();
+    assert_eq!(user_yolo.config.surface.permission_mode, None);
+    assert!(user_yolo.config.surface.yolo);
+    assert_eq!(
+        user_yolo.config.surface.effective_permission_mode(),
+        PermissionMode::Auto
+    );
+
+    std::fs::write(
+        repo_dir.join("blyte.toml"),
+        "[surface]\npermission_mode = \"trusted\"\n",
+    )
+    .unwrap();
+    let repo_trusted = load_layered_from(&repo_dir, Some(&user_cfg), None).unwrap();
+    assert_eq!(
+        repo_trusted.config.surface.permission_mode,
+        Some(PermissionMode::Trusted)
+    );
+    assert!(repo_trusted.config.surface.yolo);
+    assert_eq!(
+        repo_trusted.config.surface.effective_permission_mode(),
+        PermissionMode::Trusted
+    );
+
+    std::fs::write(&explicit_cfg, "[surface]\npermission_mode = \"ask\"\n").unwrap();
+    let explicit_ask = load_layered_from(&repo_dir, Some(&user_cfg), Some(&explicit_cfg)).unwrap();
+    assert_eq!(
+        explicit_ask.config.surface.permission_mode,
+        Some(PermissionMode::Ask)
+    );
+    assert_eq!(
+        explicit_ask.config.surface.effective_permission_mode(),
+        PermissionMode::Ask
+    );
+
+    std::fs::write(&explicit_cfg, "[surface]\npermission_mode = \"bogus\"\n").unwrap();
+    assert!(load_layered_from(&repo_dir, Some(&user_cfg), Some(&explicit_cfg)).is_err());
+
+    let cli_trusted = Cli::try_parse_from(["blyte", "--mode", "trusted"]).unwrap();
+    assert_eq!(cli_trusted.mode, Some(PermissionMode::Trusted));
+    assert!(!cli_trusted.yolo);
+
+    let cli_auto = Cli::try_parse_from(["blyte", "--mode", "auto"]).unwrap();
+    assert_eq!(cli_auto.mode, Some(PermissionMode::Auto));
+
+    let cli_ask = Cli::try_parse_from(["blyte", "--mode", "ask", "--yolo"]).unwrap();
+    assert_eq!(cli_ask.mode, Some(PermissionMode::Ask));
+    assert!(cli_ask.yolo);
+
+    assert!(Cli::try_parse_from(["blyte", "--mode", "invalid"]).is_err());
+
+    let cfg_trusted = SurfaceConfig {
+        permission_mode: Some(PermissionMode::Trusted),
+        yolo: false,
+        ..Default::default()
+    };
+    let cfg_yolo = SurfaceConfig {
+        permission_mode: None,
+        yolo: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_initial_permission_mode(
+            &SurfaceArgs {
+                mode: Some(PermissionMode::Ask),
+                yolo: true,
+                ..Default::default()
+            },
+            &cfg_yolo,
+        ),
+        PermissionMode::Ask
+    );
+    assert_eq!(
+        resolve_initial_permission_mode(
+            &SurfaceArgs {
+                mode: None,
+                yolo: true,
+                ..Default::default()
+            },
+            &cfg_trusted,
+        ),
+        PermissionMode::Auto
+    );
+    assert_eq!(
+        resolve_initial_permission_mode(&SurfaceArgs::default(), &cfg_trusted),
+        PermissionMode::Trusted
+    );
+    assert_eq!(
+        resolve_initial_permission_mode(&SurfaceArgs::default(), &cfg_yolo),
+        PermissionMode::Auto
+    );
+    assert_eq!(
+        resolve_initial_permission_mode(&SurfaceArgs::default(), &SurfaceConfig::default()),
+        PermissionMode::Ask
     );
 }

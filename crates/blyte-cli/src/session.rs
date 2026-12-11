@@ -736,9 +736,24 @@ pub struct SurfaceApprover {
 }
 
 impl SurfaceApprover {
-    fn is_yolo_active(&self) -> bool {
-        self.shared.yolo.load(std::sync::atomic::Ordering::Relaxed)
-            && blyte_agent::tools::blyte_started_by().is_none()
+    fn direct_turn_permission_mode(&self) -> Option<crate::config::PermissionMode> {
+        if blyte_agent::tools::blyte_started_by().is_some() {
+            return None;
+        }
+        Some(crate::config::PermissionMode::from_u8(
+            self.shared
+                .permission_mode
+                .load(std::sync::atomic::Ordering::Relaxed),
+        ))
+    }
+
+    fn auto_approve_if_open(&self) -> blyte_agent::approval::Approval {
+        let state = self.shared.lock_state();
+        if state.closed {
+            blyte_agent::approval::Approval::Denied
+        } else {
+            blyte_agent::approval::Approval::Approved
+        }
     }
 
     fn wait_for_approval(&self, id: &str) -> blyte_agent::approval::Approval {
@@ -761,15 +776,14 @@ impl SurfaceApprover {
 
 impl blyte_agent::approval::Approver for SurfaceApprover {
     fn ask(&self, command: &str, reason: &str) -> blyte_agent::approval::Approval {
-        if blyte_agent::tools::blyte_started_by().is_some() {
+        let Some(mode) = self.direct_turn_permission_mode() else {
             return blyte_agent::approval::Approval::Denied;
-        }
-        if self.is_yolo_active() {
-            let state = self.shared.lock_state();
-            if state.closed {
-                return blyte_agent::approval::Approval::Denied;
-            }
-            return blyte_agent::approval::Approval::Approved;
+        };
+        if matches!(
+            mode,
+            crate::config::PermissionMode::Trusted | crate::config::PermissionMode::Auto
+        ) {
+            return self.auto_approve_if_open();
         }
         let id = {
             let mut state = self.shared.lock_state();
@@ -805,15 +819,14 @@ impl blyte_agent::approval::Approver for SurfaceApprover {
         &self,
         details: &blyte_agent::approval::PublishDetails,
     ) -> blyte_agent::approval::Approval {
-        if blyte_agent::tools::blyte_started_by().is_some() {
+        let Some(mode) = self.direct_turn_permission_mode() else {
             return blyte_agent::approval::Approval::Denied;
-        }
-        if self.is_yolo_active() {
-            let state = self.shared.lock_state();
-            if state.closed {
-                return blyte_agent::approval::Approval::Denied;
-            }
-            return blyte_agent::approval::Approval::Approved;
+        };
+        if matches!(
+            mode,
+            crate::config::PermissionMode::Trusted | crate::config::PermissionMode::Auto
+        ) {
+            return self.auto_approve_if_open();
         }
         let id = {
             let mut state = self.shared.lock_state();
@@ -851,15 +864,11 @@ impl blyte_agent::approval::Approver for SurfaceApprover {
         &self,
         details: &blyte_agent::approval::LandDetails,
     ) -> blyte_agent::approval::Approval {
-        if blyte_agent::tools::blyte_started_by().is_some() {
+        let Some(mode) = self.direct_turn_permission_mode() else {
             return blyte_agent::approval::Approval::Denied;
-        }
-        if self.is_yolo_active() {
-            let state = self.shared.lock_state();
-            if state.closed {
-                return blyte_agent::approval::Approval::Denied;
-            }
-            return blyte_agent::approval::Approval::Approved;
+        };
+        if mode == crate::config::PermissionMode::Auto {
+            return self.auto_approve_if_open();
         }
         let id = {
             let mut state = self.shared.lock_state();
@@ -897,15 +906,11 @@ impl blyte_agent::approval::Approver for SurfaceApprover {
         &self,
         details: &blyte_agent::approval::McpToolDetails,
     ) -> blyte_agent::approval::Approval {
-        if blyte_agent::tools::blyte_started_by().is_some() {
+        let Some(mode) = self.direct_turn_permission_mode() else {
             return blyte_agent::approval::Approval::Denied;
-        }
-        if self.is_yolo_active() {
-            let state = self.shared.lock_state();
-            if state.closed {
-                return blyte_agent::approval::Approval::Denied;
-            }
-            return blyte_agent::approval::Approval::Approved;
+        };
+        if mode == crate::config::PermissionMode::Auto {
+            return self.auto_approve_if_open();
         }
         let id = {
             let mut state = self.shared.lock_state();
@@ -943,7 +948,7 @@ impl blyte_agent::approval::Approver for SurfaceApprover {
 
 /// Checks whether starting a detached surface in `canonical_folder` for `tell` is allowed.
 /// Always refuses during incoming peer `tell` turns so a peer surface cannot spawn new surfaces;
-/// otherwise prompts via `approver` (which auto-approves when YOLO is active on a direct user turn).
+/// otherwise prompts via `approver` (which auto-approves in `Trusted` and `Auto` modes on a direct user turn).
 pub fn approve_start_surface_for_tell(
     approver: &dyn blyte_agent::approval::Approver,
     canonical_folder: &Path,
@@ -1697,8 +1702,8 @@ pub trait PromptRunner: Send + 'static {
 
     fn set_cancel_flag(&mut self, _cancel: Arc<std::sync::atomic::AtomicBool>) {}
 
-    /// Attaches the session's live YOLO mode flag so runners can reflect toggles on the next turn.
-    fn set_yolo_flag(&mut self, _yolo: Arc<std::sync::atomic::AtomicBool>) {}
+    /// Attaches the session's live permission mode so runners can reflect toggles on the next turn.
+    fn set_permission_mode_flag(&mut self, _permission_mode: Arc<std::sync::atomic::AtomicU8>) {}
 
     /// Sets the session's attachments root directory for persisting tool-captured image previews.
     fn set_attachments_root(&mut self, _attachments_root: Option<PathBuf>) {}
@@ -1734,7 +1739,7 @@ pub struct AgentRunner {
     browser_session: Arc<Mutex<crate::browser::BrowserSession>>,
     summary_store: Option<SurfaceSummaryStore>,
     attachments_root: Option<PathBuf>,
-    yolo: Arc<std::sync::atomic::AtomicBool>,
+    permission_mode: Arc<std::sync::atomic::AtomicU8>,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     run_cache: Arc<blyte_agent::run::RunSessionCache>,
     instructions_cache: crate::conversation_text::ConversationInstructionsCache,
@@ -1782,7 +1787,9 @@ impl AgentRunner {
             browser_session: Arc::new(Mutex::new(crate::browser::BrowserSession::new())),
             summary_store: None,
             attachments_root: None,
-            yolo: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            permission_mode: Arc::new(std::sync::atomic::AtomicU8::new(
+                crate::config::PermissionMode::Ask.to_u8(),
+            )),
             cancel: None,
             run_cache: Arc::new(blyte_agent::run::RunSessionCache::new()),
             instructions_cache,
@@ -1828,9 +1835,9 @@ impl AgentRunner {
         self.attachments_root = attachments_root;
     }
 
-    /// Connects a shared live YOLO flag checked before each turn when refreshing instructions.
-    pub fn set_yolo_flag(&mut self, yolo: Arc<std::sync::atomic::AtomicBool>) {
-        self.yolo = yolo;
+    /// Connects a shared live permission mode checked before each turn when refreshing instructions.
+    pub fn set_permission_mode_flag(&mut self, permission_mode: Arc<std::sync::atomic::AtomicU8>) {
+        self.permission_mode = permission_mode;
     }
 
     pub fn new(
@@ -1853,11 +1860,14 @@ impl AgentRunner {
         self.repl.state.brief.instructions.as_deref()
     }
 
-    /// Stats user and repository `AGENTS.md` files and applies the live YOLO flag,
-    /// reloading the cached conversation instructions only when metadata or YOLO state changed.
+    /// Stats user and repository `AGENTS.md` files and applies the live permission mode,
+    /// reloading the cached conversation instructions only when metadata or permission mode changed.
     pub fn refresh_instructions(&mut self) -> Result<bool, String> {
-        let yolo = self.yolo.load(std::sync::atomic::Ordering::Relaxed);
-        let changed = self.instructions_cache.refresh_with_yolo(yolo)?;
+        let mode = crate::config::PermissionMode::from_u8(
+            self.permission_mode
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let changed = self.instructions_cache.refresh_with_mode(mode)?;
         if changed {
             self.repl.state.brief.instructions =
                 Some(self.instructions_cache.instructions().to_string());
@@ -1875,8 +1885,8 @@ impl PromptRunner for AgentRunner {
         self.cancel = Some(cancel);
     }
 
-    fn set_yolo_flag(&mut self, yolo: Arc<std::sync::atomic::AtomicBool>) {
-        self.yolo = yolo;
+    fn set_permission_mode_flag(&mut self, permission_mode: Arc<std::sync::atomic::AtomicU8>) {
+        self.permission_mode = permission_mode;
     }
 
     fn set_attachments_root(&mut self, attachments_root: Option<PathBuf>) {
@@ -3273,7 +3283,7 @@ struct Shared {
     browser_enabled: Mutex<Arc<std::sync::atomic::AtomicBool>>,
     browser_session: Mutex<Arc<Mutex<crate::browser::BrowserSession>>>,
     summary_store: SurfaceSummaryStore,
-    yolo: Arc<std::sync::atomic::AtomicBool>,
+    permission_mode: Arc<std::sync::atomic::AtomicU8>,
     log_cv: Condvar,
     work_cv: Condvar,
     approval_cv: Condvar,
@@ -3340,7 +3350,9 @@ impl Shared {
                 Mutex::new(crate::browser::BrowserSession::new()),
             )),
             summary_store: SurfaceSummaryStore::new(None, SurfaceSummary::default()),
-            yolo: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            permission_mode: Arc::new(std::sync::atomic::AtomicU8::new(
+                crate::config::PermissionMode::Ask.to_u8(),
+            )),
             log_cv: Condvar::new(),
             work_cv: Condvar::new(),
             approval_cv: Condvar::new(),
@@ -3501,7 +3513,9 @@ impl Shared {
                 Mutex::new(crate::browser::BrowserSession::new()),
             )),
             summary_store,
-            yolo: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            permission_mode: Arc::new(std::sync::atomic::AtomicU8::new(
+                crate::config::PermissionMode::Ask.to_u8(),
+            )),
             log_cv: Condvar::new(),
             work_cv: Condvar::new(),
             approval_cv: Condvar::new(),
@@ -3968,7 +3982,7 @@ impl Session {
             shared: Arc::clone(&shared),
         });
         let mut runner = build_runner(approver);
-        runner.set_yolo_flag(Arc::clone(&shared.yolo));
+        runner.set_permission_mode_flag(Arc::clone(&shared.permission_mode));
         runner.set_summary_store(shared.summary_store.clone());
         shared.lock_state().context_stats = runner.context_stats();
         let worker_shared = Arc::clone(&shared);
@@ -4043,7 +4057,7 @@ impl Session {
             shared: Arc::clone(&shared),
         });
         let mut runner = build_runner(approver)?;
-        runner.set_yolo_flag(Arc::clone(&shared.yolo));
+        runner.set_permission_mode_flag(Arc::clone(&shared.permission_mode));
         let attachments_root = shared.lock_state().attachments_root.clone();
         runner.set_attachments_root(attachments_root);
         runner.set_summary_store(shared.summary_store.clone());
@@ -4063,7 +4077,7 @@ impl Session {
         let (base_model, effort) = parse_model_and_effort(&model);
         let shared = Arc::new(Shared::new(base_model, effort));
         attach_summary_stream_hook(&shared);
-        runner.set_yolo_flag(Arc::clone(&shared.yolo));
+        runner.set_permission_mode_flag(Arc::clone(&shared.permission_mode));
         runner.set_summary_store(shared.summary_store.clone());
         shared.lock_state().context_stats = runner.context_stats();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -4089,23 +4103,40 @@ impl Session {
         }
     }
 
-    pub fn is_yolo(&self) -> bool {
+    /// Returns the session's live direct-turn permission mode.
+    pub fn permission_mode(&self) -> crate::config::PermissionMode {
+        crate::config::PermissionMode::from_u8(
+            self.guard
+                .shared
+                .permission_mode
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Updates the session's live direct-turn permission mode.
+    pub fn set_permission_mode(&self, mode: crate::config::PermissionMode) {
         self.guard
             .shared
-            .yolo
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .permission_mode
+            .store(mode.to_u8(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Returns a handle to the session's live permission mode atomic.
+    pub fn permission_mode_flag(&self) -> Arc<std::sync::atomic::AtomicU8> {
+        Arc::clone(&self.guard.shared.permission_mode)
+    }
+
+    pub fn is_yolo(&self) -> bool {
+        self.permission_mode() == crate::config::PermissionMode::Auto
     }
 
     pub fn set_yolo(&self, enabled: bool) {
-        self.guard
-            .shared
-            .yolo
-            .store(enabled, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Returns a handle to the session's live YOLO mode flag.
-    pub fn yolo_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
-        Arc::clone(&self.guard.shared.yolo)
+        let mode = if enabled {
+            crate::config::PermissionMode::Auto
+        } else {
+            crate::config::PermissionMode::Ask
+        };
+        self.set_permission_mode(mode);
     }
 
     pub fn approver(&self) -> Arc<SurfaceApprover> {

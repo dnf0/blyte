@@ -1224,8 +1224,9 @@ pub fn land_request(
         ));
     }
 
-    let yolo_land = surface.session.is_yolo() && blyte_agent::tools::blyte_started_by().is_none();
-    if !yolo_land {
+    let auto_land = surface.session.permission_mode() == crate::config::PermissionMode::Auto
+        && blyte_agent::tools::blyte_started_by().is_none();
+    if !auto_land {
         let details = LandDetails {
             request: request.to_string(),
             pull_request_url: url.clone(),

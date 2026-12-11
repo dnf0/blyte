@@ -266,6 +266,7 @@ fn start_scripted_surface(
         resume: None,
         open_in: blyte_cli::open_window::OpenIn::Browser,
         yolo: false,
+        mode: None,
     };
     let handle = std::thread::spawn(move || {
         let cfg = default_repl_config(repo_bg);
@@ -540,6 +541,7 @@ fn resume_scripted_surface(
         resume: Some(resume_target.to_string()),
         open_in: blyte_cli::open_window::OpenIn::Browser,
         yolo: false,
+        mode: None,
     };
     let handle = std::thread::spawn(move || {
         let cfg = default_repl_config(repo_bg);
