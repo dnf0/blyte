@@ -1,3 +1,9 @@
+## v0.158.0 (2026-12-12)
+
+### Feat
+
+- **land**: run landing check and merge in the background (#792)
+
 ## v0.157.4 (2026-12-11)
 
 ### Fix
