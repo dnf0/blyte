@@ -84,6 +84,7 @@ impl Publisher for RealPublisher {
 struct RequestsInner {
     running: HashSet<String>,
     publishing: HashSet<String>,
+    landing: HashSet<String>,
 }
 
 pub struct PublishGuard {
@@ -95,6 +96,20 @@ impl Drop for PublishGuard {
     fn drop(&mut self) {
         let mut inner = self.state.lock_inner();
         inner.publishing.remove(&self.request);
+    }
+}
+
+/// Guard keeping a request marked as landing until the background land finishes.
+pub struct LandGuard {
+    state: Arc<RequestsState>,
+    request: String,
+}
+
+impl Drop for LandGuard {
+    fn drop(&mut self) {
+        let mut inner = self.state.lock_inner();
+        inner.landing.remove(&self.request);
+        self.state.cv.notify_all();
     }
 }
 
@@ -125,12 +140,29 @@ impl RequestsState {
         self.lock_inner().running.contains(request)
     }
 
+    /// Returns whether a background land is currently in flight for `request`.
+    pub fn is_landing(&self, request: &str) -> bool {
+        self.lock_inner().landing.contains(request)
+    }
+
     pub fn try_begin_publish(self: &Arc<Self>, request: &str) -> Option<PublishGuard> {
         let mut inner = self.lock_inner();
-        if !inner.publishing.insert(request.to_string()) {
+        if inner.landing.contains(request) || !inner.publishing.insert(request.to_string()) {
             return None;
         }
         Some(PublishGuard {
+            state: Arc::clone(self),
+            request: request.to_string(),
+        })
+    }
+
+    /// Acquires an exclusive in-flight landing guard for `request`, refusing if a publish or land is already running.
+    pub fn try_begin_land(self: &Arc<Self>, request: &str) -> Option<LandGuard> {
+        let mut inner = self.lock_inner();
+        if inner.publishing.contains(request) || !inner.landing.insert(request.to_string()) {
+            return None;
+        }
+        Some(LandGuard {
             state: Arc::clone(self),
             request: request.to_string(),
         })
@@ -141,6 +173,19 @@ impl RequestsState {
         while inner.running.contains(request) {
             inner = self.cv.wait(inner).unwrap_or_else(|e| e.into_inner());
         }
+    }
+
+    /// Blocks until any in-flight background land for `request` finishes, returning an error if the requests state lock is poisoned.
+    pub fn wait_for_land_idle(&self, request: &str) -> Result<(), String> {
+        let mut inner = self.inner.lock().map_err(|e| {
+            format!("requests state lock poisoned while waiting for land of `{request}`: {e}")
+        })?;
+        while inner.landing.contains(request) {
+            inner = self.cv.wait(inner).map_err(|e| {
+                format!("requests state lock poisoned while waiting for land of `{request}`: {e}")
+            })?;
+        }
+        Ok(())
     }
 
     pub fn wait_all_idle(&self) {
@@ -210,6 +255,7 @@ pub struct RequestStatus {
     pub suggested_body: Option<String>,
     pub pushed: bool,
     pub landed: bool,
+    pub landing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2733,9 +2779,11 @@ fn list_requests_for_with_metrics(
         let run_ids: Vec<String> = group.runs.into_iter().map(|(_, id)| id).collect();
         let started_by = group.started_bys.into_iter().next().flatten();
         let is_combining = surface.requests.is_combining(&group.request);
+        let is_landing = surface.requests.is_landing(&group.request);
         result.push(build_request_status(
             &surface.root,
             is_combining,
+            is_landing,
             true,
             group.request,
             run_ids,
@@ -2848,6 +2896,7 @@ pub fn list_workspace_requests(root: &Path) -> Result<Vec<RequestStatus>, String
             root,
             false,
             false,
+            false,
             group.request,
             run_ids,
             started_by,
@@ -2920,6 +2969,7 @@ fn build_standalone_combine_status<'r>(
         suggested_body: None,
         pushed: false,
         landed: false,
+        landing: false,
         landed_reason: None,
         archived_at: None,
         pull_request_url: None,
@@ -3160,6 +3210,7 @@ pub fn unarchive_request(
 fn build_request_status<'r>(
     root: &'r Path,
     is_combining: bool,
+    is_landing: bool,
     resolve_subjects: bool,
     request: String,
     runs: Vec<String>,
@@ -3215,6 +3266,7 @@ fn build_request_status<'r>(
         suggested_body: None,
         pushed,
         landed,
+        landing: is_landing && !landed && archived_at.is_none(),
         landed_reason: None,
         archived_at,
         pull_request_url,
@@ -4003,6 +4055,9 @@ pub fn publish_request_with_approval(
         return Err(format!(
             "request {request} is still combining — wait for the combined notification before calling publish"
         ));
+    }
+    if surface.requests.is_landing(request) {
+        return Err(format!("request {request} is already being landed"));
     }
     let find_status = || status_for_request(surface, request);
     let mut status = find_status()?;
@@ -5134,5 +5189,60 @@ mod tests {
         assert_eq!(idx3.runs.len(), 2);
         assert_eq!(errs3.len(), 1);
         assert!(errs3[0].contains("BROKEN.start.json"), "{}", errs3[0]);
+    }
+
+    #[test]
+    fn wait_for_land_idle_fails_when_lock_is_already_poisoned() {
+        let state = Arc::new(RequestsState::new());
+        let poison_state = Arc::clone(&state);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_state.inner.lock().expect("lock before panic");
+            panic!("poison requests state lock");
+        })
+        .join();
+
+        let err = state
+            .wait_for_land_idle("req-poison-land")
+            .expect_err("wait_for_land_idle must fail on poisoned lock");
+        assert!(
+            err.contains("requests state lock")
+                && err.contains("poisoned")
+                && err.contains("req-poison-land"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn wait_for_land_idle_fails_when_lock_is_poisoned_while_waiting() {
+        let state = Arc::new(RequestsState::new());
+        let _land_guard = state.try_begin_land("req-poison-wait").expect("begin land");
+
+        let waiter_state = Arc::clone(&state);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            ready_tx.send(()).expect("signal waiter ready");
+            waiter_state.wait_for_land_idle("req-poison-wait")
+        });
+        ready_rx.recv().expect("waiter started");
+        std::thread::sleep(Duration::from_millis(20));
+
+        let poison_state = Arc::clone(&state);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_state.inner.lock().expect("lock before panic");
+            poison_state.cv.notify_all();
+            panic!("poison requests state lock while waiting");
+        })
+        .join();
+
+        let err = waiter
+            .join()
+            .expect("waiter thread should not panic")
+            .expect_err("wait_for_land_idle must fail when lock is poisoned during wait");
+        assert!(
+            err.contains("requests state lock")
+                && err.contains("poisoned")
+                && err.contains("req-poison-wait"),
+            "unexpected error: {err}"
+        );
     }
 }

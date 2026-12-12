@@ -1849,7 +1849,7 @@ pub fn specs_for_tool_mode(mode: ToolMode) -> Result<Vec<ToolSpec>, String> {
     if land_tool().is_some() {
         tools.push(ToolSpec {
             name: "land".into(),
-            description: "Merge the pull request of a request you published into the default branch. Runs the repository's landing check first, then asks the user; nothing is merged unless the check passes and the user approves.".into(),
+            description: "Start landing the pull request of a request you published into the default branch in the background. Validates the pull request, then runs the repository's landing check and asks the user in the background; returns immediately and notifies you when it merges or fails. Do not wait for it or claim the pull request is merged until notified.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

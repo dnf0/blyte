@@ -6136,7 +6136,8 @@
       border-left-color: var(--amber);
     }
 
-    .request-card.request-state-combining {
+    .request-card.request-state-combining,
+    .request-card.request-state-landing {
       border-left-color: var(--brand-rust);
     }
 
@@ -6173,7 +6174,8 @@
       border-color: var(--amber);
     }
 
-    .outcome-pill.request-combining {
+    .outcome-pill.request-combining,
+    .outcome-pill.request-landing {
       background: var(--brand-rust-soft);
       border-color: var(--brand-rust);
     }

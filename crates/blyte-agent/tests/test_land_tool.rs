@@ -100,7 +100,7 @@ fn land_is_not_listed_without_seam_and_listed_with_request_only_with_seam() {
             .expect("land must be listed when seam is registered");
         assert_eq!(
             land.description,
-            "Merge the pull request of a request you published into the default branch. Runs the repository's landing check first, then asks the user; nothing is merged unless the check passes and the user approves."
+            "Start landing the pull request of a request you published into the default branch in the background. Validates the pull request, then runs the repository's landing check and asks the user in the background; returns immediately and notifies you when it merges or fails. Do not wait for it or claim the pull request is merged until notified."
         );
         let props = land.parameters["properties"].as_object().unwrap();
         let keys: Vec<&str> = props.keys().map(String::as_str).collect();

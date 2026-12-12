@@ -9,10 +9,12 @@ use blyte_agent::tools::{set_blyte_started_by, set_land_tool, LandTool};
 use blyte_cli::http::{Request, Response};
 use blyte_cli::land::{land_request, CheckReport, Lander, PullRequestInfo, SurfaceLandTool};
 use blyte_cli::requests::{
-    load_published_record, write_published_record, PublishedRecord, Publisher, RequestsState,
+    list_requests, load_published_record, write_published_record, PublishedRecord, Publisher,
+    RequestsState,
 };
 use blyte_cli::serve::{route, Surface, TOKEN_HEADER};
-use blyte_cli::session::{Entry, EntryBody, PromptRunner, Session};
+use blyte_cli::session::{ApprovalAnswer, Entry, EntryBody, MessageSource, PromptRunner, Session};
+use blyte_cli::surface_registry::SurfaceState;
 use serde_json::json;
 
 static GLOBAL_LAND_LOCK: Mutex<()> = Mutex::new(());
@@ -370,6 +372,33 @@ fn post_approval(surface: &Surface, id: &str, answer: &str, header: (&str, &str)
     route(surface, &req, 1700000100)
 }
 
+fn harness_events(session: &Session) -> Vec<(Option<String>, String)> {
+    session
+        .entries_after(0, Duration::ZERO)
+        .into_iter()
+        .filter_map(|e| match e.body {
+            EntryBody::UserMessage {
+                text,
+                source: Some(MessageSource::Harness),
+                event_kind,
+                ..
+            } => Some((event_kind, text)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn error_entries(session: &Session) -> Vec<String> {
+    session
+        .entries_after(0, Duration::ZERO)
+        .into_iter()
+        .filter_map(|e| match e.body {
+            EntryBody::Error { message } => Some(message),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 fn land_merges_after_check_and_approval() {
     let _guard = ToolLockGuard::acquire();
@@ -386,8 +415,18 @@ fn land_merges_after_check_and_approval() {
     let tool = SurfaceLandTool::with_lander(Arc::clone(&surface), approver.clone(), lander.clone());
 
     let out = tool.land("req-land").unwrap();
+    assert_eq!(
+        out,
+        format!(
+            "Started landing pull request #42 ({PR_URL}) in the background (running: scripts/land.sh --check 42). You will be notified when it merges or fails."
+        )
+    );
+    surface
+        .requests
+        .wait_for_land_idle("req-land")
+        .expect("wait for land idle");
+
     let expected_notice = format!("Merged pull request #42 ({PR_URL}) into main at {COMMIT_SHA}");
-    assert_eq!(out, format!("{expected_notice}\nUpdated main to deadbeef"));
 
     assert_eq!(
         lander.calls(),
@@ -443,6 +482,15 @@ fn land_merges_after_check_and_approval() {
         })
         .collect();
     assert_eq!(land_decisions.len(), 1, "entries: {entries:?}");
+
+    let events = harness_events(&surface.session);
+    assert_eq!(
+        events,
+        vec![(
+            Some("land_ok".to_string()),
+            format!("{expected_notice}\nUpdated main to deadbeef"),
+        )]
+    );
 }
 
 #[test]
@@ -458,7 +506,7 @@ fn land_refuses_explicitly_empty_land_check() {
     let surface = make_surface(dir_empty.path(), "surf-a", session);
     let lander = FakeLander::ready();
     let approver = FakeApprover::new(Approval::Approved);
-    let err = land_request(&surface, approver.as_ref(), lander.as_ref(), "req-land").unwrap_err();
+    let err = land_request(&surface, approver.clone(), lander.clone(), "req-land").unwrap_err();
     assert_eq!(err, expected);
     assert!(lander.calls().is_empty());
     assert!(approver.seen().is_empty());
@@ -471,8 +519,7 @@ fn land_refuses_explicitly_empty_land_check() {
     let surface2 = make_surface(dir_whitespace.path(), "surf-a", session2);
     let lander2 = FakeLander::ready();
     let approver2 = FakeApprover::new(Approval::Approved);
-    let err2 =
-        land_request(&surface2, approver2.as_ref(), lander2.as_ref(), "req-land").unwrap_err();
+    let err2 = land_request(&surface2, approver2.clone(), lander2.clone(), "req-land").unwrap_err();
     assert_eq!(err2, expected);
     assert!(lander2.calls().is_empty());
     assert!(approver2.seen().is_empty());
@@ -494,7 +541,11 @@ fn land_defaults_to_scripts_land_sh_when_unset() {
         let lander = FakeLander::ready();
         let approver = FakeApprover::new(Approval::Approved);
 
-        land_request(&surface, approver.as_ref(), lander.as_ref(), "req-land").unwrap();
+        land_request(&surface, approver.clone(), lander.clone(), "req-land").unwrap();
+        surface
+            .requests
+            .wait_for_land_idle("req-land")
+            .expect("wait for land idle");
         assert_eq!(
             lander.calls()[1],
             LandCall::Check {
@@ -531,7 +582,11 @@ fn land_defaults_to_gh_pr_checks_when_unset_without_land_script() {
         let lander = FakeLander::ready();
         let approver = FakeApprover::new(Approval::Approved);
 
-        land_request(&surface, approver.as_ref(), lander.as_ref(), "req-land").unwrap();
+        land_request(&surface, approver.clone(), lander.clone(), "req-land").unwrap();
+        surface
+            .requests
+            .wait_for_land_idle("req-land")
+            .expect("wait for land idle");
         assert_eq!(
             lander.calls()[1],
             LandCall::Check {
@@ -561,7 +616,11 @@ fn land_uses_explicit_land_check_verbatim_over_default() {
     let lander = FakeLander::ready();
     let approver = FakeApprover::new(Approval::Approved);
 
-    land_request(&surface, approver.as_ref(), lander.as_ref(), "req-land").unwrap();
+    land_request(&surface, approver.clone(), lander.clone(), "req-land").unwrap();
+    surface
+        .requests
+        .wait_for_land_idle("req-land")
+        .expect("wait for land idle");
     assert_eq!(
         lander.calls()[1],
         LandCall::Check {
@@ -613,21 +672,21 @@ fn land_refuses_unpublished_and_already_landed() {
     let approver = FakeApprover::new(Approval::Approved);
 
     let err_unpub =
-        land_request(&surface, approver.as_ref(), lander.as_ref(), "req-unpub").unwrap_err();
+        land_request(&surface, approver.clone(), lander.clone(), "req-unpub").unwrap_err();
     assert_eq!(
         err_unpub,
         "request req-unpub has no pull request: publish it first"
     );
 
     let err_nopr =
-        land_request(&surface, approver.as_ref(), lander.as_ref(), "req-nopr").unwrap_err();
+        land_request(&surface, approver.clone(), lander.clone(), "req-nopr").unwrap_err();
     assert_eq!(
         err_nopr,
         "request req-nopr has no pull request: publish it first"
     );
 
     let err_done =
-        land_request(&surface, approver.as_ref(), lander.as_ref(), "req-done").unwrap_err();
+        land_request(&surface, approver.clone(), lander.clone(), "req-done").unwrap_err();
     assert_eq!(
         err_done,
         format!("request req-done is already landed ({PR_URL})")
@@ -656,22 +715,22 @@ fn land_refuses_unknown_and_other_surface_requests() {
     let approver = FakeApprover::new(Approval::Approved);
 
     let err_unknown =
-        land_request(&surface, approver.as_ref(), lander.as_ref(), "req-missing").unwrap_err();
+        land_request(&surface, approver.clone(), lander.clone(), "req-missing").unwrap_err();
     assert_eq!(err_unknown, "unknown request req-missing");
 
     let err_other =
-        land_request(&surface, approver.as_ref(), lander.as_ref(), "req-other").unwrap_err();
+        land_request(&surface, approver.clone(), lander.clone(), "req-other").unwrap_err();
     assert_eq!(err_other, "request req-other belongs to another surface");
 
     let err_unowned =
-        land_request(&surface, approver.as_ref(), lander.as_ref(), "req-unowned").unwrap_err();
+        land_request(&surface, approver.clone(), lander.clone(), "req-unowned").unwrap_err();
     assert_eq!(
         err_unowned,
         "request req-unowned was not started by this surface"
     );
 
     let err_mixed =
-        land_request(&surface, approver.as_ref(), lander.as_ref(), "req-mixed").unwrap_err();
+        land_request(&surface, approver.clone(), lander.clone(), "req-mixed").unwrap_err();
     assert_eq!(
         err_mixed,
         "request req-mixed has runs from more than one surface"
@@ -696,7 +755,7 @@ fn land_refuses_peer_turn() {
     let approver = FakeApprover::new(Approval::Approved);
 
     set_blyte_started_by(Some("peer-surface".to_string()));
-    let err = land_request(&surface, approver.as_ref(), lander.as_ref(), "req-land").unwrap_err();
+    let err = land_request(&surface, approver.clone(), lander.clone(), "req-land").unwrap_err();
     set_blyte_started_by(None);
 
     assert_eq!(
@@ -727,12 +786,31 @@ fn land_stops_at_a_failed_check_without_asking() {
     }));
     let approver = FakeApprover::new(Approval::Approved);
 
-    let err = land_request(&surface, approver.as_ref(), lander.as_ref(), "req-land").unwrap_err();
+    let started = land_request(&surface, approver.clone(), lander.clone(), "req-land").unwrap();
+    assert!(
+        started.contains("Started landing pull request #42"),
+        "{started}"
+    );
+    surface
+        .requests
+        .wait_for_land_idle("req-land")
+        .expect("wait for land idle");
+
+    let events = harness_events(&surface.session);
+    assert_eq!(events.len(), 1, "events: {events:?}");
+    assert_eq!(events[0].0.as_deref(), Some("land_failed"));
+    let err = &events[0].1;
     assert!(
         err.starts_with("the landing check failed (exit 3): scripts/land.sh --check 42\n"),
         "{err}"
     );
     assert!(err.contains("ci check red on pr 42"), "{err}");
+    assert!(
+        error_entries(&surface.session)
+            .iter()
+            .any(|m| m.contains("the landing check failed (exit 3)")),
+        "expected error entry for check failure"
+    );
     assert!(approver.seen().is_empty());
     assert_eq!(
         lander.calls(),
@@ -781,13 +859,8 @@ fn land_refuses_a_moved_head_closed_or_draft_pull_request() {
     let mut moved = base_info.clone();
     moved.head_ref_oid = "ffffffffffffffffffffffffffffffffffffffff".to_string();
     lander_moved.set_view(Ok(moved));
-    let err_moved = land_request(
-        &surface,
-        approver.as_ref(),
-        lander_moved.as_ref(),
-        "req-land",
-    )
-    .unwrap_err();
+    let err_moved =
+        land_request(&surface, approver.clone(), lander_moved.clone(), "req-land").unwrap_err();
     assert!(
         err_moved.contains("is not the published commit"),
         "{err_moved}"
@@ -805,8 +878,8 @@ fn land_refuses_a_moved_head_closed_or_draft_pull_request() {
     lander_closed.set_view(Ok(closed));
     let err_closed = land_request(
         &surface,
-        approver.as_ref(),
-        lander_closed.as_ref(),
+        approver.clone(),
+        lander_closed.clone(),
         "req-land",
     )
     .unwrap_err();
@@ -822,13 +895,8 @@ fn land_refuses_a_moved_head_closed_or_draft_pull_request() {
     let mut draft = base_info;
     draft.is_draft = true;
     lander_draft.set_view(Ok(draft));
-    let err_draft = land_request(
-        &surface,
-        approver.as_ref(),
-        lander_draft.as_ref(),
-        "req-land",
-    )
-    .unwrap_err();
+    let err_draft =
+        land_request(&surface, approver.clone(), lander_draft.clone(), "req-land").unwrap_err();
     assert!(err_draft.contains("draft"), "{err_draft}");
     assert_eq!(
         lander_draft.calls(),
@@ -854,14 +922,25 @@ fn land_declined_and_unavailable_do_not_merge() {
 
     let lander_denied = FakeLander::ready();
     let approver_denied = FakeApprover::new(Approval::Denied);
-    let err_denied = land_request(
+    land_request(
         &surface,
-        approver_denied.as_ref(),
-        lander_denied.as_ref(),
+        approver_denied.clone(),
+        lander_denied.clone(),
         "req-land",
     )
-    .unwrap_err();
-    assert_eq!(err_denied, "the user declined");
+    .unwrap();
+    surface
+        .requests
+        .wait_for_land_idle("req-land")
+        .expect("wait for land idle");
+    let events_after_deny = harness_events(&surface.session);
+    assert_eq!(events_after_deny.len(), 1);
+    assert_eq!(events_after_deny[0].0.as_deref(), Some("land_declined"));
+    assert!(
+        events_after_deny[0].1.contains("the user declined"),
+        "{}",
+        events_after_deny[0].1
+    );
     assert_eq!(
         lander_denied.calls(),
         vec![
@@ -882,14 +961,27 @@ fn land_declined_and_unavailable_do_not_merge() {
 
     let lander_unavail = FakeLander::ready();
     let approver_unavail = FakeApprover::new(Approval::Unavailable);
-    let err_unavail = land_request(
+    land_request(
         &surface,
-        approver_unavail.as_ref(),
-        lander_unavail.as_ref(),
+        approver_unavail.clone(),
+        lander_unavail.clone(),
         "req-land",
     )
-    .unwrap_err();
-    assert_eq!(err_unavail, "merge approval is not available here");
+    .unwrap();
+    surface
+        .requests
+        .wait_for_land_idle("req-land")
+        .expect("wait for land idle");
+    let events_after_unavail = harness_events(&surface.session);
+    assert_eq!(events_after_unavail.len(), 2);
+    assert_eq!(events_after_unavail[1].0.as_deref(), Some("land_failed"));
+    assert!(
+        events_after_unavail[1]
+            .1
+            .contains("merge approval is not available here"),
+        "{}",
+        events_after_unavail[1].1
+    );
     assert_eq!(
         lander_unavail.calls(),
         vec![
@@ -924,20 +1016,42 @@ fn land_reports_merge_failure_and_stays_unlanded() {
     lander.set_merge(Err("gh pr merge failed: 502 Bad Gateway".to_string()));
     let approver = FakeApprover::new(Approval::Approved);
 
-    let err = land_request(&surface, approver.as_ref(), lander.as_ref(), "req-land").unwrap_err();
-    assert_eq!(err, "gh pr merge failed: 502 Bad Gateway");
+    land_request(&surface, approver.clone(), lander.clone(), "req-land").unwrap();
+    surface
+        .requests
+        .wait_for_land_idle("req-land")
+        .expect("wait for land idle");
+    let events = harness_events(&surface.session);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].0.as_deref(), Some("land_failed"));
+    assert!(
+        events[0].1.contains("gh pr merge failed: 502 Bad Gateway"),
+        "{}",
+        events[0].1
+    );
+    assert!(error_entries(&surface.session)
+        .iter()
+        .any(|m| m.contains("gh pr merge failed: 502 Bad Gateway")));
     assert_eq!(
         load_published_record(root, "req-land").unwrap().landed_head,
         None
     );
 
     lander.set_merge(Ok(()));
-    let out = land_request(&surface, approver.as_ref(), lander.as_ref(), "req-land").unwrap();
+    land_request(&surface, approver.clone(), lander.clone(), "req-land").unwrap();
+    surface
+        .requests
+        .wait_for_land_idle("req-land")
+        .expect("wait for land idle");
+    let events = harness_events(&surface.session);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].0.as_deref(), Some("land_ok"));
     assert!(
-        out.contains(&format!(
+        events[1].1.contains(&format!(
             "Merged pull request #42 ({PR_URL}) into main at {COMMIT_SHA}"
         )),
-        "{out}"
+        "{}",
+        events[1].1
     );
     assert_eq!(
         load_published_record(root, "req-land")
@@ -963,7 +1077,15 @@ fn land_merge_succeeds_when_update_fails() {
     lander.set_update(Err("local worktree has uncommitted changes".to_string()));
     let approver = FakeApprover::new(Approval::Approved);
 
-    let out = land_request(&surface, approver.as_ref(), lander.as_ref(), "req-land").unwrap();
+    land_request(&surface, approver.clone(), lander.clone(), "req-land").unwrap();
+    surface
+        .requests
+        .wait_for_land_idle("req-land")
+        .expect("wait for land idle");
+    let events = harness_events(&surface.session);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].0.as_deref(), Some("land_ok"));
+    let out = &events[0].1;
     let expected_notice = format!("Merged pull request #42 ({PR_URL}) into main at {COMMIT_SHA}");
     assert!(out.starts_with(&format!("{expected_notice}\n")), "{out}");
     assert!(
@@ -1000,12 +1122,25 @@ fn land_refuses_while_a_publish_or_land_is_in_flight() {
         .requests
         .try_begin_publish("req-land")
         .expect("guard should be acquired");
-    let err = land_request(&surface, approver.as_ref(), lander.as_ref(), "req-land").unwrap_err();
+    let err = land_request(&surface, approver.clone(), lander.clone(), "req-land").unwrap_err();
     assert_eq!(err, "request req-land is already being published or landed");
     assert!(lander.calls().is_empty());
     assert!(approver.seen().is_empty());
-
     drop(in_flight);
+
+    let land_guard = surface
+        .requests
+        .try_begin_land("req-land")
+        .expect("land guard should be acquired");
+    assert!(surface.requests.try_begin_publish("req-land").is_none());
+    let err2 = land_request(&surface, approver.clone(), lander.clone(), "req-land").unwrap_err();
+    assert_eq!(
+        err2,
+        "request req-land is already being published or landed"
+    );
+    assert!(lander.calls().is_empty());
+    assert!(approver.seen().is_empty());
+    drop(land_guard);
 }
 
 #[test]
@@ -1088,42 +1223,61 @@ fn land_approval_is_answered_through_the_approvals_endpoint() {
     let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
     let surface = make_surface(root, "surf-a", session);
     let lander = FakeLander::ready();
+    let tool = SurfaceLandTool::with_lander(
+        Arc::clone(&surface),
+        surface.session.approver(),
+        Arc::clone(&lander) as Arc<dyn Lander>,
+    );
 
-    let surface_no = Arc::clone(&surface);
-    let lander_no = Arc::clone(&lander);
-    let h_no = std::thread::spawn(move || {
-        let approver = surface_no.session.approver();
-        let tool = SurfaceLandTool::with_lander(surface_no, approver, lander_no);
-        tool.land("req-land")
-    });
+    let started1 = tool.land("req-land").unwrap();
+    assert!(
+        started1.contains("Started landing pull request #42"),
+        "{started1}"
+    );
     let (id1, details1) = wait_for_nth_land_approval(&surface.session, 1);
     assert_eq!(details1.request, "req-land");
     assert_eq!(details1.number, 42);
     assert_eq!(details1.check_command, "scripts/land.sh --check 42");
     let resp_no = post_approval(&surface, &id1, "no", (TOKEN_HEADER, &surface.token));
     assert_eq!(resp_no.status, 200);
-    assert_eq!(h_no.join().unwrap().unwrap_err(), "the user declined");
+    surface
+        .requests
+        .wait_for_land_idle("req-land")
+        .expect("wait for land idle");
+    let events1 = harness_events(&surface.session);
+    assert_eq!(events1.len(), 1);
+    assert_eq!(events1[0].0.as_deref(), Some("land_declined"));
+    assert!(
+        events1[0].1.contains("the user declined"),
+        "{}",
+        events1[0].1
+    );
     assert_eq!(
         load_published_record(root, "req-land").unwrap().landed_head,
         None
     );
 
-    let surface_yes = Arc::clone(&surface);
-    let lander_yes = Arc::clone(&lander);
-    let h_yes = std::thread::spawn(move || {
-        let approver = surface_yes.session.approver();
-        let tool = SurfaceLandTool::with_lander(surface_yes, approver, lander_yes);
-        tool.land("req-land")
-    });
+    let started2 = tool.land("req-land").unwrap();
+    assert!(
+        started2.contains("Started landing pull request #42"),
+        "{started2}"
+    );
     let (id2, _) = wait_for_nth_land_approval(&surface.session, 2);
     let resp_yes = post_approval(&surface, &id2, "yes", (TOKEN_HEADER, &surface.token));
     assert_eq!(resp_yes.status, 200);
-    let out = h_yes.join().unwrap().unwrap();
+    surface
+        .requests
+        .wait_for_land_idle("req-land")
+        .expect("wait for land idle");
+    let events2 = harness_events(&surface.session);
+    assert_eq!(events2.len(), 2);
+    assert_eq!(events2[1].0.as_deref(), Some("land_ok"));
     assert!(
-        out.contains(&format!(
+        events2[1].1.contains(&format!(
             "Merged pull request #42 ({PR_URL}) into main at {COMMIT_SHA}"
         )),
-        "{out}"
+        "{}",
+        events2[1].1
     );
     assert_eq!(
         load_published_record(root, "req-land")
@@ -1173,8 +1327,22 @@ fn land_immediately_cleans_combine_and_merged_constituent_worktrees() {
     let lander = FakeLander::ready();
     let approver = FakeApprover::new(Approval::Approved);
 
-    let out = land_request(&surface, approver.as_ref(), lander.as_ref(), "req-land").unwrap();
-    assert!(out.contains("Merged pull request #42"), "{out}");
+    let started = land_request(&surface, approver.clone(), lander.clone(), "req-land").unwrap();
+    assert!(
+        started.contains("Started landing pull request #42"),
+        "{started}"
+    );
+    surface
+        .requests
+        .wait_for_land_idle("req-land")
+        .expect("wait for land idle");
+    let events = harness_events(&surface.session);
+    assert_eq!(events.len(), 1);
+    assert!(
+        events[0].1.contains("Merged pull request #42"),
+        "{}",
+        events[0].1
+    );
 
     assert!(
         !combine_wt.exists(),
@@ -1235,7 +1403,11 @@ fn dispatch_after_land_mints_fresh_request_id() {
     let surface = make_surface(root, "surf-a", session);
     let lander = FakeLander::ready();
     let approver = FakeApprover::new(Approval::Approved);
-    let _ = land_request(&surface, approver.as_ref(), lander.as_ref(), "req-land").unwrap();
+    let _ = land_request(&surface, approver.clone(), lander.clone(), "req-land").unwrap();
+    surface
+        .requests
+        .wait_for_land_idle("req-land")
+        .expect("wait for land idle");
 
     assert_eq!(
         blyte_agent::tools::resolve_blyte_request_for_dispatch(root)
@@ -1280,10 +1452,22 @@ fn land_with_yolo_still_runs_and_aborts_on_failed_check_then_auto_approves_on_pa
         surface.session.approver(),
         Arc::clone(&lander) as Arc<dyn Lander>,
     );
-    let err = tool.land("req-land").unwrap_err();
+    let started_fail = tool.land("req-land").unwrap();
     assert!(
-        err.contains("landing check failed"),
-        "expected landing check failure error even with yolo on, got: {err}"
+        started_fail.contains("Started landing pull request #42"),
+        "{started_fail}"
+    );
+    surface
+        .requests
+        .wait_for_land_idle("req-land")
+        .expect("wait for land idle");
+    let events_fail = harness_events(&surface.session);
+    assert_eq!(events_fail.len(), 1);
+    assert_eq!(events_fail[0].0.as_deref(), Some("land_failed"));
+    assert!(
+        events_fail[0].1.contains("landing check failed"),
+        "expected landing check failure error even with yolo on, got: {}",
+        events_fail[0].1
     );
     assert!(
         !lander
@@ -1299,12 +1483,24 @@ fn land_with_yolo_still_runs_and_aborts_on_failed_check_then_auto_approves_on_pa
         output_tail: "all checks green".to_string(),
         output_log: root.join("land-check.log"),
     }));
-    let out = tool.land("req-land").unwrap();
+    let started_ok = tool.land("req-land").unwrap();
     assert!(
-        out.contains(&format!(
+        started_ok.contains("Started landing pull request #42"),
+        "{started_ok}"
+    );
+    surface
+        .requests
+        .wait_for_land_idle("req-land")
+        .expect("wait for land idle");
+    let events_ok = harness_events(&surface.session);
+    assert_eq!(events_ok.len(), 2);
+    assert_eq!(events_ok[1].0.as_deref(), Some("land_ok"));
+    assert!(
+        events_ok[1].1.contains(&format!(
             "Merged pull request #42 ({PR_URL}) into main at {COMMIT_SHA}"
         )),
-        "{out}"
+        "{}",
+        events_ok[1].1
     );
     assert!(
         lander
@@ -1341,7 +1537,6 @@ fn land_with_yolo_still_runs_and_aborts_on_failed_check_then_auto_approves_on_pa
 #[test]
 fn land_in_trusted_mode_still_prompts_for_approval_while_auto_approves_after_check() {
     use blyte_cli::config::PermissionMode;
-    use blyte_cli::session::ApprovalAnswer;
 
     let _guard = ToolLockGuard::acquire();
     let toml =
@@ -1361,12 +1556,7 @@ fn land_in_trusted_mode_still_prompts_for_approval_while_auto_approves_after_che
         Arc::clone(&lander) as Arc<dyn Lander>,
     ));
 
-    let tool_bg = Arc::clone(&tool);
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let handle = std::thread::spawn(move || {
-        let _ = done_tx.send(tool_bg.land("req-trusted"));
-    });
-
+    tool.land("req-trusted").unwrap();
     let (approval_id, _) = wait_for_nth_land_approval(&surface.session, 1);
     assert!(
         !lander
@@ -1379,37 +1569,363 @@ fn land_in_trusted_mode_still_prompts_for_approval_while_auto_approves_after_che
         .session
         .answer_approval(&approval_id, ApprovalAnswer::No)
         .unwrap();
-    let err = done_rx
-        .recv_timeout(Duration::from_secs(5))
-        .unwrap()
-        .unwrap_err();
-    handle.join().unwrap();
-    assert!(err.contains("declined"), "{err}");
+    surface
+        .requests
+        .wait_for_land_idle("req-trusted")
+        .expect("wait for land idle");
+    let events_no = harness_events(&surface.session);
+    assert_eq!(events_no.len(), 1);
+    assert_eq!(events_no[0].0.as_deref(), Some("land_declined"));
+    assert!(events_no[0].1.contains("declined"), "{}", events_no[0].1);
     assert!(!lander
         .calls()
         .iter()
         .any(|c| matches!(c, LandCall::Merge { .. })));
 
-    let tool_bg = Arc::clone(&tool);
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let handle = std::thread::spawn(move || {
-        let _ = done_tx.send(tool_bg.land("req-trusted"));
-    });
+    tool.land("req-trusted").unwrap();
     let (approval_id_2, _) = wait_for_nth_land_approval(&surface.session, 2);
     surface
         .session
         .answer_approval(&approval_id_2, ApprovalAnswer::Yes)
         .unwrap();
-    let out = done_rx
-        .recv_timeout(Duration::from_secs(5))
-        .unwrap()
-        .unwrap();
-    handle.join().unwrap();
-    assert!(out.contains("Merged pull request #42"), "{out}");
+    surface
+        .requests
+        .wait_for_land_idle("req-trusted")
+        .expect("wait for land idle");
+    let events_yes = harness_events(&surface.session);
+    assert_eq!(events_yes.len(), 2);
+    assert_eq!(events_yes[1].0.as_deref(), Some("land_ok"));
+    assert!(
+        events_yes[1].1.contains("Merged pull request #42"),
+        "{}",
+        events_yes[1].1
+    );
 
     seed_published_request(root, "req-trusted-tell", "surf-a");
     set_blyte_started_by(Some("peer-surface".to_string()));
     let tell_err = tool.land("req-trusted-tell").unwrap_err();
     set_blyte_started_by(None);
     assert!(tell_err.contains("another surface"), "{tell_err}");
+}
+
+struct BlockingCheckLander {
+    entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release_rx: Mutex<Option<std::sync::mpsc::Receiver<Result<CheckReport, String>>>>,
+    calls: Mutex<Vec<LandCall>>,
+}
+
+impl BlockingCheckLander {
+    fn new() -> (
+        Arc<Self>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<Result<CheckReport, String>>,
+    ) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let lander = Arc::new(Self {
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+            calls: Mutex::new(Vec::new()),
+        });
+        (lander, entered_rx, release_tx)
+    }
+
+    fn calls(&self) -> Vec<LandCall> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl Lander for BlockingCheckLander {
+    fn view(&self, _root: &Path, url: &str) -> Result<PullRequestInfo, String> {
+        self.calls.lock().unwrap().push(LandCall::View {
+            url: url.to_string(),
+        });
+        Ok(PullRequestInfo {
+            number: 42,
+            state: "OPEN".to_string(),
+            is_draft: false,
+            title: "feat: background land".to_string(),
+            head_ref_name: "blyte/req-bg".to_string(),
+            head_ref_oid: COMMIT_SHA.to_string(),
+            base_ref_name: "main".to_string(),
+            mergeable: "MERGEABLE".to_string(),
+        })
+    }
+
+    fn check(
+        &self,
+        _root: &Path,
+        command: &str,
+        number: u64,
+        commit: &str,
+    ) -> Result<CheckReport, String> {
+        self.calls.lock().unwrap().push(LandCall::Check {
+            command: command.to_string(),
+            number,
+            commit: commit.to_string(),
+        });
+        if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let rx = self
+            .release_rx
+            .lock()
+            .unwrap()
+            .take()
+            .expect("release channel available");
+        rx.recv().expect("test must release blocking check")
+    }
+
+    fn merge(&self, _root: &Path, url: &str, commit: &str) -> Result<(), String> {
+        self.calls.lock().unwrap().push(LandCall::Merge {
+            url: url.to_string(),
+            commit: commit.to_string(),
+        });
+        Ok(())
+    }
+
+    fn update(&self, _root: &Path, base: &str) -> Result<String, String> {
+        self.calls.lock().unwrap().push(LandCall::Update {
+            base: base.to_string(),
+        });
+        Ok(format!("Updated {base} to deadbeef"))
+    }
+}
+
+#[test]
+fn land_returns_immediately_blocks_duplicates_reports_landing_status_and_notifies_on_success() {
+    let _guard = ToolLockGuard::acquire();
+    let toml =
+        format!("[dispatch]\ngate = \"true\"\n\n[surface]\nland_check = {LAND_CHECK_CMD:?}\n");
+    let dir = init_repo_with_toml(Some(&toml));
+    let root = dir.path();
+    seed_published_request(root, "req-bg", "surf-a");
+
+    let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+    let surface = make_surface(root, "surf-a", session);
+    let (lander, check_entered_rx, check_release_tx) = BlockingCheckLander::new();
+    let approver = FakeApprover::new(Approval::Approved);
+    let tool = SurfaceLandTool::with_lander(
+        Arc::clone(&surface),
+        approver.clone(),
+        Arc::clone(&lander) as Arc<dyn Lander>,
+    );
+
+    let started = tool.land("req-bg").unwrap();
+    assert_eq!(
+        started,
+        format!(
+            "Started landing pull request #42 ({PR_URL}) in the background (running: scripts/land.sh --check 42). You will be notified when it merges or fails."
+        )
+    );
+    check_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("background land check must start running");
+
+    assert!(surface.requests.is_landing("req-bg"));
+    let statuses = list_requests(&surface).unwrap();
+    let status = statuses
+        .iter()
+        .find(|s| s.request == "req-bg")
+        .expect("req-bg must appear in request status");
+    assert!(status.landing, "expected landing=true while check runs");
+    assert!(!status.landed, "expected landed=false before merge");
+
+    let dup_err = tool.land("req-bg").unwrap_err();
+    assert_eq!(
+        dup_err,
+        "request req-bg is already being published or landed"
+    );
+    assert!(
+        surface.requests.try_begin_publish("req-bg").is_none(),
+        "publish must be blocked while landing is in flight"
+    );
+
+    check_release_tx
+        .send(Ok(CheckReport {
+            passed: true,
+            exit_code: Some(0),
+            output_tail: "green".to_string(),
+            output_log: root.join(".wt/land-42.check.log"),
+        }))
+        .unwrap();
+    surface
+        .requests
+        .wait_for_land_idle("req-bg")
+        .expect("wait for land idle");
+
+    assert!(!surface.requests.is_landing("req-bg"));
+    let statuses_after = list_requests(&surface).unwrap();
+    let status_after = statuses_after
+        .iter()
+        .find(|s| s.request == "req-bg")
+        .expect("req-bg must still appear after land");
+    assert!(!status_after.landing);
+    assert!(status_after.landed);
+    assert_eq!(status_after.state, "landed");
+
+    let events = harness_events(&surface.session);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].0.as_deref(), Some("land_ok"));
+    assert!(
+        events[0].1.contains(&format!(
+            "Merged pull request #42 ({PR_URL}) into main at {COMMIT_SHA}"
+        )),
+        "{}",
+        events[0].1
+    );
+    assert!(events[0].1.contains("Updated main to deadbeef"));
+    assert_eq!(lander.calls().len(), 4);
+}
+
+#[test]
+fn land_background_check_failure_delivers_harness_notification_and_allows_retry() {
+    let _guard = ToolLockGuard::acquire();
+    let toml =
+        format!("[dispatch]\ngate = \"true\"\n\n[surface]\nland_check = {LAND_CHECK_CMD:?}\n");
+    let dir = init_repo_with_toml(Some(&toml));
+    let root = dir.path();
+    seed_published_request(root, "req-bg", "surf-a");
+
+    let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+    let surface = make_surface(root, "surf-a", session);
+    let (lander, check_entered_rx, check_release_tx) = BlockingCheckLander::new();
+    let approver = FakeApprover::new(Approval::Approved);
+
+    land_request(&surface, approver.clone(), lander.clone(), "req-bg").unwrap();
+    check_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("background land check must start");
+    assert!(surface.requests.is_landing("req-bg"));
+
+    let log_path = root.join(".wt/land-42.check.log");
+    check_release_tx
+        .send(Ok(CheckReport {
+            passed: false,
+            exit_code: Some(7),
+            output_tail: "failing test output tail".to_string(),
+            output_log: log_path.clone(),
+        }))
+        .unwrap();
+    surface
+        .requests
+        .wait_for_land_idle("req-bg")
+        .expect("wait for land idle");
+
+    assert!(!surface.requests.is_landing("req-bg"));
+    assert!(approver.seen().is_empty());
+    assert_eq!(
+        load_published_record(root, "req-bg").unwrap().landed_head,
+        None
+    );
+
+    let events = harness_events(&surface.session);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].0.as_deref(), Some("land_failed"));
+    assert!(
+        events[0]
+            .1
+            .contains("the landing check failed (exit 7): scripts/land.sh --check 42"),
+        "{}",
+        events[0].1
+    );
+    assert!(
+        events[0].1.contains(&log_path.display().to_string()),
+        "{}",
+        events[0].1
+    );
+    assert!(
+        events[0].1.contains("failing test output tail"),
+        "{}",
+        events[0].1
+    );
+
+    let retry_lander = FakeLander::ready();
+    land_request(&surface, approver.clone(), retry_lander.clone(), "req-bg").unwrap();
+    surface
+        .requests
+        .wait_for_land_idle("req-bg")
+        .expect("wait for land idle");
+    assert_eq!(
+        load_published_record(root, "req-bg")
+            .unwrap()
+            .landed_head
+            .as_deref(),
+        Some(COMMIT_SHA)
+    );
+}
+
+#[test]
+fn background_land_approval_preserves_surface_state_when_idle_and_busy() {
+    let _guard = ToolLockGuard::acquire();
+
+    let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+    assert_eq!(session.info().state, SurfaceState::Idle);
+
+    let approver = session.approver();
+    let details = LandDetails {
+        request: "req-idle-approval".to_string(),
+        pull_request_url: PR_URL.to_string(),
+        number: 42,
+        title: "feat: idle approval".to_string(),
+        branch: "blyte/req-idle-approval".to_string(),
+        base: "main".to_string(),
+        commit: COMMIT_SHA.to_string(),
+        check_command: "scripts/land.sh --check 42".to_string(),
+    };
+    let h = std::thread::spawn(move || approver.ask_land(&details));
+
+    let (approval_id, _) = wait_for_nth_land_approval(&session, 1);
+    assert_eq!(session.info().state, SurfaceState::Approval);
+
+    session
+        .answer_approval(&approval_id, ApprovalAnswer::No)
+        .unwrap();
+    assert_eq!(h.join().unwrap(), Approval::Denied);
+    assert_eq!(
+        session.info().state,
+        SurfaceState::Idle,
+        "answering a background approval while idle must return to Idle, not Working"
+    );
+
+    let approver2 = session.approver();
+    let details2 = LandDetails {
+        request: "req-turn-approval".to_string(),
+        pull_request_url: PR_URL.to_string(),
+        number: 43,
+        title: "feat: turn approval".to_string(),
+        branch: "blyte/req-turn-approval".to_string(),
+        base: "main".to_string(),
+        commit: COMMIT_SHA.to_string(),
+        check_command: "scripts/land.sh --check 43".to_string(),
+    };
+    let h2 = std::thread::spawn(move || approver2.ask_land(&details2));
+
+    let (approval_id_2, _) = wait_for_nth_land_approval(&session, 2);
+    assert_eq!(session.info().state, SurfaceState::Approval);
+
+    session.submit("ping", Vec::new()).unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if !session.info().busy && session.info().queued == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for turn");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        session.info().state,
+        SurfaceState::Approval,
+        "finishing a turn must not clobber a pending background land approval"
+    );
+
+    session
+        .answer_approval(&approval_id_2, ApprovalAnswer::Yes)
+        .unwrap();
+    assert_eq!(h2.join().unwrap(), Approval::Approved);
+    assert_eq!(
+        session.info().state,
+        SurfaceState::Replied,
+        "after answering the pending approval, unread reply state must be restored"
+    );
 }

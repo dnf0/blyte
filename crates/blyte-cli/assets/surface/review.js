@@ -727,6 +727,9 @@
           if (hasOwn(req, "suggested_body") && req.suggested_body !== null && typeof req.suggested_body !== "string") {
             errors.push("missing or invalid field: suggested_body");
           }
+          if (hasOwn(req, "landing") && typeof req.landing !== "boolean") {
+            errors.push("missing or invalid field: landing");
+          }
           break;
         case "done":
         case "landed":
@@ -815,10 +818,15 @@
         ? req.runs
         : null;
 
+      const isLanding = isPlainObject(req) && req.landing === true && stateName !== "landed" && stateName !== "archived";
       let pillClass = "outcome-pill";
       let cardStateClass = "request-state-error";
       let stateLabel = stateName;
-      if (stateName === "waiting") {
+      if (isLanding) {
+        pillClass += " request-landing";
+        cardStateClass = "request-state-landing";
+        stateLabel = "Landing\u2026";
+      } else if (stateName === "waiting") {
         pillClass += " request-waiting";
         cardStateClass = "request-state-waiting";
       } else if (stateName === "combining") {
