@@ -175,12 +175,17 @@ impl RequestsState {
         }
     }
 
-    /// Blocks until any in-flight background land for `request` finishes.
-    pub fn wait_for_land_idle(&self, request: &str) {
-        let mut inner = self.lock_inner();
+    /// Blocks until any in-flight background land for `request` finishes, returning an error if the requests state lock is poisoned.
+    pub fn wait_for_land_idle(&self, request: &str) -> Result<(), String> {
+        let mut inner = self.inner.lock().map_err(|e| {
+            format!("requests state lock poisoned while waiting for land of `{request}`: {e}")
+        })?;
         while inner.landing.contains(request) {
-            inner = self.cv.wait(inner).unwrap_or_else(|e| e.into_inner());
+            inner = self.cv.wait(inner).map_err(|e| {
+                format!("requests state lock poisoned while waiting for land of `{request}`: {e}")
+            })?;
         }
+        Ok(())
     }
 
     pub fn wait_all_idle(&self) {
@@ -5184,5 +5189,60 @@ mod tests {
         assert_eq!(idx3.runs.len(), 2);
         assert_eq!(errs3.len(), 1);
         assert!(errs3[0].contains("BROKEN.start.json"), "{}", errs3[0]);
+    }
+
+    #[test]
+    fn wait_for_land_idle_fails_when_lock_is_already_poisoned() {
+        let state = Arc::new(RequestsState::new());
+        let poison_state = Arc::clone(&state);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_state.inner.lock().expect("lock before panic");
+            panic!("poison requests state lock");
+        })
+        .join();
+
+        let err = state
+            .wait_for_land_idle("req-poison-land")
+            .expect_err("wait_for_land_idle must fail on poisoned lock");
+        assert!(
+            err.contains("requests state lock")
+                && err.contains("poisoned")
+                && err.contains("req-poison-land"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn wait_for_land_idle_fails_when_lock_is_poisoned_while_waiting() {
+        let state = Arc::new(RequestsState::new());
+        let _land_guard = state.try_begin_land("req-poison-wait").expect("begin land");
+
+        let waiter_state = Arc::clone(&state);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            ready_tx.send(()).expect("signal waiter ready");
+            waiter_state.wait_for_land_idle("req-poison-wait")
+        });
+        ready_rx.recv().expect("waiter started");
+        std::thread::sleep(Duration::from_millis(20));
+
+        let poison_state = Arc::clone(&state);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_state.inner.lock().expect("lock before panic");
+            poison_state.cv.notify_all();
+            panic!("poison requests state lock while waiting");
+        })
+        .join();
+
+        let err = waiter
+            .join()
+            .expect("waiter thread should not panic")
+            .expect_err("wait_for_land_idle must fail when lock is poisoned during wait");
+        assert!(
+            err.contains("requests state lock")
+                && err.contains("poisoned")
+                && err.contains("req-poison-wait"),
+            "unexpected error: {err}"
+        );
     }
 }

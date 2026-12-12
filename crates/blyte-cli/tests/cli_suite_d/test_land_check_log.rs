@@ -289,7 +289,10 @@ fn failed_check_error_names_the_log() {
         started.contains("Started landing pull request #73"),
         "{started}"
     );
-    surface.requests.wait_for_land_idle("req-log");
+    surface
+        .requests
+        .wait_for_land_idle("req-log")
+        .expect("wait for land idle");
     let entries = surface.session.entries_after(0, std::time::Duration::ZERO);
     let err = entries
         .iter()
