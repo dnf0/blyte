@@ -486,6 +486,27 @@ assert.ok(combiningHtml.includes("req-comb"), combiningHtml);
 assert.ok(combiningHtml.includes("T3"), combiningHtml);
 assert.ok(combiningHtml.toLowerCase().includes("combining"), combiningHtml);
 
+const landingHtml = renderRequestCard({
+  request: "req-land-bg",
+  runs: ["T3"],
+  state: "combined",
+  branch: "blyte/req-land-bg",
+  base: "main",
+  commits: [
+    { sha: "abcdef1234567890", subject: "feat: landing commit" },
+  ],
+  pushed: true,
+  landed: false,
+  landing: true,
+  pull_request_url: "https://github.com/example/repo/pull/9",
+  started_by: null,
+});
+assert.ok(!landingHtml.includes("request-validation-error"), landingHtml);
+assert.ok(landingHtml.includes("request-state-landing"), landingHtml);
+assert.ok(landingHtml.includes("request-landing"), landingHtml);
+assert.ok(landingHtml.includes("Landing\u2026"), landingHtml);
+assert.ok(landingHtml.includes("https://github.com/example/repo/pull/9"), landingHtml);
+
 const combinedHtml = renderRequestCard({
   request: "req-done",
   runs: ["T4", "T5"],

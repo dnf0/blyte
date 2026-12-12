@@ -1149,17 +1149,18 @@ impl blyte_agent::tools::LandTool for SurfaceLandTool {
     fn land(&self, request: &str) -> Result<String, String> {
         land_request(
             &self.surface,
-            self.approver.as_ref(),
-            self.lander.as_ref(),
+            Arc::clone(&self.approver),
+            Arc::clone(&self.lander),
             request,
         )
     }
 }
 
+/// Validates a pull request and starts its landing check, approval, and merge in the background.
 pub fn land_request(
     surface: &Surface,
-    approver: &dyn Approver,
-    lander: &dyn Lander,
+    approver: Arc<dyn Approver>,
+    lander: Arc<dyn Lander>,
     request: &str,
 ) -> Result<String, String> {
     if let Some(started_by) = blyte_agent::tools::blyte_started_by() {
@@ -1202,76 +1203,179 @@ pub fn land_request(
         .and_then(|(cfg, _)| cfg.surface.land_check);
     let land_check = resolve_land_check(&surface.root, configured_land_check)?;
 
-    let _in_flight = surface
+    let in_flight = surface
         .requests
-        .try_begin_publish(request)
+        .try_begin_land(request)
         .ok_or_else(|| format!("request {request} is already being published or landed"))?;
 
     let info = lander.view(&surface.root, &url)?;
     check_landable(&info, &pushed_commit)?;
 
     let expanded = expand_check_command(&land_check, info.number);
-    let report = lander.check(&surface.root, &land_check, info.number, &pushed_commit)?;
-    if !report.passed {
-        let code = match report.exit_code {
-            Some(c) => c.to_string(),
-            None => "signal".to_string(),
-        };
-        return Err(format!(
-            "the landing check failed (exit {code}): {expanded}\nfull output: {}\n{}",
-            report.output_log.display(),
-            report.output_tail
-        ));
-    }
-
     let auto_land = surface.session.permission_mode() == crate::config::PermissionMode::Auto
         && blyte_agent::tools::blyte_started_by().is_none();
-    if !auto_land {
-        let details = LandDetails {
-            request: request.to_string(),
-            pull_request_url: url.clone(),
-            number: info.number,
-            title: info.title.clone(),
-            branch: info.head_ref_name.clone(),
-            base: info.base_ref_name.clone(),
-            commit: pushed_commit.clone(),
-            check_command: expanded,
-        };
-        match approver.ask_land(&details) {
-            Approval::Approved => {}
-            Approval::Denied => {
-                return Err("the user declined".to_string());
+
+    let root = surface.root.clone();
+    let session = surface.session.clone();
+    let request_owned = request.to_string();
+    let url_owned = url.clone();
+    let expanded_owned = expanded.clone();
+    let pr_number = info.number;
+
+    std::thread::Builder::new()
+        .name(format!("blyte-land-{request}"))
+        .spawn(move || {
+            let _in_flight = in_flight;
+            let report = match lander.check(&root, &land_check, info.number, &pushed_commit) {
+                Ok(report) => report,
+                Err(err) => {
+                    let msg = format!(
+                        "Landing pull request #{} ({url_owned}) for request {request_owned} failed: {err}",
+                        info.number
+                    );
+                    session.record_error(&msg);
+                    if let Err(e) =
+                        session.queue_harness_event(&request_owned, &msg, Some("land_failed"))
+                    {
+                        session.record_error(&format!(
+                            "failed to queue land failure for {request_owned}: {e}"
+                        ));
+                    }
+                    return;
+                }
+            };
+            if !report.passed {
+                let code = match report.exit_code {
+                    Some(c) => c.to_string(),
+                    None => "signal".to_string(),
+                };
+                let msg = format!(
+                    "the landing check failed (exit {code}): {expanded_owned}\nfull output: {}\n{}",
+                    report.output_log.display(),
+                    report.output_tail
+                );
+                session.record_error(&msg);
+                if let Err(e) =
+                    session.queue_harness_event(&request_owned, &msg, Some("land_failed"))
+                {
+                    session.record_error(&format!(
+                        "failed to queue land failure for {request_owned}: {e}"
+                    ));
+                }
+                return;
             }
-            Approval::Unavailable => {
-                return Err("merge approval is not available here".to_string());
+
+            if !auto_land {
+                let details = LandDetails {
+                    request: request_owned.clone(),
+                    pull_request_url: url_owned.clone(),
+                    number: info.number,
+                    title: info.title.clone(),
+                    branch: info.head_ref_name.clone(),
+                    base: info.base_ref_name.clone(),
+                    commit: pushed_commit.clone(),
+                    check_command: expanded_owned,
+                };
+                match approver.ask_land(&details) {
+                    Approval::Approved => {}
+                    Approval::Denied => {
+                        let msg = format!(
+                            "Landing pull request #{} ({url_owned}) for request {request_owned} was cancelled: the user declined",
+                            info.number
+                        );
+                        if let Err(e) = session.queue_harness_event(
+                            &request_owned,
+                            &msg,
+                            Some("land_declined"),
+                        ) {
+                            session.record_error(&format!(
+                                "failed to queue land cancellation for {request_owned}: {e}"
+                            ));
+                        }
+                        return;
+                    }
+                    Approval::Unavailable => {
+                        let msg = format!(
+                            "Landing pull request #{} ({url_owned}) for request {request_owned} failed: merge approval is not available here",
+                            info.number
+                        );
+                        session.record_error(&msg);
+                        if let Err(e) = session.queue_harness_event(
+                            &request_owned,
+                            &msg,
+                            Some("land_failed"),
+                        ) {
+                            session.record_error(&format!(
+                                "failed to queue land failure for {request_owned}: {e}"
+                            ));
+                        }
+                        return;
+                    }
+                }
             }
-        }
-    }
 
-    lander.merge(&surface.root, &url, &pushed_commit)?;
+            if let Err(err) = lander.merge(&root, &url_owned, &pushed_commit) {
+                let msg = format!(
+                    "Landing pull request #{} ({url_owned}) for request {request_owned} failed: {err}",
+                    info.number
+                );
+                session.record_error(&msg);
+                if let Err(e) =
+                    session.queue_harness_event(&request_owned, &msg, Some("land_failed"))
+                {
+                    session.record_error(&format!(
+                        "failed to queue land failure for {request_owned}: {e}"
+                    ));
+                }
+                return;
+            }
 
-    published.landed_head = Some(pushed_commit.clone());
-    write_published_record(&surface.root, request, &published)?;
+            published.landed_head = Some(pushed_commit.clone());
+            if let Err(err) = write_published_record(&root, &request_owned, &published) {
+                let msg = format!(
+                    "Merged pull request #{} ({url_owned}), but failed to write landed record for request {request_owned}: {err}",
+                    info.number
+                );
+                session.record_error(&msg);
+                if let Err(e) =
+                    session.queue_harness_event(&request_owned, &msg, Some("land_failed"))
+                {
+                    session.record_error(&format!(
+                        "failed to queue land failure for {request_owned}: {e}"
+                    ));
+                }
+                return;
+            }
 
-    let notice = format!(
-        "Merged pull request #{} ({url}) into {} at {pushed_commit}",
-        info.number, info.base_ref_name
-    );
-    if let Err(e) = surface
-        .session
-        .record_decision(request, "land", Some(&notice), None)
-    {
-        surface.session.record_error(&format!(
-            "failed to record land decision for {request}: {e}"
-        ));
-    }
+            let notice = format!(
+                "Merged pull request #{} ({url_owned}) into {} at {pushed_commit}",
+                info.number, info.base_ref_name
+            );
+            if let Err(e) = session.record_decision(&request_owned, "land", Some(&notice), None) {
+                session.record_error(&format!(
+                    "failed to record land decision for {request_owned}: {e}"
+                ));
+            }
 
-    let update_line = match lander.update(&surface.root, &info.base_ref_name) {
-        Ok(msg) => msg,
-        Err(err) => format!("could not update {}: {err}", surface.root.display()),
-    };
+            let update_line = match lander.update(&root, &info.base_ref_name) {
+                Ok(msg) => msg,
+                Err(err) => format!("could not update {}: {err}", root.display()),
+            };
 
-    crate::clean::clean_after_land(&surface.root, request);
+            crate::clean::clean_after_land(&root, &request_owned);
 
-    Ok(format!("{notice}\n{update_line}"))
+            let completion_msg = format!("{notice}\n{update_line}");
+            if let Err(e) =
+                session.queue_harness_event(&request_owned, &completion_msg, Some("land_ok"))
+            {
+                session.record_error(&format!(
+                    "failed to queue land result for {request_owned}: {e}"
+                ));
+            }
+        })
+        .map_err(|e| format!("failed to start background land thread: {e}"))?;
+
+    Ok(format!(
+        "Started landing pull request #{pr_number} ({url}) in the background (running: {expanded}). You will be notified when it merges or fails."
+    ))
 }

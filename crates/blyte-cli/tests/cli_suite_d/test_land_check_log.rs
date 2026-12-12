@@ -9,7 +9,7 @@ use blyte_cli::land::{
 };
 use blyte_cli::requests::{write_published_record, PublishedRecord, Publisher, RequestsState};
 use blyte_cli::serve::{OpenCodes, Surface};
-use blyte_cli::session::{EntryBody, PromptRunner, Session};
+use blyte_cli::session::{EntryBody, MessageSource, PromptRunner, Session};
 use serde_json::json;
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -278,7 +278,31 @@ fn failed_check_error_names_the_log() {
         },
     };
 
-    let err = land_request(&surface, &UnusedApprover, &lander, "req-log").unwrap_err();
+    let started = land_request(
+        &surface,
+        Arc::new(UnusedApprover),
+        Arc::new(lander),
+        "req-log",
+    )
+    .unwrap();
+    assert!(
+        started.contains("Started landing pull request #73"),
+        "{started}"
+    );
+    surface.requests.wait_for_land_idle("req-log");
+    let entries = surface.session.entries_after(0, std::time::Duration::ZERO);
+    let err = entries
+        .iter()
+        .find_map(|e| match &e.body {
+            EntryBody::UserMessage {
+                text,
+                source: Some(MessageSource::Harness),
+                event_kind,
+                ..
+            } if event_kind.as_deref() == Some("land_failed") => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected land_failed harness event; entries: {entries:?}"));
     let expected_log = work.join(".wt/land-73.check.log");
     let expected_prefix = format!(
         "the landing check failed (exit 2): {check_cmd}\nfull output: {}\n",

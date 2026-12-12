@@ -3191,7 +3191,7 @@ impl SessionState {
             && !self.has_pending_approval()
             && self.surface_state == SurfaceState::Approval
         {
-            self.surface_state = SurfaceState::Working;
+            self.surface_state = self.non_approval_surface_state();
             true
         } else {
             false
@@ -3207,7 +3207,7 @@ impl SessionState {
                 && !self.has_pending_approval()
                 && self.surface_state == SurfaceState::Approval
             {
-                self.surface_state = SurfaceState::Working;
+                self.surface_state = self.non_approval_surface_state();
                 true
             } else {
                 false
@@ -3242,6 +3242,24 @@ impl SessionState {
         self.approvals
             .values()
             .any(|record| record.answer.is_none())
+    }
+
+    fn non_approval_surface_state(&self) -> SurfaceState {
+        if self.busy {
+            SurfaceState::Working
+        } else if self.persisted_unread_reply {
+            SurfaceState::Replied
+        } else {
+            SurfaceState::Idle
+        }
+    }
+
+    fn set_surface_state(&mut self, next: SurfaceState) {
+        if next != SurfaceState::Approval && self.has_pending_approval() {
+            self.surface_state = SurfaceState::Approval;
+        } else {
+            self.surface_state = next;
+        }
     }
 
     fn deny_all_pending(&mut self) -> bool {
@@ -4172,7 +4190,7 @@ impl Session {
             });
             let sync_needed =
                 if !state.has_pending_approval() && state.surface_state == SurfaceState::Approval {
-                    state.surface_state = SurfaceState::Working;
+                    state.surface_state = state.non_approval_surface_state();
                     true
                 } else {
                     false
@@ -4485,10 +4503,10 @@ impl Session {
                 },
             );
             if !state.pending_shells.is_empty() || state.has_runnable_message() {
-                state.surface_state = SurfaceState::Working;
+                state.set_surface_state(SurfaceState::Working);
                 state.current_doing = None;
             } else {
-                state.surface_state = SurfaceState::Idle;
+                state.set_surface_state(SurfaceState::Idle);
                 state.set_unread_reply(false);
                 state.current_doing = None;
                 state.busy = false;
@@ -4673,7 +4691,7 @@ impl Session {
                 ));
             }
             state.busy = true;
-            state.surface_state = SurfaceState::Working;
+            state.set_surface_state(SurfaceState::Working);
             state.set_unread_reply(false);
             state.current_doing = Some(format!("! {trimmed}"));
             state.pending_shells.push_back(PendingShellRequest {
@@ -4781,7 +4799,7 @@ impl Session {
             if !is_busy {
                 let (tx, rx) = std::sync::mpsc::channel();
                 state.busy = true;
-                state.surface_state = SurfaceState::Working;
+                state.set_surface_state(SurfaceState::Working);
                 state.current_doing = Some(format!("! {trimmed}"));
                 state.pending_shells.push_back(PendingShellRequest {
                     seq: None,
@@ -5868,7 +5886,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                 if let Some(req) = state.pending_shells.pop_front() {
                     state.busy = true;
                     state.current_shell_cancel = Some(Arc::clone(&req.cancel));
-                    state.surface_state = SurfaceState::Working;
+                    state.set_surface_state(SurfaceState::Working);
                     state.current_doing = Some(format!("! {}", req.command));
                     let effective_model = state.effective_model();
                     break WorkerJob::Shell {
@@ -5880,7 +5898,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     state.busy = true;
                     state.current_cancel = Some(Arc::clone(&cancel));
-                    state.surface_state = SurfaceState::Working;
+                    state.set_surface_state(SurfaceState::Working);
                     let effective_model = state.effective_model();
                     break WorkerJob::Message {
                         msg,
@@ -5892,7 +5910,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                 if state.busy {
                     state.busy = false;
                     if state.surface_state == SurfaceState::Working {
-                        state.surface_state = SurfaceState::Idle;
+                        state.set_surface_state(SurfaceState::Idle);
                     }
                     state.current_doing = None;
                     drop(state);
@@ -5950,7 +5968,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                 let response = {
                     let mut state = shared.lock_state();
                     state.busy = false;
-                    state.surface_state = SurfaceState::Idle;
+                    state.set_surface_state(SurfaceState::Idle);
                     state.set_unread_reply(false);
                     state.current_doing = None;
                     state.context_stats = stats;
@@ -6136,10 +6154,10 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                                     if !state.pending_shells.is_empty()
                                         || state.has_runnable_message()
                                     {
-                                        state.surface_state = SurfaceState::Working;
+                                        state.set_surface_state(SurfaceState::Working);
                                         state.current_doing = None;
                                     } else {
-                                        state.surface_state = SurfaceState::Idle;
+                                        state.set_surface_state(SurfaceState::Idle);
                                         state.set_unread_reply(false);
                                         state.current_doing = None;
                                         state.busy = false;
@@ -6223,14 +6241,14 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                             state.context_stats = stats;
                             if let Some(followup) = followup {
                                 state.enqueue_shell_followup(followup);
-                                state.surface_state = SurfaceState::Working;
+                                state.set_surface_state(SurfaceState::Working);
                             } else if !state.pending_shells.is_empty()
                                 || state.has_runnable_message()
                             {
-                                state.surface_state = SurfaceState::Working;
+                                state.set_surface_state(SurfaceState::Working);
                                 state.current_doing = None;
                             } else {
-                                state.surface_state = SurfaceState::Idle;
+                                state.set_surface_state(SurfaceState::Idle);
                                 state.set_unread_reply(false);
                                 state.current_doing = None;
                                 state.busy = false;
@@ -6268,10 +6286,10 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                                 });
                             }
                             if !state.pending_shells.is_empty() || state.has_runnable_message() {
-                                state.surface_state = SurfaceState::Working;
+                                state.set_surface_state(SurfaceState::Working);
                                 state.current_doing = None;
                             } else {
-                                state.surface_state = SurfaceState::Idle;
+                                state.set_surface_state(SurfaceState::Idle);
                                 state.set_unread_reply(false);
                                 state.current_doing = None;
                                 state.busy = false;
@@ -6430,7 +6448,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
             let mut state = shared.lock_state();
             state.context_stats = stats;
             if !state.pending_shells.is_empty() {
-                state.surface_state = SurfaceState::Working;
+                state.set_surface_state(SurfaceState::Working);
             } else {
                 let seen_recently = state.last_seen.is_some_and(|at| {
                     at >= started && finished.saturating_duration_since(at) <= SEEN_GRACE_WINDOW
@@ -6440,7 +6458,7 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                 } else {
                     SurfaceState::Replied
                 };
-                state.surface_state = next_state;
+                state.set_surface_state(next_state);
                 state.set_unread_reply(next_state == SurfaceState::Replied);
             }
             state.current_doing = None;

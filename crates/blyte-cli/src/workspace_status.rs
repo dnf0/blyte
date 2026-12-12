@@ -73,6 +73,7 @@ pub struct CompactRequestStatus {
     pub error: Option<String>,
     pub pushed: bool,
     pub landed: bool,
+    pub landing: bool,
     pub pull_request_url: Option<String>,
     pub archived_at: Option<u64>,
 }
@@ -380,6 +381,7 @@ fn compact_request_status(req: RequestStatus) -> CompactRequestStatus {
         error: req.error,
         pushed: req.pushed,
         landed: req.landed,
+        landing: req.landing,
         pull_request_url: req.pull_request_url,
         archived_at: req.archived_at,
     }
@@ -479,6 +481,8 @@ pub fn format_workspace_status(status: &WorkspaceStatus) -> String {
             }
             if req.landed {
                 parts.push("landed".to_string());
+            } else if req.landing {
+                parts.push("landing".to_string());
             }
             if let Some(ref url) = req.pull_request_url {
                 parts.push(format!("pr={url}"));

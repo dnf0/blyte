@@ -2046,10 +2046,13 @@
     function harnessAccentClass(eventKind) {
       switch (eventKind) {
         case "combine_ok":
+        case "land_ok":
           return "harness-pass";
         case "review_flagged":
+        case "land_declined":
           return "harness-warn";
         case "combine_failed":
+        case "land_failed":
         case "run_failed":
           return "harness-fail";
         case "research_done":
@@ -5244,6 +5247,9 @@
           isValidOptionalPastes(entry) &&
           isTimestamp(entry.ts)
         ) {
+          if (!isPrepend && !isReplay && isHarnessUserMessageEntry(entry) && (entry.event_kind === "land_ok" || entry.event_kind === "land_failed" || entry.event_kind === "land_declined")) {
+            sawRunsTrigger = true;
+          }
           if (!isPrepend && isHumanUserMessageEntry(entry) && !(hasValidSeq && composerHistorySeqs.has(entry.seq))) {
             pushComposerHistory(entry.text);
             if (hasValidSeq) composerHistorySeqs.add(entry.seq);

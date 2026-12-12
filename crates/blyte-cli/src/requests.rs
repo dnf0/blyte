@@ -84,6 +84,7 @@ impl Publisher for RealPublisher {
 struct RequestsInner {
     running: HashSet<String>,
     publishing: HashSet<String>,
+    landing: HashSet<String>,
 }
 
 pub struct PublishGuard {
@@ -95,6 +96,20 @@ impl Drop for PublishGuard {
     fn drop(&mut self) {
         let mut inner = self.state.lock_inner();
         inner.publishing.remove(&self.request);
+    }
+}
+
+/// Guard keeping a request marked as landing until the background land finishes.
+pub struct LandGuard {
+    state: Arc<RequestsState>,
+    request: String,
+}
+
+impl Drop for LandGuard {
+    fn drop(&mut self) {
+        let mut inner = self.state.lock_inner();
+        inner.landing.remove(&self.request);
+        self.state.cv.notify_all();
     }
 }
 
@@ -125,9 +140,14 @@ impl RequestsState {
         self.lock_inner().running.contains(request)
     }
 
+    /// Returns whether a background land is currently in flight for `request`.
+    pub fn is_landing(&self, request: &str) -> bool {
+        self.lock_inner().landing.contains(request)
+    }
+
     pub fn try_begin_publish(self: &Arc<Self>, request: &str) -> Option<PublishGuard> {
         let mut inner = self.lock_inner();
-        if !inner.publishing.insert(request.to_string()) {
+        if inner.landing.contains(request) || !inner.publishing.insert(request.to_string()) {
             return None;
         }
         Some(PublishGuard {
@@ -136,9 +156,29 @@ impl RequestsState {
         })
     }
 
+    /// Acquires an exclusive in-flight landing guard for `request`, refusing if a publish or land is already running.
+    pub fn try_begin_land(self: &Arc<Self>, request: &str) -> Option<LandGuard> {
+        let mut inner = self.lock_inner();
+        if inner.publishing.contains(request) || !inner.landing.insert(request.to_string()) {
+            return None;
+        }
+        Some(LandGuard {
+            state: Arc::clone(self),
+            request: request.to_string(),
+        })
+    }
+
     pub fn wait_for_idle(&self, request: &str) {
         let mut inner = self.lock_inner();
         while inner.running.contains(request) {
+            inner = self.cv.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Blocks until any in-flight background land for `request` finishes.
+    pub fn wait_for_land_idle(&self, request: &str) {
+        let mut inner = self.lock_inner();
+        while inner.landing.contains(request) {
             inner = self.cv.wait(inner).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -210,6 +250,7 @@ pub struct RequestStatus {
     pub suggested_body: Option<String>,
     pub pushed: bool,
     pub landed: bool,
+    pub landing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2733,9 +2774,11 @@ fn list_requests_for_with_metrics(
         let run_ids: Vec<String> = group.runs.into_iter().map(|(_, id)| id).collect();
         let started_by = group.started_bys.into_iter().next().flatten();
         let is_combining = surface.requests.is_combining(&group.request);
+        let is_landing = surface.requests.is_landing(&group.request);
         result.push(build_request_status(
             &surface.root,
             is_combining,
+            is_landing,
             true,
             group.request,
             run_ids,
@@ -2848,6 +2891,7 @@ pub fn list_workspace_requests(root: &Path) -> Result<Vec<RequestStatus>, String
             root,
             false,
             false,
+            false,
             group.request,
             run_ids,
             started_by,
@@ -2920,6 +2964,7 @@ fn build_standalone_combine_status<'r>(
         suggested_body: None,
         pushed: false,
         landed: false,
+        landing: false,
         landed_reason: None,
         archived_at: None,
         pull_request_url: None,
@@ -3160,6 +3205,7 @@ pub fn unarchive_request(
 fn build_request_status<'r>(
     root: &'r Path,
     is_combining: bool,
+    is_landing: bool,
     resolve_subjects: bool,
     request: String,
     runs: Vec<String>,
@@ -3215,6 +3261,7 @@ fn build_request_status<'r>(
         suggested_body: None,
         pushed,
         landed,
+        landing: is_landing && !landed && archived_at.is_none(),
         landed_reason: None,
         archived_at,
         pull_request_url,
@@ -4003,6 +4050,9 @@ pub fn publish_request_with_approval(
         return Err(format!(
             "request {request} is still combining — wait for the combined notification before calling publish"
         ));
+    }
+    if surface.requests.is_landing(request) {
+        return Err(format!("request {request} is already being landed"));
     }
     let find_status = || status_for_request(surface, request);
     let mut status = find_status()?;
