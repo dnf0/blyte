@@ -1,3 +1,9 @@
+## v0.159.1 (2026-12-13)
+
+### Fix
+
+- **surface-ui**: truncate long run IDs inside running map cards (#796)
+
 ## v0.159.0 (2026-12-13)
 
 ### Feat
