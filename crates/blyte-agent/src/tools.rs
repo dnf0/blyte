@@ -1590,7 +1590,9 @@ pub(crate) fn resolve_for_read(fs: &dyn Fs, root: &Path, raw: &str) -> Result<Pa
         if let Some(probe_c) = probe_c {
             for r in &roots {
                 if let Ok(rc) = fs.canonicalize(r) {
-                    if probe_c.starts_with(&rc) {
+                    if probe_c.starts_with(&rc)
+                        && !crate::sandbox::is_blocked_wt_read(&probe_c, &rc)
+                    {
                         return Ok(joined);
                     }
                 }
@@ -1606,6 +1608,44 @@ pub(crate) fn resolve_for_read(fs: &dyn Fs, root: &Path, raw: &str) -> Result<Pa
     Err(format!(
         "path escapes the workspace: {raw}. This run can read the workspace{extra}. Do not look for another copy: if the task needs this path, say in your answer that it was not readable."
     ))
+}
+
+fn protected_with_read_root_wt(
+    fs: &dyn Fs,
+    root: &Path,
+    raw_sub: &str,
+    dir: &Path,
+    protected: Arc<Vec<PathBuf>>,
+) -> Result<Arc<Vec<PathBuf>>, String> {
+    if resolve_in_workspace(fs, root, raw_sub).is_ok() {
+        return Ok(protected);
+    }
+    let wt_dir = dir.join(".wt");
+    let Ok(entries) = std::fs::read_dir(&wt_dir) else {
+        return Ok(protected);
+    };
+    let root_canon = fs.canonicalize(root).ok();
+    let mut extra = Vec::new();
+    for entry in entries.flatten() {
+        if entry.file_name() == std::ffi::OsStr::new("scratch") {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(resolved) = crate::sandbox::resolve_real_path(&path) {
+            if root_canon.as_deref() == Some(resolved.as_path()) {
+                continue;
+            }
+            if !protected.contains(&resolved) && !extra.contains(&resolved) {
+                extra.push(resolved);
+            }
+        }
+    }
+    if extra.is_empty() {
+        return Ok(protected);
+    }
+    let mut combined = (*protected).clone();
+    combined.extend(extra);
+    Ok(Arc::new(combined))
 }
 
 /// Single-quote for `bash -lc`, so a pattern containing spaces, `$` or `"` is passed verbatim.
@@ -2272,7 +2312,12 @@ fn execute_unbounded(
                 };
                 match crate::sandbox::is_protected_read_with(&dir, &protected) {
                     Ok(true) => return ToolOutcome::err(protected_read_refusal("glob", &dir)),
-                    Ok(false) => Some(protected),
+                    Ok(false) => {
+                        match protected_with_read_root_wt(fs, root, sub, &dir, protected) {
+                            Ok(p) => Some(p),
+                            Err(e) => return ToolOutcome::err(e),
+                        }
+                    }
                     Err(e) => return ToolOutcome::err(e),
                 }
             } else {
@@ -2368,7 +2413,12 @@ fn execute_unbounded(
                     Ok(true) => {
                         return ToolOutcome::err(protected_read_refusal("grep", &search_root))
                     }
-                    Ok(false) => Some(protected),
+                    Ok(false) => {
+                        match protected_with_read_root_wt(fs, root, &sub, &search_root, protected) {
+                            Ok(p) => Some(p),
+                            Err(e) => return ToolOutcome::err(e),
+                        }
+                    }
                     Err(e) => return ToolOutcome::err(e),
                 }
             } else {

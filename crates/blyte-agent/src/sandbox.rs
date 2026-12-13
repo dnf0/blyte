@@ -1238,6 +1238,28 @@ pub fn conversation_tasks_dir(root: &Path) -> PathBuf {
     main_checkout_root(root).join(".wt").join("tasks")
 }
 
+/// Returns the `.wt/scratch` directory under the main checkout for `root`.
+pub fn conversation_scratch_dir(root: &Path) -> PathBuf {
+    main_checkout_root(root).join(".wt").join("scratch")
+}
+
+/// Reports whether `target` lies inside `<read_root>/.wt/` outside the readable `.wt/scratch`
+/// directory.
+pub fn is_blocked_wt_read(target: &Path, read_root: &Path) -> bool {
+    let Ok(rel) = target.strip_prefix(read_root) else {
+        return false;
+    };
+    let mut comps = rel.components();
+    match comps.next() {
+        Some(std::path::Component::Normal(first)) if first == ".wt" => {}
+        _ => return false,
+    }
+    !matches!(
+        comps.next(),
+        Some(std::path::Component::Normal(second)) if second == "scratch"
+    )
+}
+
 /// Writable directories for a conversation sandbox and an optional private `TMPDIR` created when
 /// one or more default entries contained the repository root.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1301,9 +1323,10 @@ fn conversation_paths_inner(
 
     push_home_grants(&mut raw);
 
-    let mut allowed = Vec::with_capacity(raw.len() + 2);
+    let mut allowed = Vec::with_capacity(raw.len() + 3);
     if is_repo {
         allowed.push(main_cmp.join(".wt").join("tasks"));
+        allowed.push(main_cmp.join(".wt").join("scratch"));
     }
     let mut removed = false;
     for entry in raw {
@@ -1383,8 +1406,8 @@ pub fn conversation_paths(root: &Path) -> Result<ConversationPaths, String> {
 }
 
 /// Returns the writable directories allowed for the `--converse` sandboxed shell:
-/// `.wt/tasks` under the main checkout, system temporary directories, and common developer caches,
-/// excluding any entry that is `root` or an ancestor of it.
+/// `.wt/tasks` and `.wt/scratch` under the main checkout, system temporary directories, and common
+/// developer caches, excluding any entry that is `root` or an ancestor of it.
 pub fn conversation_allowed(root: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(conversation_paths_inner(root, PrivateTmpMode::ComputeOnly)?
         .0
@@ -1966,18 +1989,33 @@ fn is_in_non_state_protected_home(real_path: &Path) -> bool {
             })
 }
 
-#[cfg(target_os = "macos")]
-fn default_profile_base(root: &Path, allow_read: &[PathBuf]) -> String {
-    let deny_read = match std::env::var_os("HOME") {
-        Some(home) if !home.is_empty() => read_denied(Path::new(&home)),
-        _ => Vec::new(),
+fn isolated_wt_dirs(root: &Path, read_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
     };
-    let mut profile = deny_protected_home_writes(deny_state_blyte_write(profile_with(
-        root,
-        &default_allowed(root),
-        &deny_read,
-        allow_read,
-    )));
+    let real_root = canonicalize_existing_prefix(root);
+    if let Some(parent) = real_root.parent() {
+        if parent.file_name() == Some(std::ffi::OsStr::new(".wt")) {
+            push_unique(parent.to_path_buf());
+        }
+    }
+    for r in read_roots {
+        let real_r = canonicalize_existing_prefix(r);
+        let direct_wt = real_r.join(".wt");
+        if direct_wt.is_dir()
+            || (is_git_repository(&real_r) && main_checkout_root(&real_r) == real_r)
+        {
+            push_unique(direct_wt);
+        }
+    }
+    dirs
+}
+
+#[cfg(target_os = "macos")]
+fn finish_default_profile_base(root: &Path, mut profile: String) -> String {
     let real_root = canonicalize_existing_prefix(root);
     let is_scratch = state_blyte_dir().is_some_and(|state_dir| {
         let real_state = canonicalize_existing_prefix(&state_dir);
@@ -2008,6 +2046,67 @@ fn default_profile_base(root: &Path, allow_read: &[PathBuf]) -> String {
         }
     }
     profile
+}
+
+#[cfg(target_os = "macos")]
+fn default_profile_base(root: &Path, allow_read: &[PathBuf]) -> String {
+    let deny_read = match std::env::var_os("HOME") {
+        Some(home) if !home.is_empty() => read_denied(Path::new(&home)),
+        _ => Vec::new(),
+    };
+    let profile = deny_protected_home_writes(deny_state_blyte_write(profile_with(
+        root,
+        &default_allowed(root),
+        &deny_read,
+        allow_read,
+    )));
+    finish_default_profile_base(root, profile)
+}
+
+#[cfg(target_os = "macos")]
+fn research_profile_base(root: &Path, read_roots: &[PathBuf], allow_read: &[PathBuf]) -> String {
+    let deny_read = match std::env::var_os("HOME") {
+        Some(home) if !home.is_empty() => read_denied(Path::new(&home)),
+        _ => Vec::new(),
+    };
+    let wt_dirs = isolated_wt_dirs(root, read_roots);
+    let real_root = canonicalize_existing_prefix(root);
+    let mut out = profile(&default_allowed(root));
+    for wt in &wt_dirs {
+        let escaped_wt = escape_path(wt);
+        out.push_str(&format!(
+            r#"(deny file-read-data (subpath "{escaped_wt}"))"#
+        ));
+    }
+    for wt in &wt_dirs {
+        let escaped_scratch = escape_path(&wt.join("scratch"));
+        out.push_str(&format!(
+            r#"(allow file-read-data (subpath "{escaped_scratch}"))"#
+        ));
+    }
+    if wt_dirs.iter().any(|wt| real_root.starts_with(wt)) {
+        let escaped_root = escape_path(&real_root);
+        out.push_str(&format!(
+            r#"(allow file-read-data (subpath "{escaped_root}"))"#
+        ));
+    }
+    for path in &deny_read {
+        let escaped = escape_subpath(path);
+        out.push_str(&format!(r#"(deny file-read-data (subpath "{escaped}"))"#));
+    }
+    out.push_str(r##"(deny file-read-data (regex #"/\.env$"))"##);
+    let escaped_ws = escape_subpath(root);
+    for dir in TEMP_DOT_ENV_DIRS {
+        out.push_str(&format!(
+            r##"(allow file-read-data (require-all (subpath "{dir}") (require-not (subpath "{escaped_ws}")) (regex #"/\.env$")))"##
+        ));
+    }
+    for path in allow_read {
+        let escaped = escape_subpath(path);
+        out.push_str(&format!(r#"(allow file-read-data (subpath "{escaped}"))"#));
+    }
+    let profile = deny_protected_home_writes(deny_state_blyte_write(out));
+    finish_default_profile_base(root, profile)
 }
 
 /// Returns the default macOS sandbox profile.
@@ -2041,6 +2140,26 @@ fn default_profile_net(root: &Path, allow_read: &[PathBuf], network: bool) -> Pr
     ))
 }
 
+#[cfg(target_os = "macos")]
+fn research_profile_net(
+    root: &Path,
+    read_roots: &[PathBuf],
+    allow_read: &[PathBuf],
+    network: bool,
+) -> Profile {
+    let base = research_profile_base(root, read_roots, allow_read);
+    let profiled = if network {
+        base
+    } else {
+        let socks = match std::env::var_os("HOME") {
+            Some(home) if !home.is_empty() => docker_sockets(Path::new(&home)),
+            _ => Vec::new(),
+        };
+        offline(base, &socks)
+    };
+    Profile::Seatbelt(deny_unix_sockets(profiled, &current_agent_sockets()))
+}
+
 /// Returns the default sandbox profile and optional private `TMPDIR` with network enabled.
 pub fn default_sandbox(root: &Path, allow_read: &[PathBuf]) -> Result<ConversationSandbox, String> {
     default_sandbox_net(root, allow_read, true)
@@ -2066,6 +2185,69 @@ pub fn default_sandbox_net(
         let home_path = home.as_ref().filter(|h| !h.is_empty()).map(Path::new);
         let write = default_allowed(root);
         let read = read_allowed(home_path, allow_read);
+        confine_linux_sandbox(write, read, allow_read, network, None, None)
+    }
+}
+
+/// Returns the `--research` sandbox profile and optional private `TMPDIR` with network enabled.
+pub fn research_sandbox(
+    root: &Path,
+    read_roots: &[PathBuf],
+    allow_read: &[PathBuf],
+) -> Result<ConversationSandbox, String> {
+    research_sandbox_net(root, read_roots, allow_read, true)
+}
+
+/// Returns the `--research` sandbox profile and optional private `TMPDIR`.
+///
+/// Isolates `.wt/` directories (logs, surfaces, tasks, sibling worktrees) for reads while keeping
+/// the run's own scratch workspace `root` and `<repo>/.wt/scratch` readable.
+pub fn research_sandbox_net(
+    root: &Path,
+    read_roots: &[PathBuf],
+    allow_read: &[PathBuf],
+    network: bool,
+) -> Result<ConversationSandbox, String> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(ConversationSandbox {
+            profile: research_profile_net(root, read_roots, allow_read, network),
+            tmpdir: None,
+            _tmpdir_guard: None,
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let home = std::env::var_os("HOME");
+        let home_path = home.as_ref().filter(|h| !h.is_empty()).map(Path::new);
+        let write = default_allowed(root);
+        let wt_dirs = isolated_wt_dirs(root, read_roots);
+        let mut extra_read = Vec::new();
+        for r in read_roots {
+            let real_r = canonicalize_existing_prefix(r);
+            let child_wt = real_r.join(".wt");
+            if wt_dirs.contains(&child_wt) && child_wt.exists() {
+                push_carved_children(&real_r, &[".wt"], &mut extra_read);
+                let scratch = child_wt.join("scratch");
+                if scratch.exists() && !extra_read.contains(&scratch) {
+                    extra_read.push(scratch);
+                }
+            } else if !extra_read.contains(r) {
+                extra_read.push(r.clone());
+            }
+        }
+        for wt in &wt_dirs {
+            let scratch = wt.join("scratch");
+            if scratch.exists() && !extra_read.contains(&scratch) {
+                extra_read.push(scratch);
+            }
+        }
+        for path in allow_read {
+            if !extra_read.contains(path) {
+                extra_read.push(path.clone());
+            }
+        }
+        let read = read_allowed(home_path, &extra_read);
         confine_linux_sandbox(write, read, allow_read, network, None, None)
     }
 }
@@ -2412,5 +2594,108 @@ mod tests {
             "unexpected drop panic: {drop_msg}"
         );
         assert!(existing_dir.is_dir());
+    }
+
+    #[test]
+    fn is_blocked_wt_read_allows_wt_scratch_and_blocks_other_wt_entries() {
+        let repo = Path::new("/repo");
+        assert!(!is_blocked_wt_read(Path::new("/repo/src/lib.rs"), repo));
+        assert!(!is_blocked_wt_read(Path::new("/repo/.wt/scratch"), repo));
+        assert!(!is_blocked_wt_read(
+            Path::new("/repo/.wt/scratch/bench/a.rs"),
+            repo
+        ));
+        assert!(is_blocked_wt_read(Path::new("/repo/.wt"), repo));
+        assert!(is_blocked_wt_read(
+            Path::new("/repo/.wt/surfaces/s1/entries.jsonl"),
+            repo
+        ));
+        assert!(is_blocked_wt_read(Path::new("/repo/.wt/tasks/T1.md"), repo));
+        assert!(is_blocked_wt_read(Path::new("/repo/.wt/OTHER.log"), repo));
+        assert!(is_blocked_wt_read(
+            Path::new("/repo/.wt/OTHER/src/a.rs"),
+            repo
+        ));
+        assert!(!is_blocked_wt_read(
+            Path::new("/repo/.wt/surfaces/s1/attachments/img.png"),
+            Path::new("/repo/.wt/surfaces/s1/attachments")
+        ));
+    }
+
+    #[test]
+    fn research_sandbox_isolates_wt_while_allowing_wt_scratch_and_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let ws = repo.join(".wt/R1");
+        let scratch = repo.join(".wt/scratch");
+        let surfaces = repo.join(".wt/surfaces/s1");
+        let src = repo.join("src");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::create_dir_all(&surfaces).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+
+        let sb = research_sandbox_net(&ws, std::slice::from_ref(&repo), &[], true).unwrap();
+        let wt_canon = repo.join(".wt").canonicalize().unwrap();
+        let scratch_canon = scratch.canonicalize().unwrap();
+        let ws_canon = ws.canonicalize().unwrap();
+        let src_canon = src.canonicalize().unwrap();
+
+        match sb.profile {
+            Profile::Seatbelt(sbpl) => {
+                let deny_wt = format!(
+                    r#"(deny file-read-data (subpath "{}"))"#,
+                    escape_path(&wt_canon)
+                );
+                let allow_scratch = format!(
+                    r#"(allow file-read-data (subpath "{}"))"#,
+                    escape_path(&scratch_canon)
+                );
+                let allow_ws = format!(
+                    r#"(allow file-read-data (subpath "{}"))"#,
+                    escape_path(&ws_canon)
+                );
+                let deny_env = r##"(deny file-read-data (regex #"/\.env$"))"##;
+                let deny_wt_idx = sbpl.find(&deny_wt).expect("deny .wt rule present");
+                let allow_scratch_idx = sbpl
+                    .find(&allow_scratch)
+                    .expect("allow .wt/scratch rule present");
+                let allow_ws_idx = sbpl.find(&allow_ws).expect("allow workspace rule present");
+                let deny_env_idx = sbpl.find(deny_env).expect("deny .env rule present");
+                assert!(deny_wt_idx < allow_scratch_idx, "{sbpl}");
+                assert!(deny_wt_idx < allow_ws_idx, "{sbpl}");
+                assert!(allow_scratch_idx < deny_env_idx, "{sbpl}");
+                assert!(
+                    !sbpl.contains(&format!(
+                        r#"(allow file-write* (subpath "{}"))"#,
+                        escape_path(&scratch_canon)
+                    )),
+                    "research sandbox must not allow writes to .wt/scratch: {sbpl}"
+                );
+            }
+            Profile::LandlockConfined { read, write, .. } => {
+                let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+                assert!(read.iter().any(|p| canon(p) == scratch_canon), "{read:?}");
+                assert!(read.iter().any(|p| canon(p) == src_canon), "{read:?}");
+                assert!(!read.iter().any(|p| canon(p) == wt_canon), "{read:?}");
+                assert!(
+                    !read
+                        .iter()
+                        .any(|p| canon(p) == repo.canonicalize().unwrap()),
+                    "{read:?}"
+                );
+                assert!(
+                    !write.iter().any(|p| canon(p) == scratch_canon),
+                    "{write:?}"
+                );
+            }
+            other => panic!("unexpected profile: {other:?}"),
+        }
     }
 }

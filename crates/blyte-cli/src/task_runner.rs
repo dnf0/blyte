@@ -176,6 +176,13 @@ fn build_sandbox_for_root(
             &config.allow_read,
             config.network == "on",
         )
+    } else if config.research {
+        blyte_agent::sandbox::research_sandbox_net(
+            root,
+            &blyte_agent::tools::read_roots(),
+            &config.allow_read,
+            config.network == "on",
+        )
     } else {
         blyte_agent::sandbox::default_sandbox_net(root, &config.allow_read, config.network == "on")
     }
@@ -214,6 +221,12 @@ pub fn configure_converse_policy_with_paths(
         let tasks_canon = tasks_dir
             .canonicalize()
             .map_err(|e| format!("cannot canonicalize {}: {e}", tasks_dir.display()))?;
+        let scratch_dir = blyte_agent::sandbox::conversation_scratch_dir(root);
+        std::fs::create_dir_all(&scratch_dir)
+            .map_err(|e| format!("cannot create {}: {e}", scratch_dir.display()))?;
+        let scratch_canon = scratch_dir
+            .canonicalize()
+            .map_err(|e| format!("cannot canonicalize {}: {e}", scratch_dir.display()))?;
         let edit_worktrees = tasks_canon
             .parent()
             .map(|p| {
@@ -221,7 +234,7 @@ pub fn configure_converse_policy_with_paths(
                     .map_err(|e| format!("cannot canonicalize {}: {e}", p.display()))
             })
             .transpose()?;
-        (vec![tasks_canon], edit_worktrees)
+        (vec![tasks_canon, scratch_canon], edit_worktrees)
     } else {
         (Vec::new(), None)
     };

@@ -409,7 +409,7 @@ fn blyte_instructions_includes_unsandboxed_and_switches_sandbox_paragraph() {
     assert!(stdout_on.contains("unsandboxed"), "{stdout_on}");
     assert!(stdout_on.contains("The shell is sandboxed:"), "{stdout_on}");
     assert!(
-        stdout_on.contains("write only in `.wt/tasks`, temporary directories"),
+        stdout_on.contains("write only in `.wt/tasks`, `.wt/scratch`, temporary directories"),
         "{stdout_on}"
     );
     assert!(
@@ -1314,6 +1314,127 @@ fn transient_policy_error_preserves_active_session_private_tmpdir() {
         private_tmp.display()
     );
 
+    blyte_agent::tools::set_write_scope(None);
+    blyte_agent::tools::set_approval(None);
+}
+
+#[test]
+fn converse_session_allows_write_and_edit_in_wt_scratch_and_refuses_other_wt_and_src() {
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingApprover {
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl blyte_agent::approval::Approver for RecordingApprover {
+        fn ask(&self, command: &str, _reason: &str) -> Approval {
+            self.calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(command.to_string());
+            Approval::Denied
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let xdg = tempfile::tempdir().unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(root.path())
+        .status()
+        .unwrap()
+        .success());
+    std::fs::create_dir_all(root.path().join("src")).unwrap();
+    std::fs::create_dir_all(root.path().join(".wt/other")).unwrap();
+    let _env = EnvGuard::set(xdg.path(), home.path());
+
+    let approver = Arc::new(RecordingApprover {
+        calls: Mutex::new(Vec::new()),
+    });
+    let session = ReplSession::try_new_with_approver(
+        &ReplConfig {
+            repo_root: root.path().to_path_buf(),
+            converse: true,
+            sandbox: "on".to_string(),
+            ..Default::default()
+        },
+        Some(approver.clone()),
+    )
+    .unwrap();
+
+    let scratch_dir = root.path().join(".wt/scratch");
+    assert!(scratch_dir.is_dir(), ".wt/scratch must be created on start");
+    let scratch_canon = scratch_dir.canonicalize().unwrap();
+    let scope = blyte_agent::tools::write_scope().expect("converse + sandbox on must set scope");
+    assert!(
+        scope.allowed.contains(&scratch_canon),
+        "expected {} in {:?}",
+        scratch_canon.display(),
+        scope.allowed
+    );
+
+    let shell = blyte_agent::shell::LocalShell::new();
+    let fs = blyte_agent::fs::LocalFs;
+
+    let wrote = blyte_agent::tools::execute(
+        root.path(),
+        &shell,
+        &fs,
+        "write",
+        &serde_json::json!({
+            "path": ".wt/scratch/bench/fixture.rs",
+            "content": "pub fn fixture() -> u32 { 1 }\n",
+        }),
+    );
+    assert!(!wrote.is_error, "{}", wrote.content);
+    assert!(approver
+        .calls
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty());
+
+    let edited = blyte_agent::tools::execute(
+        root.path(),
+        &shell,
+        &fs,
+        "edit",
+        &serde_json::json!({
+            "path": ".wt/scratch/bench/fixture.rs",
+            "old": "{ 1 }",
+            "new": "{ 2 }",
+        }),
+    );
+    assert!(!edited.is_error, "{}", edited.content);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join(".wt/scratch/bench/fixture.rs")).unwrap(),
+        "pub fn fixture() -> u32 { 2 }\n"
+    );
+    assert!(approver
+        .calls
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty());
+
+    for denied_rel in [".wt/other/forged.txt", "src/forged.rs"] {
+        let res = blyte_agent::tools::execute(
+            root.path(),
+            &shell,
+            &fs,
+            "write",
+            &serde_json::json!({
+                "path": denied_rel,
+                "content": "blocked\n",
+            }),
+        );
+        assert!(res.is_error, "write to {denied_rel} must fail");
+        assert!(
+            !root.path().join(denied_rel).exists(),
+            "{denied_rel} must not be created"
+        );
+    }
+
+    drop(session);
     blyte_agent::tools::set_write_scope(None);
     blyte_agent::tools::set_approval(None);
 }

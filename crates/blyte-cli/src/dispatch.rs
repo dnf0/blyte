@@ -1068,6 +1068,12 @@ where
     }
     if cfg.research {
         cmd.arg("--read-root").arg(cfg.root);
+        if blyte_agent::sandbox::is_git_repository(cfg.root) {
+            let scratch_dir = blyte_agent::sandbox::conversation_scratch_dir(cfg.root);
+            if scratch_dir.is_dir() {
+                cmd.arg("--read-root").arg(&scratch_dir);
+            }
+        }
         cmd.arg("--no-gate-slot");
         cmd.arg("--research");
         if !cfg.no_claim_check {
@@ -2812,7 +2818,11 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
         let mut readable = vec![start_dir.clone(), root.clone()];
         readable.extend(config_allow_read.iter().cloned());
         readable.extend(args.allow_read.iter().cloned());
-        let bad = unreadable_paths(&task_content, &readable);
+        let bad = if args.research {
+            unreadable_paths_for_research(&task_content, &readable)
+        } else {
+            unreadable_paths(&task_content, &readable)
+        };
         if !bad.is_empty() {
             let shown: Vec<String> = bad
                 .iter()
@@ -4671,7 +4681,11 @@ pub fn run_status(id: &str, json: bool) -> i32 {
     }
 }
 
-pub fn unreadable_paths(text: &str, readable: &[PathBuf]) -> Vec<PathBuf> {
+fn unreadable_paths_with(
+    text: &str,
+    readable: &[PathBuf],
+    block_non_scratch_wt: bool,
+) -> Vec<PathBuf> {
     let readable_canon: Vec<PathBuf> = readable
         .iter()
         .filter_map(|r| std::fs::canonicalize(r).ok())
@@ -4696,10 +4710,11 @@ pub fn unreadable_paths(text: &str, readable: &[PathBuf]) -> Vec<PathBuf> {
         let Ok(canon) = std::fs::canonicalize(p) else {
             continue;
         };
-        if readable_canon.iter().any(|r| canon.starts_with(r))
-            || is_system_path(p)
-            || is_system_path(&canon)
-        {
+        let allowed = readable_canon.iter().any(|r| {
+            canon.starts_with(r)
+                && (!block_non_scratch_wt || !blyte_agent::sandbox::is_blocked_wt_read(&canon, r))
+        });
+        if allowed || is_system_path(p) || is_system_path(&canon) {
             continue;
         }
         let pb = PathBuf::from(trimmed);
@@ -4708,6 +4723,15 @@ pub fn unreadable_paths(text: &str, readable: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+pub fn unreadable_paths(text: &str, readable: &[PathBuf]) -> Vec<PathBuf> {
+    unreadable_paths_with(text, readable, false)
+}
+
+/// Like [`unreadable_paths`], additionally flagging paths under `<root>/.wt/` outside `.wt/scratch`.
+pub fn unreadable_paths_for_research(text: &str, readable: &[PathBuf]) -> Vec<PathBuf> {
+    unreadable_paths_with(text, readable, true)
 }
 
 /// A path no research task means as code to read: the filesystem root, a top-level directory,

@@ -77,17 +77,24 @@ fn conversation_allowed_contains_wt_tasks_and_temp_not_root_git_or_wt() {
         .unwrap()
         .success());
     let tasks = d.path().join(".wt/tasks");
+    let scratch = d.path().join(".wt/scratch");
     std::fs::create_dir_all(&tasks).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
 
     let allowed = conversation_allowed(d.path()).unwrap();
     let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let root = canon(d.path());
     let tasks_canon = canon(&tasks);
+    let scratch_canon = canon(&scratch);
     let git_canon = canon(&d.path().join(".git"));
     let wt_canon = canon(&d.path().join(".wt"));
 
     assert!(
         allowed.iter().any(|p| canon(p) == tasks_canon),
+        "{allowed:?}"
+    );
+    assert!(
+        allowed.iter().any(|p| canon(p) == scratch_canon),
         "{allowed:?}"
     );
     // When the checkout itself is under the system temp directory, that directory contains the
@@ -154,18 +161,25 @@ fn conversation_allowed_in_linked_worktree_uses_main_wt_tasks() {
         .unwrap()
         .success());
     let main_tasks = main_repo.path().join(".wt/tasks");
+    let main_scratch = main_repo.path().join(".wt/scratch");
     std::fs::create_dir_all(&main_tasks).unwrap();
+    std::fs::create_dir_all(&main_scratch).unwrap();
 
     let allowed = conversation_allowed(&linked).unwrap();
     let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let main_root = canon(main_repo.path());
     let linked_root = canon(&linked);
     let main_tasks_canon = canon(&main_tasks);
+    let main_scratch_canon = canon(&main_scratch);
     let git_common = canon(&main_repo.path().join(".git"));
     let wt_canon = canon(&main_repo.path().join(".wt"));
 
     assert!(
         allowed.iter().any(|p| canon(p) == main_tasks_canon),
+        "{allowed:?}"
+    );
+    assert!(
+        allowed.iter().any(|p| canon(p) == main_scratch_canon),
         "{allowed:?}"
     );
     assert!(
@@ -185,6 +199,12 @@ fn conversation_allowed_in_linked_worktree_uses_main_wt_tasks() {
         !allowed
             .iter()
             .any(|p| canon(p) == linked_root.join(".wt/tasks")),
+        "{allowed:?}"
+    );
+    assert!(
+        !allowed
+            .iter()
+            .any(|p| canon(p) == linked_root.join(".wt/scratch")),
         "{allowed:?}"
     );
 }
@@ -342,7 +362,9 @@ mod macos {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    use blyte_agent::sandbox::{conversation_profile, conversation_sandbox, profile};
+    use blyte_agent::sandbox::{
+        conversation_profile, conversation_sandbox, profile, research_sandbox,
+    };
     use blyte_agent::shell::{LocalShell, Shell};
 
     #[test]
@@ -506,5 +528,179 @@ mod macos {
                 denied_path.display()
             );
         }
+    }
+
+    #[test]
+    fn conversation_profile_allows_writes_in_wt_scratch_and_refuses_other_wt_and_src() {
+        let tmp_base = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        std::fs::create_dir_all(tmp_base).unwrap();
+        let repo = tempfile::tempdir_in(tmp_base).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo.path())
+            .status()
+            .unwrap()
+            .success());
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::create_dir_all(repo.path().join(".wt/other")).unwrap();
+
+        let sh = LocalShell::sandboxed(conversation_profile(repo.path(), &[]).unwrap());
+        let ok_file = repo.path().join(".wt/scratch/fixture/probe.txt");
+        let ok = sh
+            .exec(
+                &format!(
+                    "mkdir -p '{}' && echo ok > '{}'",
+                    ok_file.parent().unwrap().display(),
+                    ok_file.display()
+                ),
+                repo.path(),
+                Duration::from_secs(30),
+            )
+            .unwrap();
+        if ok.exit_code == 71 && ok.merged().contains("Operation not permitted") {
+            return;
+        }
+        assert_eq!(ok.exit_code, 0, "{}", ok.merged());
+        assert_eq!(std::fs::read_to_string(&ok_file).unwrap(), "ok\n");
+
+        for denied_path in [
+            repo.path().join(".wt/other/forged.txt"),
+            repo.path().join("src/forged.rs"),
+        ] {
+            let r = sh
+                .exec(
+                    &format!("echo no > '{}'", denied_path.display()),
+                    repo.path(),
+                    Duration::from_secs(30),
+                )
+                .unwrap();
+            assert_ne!(
+                r.exit_code,
+                0,
+                "write to {} must fail",
+                denied_path.display()
+            );
+            assert!(
+                !denied_path.exists(),
+                "{} must not be created",
+                denied_path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn research_sandbox_reads_wt_scratch_and_refuses_other_wt_and_env() {
+        let tmp_base = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        std::fs::create_dir_all(tmp_base).unwrap();
+        let repo = tempfile::tempdir_in(tmp_base).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo.path())
+            .status()
+            .unwrap()
+            .success());
+
+        let ws = repo.path().join(".wt/R1");
+        let scratch = repo.path().join(".wt/scratch/bench");
+        let surfaces = repo.path().join(".wt/surfaces/s1");
+        let tasks = repo.path().join(".wt/tasks");
+        let src = repo.path().join("src");
+        for dir in [&ws, &scratch, &surfaces, &tasks, &src] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&ws)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(src.join("lib.rs"), "pub fn from_src() {}\n").unwrap();
+        std::fs::write(scratch.join("fixture.rs"), "pub fn from_scratch() {}\n").unwrap();
+        std::fs::write(scratch.join(".env"), "SCRATCH_ENV_SECRET=1\n").unwrap();
+        std::fs::write(surfaces.join("entries.jsonl"), "surface_secret_data\n").unwrap();
+        std::fs::write(tasks.join("T1.md"), "task_secret_data\n").unwrap();
+        std::fs::write(repo.path().join(".wt/OTHER.log"), "other_log_secret\n").unwrap();
+
+        let sb = research_sandbox(&ws, &[repo.path().to_path_buf()], &[]).unwrap();
+        let sh = LocalShell::sandboxed(sb.profile).with_tmpdir(sb.tmpdir);
+
+        let scratch_res = sh
+            .exec(
+                &format!("cat '{}'", scratch.join("fixture.rs").display()),
+                &ws,
+                Duration::from_secs(30),
+            )
+            .unwrap();
+        if scratch_res.exit_code == 71 && scratch_res.merged().contains("Operation not permitted") {
+            return;
+        }
+        assert_eq!(scratch_res.exit_code, 0, "{}", scratch_res.merged());
+        assert!(
+            scratch_res.stdout.contains("from_scratch"),
+            "{}",
+            scratch_res.merged()
+        );
+
+        let src_res = sh
+            .exec(
+                &format!("cat '{}'", src.join("lib.rs").display()),
+                &ws,
+                Duration::from_secs(30),
+            )
+            .unwrap();
+        assert_eq!(src_res.exit_code, 0, "{}", src_res.merged());
+        assert!(src_res.stdout.contains("from_src"), "{}", src_res.merged());
+
+        let report_res = sh
+            .exec(
+                "echo '# Report' > report.md && cat report.md",
+                &ws,
+                Duration::from_secs(30),
+            )
+            .unwrap();
+        assert_eq!(report_res.exit_code, 0, "{}", report_res.merged());
+        assert!(
+            report_res.stdout.contains("# Report"),
+            "{}",
+            report_res.merged()
+        );
+
+        for (denied, secret) in [
+            (surfaces.join("entries.jsonl"), "surface_secret_data"),
+            (tasks.join("T1.md"), "task_secret_data"),
+            (repo.path().join(".wt/OTHER.log"), "other_log_secret"),
+            (scratch.join(".env"), "SCRATCH_ENV_SECRET"),
+        ] {
+            let res = sh
+                .exec(
+                    &format!("cat '{}'", denied.display()),
+                    &ws,
+                    Duration::from_secs(30),
+                )
+                .unwrap();
+            assert_ne!(
+                res.exit_code,
+                0,
+                "read of {} must fail: {}",
+                denied.display(),
+                res.merged()
+            );
+            assert!(
+                !res.merged().contains(secret),
+                "read of {} leaked secret: {}",
+                denied.display(),
+                res.merged()
+            );
+        }
+
+        let write_scratch = sh
+            .exec(
+                &format!("echo forged > '{}'", scratch.join("forged.txt").display()),
+                &ws,
+                Duration::from_secs(30),
+            )
+            .unwrap();
+        assert_ne!(write_scratch.exit_code, 0, "{}", write_scratch.merged());
+        assert!(!scratch.join("forged.txt").exists());
     }
 }
