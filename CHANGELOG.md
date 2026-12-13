@@ -1,3 +1,9 @@
+## v0.162.0 (2026-12-13)
+
+### Feat
+
+- **surface**: unblock unattended pipelines with advisory auto-accept, serialized land, and .wt/scratch (#802)
+
 ## v0.161.0 (2026-12-13)
 
 ### Feat
