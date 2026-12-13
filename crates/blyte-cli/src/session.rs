@@ -3551,8 +3551,11 @@ impl Shared {
         lock_stream_hub_mutex(&self.stream_hub)
     }
 
-    fn mcp_manager(&self) -> Option<Arc<crate::mcp::McpManager>> {
-        self.mcp.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    fn mcp_manager(&self) -> Result<Option<Arc<crate::mcp::McpManager>>, String> {
+        self.mcp
+            .lock()
+            .map(|guard| guard.clone())
+            .map_err(|_| "session mcp mutex is poisoned".to_string())
     }
 
     fn set_mcp_manager(&self, mcp: Arc<crate::mcp::McpManager>) {
@@ -5813,6 +5816,7 @@ impl blyte_agent::tools::BackgroundBash for SessionBackgroundBash {
         if self.shared.lock_state().closed {
             return Err("session is closed".to_string());
         }
+        let mcp = self.shared.mcp_manager()?;
         let (shell_id, job_id) = self.shared.stream_reserve_shell_id()?;
         let output_path = Self::resolve_output_path(root, &job_id);
         if let Some(parent) = output_path.parent() {
@@ -5862,7 +5866,6 @@ impl blyte_agent::tools::BackgroundBash for SessionBackgroundBash {
             );
         }
 
-        let mcp = self.shared.mcp_manager();
         let live_redactor = blyte_agent::redact::Redactor::for_root(root).ok();
         let safe_cmd = live_redactor.as_ref().map(|redactor| {
             let mut safe = redactor.apply(command_text);
@@ -5986,9 +5989,33 @@ impl blyte_agent::tools::BackgroundBash for SessionBackgroundBash {
                 }
 
                 let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                let (mut output, truncated) = {
-                    let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.take_output_lossy()
+                let (mut output, truncated) = match take_shell_output_lossy(&sink) {
+                    Ok(taken) => taken,
+                    Err(err) => {
+                        let closed = {
+                            let mut state = mon_shared.lock_state();
+                            state.background_shells.remove(&mon_job_id);
+                            if !state.closed {
+                                state.push_entry(EntryBody::Error {
+                                    message: format!(
+                                        "blyte: could not read background command output for {mon_job_id}: {err}"
+                                    ),
+                                });
+                            }
+                            state.closed
+                        };
+                        if started_stream {
+                            let _ = mon_shared.stream_end_shell(
+                                shell_id,
+                                if closed { 130 } else { exit_code },
+                            );
+                        }
+                        if !closed {
+                            mon_shared.log_cv.notify_all();
+                            sync_activity_hook(&mon_shared);
+                        }
+                        return;
+                    }
                 };
                 if let Some(err) = loop_err {
                     if !output.is_empty() && !output.ends_with('\n') {
@@ -7090,6 +7117,11 @@ fn lock_shell_output_buffer(
 ) -> Result<MutexGuard<'_, BoundedBuffer>, String> {
     sink.lock()
         .map_err(|_| "shell output buffer mutex is poisoned".to_string())
+}
+
+fn take_shell_output_lossy(sink: &Mutex<BoundedBuffer>) -> Result<(String, bool), String> {
+    let mut guard = lock_shell_output_buffer(sink)?;
+    Ok(guard.take_output_lossy())
 }
 
 struct ShellLiveStream<'a> {
@@ -8357,6 +8389,75 @@ mod tests {
         let err = take_pending_browser_attachments(&pending).unwrap_err();
         assert!(
             err.contains("pending browser attachments") && err.contains("poisoned"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn mcp_manager_and_background_bash_fail_when_mcp_mutex_is_poisoned() {
+        struct NoopRunner;
+        impl PromptRunner for NoopRunner {
+            fn run(
+                &mut self,
+                _prompt: &str,
+                _model: &str,
+                _emit: &(dyn Fn(EntryBody) + Sync),
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+        let shared = Arc::clone(&session.guard.shared);
+        assert!(shared.mcp_manager().unwrap().is_none());
+
+        let poisoned = Arc::clone(&shared);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.mcp.lock().unwrap();
+            panic!("intentional mcp poison");
+        })
+        .join();
+
+        let err = shared.mcp_manager().err().unwrap();
+        assert!(
+            err.contains("mcp") && err.contains("poisoned"),
+            "unexpected error: {err}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let bg = SessionBackgroundBash {
+            shared: Arc::clone(&shared),
+        };
+        let cmd = Command::new("true");
+        let start_err =
+            blyte_agent::tools::BackgroundBash::start(&bg, cmd, "true", dir.path(), false, None)
+                .unwrap_err();
+        assert!(
+            start_err.contains("mcp") && start_err.contains("poisoned"),
+            "unexpected start error: {start_err}"
+        );
+    }
+
+    #[test]
+    fn take_shell_output_lossy_fails_when_output_buffer_mutex_is_poisoned() {
+        let healthy = Mutex::new(BoundedBuffer::new(64));
+        healthy.lock().unwrap().push(b"hello");
+        assert_eq!(
+            take_shell_output_lossy(&healthy).unwrap(),
+            ("hello".to_string(), false)
+        );
+
+        let poisoned = Arc::new(Mutex::new(BoundedBuffer::new(64)));
+        let poisoned_clone = Arc::clone(&poisoned);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_clone.lock().unwrap();
+            panic!("intentional shell output buffer poison");
+        })
+        .join();
+
+        let err = take_shell_output_lossy(&poisoned).unwrap_err();
+        assert!(
+            err.contains("shell output buffer") && err.contains("poisoned"),
             "unexpected error: {err}"
         );
     }

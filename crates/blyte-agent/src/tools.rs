@@ -248,6 +248,52 @@ fn spawn_background_log_drainer<R: std::io::Read + Send + 'static>(
     })
 }
 
+fn resolve_background_exit_code(
+    code: Option<i32>,
+    signal: Option<i32>,
+    status: &impl std::fmt::Display,
+) -> Result<i32, String> {
+    if let Some(code) = code {
+        Ok(code)
+    } else if let Some(sig) = signal {
+        Ok(128 + sig)
+    } else {
+        Err(format!(
+            "background command exit status has no exit code or terminating signal ({status})"
+        ))
+    }
+}
+
+fn background_exit_code(status: std::process::ExitStatus) -> Result<i32, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        resolve_background_exit_code(status.code(), status.signal(), &status)
+    }
+    #[cfg(not(unix))]
+    {
+        resolve_background_exit_code(status.code(), None, &status)
+    }
+}
+
+fn take_background_tail(
+    tail: Arc<std::sync::Mutex<BackgroundTailBuffer>>,
+) -> Result<(String, bool), String> {
+    match Arc::try_unwrap(tail) {
+        Ok(mutex) => mutex
+            .into_inner()
+            .map(BackgroundTailBuffer::into_string_lossy)
+            .map_err(|_| "background command tail buffer mutex is poisoned".to_string()),
+        Err(shared) => {
+            let mut guard = shared
+                .lock()
+                .map_err(|_| "background command tail buffer mutex is poisoned".to_string())?;
+            let taken = std::mem::replace(&mut *guard, BackgroundTailBuffer::new(0));
+            Ok(taken.into_string_lossy())
+        }
+    }
+}
+
 impl BackgroundBash for CallbackBackgroundBash {
     fn start(
         &self,
@@ -315,20 +361,10 @@ impl BackgroundBash for CallbackBackgroundBash {
             .name(format!("blyte-bg-bash-{job_id}"))
             .spawn(move || {
                 let exit_code = match child.wait() {
-                    Ok(status) => {
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::process::ExitStatusExt;
-                            status
-                                .code()
-                                .or_else(|| status.signal().map(|s| 128 + s))
-                                .unwrap_or(1)
-                        }
-                        #[cfg(not(unix))]
-                        {
-                            status.code().unwrap_or(1)
-                        }
-                    }
+                    Ok(status) => match background_exit_code(status) {
+                        Ok(code) => code,
+                        Err(err) => panic!("{err}"),
+                    },
                     Err(_) => 1,
                 };
                 if let Some(h) = out_handle {
@@ -341,16 +377,9 @@ impl BackgroundBash for CallbackBackgroundBash {
                     let _ = f.flush();
                 }
                 let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                let (raw_tail, truncated) = match Arc::try_unwrap(tail) {
-                    Ok(mutex) => mutex
-                        .into_inner()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .into_string_lossy(),
-                    Err(shared) => {
-                        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-                        let taken = std::mem::replace(&mut *guard, BackgroundTailBuffer::new(0));
-                        taken.into_string_lossy()
-                    }
+                let (raw_tail, truncated) = match take_background_tail(tail) {
+                    Ok(taken) => taken,
+                    Err(err) => panic!("{err}"),
                 };
                 let (safe_command, safe_tail) = match crate::redact::Redactor::for_root(&mon_root) {
                     Ok(redactor) => (
@@ -4536,5 +4565,91 @@ mod tests {
 
         let via_builder = ToolOutcome::ok("captured").with_images(vec![img]);
         assert_eq!(via_builder, with_one);
+    }
+
+    #[test]
+    fn background_exit_code_fails_when_code_and_signal_are_absent() {
+        assert_eq!(
+            resolve_background_exit_code(Some(0), None, &"exit 0").unwrap(),
+            0
+        );
+        assert_eq!(
+            resolve_background_exit_code(None, Some(9), &"signal 9").unwrap(),
+            137
+        );
+
+        let err = resolve_background_exit_code(None, None, &"stopped").unwrap_err();
+        assert!(
+            err.contains("exit code") && err.contains("terminating signal"),
+            "unexpected error: {err}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(
+                background_exit_code(std::process::ExitStatus::from_raw(0)).unwrap(),
+                0
+            );
+            assert_eq!(
+                background_exit_code(std::process::ExitStatus::from_raw(7 << 8)).unwrap(),
+                7
+            );
+            assert_eq!(
+                background_exit_code(std::process::ExitStatus::from_raw(9)).unwrap(),
+                137
+            );
+            let unix_err =
+                background_exit_code(std::process::ExitStatus::from_raw(0x057f)).unwrap_err();
+            assert!(
+                unix_err.contains("exit code") && unix_err.contains("terminating signal"),
+                "unexpected error: {unix_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn take_background_tail_fails_when_mutex_is_poisoned() {
+        let unique_healthy = Arc::new(std::sync::Mutex::new(BackgroundTailBuffer::new(64)));
+        unique_healthy.lock().unwrap().push(b"unique");
+        assert_eq!(
+            take_background_tail(unique_healthy).unwrap(),
+            ("unique".to_string(), false)
+        );
+
+        let shared_healthy = Arc::new(std::sync::Mutex::new(BackgroundTailBuffer::new(64)));
+        shared_healthy.lock().unwrap().push(b"shared");
+        let _extra_ref = Arc::clone(&shared_healthy);
+        assert_eq!(
+            take_background_tail(shared_healthy).unwrap(),
+            ("shared".to_string(), false)
+        );
+
+        let unique_poisoned = Arc::new(std::sync::Mutex::new(BackgroundTailBuffer::new(64)));
+        let poison_clone = Arc::clone(&unique_poisoned);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_clone.lock().unwrap();
+            panic!("poison unique tail buffer");
+        })
+        .join();
+        let unique_err = take_background_tail(unique_poisoned).unwrap_err();
+        assert!(
+            unique_err.contains("tail buffer") && unique_err.contains("poisoned"),
+            "unexpected error: {unique_err}"
+        );
+
+        let shared_poisoned = Arc::new(std::sync::Mutex::new(BackgroundTailBuffer::new(64)));
+        let poison_clone = Arc::clone(&shared_poisoned);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_clone.lock().unwrap();
+            panic!("poison shared tail buffer");
+        })
+        .join();
+        let _extra_poisoned_ref = Arc::clone(&shared_poisoned);
+        let shared_err = take_background_tail(shared_poisoned).unwrap_err();
+        assert!(
+            shared_err.contains("tail buffer") && shared_err.contains("poisoned"),
+            "unexpected error: {shared_err}"
+        );
     }
 }
