@@ -1,3 +1,9 @@
+## v0.161.0 (2026-12-13)
+
+### Feat
+
+- **bash**: support background execution with completion notification on surfaces (#800)
+
 ## v0.160.0 (2026-12-13)
 
 ### Feat
