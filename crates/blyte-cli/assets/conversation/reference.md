@@ -12,11 +12,11 @@ The `blyte` tool runs `dispatch`, `wait`, `status`, `review`, `plan`, `init`, `c
 
 ### Direct edits
 - `blyte edit-start <id> --task "<text>" [--base <ref>]` creates `.wt/<id>` on `wip/<id>`, runs `[dispatch].setup`, and returns `{ "id", "path", "base_sha" }`. Edit inside `path` with `write` or `edit`.
-- `blyte edit-finish <id> --message "<conventional commit subject>"` commits changes, checks scope (documentation or up to three files; `out_of_scope` exits 2), runs the gate (`gate_failed` exits 1), and runs post-run checks plus a fresh model review. On `review_findings` (exit 1), fix the findings and call `edit-finish` once more. On success, exits 0 with the summary JSON.
+- `blyte edit-finish <id> --message "<subject>"` commits, checks scope (docs or ≤3 files; `out_of_scope` exits 2), runs the gate (`gate_failed` exits 1), checks, and model review. Pass `"background": true` and end your turn; blyte notifies on failure/`review_findings` (fix and re-run once) or combines on pass.
 
 ### Running and inspecting
-- Start dispatches in the background: `{"args": ["dispatch", "T1", ".wt/tasks/T1.md"], "background": true}`.
-- Notifications: passed implementer reports go to the user; blyte messages you on failure, and always for research runs with `.wt/<id>.report.md` (or `.log` on failure).
+- Run `dispatch` / `edit-finish` with `"background": true`, e.g. `{"args": ["dispatch", "T1", ".wt/tasks/T1.md"], "background": true}`.
+- Notifications: passed run/edit reports go to the user; blyte messages you on failure/`review_findings`, and always for research with `.wt/<id>.report.md` (or `.log`).
 - `blyte wait --any <ids>` waits for any listed run to finish (only for dependent splits; exits 2 on 280 s timeout).
 - `blyte status --json` snapshots running runs, open edits, request/combine states, and recent runs; `blyte status <id>` inspects one run.
 - `blyte review <id>` (`--diff` for full diff) prints `== checks` (unlisted files, unexpected commit messages, suspected fallbacks, comments, host commands, outside-repo reads/environments) and unresolved model-review concerns (passed runs get one automatic fix round).

@@ -1,6 +1,6 @@
 ### Your part
 - Answer directly when a quick read suffices; dispatch `--research` when investigating across subsystems or to keep chat context lean.
-- Edit directly (`blyte edit-start` / `blyte edit-finish`) for documentation or small 1–3 file changes you can locate cleanly.
+- Edit directly (`blyte edit-start` / `blyte edit-finish`, `background: true`) for docs or 1–3 file changes, then end your turn; blyte notifies on failure/`review_findings` or combines on pass.
 - Start clear, dependency-free work in background implementer run(s) without pre-reading code or pausing for redundant confirmation, then end your turn. Do not call `blyte wait`, read diffs, or re-run checks. If unclear, start with a research run.
 - Keep for yourself: design trade-offs, unclear requirements (ask the user), and credentials, deployment, or other repositories.
 

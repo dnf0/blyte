@@ -724,7 +724,7 @@ pub fn cut_summary_gate_failure(s: &str) -> String {
     format!("{head}\n[... {omitted} characters left out ...]\n{tail}")
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct CommitRecord {
     pub sha: String,
     pub subject: String,
@@ -871,6 +871,8 @@ pub struct DispatchSummary {
     pub fix_round: Option<crate::fix_round::FixRoundSummary>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub issues: Vec<blyte_agent::ReportedIssue>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub review_findings: Vec<crate::direct_edit::EditReviewFinding>,
 }
 
 pub(crate) struct ImplementerConfig<'a> {
@@ -1431,6 +1433,7 @@ fn build_error_summary(
         warnings,
         fix_round: None,
         issues: Vec::new(),
+        review_findings: Vec::new(),
     }
 }
 
@@ -3055,6 +3058,7 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
                     warnings,
                     fix_round: Some(fix_summary),
                     issues: combined_issues,
+                    review_findings: Vec::new(),
                 };
                 return finish_summary(&summary, &root);
             }
@@ -3376,6 +3380,7 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
                     warnings: Vec::new(),
                     fix_round: None,
                     issues: Vec::new(),
+                    review_findings: Vec::new(),
                 };
                 start_guard.armed = false;
                 worktree_guard.armed = false;
@@ -3851,6 +3856,7 @@ pub fn run_dispatch(args: &DispatchArgs) -> i32 {
         warnings,
         fix_round: fix_round_summary,
         issues,
+        review_findings: Vec::new(),
     };
 
     finish_summary(&summary, &root)
@@ -4872,6 +4878,7 @@ mod tests {
             warnings: Vec::new(),
             fix_round: None,
             issues: Vec::new(),
+            review_findings: Vec::new(),
         }
     }
 

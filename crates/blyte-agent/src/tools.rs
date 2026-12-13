@@ -412,6 +412,8 @@ const DISPATCH_VALUE_FLAGS: [&str; 20] = [
     "--pass-env",
 ];
 
+const EDIT_FINISH_VALUE_FLAGS: [&str; 4] = ["--message", "--request", "--surface", "--started-by"];
+
 pub const REFUSED_DISPATCH_OPTIONS: [&str; 6] = [
     "--sandbox",
     "--network",
@@ -1366,8 +1368,8 @@ fn resolve_real_target(fs: &dyn Fs, path: &Path) -> Result<PathBuf, String> {
 
 /// Reports whether `real_target` lies inside an open direct edit's worktree under
 /// `edit_worktrees`: `<edit_worktrees>/<id>/<rest>` where `<edit_worktrees>/<id>.edit.json`
-/// exists, `<edit_worktrees>/<id>.json` does not, `<edit_worktrees>/<id>` is a directory, and no
-/// path component below `<id>/` is `.git`.
+/// exists, `<edit_worktrees>/<id>.json` does not exist (or records a retryable failure outcome),
+/// `<edit_worktrees>/<id>` is a directory, and no path component below `<id>/` is `.git`.
 fn is_in_open_edit_worktree(edit_worktrees: &Path, real_target: &Path) -> Result<bool, String> {
     use std::path::Component;
     let Ok(rel) = real_target.strip_prefix(edit_worktrees) else {
@@ -1779,7 +1781,7 @@ pub fn specs_for_tool_mode(mode: ToolMode) -> Result<Vec<ToolSpec>, String> {
                     },
                     "background": {
                         "type": "boolean",
-                        "description": "Start a `dispatch` in the background and return at once"
+                        "description": "Start a `dispatch` or `edit-finish` in the background and return at once"
                     },
                     "task": {
                         "type": "string",
@@ -2552,8 +2554,8 @@ fn execute_unbounded(
                 .get("background")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if background && first != "dispatch" {
-                return ToolOutcome::err("only dispatch can run in the background");
+            if background && !matches!(first, "dispatch" | "edit-finish") {
+                return ToolOutcome::err("only dispatch and edit-finish can run in the background");
             }
             let task_text: Option<&str> = match args.get("task") {
                 None | Some(Value::Null) => None,
@@ -2644,6 +2646,11 @@ fn execute_unbounded(
                         exec_args.insert(id_idx + 1, task_path.to_string_lossy().into_owned());
                     }
                     dispatch_id = parsed.id.map(|(_, id)| id).filter(|id| !id.is_empty());
+                } else if first == "edit-finish" {
+                    if background {
+                        background_out_dir = Some(root.join(".wt"));
+                    }
+                    dispatch_id = parse_edit_finish_id(&cmd_args);
                 }
                 let resolved_req = if is_repo {
                     match resolve_blyte_request_for_dispatch(root) {
@@ -2695,7 +2702,7 @@ fn execute_unbounded(
 
             if background {
                 let Some(id) = dispatch_id else {
-                    return ToolOutcome::err("dispatch needs an id");
+                    return ToolOutcome::err(format!("{first} needs an id"));
                 };
                 if let Err(e) = validate_dispatch_id(&id) {
                     return ToolOutcome::err(e);
@@ -2705,7 +2712,7 @@ fn execute_unbounded(
                         "run store is not configured for background dispatch outside a git repository",
                     );
                 };
-                return run_background_dispatch(cmd_builder, &out_dir, &id);
+                return run_background_command(cmd_builder, &out_dir, first, &id);
             }
 
             match run_command_bounded(cmd_builder, command_timeout) {
@@ -3005,6 +3012,31 @@ fn parse_dispatch_args(cmd_args: &[String]) -> ParsedDispatchArgs {
     }
 }
 
+fn parse_edit_finish_id(cmd_args: &[String]) -> Option<String> {
+    let mut i = 1;
+    let mut after_dd = false;
+    while i < cmd_args.len() {
+        let arg = &cmd_args[i];
+        if !after_dd {
+            if arg == "--" {
+                after_dd = true;
+                i += 1;
+                continue;
+            }
+            if EDIT_FINISH_VALUE_FLAGS.contains(&arg.as_str()) {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with('-') && arg != "-" {
+                i += 1;
+                continue;
+            }
+        }
+        return (!arg.is_empty()).then(|| arg.clone());
+    }
+    None
+}
+
 fn validate_dispatch_id(id: &str) -> Result<(), String> {
     if id.is_empty()
         || id == "."
@@ -3080,16 +3112,17 @@ fn check_in_place_lock(fs: &dyn Fs, root: &Path, path: &Path) -> Result<(), Stri
     }
 }
 
-fn run_background_dispatch(
+fn run_background_command(
     mut cmd_builder: std::process::Command,
     out_dir: &Path,
+    subcmd: &str,
     id: &str,
 ) -> ToolOutcome {
     let startup_wait = match background_startup_wait() {
         Ok(d) => d,
         Err(e) => return ToolOutcome::err(e),
     };
-    let out_path = out_dir.join(format!("{id}.dispatch.out"));
+    let out_path = out_dir.join(format!("{id}.{subcmd}.out"));
     if let Err(e) = std::fs::create_dir_all(out_dir) {
         return ToolOutcome::err(format!(
             "cannot create {} for {}: {e}",
@@ -3139,7 +3172,7 @@ fn run_background_dispatch(
                 std::thread::sleep(BACKGROUND_STARTUP_POLL.min(deadline - now));
             }
             Err(e) => {
-                return ToolOutcome::err(format!("blyte wait failed for dispatch {id}: {e}"));
+                return ToolOutcome::err(format!("blyte wait failed for {subcmd} {id}: {e}"));
             }
         }
     };
@@ -3150,7 +3183,7 @@ fn run_background_dispatch(
                 Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
                 Err(e) => {
                     return ToolOutcome::err(format!(
-                        "dispatch {id} exited ({status}), and reading {} failed: {e}",
+                        "{subcmd} {id} exited ({status}), and reading {} failed: {e}",
                         out_path.display()
                     ));
                 }
@@ -3158,14 +3191,14 @@ fn run_background_dispatch(
             let body = raw.trim_end();
             if status.success() {
                 if body.is_empty() {
-                    ToolOutcome::ok(format!("dispatch {id} finished"))
+                    ToolOutcome::ok(format!("{subcmd} {id} finished"))
                 } else {
-                    ToolOutcome::ok(format!("dispatch {id} finished\n{body}"))
+                    ToolOutcome::ok(format!("{subcmd} {id} finished\n{body}"))
                 }
             } else {
                 let header = match status.code() {
-                    Some(code) => format!("dispatch {id} failed to start (exit {code})"),
-                    None => format!("dispatch {id} failed to start ({status})"),
+                    Some(code) => format!("{subcmd} {id} failed to start (exit {code})"),
+                    None => format!("{subcmd} {id} failed to start ({status})"),
                 };
                 if body.is_empty() {
                     ToolOutcome::err(header)
@@ -3178,10 +3211,18 @@ fn run_background_dispatch(
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
-            ToolOutcome::ok(format!(
-                "started {id} in the background; use wait to learn when it ends; output: {}",
-                out_path.display()
-            ))
+            let started_msg = if subcmd == "dispatch" {
+                format!(
+                    "started {id} in the background; use wait to learn when it ends; output: {}",
+                    out_path.display()
+                )
+            } else {
+                format!(
+                    "started {subcmd} {id} in the background; output: {}",
+                    out_path.display()
+                )
+            };
+            ToolOutcome::ok(started_msg)
         }
     }
 }

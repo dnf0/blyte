@@ -48,7 +48,7 @@ pub struct EditOutOfScopeOutput {
     pub error: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct EditReviewFinding {
     pub file: String,
     pub line: Option<u64>,
@@ -440,6 +440,224 @@ pub fn run_edit_finish(args: &EditFinishArgs) -> i32 {
     run_edit_finish_in(&root, &start_dir, &current_exe, args, None)
 }
 
+fn is_retryable_edit_summary(summary_path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(summary_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    matches!(
+        val.get("outcome").and_then(|v| v.as_str()),
+        Some("gate_failed" | "review_findings" | "out_of_scope" | "error")
+    )
+}
+
+fn remove_if_file(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() || meta.file_type().is_symlink() => {
+            std::fs::remove_file(path)
+                .map_err(|e| format!("failed to remove stale {}: {e}", path.display()))
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("failed to inspect {}: {e}", path.display())),
+    }
+}
+
+fn clear_retry_artifacts(wt_parent: &Path, id: &str) -> Result<(), String> {
+    for suffix in ["json", "report.json", "reported.json", "checks.json"] {
+        remove_if_file(&wt_parent.join(format!("{id}.{suffix}")))?;
+    }
+    Ok(())
+}
+
+fn format_review_findings(findings: &[EditReviewFinding]) -> String {
+    findings
+        .iter()
+        .map(|f| match f.line {
+            Some(line) => format!("- {}:{line}: {}", f.file, f.text),
+            None => format!("- {}: {}", f.file, f.text),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn notify_surface(root: &Path, id: &str) {
+    let notify_outcome = crate::surface_notify::notify_runs_changed(root, id);
+    crate::surface_notify::report(&notify_outcome, &mut std::io::stderr());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_edit_start_json(
+    args: &EditFinishArgs,
+    edit: &EditRecord,
+    task_path: &Path,
+    gate: &str,
+    env_names: &[&str],
+    comments_str: &str,
+) -> serde_json::Value {
+    let session = crate::usage_log::session_from(
+        std::env::var("BLYTE_SESSION").ok(),
+        std::env::var("CLAUDE_CODE_SESSION_ID").ok(),
+    );
+    let mut start_json = serde_json::json!({
+        "id": args.id,
+        "pid": std::process::id(),
+        "started_at": edit.started_at,
+        "task_file": task_path.display().to_string(),
+        "gate": gate,
+        "tags": Vec::<String>::new(),
+        "env": env_names,
+        "max_turns": 0,
+        "max_seconds": 0,
+        "plan": serde_json::Value::Null,
+        "plan_task": serde_json::Value::Null,
+        "request": args.request,
+        "surface": args.surface,
+        "base": edit.base,
+        "base_sha": edit.base_sha,
+        "base_check": "off",
+        "comments": comments_str,
+        "kind": "edit",
+    });
+    if let Some(ref started_by) = args.started_by {
+        start_json["started_by"] = serde_json::json!(started_by);
+    }
+    if let Some(s) = session {
+        start_json["session"] = serde_json::json!(s);
+    }
+    start_json
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_edit_report_record(
+    outcome: &str,
+    error: Option<String>,
+    final_message: Option<String>,
+    gated: bool,
+    gate_source: &str,
+    elapsed: Duration,
+    gate_attempts: u32,
+    gate_wait_ms: u64,
+    gate_failures: Vec<String>,
+) -> RunRecord {
+    let gate_elapsed_ms = elapsed.as_millis() as u64;
+    let (gate_ms, gate_turns, gate_wait_vec, gate_seconds) = if gate_attempts > 0 {
+        (
+            vec![gate_elapsed_ms],
+            vec![0],
+            vec![gate_wait_ms],
+            gate_elapsed_ms as f64 / 1000.0,
+        )
+    } else {
+        (Vec::new(), Vec::new(), Vec::new(), 0.0)
+    };
+    RunRecord {
+        schema_version: SCHEMA_VERSION,
+        harness_build: env!("BLYTE_BUILD").into(),
+        outcome: outcome.into(),
+        error,
+        final_message,
+        model_requested: None,
+        model_id: None,
+        effort: None,
+        context: String::new(),
+        gated,
+        gate_source: gate_source.to_string(),
+        gate_left_out: Vec::new(),
+        container: None,
+        container_workdir: String::new(),
+        sandboxed: false,
+        sandbox: "off".into(),
+        network: "on".into(),
+        allow_read: Vec::new(),
+        pass_env: Vec::new(),
+        withheld_env: Vec::new(),
+        duration_seconds: elapsed.as_secs_f64(),
+        turns: 0,
+        empty_turns: 0,
+        truncated_turns: 0,
+        read_loop: false,
+        peak_read_repeats: 0,
+        fold_thrash: false,
+        stalled: false,
+        big_read_turns: 0,
+        tool_calls: 0,
+        gate_attempts,
+        rollbacks: 0,
+        provider_retries: 0,
+        cost_usd: Some(0.0),
+        max_cost_usd: None,
+        cost_capped: false,
+        fold_budget: None,
+        turn_usage: Vec::new(),
+        usage: UsageRecord::default(),
+        gate_ms,
+        gate_turns,
+        gate_wait_ms: gate_wait_vec,
+        gate_failures,
+        tool_counts: BTreeMap::new(),
+        model_seconds: 0.0,
+        tools_seconds: 0.0,
+        gate_seconds,
+        quote_problems: None,
+        claim_check: None,
+        claim_check_skipped: None,
+        base_check_passed: None,
+        base_check_seconds: None,
+        issues: Vec::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_edit_summary(
+    id: &str,
+    worktree_dir: &Path,
+    branch: String,
+    outcome: &'static str,
+    exit: i32,
+    error: Option<String>,
+    commits: Vec<CommitRecord>,
+    changed_files: Vec<String>,
+    final_message: Option<String>,
+    gate_attempts: u32,
+    gate_failures: Vec<String>,
+    seconds: u64,
+    log_path: &Path,
+    report_path: &Path,
+    gate_source: &'static str,
+    review_findings: Vec<EditReviewFinding>,
+) -> DispatchSummary {
+    DispatchSummary {
+        id: id.to_string(),
+        worktree: worktree_dir.display().to_string(),
+        branch,
+        outcome,
+        exit,
+        error,
+        commits,
+        changed_files,
+        final_message,
+        turns: 0,
+        gate_attempts,
+        gate_failures,
+        cost_usd: Some(0.0),
+        model: None,
+        seconds,
+        sandbox: "none".to_string(),
+        fix_round: None,
+        log: log_path.display().to_string(),
+        report: report_path.display().to_string(),
+        gate_source,
+        research_report: None,
+        base_check_seconds: None,
+        warnings: Vec::new(),
+        issues: Vec::new(),
+        review_findings,
+    }
+}
+
 pub fn run_edit_finish_in(
     root: &Path,
     start_dir: &Path,
@@ -489,7 +707,7 @@ pub fn run_edit_finish_in(
         eprintln!("error: missing edit record {}", edit_path.display());
         return 2;
     }
-    if summary_path.exists() {
+    if summary_path.exists() && !is_retryable_edit_summary(&summary_path) {
         eprintln!(
             "error: edit {} has already finished ({})",
             args.id,
@@ -597,6 +815,57 @@ pub fn run_edit_finish_in(
     };
 
     if let Err(error) = direct_edit_scope(&changed_files) {
+        if let Err(e) = clear_retry_artifacts(&wt_parent, &args.id) {
+            eprintln!("error: {e}");
+            return 2;
+        }
+        let start_json = build_edit_start_json(args, &edit, &task_path, "", &[], "review");
+        if let Err(e) = crate::dispatch::write_start_record(&start_path, &start_json) {
+            eprintln!(
+                "error: could not write start record {}: {e}",
+                start_path.display()
+            );
+            return 2;
+        }
+        let _ = write_log(&log_path, &format!("{error}\n"));
+        let report_record = build_edit_report_record(
+            "out_of_scope",
+            Some(error.clone()),
+            Some(task_text.clone()),
+            false,
+            "",
+            Duration::ZERO,
+            0,
+            0,
+            Vec::new(),
+        );
+        if let Err(e) = crate::report::write(&report_path, &report_record) {
+            eprintln!("error: {e}");
+            return 2;
+        }
+        let summary = build_edit_summary(
+            &args.id,
+            &worktree_dir,
+            branch,
+            "out_of_scope",
+            2,
+            Some(error.clone()),
+            commits,
+            changed_files.clone(),
+            Some(task_text),
+            0,
+            Vec::new(),
+            0,
+            &log_path,
+            &report_path,
+            "",
+            Vec::new(),
+        );
+        if let Err(e) = write_json_atomic(&summary_path, &summary) {
+            eprintln!("error: {e}");
+            return 2;
+        }
+        notify_surface(root, &args.id);
         let out = EditOutOfScopeOutput {
             id: args.id.clone(),
             outcome: "out_of_scope",
@@ -674,6 +943,82 @@ pub fn run_edit_finish_in(
         }
     };
 
+    if let Err(e) = clear_retry_artifacts(&wt_parent, &args.id) {
+        eprintln!("error: {e}");
+        return 2;
+    }
+
+    let comments_str = match comments {
+        crate::config::CommentMode::Gate => "gate",
+        crate::config::CommentMode::Review => "review",
+        crate::config::CommentMode::Off => "off",
+    };
+    let env_names: Vec<&str> = dispatch_cfg.env.keys().map(String::as_str).collect();
+    let start_json = build_edit_start_json(
+        args,
+        &edit,
+        &task_path,
+        &full_gate,
+        &env_names,
+        comments_str,
+    );
+    if let Err(e) = crate::dispatch::write_start_record(&start_path, &start_json) {
+        eprintln!(
+            "error: could not write start record {}: {e}",
+            start_path.display()
+        );
+        return 2;
+    }
+    notify_surface(root, &args.id);
+
+    if let Some(hook) = after_start_record {
+        if let Err(e) = hook() {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    }
+
+    let record_internal_error = |err_msg: &str,
+                                 elapsed: Duration,
+                                 gate_attempts: u32,
+                                 gate_wait_ms: u64,
+                                 commits: &[CommitRecord],
+                                 changed_files: &[String]| {
+        let report_record = build_edit_report_record(
+            "error",
+            Some(err_msg.to_string()),
+            Some(task_text.clone()),
+            true,
+            gate_source,
+            elapsed,
+            gate_attempts,
+            gate_wait_ms,
+            Vec::new(),
+        );
+        let _ = crate::report::write(&report_path, &report_record);
+        let summary = build_edit_summary(
+            &args.id,
+            &worktree_dir,
+            branch.clone(),
+            "error",
+            2,
+            Some(err_msg.to_string()),
+            commits.to_vec(),
+            changed_files.to_vec(),
+            Some(task_text.clone()),
+            gate_attempts,
+            Vec::new(),
+            elapsed.as_secs(),
+            &log_path,
+            &report_path,
+            gate_source,
+            Vec::new(),
+        );
+        if write_json_atomic(&summary_path, &summary).is_ok() {
+            notify_surface(root, &args.id);
+        }
+    };
+
     let gate_outcome = if already_passed {
         GateOutcome {
             elapsed: Duration::ZERO,
@@ -682,6 +1027,10 @@ pub fn run_edit_finish_in(
             log_text: ALREADY_PASSED_LOG.to_string(),
         }
     } else {
+        if let Err(e) = write_log(&log_path, "⏳ Gate running\n") {
+            eprintln!("error: {e}");
+            return 2;
+        }
         let shell = EnvShell {
             inner: LocalShell::new(),
             env: dispatch_cfg.env.clone(),
@@ -709,11 +1058,52 @@ pub fn run_edit_finish_in(
                 Some(f) => (f.step.clone(), f.output.as_str()),
                 None => (full_gate.clone(), gate_result.output.as_str()),
             };
+            let output_tail = tail_output(raw_output, TAIL_MAX_LINES, TAIL_MAX_BYTES);
+            let failure_entry = format!("$ {failing_step}\n{output_tail}");
+            let err_msg = format!("gate step failed: {failing_step}");
+            let report_record = build_edit_report_record(
+                "gate_failed",
+                Some(err_msg.clone()),
+                Some(task_text.clone()),
+                true,
+                gate_source,
+                elapsed,
+                1,
+                gate_result.wait_ms,
+                vec![failure_entry.clone()],
+            );
+            if let Err(e) = crate::report::write(&report_path, &report_record) {
+                eprintln!("error: {e}");
+                return 2;
+            }
+            let summary = build_edit_summary(
+                &args.id,
+                &worktree_dir,
+                branch,
+                "gate_failed",
+                1,
+                Some(err_msg),
+                commits,
+                changed_files,
+                Some(task_text),
+                1,
+                vec![failure_entry],
+                elapsed.as_secs(),
+                &log_path,
+                &report_path,
+                gate_source,
+                Vec::new(),
+            );
+            if let Err(e) = write_json_atomic(&summary_path, &summary) {
+                eprintln!("error: {e}");
+                return 2;
+            }
+            notify_surface(root, &args.id);
             let failed_out = EditGateFailedOutput {
                 id: args.id.clone(),
                 outcome: "gate_failed",
                 failing_step,
-                output_tail: tail_output(raw_output, TAIL_MAX_LINES, TAIL_MAX_BYTES),
+                output_tail,
             };
             let json = serde_json::to_string_pretty(&failed_out).unwrap();
             println!("{json}");
@@ -722,13 +1112,31 @@ pub fn run_edit_finish_in(
         match crate::passed_trees::worktree_is_clean(&worktree_dir) {
             Ok(true) => {
                 if let Err(e) = crate::passed_trees::record_passed(root, &head_tree, &passed_key) {
-                    eprintln!("error: could not record passed tree: {e}");
+                    let msg = format!("could not record passed tree: {e}");
+                    record_internal_error(
+                        &msg,
+                        elapsed,
+                        1,
+                        gate_result.wait_ms,
+                        &commits,
+                        &changed_files,
+                    );
+                    eprintln!("error: {msg}");
                     return 2;
                 }
             }
             Ok(false) => {}
             Err(e) => {
-                eprintln!("error: failed to check worktree status after gate: {e}");
+                let msg = format!("failed to check worktree status after gate: {e}");
+                record_internal_error(
+                    &msg,
+                    elapsed,
+                    1,
+                    gate_result.wait_ms,
+                    &commits,
+                    &changed_files,
+                );
+                eprintln!("error: {msg}");
                 return 2;
             }
         }
@@ -743,132 +1151,6 @@ pub fn run_edit_finish_in(
     if let Err(e) = write_log(&log_path, &gate_outcome.log_text) {
         eprintln!("error: {e}");
         return 2;
-    }
-
-    let gate_elapsed_ms = gate_outcome.elapsed.as_millis() as u64;
-    let (gate_ms, gate_turns, gate_wait_ms, gate_seconds) = if gate_outcome.gate_attempts > 0 {
-        (
-            vec![gate_elapsed_ms],
-            vec![0],
-            vec![gate_outcome.gate_wait_ms],
-            gate_elapsed_ms as f64 / 1000.0,
-        )
-    } else {
-        (Vec::new(), Vec::new(), Vec::new(), 0.0)
-    };
-    let report_record = RunRecord {
-        schema_version: SCHEMA_VERSION,
-        harness_build: env!("BLYTE_BUILD").into(),
-        outcome: "verified".into(),
-        error: None,
-        final_message: Some(task_text.clone()),
-        model_requested: None,
-        model_id: None,
-        effort: None,
-        context: String::new(),
-        gated: true,
-        gate_source: gate_source.to_string(),
-        gate_left_out: Vec::new(),
-        container: None,
-        container_workdir: String::new(),
-        sandboxed: false,
-        sandbox: "off".into(),
-        network: "on".into(),
-        allow_read: Vec::new(),
-        pass_env: Vec::new(),
-        withheld_env: Vec::new(),
-        duration_seconds: gate_outcome.elapsed.as_secs_f64(),
-        turns: 0,
-        empty_turns: 0,
-        truncated_turns: 0,
-        read_loop: false,
-        peak_read_repeats: 0,
-        fold_thrash: false,
-        stalled: false,
-        big_read_turns: 0,
-        tool_calls: 0,
-        gate_attempts: gate_outcome.gate_attempts,
-        rollbacks: 0,
-        provider_retries: 0,
-        cost_usd: Some(0.0),
-        max_cost_usd: None,
-        cost_capped: false,
-        fold_budget: None,
-        turn_usage: Vec::new(),
-        usage: UsageRecord::default(),
-        gate_ms,
-        gate_turns,
-        gate_wait_ms,
-        gate_failures: Vec::new(),
-        tool_counts: BTreeMap::new(),
-        model_seconds: 0.0,
-        tools_seconds: 0.0,
-        gate_seconds,
-        quote_problems: None,
-        claim_check: None,
-        claim_check_skipped: None,
-        base_check_passed: None,
-        base_check_seconds: None,
-        issues: Vec::new(),
-    };
-    if let Err(e) = crate::report::write(&report_path, &report_record) {
-        eprintln!("error: {e}");
-        return 2;
-    }
-
-    let seconds = gate_outcome.elapsed.as_secs();
-    let gate_attempts = gate_outcome.gate_attempts;
-
-    let comments_str = match comments {
-        crate::config::CommentMode::Gate => "gate",
-        crate::config::CommentMode::Review => "review",
-        crate::config::CommentMode::Off => "off",
-    };
-    let env_names: Vec<&str> = dispatch_cfg.env.keys().map(String::as_str).collect();
-    let session = crate::usage_log::session_from(
-        std::env::var("BLYTE_SESSION").ok(),
-        std::env::var("CLAUDE_CODE_SESSION_ID").ok(),
-    );
-    let mut start_json = serde_json::json!({
-        "id": args.id,
-        "pid": std::process::id(),
-        "started_at": edit.started_at,
-        "task_file": task_path.display().to_string(),
-        "gate": full_gate,
-        "tags": Vec::<String>::new(),
-        "env": env_names,
-        "max_turns": 0,
-        "max_seconds": 0,
-        "plan": serde_json::Value::Null,
-        "plan_task": serde_json::Value::Null,
-        "request": args.request,
-        "surface": args.surface,
-        "base": edit.base,
-        "base_sha": edit.base_sha,
-        "base_check": "off",
-        "comments": comments_str,
-        "kind": "edit",
-    });
-    if let Some(ref started_by) = args.started_by {
-        start_json["started_by"] = serde_json::json!(started_by);
-    }
-    if let Some(s) = session {
-        start_json["session"] = serde_json::json!(s);
-    }
-
-    if let Err(e) = crate::dispatch::write_start_record(&start_path, &start_json) {
-        eprintln!(
-            "error: could not write start record {}: {e}",
-            start_path.display()
-        );
-        return 2;
-    }
-
-    if let Some(hook) = after_start_record {
-        if let Err(e) = hook() {
-            eprintln!("error: {e}");
-            return 2;
-        }
     }
 
     let review = match crate::queue_actions::evaluate_verified_run_with(
@@ -891,6 +1173,14 @@ pub fn run_edit_finish_in(
     let existing_fixround = match crate::fix_round::load_record(&fixround_path) {
         Ok(rec) => rec,
         Err(e) => {
+            record_internal_error(
+                &e,
+                gate_outcome.elapsed,
+                gate_outcome.gate_attempts,
+                gate_outcome.gate_wait_ms,
+                &commits,
+                &changed_files,
+            );
             eprintln!("error: {e}");
             return 2;
         }
@@ -901,6 +1191,14 @@ pub fn run_edit_finish_in(
         let pre_round_sha = match git_head_sha(&worktree_dir) {
             Ok(sha) => sha,
             Err(e) => {
+                record_internal_error(
+                    &e,
+                    gate_outcome.elapsed,
+                    gate_outcome.gate_attempts,
+                    gate_outcome.gate_wait_ms,
+                    &commits,
+                    &changed_files,
+                );
                 eprintln!("error: {e}");
                 return 2;
             }
@@ -909,6 +1207,14 @@ pub fn run_edit_finish_in(
             match crate::fix_round::collect_confirmed_fallbacks(root, &args.id, &worktree_dir, mr) {
                 Ok(fbs) => fbs,
                 Err(e) => {
+                    record_internal_error(
+                        &e,
+                        gate_outcome.elapsed,
+                        gate_outcome.gate_attempts,
+                        gate_outcome.gate_wait_ms,
+                        &commits,
+                        &changed_files,
+                    );
                     eprintln!("error: {e}");
                     return 2;
                 }
@@ -920,6 +1226,14 @@ pub fn run_edit_finish_in(
         let started_at = match now_secs() {
             Ok(ts) => ts,
             Err(e) => {
+                record_internal_error(
+                    &e,
+                    gate_outcome.elapsed,
+                    gate_outcome.gate_attempts,
+                    gate_outcome.gate_wait_ms,
+                    &commits,
+                    &changed_files,
+                );
                 eprintln!("error: {e}");
                 return 2;
             }
@@ -931,10 +1245,57 @@ pub fn run_edit_finish_in(
             started_at,
         };
         if let Err(e) = crate::fix_round::write_record(&fixround_path, &started_record) {
+            record_internal_error(
+                &e,
+                gate_outcome.elapsed,
+                gate_outcome.gate_attempts,
+                gate_outcome.gate_wait_ms,
+                &commits,
+                &changed_files,
+            );
             eprintln!("error: {e}");
             return 2;
         }
         let findings = collect_review_findings(mr);
+        let findings_text = format_review_findings(&findings);
+        let report_record = build_edit_report_record(
+            "review_findings",
+            Some(findings_text.clone()),
+            Some(task_text.clone()),
+            true,
+            gate_source,
+            gate_outcome.elapsed,
+            gate_outcome.gate_attempts,
+            gate_outcome.gate_wait_ms,
+            Vec::new(),
+        );
+        if let Err(e) = crate::report::write(&report_path, &report_record) {
+            eprintln!("error: {e}");
+            return 2;
+        }
+        let summary = build_edit_summary(
+            &args.id,
+            &worktree_dir,
+            branch,
+            "review_findings",
+            1,
+            Some(findings_text),
+            commits,
+            changed_files,
+            Some(task_text),
+            gate_outcome.gate_attempts,
+            Vec::new(),
+            gate_outcome.elapsed.as_secs(),
+            &log_path,
+            &report_path,
+            gate_source,
+            findings.clone(),
+        );
+        if let Err(e) = write_json_atomic(&summary_path, &summary) {
+            eprintln!("error: {e}");
+            return 2;
+        }
+        notify_surface(root, &args.id);
         let findings_out = EditReviewFindingsOutput {
             id: args.id.clone(),
             outcome: "review_findings",
@@ -945,40 +1306,47 @@ pub fn run_edit_finish_in(
         return 1;
     }
 
-    let summary = DispatchSummary {
-        id: args.id.clone(),
-        worktree: worktree_dir.display().to_string(),
+    let report_record = build_edit_report_record(
+        "verified",
+        None,
+        Some(task_text.clone()),
+        true,
+        gate_source,
+        gate_outcome.elapsed,
+        gate_outcome.gate_attempts,
+        gate_outcome.gate_wait_ms,
+        Vec::new(),
+    );
+    if let Err(e) = crate::report::write(&report_path, &report_record) {
+        eprintln!("error: {e}");
+        return 2;
+    }
+
+    let summary = build_edit_summary(
+        &args.id,
+        &worktree_dir,
         branch,
-        outcome: "verified",
-        exit: 0,
-        error: None,
+        "verified",
+        0,
+        None,
         commits,
         changed_files,
-        final_message: Some(task_text),
-        turns: 0,
-        gate_attempts,
-        gate_failures: Vec::new(),
-        cost_usd: Some(0.0),
-        model: None,
-        seconds,
-        sandbox: "none".to_string(),
-        fix_round: None,
-        log: log_path.display().to_string(),
-        report: report_path.display().to_string(),
+        Some(task_text),
+        gate_outcome.gate_attempts,
+        Vec::new(),
+        gate_outcome.elapsed.as_secs(),
+        &log_path,
+        &report_path,
         gate_source,
-        research_report: None,
-        base_check_seconds: None,
-        warnings: Vec::new(),
-        issues: Vec::new(),
-    };
+        Vec::new(),
+    );
 
     if let Err(e) = write_json_atomic(&summary_path, &summary) {
         eprintln!("error: {e}");
         return 2;
     }
 
-    let notify_outcome = crate::surface_notify::notify_runs_changed(root, &args.id);
-    crate::surface_notify::report(&notify_outcome, &mut std::io::stderr());
+    notify_surface(root, &args.id);
 
     let json = serde_json::to_string_pretty(&summary).unwrap();
     println!("{json}");

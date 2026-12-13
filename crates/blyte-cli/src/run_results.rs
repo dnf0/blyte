@@ -13,13 +13,21 @@ const MAX_BLOCKED_FINAL_MESSAGE_LINES: usize = 20;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+struct ParsedReviewFinding {
+    file: String,
+    line: Option<u64>,
+    text: String,
+}
+
 struct ParsedSummary {
     outcome: String,
     turns: u32,
     cost_usd: Option<f64>,
     seconds: u64,
     final_message: Option<String>,
+    error: Option<String>,
     gate_failures: Vec<String>,
+    review_findings: Vec<ParsedReviewFinding>,
 }
 
 #[derive(Serialize)]
@@ -92,6 +100,17 @@ fn parse_summary_file(run_id: &str, path: &Path, raw: &str) -> Result<ParsedSumm
         }
     };
 
+    let error = match obj.get("error") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return Err(format!(
+                "run {run_id}: summary file {} has non-string error",
+                path.display()
+            ));
+        }
+    };
+
     let gate_failures = match obj.get("gate_failures") {
         None | Some(serde_json::Value::Null) => Vec::new(),
         Some(serde_json::Value::Array(arr)) => {
@@ -115,13 +134,67 @@ fn parse_summary_file(run_id: &str, path: &Path, raw: &str) -> Result<ParsedSumm
         }
     };
 
+    let review_findings = match obj.get("review_findings") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let fobj = item.as_object().ok_or_else(|| {
+                    format!(
+                        "run {run_id}: summary file {} has non-object entry in review_findings",
+                        path.display()
+                    )
+                })?;
+                let file = fobj
+                    .get("file")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        format!(
+                            "run {run_id}: summary file {} has review_findings entry missing string file",
+                            path.display()
+                        )
+                    })?
+                    .to_string();
+                let line = match fobj.get("line") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(v) => Some(v.as_u64().ok_or_else(|| {
+                        format!(
+                            "run {run_id}: summary file {} has review_findings entry with non-numeric line",
+                            path.display()
+                        )
+                    })?),
+                };
+                let text = fobj
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        format!(
+                            "run {run_id}: summary file {} has review_findings entry missing string text",
+                            path.display()
+                        )
+                    })?
+                    .to_string();
+                out.push(ParsedReviewFinding { file, line, text });
+            }
+            out
+        }
+        Some(_) => {
+            return Err(format!(
+                "run {run_id}: summary file {} has non-array review_findings",
+                path.display()
+            ));
+        }
+    };
+
     Ok(ParsedSummary {
         outcome,
         turns,
         cost_usd,
         seconds,
         final_message,
+        error,
         gate_failures,
+        review_findings,
     })
 }
 
@@ -185,7 +258,7 @@ fn blocked_cause_lines(run_id: &str, final_message: Option<&str>) -> String {
     }
 }
 
-fn format_failure_queue_message(run_id: &str, summary: &ParsedSummary) -> String {
+fn format_failure_queue_message(run_id: &str, summary: &ParsedSummary, is_edit: bool) -> String {
     if summary.outcome == "blocked" {
         let cause = blocked_cause_lines(run_id, summary.final_message.as_deref());
         return [
@@ -198,9 +271,68 @@ fn format_failure_queue_message(run_id: &str, summary: &ParsedSummary) -> String
         ]
         .join("\n");
     }
+    if summary.outcome == "review_findings" {
+        let header = format!("Run {run_id} did not pass: review_findings.");
+        let details = if !summary.review_findings.is_empty() {
+            let lines: Vec<String> = summary
+                .review_findings
+                .iter()
+                .map(|f| match f.line {
+                    Some(line) => format!("- {}:{line}: {}", f.file, f.text),
+                    None => format!("- {}: {}", f.file, f.text),
+                })
+                .collect();
+            Some(lines.join("\n"))
+        } else {
+            summary
+                .error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        };
+        let footer = format!(
+            "Fix the findings in .wt/{run_id} and run blyte edit-finish {run_id} with background: true once more."
+        );
+        return match details {
+            Some(body) => format!("{header}\n{body}\n{footer}"),
+            None => format!("{header}\n{footer}"),
+        };
+    }
+    if summary.outcome == "out_of_scope" {
+        let header = format!("Run {run_id} did not pass: out_of_scope.");
+        let footer = "Hand this work to blyte dispatch instead, or reduce the direct edit to at most three files.";
+        return match summary
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(err) => format!("{header}\n{err}\n{footer}"),
+            None => format!("{header}\n{footer}"),
+        };
+    }
     let header = format!("Run {run_id} did not pass: {}.", summary.outcome);
-    let footer = format!("Read blyte review {run_id} and tell the user, or dispatch it again.");
-    match last_gate_failure_lines(&summary.gate_failures) {
+    let footer = if is_edit {
+        format!(
+            "Fix the issue in .wt/{run_id} and run blyte edit-finish {run_id} with background: true again, or tell the user."
+        )
+    } else {
+        format!("Read blyte review {run_id} and tell the user, or dispatch it again.")
+    };
+    let details = last_gate_failure_lines(&summary.gate_failures).or_else(|| {
+        if is_edit {
+            summary
+                .error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        } else {
+            None
+        }
+    });
+    match details {
         Some(tail) => format!("{header}\n{tail}\n{footer}"),
         None => format!("{header}\n{footer}"),
     }
@@ -281,6 +413,7 @@ fn report_single_run(
     run_id: &str,
     request: &str,
     is_research: bool,
+    is_edit: bool,
     in_place: bool,
 ) -> Result<(), String> {
     let marker_path = wt_dir.join(format!("{run_id}.reported.json"));
@@ -315,7 +448,10 @@ fn report_single_run(
             "research_done",
         ))
     } else if !passed {
-        Some((format_failure_queue_message(run_id, &summary), "run_failed"))
+        Some((
+            format_failure_queue_message(run_id, &summary, is_edit),
+            "run_failed",
+        ))
     } else if summary.outcome == "verified" {
         let checks_path = wt_dir.join(format!("{run_id}.checks.json"));
         let (checks_recorded, flags) = crate::replay::read_checks(&checks_path)
@@ -406,22 +542,34 @@ fn report_finished_runs_from_index(
     index: &crate::requests::StartIndex,
     mut errors: Vec<String>,
 ) -> Result<(), String> {
-    let mut candidates: Vec<(u64, &str, &str, bool)> = Vec::new();
+    let mut candidates: Vec<(u64, &str, &str, bool, bool)> = Vec::new();
 
     for info in &index.runs {
         if info.surface.as_deref() == Some(surface.surface_id.as_str()) {
             if let Some(request) = info.request.as_deref().filter(|s| !s.trim().is_empty()) {
-                candidates.push((info.started_at, info.id.as_str(), request, info.is_research));
+                candidates.push((
+                    info.started_at,
+                    info.id.as_str(),
+                    request,
+                    info.is_research,
+                    info.is_edit,
+                ));
             }
         }
     }
 
     candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
 
-    for (_, run_id, request, is_research) in candidates {
-        if let Err(e) =
-            report_single_run(surface, records_dir, run_id, request, is_research, in_place)
-        {
+    for (_, run_id, request, is_research, is_edit) in candidates {
+        if let Err(e) = report_single_run(
+            surface,
+            records_dir,
+            run_id,
+            request,
+            is_research,
+            is_edit,
+            in_place,
+        ) {
             errors.push(e);
         }
     }

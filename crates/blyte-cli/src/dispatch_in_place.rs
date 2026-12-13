@@ -716,6 +716,7 @@ pub fn run(args: &DispatchArgs) -> i32 {
         warnings: Vec::new(),
         fix_round: None,
         issues: pass.issues,
+        review_findings: Vec::new(),
     };
 
     let (_, exit) = write_summary_to_dir(

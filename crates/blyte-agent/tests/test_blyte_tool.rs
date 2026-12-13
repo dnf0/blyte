@@ -212,7 +212,20 @@ fn background_rules_and_async_dispatch() {
     assert!(non_dispatch.is_error);
     assert_eq!(
         non_dispatch.content,
-        "only dispatch can run in the background"
+        "only dispatch and edit-finish can run in the background"
+    );
+
+    let status_bg = execute(
+        root.path(),
+        &LocalShell,
+        &LocalFs,
+        "blyte",
+        &json!({"args": ["status", "T1"], "background": true}),
+    );
+    assert!(status_bg.is_error);
+    assert_eq!(
+        status_bg.content,
+        "only dispatch and edit-finish can run in the background"
     );
 
     let missing_id = execute(
@@ -1430,4 +1443,180 @@ fn blyte_tool_accepts_model_research_and_other_allowed_dispatch_options() {
     assert!(!allowed_out.is_error, "{}", allowed_out.content);
     let allowed_lines: Vec<&str> = allowed_out.content.lines().collect();
     assert_eq!(allowed_lines, all_allowed);
+}
+
+#[test]
+fn background_edit_finish_runs_detached_injects_metadata_and_rejects_task() {
+    let root = git_tempdir();
+    let scripts = tempfile::tempdir().unwrap();
+    let gate = scripts.path().join("go");
+    let args_tmp = scripts.path().join("args.tmp");
+    let args_out = scripts.path().join("args.log");
+    let _gate_guard = GateGuard(gate.clone());
+    let g = BlyteToolGuard::acquire_script(&format!(
+        "printf '%s\\n' \"$@\" > '{}' && mv '{}' '{}'\nuntil [ -f '{}' ] || [ ! -d '{}' ]; do sleep 0.01; done\n",
+        args_tmp.display(),
+        args_tmp.display(),
+        args_out.display(),
+        gate.display(),
+        scripts.path().display(),
+    ));
+    let _req_reset = RequestReset;
+    let _started_reset = StartedByReset;
+    g.set_startup_wait(Duration::from_millis(100));
+
+    let missing_id = execute(
+        root.path(),
+        &LocalShell,
+        &LocalFs,
+        "blyte",
+        &json!({"args": ["edit-finish"], "background": true}),
+    );
+    assert!(missing_id.is_error);
+    assert_eq!(missing_id.content, "edit-finish needs an id");
+
+    let missing_id_after_flag = execute(
+        root.path(),
+        &LocalShell,
+        &LocalFs,
+        "blyte",
+        &json!({"args": ["edit-finish", "--message", "fix: x"], "background": true}),
+    );
+    assert!(missing_id_after_flag.is_error);
+    assert_eq!(missing_id_after_flag.content, "edit-finish needs an id");
+
+    let with_task = execute(
+        root.path(),
+        &LocalShell,
+        &LocalFs,
+        "blyte",
+        &json!({"args": ["edit-finish", "E1", "--message", "fix: x"], "background": true, "task": "nope"}),
+    );
+    assert!(with_task.is_error);
+    assert_eq!(with_task.content, "task can only be passed with dispatch");
+
+    set_blyte_request(Some("r1700000000-77".to_string()));
+    set_blyte_surface(Some("s0123456789abcdef".to_string()));
+    set_blyte_started_by(Some("peer-1".to_string()));
+
+    let start = Instant::now();
+    let bg = execute(
+        root.path(),
+        &LocalShell,
+        &LocalFs,
+        "blyte",
+        &json!({"args": ["edit-finish", "--message", "fix: bg edit", "E_BG1"], "background": true}),
+    );
+    let elapsed = start.elapsed();
+    let expected_out = root.path().join(".wt").join("E_BG1.edit-finish.out");
+    assert!(!bg.is_error, "{}", bg.content);
+    assert_eq!(
+        bg.content,
+        format!(
+            "started edit-finish E_BG1 in the background; output: {}",
+            expected_out.display()
+        )
+    );
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "background edit-finish blocked for {elapsed:?}"
+    );
+    assert!(expected_out.exists(), "output file was not created");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let recorded = loop {
+        if let Ok(raw) = std::fs::read_to_string(&args_out) {
+            if !raw.is_empty() {
+                break raw;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "background edit-finish did not record args"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let lines: Vec<&str> = recorded.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "edit-finish",
+            "--message",
+            "fix: bg edit",
+            "E_BG1",
+            "--request",
+            "r1700000000-77",
+            "--surface",
+            "s0123456789abcdef",
+            "--started-by",
+            "peer-1",
+        ]
+    );
+    std::fs::write(&gate, "").unwrap();
+
+    for bad_args in [
+        json!({"args": ["edit-finish", "E_BG2", "--request", "spoofed"], "background": true}),
+        json!({"args": ["edit-finish", "E_BG2", "--surface", "spoofed"], "background": true}),
+        json!({"args": ["edit-finish", "E_BG2", "--started-by", "spoofed"], "background": true}),
+    ] {
+        let out = execute(root.path(), &LocalShell, &LocalFs, "blyte", &bad_args);
+        assert!(out.is_error, "expected error for {bad_args}");
+    }
+
+    set_blyte_request(None);
+    set_blyte_surface(None);
+    set_blyte_started_by(None);
+}
+
+#[test]
+fn background_edit_finish_early_exit_reports_status_and_output() {
+    let root = git_tempdir();
+    let g = BlyteToolGuard::acquire_script("printf 'gate failed\\n' >&2\nexit 1\n");
+    g.set_startup_wait(Duration::from_secs(30));
+
+    let failed = execute(
+        root.path(),
+        &LocalShell,
+        &LocalFs,
+        "blyte",
+        &json!({"args": ["edit-finish", "E_EARLY_FAIL", "--message", "fix: x"], "background": true}),
+    );
+    assert!(failed.is_error, "expected error, got: {:?}", failed.content);
+    assert!(
+        failed
+            .content
+            .contains("edit-finish E_EARLY_FAIL failed to start (exit 1)"),
+        "content was: {:?}",
+        failed.content
+    );
+    assert!(
+        failed.content.contains("gate failed"),
+        "content was: {:?}",
+        failed.content
+    );
+    assert!(root
+        .path()
+        .join(".wt")
+        .join("E_EARLY_FAIL.edit-finish.out")
+        .is_file());
+
+    g.set_script("printf 'verified\\n'\nexit 0\n");
+    let ok = execute(
+        root.path(),
+        &LocalShell,
+        &LocalFs,
+        "blyte",
+        &json!({"args": ["edit-finish", "E_EARLY_OK", "--message", "fix: x"], "background": true}),
+    );
+    assert!(!ok.is_error, "expected ok, got: {:?}", ok.content);
+    assert!(
+        ok.content.contains("edit-finish E_EARLY_OK finished"),
+        "content was: {:?}",
+        ok.content
+    );
+    assert!(
+        ok.content.contains("verified"),
+        "content was: {:?}",
+        ok.content
+    );
 }
