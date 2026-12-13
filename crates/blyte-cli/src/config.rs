@@ -199,6 +199,114 @@ impl CustomAuthCheckConfig {
     }
 }
 
+/// Advisory review flag categories that may be opted into via `[surface] auto_accept_flags`.
+/// Hard security and integrity flags are never represented here and cannot be auto-accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AutoAcceptFlag {
+    RefusedReads,
+    Fallbacks,
+    Comments,
+    HostCommands,
+    ModelReviewLow,
+    ModelReviewMedium,
+}
+
+impl AutoAcceptFlag {
+    /// All concrete advisory flag categories covered by the `"advisory"` alias.
+    pub const ALL_ADVISORY: &'static [Self] = &[
+        Self::RefusedReads,
+        Self::Fallbacks,
+        Self::Comments,
+        Self::HostCommands,
+        Self::ModelReviewLow,
+        Self::ModelReviewMedium,
+    ];
+
+    /// Canonical configuration name for this advisory flag category.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RefusedReads => "refused_reads",
+            Self::Fallbacks => "fallbacks",
+            Self::Comments => "comments",
+            Self::HostCommands => "host_commands",
+            Self::ModelReviewLow => "model_review_low",
+            Self::ModelReviewMedium => "model_review_medium",
+        }
+    }
+}
+
+/// Valid string values accepted in `[surface] auto_accept_flags`.
+pub const VALID_AUTO_ACCEPT_FLAGS: &[&str] = &[
+    "refused_reads",
+    "fallbacks",
+    "comments",
+    "host_commands",
+    "model_review_low",
+    "model_review_medium",
+    "advisory",
+];
+
+/// Expands configured `[surface] auto_accept_flags` entries (including the `"advisory"` alias)
+/// into the deduplicated set of concrete [`AutoAcceptFlag`] categories, rejecting unknown or
+/// unsupported names.
+pub fn resolve_auto_accept_flags(
+    entries: &[String],
+) -> Result<std::collections::BTreeSet<AutoAcceptFlag>, String> {
+    let mut resolved = std::collections::BTreeSet::new();
+    for raw in entries {
+        match raw.as_str() {
+            "refused_reads" => {
+                resolved.insert(AutoAcceptFlag::RefusedReads);
+            }
+            "fallbacks" => {
+                resolved.insert(AutoAcceptFlag::Fallbacks);
+            }
+            "comments" => {
+                resolved.insert(AutoAcceptFlag::Comments);
+            }
+            "host_commands" => {
+                resolved.insert(AutoAcceptFlag::HostCommands);
+            }
+            "model_review_low" => {
+                resolved.insert(AutoAcceptFlag::ModelReviewLow);
+            }
+            "model_review_medium" => {
+                resolved.insert(AutoAcceptFlag::ModelReviewMedium);
+            }
+            "advisory" => {
+                resolved.extend(AutoAcceptFlag::ALL_ADVISORY.iter().copied());
+            }
+            other => {
+                return Err(format!(
+                    "[surface] auto_accept_flags contains unknown or unsupported flag `{other}`; allowed values: {}",
+                    VALID_AUTO_ACCEPT_FLAGS.join(", ")
+                ));
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn deserialize_auto_accept_flags<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Vec<String> = serde::Deserialize::deserialize(deserializer)?;
+    resolve_auto_accept_flags(&raw).map_err(serde::de::Error::custom)?;
+    Ok(raw)
+}
+
+/// Loads the repository's effective `[surface] auto_accept_flags` configuration and resolves it
+/// into concrete [`AutoAcceptFlag`] categories. Returns an empty set when no config is present.
+pub fn load_auto_accept_flags(
+    root: &Path,
+) -> Result<std::collections::BTreeSet<AutoAcceptFlag>, String> {
+    let Some((cfg, _)) = load_with_fallback(root)? else {
+        return Ok(std::collections::BTreeSet::new());
+    };
+    cfg.surface.resolved_auto_accept_flags()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -234,6 +342,10 @@ pub struct SurfaceConfig {
     /// Structured direct-turn permission mode (`ask`, `trusted`, or `auto`). Overrides `yolo` when set.
     #[serde(default)]
     pub permission_mode: Option<PermissionMode>,
+    /// Opt-in list of advisory review flag categories to auto-accept when a verified run has
+    /// only flags covered by this list. Defaults to empty (all flags require human review).
+    #[serde(default, deserialize_with = "deserialize_auto_accept_flags")]
+    pub auto_accept_flags: Vec<String>,
 }
 
 impl SurfaceConfig {
@@ -245,6 +357,13 @@ impl SurfaceConfig {
         } else {
             PermissionMode::Ask
         })
+    }
+
+    /// Returns the expanded set of concrete advisory flags configured for auto-acceptance.
+    pub fn resolved_auto_accept_flags(
+        &self,
+    ) -> Result<std::collections::BTreeSet<AutoAcceptFlag>, String> {
+        resolve_auto_accept_flags(&self.auto_accept_flags)
     }
 }
 
@@ -261,6 +380,7 @@ impl Default for SurfaceConfig {
             include_default_process: true,
             yolo: false,
             permission_mode: None,
+            auto_accept_flags: Vec::new(),
         }
     }
 }
@@ -335,6 +455,8 @@ struct PartialSurfaceConfig {
     yolo: Option<bool>,
     #[serde(default)]
     permission_mode: Option<PermissionMode>,
+    #[serde(default)]
+    auto_accept_flags: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, serde::Deserialize)]
@@ -436,6 +558,9 @@ fn apply_partial(target: &mut RepoConfig, layer: PartialRepoConfig) {
     if let Some(permission_mode) = layer.surface.permission_mode {
         target.surface.permission_mode = Some(permission_mode);
     }
+    if let Some(auto_accept_flags) = layer.surface.auto_accept_flags {
+        target.surface.auto_accept_flags = auto_accept_flags;
+    }
 }
 
 fn load_partial_file(
@@ -487,6 +612,9 @@ fn load_partial_file(
     if !partial.surface.gh_users.is_empty() {
         let raw_gh_users = std::mem::take(&mut partial.surface.gh_users);
         partial.surface.gh_users = validate_gh_users(raw_gh_users, &path.display().to_string())?;
+    }
+    if let Some(ref raw_flags) = partial.surface.auto_accept_flags {
+        resolve_auto_accept_flags(raw_flags).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(Some((partial, content)))
 }
@@ -1028,4 +1156,158 @@ fn make_targets(root: &Path) -> Vec<String> {
             Some(name.trim().to_string())
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn auto_accept_flags_defaults_to_empty() {
+        let cfg = RepoConfig::default();
+        assert!(cfg.surface.auto_accept_flags.is_empty());
+        assert!(cfg.surface.resolved_auto_accept_flags().unwrap().is_empty());
+
+        let parsed: RepoConfig = toml::from_str("").unwrap();
+        assert!(parsed.surface.auto_accept_flags.is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("blyte.toml"),
+            "[dispatch]\ngate = \"true\"\n",
+        )
+        .unwrap();
+        let loaded = load_layered_from(dir.path(), None, None).unwrap();
+        assert!(loaded.config.surface.auto_accept_flags.is_empty());
+    }
+
+    #[test]
+    fn auto_accept_flags_parses_individual_valid_categories() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("blyte.toml"),
+            r#"
+[surface]
+auto_accept_flags = [
+    "refused_reads",
+    "fallbacks",
+    "comments",
+    "host_commands",
+    "model_review_low",
+    "model_review_medium",
+]
+"#,
+        )
+        .unwrap();
+        let loaded = load_layered_from(dir.path(), None, None).unwrap();
+        let resolved = loaded.config.surface.resolved_auto_accept_flags().unwrap();
+        let expected: BTreeSet<AutoAcceptFlag> =
+            AutoAcceptFlag::ALL_ADVISORY.iter().copied().collect();
+        assert_eq!(resolved, expected);
+    }
+
+    #[test]
+    fn auto_accept_flags_expands_advisory_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("blyte.toml"),
+            "[surface]\nauto_accept_flags = [\"advisory\"]\n",
+        )
+        .unwrap();
+        let loaded = load_layered_from(dir.path(), None, None).unwrap();
+        let resolved = loaded.config.surface.resolved_auto_accept_flags().unwrap();
+        let expected: BTreeSet<AutoAcceptFlag> = [
+            AutoAcceptFlag::RefusedReads,
+            AutoAcceptFlag::Fallbacks,
+            AutoAcceptFlag::Comments,
+            AutoAcceptFlag::HostCommands,
+            AutoAcceptFlag::ModelReviewLow,
+            AutoAcceptFlag::ModelReviewMedium,
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(resolved, expected);
+    }
+
+    #[test]
+    fn auto_accept_flags_rejects_unknown_and_security_categories() {
+        for bad in [
+            "outside_reads",
+            "outside_writes",
+            "credentials",
+            "unlisted_files",
+            "unexpected_commit",
+            "model_review_high",
+            "review_failed",
+            "all",
+            "ADVISORY",
+            "",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("blyte.toml");
+            std::fs::write(&path, format!("[surface]\nauto_accept_flags = [{bad:?}]\n")).unwrap();
+            let err = load_layered_from(dir.path(), None, None)
+                .expect_err(&format!("expected `{bad}` to be rejected"));
+            assert!(
+                err.contains("auto_accept_flags") && err.contains(bad),
+                "unexpected error for `{bad}`: {err}"
+            );
+            assert!(
+                err.contains("advisory") && err.contains("refused_reads"),
+                "error should list allowed categories for `{bad}`: {err}"
+            );
+
+            let direct_err = toml::from_str::<RepoConfig>(&format!(
+                "[surface]\nauto_accept_flags = [{bad:?}]\n"
+            ))
+            .expect_err(&format!("direct deserialization must reject `{bad}`"));
+            assert!(
+                direct_err.to_string().contains("auto_accept_flags"),
+                "unexpected direct error for `{bad}`: {direct_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_accept_flags_merges_cleanly_across_config_layers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_cfg = tmp.path().join("user.toml");
+        let repo_dir = tmp.path().join("repo");
+        let explicit_cfg = tmp.path().join("explicit.toml");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        std::fs::write(
+            &user_cfg,
+            "[surface]\nauto_accept_flags = [\"refused_reads\", \"comments\"]\n",
+        )
+        .unwrap();
+        std::fs::write(repo_dir.join("blyte.toml"), "[dispatch]\ngate = \"true\"\n").unwrap();
+
+        let inherited = load_layered_from(&repo_dir, Some(&user_cfg), None).unwrap();
+        assert_eq!(
+            inherited.config.surface.auto_accept_flags,
+            vec!["refused_reads".to_string(), "comments".to_string()]
+        );
+
+        std::fs::write(
+            repo_dir.join("blyte.toml"),
+            "[surface]\nauto_accept_flags = []\n",
+        )
+        .unwrap();
+        let opted_out = load_layered_from(&repo_dir, Some(&user_cfg), None).unwrap();
+        assert!(opted_out.config.surface.auto_accept_flags.is_empty());
+
+        std::fs::write(
+            &explicit_cfg,
+            "[surface]\nauto_accept_flags = [\"advisory\"]\n",
+        )
+        .unwrap();
+        let overridden =
+            load_layered_from(&repo_dir, Some(&user_cfg), Some(&explicit_cfg)).unwrap();
+        assert_eq!(
+            overridden.config.surface.auto_accept_flags,
+            vec!["advisory".to_string()]
+        );
+    }
 }

@@ -139,6 +139,116 @@ pub fn should_run_model_review(
         .any(|f| lists_files || !is_unnamed_files_flag(f))
 }
 
+/// Result of matching a run's review flags against configured `[surface] auto_accept_flags`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoAcceptMatch {
+    /// Concrete advisory categories matched by the run's flags, in deterministic order.
+    pub matched_categories: Vec<crate::config::AutoAcceptFlag>,
+}
+
+impl AutoAcceptMatch {
+    /// Formats the auditable verdict note recorded when a run is auto-accepted.
+    pub fn verdict_note(&self, flags: &[String]) -> String {
+        let categories: Vec<&str> = self.matched_categories.iter().map(|c| c.as_str()).collect();
+        if flags.is_empty() {
+            format!(
+                "auto-accepted via [surface] auto_accept_flags: [{}]",
+                categories.join(", ")
+            )
+        } else {
+            format!(
+                "auto-accepted via [surface] auto_accept_flags: {} [{}]",
+                flags.join("; "),
+                categories.join(", ")
+            )
+        }
+    }
+}
+
+/// Returns the advisory categories required to auto-accept a single review flag, or `None` if the
+/// flag represents a hard security/integrity check, an error, or an unrecognized flag (fail closed).
+pub fn classify_advisory_flag(
+    flag: &str,
+    model_review: Option<&crate::model_review::ModelReviewResult>,
+) -> Option<Vec<crate::config::AutoAcceptFlag>> {
+    use crate::config::AutoAcceptFlag;
+
+    if flag.starts_with("refused reads:") {
+        return Some(vec![AutoAcceptFlag::RefusedReads]);
+    }
+    if flag.starts_with("fallbacks added:") || flag.starts_with("possible fallbacks added:") {
+        return Some(vec![AutoAcceptFlag::Fallbacks]);
+    }
+    if flag.starts_with("comments added (") {
+        return Some(vec![AutoAcceptFlag::Comments]);
+    }
+    if flag
+        .split_once(" host command(s):")
+        .is_some_and(|(count, _)| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Some(vec![AutoAcceptFlag::HostCommands]);
+    }
+    if flag.starts_with("model review (") {
+        if let Some(mr) = model_review {
+            if mr.is_failed() || mr.concerns.is_empty() {
+                return None;
+            }
+            let mut required = std::collections::BTreeSet::new();
+            for concern in &mr.concerns {
+                match concern.severity.as_str() {
+                    "low" => {
+                        required.insert(AutoAcceptFlag::ModelReviewLow);
+                    }
+                    "medium" => {
+                        required.insert(AutoAcceptFlag::ModelReviewMedium);
+                    }
+                    _ => return None,
+                }
+            }
+            return Some(required.into_iter().collect());
+        }
+        if let Some(rest) = flag.strip_prefix("model review (1 concern): ") {
+            if rest.starts_with("[low] ") {
+                return Some(vec![AutoAcceptFlag::ModelReviewLow]);
+            }
+            if rest.starts_with("[medium] ") {
+                return Some(vec![AutoAcceptFlag::ModelReviewMedium]);
+            }
+        }
+        return None;
+    }
+    None
+}
+
+/// Returns `Some(AutoAcceptMatch)` when `flags` is non-empty and every flag is covered by the
+/// configured `allowed` advisory categories; returns `None` if `flags` or `allowed` is empty, if
+/// the stored model review failed, or if any flag is not covered (fail closed).
+pub fn match_auto_accept_flags(
+    flags: &[String],
+    model_review: Option<&crate::model_review::ModelReviewResult>,
+    allowed: &std::collections::BTreeSet<crate::config::AutoAcceptFlag>,
+) -> Option<AutoAcceptMatch> {
+    if flags.is_empty() || allowed.is_empty() {
+        return None;
+    }
+    if let Some(mr) = model_review {
+        if mr.is_failed() {
+            return None;
+        }
+    }
+    let mut matched = std::collections::BTreeSet::new();
+    for flag in flags {
+        let required = classify_advisory_flag(flag, model_review)?;
+        if required.is_empty() || !required.iter().all(|cat| allowed.contains(cat)) {
+            return None;
+        }
+        matched.extend(required);
+    }
+    Some(AutoAcceptMatch {
+        matched_categories: matched.into_iter().collect(),
+    })
+}
+
 /// Build the flags list. Each flag is one line of at most 200 characters.
 pub fn build(
     task: Option<&str>,
@@ -395,5 +505,170 @@ mod tests {
         let checks = build(Some(task), &changed, &[], 0, 0, Some("verified"));
         assert!(checks.flags.is_empty());
         assert!(should_run_model_review(&checks.flags, Some(task), &[], 1));
+    }
+
+    #[test]
+    fn test_match_auto_accept_flags_advisory_and_hard_flags() {
+        use crate::config::{resolve_auto_accept_flags, AutoAcceptFlag};
+        use crate::model_review::{Concern, ModelReviewResult};
+
+        let advisory = resolve_auto_accept_flags(&["advisory".to_string()]).unwrap();
+        let empty = resolve_auto_accept_flags(&[]).unwrap();
+
+        let refused = vec![
+            "refused reads: 2 (outside the workspace and --allow-read): /etc/hosts, /tmp/x"
+                .to_string(),
+        ];
+        assert!(match_auto_accept_flags(&refused, None, &empty).is_none());
+        let matched = match_auto_accept_flags(&refused, None, &advisory).expect("refused reads");
+        assert_eq!(
+            matched.matched_categories,
+            vec![AutoAcceptFlag::RefusedReads]
+        );
+        assert!(matched
+            .verdict_note(&refused)
+            .starts_with("auto-accepted via [surface] auto_accept_flags:"));
+
+        let all_advisory_flags = vec![
+            "refused reads: 1 (outside the workspace and --allow-read): /etc/hosts".to_string(),
+            "fallbacks added: 1 (src/lib.rs:10)".to_string(),
+            "possible fallbacks added: 2 (not judged: no review)".to_string(),
+            "comments added (1): src/lib.rs:5: remove them, and check what each one was covering for"
+                .to_string(),
+            "2 host command(s): see == host commands".to_string(),
+            "model review (2 concerns): [medium] src/a.rs:10 minor issue (and 1 more)".to_string(),
+        ];
+        let mr_low_med = ModelReviewResult::ok(
+            "test-model".to_string(),
+            None,
+            vec![
+                Concern {
+                    file: "src/a.rs".to_string(),
+                    line: Some(10),
+                    severity: "medium".to_string(),
+                    text: "minor issue".to_string(),
+                },
+                Concern {
+                    file: "src/b.rs".to_string(),
+                    line: Some(20),
+                    severity: "low".to_string(),
+                    text: "nit".to_string(),
+                },
+            ],
+        );
+        let matched_all =
+            match_auto_accept_flags(&all_advisory_flags, Some(&mr_low_med), &advisory)
+                .expect("all advisory flags covered");
+        assert_eq!(
+            matched_all.matched_categories,
+            AutoAcceptFlag::ALL_ADVISORY.to_vec()
+        );
+
+        let only_medium = resolve_auto_accept_flags(&["model_review_medium".to_string()]).unwrap();
+        assert!(
+            match_auto_accept_flags(
+                &[mr_low_med.flag().unwrap()],
+                Some(&mr_low_med),
+                &only_medium
+            )
+            .is_none(),
+            "low + medium concerns require both categories"
+        );
+
+        let mr_with_high = ModelReviewResult::ok(
+            "test-model".to_string(),
+            None,
+            vec![
+                Concern {
+                    file: "src/a.rs".to_string(),
+                    line: Some(10),
+                    severity: "low".to_string(),
+                    text: "nit".to_string(),
+                },
+                Concern {
+                    file: "src/b.rs".to_string(),
+                    line: Some(20),
+                    severity: "high".to_string(),
+                    text: "auth bypass".to_string(),
+                },
+            ],
+        );
+        assert!(
+            match_auto_accept_flags(
+                &[mr_with_high.flag().unwrap()],
+                Some(&mr_with_high),
+                &advisory
+            )
+            .is_none(),
+            "high severity concern must never auto-accept even if listed after low"
+        );
+
+        let mr_failed = ModelReviewResult::failed(Some("test-model".to_string()), None, "timeout");
+        assert!(
+            match_auto_accept_flags(&[mr_failed.flag().unwrap()], Some(&mr_failed), &advisory)
+                .is_none(),
+            "failed model review must never auto-accept"
+        );
+
+        assert!(
+            match_auto_accept_flags(
+                &["model review (1 concern): [medium] src/a.rs:3 check edge case".to_string()],
+                None,
+                &only_medium
+            )
+            .is_some(),
+            "single-concern medium flag without structured model_review matches model_review_medium"
+        );
+        assert!(
+            match_auto_accept_flags(
+                &[
+                    "model review (2 concerns): [medium] src/a.rs:3 check edge case (and 1 more)"
+                        .to_string()
+                ],
+                None,
+                &advisory
+            )
+            .is_none(),
+            "multi-concern flag without structured model_review must fail closed"
+        );
+
+        for hard_flag in [
+            "1 read(s) outside the repository: see == reads outside the repository",
+            "the gate may have run in an environment from outside the worktree: 1 command(s), first: cp ../venv .",
+            "outside-env check not run: missing worktree",
+            "files not named in the task: src/secret.rs",
+            "commit message not in the task: chore: unexpected",
+            "model review (1 concern): [high] src/auth.rs:12 skips signature check",
+            "model review failed: backend timeout",
+            "model review unreadable: invalid json",
+            "comment check not run: git error",
+            "risky path check not run: invalid glob",
+            "task file not found: scope not checked",
+            "outcome gate_failed: review in depth",
+            "no files changed",
+            "fix round made no change",
+            "fix round did not pass: gate_failed",
+            "quote check failed (1 problem(s)): see == report",
+            "gate left out: cargo test (disabled)",
+            "unknown future flag",
+        ] {
+            assert!(
+                match_auto_accept_flags(&[hard_flag.to_string()], None, &advisory).is_none(),
+                "hard flag must never auto-accept: {hard_flag}"
+            );
+            assert!(
+                match_auto_accept_flags(
+                    &[
+                        "refused reads: 1 (outside the workspace and --allow-read): /etc/hosts"
+                            .to_string(),
+                        hard_flag.to_string()
+                    ],
+                    None,
+                    &advisory
+                )
+                .is_none(),
+                "advisory + hard flag must hold: {hard_flag}"
+            );
+        }
     }
 }

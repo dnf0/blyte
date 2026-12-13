@@ -75,6 +75,68 @@ pub fn record_verdict(
     Ok(())
 }
 
+/// Atomically records an `accepted` verdict for an auto-accepted run when no verdict file already
+/// exists, without printing to stdout or triggering interactive cleanup.
+/// Returns `Ok(true)` if a new verdict was written, or `Ok(false)` if one already existed.
+pub fn record_auto_accept_verdict(
+    root: &Path,
+    id: &str,
+    notes: &str,
+    now: u64,
+) -> Result<bool, String> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    let wt_dir = root.join(".wt");
+    std::fs::create_dir_all(&wt_dir)
+        .map_err(|e| format!("error creating directory {}: {e}", wt_dir.display()))?;
+    let verdict_path = wt_dir.join(format!("{id}.verdict.json"));
+    if verdict_path.exists() {
+        return Ok(false);
+    }
+    let verdict_obj = serde_json::json!({
+        "verdict": ReviewVerdict::Accepted.as_str(),
+        "notes": notes,
+        "ts": now,
+    });
+    let mut json_str = serde_json::to_string_pretty(&verdict_obj)
+        .map_err(|e| format!("error serializing verdict: {e}"))?;
+    json_str.push('\n');
+
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = wt_dir.join(format!(
+        "{id}.verdict.json.tmp.{}.{seq}",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_path, &json_str)
+        .map_err(|e| format!("error writing {}: {e}", tmp_path.display()))?;
+
+    match std::fs::hard_link(&tmp_path, &verdict_path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Ok(false)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+            if verdict_path.exists() {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Ok(false);
+            }
+            std::fs::rename(&tmp_path, &verdict_path).map_err(|rename_err| {
+                let _ = std::fs::remove_file(&tmp_path);
+                format!("error writing {}: {rename_err}", verdict_path.display())
+            })?;
+            Ok(true)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(format!("error writing {}: {e}", verdict_path.display()))
+        }
+    }
+}
+
 pub fn read_verdict(root: &Path, id: &str) -> Result<Option<ReviewVerdict>, String> {
     let verdict_path = root.join(".wt").join(format!("{id}.verdict.json"));
     let raw = match std::fs::read_to_string(&verdict_path) {
