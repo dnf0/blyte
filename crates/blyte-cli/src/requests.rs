@@ -293,6 +293,7 @@ struct RawStartRunInfo {
     base: Option<String>,
     started_at: u64,
     is_research_field: bool,
+    is_edit: bool,
 }
 
 #[derive(Clone)]
@@ -345,6 +346,7 @@ pub(crate) struct StartRunInfo {
     pub(crate) base: Option<String>,
     pub(crate) started_at: u64,
     pub(crate) is_research: bool,
+    pub(crate) is_edit: bool,
 }
 
 fn is_research_field(val: &serde_json::Value) -> bool {
@@ -427,6 +429,7 @@ fn parse_start_file_raw(path: &Path) -> Result<RawStartRunInfo, String> {
         }
     };
     let is_research_field = is_research_field(&val);
+    let is_edit = val.get("kind").and_then(|v| v.as_str()) == Some("edit");
     let started_at = match val.get("started_at") {
         Some(v) => v
             .as_u64()
@@ -443,6 +446,7 @@ fn parse_start_file_raw(path: &Path) -> Result<RawStartRunInfo, String> {
         base,
         started_at,
         is_research_field,
+        is_edit,
     })
 }
 
@@ -541,6 +545,7 @@ fn parse_start_file(wt_dir: &Path, path: &Path) -> Result<StartRunInfo, String> 
         base: raw.base,
         started_at: raw.started_at,
         is_research: raw.is_research_field || has_report,
+        is_edit: raw.is_edit,
     })
 }
 
@@ -698,6 +703,7 @@ impl StartIndex {
                 base: raw.base,
                 started_at: raw.started_at,
                 is_research,
+                is_edit: raw.is_edit,
             });
         }
         let index = Arc::new(Self { runs, by_request });
@@ -799,6 +805,7 @@ impl StartIndex {
                 base: raw.base,
                 started_at: raw.started_at,
                 is_research,
+                is_edit: raw.is_edit,
             });
         }
         Ok((Arc::new(Self { runs, by_request }), errors))

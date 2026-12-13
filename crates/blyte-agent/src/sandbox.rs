@@ -1399,6 +1399,21 @@ fn path_exists(path: &Path) -> Result<bool, String> {
     }
 }
 
+fn is_retryable_edit_summary(summary_path: &Path) -> Result<bool, String> {
+    let raw = match std::fs::read_to_string(summary_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(format!("cannot check {}: {e}", summary_path.display())),
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        val.get("outcome").and_then(|v| v.as_str()),
+        Some("gate_failed" | "review_findings" | "out_of_scope" | "error")
+    ))
+}
+
 pub(crate) fn is_open_edit_worktree_id(
     wt_dir: &Path,
     id: &std::ffi::OsStr,
@@ -1412,7 +1427,7 @@ pub(crate) fn is_open_edit_worktree_id(
     let mut summary_name = id.to_os_string();
     summary_name.push(".json");
     let summary_marker = wt_dir.join(summary_name);
-    if path_exists(&summary_marker)? {
+    if !is_retryable_edit_summary(&summary_marker)? {
         return Ok(false);
     }
     let worktree = wt_dir.join(id);
@@ -1424,7 +1439,8 @@ pub(crate) fn is_open_edit_worktree_id(
 }
 
 /// Returns the sorted worktree directories `<main_checkout>/.wt/<id>` for currently open direct
-/// edits (where `<id>.edit.json` exists, `<id>.json` does not, and `<id>` is a directory).
+/// edits (where `<id>.edit.json` exists, `<id>.json` does not exist or records a retryable failure
+/// outcome, and `<id>` is a directory).
 pub fn open_edit_worktrees(main_checkout: &Path) -> Result<Vec<PathBuf>, String> {
     let wt_dir = main_checkout.join(".wt");
     let entries = match std::fs::read_dir(&wt_dir) {
@@ -2154,11 +2170,32 @@ mod tests {
         std::fs::write(wt.join("A.edit.json"), "{}\n").unwrap();
         std::fs::write(wt.join("Done.edit.json"), "{}\n").unwrap();
         std::fs::write(wt.join("Done.json"), "{}\n").unwrap();
+        std::fs::create_dir_all(wt.join("RetryGate")).unwrap();
+        std::fs::write(wt.join("RetryGate.edit.json"), "{}\n").unwrap();
+        std::fs::write(wt.join("RetryGate.json"), "{\"outcome\":\"gate_failed\"}\n").unwrap();
+        std::fs::create_dir_all(wt.join("RetryReview")).unwrap();
+        std::fs::write(wt.join("RetryReview.edit.json"), "{}\n").unwrap();
+        std::fs::write(
+            wt.join("RetryReview.json"),
+            "{\"outcome\":\"review_findings\"}\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(wt.join("Verified")).unwrap();
+        std::fs::write(wt.join("Verified.edit.json"), "{}\n").unwrap();
+        std::fs::write(wt.join("Verified.json"), "{\"outcome\":\"verified\"}\n").unwrap();
         std::fs::write(wt.join("MissingDir.edit.json"), "{}\n").unwrap();
         std::fs::write(wt.join("NotADir.edit.json"), "{}\n").unwrap();
 
         let got = open_edit_worktrees(tmp.path()).unwrap();
-        assert_eq!(got, vec![wt.join("A"), wt.join("B")]);
+        assert_eq!(
+            got,
+            vec![
+                wt.join("A"),
+                wt.join("B"),
+                wt.join("RetryGate"),
+                wt.join("RetryReview"),
+            ]
+        );
     }
 
     #[test]

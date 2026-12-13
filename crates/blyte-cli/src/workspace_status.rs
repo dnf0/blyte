@@ -288,6 +288,19 @@ fn resolve_workspace_root(cwd: &Path) -> Result<(PathBuf, bool), String> {
     Ok((main_root, true))
 }
 
+fn is_finished_edit_summary(summary_path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(summary_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return true;
+    };
+    !matches!(
+        val.get("outcome").and_then(|v| v.as_str()),
+        Some("gate_failed" | "review_findings" | "out_of_scope" | "error")
+    )
+}
+
 fn collect_open_edits(root: &Path) -> Result<Vec<OpenEdit>, String> {
     let wt_dir = root.join(".wt");
     let Ok(entries) = std::fs::read_dir(&wt_dir) else {
@@ -302,7 +315,7 @@ fn collect_open_edits(root: &Path) -> Result<Vec<OpenEdit>, String> {
         if file_id.is_empty() {
             continue;
         }
-        if wt_dir.join(format!("{file_id}.json")).exists() {
+        if is_finished_edit_summary(&wt_dir.join(format!("{file_id}.json"))) {
             continue;
         }
         let Ok(raw) = std::fs::read_to_string(entry.path()) else {
@@ -311,7 +324,7 @@ fn collect_open_edits(root: &Path) -> Result<Vec<OpenEdit>, String> {
         let Ok(rec) = serde_json::from_str::<EditRecord>(&raw) else {
             continue;
         };
-        if wt_dir.join(format!("{}.json", rec.id)).exists() {
+        if is_finished_edit_summary(&wt_dir.join(format!("{}.json", rec.id))) {
             continue;
         }
         let worktree_dir = wt_dir.join(&rec.id);

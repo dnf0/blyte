@@ -421,8 +421,14 @@ fn edit_finish_gate_failure_and_resume_after_fix() {
     assert_eq!(failed["outcome"], "gate_failed");
     assert_eq!(failed["failing_step"], "test -f ok.txt");
     assert!(failed["output_tail"].is_string());
-    assert!(!root.join(".wt/e-resume.start.json").exists());
-    assert!(!root.join(".wt/e-resume.json").exists());
+    assert!(root.join(".wt/e-resume.edit.json").is_file());
+    assert!(root.join(".wt/e-resume.start.json").is_file());
+    assert!(root.join(".wt/e-resume.report.json").is_file());
+    let fail_summary: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join(".wt/e-resume.json")).expect("gate_failed summary"),
+    )
+    .unwrap();
+    assert_eq!(fail_summary["outcome"], "gate_failed");
 
     std::fs::write(wt.join("ok.txt"), "now passing\n").unwrap();
     git(&wt, &["add", "ok.txt"]);
@@ -842,7 +848,11 @@ fn edit_finish_commits_again_after_gate_failure_and_handles_clean_worktree_with_
     assert_eq!(fail_out.status.code(), Some(1));
     let failed: serde_json::Value = serde_json::from_slice(&fail_out.stdout).unwrap();
     assert_eq!(failed["outcome"], "gate_failed");
-    assert!(!root.join(".wt/e-retry.json").exists());
+    let failed_summary: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join(".wt/e-retry.json")).unwrap())
+            .unwrap();
+    assert_eq!(failed_summary["outcome"], "gate_failed");
+    assert!(root.join(".wt/e-retry.edit.json").is_file());
     assert_eq!(
         git(&wt, &["show", "-s", "--format=%s", "HEAD"]),
         "feat: first attempt"
@@ -1267,9 +1277,20 @@ fn edit_finish_gate_failure_writes_and_replaces_log_without_report_start_or_summ
     assert!(log1.contains("echo step-before-fail"), "log1: {log1}");
     assert!(log1.contains("step-before-fail"), "log1: {log1}");
     assert!(log1.contains("first failure reason"), "log1: {log1}");
-    assert!(!root.join(".wt/e-fail-log.report.json").exists());
-    assert!(!root.join(".wt/e-fail-log.start.json").exists());
-    assert!(!root.join(".wt/e-fail-log.json").exists());
+    assert!(root.join(".wt/e-fail-log.start.json").is_file());
+    let report1: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join(".wt/e-fail-log.report.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report1["outcome"], "gate_failed");
+    let summary1: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join(".wt/e-fail-log.json")).unwrap())
+            .unwrap();
+    assert_eq!(summary1["outcome"], "gate_failed");
+    assert!(summary1["gate_failures"][0]
+        .as_str()
+        .unwrap()
+        .contains("first failure reason"));
 
     std::fs::write(wt.join("fail_msg.txt"), "second failure reason\n").unwrap();
     let fail2 = run_blyte(
@@ -1286,9 +1307,18 @@ fn edit_finish_gate_failure_writes_and_replaces_log_without_report_start_or_summ
     let log2 = std::fs::read_to_string(&log_path).unwrap();
     assert!(log2.contains("second failure reason"), "log2: {log2}");
     assert!(!log2.contains("first failure reason"), "log2: {log2}");
-    assert!(!root.join(".wt/e-fail-log.report.json").exists());
-    assert!(!root.join(".wt/e-fail-log.start.json").exists());
-    assert!(!root.join(".wt/e-fail-log.json").exists());
+    let summary2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join(".wt/e-fail-log.json")).unwrap())
+            .unwrap();
+    assert_eq!(summary2["outcome"], "gate_failed");
+    assert!(summary2["gate_failures"][0]
+        .as_str()
+        .unwrap()
+        .contains("second failure reason"));
+    assert!(!summary2["gate_failures"][0]
+        .as_str()
+        .unwrap()
+        .contains("first failure reason"));
 }
 
 #[test]
@@ -1384,7 +1414,7 @@ fn edit_finish_reports_error_naming_path_and_resumes_when_report_or_log_write_fa
         stderr.contains("e-write-err.report.json"),
         "stderr must name report path: {stderr}"
     );
-    assert!(!root.join(".wt/e-write-err.start.json").exists());
+    assert!(root.join(".wt/e-write-err.start.json").is_file());
     assert!(!root.join(".wt/e-write-err.json").exists());
 
     std::fs::remove_dir(&report_path).unwrap();
@@ -1403,7 +1433,7 @@ fn edit_finish_reports_error_naming_path_and_resumes_when_report_or_log_write_fa
         stderr_log.contains("e-write-err.log"),
         "stderr must name log path: {stderr_log}"
     );
-    assert!(!root.join(".wt/e-write-err.start.json").exists());
+    assert!(root.join(".wt/e-write-err.start.json").is_file());
     assert!(!root.join(".wt/e-write-err.json").exists());
 
     std::fs::remove_dir(&log_path).unwrap();
@@ -1510,7 +1540,13 @@ fn a_three_file_code_edit_passes_and_four_files_is_refused_before_the_gate() {
     );
     assert!(!marker.exists(), "gate must not run when out of scope");
     assert!(root.join(".wt/e-scope.edit.json").is_file());
-    assert!(!root.join(".wt/e-scope.json").exists());
+    assert!(root.join(".wt/e-scope.start.json").is_file());
+    assert!(root.join(".wt/e-scope.report.json").is_file());
+    let scope_summary: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join(".wt/e-scope.json")).expect("out_of_scope summary"),
+    )
+    .unwrap();
+    assert_eq!(scope_summary["outcome"], "out_of_scope");
 
     let start_three = run_blyte(
         root,
@@ -1638,7 +1674,15 @@ fn review_findings_come_back_once_then_the_edit_finishes() {
         findings[0]["text"],
         "Substitutes a hardcoded region when missing."
     );
-    assert!(!root.join(".wt/e-findings.json").exists());
+    let findings_summary: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join(".wt/e-findings.json"))
+            .expect("review_findings summary"),
+    )
+    .unwrap();
+    assert_eq!(findings_summary["outcome"], "review_findings");
+    assert_eq!(findings_summary["review_findings"][0]["file"], "src/app.rs");
+    assert_eq!(findings_summary["review_findings"][0]["line"], 1);
+    assert!(root.join(".wt/e-findings.report.json").is_file());
     assert!(root.join(".wt/e-findings.edit.json").is_file());
     assert!(root.join(".wt/e-findings.fixround.json").is_file());
     assert_eq!(server.calls.load(Ordering::SeqCst), 1);
@@ -1878,4 +1922,498 @@ fn finish_accepts_the_pointer_git_wrote() {
         serde_json::from_slice(&finish_out.stdout).expect("summary json");
     assert_eq!(summary["outcome"], "verified");
     assert!(root.join(".wt/e-ptr-ok.json").is_file());
+}
+
+struct RecordingRunner {
+    prompts: Arc<Mutex<Vec<String>>>,
+}
+
+impl RecordingRunner {
+    fn new() -> (Self, Arc<Mutex<Vec<String>>>) {
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                prompts: Arc::clone(&prompts),
+            },
+            prompts,
+        )
+    }
+}
+
+impl PromptRunner for RecordingRunner {
+    fn run(
+        &mut self,
+        prompt: &str,
+        _model: &str,
+        _emit: &(dyn Fn(EntryBody) + Sync),
+    ) -> Result<(), String> {
+        self.prompts.lock().unwrap().push(prompt.to_string());
+        Ok(())
+    }
+}
+
+fn make_recording_surface(root: PathBuf) -> (Surface, Arc<Mutex<Vec<String>>>) {
+    let (runner, prompts) = RecordingRunner::new();
+    let repo = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repo")
+        .to_string();
+    let session = Session::start(Box::new(runner), "test-model".to_string());
+    let mcp = Arc::new(blyte_cli::mcp::McpManager::empty_in(&root));
+    let surface = Surface {
+        surface_id: "s00000000000000aa".to_string(),
+        surface_name: repo.clone(),
+        root,
+        repo,
+        session,
+        session_id: "sess-direct-edit-recording".to_string(),
+        started_at: now_epoch(),
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
+        days: 14,
+        token: generate_token().unwrap(),
+        message_credential: generate_token().unwrap(),
+        open_codes: blyte_cli::serve::OpenCodes::new(),
+        requests: Arc::new(RequestsState::new()),
+        publisher: Arc::new(RealPublisher),
+        mcp,
+        reconcile_lock: Mutex::new(()),
+        reconcile_requested: std::sync::atomic::AtomicBool::new(false),
+    };
+    (surface, prompts)
+}
+
+fn wait_for_prompts(prompts: &Arc<Mutex<Vec<String>>>, expected: usize) -> Vec<String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        let current = prompts.lock().unwrap().clone();
+        if current.len() >= expected {
+            return current;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let got = prompts.lock().unwrap().clone();
+    panic!(
+        "timed out waiting for {expected} prompts; got {}: {got:?}",
+        got.len()
+    );
+}
+
+fn spawn_blyte_with_review(dir: &Path, args: &[&str], review_port: u16) -> std::process::Child {
+    let home = isolated_home();
+    Command::new(blyte_bin())
+        .args(args)
+        .current_dir(dir)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home)
+        .env("BLYTE_STATE_DIR", home.join("state"))
+        .env("BLYTE_NO_UPDATE_CHECK", "1")
+        .env("BLYTE_NO_KEEP_AWAKE", "1")
+        .env("BLYTE_USAGE_LOG", "off")
+        .env("BLYTE_ENV_FILE", "")
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("GOOGLE_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("OLLAMA_HOST")
+        .env_remove("OLLAMA_API_KEY")
+        .env(
+            "OPENAI_BASE_URL",
+            format!("http://127.0.0.1:{review_port}/v1"),
+        )
+        .env("OPENAI_API_KEY", "test")
+        .env("BLYTE_MODEL", "openai/gemini-3.8-flash")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("blyte failed to spawn")
+}
+
+#[test]
+fn edit_finish_writes_start_record_before_gate_and_shows_in_running() {
+    let sync_dir = TempDir::new().unwrap();
+    let started_marker = sync_dir.path().join("gate.started");
+    let release_marker = sync_dir.path().join("gate.release");
+    let gate_cmd = format!(
+        "touch '{}' && until [ -f '{}' ]; do sleep 0.02; done",
+        started_marker.display(),
+        release_marker.display()
+    );
+    let repo = setup_repo(&format!("[dispatch]\ngate = \"{gate_cmd}\"\n"));
+    let root = repo.path();
+
+    let start_out = run_blyte(
+        root,
+        &[
+            "edit-start",
+            "e-running",
+            "--task",
+            "Background edit while gate runs",
+        ],
+    );
+    assert!(start_out.status.success());
+    let wt = root.join(".wt/e-running");
+    std::fs::write(wt.join("README.md"), "updated while running\n").unwrap();
+
+    let child = spawn_blyte_with_review(
+        root,
+        &[
+            "edit-finish",
+            "e-running",
+            "--message",
+            "feat: background running check",
+            "--request",
+            "req-bg-running",
+            "--surface",
+            "s00000000000000aa",
+            "--started-by",
+            "peer-a",
+        ],
+        default_clean_review_port(),
+    );
+    let child_pid = child.id();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !started_marker.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(started_marker.exists(), "gate never started");
+
+    let start_path = root.join(".wt/e-running.start.json");
+    assert!(
+        start_path.is_file(),
+        ".start.json must exist before gate runs"
+    );
+    let start_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&start_path).unwrap()).unwrap();
+    assert_eq!(start_val["id"], "e-running");
+    assert_eq!(start_val["pid"], child_pid);
+    assert_eq!(start_val["request"], "req-bg-running");
+    assert_eq!(start_val["surface"], "s00000000000000aa");
+    assert_eq!(start_val["started_by"], "peer-a");
+    assert_eq!(start_val["kind"], "edit");
+    assert!(start_val["started_at"].as_u64().unwrap() > 0);
+    assert!(!root.join(".wt/e-running.json").exists());
+    assert!(!root.join(".wt/e-running.report.json").exists());
+
+    let live_during = blyte_cli::live_runs::collect(root, now_epoch() + 1, 14).unwrap();
+    assert_eq!(
+        live_during.running.len(),
+        1,
+        "running: {:?}",
+        live_during.running
+    );
+    assert_eq!(live_during.running[0].id, "e-running");
+    assert_eq!(
+        live_during.running[0].request.as_deref(),
+        Some("req-bg-running")
+    );
+    assert!(live_during.running[0].gate_running);
+    assert!(live_during.runs.is_empty());
+
+    std::fs::write(&release_marker, "go\n").unwrap();
+    let out = child.wait_with_output().expect("wait edit-finish");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let live_after = blyte_cli::live_runs::collect(root, now_epoch() + 2, 14).unwrap();
+    assert!(live_after.running.is_empty());
+    assert_eq!(live_after.runs.len(), 1);
+    assert_eq!(live_after.runs[0].id, "e-running");
+    assert_eq!(live_after.runs[0].outcome, "verified");
+}
+
+#[test]
+fn edit_finish_gate_failed_reports_via_run_results_and_rereports_verified_on_retry() {
+    let repo =
+        setup_repo("[dispatch]\ngate = \"test -f ok.txt || (echo missing ok.txt >&2; exit 1)\"\n");
+    let root = repo.path();
+
+    let start_out = run_blyte(root, &["edit-start", "e-rr-gate", "--task", "Add ok.txt"]);
+    assert!(start_out.status.success());
+    let wt = root.join(".wt/e-rr-gate");
+    std::fs::write(wt.join("draft.txt"), "not ready\n").unwrap();
+
+    let fail_out = run_blyte(
+        root,
+        &[
+            "edit-finish",
+            "e-rr-gate",
+            "--message",
+            "feat: initial attempt",
+            "--request",
+            "req-rr-gate",
+            "--surface",
+            "s00000000000000aa",
+        ],
+    );
+    assert_eq!(fail_out.status.code(), Some(1));
+    assert!(root.join(".wt/e-rr-gate.edit.json").is_file());
+    assert!(root.join(".wt/e-rr-gate.start.json").is_file());
+    assert!(root.join(".wt/e-rr-gate.report.json").is_file());
+    assert!(root.join(".wt/e-rr-gate.json").is_file());
+    assert_eq!(
+        blyte_agent::sandbox::open_edit_worktrees(root).unwrap(),
+        vec![wt.clone()]
+    );
+
+    let (surface, prompts) = make_recording_surface(root.to_path_buf());
+    blyte_cli::run_results::report_finished_runs(&surface).unwrap();
+
+    let got_prompts = wait_for_prompts(&prompts, 1);
+    assert_eq!(got_prompts.len(), 1);
+    assert!(
+        got_prompts[0].contains("Run e-rr-gate did not pass: gate_failed."),
+        "prompt: {}",
+        got_prompts[0]
+    );
+    assert!(
+        got_prompts[0].contains("missing ok.txt"),
+        "prompt must include gate failure tail: {}",
+        got_prompts[0]
+    );
+    assert!(
+        got_prompts[0].contains("edit-finish e-rr-gate"),
+        "prompt must guide direct-edit retry: {}",
+        got_prompts[0]
+    );
+
+    let marker_path = root.join(".wt/e-rr-gate.reported.json");
+    assert!(marker_path.is_file());
+    let marker1: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&marker_path).unwrap()).unwrap();
+    assert_eq!(marker1["outcome"], "gate_failed");
+
+    std::fs::write(wt.join("ok.txt"), "fixed\n").unwrap();
+    let pass_out = run_blyte(
+        root,
+        &[
+            "edit-finish",
+            "e-rr-gate",
+            "--message",
+            "fix: add ok.txt",
+            "--request",
+            "req-rr-gate",
+            "--surface",
+            "s00000000000000aa",
+        ],
+    );
+    assert_eq!(
+        pass_out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&pass_out.stdout),
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    assert!(
+        !marker_path.exists(),
+        "retry must clear previous .reported.json"
+    );
+    assert!(blyte_agent::sandbox::open_edit_worktrees(root)
+        .unwrap()
+        .is_empty());
+
+    blyte_cli::run_results::report_finished_runs(&surface).unwrap();
+    let marker2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&marker_path).unwrap()).unwrap();
+    assert_eq!(marker2["outcome"], "verified");
+
+    let entries = surface.session.entries_after(0, std::time::Duration::ZERO);
+    let decisions: Vec<_> = entries
+        .iter()
+        .filter_map(|e| match &e.body {
+            EntryBody::Decision { run, action, note } if run == "e-rr-gate" => {
+                Some((action.as_str(), note.as_deref().unwrap_or("")))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(decisions.len(), 2, "decisions: {decisions:?}");
+    assert!(decisions[0].1.contains("gate_failed"));
+    assert!(decisions[1].1.contains("verified"));
+    assert_eq!(prompts.lock().unwrap().len(), 1);
+
+    let combined = maybe_combine(&surface, "req-rr-gate").unwrap();
+    assert!(combined, "verified retry must auto-combine");
+    surface.requests.wait_for_idle("req-rr-gate");
+    assert!(root.join(".wt/combined/req-rr-gate.json").is_file());
+}
+
+#[test]
+fn edit_finish_review_findings_reports_via_run_results_and_rereports_on_retry() {
+    let repo = setup_repo("[dispatch]\ngate = \"true\"\n");
+    let root = repo.path();
+
+    let findings_reply = serde_json::json!({
+        "concerns": [{
+            "file": "src/app.rs",
+            "line": 1,
+            "text": "Avoid hardcoded default region."
+        }],
+        "fallbacks": []
+    })
+    .to_string();
+    let findings_server = MockReviewServer::start(MockReviewReply::Ok(findings_reply));
+    let clean_server = MockReviewServer::start(MockReviewReply::Ok(
+        r#"{"concerns": [], "fallbacks": []}"#.to_string(),
+    ));
+
+    let start_out = run_blyte_with_review(
+        root,
+        &[
+            "edit-start",
+            "e-rr-review",
+            "--task",
+            "Update `src/app.rs`.",
+        ],
+        findings_server.port,
+    );
+    assert!(start_out.status.success());
+    let wt = root.join(".wt/e-rr-review");
+    std::fs::create_dir_all(wt.join("src")).unwrap();
+    std::fs::write(
+        wt.join("src/app.rs"),
+        "pub fn region(r: Option<&str>) -> &str { r.unwrap_or(\"us\") }\n",
+    )
+    .unwrap();
+
+    let first = run_blyte_with_review(
+        root,
+        &[
+            "edit-finish",
+            "e-rr-review",
+            "--message",
+            "feat: add region helper",
+            "--request",
+            "req-rr-review",
+            "--surface",
+            "s00000000000000aa",
+        ],
+        findings_server.port,
+    );
+    assert_eq!(first.status.code(), Some(1));
+    assert!(root.join(".wt/e-rr-review.edit.json").is_file());
+    assert!(root.join(".wt/e-rr-review.json").is_file());
+    assert!(root.join(".wt/e-rr-review.report.json").is_file());
+
+    let (surface, prompts) = make_recording_surface(root.to_path_buf());
+    blyte_cli::run_results::report_finished_runs(&surface).unwrap();
+
+    let got_prompts = wait_for_prompts(&prompts, 1);
+    assert_eq!(got_prompts.len(), 1);
+    assert!(
+        got_prompts[0].contains("Run e-rr-review did not pass: review_findings."),
+        "prompt: {}",
+        got_prompts[0]
+    );
+    assert!(
+        got_prompts[0].contains("src/app.rs:1"),
+        "prompt must include finding location: {}",
+        got_prompts[0]
+    );
+    assert!(
+        got_prompts[0].contains("Avoid hardcoded default region."),
+        "prompt must include finding text: {}",
+        got_prompts[0]
+    );
+    assert!(
+        got_prompts[0].contains("edit-finish e-rr-review"),
+        "prompt must instruct edit-finish retry: {}",
+        got_prompts[0]
+    );
+
+    let marker_path = root.join(".wt/e-rr-review.reported.json");
+    let marker1: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&marker_path).unwrap()).unwrap();
+    assert_eq!(marker1["outcome"], "review_findings");
+
+    std::fs::write(
+        wt.join("src/app.rs"),
+        "pub fn region(r: Option<&str>) -> Option<&str> { r }\n",
+    )
+    .unwrap();
+    let second = run_blyte_with_review(
+        root,
+        &[
+            "edit-finish",
+            "e-rr-review",
+            "--message",
+            "fix: return Option instead of default",
+            "--request",
+            "req-rr-review",
+            "--surface",
+            "s00000000000000aa",
+        ],
+        clean_server.port,
+    );
+    assert_eq!(
+        second.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(
+        !marker_path.exists(),
+        "second edit-finish must clear previous .reported.json"
+    );
+
+    blyte_cli::run_results::report_finished_runs(&surface).unwrap();
+    let marker2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&marker_path).unwrap()).unwrap();
+    assert_eq!(marker2["outcome"], "verified");
+    assert_eq!(prompts.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn edit_finish_out_of_scope_reports_via_run_results() {
+    let repo = setup_repo("[dispatch]\ngate = \"true\"\n");
+    let root = repo.path();
+
+    let start_out = run_blyte(
+        root,
+        &["edit-start", "e-rr-scope", "--task", "Change four files"],
+    );
+    assert!(start_out.status.success());
+    let wt = root.join(".wt/e-rr-scope");
+    std::fs::create_dir_all(wt.join("src")).unwrap();
+    for f in ["a.rs", "b.rs", "c.rs", "d.rs"] {
+        std::fs::write(wt.join("src").join(f), "pub fn x() -> i32 { 1 }\n").unwrap();
+    }
+
+    let out = run_blyte(
+        root,
+        &[
+            "edit-finish",
+            "e-rr-scope",
+            "--message",
+            "feat: four files",
+            "--request",
+            "req-rr-scope",
+            "--surface",
+            "s00000000000000aa",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2));
+
+    let (surface, prompts) = make_recording_surface(root.to_path_buf());
+    blyte_cli::run_results::report_finished_runs(&surface).unwrap();
+
+    let got_prompts = wait_for_prompts(&prompts, 1);
+    assert_eq!(got_prompts.len(), 1);
+    assert!(
+        got_prompts[0].contains("Run e-rr-scope did not pass: out_of_scope."),
+        "prompt: {}",
+        got_prompts[0]
+    );
+    assert!(
+        got_prompts[0].contains("direct edits are for documentation or up to three files"),
+        "prompt: {}",
+        got_prompts[0]
+    );
 }

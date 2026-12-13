@@ -474,6 +474,36 @@ fn write_and_edit_allow_open_direct_edit_worktrees_only() {
         assert_eq!(approver.take_calls().len(), 1);
     }
 
+    std::fs::write(wt_dir.join("X.json"), "{\"outcome\":\"gate_failed\"}\n").unwrap();
+    let r = execute(
+        root,
+        &shell,
+        &fs,
+        "write",
+        &json!({ "path": ".wt/X/src/retry_fix.rs", "content": "pub fn fix() {}\n" }),
+    );
+    assert!(
+        !r.is_error,
+        "retryable failed edit worktree must stay writable: {}",
+        r.content
+    );
+    assert!(approver.take_calls().is_empty());
+
+    std::fs::write(wt_dir.join("X.json"), "{\"outcome\":\"review_findings\"}\n").unwrap();
+    let r = execute(
+        root,
+        &shell,
+        &fs,
+        "write",
+        &json!({ "path": ".wt/X/src/review_fix.rs", "content": "pub fn fix2() {}\n" }),
+    );
+    assert!(
+        !r.is_error,
+        "review_findings edit worktree must stay writable: {}",
+        r.content
+    );
+    assert!(approver.take_calls().is_empty());
+
     std::fs::write(wt_dir.join("X.json"), "{}\n").unwrap();
     let r = execute(
         root,
