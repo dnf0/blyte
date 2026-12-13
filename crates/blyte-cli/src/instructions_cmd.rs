@@ -83,7 +83,7 @@ pub fn render_with_sandbox(
                 .get("properties")
                 .and_then(|v| v.as_object())
             {
-                for prop in ["unsandboxed", "reason"] {
+                for prop in ["unsandboxed", "reason", "background"] {
                     if let Some(desc) = props
                         .get(prop)
                         .and_then(|v| v.get("description"))

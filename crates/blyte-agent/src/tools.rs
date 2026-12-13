@@ -92,6 +92,294 @@ pub trait SummaryToolAccess: Send + Sync {
     }
 }
 
+/// Completion payload delivered when a background `bash` command finishes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundBashCompletion {
+    pub job_id: String,
+    pub command: String,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub output_path: PathBuf,
+    pub output_tail: String,
+    pub truncated: bool,
+    pub unsandboxed: bool,
+    pub request_id: Option<String>,
+}
+
+/// Metadata returned synchronously when a background `bash` command is spawned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundBashStarted {
+    pub job_id: String,
+    pub output_path: PathBuf,
+}
+
+/// Surface-installed backend for `bash(..., background: true)`.
+///
+/// Exposed only in [`ToolMode::Conversation`] when installed by a surface or caller with a
+/// completion notification sink; implementer and research runners leave this unset so their
+/// `bash` tool stays strictly synchronous.
+pub trait BackgroundBash: Send + Sync {
+    fn start(
+        &self,
+        cmd: std::process::Command,
+        command_text: &str,
+        root: &Path,
+        unsandboxed: bool,
+        request_id: Option<String>,
+    ) -> Result<BackgroundBashStarted, String>;
+}
+
+const BACKGROUND_BASH_TAIL_BYTES: usize = 16 * 1024;
+
+struct BackgroundTailBuffer {
+    buf: std::collections::VecDeque<u8>,
+    cap: usize,
+    truncated: bool,
+}
+
+impl BackgroundTailBuffer {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: std::collections::VecDeque::new(),
+            cap,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() || self.cap == 0 {
+            return;
+        }
+        if chunk.len() >= self.cap {
+            if !self.buf.is_empty() || chunk.len() > self.cap {
+                self.truncated = true;
+            }
+            self.buf.clear();
+            self.buf.extend(&chunk[chunk.len() - self.cap..]);
+        } else {
+            let overflow = (self.buf.len() + chunk.len()).saturating_sub(self.cap);
+            if overflow > 0 {
+                self.buf.drain(..overflow);
+                self.truncated = true;
+            }
+            self.buf.extend(chunk);
+        }
+    }
+
+    fn into_string_lossy(self) -> (String, bool) {
+        let raw: Vec<u8> = self.buf.into_iter().collect();
+        let slice = if self.truncated {
+            let mut skip = 0;
+            while skip < raw.len() && skip < 3 && (raw[skip] & 0xC0) == 0x80 {
+                skip += 1;
+            }
+            &raw[skip..]
+        } else {
+            &raw[..]
+        };
+        (String::from_utf8_lossy(slice).into_owned(), self.truncated)
+    }
+}
+
+/// Default [`BackgroundBash`] implementation that spawns the command in its own process group,
+/// tees combined stdout/stderr to a log file, and invokes a completion callback on exit.
+pub struct CallbackBackgroundBash {
+    output_dir: Option<PathBuf>,
+    next_id: std::sync::atomic::AtomicU64,
+    on_complete: Arc<dyn Fn(BackgroundBashCompletion) + Send + Sync>,
+}
+
+impl CallbackBackgroundBash {
+    /// Creates a new callback-backed background bash runner.
+    pub fn new<F>(on_complete: F) -> Self
+    where
+        F: Fn(BackgroundBashCompletion) + Send + Sync + 'static,
+    {
+        Self {
+            output_dir: None,
+            next_id: std::sync::atomic::AtomicU64::new(1),
+            on_complete: Arc::new(on_complete),
+        }
+    }
+
+    /// Overrides the directory where background command log files are written.
+    pub fn with_output_dir(mut self, dir: PathBuf) -> Self {
+        self.output_dir = Some(dir);
+        self
+    }
+
+    fn resolve_output_path(&self, root: &Path, job_id: &str) -> PathBuf {
+        if let Some(ref dir) = self.output_dir {
+            dir.join(format!("bash-{job_id}.log"))
+        } else if crate::sandbox::is_git_repository(root) {
+            root.join(".wt").join(format!("bash-{job_id}.log"))
+        } else if let Some(store) = blyte_run_store() {
+            store.join(format!("bash-{job_id}.log"))
+        } else {
+            std::env::temp_dir().join(format!("blyte-bash-{}-{job_id}.log", std::process::id()))
+        }
+    }
+}
+
+fn spawn_background_log_drainer<R: std::io::Read + Send + 'static>(
+    mut reader: R,
+    log_file: Arc<std::sync::Mutex<std::fs::File>>,
+    tail: Arc<std::sync::Mutex<BackgroundTailBuffer>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        use std::io::Write;
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let chunk = &buf[..n];
+                    if let Ok(mut file) = log_file.lock() {
+                        let _ = file.write_all(chunk);
+                    }
+                    if let Ok(mut t) = tail.lock() {
+                        t.push(chunk);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    })
+}
+
+impl BackgroundBash for CallbackBackgroundBash {
+    fn start(
+        &self,
+        mut cmd: std::process::Command,
+        command_text: &str,
+        root: &Path,
+        unsandboxed: bool,
+        request_id: Option<String>,
+    ) -> Result<BackgroundBashStarted, String> {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let seq = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let job_id = format!("bg-{seq}");
+        let output_path = self.resolve_output_path(root, &job_id);
+        if let Some(parent) = output_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            }
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&output_path)
+            .map_err(|e| format!("cannot open {}: {e}", output_path.display()))?;
+
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+
+        let started = std::time::Instant::now();
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn background command: {e}"))?;
+        let log_file = Arc::new(std::sync::Mutex::new(file));
+        let tail = Arc::new(std::sync::Mutex::new(BackgroundTailBuffer::new(
+            BACKGROUND_BASH_TAIL_BYTES,
+        )));
+
+        let out_handle = child
+            .stdout
+            .take()
+            .map(|r| spawn_background_log_drainer(r, Arc::clone(&log_file), Arc::clone(&tail)));
+        let err_handle = child
+            .stderr
+            .take()
+            .map(|r| spawn_background_log_drainer(r, Arc::clone(&log_file), Arc::clone(&tail)));
+
+        let on_complete = Arc::clone(&self.on_complete);
+        let mon_job_id = job_id.clone();
+        let mon_command = command_text.to_string();
+        let mon_root = root.to_path_buf();
+        let mon_output_path = output_path.clone();
+
+        std::thread::Builder::new()
+            .name(format!("blyte-bg-bash-{job_id}"))
+            .spawn(move || {
+                let exit_code = match child.wait() {
+                    Ok(status) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::process::ExitStatusExt;
+                            status
+                                .code()
+                                .or_else(|| status.signal().map(|s| 128 + s))
+                                .unwrap_or(1)
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            status.code().unwrap_or(1)
+                        }
+                    }
+                    Err(_) => 1,
+                };
+                if let Some(h) = out_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = err_handle {
+                    let _ = h.join();
+                }
+                if let Ok(mut f) = log_file.lock() {
+                    let _ = f.flush();
+                }
+                let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let (raw_tail, truncated) = match Arc::try_unwrap(tail) {
+                    Ok(mutex) => mutex
+                        .into_inner()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .into_string_lossy(),
+                    Err(shared) => {
+                        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        let taken = std::mem::replace(&mut *guard, BackgroundTailBuffer::new(0));
+                        taken.into_string_lossy()
+                    }
+                };
+                let (safe_command, safe_tail) = match crate::redact::Redactor::for_root(&mon_root) {
+                    Ok(redactor) => (
+                        redactor.apply(&mon_command),
+                        redactor.apply(&bound_output(raw_tail.trim_end())),
+                    ),
+                    Err(err) => (mon_command, format!("[output withheld: {err}]")),
+                };
+                on_complete(BackgroundBashCompletion {
+                    job_id: mon_job_id,
+                    command: safe_command,
+                    exit_code,
+                    duration_ms,
+                    output_path: mon_output_path,
+                    output_tail: safe_tail,
+                    truncated,
+                    unsandboxed,
+                    request_id,
+                });
+            })
+            .map_err(|e| format!("failed to spawn background command monitor: {e}"))?;
+
+        Ok(BackgroundBashStarted {
+            job_id,
+            output_path,
+        })
+    }
+}
+
 /// Returns the compact `update_summary` [`ToolSpec`] exposed in conversation mode.
 pub fn update_summary_tool_spec() -> ToolSpec {
     ToolSpec {
@@ -312,6 +600,8 @@ static GLOBAL_BROWSER_TOOLS: std::sync::RwLock<Option<Arc<dyn BrowserToolAccess>
     std::sync::RwLock::new(None);
 static GLOBAL_SUMMARY_TOOLS: std::sync::RwLock<Option<Arc<dyn SummaryToolAccess>>> =
     std::sync::RwLock::new(None);
+static GLOBAL_BACKGROUND_BASH: std::sync::RwLock<Option<Arc<dyn BackgroundBash>>> =
+    std::sync::RwLock::new(None);
 pub type RequestIdMinter = Arc<dyn Fn() -> String + Send + Sync>;
 
 #[derive(Clone)]
@@ -331,6 +621,7 @@ thread_local! {
     static WEB_TOOLS: std::cell::RefCell<Option<Option<Arc<dyn WebToolAccess>>>> = const { std::cell::RefCell::new(None) };
     static BROWSER_TOOLS: std::cell::RefCell<Option<Option<Arc<dyn BrowserToolAccess>>>> = const { std::cell::RefCell::new(None) };
     static SUMMARY_TOOLS: std::cell::RefCell<Option<Option<Arc<dyn SummaryToolAccess>>>> = const { std::cell::RefCell::new(None) };
+    static BACKGROUND_BASH: std::cell::RefCell<Option<Option<Arc<dyn BackgroundBash>>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Absolute, canonical directories where `write` and `edit` may write without user approval.
@@ -896,6 +1187,65 @@ impl SummaryToolsGuard {
 impl Drop for SummaryToolsGuard {
     fn drop(&mut self) {
         restore_summary_tools_override(self.prev.take());
+    }
+}
+
+pub fn set_global_background_bash(handler: Option<Arc<dyn BackgroundBash>>) {
+    match GLOBAL_BACKGROUND_BASH.write() {
+        Ok(mut lock) => *lock = handler,
+        Err(poisoned) => *poisoned.into_inner() = handler,
+    }
+}
+
+fn read_global_background_bash(
+    lock: &std::sync::RwLock<Option<Arc<dyn BackgroundBash>>>,
+) -> Result<Option<Arc<dyn BackgroundBash>>, String> {
+    lock.read()
+        .map(|r| r.clone())
+        .map_err(|e| format!("global background bash lock is poisoned: {e}"))
+}
+
+pub fn global_background_bash() -> Result<Option<Arc<dyn BackgroundBash>>, String> {
+    read_global_background_bash(&GLOBAL_BACKGROUND_BASH)
+}
+
+pub fn set_background_bash(handler: Option<Arc<dyn BackgroundBash>>) {
+    BACKGROUND_BASH.with(|cell| *cell.borrow_mut() = Some(handler));
+}
+
+pub fn background_bash_override() -> Option<Option<Arc<dyn BackgroundBash>>> {
+    BACKGROUND_BASH.with(|cell| cell.borrow().clone())
+}
+
+pub fn restore_background_bash_override(prev: Option<Option<Arc<dyn BackgroundBash>>>) {
+    BACKGROUND_BASH.with(|cell| *cell.borrow_mut() = prev);
+}
+
+pub fn background_bash() -> Result<Option<Arc<dyn BackgroundBash>>, String> {
+    if let Some(local) = BACKGROUND_BASH.with(|cell| cell.borrow().clone()) {
+        return Ok(local);
+    }
+    global_background_bash()
+}
+
+/// Thread-local RAII guard that installs a [`BackgroundBash`] override and restores the
+/// previous thread-local override on drop.
+pub struct BackgroundBashGuard {
+    prev: Option<Option<Arc<dyn BackgroundBash>>>,
+}
+
+impl BackgroundBashGuard {
+    /// Installs `handler` on the current thread and returns a guard that restores the previous override.
+    pub fn enter(handler: Option<Arc<dyn BackgroundBash>>) -> Self {
+        let prev = background_bash_override();
+        set_background_bash(handler);
+        Self { prev }
+    }
+}
+
+impl Drop for BackgroundBashGuard {
+    fn drop(&mut self) {
+        restore_background_bash_override(self.prev.take());
     }
 }
 
@@ -1634,20 +1984,72 @@ pub fn available_binaries(shell: &dyn Shell, root: &Path) -> Result<Vec<String>,
     shell.available_binaries(root, &all)
 }
 
-fn bash_description() -> String {
-    format!(
-        "Run a shell command in the workspace and wait for it to finish. \
-         Commands run to completion (up to {}s). \
-         A background job started with its output redirected keeps running after the command \
-         returns, and nothing reports when it exits. \
-         Output over {} characters or {} lines is elided in the middle. \
-         To find files or search file contents use the `glob` and `grep` tools, not \
-         `find`, `grep -r` or `rg` in the shell; they respect .gitignore, are capped \
-         and cannot hang.",
-        COMMAND_TIMEOUT.as_secs(),
-        MAX_OUTPUT_CHARS,
-        SMALL_OUTPUT_LINE_CEILING
-    )
+fn bash_description(allow_background: bool) -> String {
+    if allow_background {
+        format!(
+            "Run a shell command in the workspace and wait for it to finish (up to {}s), or pass \
+             `background: true` for long-running commands (such as `cargo install`, full builds, \
+             test suites, or cleanup scripts) to start the command in the background and return \
+             immediately with its job id and log path instead of blocking the chat turn; you will \
+             be notified when it exits with its exit code, duration, and output tail. \
+             Output over {} characters or {} lines is elided in the middle. \
+             To find files or search file contents use the `glob` and `grep` tools, not \
+             `find`, `grep -r` or `rg` in the shell; they respect .gitignore, are capped \
+             and cannot hang.",
+            COMMAND_TIMEOUT.as_secs(),
+            MAX_OUTPUT_CHARS,
+            SMALL_OUTPUT_LINE_CEILING
+        )
+    } else {
+        format!(
+            "Run a shell command in the workspace and wait for it to finish. \
+             Commands run to completion (up to {}s). \
+             A background job started with its output redirected keeps running after the command \
+             returns, and nothing reports when it exits. \
+             Output over {} characters or {} lines is elided in the middle. \
+             To find files or search file contents use the `glob` and `grep` tools, not \
+             `find`, `grep -r` or `rg` in the shell; they respect .gitignore, are capped \
+             and cannot hang.",
+            COMMAND_TIMEOUT.as_secs(),
+            MAX_OUTPUT_CHARS,
+            SMALL_OUTPUT_LINE_CEILING
+        )
+    }
+}
+
+fn bash_parameters(allow_unsandboxed: bool, allow_background: bool) -> Value {
+    let mut properties = serde_json::Map::new();
+    properties.insert("command".into(), json!({"type": "string"}));
+    if allow_unsandboxed {
+        properties.insert(
+            "unsandboxed".into(),
+            json!({
+                "type": "boolean",
+                "description": "Run this one command outside the sandbox, with the user's network and credentials. It runs only if the user approves it."
+            }),
+        );
+        properties.insert(
+            "reason".into(),
+            json!({
+                "type": "string",
+                "description": "One line telling the user why the command must leave the sandbox."
+            }),
+        );
+    }
+    if allow_background {
+        properties.insert(
+            "background".into(),
+            json!({
+                "type": "boolean",
+                "description": "Run a long-running command in the background and return immediately with its job id and output log path instead of blocking the chat turn; you will be notified when it exits. Defaults to false."
+            }),
+        );
+    }
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": ["command"]
+    })
 }
 
 pub fn specs() -> Vec<ToolSpec> {
@@ -1667,6 +2069,8 @@ pub fn specs_for_mode(include_mcp: bool) -> Result<Vec<ToolSpec>, String> {
 }
 
 pub fn specs_for_tool_mode(mode: ToolMode) -> Result<Vec<ToolSpec>, String> {
+    let allow_background_bash = mode.allows_surface_tools() && background_bash()?.is_some();
+    let allow_unsandboxed = approval().is_some();
     let mut tools = vec![
         ToolSpec {
             name: "read".into(),
@@ -1694,27 +2098,8 @@ pub fn specs_for_tool_mode(mode: ToolMode) -> Result<Vec<ToolSpec>, String> {
         },
         ToolSpec {
             name: "bash".into(),
-            description: bash_description(),
-            parameters: if approval().is_some() {
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "command": {"type": "string"},
-                        "unsandboxed": {
-                            "type": "boolean",
-                            "description": "Run this one command outside the sandbox, with the user's network and credentials. It runs only if the user approves it."
-                        },
-                        "reason": {
-                            "type": "string",
-                            "description": "One line telling the user why the command must leave the sandbox."
-                        }
-                    },
-                    "required": ["command"]
-                })
-            } else {
-                json!({"type":"object","properties":{
-                    "command":{"type":"string"}},"required":["command"]})
-            },
+            description: bash_description(allow_background_bash),
+            parameters: bash_parameters(allow_unsandboxed, allow_background_bash),
         },
         ToolSpec {
             name: "glob".into(),
@@ -2202,7 +2587,84 @@ fn execute_unbounded(
                 .get("unsandboxed")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if unsandboxed {
+            let background = match args.get("background") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return ToolOutcome::err("`background` must be a boolean"),
+            };
+            if background {
+                if !allow_mcp {
+                    return ToolOutcome::err(
+                        "background bash execution is only available on interactive surfaces",
+                    );
+                }
+                let handler = match background_bash() {
+                    Ok(Some(h)) => h,
+                    Ok(None) => {
+                        return ToolOutcome::err(
+                            "background bash execution is not available in this run (no completion notification sink is configured)",
+                        );
+                    }
+                    Err(e) => return ToolOutcome::err(e),
+                };
+                let banner = if unsandboxed {
+                    let Some(cfg) = approval() else {
+                        return ToolOutcome::err(
+                            "this run cannot run commands outside the sandbox",
+                        );
+                    };
+                    let reason_raw = s("reason");
+                    let reason = reason_raw.trim();
+                    if reason.is_empty() {
+                        return ToolOutcome::err(
+                            "give a one-line reason with an unsandboxed command",
+                        );
+                    }
+                    if let Some(rule) = matching_rule(&command, &cfg.rules) {
+                        Some(format!(
+                            "started outside the sandbox (allowed by rule \"{rule}\")"
+                        ))
+                    } else {
+                        match cfg.approver.ask(&command, reason) {
+                            Approval::Approved => Some(
+                                "started outside the sandbox (approved by the user)".to_string(),
+                            ),
+                            Approval::Denied => {
+                                return ToolOutcome::err(
+                                    "the user refused this command; it was not run. Do not try to run it another way.",
+                                );
+                            }
+                            Approval::Unavailable => {
+                                return ToolOutcome::err(
+                                    "nobody can approve a command in this run, so it was not run",
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    None
+                };
+                let prepared_cmd = match shell.build_background_command(&command, root, unsandboxed)
+                {
+                    Ok(cmd) => cmd,
+                    Err(e) => return ToolOutcome::err(e),
+                };
+                let request_id = blyte_request();
+                match handler.start(prepared_cmd, &command, root, unsandboxed, request_id) {
+                    Ok(started) => {
+                        let msg = format!(
+                            "started background command {}; output: {}. You will be notified when it exits.",
+                            started.job_id,
+                            started.output_path.display()
+                        );
+                        match banner {
+                            Some(b) => ToolOutcome::ok(format!("{b}\n{msg}")),
+                            None => ToolOutcome::ok(msg),
+                        }
+                    }
+                    Err(e) => ToolOutcome::err(e),
+                }
+            } else if unsandboxed {
                 let Some(cfg) = approval() else {
                     return ToolOutcome::err("this run cannot run commands outside the sandbox");
                 };

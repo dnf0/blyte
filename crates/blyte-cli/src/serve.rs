@@ -8067,6 +8067,7 @@ where
                     return 1;
                 }
             }
+            s.set_mcp_manager(Arc::clone(&mcp));
             s.set_permission_mode(initial_mode);
             s
         }

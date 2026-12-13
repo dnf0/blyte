@@ -2047,6 +2047,7 @@
       switch (eventKind) {
         case "combine_ok":
         case "land_ok":
+        case "bash_ok":
           return "harness-pass";
         case "review_flagged":
         case "land_declined":
@@ -2054,6 +2055,7 @@
         case "combine_failed":
         case "land_failed":
         case "run_failed":
+        case "bash_failed":
           return "harness-fail";
         case "research_done":
           return "harness-research";
