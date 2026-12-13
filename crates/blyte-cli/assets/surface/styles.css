@@ -4121,6 +4121,8 @@
 
     .map-running-item {
       width: 100%;
+      min-width: 0;
+      overflow: hidden;
       text-align: left;
       padding: 8px 10px;
       border-radius: 6px;
@@ -4145,7 +4147,9 @@
       align-items: center;
       justify-content: space-between;
       gap: 8px;
+      width: 100%;
       min-width: 0;
+      overflow: hidden;
     }
 
     .map-running-title-wrap {
@@ -4154,9 +4158,21 @@
       gap: 6px;
       min-width: 0;
       flex: 1;
+      overflow: hidden;
+    }
+
+    .map-running-title-wrap .run-id {
+      flex: 0 1 auto;
+      min-width: 0;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
 
     .map-running-title {
+      flex: 1 1 auto;
+      min-width: 0;
       font-size: 12.5px;
       font-weight: 600;
       color: var(--color-strong);
