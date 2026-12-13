@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -414,6 +415,89 @@ pub fn land_check_lock_path(root: &Path) -> PathBuf {
         .join(format!("{LAND_CHECK_WORKTREE_NAME}.lock"))
 }
 
+const LAND_LOCK_INITIAL_POLL: Duration = Duration::from_millis(10);
+const LAND_LOCK_MAX_POLL: Duration = Duration::from_millis(50);
+
+thread_local! {
+    static HELD_LAND_LOCKS: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
+}
+
+struct LandLockGuard {
+    held_key: Option<PathBuf>,
+    _guard: Option<crate::clean::WorktreeLockGuard>,
+}
+
+impl Drop for LandLockGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.held_key.take() {
+            HELD_LAND_LOCKS.with(|held| {
+                held.borrow_mut().remove(&key);
+            });
+        }
+        self._guard.take();
+    }
+}
+
+fn canonical_lock_key(lock_path: &Path) -> PathBuf {
+    if let Ok(canon) = lock_path.canonicalize() {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (lock_path.parent(), lock_path.file_name()) {
+        if let Ok(canon_parent) = parent.canonicalize() {
+            return canon_parent.join(name);
+        }
+    }
+    lock_path.to_path_buf()
+}
+
+fn resolve_land_lock_path(root: &Path) -> PathBuf {
+    match resolve_main_checkout(root) {
+        Ok(main_checkout) => land_check_lock_path(&main_checkout),
+        Err(_) => land_check_lock_path(root),
+    }
+}
+
+fn acquire_land_lock_at(lock_path: &Path, timeout: Duration) -> Result<LandLockGuard, String> {
+    let pre_key = canonical_lock_key(lock_path);
+    let already_held = HELD_LAND_LOCKS.with(|held| held.borrow().contains(&pre_key));
+    if already_held {
+        return Ok(LandLockGuard {
+            held_key: None,
+            _guard: None,
+        });
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut poll = LAND_LOCK_INITIAL_POLL;
+    loop {
+        match crate::clean::try_acquire_worktree_lock(lock_path)? {
+            Some(guard) => {
+                let held_key = canonical_lock_key(lock_path);
+                HELD_LAND_LOCKS.with(|held| {
+                    held.borrow_mut().insert(held_key.clone());
+                });
+                return Ok(LandLockGuard {
+                    held_key: Some(held_key),
+                    _guard: Some(guard),
+                });
+            }
+            None => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(format!(
+                        "timed out after {} waiting for another landing operation to release {} (set {LAND_CHECK_TIMEOUT_ENV} to adjust)",
+                        format_timeout(timeout),
+                        lock_path.display()
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(poll.min(remaining));
+                poll = (poll * 2).min(LAND_LOCK_MAX_POLL);
+            }
+        }
+    }
+}
+
 fn land_worktree_rel_path(number: u64) -> PathBuf {
     Path::new(".wt").join(format!("land-{number}"))
 }
@@ -594,84 +678,44 @@ pub fn run_land_check_with_timeout(
         }
     };
 
-    let lock_path = land_check_lock_path(root);
-    let reusable_lock = crate::clean::try_acquire_worktree_lock(&lock_path)?;
+    let lock_path = land_check_lock_path(&disk_root);
+    let _land_lock = acquire_land_lock_at(&lock_path, timeout)?;
 
-    let (wt_rel, wt_path, ephemeral) = if reusable_lock.is_some() {
-        let rel = land_check_worktree_rel_path();
-        let path = root.join(&rel);
-        prepare_reusable_land_worktree(root, &rel, &path, commit)?;
-        (rel, path, false)
-    } else {
-        let rel = land_worktree_rel_path(number);
-        let path = root.join(&rel);
-        if path.exists() || path.symlink_metadata().is_ok() {
-            let display = path.display();
-            return Err(format!(
-                "{display} already exists: another landing check is running, or one was interrupted; remove it with git worktree remove --force {display}"
-            ));
-        }
-        add_detached_worktree(root, &rel, commit)?;
-        (rel, path, true)
-    };
+    let wt_rel = land_check_worktree_rel_path();
+    let wt_path = root.join(&wt_rel);
+    prepare_reusable_land_worktree(root, &wt_rel, &wt_path, commit)?;
 
-    let check_res = match resolve_main_checkout(&wt_path) {
-        Err(err) => Err(err),
-        Ok(main_checkout) => {
-            let setup_res = match dispatch_cfg.setup.as_deref() {
-                Some(setup_cmd) if !setup_cmd.trim().is_empty() => {
-                    let setup_log_path = land_check_setup_log_path(root, number);
-                    crate::setup::run_setup(
-                        setup_cmd,
-                        &wt_path,
-                        &main_checkout,
-                        &dispatch_cfg.env,
-                        &setup_log_path,
-                        crate::setup::SETUP_TIMEOUT,
-                    )
-                }
-                _ => Ok(()),
-            };
-            match setup_res {
-                Err(err) => Err(err),
-                Ok(()) => {
-                    let expanded = expand_check_command(command, number);
-                    let output_log = land_check_log_path(root, number);
-                    let tree_verified = tree_verified_for_land(root, commit);
-                    let res = execute_check(CheckExecOptions {
-                        wt_path: &wt_path,
-                        main_checkout: &main_checkout,
-                        expanded: &expanded,
-                        output_log,
-                        tree_verified,
-                        dispatch_env: &dispatch_cfg.env,
-                        gh_token: gh_token.as_deref(),
-                        timeout,
-                    });
-                    match res {
-                        Ok(report) if report.passed => match record_land_passed(root, commit) {
-                            Ok(()) => Ok(report),
-                            Err(err) => Err(err),
-                        },
-                        other => other,
-                    }
-                }
-            }
+    let main_checkout = resolve_main_checkout(&wt_path)?;
+    if let Some(setup_cmd) = dispatch_cfg.setup.as_deref() {
+        if !setup_cmd.trim().is_empty() {
+            let setup_log_path = land_check_setup_log_path(root, number);
+            crate::setup::run_setup(
+                setup_cmd,
+                &wt_path,
+                &main_checkout,
+                &dispatch_cfg.env,
+                &setup_log_path,
+                crate::setup::SETUP_TIMEOUT,
+            )?;
         }
-    };
-
-    if ephemeral {
-        let remove_res = remove_land_worktree(root, &wt_rel, &wt_path);
-        match (check_res, remove_res) {
-            (Ok(report), Ok(())) => Ok(report),
-            (Ok(_), Err(remove_err)) => Err(remove_err),
-            (Err(check_err), Ok(())) => Err(check_err),
-            (Err(check_err), Err(remove_err)) => Err(format!("{check_err}; {remove_err}")),
-        }
-    } else {
-        drop(reusable_lock);
-        check_res
     }
+    let expanded = expand_check_command(command, number);
+    let output_log = land_check_log_path(root, number);
+    let tree_verified = tree_verified_for_land(root, commit);
+    let report = execute_check(CheckExecOptions {
+        wt_path: &wt_path,
+        main_checkout: &main_checkout,
+        expanded: &expanded,
+        output_log,
+        tree_verified,
+        dispatch_env: &dispatch_cfg.env,
+        gh_token: gh_token.as_deref(),
+        timeout,
+    })?;
+    if report.passed {
+        record_land_passed(root, commit)?;
+    }
+    Ok(report)
 }
 
 #[cfg(unix)]
@@ -1156,6 +1200,13 @@ impl blyte_agent::tools::LandTool for SurfaceLandTool {
     }
 }
 
+fn report_land_failure(session: &crate::session::Session, request: &str, msg: &str) {
+    session.record_error(msg);
+    if let Err(e) = session.queue_harness_event(request, msg, Some("land_failed")) {
+        session.record_error(&format!("failed to queue land failure for {request}: {e}"));
+    }
+}
+
 /// Validates a pull request and starts its landing check, approval, and merge in the background.
 pub fn land_request(
     surface: &Surface,
@@ -1226,25 +1277,43 @@ pub fn land_request(
         .name(format!("blyte-land-{request}"))
         .spawn(move || {
             let _in_flight = in_flight;
-            let report = match lander.check(&root, &land_check, info.number, &pushed_commit) {
-                Ok(report) => report,
+            let lock_wait_timeout = match resolve_land_check_timeout() {
+                Ok(timeout) => timeout,
                 Err(err) => {
                     let msg = format!(
                         "Landing pull request #{} ({url_owned}) for request {request_owned} failed: {err}",
                         info.number
                     );
-                    session.record_error(&msg);
-                    if let Err(e) =
-                        session.queue_harness_event(&request_owned, &msg, Some("land_failed"))
-                    {
-                        session.record_error(&format!(
-                            "failed to queue land failure for {request_owned}: {e}"
-                        ));
-                    }
+                    report_land_failure(&session, &request_owned, &msg);
+                    return;
+                }
+            };
+            let lock_path = resolve_land_lock_path(&root);
+            let mut land_lock = match acquire_land_lock_at(&lock_path, lock_wait_timeout) {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    let msg = format!(
+                        "Landing pull request #{} ({url_owned}) for request {request_owned} failed: {err}",
+                        info.number
+                    );
+                    report_land_failure(&session, &request_owned, &msg);
+                    return;
+                }
+            };
+            let report = match lander.check(&root, &land_check, info.number, &pushed_commit) {
+                Ok(report) => report,
+                Err(err) => {
+                    drop(land_lock);
+                    let msg = format!(
+                        "Landing pull request #{} ({url_owned}) for request {request_owned} failed: {err}",
+                        info.number
+                    );
+                    report_land_failure(&session, &request_owned, &msg);
                     return;
                 }
             };
             if !report.passed {
+                drop(land_lock);
                 let code = match report.exit_code {
                     Some(c) => c.to_string(),
                     None => "signal".to_string(),
@@ -1254,18 +1323,12 @@ pub fn land_request(
                     report.output_log.display(),
                     report.output_tail
                 );
-                session.record_error(&msg);
-                if let Err(e) =
-                    session.queue_harness_event(&request_owned, &msg, Some("land_failed"))
-                {
-                    session.record_error(&format!(
-                        "failed to queue land failure for {request_owned}: {e}"
-                    ));
-                }
+                report_land_failure(&session, &request_owned, &msg);
                 return;
             }
 
             if !auto_land {
+                drop(land_lock.take());
                 let details = LandDetails {
                     request: request_owned.clone(),
                     pull_request_url: url_owned.clone(),
@@ -1299,51 +1362,41 @@ pub fn land_request(
                             "Landing pull request #{} ({url_owned}) for request {request_owned} failed: merge approval is not available here",
                             info.number
                         );
-                        session.record_error(&msg);
-                        if let Err(e) = session.queue_harness_event(
-                            &request_owned,
-                            &msg,
-                            Some("land_failed"),
-                        ) {
-                            session.record_error(&format!(
-                                "failed to queue land failure for {request_owned}: {e}"
-                            ));
-                        }
+                        report_land_failure(&session, &request_owned, &msg);
                         return;
                     }
                 }
+                land_lock = match acquire_land_lock_at(&lock_path, lock_wait_timeout) {
+                    Ok(guard) => Some(guard),
+                    Err(err) => {
+                        let msg = format!(
+                            "Landing pull request #{} ({url_owned}) for request {request_owned} failed: {err}",
+                            info.number
+                        );
+                        report_land_failure(&session, &request_owned, &msg);
+                        return;
+                    }
+                };
             }
 
             if let Err(err) = lander.merge(&root, &url_owned, &pushed_commit) {
+                drop(land_lock);
                 let msg = format!(
                     "Landing pull request #{} ({url_owned}) for request {request_owned} failed: {err}",
                     info.number
                 );
-                session.record_error(&msg);
-                if let Err(e) =
-                    session.queue_harness_event(&request_owned, &msg, Some("land_failed"))
-                {
-                    session.record_error(&format!(
-                        "failed to queue land failure for {request_owned}: {e}"
-                    ));
-                }
+                report_land_failure(&session, &request_owned, &msg);
                 return;
             }
 
             published.landed_head = Some(pushed_commit.clone());
             if let Err(err) = write_published_record(&root, &request_owned, &published) {
+                drop(land_lock);
                 let msg = format!(
                     "Merged pull request #{} ({url_owned}), but failed to write landed record for request {request_owned}: {err}",
                     info.number
                 );
-                session.record_error(&msg);
-                if let Err(e) =
-                    session.queue_harness_event(&request_owned, &msg, Some("land_failed"))
-                {
-                    session.record_error(&format!(
-                        "failed to queue land failure for {request_owned}: {e}"
-                    ));
-                }
+                report_land_failure(&session, &request_owned, &msg);
                 return;
             }
 
@@ -1363,6 +1416,7 @@ pub fn land_request(
             };
 
             crate::clean::clean_after_land(&root, &request_owned);
+            drop(land_lock);
 
             let completion_msg = format!("{notice}\n{update_line}");
             if let Err(e) =

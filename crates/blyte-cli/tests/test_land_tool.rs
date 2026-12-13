@@ -1929,3 +1929,375 @@ fn background_land_approval_preserves_surface_state_when_idle_and_busy() {
         "after answering the pending approval, unread reply state must be restored"
     );
 }
+
+struct SerializingConcurrencyLander {
+    prs: std::collections::BTreeMap<String, PullRequestInfo>,
+    active_checks: std::sync::atomic::AtomicUsize,
+    max_concurrent_checks: std::sync::atomic::AtomicUsize,
+    active_critical: std::sync::atomic::AtomicUsize,
+    max_concurrent_critical: std::sync::atomic::AtomicUsize,
+    events: Mutex<Vec<String>>,
+    pause_check_pr: Option<u64>,
+    check_entered_tx: Mutex<Option<std::sync::mpsc::Sender<u64>>>,
+    check_release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    merge_delay: Duration,
+}
+
+impl SerializingConcurrencyLander {
+    fn enter_critical(&self) {
+        let prev = self
+            .active_critical
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let current = prev + 1;
+        self.max_concurrent_critical
+            .fetch_max(current, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn leave_critical(&self) {
+        self.active_critical
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn events(&self) -> Vec<String> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+impl Lander for SerializingConcurrencyLander {
+    fn view(&self, _root: &Path, url: &str) -> Result<PullRequestInfo, String> {
+        self.prs
+            .get(url)
+            .cloned()
+            .ok_or_else(|| format!("unexpected PR url: {url}"))
+    }
+
+    fn check(
+        &self,
+        root: &Path,
+        _command: &str,
+        number: u64,
+        _commit: &str,
+    ) -> Result<CheckReport, String> {
+        self.enter_critical();
+        let prev = self
+            .active_checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.max_concurrent_checks
+            .fetch_max(prev + 1, std::sync::atomic::Ordering::SeqCst);
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("check-start:{number}"));
+
+        if self.pause_check_pr == Some(number) {
+            if let Some(tx) = self.check_entered_tx.lock().unwrap().take() {
+                let _ = tx.send(number);
+            }
+            if let Some(rx) = self.check_release_rx.lock().unwrap().take() {
+                rx.recv().expect("test must release paused check");
+            }
+        }
+
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("check-end:{number}"));
+        self.active_checks
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.leave_critical();
+
+        Ok(CheckReport {
+            passed: true,
+            exit_code: Some(0),
+            output_tail: format!("ok #{number}"),
+            output_log: root.join(format!(".wt/land-{number}.check.log")),
+        })
+    }
+
+    fn merge(&self, _root: &Path, url: &str, _commit: &str) -> Result<(), String> {
+        let number = self.prs.get(url).map(|p| p.number).unwrap_or(0);
+        self.enter_critical();
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("merge-start:{number}"));
+        if !self.merge_delay.is_zero() {
+            std::thread::sleep(self.merge_delay);
+        }
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("merge-end:{number}"));
+        self.leave_critical();
+        Ok(())
+    }
+
+    fn update(&self, _root: &Path, base: &str) -> Result<String, String> {
+        self.enter_critical();
+        self.events.lock().unwrap().push(format!("update:{base}"));
+        self.leave_critical();
+        Ok(format!("Updated {base}"))
+    }
+}
+
+fn seed_published_pr(root: &Path, request: &str, surface_id: &str, url: &str, commit: &str) {
+    write_start_record(root, &format!("R-{request}"), request, Some(surface_id));
+    let record = PublishedRecord {
+        pushed_commit: Some(commit.to_string()),
+        pull_request_url: Some(url.to_string()),
+        landed_head: None,
+        archived_at: None,
+    };
+    write_published_record(root, request, &record).unwrap();
+}
+
+#[test]
+fn concurrent_land_requests_on_same_repo_serialize_checks_and_merges() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _guard = ToolLockGuard::acquire();
+    let toml =
+        format!("[dispatch]\ngate = \"true\"\n\n[surface]\nland_check = {LAND_CHECK_CMD:?}\n");
+    let dir = init_repo_with_toml(Some(&toml));
+    let root = dir.path();
+
+    let url1 = "https://github.com/example/blyte-test/pull/101";
+    let url2 = "https://github.com/example/blyte-test/pull/102";
+    let sha1 = "1111111111111111111111111111111111111111";
+    let sha2 = "2222222222222222222222222222222222222222";
+    seed_published_pr(root, "req-one", "surf-a", url1, sha1);
+    seed_published_pr(root, "req-two", "surf-a", url2, sha2);
+
+    let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+    session.set_permission_mode(blyte_cli::config::PermissionMode::Auto);
+    let surface = make_surface(root, "surf-a", session);
+
+    let mut prs = std::collections::BTreeMap::new();
+    prs.insert(
+        url1.to_string(),
+        PullRequestInfo {
+            number: 101,
+            state: "OPEN".to_string(),
+            is_draft: false,
+            title: "feat: first".to_string(),
+            head_ref_name: "blyte/req-one".to_string(),
+            head_ref_oid: sha1.to_string(),
+            base_ref_name: "main".to_string(),
+            mergeable: "MERGEABLE".to_string(),
+        },
+    );
+    prs.insert(
+        url2.to_string(),
+        PullRequestInfo {
+            number: 102,
+            state: "OPEN".to_string(),
+            is_draft: false,
+            title: "feat: second".to_string(),
+            head_ref_name: "blyte/req-two".to_string(),
+            head_ref_oid: sha2.to_string(),
+            base_ref_name: "main".to_string(),
+            mergeable: "MERGEABLE".to_string(),
+        },
+    );
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let lander = Arc::new(SerializingConcurrencyLander {
+        prs,
+        active_checks: AtomicUsize::new(0),
+        max_concurrent_checks: AtomicUsize::new(0),
+        active_critical: AtomicUsize::new(0),
+        max_concurrent_critical: AtomicUsize::new(0),
+        events: Mutex::new(Vec::new()),
+        pause_check_pr: Some(101),
+        check_entered_tx: Mutex::new(Some(entered_tx)),
+        check_release_rx: Mutex::new(Some(release_rx)),
+        merge_delay: Duration::from_millis(20),
+    });
+
+    let approver = FakeApprover::new(Approval::Approved);
+    let tool = SurfaceLandTool::with_lander(
+        Arc::clone(&surface),
+        approver,
+        Arc::clone(&lander) as Arc<dyn Lander>,
+    );
+
+    let started1 = tool.land("req-one").unwrap();
+    assert!(started1.contains("pull request #101"), "{started1}");
+    assert_eq!(
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first land must enter check"),
+        101
+    );
+
+    let started2 = tool.land("req-two").unwrap();
+    assert!(started2.contains("pull request #102"), "{started2}");
+    assert!(surface.requests.is_landing("req-one"));
+    assert!(surface.requests.is_landing("req-two"));
+
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(lander.active_checks.load(Ordering::SeqCst), 1);
+    assert_eq!(lander.max_concurrent_checks.load(Ordering::SeqCst), 1);
+    assert_eq!(lander.events(), vec!["check-start:101".to_string()]);
+
+    release_tx.send(()).unwrap();
+
+    surface
+        .requests
+        .wait_for_land_idle("req-one")
+        .expect("wait for req-one");
+    surface
+        .requests
+        .wait_for_land_idle("req-two")
+        .expect("wait for req-two");
+
+    assert_eq!(
+        lander.max_concurrent_checks.load(Ordering::SeqCst),
+        1,
+        "concurrent lands must never overlap inside lander.check"
+    );
+    assert_eq!(
+        lander.max_concurrent_critical.load(Ordering::SeqCst),
+        1,
+        "concurrent lands must never overlap across check, merge, and update"
+    );
+    assert_eq!(
+        lander.events(),
+        vec![
+            "check-start:101",
+            "check-end:101",
+            "merge-start:101",
+            "merge-end:101",
+            "update:main",
+            "check-start:102",
+            "check-end:102",
+            "merge-start:102",
+            "merge-end:102",
+            "update:main",
+        ]
+    );
+    assert_eq!(
+        load_published_record(root, "req-one")
+            .unwrap()
+            .landed_head
+            .as_deref(),
+        Some(sha1)
+    );
+    assert_eq!(
+        load_published_record(root, "req-two")
+            .unwrap()
+            .landed_head
+            .as_deref(),
+        Some(sha2)
+    );
+    let events = harness_events(&surface.session);
+    assert_eq!(events.len(), 2, "events: {events:?}");
+    assert!(events
+        .iter()
+        .all(|(kind, _)| kind.as_deref() == Some("land_ok")));
+}
+
+#[test]
+fn concurrent_land_requests_in_ask_mode_release_lock_during_approval_and_serialize_merges() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _guard = ToolLockGuard::acquire();
+    let toml =
+        format!("[dispatch]\ngate = \"true\"\n\n[surface]\nland_check = {LAND_CHECK_CMD:?}\n");
+    let dir = init_repo_with_toml(Some(&toml));
+    let root = dir.path();
+
+    let url1 = "https://github.com/example/blyte-test/pull/201";
+    let url2 = "https://github.com/example/blyte-test/pull/202";
+    let sha1 = "3333333333333333333333333333333333333333";
+    let sha2 = "4444444444444444444444444444444444444444";
+    seed_published_pr(root, "req-ask-one", "surf-a", url1, sha1);
+    seed_published_pr(root, "req-ask-two", "surf-a", url2, sha2);
+
+    let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+    let surface = make_surface(root, "surf-a", session);
+
+    let mut prs = std::collections::BTreeMap::new();
+    prs.insert(
+        url1.to_string(),
+        PullRequestInfo {
+            number: 201,
+            state: "OPEN".to_string(),
+            is_draft: false,
+            title: "feat: ask first".to_string(),
+            head_ref_name: "blyte/req-ask-one".to_string(),
+            head_ref_oid: sha1.to_string(),
+            base_ref_name: "main".to_string(),
+            mergeable: "MERGEABLE".to_string(),
+        },
+    );
+    prs.insert(
+        url2.to_string(),
+        PullRequestInfo {
+            number: 202,
+            state: "OPEN".to_string(),
+            is_draft: false,
+            title: "feat: ask second".to_string(),
+            head_ref_name: "blyte/req-ask-two".to_string(),
+            head_ref_oid: sha2.to_string(),
+            base_ref_name: "main".to_string(),
+            mergeable: "MERGEABLE".to_string(),
+        },
+    );
+
+    let lander = Arc::new(SerializingConcurrencyLander {
+        prs,
+        active_checks: AtomicUsize::new(0),
+        max_concurrent_checks: AtomicUsize::new(0),
+        active_critical: AtomicUsize::new(0),
+        max_concurrent_critical: AtomicUsize::new(0),
+        events: Mutex::new(Vec::new()),
+        pause_check_pr: None,
+        check_entered_tx: Mutex::new(None),
+        check_release_rx: Mutex::new(None),
+        merge_delay: Duration::from_millis(50),
+    });
+
+    let tool = SurfaceLandTool::with_lander(
+        Arc::clone(&surface),
+        surface.session.approver(),
+        Arc::clone(&lander) as Arc<dyn Lander>,
+    );
+
+    tool.land("req-ask-one").unwrap();
+    let (approval_id_1, _) = wait_for_nth_land_approval(&surface.session, 1);
+
+    tool.land("req-ask-two").unwrap();
+    let (approval_id_2, _) = wait_for_nth_land_approval(&surface.session, 2);
+
+    surface
+        .session
+        .answer_approval(&approval_id_1, ApprovalAnswer::Yes)
+        .unwrap();
+    surface
+        .session
+        .answer_approval(&approval_id_2, ApprovalAnswer::Yes)
+        .unwrap();
+
+    surface
+        .requests
+        .wait_for_land_idle("req-ask-one")
+        .expect("wait for req-ask-one");
+    surface
+        .requests
+        .wait_for_land_idle("req-ask-two")
+        .expect("wait for req-ask-two");
+
+    assert_eq!(lander.max_concurrent_checks.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        lander.max_concurrent_critical.load(Ordering::SeqCst),
+        1,
+        "merges and updates must serialize after simultaneous approval"
+    );
+    let events = harness_events(&surface.session);
+    assert_eq!(events.len(), 2, "events: {events:?}");
+    assert!(events
+        .iter()
+        .all(|(kind, _)| kind.as_deref() == Some("land_ok")));
+}

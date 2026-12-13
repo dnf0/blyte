@@ -1036,28 +1036,144 @@ fn check_reuses_land_check_worktree_preserving_ignored_artifacts() {
 }
 
 #[test]
-fn check_falls_back_to_ephemeral_worktree_when_land_check_locked() {
+fn check_waits_for_land_check_lock_and_reuses_land_check_worktree() {
+    use std::time::{Duration, Instant};
+
     let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
     let commit = git(&work, &["rev-parse", "HEAD"]);
     let lock_path = blyte_cli::land::land_check_lock_path(&work);
-    let _guard = blyte_cli::clean::try_acquire_worktree_lock(&lock_path)
+    let guard = blyte_cli::clean::try_acquire_worktree_lock(&lock_path)
         .unwrap()
         .expect("should acquire land-check lock");
 
-    let fallback_wt = land_worktree_path(&work, 88);
-    let report = run_land_check(&work, "git rev-parse HEAD; pwd", 88, &commit).unwrap();
+    let work_clone = work.clone();
+    let commit_clone = commit.clone();
+    let handle = std::thread::spawn(move || {
+        run_land_check(&work_clone, "git rev-parse HEAD; pwd", 88, &commit_clone)
+    });
+
+    let wait_probe = Instant::now() + Duration::from_millis(120);
+    while Instant::now() < wait_probe {
+        assert!(
+            !handle.is_finished(),
+            "run_land_check must wait while land-check.lock is held"
+        );
+        assert!(
+            !land_worktree_path(&work, 88).exists(),
+            "must not create ephemeral fallback worktree while waiting for land-check.lock"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    drop(guard);
+
+    let report = handle.join().unwrap().unwrap();
+    let wt_path = blyte_cli::land::land_check_worktree_path(&work);
     assert!(report.passed);
     assert!(
-        report
-            .output_tail
-            .contains(&fallback_wt.display().to_string()),
-        "expected fallback worktree {}, got: {}",
-        fallback_wt.display(),
+        report.output_tail.contains(&wt_path.display().to_string()),
+        "expected reusable worktree {}, got: {}",
+        wt_path.display(),
         report.output_tail
     );
     assert!(
-        !fallback_wt.exists(),
-        "expected ephemeral fallback worktree to be removed after check"
+        !land_worktree_path(&work, 88).exists(),
+        "expected no per-pr ephemeral worktree"
+    );
+    assert!(
+        blyte_cli::clean::try_acquire_worktree_lock(&lock_path)
+            .unwrap()
+            .is_some(),
+        "expected reusable land-check lock to be released"
+    );
+}
+
+#[test]
+fn concurrent_run_land_check_calls_serialize_and_reuse_land_check_worktree() {
+    use std::time::{Duration, Instant};
+
+    let (_tmp, _bare, work) = setup_repo_with_bare_origin("main");
+    let commit1 = git(&work, &["rev-parse", "HEAD"]);
+    std::fs::write(work.join("second.txt"), "two\n").unwrap();
+    git(&work, &["add", "second.txt"]);
+    git(&work, &["commit", "--no-gpg-sign", "-m", "feat: second"]);
+    let commit2 = git(&work, &["rev-parse", "HEAD"]);
+
+    std::fs::create_dir_all(work.join(".wt")).unwrap();
+    let entered1 = work.join(".wt/entered-201");
+    let release1 = work.join(".wt/release-201");
+    let entered2 = work.join(".wt/entered-202");
+    let overlap_file = work.join(".wt/overlap-detected");
+    let active_file = work.join(".wt/active-check");
+
+    let cmd1 = format!(
+        "python3 -u -c 'import os, pathlib, subprocess, sys, time\nactive = pathlib.Path({active:?})\nif active.exists():\n    pathlib.Path({overlap:?}).write_text(\"overlap1\\n\")\nactive.write_text(\"201\")\npathlib.Path({entered:?}).write_text(\"entered\\n\")\ndeadline = time.time() + 30\nwhile not pathlib.Path({release:?}).exists() and time.time() < deadline:\n    time.sleep(0.02)\nhead = subprocess.check_output([\"git\", \"rev-parse\", \"HEAD\"], text=True).strip()\nprint(\"HEAD=\" + head)\nprint(\"PWD=\" + os.getcwd())\nactive.unlink()\n'",
+        active = active_file.to_string_lossy(),
+        overlap = overlap_file.to_string_lossy(),
+        entered = entered1.to_string_lossy(),
+        release = release1.to_string_lossy(),
+    );
+    let cmd2 = format!(
+        "python3 -u -c 'import os, pathlib, subprocess\nactive = pathlib.Path({active:?})\nif active.exists():\n    pathlib.Path({overlap:?}).write_text(\"overlap2\\n\")\nactive.write_text(\"202\")\npathlib.Path({entered:?}).write_text(\"entered\\n\")\nhead = subprocess.check_output([\"git\", \"rev-parse\", \"HEAD\"], text=True).strip()\nprint(\"HEAD=\" + head)\nprint(\"PWD=\" + os.getcwd())\nactive.unlink()\n'",
+        active = active_file.to_string_lossy(),
+        overlap = overlap_file.to_string_lossy(),
+        entered = entered2.to_string_lossy(),
+    );
+
+    let work1 = work.clone();
+    let c1 = commit1.clone();
+    let h1 = std::thread::spawn(move || run_land_check(&work1, &cmd1, 201, &c1));
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !entered1.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for first land check to enter"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let work2 = work.clone();
+    let c2 = commit2.clone();
+    let h2 = std::thread::spawn(move || run_land_check(&work2, &cmd2, 202, &c2));
+
+    let probe_deadline = Instant::now() + Duration::from_millis(150);
+    while Instant::now() < probe_deadline {
+        assert!(
+            !entered2.exists(),
+            "second land check must not start while first holds land-check.lock"
+        );
+        assert!(
+            !land_worktree_path(&work, 202).exists(),
+            "second land check must wait for .wt/land-check instead of creating .wt/land-202"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    std::fs::write(&release1, "go\n").unwrap();
+
+    let report1 = h1.join().unwrap().unwrap();
+    let report2 = h2.join().unwrap().unwrap();
+    let wt_path = blyte_cli::land::land_check_worktree_path(&work);
+
+    assert!(
+        !overlap_file.exists(),
+        "concurrent land checks overlapped: {:?}",
+        std::fs::read_to_string(&overlap_file)
+    );
+    assert!(report1.passed, "first check failed: {report1:?}");
+    assert!(report2.passed, "second check failed: {report2:?}");
+    assert!(report1.output_tail.contains(&format!("HEAD={commit1}")));
+    assert!(report2.output_tail.contains(&format!("HEAD={commit2}")));
+    assert!(report1.output_tail.contains(&wt_path.display().to_string()));
+    assert!(report2.output_tail.contains(&wt_path.display().to_string()));
+    assert!(!land_worktree_path(&work, 201).exists());
+    assert!(!land_worktree_path(&work, 202).exists());
+    assert!(
+        blyte_cli::clean::try_acquire_worktree_lock(&blyte_cli::land::land_check_lock_path(&work))
+            .unwrap()
+            .is_some(),
+        "land-check lock must be released after both checks finish"
     );
 }
 
@@ -1619,18 +1735,16 @@ RUSTC_WRAPPER = "custom-wrapper-from-dispatch"
     let bad_commit = git(&work, &["rev-parse", "HEAD"]);
 
     let lock_path = blyte_cli::land::land_check_lock_path(&work);
-    let _held = blyte_cli::clean::try_acquire_worktree_lock(&lock_path)
-        .unwrap()
-        .expect("should acquire land-check lock");
-    let ephemeral_wt = land_worktree_path(&work, 303);
     let setup_err = run_land_check(&work, "true", 303, &bad_commit).unwrap_err();
     assert!(
         setup_err.contains("setup failed") && setup_err.contains("broken-setup"),
         "expected setup failure message, got: {setup_err}"
     );
     assert!(
-        !ephemeral_wt.exists(),
-        "ephemeral worktree must be removed when setup fails"
+        blyte_cli::clean::try_acquire_worktree_lock(&lock_path)
+            .unwrap()
+            .is_some(),
+        "reusable land-check lock must be released when setup fails"
     );
 }
 
@@ -1754,22 +1868,22 @@ fn run_land_check_kills_hung_process_group_on_timeout_and_releases_lock() {
     let _held = blyte_cli::clean::try_acquire_worktree_lock(&lock_path)
         .unwrap()
         .expect("should acquire land-check lock");
-    let ephemeral_wt = land_worktree_path(&work, 306);
-    let eph_err = blyte_cli::land::run_land_check_with_timeout(
+    let lock_wait_err = blyte_cli::land::run_land_check_with_timeout(
         &work,
-        "sleep 60",
+        "true",
         306,
         &commit,
         Duration::from_millis(200),
     )
     .unwrap_err();
     assert!(
-        eph_err.contains("timed out"),
-        "expected ephemeral timeout error, got: {eph_err}"
+        lock_wait_err.contains("timed out")
+            && lock_wait_err.contains("waiting for another landing operation"),
+        "expected lock-wait timeout error, got: {lock_wait_err}"
     );
     assert!(
-        !ephemeral_wt.exists(),
-        "ephemeral worktree must be removed after timeout"
+        !land_worktree_path(&work, 306).exists(),
+        "no ephemeral worktree must be created when waiting for land-check lock times out"
     );
 }
 
