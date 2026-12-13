@@ -2602,6 +2602,265 @@ pub fn clean_repo_with_options(
     )
 }
 
+/// Top-level disposable environment and build cache directories pruned from kept idle worktrees.
+pub const PRUNABLE_WORKTREE_CACHE_DIRS: &[&str] = &[".venv", "venv", "target", "node_modules"];
+
+/// Reserved `.wt/` subdirectory names managed as warm caches or metadata, never pruned here.
+const RESERVED_CACHE_WT_DIRS: &[&str] = &[
+    "base-check",
+    "land-check",
+    "land-target",
+    "sccache",
+    "surfaces",
+    "tasks",
+];
+
+/// Minimum idle duration in seconds before pruning heavy caches from non-run `.wt/` worktrees.
+pub const MANUAL_WORKTREE_PRUNE_IDLE_SECS: u64 = 3600;
+
+fn wt_direct_child_name(root: &Path, wt_path: &Path) -> Option<String> {
+    let wt_dir_canon = root.join(".wt").canonicalize().ok()?;
+    let wt_canon = wt_path.canonicalize().ok()?;
+    if wt_canon.parent() != Some(wt_dir_canon.as_path()) {
+        return None;
+    }
+    wt_canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+}
+
+fn has_open_edit_record(root: &Path, name: &str) -> bool {
+    let edit_path = root.join(".wt").join(format!("{name}.edit.json"));
+    match std::fs::symlink_metadata(&edit_path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+fn find_candidate_cache_dirs(wt_path: &Path) -> Vec<(&'static str, PathBuf)> {
+    let mut found = Vec::new();
+    for &name in PRUNABLE_WORKTREE_CACHE_DIRS {
+        let path = wt_path.join(name);
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_dir() {
+                found.push((name, path));
+            }
+        }
+    }
+    found
+}
+
+fn is_gitignored_and_untracked(wt_path: &Path, dir_name: &str) -> bool {
+    let ignored = std::process::Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(wt_path.as_os_str())
+        .args(["check-ignore", "-q", "--", dir_name])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ignored {
+        return false;
+    }
+    let tracked = std::process::Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(wt_path.as_os_str())
+        .args(["ls-files", "--", dir_name])
+        .output();
+    match tracked {
+        Ok(out) if out.status.success() => out.stdout.is_empty(),
+        _ => false,
+    }
+}
+
+fn is_run_record_active(root: &Path, id: &str) -> bool {
+    let start = match read_start_record(root, id) {
+        Ok(Some(v)) => v,
+        Ok(None) => return false,
+        Err(_) => return true,
+    };
+    let alive = match run_process_alive(&start) {
+        Ok(a) => a,
+        Err(_) => return true,
+    };
+    if !alive {
+        return false;
+    }
+    let summary_path = root.join(".wt").join(format!("{id}.json"));
+    if !summary_path.is_file() {
+        return true;
+    }
+    let Some(started_at) = parse_started_at(&start) else {
+        return true;
+    };
+    let summary_mtime = std::fs::metadata(&summary_path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    summary_mtime.is_none_or(|mtime| mtime < started_at)
+}
+
+fn is_worktree_git_idle_for(
+    wt_path: &Path,
+    min_idle: std::time::Duration,
+    now: std::time::SystemTime,
+) -> bool {
+    if min_idle.is_zero() {
+        return true;
+    }
+    let Ok(Some(git_dir)) = resolve_worktree_gitdir(wt_path) else {
+        return false;
+    };
+    for name in ["index", "HEAD"] {
+        let p = git_dir.join(name);
+        let Ok(mtime) = std::fs::metadata(&p).and_then(|m| m.modified()) else {
+            return false;
+        };
+        match now.duration_since(mtime) {
+            Ok(age) if age >= min_idle => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prune_kept_worktree_caches(
+    root: &Path,
+    wt_path: &Path,
+    wt_name: &str,
+    is_finished_run: bool,
+    skip_id: Option<&str>,
+    cwds_cache: &mut Option<Result<Vec<PathBuf>, String>>,
+    now: std::time::SystemTime,
+    dry_run: bool,
+    quiet: bool,
+) -> (u64, bool) {
+    if skip_id == Some(wt_name) {
+        return (0, false);
+    }
+    if RESERVED_CACHE_WT_DIRS.contains(&wt_name) {
+        return (0, false);
+    }
+    if has_open_edit_record(root, wt_name) {
+        return (0, false);
+    }
+
+    let candidates = find_candidate_cache_dirs(wt_path);
+    if candidates.is_empty() {
+        return (0, false);
+    }
+
+    if std::fs::symlink_metadata(wt_path.join(".git")).is_err() {
+        return (0, false);
+    }
+
+    if is_run_record_active(root, wt_name) {
+        return (0, false);
+    }
+
+    let lock_path = match check_worktree_lock_path(root, wt_path) {
+        Ok(p) => p,
+        Err(_) => return (0, false),
+    };
+    let _lock_guard = match lock_path {
+        Some(ref lp) if dry_run => match is_worktree_lock_active(lp) {
+            Ok(false) => None,
+            _ => return (0, false),
+        },
+        Some(ref lp) => match try_acquire_worktree_lock(lp) {
+            Ok(Some(guard)) => Some(guard),
+            _ => return (0, false),
+        },
+        None => None,
+    };
+
+    let cwds = cwds_cache.get_or_insert_with(list_running_process_cwds);
+    match cwds {
+        Ok(list) => {
+            if is_worktree_in_use(wt_path, list) {
+                return (0, false);
+            }
+        }
+        Err(_) => return (0, false),
+    }
+
+    let min_idle = if is_finished_run {
+        std::time::Duration::ZERO
+    } else {
+        std::time::Duration::from_secs(MANUAL_WORKTREE_PRUNE_IDLE_SECS)
+    };
+    if !min_idle.is_zero() && !is_worktree_git_idle_for(wt_path, min_idle, now) {
+        return (0, false);
+    }
+
+    let mut freed = 0u64;
+    let mut had_errors = false;
+
+    for (dir_name, dir_path) in candidates {
+        if !is_gitignored_and_untracked(wt_path, dir_name) {
+            continue;
+        }
+
+        let (size, newest_mtime) = if min_idle.is_zero() {
+            (dir_size(&dir_path), None)
+        } else {
+            let (s, newest) = dir_size_and_newest_file_mtime(&dir_path);
+            let last_modified = newest.or_else(|| {
+                std::fs::symlink_metadata(&dir_path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+            });
+            (s, last_modified)
+        };
+
+        if !min_idle.is_zero() {
+            let is_idle = newest_mtime
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .is_some_and(|age| age >= min_idle);
+            if !is_idle {
+                continue;
+            }
+        }
+
+        if dry_run {
+            if !quiet {
+                println!(
+                    "would prune .wt/{wt_name}/{dir_name} ({})",
+                    format_size(size)
+                );
+            }
+            freed += size;
+        } else {
+            if !std::fs::symlink_metadata(&dir_path).is_ok_and(|m| m.file_type().is_dir()) {
+                continue;
+            }
+            if is_run_record_active(root, wt_name) || has_open_edit_record(root, wt_name) {
+                return (freed, had_errors);
+            }
+            match std::fs::remove_dir_all(&dir_path) {
+                Ok(()) => {
+                    freed += size;
+                    if !quiet {
+                        println!("pruned .wt/{wt_name}/{dir_name} ({})", format_size(size));
+                    }
+                }
+                Err(err) => {
+                    eprintln!("error: could not prune .wt/{wt_name}/{dir_name}: {err}");
+                    had_errors = true;
+                }
+            }
+        }
+    }
+
+    (freed, had_errors)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn clean_repo_internal(
     root: &Path,
@@ -2618,6 +2877,7 @@ fn clean_repo_internal(
     let mut freed_bytes = 0;
     let mut had_errors = false;
     let mut needs_worktree_prune = false;
+    let mut cwds_cache = process_cwds;
 
     let mut ctx = CleanContext::new(root);
     let is_linked = is_linked_worktree(root);
@@ -2646,6 +2906,29 @@ fn clean_repo_internal(
                 if !quiet {
                     println!("kept .wt/{id} ({kept_reason})");
                 }
+                if !matches!(
+                    kept_reason,
+                    KeptReason::Running
+                        | KeptReason::UnreadableStartRecord(_)
+                        | KeptReason::InUse
+                        | KeptReason::CannotCheckInUse(_)
+                ) {
+                    let (pruned_bytes, prune_err) = prune_kept_worktree_caches(
+                        root,
+                        &wt_path,
+                        &id,
+                        true,
+                        skip_id,
+                        &mut cwds_cache,
+                        cache_config.now,
+                        dry_run,
+                        quiet,
+                    );
+                    freed_bytes += pruned_bytes;
+                    if prune_err {
+                        had_errors = true;
+                    }
+                }
             }
             Ok(removal_reason) => {
                 let is_res = ctx.is_research_run(&id);
@@ -2653,6 +2936,21 @@ fn clean_repo_internal(
                 if !is_res && !force_discard && has_uncommitted_changes(&wt_path) {
                     if !quiet {
                         println!("kept .wt/{id} (uncommitted changes)");
+                    }
+                    let (pruned_bytes, prune_err) = prune_kept_worktree_caches(
+                        root,
+                        &wt_path,
+                        &id,
+                        true,
+                        skip_id,
+                        &mut cwds_cache,
+                        cache_config.now,
+                        dry_run,
+                        quiet,
+                    );
+                    freed_bytes += pruned_bytes;
+                    if prune_err {
+                        had_errors = true;
                     }
                     continue;
                 }
@@ -2819,18 +3117,16 @@ fn clean_repo_internal(
         session_indices.sort_by(|a, b| a.0.cmp(&b.0));
 
         if !session_indices.is_empty() {
-            let cwds = process_cwds.unwrap_or_else(list_running_process_cwds);
             let mut removed_wt_paths = HashSet::new();
 
             for (display_path, idx) in session_indices {
                 let wt = &all_worktrees[idx];
                 let wt_canon = wt.path.canonicalize().unwrap_or_else(|_| wt.path.clone());
-                match check_session_worktree_removable_with_ctx(
-                    &mut ctx,
-                    wt,
-                    &cwds,
-                    session_idle_days,
-                ) {
+                let check_res = {
+                    let cwds = cwds_cache.get_or_insert_with(list_running_process_cwds);
+                    check_session_worktree_removable_with_ctx(&mut ctx, wt, cwds, session_idle_days)
+                };
+                match check_res {
                     Err(kept_reason) => {
                         if matches!(
                             kept_reason,
@@ -2841,6 +3137,31 @@ fn clean_repo_internal(
                         }
                         if !quiet {
                             println!("kept {display_path} ({kept_reason})");
+                        }
+                        if !matches!(
+                            kept_reason,
+                            KeptReason::Running
+                                | KeptReason::InUse
+                                | KeptReason::CannotCheckInUse(_)
+                                | KeptReason::UnreadableStartRecord(_)
+                        ) {
+                            if let Some(wt_name) = wt_direct_child_name(root, &wt.path) {
+                                let (pruned_bytes, prune_err) = prune_kept_worktree_caches(
+                                    root,
+                                    &wt.path,
+                                    &wt_name,
+                                    false,
+                                    skip_id,
+                                    &mut cwds_cache,
+                                    cache_config.now,
+                                    dry_run,
+                                    quiet,
+                                );
+                                freed_bytes += pruned_bytes;
+                                if prune_err {
+                                    had_errors = true;
+                                }
+                            }
                         }
                     }
                     Ok(removal_reason) => {
