@@ -3297,6 +3297,7 @@ struct Shared {
     activity_hook: Mutex<Option<ActivityHook>>,
     hook_run_lock: Mutex<()>,
     models_cache: Mutex<Option<CachedModelsDiscovery>>,
+    mcp: Mutex<Option<Arc<crate::mcp::McpManager>>>,
     web_enabled: Mutex<Arc<std::sync::atomic::AtomicBool>>,
     browser_enabled: Mutex<Arc<std::sync::atomic::AtomicBool>>,
     browser_session: Mutex<Arc<Mutex<crate::browser::BrowserSession>>>,
@@ -3362,6 +3363,7 @@ impl Shared {
             activity_hook: Mutex::new(None),
             hook_run_lock: Mutex::new(()),
             models_cache: Mutex::new(None),
+            mcp: Mutex::new(None),
             web_enabled: Mutex::new(Arc::new(std::sync::atomic::AtomicBool::new(true))),
             browser_enabled: Mutex::new(Arc::new(std::sync::atomic::AtomicBool::new(true))),
             browser_session: Mutex::new(Arc::new(
@@ -3525,6 +3527,7 @@ impl Shared {
             activity_hook: Mutex::new(None),
             hook_run_lock: Mutex::new(()),
             models_cache: Mutex::new(None),
+            mcp: Mutex::new(None),
             web_enabled: Mutex::new(Arc::new(std::sync::atomic::AtomicBool::new(true))),
             browser_enabled: Mutex::new(Arc::new(std::sync::atomic::AtomicBool::new(true))),
             browser_session: Mutex::new(Arc::new(
@@ -3546,6 +3549,57 @@ impl Shared {
 
     fn lock_stream_hub(&self) -> Result<MutexGuard<'_, StreamHub>, String> {
         lock_stream_hub_mutex(&self.stream_hub)
+    }
+
+    fn mcp_manager(&self) -> Result<Option<Arc<crate::mcp::McpManager>>, String> {
+        self.mcp
+            .lock()
+            .map(|guard| guard.clone())
+            .map_err(|_| "session mcp mutex is poisoned".to_string())
+    }
+
+    fn set_mcp_manager(&self, mcp: Arc<crate::mcp::McpManager>) {
+        *self.mcp.lock().unwrap_or_else(|e| e.into_inner()) = Some(mcp);
+    }
+
+    fn queue_harness_event(
+        &self,
+        request_id: Option<&str>,
+        text: &str,
+        event_kind: Option<&str>,
+    ) -> Result<u64, String> {
+        if text.trim().is_empty() {
+            return Err("a message needs text".to_string());
+        }
+        let mut state = self.lock_state();
+        let queued = state.busy || !state.queue.is_empty();
+        let resolved_request_id = match request_id {
+            Some(id) => id.to_string(),
+            None => state.next_request_id(),
+        };
+        let seq = state.push_entry(EntryBody::UserMessage {
+            text: text.to_string(),
+            reports: Vec::new(),
+            queued,
+            attachments: Vec::new(),
+            pastes: Vec::new(),
+            source: Some(MessageSource::Harness),
+            event_kind: event_kind.map(str::to_string),
+            interrupt: false,
+        });
+        state.enqueue_human_message(QueuedMessage {
+            seq: Some(seq),
+            request_id: resolved_request_id,
+            prompt: text.to_string(),
+            reports: Vec::new(),
+            attachments: Vec::new(),
+            pastes: Vec::new(),
+            peer: None,
+            origin: QueueOrigin::Human,
+        });
+        self.work_cv.notify_one();
+        self.log_cv.notify_all();
+        Ok(seq)
     }
 
     fn lock_web_enabled(
@@ -3711,6 +3765,31 @@ impl Shared {
         } else {
             hub.shell = Some(entry);
         }
+        Ok(())
+    }
+
+    fn stream_start_background_shell(
+        &self,
+        id: u64,
+        job_id: String,
+        command: String,
+        quiet: bool,
+    ) -> Result<(), String> {
+        let mut hub = self.lock_stream_hub()?;
+        let entry = StreamingShell {
+            id,
+            job_id: job_id.clone(),
+            command: command.clone(),
+            output: String::new(),
+            quiet,
+        };
+        hub.background_shells.push(entry);
+        hub.broadcast(StreamEvent::ShellBackgrounded {
+            id,
+            job_id,
+            command,
+            quiet,
+        });
         Ok(())
     }
 
@@ -4137,6 +4216,12 @@ impl Session {
             .shared
             .permission_mode
             .store(mode.to_u8(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Attaches the surface's [`crate::mcp::McpManager`] so background `bash` commands can also
+    /// redact MCP secrets from live output and completion notifications.
+    pub fn set_mcp_manager(&self, mcp: Arc<crate::mcp::McpManager>) {
+        self.guard.shared.set_mcp_manager(mcp);
     }
 
     /// Returns a handle to the session's live permission mode atomic.
@@ -5175,34 +5260,9 @@ impl Session {
         text: &str,
         event_kind: Option<&str>,
     ) -> Result<u64, String> {
-        if text.trim().is_empty() {
-            return Err("a message needs text".to_string());
-        }
-        let mut state = self.guard.shared.lock_state();
-        let queued = state.busy || !state.queue.is_empty();
-        let seq = state.push_entry(EntryBody::UserMessage {
-            text: text.to_string(),
-            reports: Vec::new(),
-            queued,
-            attachments: Vec::new(),
-            pastes: Vec::new(),
-            source: Some(MessageSource::Harness),
-            event_kind: event_kind.map(str::to_string),
-            interrupt: false,
-        });
-        state.enqueue_human_message(QueuedMessage {
-            seq: Some(seq),
-            request_id: request_id.to_string(),
-            prompt: text.to_string(),
-            reports: Vec::new(),
-            attachments: Vec::new(),
-            pastes: Vec::new(),
-            peer: None,
-            origin: QueueOrigin::Human,
-        });
-        self.guard.shared.work_cv.notify_one();
-        self.guard.shared.log_cv.notify_all();
-        Ok(seq)
+        self.guard
+            .shared
+            .queue_harness_event(Some(request_id), text, event_kind)
     }
 
     pub fn record_error(&self, message: &str) -> u64 {
@@ -5680,6 +5740,385 @@ fn parse_browser_tool_action(
         other => Err(format!(
             "unknown browser action `{other}`; expected one of open, snapshot, click, hover, select, upload, type, press, scroll, wait, eval, console, network, tabs, screenshot, close"
         )),
+    }
+}
+
+struct SessionBackgroundBash {
+    shared: Arc<Shared>,
+}
+
+impl SessionBackgroundBash {
+    fn new(shared: Arc<Shared>) -> Self {
+        Self { shared }
+    }
+
+    fn resolve_output_path(root: &Path, job_id: &str) -> PathBuf {
+        if blyte_agent::sandbox::is_git_repository(root) {
+            root.join(".wt").join(format!("bash-{job_id}.log"))
+        } else if let Some(store) = blyte_agent::tools::blyte_run_store() {
+            store.join(format!("bash-{job_id}.log"))
+        } else {
+            std::env::temp_dir().join(format!("blyte-bash-{}-{job_id}.log", std::process::id()))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_background_bash_event(
+    job_id: &str,
+    command: &str,
+    exit_code: i32,
+    duration_ms: u64,
+    output_path: &Path,
+    output: &str,
+    truncated: bool,
+    cancelled: bool,
+) -> String {
+    let duration = if duration_ms >= 1000 {
+        format!("{:.1}s", duration_ms as f64 / 1000.0)
+    } else {
+        format!("{duration_ms}ms")
+    };
+    let status_line = if cancelled {
+        format!(
+            "Background command {job_id} was cancelled (exit {exit_code}, {duration}): {command}"
+        )
+    } else if exit_code == 0 {
+        format!("Background command {job_id} completed (exit 0, {duration}): {command}")
+    } else {
+        format!("Background command {job_id} failed (exit {exit_code}, {duration}): {command}")
+    };
+    let (bounded_output, context_truncated) =
+        truncate_head_tail_utf8(output, SHELL_CONTEXT_MAX_OUTPUT_BYTES);
+    let body = bounded_output.trim_end();
+    let mut msg = format!("{status_line}\noutput file: {}", output_path.display());
+    if body.is_empty() {
+        msg.push_str("\noutput: (none)");
+    } else {
+        msg.push_str("\noutput:\n");
+        msg.push_str(body);
+    }
+    if truncated || context_truncated {
+        msg.push_str("\n[output truncated; inspect output file for full log]");
+    }
+    msg
+}
+
+impl blyte_agent::tools::BackgroundBash for SessionBackgroundBash {
+    fn start(
+        &self,
+        mut cmd: Command,
+        command_text: &str,
+        root: &Path,
+        _unsandboxed: bool,
+        request_id: Option<String>,
+    ) -> Result<blyte_agent::tools::BackgroundBashStarted, String> {
+        if self.shared.lock_state().closed {
+            return Err("session is closed".to_string());
+        }
+        let mcp = self.shared.mcp_manager()?;
+        let (shell_id, job_id) = self.shared.stream_reserve_shell_id()?;
+        let output_path = Self::resolve_output_path(root, &job_id);
+        if let Some(parent) = output_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            }
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&output_path)
+            .map_err(|e| format!("cannot open {}: {e}", output_path.display()))?;
+
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+
+        let started = Instant::now();
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn background command: {e}"))?;
+        let pid = child.id();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pid_slot = Arc::new(std::sync::atomic::AtomicU32::new(pid));
+
+        {
+            let mut state = self.shared.lock_state();
+            if state.closed {
+                kill_process_group(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("session is closed".to_string());
+            }
+            state.background_shells.insert(
+                job_id.clone(),
+                BackgroundShellHandle {
+                    cancel: Arc::clone(&cancel),
+                    pid: Arc::clone(&pid_slot),
+                },
+            );
+        }
+
+        let live_redactor = blyte_agent::redact::Redactor::for_root(root).ok();
+        let safe_cmd = live_redactor.as_ref().map(|redactor| {
+            let mut safe = redactor.apply(command_text);
+            if let Some(ref mcp) = mcp {
+                safe = mcp.redact_text(&safe, root);
+            }
+            safe
+        });
+        let started_stream = if let Some(ref safe) = safe_cmd {
+            self.shared
+                .stream_start_background_shell(shell_id, job_id.clone(), safe.clone(), false)
+                .is_ok()
+        } else {
+            false
+        };
+
+        let mon_shared = Arc::clone(&self.shared);
+        let mon_root = root.to_path_buf();
+        let mon_command = command_text.to_string();
+        let mon_job_id = job_id.clone();
+        let mon_output_path = output_path.clone();
+        let mon_cancel = Arc::clone(&cancel);
+        let log_file = Arc::new(Mutex::new(file));
+
+        let spawn_res = std::thread::Builder::new()
+            .name(format!("blyte-bg-bash-{job_id}"))
+            .spawn(move || {
+                let mut live_stream = if started_stream {
+                    live_redactor.as_ref().map(|redactor| {
+                        ShellLiveStream::new(
+                            &mon_shared,
+                            shell_id,
+                            &mon_root,
+                            redactor,
+                            mcp.as_deref(),
+                        )
+                    })
+                } else {
+                    None
+                };
+                let sink = Arc::new(Mutex::new(BoundedBuffer::new(SHELL_MAX_OUTPUT_BYTES)));
+                let live_queue = live_stream
+                    .as_ref()
+                    .map(|_| Arc::new((Mutex::new(LiveShellChunkQueue::new()), Condvar::new())));
+                let out_handle = child.stdout.take().map(|out| {
+                    spawn_pipe_drainer(
+                        out,
+                        Arc::clone(&sink),
+                        live_queue.clone(),
+                        Some(Arc::clone(&log_file)),
+                    )
+                });
+                let err_handle = child.stderr.take().map(|err| {
+                    spawn_pipe_drainer(
+                        err,
+                        Arc::clone(&sink),
+                        live_queue.clone(),
+                        Some(Arc::clone(&log_file)),
+                    )
+                });
+
+                let mut poll = Duration::from_millis(5);
+                let mut cancelled = false;
+                let mut loop_err: Option<String> = None;
+                let exit_code = loop {
+                    if let (Some(ref mut ls), Some(ref pair)) = (&mut live_stream, &live_queue) {
+                        if let Err(err) = ls.flush_if_due(&pair.0) {
+                            kill_process_group(pid);
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            loop_err = Some(err);
+                            break 1;
+                        }
+                    }
+                    if mon_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        cancelled = true;
+                        kill_process_group(pid);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break 130;
+                    }
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            if mon_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                                cancelled = true;
+                                break 130;
+                            }
+                            break status_exit_code(&status);
+                        }
+                        Ok(None) => {
+                            if let (Some(ref ls), Some(ref pair)) = (&live_stream, &live_queue) {
+                                if let Err(err) = ls.wait_for_chunk(pair, poll) {
+                                    kill_process_group(pid);
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    loop_err = Some(err);
+                                    break 1;
+                                }
+                            } else {
+                                std::thread::sleep(poll);
+                            }
+                            poll = (poll * 2).min(Duration::from_millis(50));
+                        }
+                        Err(e) => {
+                            kill_process_group(pid);
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            loop_err = Some(format!("failed waiting on background command: {e}"));
+                            break 1;
+                        }
+                    }
+                };
+
+                let _ = out_handle.map(join_pipe_drainer).transpose();
+                let _ = err_handle.map(join_pipe_drainer).transpose();
+                if let (Some(ref mut ls), Some(ref pair)) = (&mut live_stream, &live_queue) {
+                    let _ = ls.finish(&pair.0);
+                }
+                if let Ok(mut f) = log_file.lock() {
+                    let _ = f.flush();
+                }
+
+                let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let (mut output, truncated) = match take_shell_output_lossy(&sink) {
+                    Ok(taken) => taken,
+                    Err(err) => {
+                        let closed = {
+                            let mut state = mon_shared.lock_state();
+                            state.background_shells.remove(&mon_job_id);
+                            if !state.closed {
+                                state.push_entry(EntryBody::Error {
+                                    message: format!(
+                                        "blyte: could not read background command output for {mon_job_id}: {err}"
+                                    ),
+                                });
+                            }
+                            state.closed
+                        };
+                        if started_stream {
+                            let _ = mon_shared.stream_end_shell(
+                                shell_id,
+                                if closed { 130 } else { exit_code },
+                            );
+                        }
+                        if !closed {
+                            mon_shared.log_cv.notify_all();
+                            sync_activity_hook(&mon_shared);
+                        }
+                        return;
+                    }
+                };
+                if let Some(err) = loop_err {
+                    if !output.is_empty() && !output.ends_with('\n') {
+                        output.push('\n');
+                    }
+                    output.push_str(&err);
+                }
+
+                let closed = {
+                    let mut state = mon_shared.lock_state();
+                    state.background_shells.remove(&mon_job_id);
+                    state.closed
+                };
+                if closed {
+                    if started_stream {
+                        let _ = mon_shared.stream_end_shell(shell_id, 130);
+                    }
+                    return;
+                }
+
+                let (redacted_command, redacted_output) = match redact_shell_strings(
+                    &mon_root,
+                    &mon_command,
+                    &output,
+                    mcp.as_deref(),
+                ) {
+                    Ok(redacted) => redacted,
+                    Err(err) => {
+                        {
+                            let mut state = mon_shared.lock_state();
+                            state.push_entry(EntryBody::Error {
+                                message: format!(
+                                    "blyte: could not redact background command output: {err}"
+                                ),
+                            });
+                        }
+                        if started_stream {
+                            let _ = mon_shared.stream_end_shell(shell_id, exit_code);
+                        }
+                        mon_shared.log_cv.notify_all();
+                        return;
+                    }
+                };
+
+                let event_text = format_background_bash_event(
+                    &mon_job_id,
+                    &redacted_command,
+                    exit_code,
+                    duration_ms,
+                    &mon_output_path,
+                    &redacted_output,
+                    truncated,
+                    cancelled,
+                );
+                let event_kind = if !cancelled && exit_code == 0 {
+                    "bash_ok"
+                } else {
+                    "bash_failed"
+                };
+                if let Err(err) = mon_shared.queue_harness_event(
+                    request_id.as_deref(),
+                    &event_text,
+                    Some(event_kind),
+                ) {
+                    let mut state = mon_shared.lock_state();
+                    if !state.closed {
+                        state.push_entry(EntryBody::Error {
+                            message: format!(
+                                "blyte: failed to queue background command result for {mon_job_id}: {err}"
+                            ),
+                        });
+                    }
+                    mon_shared.log_cv.notify_all();
+                }
+                if started_stream {
+                    if let Err(message) = mon_shared.stream_end_shell(shell_id, exit_code) {
+                        let mut state = mon_shared.lock_state();
+                        if !state.closed {
+                            state.push_entry(EntryBody::Error { message });
+                        }
+                        mon_shared.log_cv.notify_all();
+                    }
+                }
+                sync_activity_hook(&mon_shared);
+            });
+
+        if let Err(e) = spawn_res {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            kill_process_group(pid);
+            {
+                let mut state = self.shared.lock_state();
+                state.background_shells.remove(&job_id);
+            }
+            if started_stream {
+                let _ = self.shared.stream_end_shell(shell_id, 1);
+            }
+            return Err(format!("failed to spawn background command monitor: {e}"));
+        }
+
+        Ok(blyte_agent::tools::BackgroundBashStarted {
+            job_id,
+            output_path,
+        })
     }
 }
 
@@ -6412,6 +6851,9 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                 let outcome = match prepared {
                     Ok((model_prompt, image_parts)) => catch_unwind(AssertUnwindSafe(|| {
                         let _req_guard = RequestGuard::enter(&shared, msg.request_id, msg.peer);
+                        let _bg_bash_guard = blyte_agent::tools::BackgroundBashGuard::enter(Some(
+                            Arc::new(SessionBackgroundBash::new(Arc::clone(&shared))),
+                        ));
                         runner.set_cancel_flag(Arc::clone(&cancel));
                         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                             return Ok(());
@@ -6677,6 +7119,11 @@ fn lock_shell_output_buffer(
         .map_err(|_| "shell output buffer mutex is poisoned".to_string())
 }
 
+fn take_shell_output_lossy(sink: &Mutex<BoundedBuffer>) -> Result<(String, bool), String> {
+    let mut guard = lock_shell_output_buffer(sink)?;
+    Ok(guard.take_output_lossy())
+}
+
 struct ShellLiveStream<'a> {
     shared: &'a Shared,
     shell_id: u64,
@@ -6805,6 +7252,7 @@ fn spawn_pipe_drainer<R: Read + Send + 'static>(
     mut reader: R,
     sink: Arc<Mutex<BoundedBuffer>>,
     live: Option<Arc<(Mutex<LiveShellChunkQueue>, Condvar)>>,
+    log_file: Option<Arc<Mutex<File>>>,
 ) -> std::thread::JoinHandle<Result<(), String>> {
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -6829,6 +7277,11 @@ fn spawn_pipe_drainer<R: Read + Send + 'static>(
                     return Ok(());
                 }
                 Ok(n) => {
+                    if let Some(ref file) = log_file {
+                        if let Ok(mut guard) = file.lock() {
+                            let _ = guard.write_all(&buf[..n]);
+                        }
+                    }
                     {
                         let mut guard = lock_shell_output_buffer(&sink)?;
                         guard.push(&buf[..n]);
@@ -6968,11 +7421,11 @@ fn execute_direct_shell_command(
     let out_handle = child
         .stdout
         .take()
-        .map(|out| spawn_pipe_drainer(out, Arc::clone(&sink), live_queue.clone()));
+        .map(|out| spawn_pipe_drainer(out, Arc::clone(&sink), live_queue.clone(), None));
     let err_handle = child
         .stderr
         .take()
-        .map(|err| spawn_pipe_drainer(err, Arc::clone(&sink), live_queue.clone()));
+        .map(|err| spawn_pipe_drainer(err, Arc::clone(&sink), live_queue.clone(), None));
 
     let deadline = started + timeout;
     let mut poll = Duration::from_millis(5);
@@ -7662,6 +8115,7 @@ mod tests {
             std::io::Cursor::new(b"hello".to_vec()),
             poisoned_sink,
             None,
+            None,
         ))
         .unwrap_err();
         assert!(
@@ -7676,6 +8130,7 @@ mod tests {
             std::io::Cursor::new(b"hello".to_vec()),
             Arc::new(Mutex::new(BoundedBuffer::new(64))),
             Some(Arc::clone(&poisoned_queue)),
+            None,
         ))
         .unwrap_err();
         assert!(
@@ -7687,6 +8142,7 @@ mod tests {
             std::io::Cursor::new(vec![0xF0, 0x9F]),
             Arc::new(Mutex::new(BoundedBuffer::new(64))),
             Some(poisoned_queue),
+            None,
         ))
         .unwrap_err();
         assert!(
@@ -7933,6 +8389,75 @@ mod tests {
         let err = take_pending_browser_attachments(&pending).unwrap_err();
         assert!(
             err.contains("pending browser attachments") && err.contains("poisoned"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn mcp_manager_and_background_bash_fail_when_mcp_mutex_is_poisoned() {
+        struct NoopRunner;
+        impl PromptRunner for NoopRunner {
+            fn run(
+                &mut self,
+                _prompt: &str,
+                _model: &str,
+                _emit: &(dyn Fn(EntryBody) + Sync),
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+        let shared = Arc::clone(&session.guard.shared);
+        assert!(shared.mcp_manager().unwrap().is_none());
+
+        let poisoned = Arc::clone(&shared);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.mcp.lock().unwrap();
+            panic!("intentional mcp poison");
+        })
+        .join();
+
+        let err = shared.mcp_manager().err().unwrap();
+        assert!(
+            err.contains("mcp") && err.contains("poisoned"),
+            "unexpected error: {err}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let bg = SessionBackgroundBash {
+            shared: Arc::clone(&shared),
+        };
+        let cmd = Command::new("true");
+        let start_err =
+            blyte_agent::tools::BackgroundBash::start(&bg, cmd, "true", dir.path(), false, None)
+                .unwrap_err();
+        assert!(
+            start_err.contains("mcp") && start_err.contains("poisoned"),
+            "unexpected start error: {start_err}"
+        );
+    }
+
+    #[test]
+    fn take_shell_output_lossy_fails_when_output_buffer_mutex_is_poisoned() {
+        let healthy = Mutex::new(BoundedBuffer::new(64));
+        healthy.lock().unwrap().push(b"hello");
+        assert_eq!(
+            take_shell_output_lossy(&healthy).unwrap(),
+            ("hello".to_string(), false)
+        );
+
+        let poisoned = Arc::new(Mutex::new(BoundedBuffer::new(64)));
+        let poisoned_clone = Arc::clone(&poisoned);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_clone.lock().unwrap();
+            panic!("intentional shell output buffer poison");
+        })
+        .join();
+
+        let err = take_shell_output_lossy(&poisoned).unwrap_err();
+        assert!(
+            err.contains("shell output buffer") && err.contains("poisoned"),
             "unexpected error: {err}"
         );
     }

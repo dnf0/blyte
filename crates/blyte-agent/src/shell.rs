@@ -212,6 +212,21 @@ pub trait Shell: Send + Sync {
         Err("this shell cannot run a command outside the sandbox".into())
     }
 
+    /// Builds a [`Command`] to run a model-issued shell command in the background.
+    ///
+    /// When `unsandboxed` is `true`, builds a host command outside the sandbox (matching
+    /// [`Self::exec_host`]); otherwise applies the shell's sandbox, environment, and working
+    /// directory rules (matching [`Self::exec_user`]).
+    fn build_background_command(
+        &self,
+        command: &str,
+        cwd: &Path,
+        unsandboxed: bool,
+    ) -> Result<Command, String> {
+        let _ = (command, cwd, unsandboxed);
+        Err("this shell does not support background commands".into())
+    }
+
     /// Human-readable description of where commands land, for the system prompt.
     /// A worker that knows it is inside a container does not go looking for the host.
     fn describe(&self) -> String;
@@ -670,6 +685,16 @@ impl LocalShell {
         }
         Ok(cmd)
     }
+
+    fn build_host_command(&self, command: &str, cwd: &Path) -> Command {
+        let full_command = inherited_path_prefix() + command;
+        let mut cmd = Command::new("bash");
+        cmd.arg("-lc").arg(&full_command);
+        cmd.current_dir(cwd);
+        scrub_harness(&mut cmd);
+        cmd.env(MODEL_SHELL_ENV, "1");
+        cmd
+    }
 }
 
 impl Shell for LocalShell {
@@ -685,13 +710,23 @@ impl Shell for LocalShell {
     }
 
     fn exec_host(&self, command: &str, cwd: &Path, timeout: Duration) -> Result<Output, String> {
-        let full_command = inherited_path_prefix() + command;
-        let mut cmd = Command::new("bash");
-        cmd.arg("-lc").arg(&full_command);
-        cmd.current_dir(cwd);
-        scrub_harness(&mut cmd);
-        cmd.env(MODEL_SHELL_ENV, "1");
+        let cmd = self.build_host_command(command, cwd);
         exec_command(cmd, timeout)
+    }
+
+    fn build_background_command(
+        &self,
+        command: &str,
+        cwd: &Path,
+        unsandboxed: bool,
+    ) -> Result<Command, String> {
+        if unsandboxed {
+            Ok(self.build_host_command(command, cwd))
+        } else {
+            let mut cmd = self.build_command(command, cwd)?;
+            cmd.env(MODEL_SHELL_ENV, "1");
+            Ok(cmd)
+        }
     }
 
     fn describe(&self) -> String {
@@ -719,13 +754,18 @@ impl Shell for CancellableLocalShell {
     }
 
     fn exec_host(&self, command: &str, cwd: &Path, timeout: Duration) -> Result<Output, String> {
-        let full_command = inherited_path_prefix() + command;
-        let mut cmd = Command::new("bash");
-        cmd.arg("-lc").arg(&full_command);
-        cmd.current_dir(cwd);
-        scrub_harness(&mut cmd);
-        cmd.env(MODEL_SHELL_ENV, "1");
+        let cmd = self.inner.build_host_command(command, cwd);
         exec_command_cancellable(cmd, timeout, Some(&self.cancel))
+    }
+
+    fn build_background_command(
+        &self,
+        command: &str,
+        cwd: &Path,
+        unsandboxed: bool,
+    ) -> Result<Command, String> {
+        self.inner
+            .build_background_command(command, cwd, unsandboxed)
     }
 
     fn describe(&self) -> String {
@@ -768,6 +808,19 @@ impl Shell for ContainerShell {
         exec_command(self.build_command(command, true), timeout)
     }
 
+    fn build_background_command(
+        &self,
+        command: &str,
+        _cwd: &Path,
+        unsandboxed: bool,
+    ) -> Result<Command, String> {
+        if unsandboxed {
+            Err("this shell cannot run a command outside the sandbox".into())
+        } else {
+            Ok(self.build_command(command, true))
+        }
+    }
+
     fn describe(&self) -> String {
         format!(
             "Commands run inside the project container at {}. Project dependencies are \
@@ -799,6 +852,16 @@ impl Shell for CancellableContainerShell {
             timeout,
             Some(&self.cancel),
         )
+    }
+
+    fn build_background_command(
+        &self,
+        command: &str,
+        cwd: &Path,
+        unsandboxed: bool,
+    ) -> Result<Command, String> {
+        self.inner
+            .build_background_command(command, cwd, unsandboxed)
     }
 
     fn describe(&self) -> String {
@@ -1803,6 +1866,25 @@ impl Shell for PersistentShell {
 
     fn exec_host(&self, command: &str, cwd: &Path, timeout: Duration) -> Result<Output, String> {
         self.fallback.exec_host(command, cwd, timeout)
+    }
+
+    fn build_background_command(
+        &self,
+        command: &str,
+        cwd: &Path,
+        unsandboxed: bool,
+    ) -> Result<Command, String> {
+        if unsandboxed {
+            return self.fallback.build_background_command(command, cwd, true);
+        }
+        if let Some(builder) = &self.profile_builder {
+            let desired_profile = builder()?;
+            let launcher = self.launcher.with_profile(desired_profile);
+            return launcher
+                .fallback()
+                .build_background_command(command, cwd, false);
+        }
+        self.fallback.build_background_command(command, cwd, false)
     }
 
     fn describe(&self) -> String {

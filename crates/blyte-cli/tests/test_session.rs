@@ -5602,3 +5602,276 @@ fn typed_human_message_prioritizes_ahead_of_queued_shell_followup_and_peer_tell(
         peer_prompt("peer-a", "repo-a", "peer status update")
     );
 }
+
+#[test]
+fn surface_session_bash_background_unblocks_chat_and_delivers_harness_completion() {
+    use blyte_agent::fs::LocalFs;
+    use blyte_agent::shell::LocalShell;
+    use blyte_agent::tools::{execute_with_timeout_for_tool_mode, specs_for_tool_mode, ToolMode};
+    use blyte_cli::session::MessageSource;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let gate = root.join("bg_bash.gate");
+
+    let recorded_prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let tool_output: Arc<Mutex<Option<(bool, String, bool)>>> = Arc::new(Mutex::new(None));
+
+    struct BgBashRunner {
+        root: std::path::PathBuf,
+        gate: std::path::PathBuf,
+        prompts: Arc<Mutex<Vec<String>>>,
+        tool_output: Arc<Mutex<Option<(bool, String, bool)>>>,
+    }
+
+    impl PromptRunner for BgBashRunner {
+        fn run(
+            &mut self,
+            prompt: &str,
+            _model: &str,
+            emit: &(dyn Fn(EntryBody) + Sync),
+        ) -> Result<(), String> {
+            self.prompts.lock().unwrap().push(prompt.to_string());
+            if prompt == "start long task" {
+                let specs = specs_for_tool_mode(ToolMode::Conversation)?;
+                let bash_spec = specs
+                    .iter()
+                    .find(|s| s.name == "bash")
+                    .expect("bash spec missing");
+                let has_bg_param = bash_spec.parameters["properties"]
+                    .get("background")
+                    .is_some();
+                let cmd = format!(
+                    "echo surface-bg-started; while [ ! -f '{}' ]; do sleep 0.02; done; echo surface-bg-finished; echo surface-bg-err >&2",
+                    self.gate.display()
+                );
+                let out = execute_with_timeout_for_tool_mode(
+                    &self.root,
+                    &LocalShell::new(),
+                    &LocalFs,
+                    "bash",
+                    &serde_json::json!({"command": cmd, "background": true}),
+                    Duration::from_secs(5),
+                    ToolMode::Conversation,
+                );
+                *self.tool_output.lock().unwrap() =
+                    Some((has_bg_param, out.content.clone(), out.is_error));
+                emit(EntryBody::Turn {
+                    n: 1,
+                    text: out.content,
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cost_usd: None,
+                    cached_tokens: None,
+                    thinking_tokens: None,
+                    first_event_ms: None,
+                    first_output_ms: None,
+                    total_ms: None,
+                    retries: None,
+                    retry_wait_ms: None,
+                });
+            } else {
+                emit(EntryBody::Turn {
+                    n: 1,
+                    text: format!("ack: {prompt}"),
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cost_usd: None,
+                    cached_tokens: None,
+                    thinking_tokens: None,
+                    first_event_ms: None,
+                    first_output_ms: None,
+                    total_ms: None,
+                    retries: None,
+                    retry_wait_ms: None,
+                });
+            }
+            Ok(())
+        }
+    }
+
+    let runner = BgBashRunner {
+        root: root.clone(),
+        gate: gate.clone(),
+        prompts: Arc::clone(&recorded_prompts),
+        tool_output: Arc::clone(&tool_output),
+    };
+    let session = Session::start(Box::new(runner), "gemini-4-neon".into());
+
+    session.submit("start long task", Vec::new()).unwrap();
+
+    let deadline = Instant::now() + WAIT;
+    while (session.info().busy || tool_output.lock().unwrap().is_none())
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!session.info().busy, "turn should finish immediately");
+    let (has_bg_param, started_text, is_error) = tool_output
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("bash tool should have run");
+    assert!(has_bg_param, "surface bash spec must advertise background");
+    assert!(!is_error, "unexpected error: {started_text}");
+    assert!(
+        started_text.contains("started background command sh-"),
+        "got: {started_text}"
+    );
+
+    let active_bg = session.background_shells().unwrap();
+    assert_eq!(active_bg.len(), 1, "expected 1 running background shell");
+    let job_id = active_bg[0].job_id.clone();
+
+    session
+        .submit("followup while running", Vec::new())
+        .unwrap();
+    let deadline_followup = Instant::now() + WAIT;
+    while (session.info().busy || recorded_prompts.lock().unwrap().len() < 2)
+        && Instant::now() < deadline_followup
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        recorded_prompts.lock().unwrap()[1],
+        "followup while running"
+    );
+    assert_eq!(
+        session.background_shells().unwrap().len(),
+        1,
+        "background command should still be running after unblocked followup"
+    );
+
+    std::fs::write(&gate, "done").unwrap();
+
+    let deadline_done = Instant::now() + WAIT;
+    while (session.info().busy || recorded_prompts.lock().unwrap().len() < 3)
+        && Instant::now() < deadline_done
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!session.info().busy);
+    assert!(session.background_shells().unwrap().is_empty());
+
+    let prompts = recorded_prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 3, "prompts: {prompts:?}");
+    let completion_prompt = &prompts[2];
+    assert!(
+        completion_prompt.contains(&format!("Background command {job_id} completed (exit 0")),
+        "prompt: {completion_prompt}"
+    );
+    assert!(
+        completion_prompt.contains("surface-bg-finished"),
+        "prompt: {completion_prompt}"
+    );
+    assert!(
+        completion_prompt.contains("surface-bg-err"),
+        "prompt: {completion_prompt}"
+    );
+    assert!(
+        completion_prompt.contains("output file: "),
+        "prompt: {completion_prompt}"
+    );
+
+    let entries = session.entries_after(0, Duration::ZERO);
+    assert!(entries.iter().any(|e| matches!(
+        &e.body,
+        EntryBody::UserMessage {
+            source: Some(MessageSource::Harness),
+            event_kind: Some(kind),
+            text,
+            ..
+        } if kind == "bash_ok" && text.contains(&job_id) && text.contains("surface-bg-finished")
+    )));
+}
+
+#[test]
+fn surface_session_kill_background_shell_cancels_background_bash() {
+    use blyte_agent::fs::LocalFs;
+    use blyte_agent::shell::LocalShell;
+    use blyte_agent::tools::{execute_with_timeout_for_tool_mode, ToolMode};
+    use blyte_cli::session::MessageSource;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    struct KillBgRunner {
+        root: std::path::PathBuf,
+        prompts: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl PromptRunner for KillBgRunner {
+        fn run(
+            &mut self,
+            prompt: &str,
+            _model: &str,
+            emit: &(dyn Fn(EntryBody) + Sync),
+        ) -> Result<(), String> {
+            self.prompts.lock().unwrap().push(prompt.to_string());
+            if prompt == "start sleeper" {
+                let out = execute_with_timeout_for_tool_mode(
+                    &self.root,
+                    &LocalShell::new(),
+                    &LocalFs,
+                    "bash",
+                    &serde_json::json!({"command": "sleep 60", "background": true}),
+                    Duration::from_secs(5),
+                    ToolMode::Conversation,
+                );
+                assert!(!out.is_error, "{}", out.content);
+            }
+            emit(EntryBody::Turn {
+                n: 1,
+                text: "ok".into(),
+                input_tokens: 1,
+                output_tokens: 1,
+                cost_usd: None,
+                cached_tokens: None,
+                thinking_tokens: None,
+                first_event_ms: None,
+                first_output_ms: None,
+                total_ms: None,
+                retries: None,
+                retry_wait_ms: None,
+            });
+            Ok(())
+        }
+    }
+
+    let session = Session::start(
+        Box::new(KillBgRunner {
+            root,
+            prompts: Arc::clone(&prompts),
+        }),
+        "gemini-4-neon".into(),
+    );
+    session.submit("start sleeper", Vec::new()).unwrap();
+
+    let deadline = Instant::now() + WAIT;
+    while (session.info().busy || session.background_shells().unwrap().is_empty())
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let job_id = session.background_shells().unwrap()[0].job_id.clone();
+    session.kill_background_shell(&job_id).unwrap();
+
+    let deadline_done = Instant::now() + WAIT;
+    while (session.info().busy || prompts.lock().unwrap().len() < 2)
+        && Instant::now() < deadline_done
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(session.background_shells().unwrap().is_empty());
+    let entries = session.entries_after(0, Duration::ZERO);
+    assert!(entries.iter().any(|e| matches!(
+        &e.body,
+        EntryBody::UserMessage {
+            source: Some(MessageSource::Harness),
+            event_kind: Some(kind),
+            text,
+            ..
+        } if kind == "bash_failed" && text.contains(&job_id) && text.contains("was cancelled")
+    )));
+}

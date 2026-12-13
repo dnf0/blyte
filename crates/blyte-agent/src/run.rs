@@ -2086,6 +2086,7 @@ impl<'a> Runner<'a> {
                         let mcp_override = tools::mcp_tools_override();
                         let web_override = tools::web_tools_override();
                         let browser_override = tools::browser_tools_override();
+                        let bg_bash_override = tools::background_bash_override();
                         let blyte_req = tools::blyte_request_handle();
                         let blyte_started = tools::blyte_started_by();
                         let root = self.root.as_path();
@@ -2097,6 +2098,8 @@ impl<'a> Runner<'a> {
                                 prev_web: Option<Option<std::sync::Arc<dyn tools::WebToolAccess>>>,
                                 prev_browser:
                                     Option<Option<std::sync::Arc<dyn tools::BrowserToolAccess>>>,
+                                prev_bg_bash:
+                                    Option<Option<std::sync::Arc<dyn tools::BackgroundBash>>>,
                                 prev_req: Option<tools::ActiveRequestHandle>,
                                 prev_started: Option<String>,
                             }
@@ -2105,6 +2108,9 @@ impl<'a> Runner<'a> {
                                     tools::restore_mcp_tools_override(self.prev_mcp.take());
                                     tools::restore_web_tools_override(self.prev_web.take());
                                     tools::restore_browser_tools_override(self.prev_browser.take());
+                                    tools::restore_background_bash_override(
+                                        self.prev_bg_bash.take(),
+                                    );
                                     tools::set_blyte_request_handle(self.prev_req.take());
                                     tools::set_blyte_started_by(self.prev_started.take());
                                 }
@@ -2115,6 +2121,7 @@ impl<'a> Runner<'a> {
                                     let mcp_override = mcp_override.clone();
                                     let web_override = web_override.clone();
                                     let browser_override = browser_override.clone();
+                                    let bg_bash_override = bg_bash_override.clone();
                                     let blyte_req = blyte_req.clone();
                                     let blyte_started = blyte_started.clone();
                                     scope.spawn(move || {
@@ -2122,12 +2129,14 @@ impl<'a> Runner<'a> {
                                             prev_mcp: tools::mcp_tools_override(),
                                             prev_web: tools::web_tools_override(),
                                             prev_browser: tools::browser_tools_override(),
+                                            prev_bg_bash: tools::background_bash_override(),
                                             prev_req: tools::blyte_request_handle(),
                                             prev_started: tools::blyte_started_by(),
                                         };
                                         tools::restore_mcp_tools_override(mcp_override);
                                         tools::restore_web_tools_override(web_override);
                                         tools::restore_browser_tools_override(browser_override);
+                                        tools::restore_background_bash_override(bg_bash_override);
                                         tools::set_blyte_request_handle(blyte_req);
                                         tools::set_blyte_started_by(blyte_started);
                                         tools::execute_with_timeout_for_mode_and_redactor(
