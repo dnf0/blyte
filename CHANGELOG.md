@@ -1,3 +1,9 @@
+## v0.159.0 (2026-12-13)
+
+### Feat
+
+- **clean**: prune gitignored build and venv caches from kept idle worktrees (#794)
+
 ## v0.158.0 (2026-12-12)
 
 ### Feat
