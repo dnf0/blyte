@@ -1,3 +1,9 @@
+## v0.160.0 (2026-12-13)
+
+### Feat
+
+- **direct-edit**: support running edit-finish in the background (#798)
+
 ## v0.159.1 (2026-12-13)
 
 ### Fix
