@@ -2494,3 +2494,433 @@ fn test_low_disk_guard_env_disable_and_auto_prune_on_combine_and_dispatch() {
         "dispatch must not create a worktree when failing pre-flight"
     );
 }
+
+#[test]
+fn test_clean_prunes_gitignored_env_and_build_dirs_from_kept_worktree_and_respects_dry_run() {
+    let repo = init_repo();
+    let root = repo.path();
+    write_file(
+        &root.join(".gitignore"),
+        ".venv/\nvenv/\ntarget/\nnode_modules/\n",
+    );
+    git(root, &["add", ".gitignore"]);
+    git(
+        root,
+        &["commit", "-qm", "chore: gitignore", "--no-gpg-sign"],
+    );
+
+    let wt_path = root.join(".wt/P1");
+    git(
+        root,
+        &["worktree", "add", "-b", "wip/P1", wt_path.to_str().unwrap()],
+    );
+    write_file(&wt_path.join("src/lib.rs"), "pub fn work() {}\n");
+    git(&wt_path, &["add", "src/lib.rs"]);
+    git(
+        &wt_path,
+        &["commit", "-qm", "feat: unmerged work", "--no-gpg-sign"],
+    );
+
+    let wt_dir = root.join(".wt");
+    write_file(
+        &wt_dir.join("P1.start.json"),
+        &serde_json::json!({ "id": "P1", "pid": 999999, "started_at": 1000 }).to_string(),
+    );
+    write_file(
+        &wt_dir.join("P1.json"),
+        &serde_json::json!({ "outcome": "verified" }).to_string(),
+    );
+    write_file(
+        &wt_dir.join("P1.verdict.json"),
+        &serde_json::json!({ "verdict": "accepted" }).to_string(),
+    );
+
+    let venv_dir = wt_path.join(".venv");
+    let venv2_dir = wt_path.join("venv");
+    let target_dir = wt_path.join("target");
+    let node_modules_dir = wt_path.join("node_modules");
+    write_file(&venv_dir.join("lib/pkg.py"), &"a".repeat(2048));
+    write_file(&venv2_dir.join("lib/other.py"), &"b".repeat(1024));
+    write_file(&target_dir.join("debug/bin"), &"c".repeat(4096));
+    write_file(&node_modules_dir.join("pkg/index.js"), &"d".repeat(2048));
+
+    let expected_freed = blyte_cli::clean::dir_size(&venv_dir)
+        + blyte_cli::clean::dir_size(&venv2_dir)
+        + blyte_cli::clean::dir_size(&target_dir)
+        + blyte_cli::clean::dir_size(&node_modules_dir);
+    assert!(expected_freed > 0);
+
+    let dry = blyte_output(root, &["clean", "--dry-run"]);
+    let dry_stdout = String::from_utf8_lossy(&dry.stdout);
+    let dry_stderr = String::from_utf8_lossy(&dry.stderr);
+    assert!(
+        dry.status.success(),
+        "clean --dry-run failed: stdout={dry_stdout} stderr={dry_stderr}"
+    );
+    assert!(
+        dry_stdout.contains("kept .wt/P1 (not merged yet)"),
+        "stdout: {dry_stdout}"
+    );
+    assert!(
+        dry_stdout.contains("would prune .wt/P1/.venv ("),
+        "stdout: {dry_stdout}"
+    );
+    assert!(
+        dry_stdout.contains("would prune .wt/P1/venv ("),
+        "stdout: {dry_stdout}"
+    );
+    assert!(
+        dry_stdout.contains("would prune .wt/P1/target ("),
+        "stdout: {dry_stdout}"
+    );
+    assert!(
+        dry_stdout.contains("would prune .wt/P1/node_modules ("),
+        "stdout: {dry_stdout}"
+    );
+    assert!(
+        dry_stdout.contains(&format!(
+            "would free {}",
+            blyte_cli::clean::format_size(expected_freed)
+        )),
+        "stdout: {dry_stdout}"
+    );
+    assert!(venv_dir.is_dir(), "--dry-run must not delete .venv");
+    assert!(venv2_dir.is_dir(), "--dry-run must not delete venv");
+    assert!(target_dir.is_dir(), "--dry-run must not delete target");
+    assert!(
+        node_modules_dir.is_dir(),
+        "--dry-run must not delete node_modules"
+    );
+
+    let out = blyte_output(root, &["clean"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "clean failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("kept .wt/P1 (not merged yet)"),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("pruned .wt/P1/.venv ("), "stdout: {stdout}");
+    assert!(stdout.contains("pruned .wt/P1/venv ("), "stdout: {stdout}");
+    assert!(
+        stdout.contains("pruned .wt/P1/target ("),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("pruned .wt/P1/node_modules ("),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "freed {}",
+            blyte_cli::clean::format_size(expected_freed)
+        )),
+        "stdout: {stdout}"
+    );
+
+    assert!(!venv_dir.exists(), ".venv must be pruned");
+    assert!(!venv2_dir.exists(), "venv must be pruned");
+    assert!(!target_dir.exists(), "target must be pruned");
+    assert!(!node_modules_dir.exists(), "node_modules must be pruned");
+    assert!(wt_path.is_dir(), "kept worktree itself must remain");
+    assert_eq!(
+        std::fs::read_to_string(wt_path.join("src/lib.rs")).unwrap(),
+        "pub fn work() {}\n",
+        "tracked files in kept worktree must be preserved"
+    );
+    let branch_check = Command::new("git")
+        .args(["rev-parse", "--verify", "refs/heads/wip/P1"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(
+        branch_check.status.success(),
+        "unmerged branch must be preserved"
+    );
+}
+
+#[test]
+fn test_clean_skips_symlinks_tracked_running_edit_and_reserved_cache_worktrees() {
+    let repo = init_repo();
+    let root = repo.path();
+    write_file(&root.join(".gitignore"), ".venv/\ntarget/\n");
+    git(root, &["add", ".gitignore"]);
+    git(
+        root,
+        &["commit", "-qm", "chore: gitignore", "--no-gpg-sign"],
+    );
+
+    let wt_dir = root.join(".wt");
+
+    let wt_safe = wt_dir.join("SAFE1");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wip/SAFE1",
+            wt_safe.to_str().unwrap(),
+        ],
+    );
+    write_file(&wt_safe.join("node_modules/pkg.js"), "tracked-pkg\n");
+    git(&wt_safe, &["add", "node_modules/pkg.js"]);
+    write_file(&wt_safe.join("target/forced.txt"), "force-tracked\n");
+    git(&wt_safe, &["add", "-f", "target/forced.txt"]);
+    git(
+        &wt_safe,
+        &["commit", "-qm", "feat: tracked dirs", "--no-gpg-sign"],
+    );
+    write_file(&wt_safe.join("venv/unignored.py"), "not ignored\n");
+
+    let external_venv = tempfile::tempdir().unwrap();
+    write_file(&external_venv.path().join("keep.py"), "external\n");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(external_venv.path(), wt_safe.join(".venv")).unwrap();
+
+    write_file(
+        &wt_dir.join("SAFE1.start.json"),
+        &serde_json::json!({ "id": "SAFE1", "pid": 999999, "started_at": 1000 }).to_string(),
+    );
+    write_file(
+        &wt_dir.join("SAFE1.json"),
+        &serde_json::json!({ "outcome": "verified" }).to_string(),
+    );
+
+    let wt_running = wt_dir.join("RUN1");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wip/RUN1",
+            wt_running.to_str().unwrap(),
+        ],
+    );
+    write_file(&wt_running.join(".venv/live.py"), &"x".repeat(2048));
+    write_file(
+        &wt_dir.join("RUN1.start.json"),
+        &serde_json::json!({
+            "id": "RUN1",
+            "pid": std::process::id(),
+            "started_at": 1000
+        })
+        .to_string(),
+    );
+
+    let wt_edit = wt_dir.join("EDIT1");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wip/EDIT1",
+            wt_edit.to_str().unwrap(),
+        ],
+    );
+    write_file(&wt_edit.join("edit.txt"), "editing\n");
+    git(&wt_edit, &["add", "edit.txt"]);
+    git(&wt_edit, &["commit", "-qm", "feat: edit", "--no-gpg-sign"]);
+    write_file(&wt_edit.join(".venv/edit.py"), &"e".repeat(2048));
+    write_file(
+        &wt_dir.join("EDIT1.edit.json"),
+        &serde_json::json!({
+            "id": "EDIT1",
+            "base": "main",
+            "base_sha": git(root, &["rev-parse", "main"]),
+            "started_at": 1000
+        })
+        .to_string(),
+    );
+
+    let wt_base_check = wt_dir.join("base-check");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_base_check.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    write_file(&wt_base_check.join(".venv/base.py"), &"b".repeat(2048));
+    write_file(&wt_base_check.join("target/base.o"), &"b".repeat(2048));
+
+    let wt_land_check = wt_dir.join("land-check");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_land_check.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    write_file(&wt_land_check.join(".venv/land.py"), &"l".repeat(2048));
+    write_file(&wt_land_check.join("target/land.o"), &"l".repeat(2048));
+
+    let future_cfg = blyte_cli::clean::CachePruneConfig {
+        now: std::time::SystemTime::now() + std::time::Duration::from_secs(7200),
+        ..Default::default()
+    };
+    let stats = blyte_cli::clean::clean_repo_with_cache_config(
+        root, 14, false, None, false, false, future_cfg,
+    );
+    assert!(!stats.had_errors);
+    assert_eq!(
+        stats.freed_bytes, 0,
+        "none of the protected or non-prunable directories should be pruned"
+    );
+
+    #[cfg(unix)]
+    {
+        assert!(
+            wt_safe.join(".venv").symlink_metadata().is_ok(),
+            "symlink .venv must not be removed"
+        );
+        assert!(
+            external_venv.path().join("keep.py").is_file(),
+            "symlink target must not be touched"
+        );
+    }
+    assert!(
+        wt_safe.join("node_modules/pkg.js").is_file(),
+        "tracked node_modules must not be pruned"
+    );
+    assert!(
+        wt_safe.join("target/forced.txt").is_file(),
+        "gitignored dir containing force-tracked files must not be pruned"
+    );
+    assert!(
+        wt_safe.join("venv/unignored.py").is_file(),
+        "untracked non-gitignored venv must not be pruned"
+    );
+    assert!(
+        wt_running.join(".venv/live.py").is_file(),
+        "running worktree .venv must not be pruned"
+    );
+    assert!(
+        wt_edit.join(".venv/edit.py").is_file(),
+        "open direct-edit worktree .venv must not be pruned"
+    );
+    assert!(
+        wt_base_check.join(".venv/base.py").is_file()
+            && wt_base_check.join("target/base.o").is_file(),
+        "base-check worktree caches must not be pruned by kept-worktree pruner"
+    );
+    assert!(
+        wt_land_check.join(".venv/land.py").is_file()
+            && wt_land_check.join("target/land.o").is_file(),
+        "land-check worktree caches must not be pruned by kept-worktree pruner"
+    );
+}
+
+#[test]
+fn test_clean_prunes_idle_manual_and_combine_worktree_caches_only_after_idle_window() {
+    let repo = init_repo();
+    let root = repo.path();
+    write_file(&root.join(".gitignore"), ".venv/\ntarget/\n");
+    git(root, &["add", ".gitignore"]);
+    git(
+        root,
+        &["commit", "-qm", "chore: gitignore", "--no-gpg-sign"],
+    );
+
+    let wt_dir = root.join(".wt");
+
+    let plan_wt = wt_dir.join("plan-IDLE1");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/plan-idle",
+            plan_wt.to_str().unwrap(),
+        ],
+    );
+    write_file(&plan_wt.join("plan.txt"), "unmerged\n");
+    git(&plan_wt, &["add", "plan.txt"]);
+    git(&plan_wt, &["commit", "-qm", "feat: plan", "--no-gpg-sign"]);
+    write_file(&plan_wt.join(".venv/pkg.py"), &"p".repeat(2048));
+
+    let combine_wt = wt_dir.join("combine-req-idle");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "blyte/req-idle",
+            combine_wt.to_str().unwrap(),
+        ],
+    );
+    write_file(&combine_wt.join("comb.txt"), "unmerged\n");
+    git(&combine_wt, &["add", "comb.txt"]);
+    git(
+        &combine_wt,
+        &["commit", "-qm", "feat: combine", "--no-gpg-sign"],
+    );
+    write_file(&combine_wt.join("target/out.o"), &"t".repeat(2048));
+
+    let recent_stats = blyte_cli::clean::clean_repo_with_cache_config(
+        root,
+        14,
+        false,
+        None,
+        true,
+        false,
+        blyte_cli::clean::CachePruneConfig::default(),
+    );
+    assert!(!recent_stats.had_errors);
+    assert_eq!(
+        recent_stats.freed_bytes, 0,
+        "recently modified manual/combine worktrees must not be pruned immediately"
+    );
+    assert!(plan_wt.join(".venv/pkg.py").is_file());
+    assert!(combine_wt.join("target/out.o").is_file());
+
+    let combine_lock = wt_dir.join("combine-req-idle.lock");
+    let lock_guard = blyte_cli::clean::try_acquire_worktree_lock(&combine_lock)
+        .unwrap()
+        .expect("acquire combine lock");
+    let future_cfg = blyte_cli::clean::CachePruneConfig {
+        now: std::time::SystemTime::now()
+            + std::time::Duration::from_secs(
+                blyte_cli::clean::MANUAL_WORKTREE_PRUNE_IDLE_SECS + 60,
+            ),
+        ..Default::default()
+    };
+    let locked_stats = blyte_cli::clean::clean_repo_with_cache_config(
+        root, 14, false, None, true, false, future_cfg,
+    );
+    drop(lock_guard);
+    assert!(!locked_stats.had_errors);
+    assert!(
+        !plan_wt.join(".venv").exists(),
+        "idle manual worktree .venv should be pruned after idle window"
+    );
+    assert!(plan_wt.is_dir(), "manual worktree itself must remain");
+    assert!(
+        combine_wt.join("target/out.o").is_file(),
+        "locked combine worktree target must not be pruned"
+    );
+
+    let unlocked_stats = blyte_cli::clean::clean_repo_with_cache_config(
+        root, 14, false, None, true, false, future_cfg,
+    );
+    assert!(!unlocked_stats.had_errors);
+    assert!(unlocked_stats.freed_bytes > 0);
+    assert!(
+        !combine_wt.join("target").exists(),
+        "unlocked idle combine worktree target should be pruned after idle window"
+    );
+    assert!(combine_wt.is_dir(), "combine worktree itself must remain");
+}
