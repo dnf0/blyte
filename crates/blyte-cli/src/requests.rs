@@ -843,6 +843,7 @@ pub(crate) fn load_start_runs_cached(
 struct RunDiskCache {
     verdicts: HashMap<String, Option<ReviewVerdict>>,
     summaries: HashMap<String, Option<serde_json::Value>>,
+    auto_accept_flags: Option<BTreeSet<crate::config::AutoAcceptFlag>>,
 }
 
 impl RunDiskCache {
@@ -853,6 +854,17 @@ impl RunDiskCache {
         let v = crate::queue_actions::read_verdict(root, run_id)?;
         self.verdicts.insert(run_id.to_string(), v);
         Ok(v)
+    }
+
+    fn auto_accept_flags(
+        &mut self,
+        root: &Path,
+    ) -> Result<&BTreeSet<crate::config::AutoAcceptFlag>, String> {
+        if self.auto_accept_flags.is_none() {
+            let loaded = crate::config::load_auto_accept_flags(root)?;
+            self.auto_accept_flags = Some(loaded);
+        }
+        Ok(self.auto_accept_flags.as_ref().unwrap())
     }
 
     fn is_left_out(&mut self, root: &Path, run_id: &str) -> Result<bool, String> {
@@ -1458,6 +1470,7 @@ fn request_readiness_with_index(
     request: &str,
     index: &StartIndex,
     disk: &mut RunDiskCache,
+    record_auto_accept: bool,
 ) -> Result<Readiness, String> {
     crate::dispatch::validate_request_id(request)?;
     let wt_dir = root.join(".wt");
@@ -1530,26 +1543,56 @@ fn request_readiness_with_index(
         };
 
         let checks_path = wt_dir.join(format!("{id}.checks.json"));
-        let (checks_recorded, flags) = crate::replay::read_checks(&checks_path)
+        let checks = crate::replay::read_checks_detailed(&checks_path)
             .map_err(|e| format!("{}: {e}", checks_path.display()))?;
 
-        if crate::queue_actions::read_hold(root, id)?.is_some() {
+        let on_hold = crate::queue_actions::read_hold(root, id)?.is_some();
+        if on_hold {
             reasons.push(format!("{id}: on hold"));
         }
 
         if let Some(ref outcome_str) = outcome {
             if outcome_str == "verified" {
-                if !checks_recorded {
+                if !checks.recorded {
                     reasons.push(format!("{id}: no checks file"));
                 } else {
-                    let card =
-                        crate::replay::card_for_run(false, outcome_str, checks_recorded, &flags);
+                    let card = crate::replay::card_for_run(
+                        false,
+                        outcome_str,
+                        checks.recorded,
+                        &checks.flags,
+                    );
                     let cleared_by_verdict = matches!(
                         verdict,
                         Some(ReviewVerdict::Accepted | ReviewVerdict::Fixed)
                     );
                     if card != "clean" && !cleared_by_verdict {
-                        reasons.push(format!("{id}: flagged ({})", flags.join("; ")));
+                        let auto_matched = if !on_hold && verdict.is_none() {
+                            let allowed = disk.auto_accept_flags(root)?;
+                            crate::review_checks::match_auto_accept_flags(
+                                &checks.flags,
+                                checks.model_review.as_ref(),
+                                allowed,
+                            )
+                        } else {
+                            None
+                        };
+                        if let Some(matched) = auto_matched {
+                            if record_auto_accept {
+                                let now = SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .map_err(|e| format!("system clock before unix epoch: {e}"))?;
+                                let note = matched.verdict_note(&checks.flags);
+                                crate::queue_actions::record_auto_accept_verdict(
+                                    root, id, &note, now,
+                                )?;
+                                disk.verdicts
+                                    .insert(id.clone(), Some(ReviewVerdict::Accepted));
+                            }
+                        } else {
+                            reasons.push(format!("{id}: flagged ({})", checks.flags.join("; ")));
+                        }
                     }
                 }
             }
@@ -1569,7 +1612,7 @@ pub fn request_readiness(root: &Path, request: &str) -> Result<Readiness, String
     let mut metrics = PollMetrics::default();
     let index = StartIndex::load_for_request(&wt_dir, request, &mut metrics)?;
     let mut disk = RunDiskCache::default();
-    request_readiness_with_index(root, request, &index, &mut disk)
+    request_readiness_with_index(root, request, &index, &mut disk, true)
 }
 
 fn combine_record_path(root: &Path, request: &str) -> PathBuf {
@@ -2203,7 +2246,7 @@ fn combine_ready_request_on_demand(
         let mut metrics = PollMetrics::default();
         let index = StartIndex::load_for_request(&wt_dir, request, &mut metrics)?;
         let mut disk = RunDiskCache::default();
-        match request_readiness_with_index(&surface.root, request, &index, &mut disk)? {
+        match request_readiness_with_index(&surface.root, request, &index, &mut disk, true)? {
             Readiness::Waiting { .. } | Readiness::Redone => {
                 return Ok(OnDemandCombineOutcome::NotReady);
             }
@@ -2402,7 +2445,7 @@ pub fn maybe_combine(surface: &Surface, request: &str) -> Result<bool, String> {
         return Ok(false);
     }
     let mut disk = RunDiskCache::default();
-    match request_readiness_with_index(&surface.root, request, &index, &mut disk)? {
+    match request_readiness_with_index(&surface.root, request, &index, &mut disk, true)? {
         Readiness::Waiting { .. } | Readiness::Redone => return Ok(false),
         Readiness::Ready => {}
     }
@@ -3337,7 +3380,7 @@ fn build_request_status<'r>(
         return status;
     }
 
-    match request_readiness_with_index(root, &request, ctx.index, ctx.disk) {
+    match request_readiness_with_index(root, &request, ctx.index, ctx.disk, false) {
         Err(e) => {
             status.state = "error".to_string();
             status.error = Some(e);
@@ -3897,7 +3940,8 @@ fn format_publish_waiting_reason(root: &Path, status: &RequestStatus) -> Result<
             }
         };
 
-        if matches!(crate::queue_actions::read_hold(root, id), Ok(Some(_))) {
+        let is_on_hold = matches!(crate::queue_actions::read_hold(root, id), Ok(Some(_)));
+        if is_on_hold {
             on_hold.push(id);
         }
 
@@ -3906,15 +3950,32 @@ fn format_publish_waiting_reason(root: &Path, status: &RequestStatus) -> Result<
                 not_verified.push(format!("{id} ({outcome_str})"));
             } else {
                 let checks_path = wt_dir.join(format!("{id}.checks.json"));
-                match crate::replay::read_checks(&checks_path) {
-                    Ok((false, _)) => not_verified.push(format!("{id} (no checks file)")),
-                    Ok((true, flags)) => {
-                        let card = crate::replay::card_for_run(false, &outcome_str, true, &flags);
+                match crate::replay::read_checks_detailed(&checks_path) {
+                    Ok(checks) if !checks.recorded => {
+                        not_verified.push(format!("{id} (no checks file)"))
+                    }
+                    Ok(checks) => {
+                        let card =
+                            crate::replay::card_for_run(false, &outcome_str, true, &checks.flags);
+                        let verdict = disk.verdict(root, id);
                         let cleared_by_verdict = matches!(
-                            disk.verdict(root, id),
+                            verdict,
                             Ok(Some(ReviewVerdict::Accepted | ReviewVerdict::Fixed))
                         );
-                        if card != "clean" && !cleared_by_verdict {
+                        let cleared_by_auto_accept = !cleared_by_verdict
+                            && !is_on_hold
+                            && matches!(verdict, Ok(None))
+                            && matches!(
+                                disk.auto_accept_flags(root),
+                                Ok(allowed)
+                                    if crate::review_checks::match_auto_accept_flags(
+                                        &checks.flags,
+                                        checks.model_review.as_ref(),
+                                        allowed,
+                                    )
+                                    .is_some()
+                            );
+                        if card != "clean" && !cleared_by_verdict && !cleared_by_auto_accept {
                             awaiting_review.push(id);
                         }
                     }
@@ -5251,5 +5312,352 @@ mod tests {
                 && err.contains("req-poison-wait"),
             "unexpected error: {err}"
         );
+    }
+
+    fn write_verified_summary_with_checks(
+        repo: &Path,
+        run_id: &str,
+        checks_payload: serde_json::Value,
+    ) {
+        let wt = repo.join(".wt");
+        std::fs::create_dir_all(&wt).expect("mkdir .wt");
+        let summary = serde_json::json!({
+            "id": run_id,
+            "outcome": "verified",
+            "branch": format!("wip/{run_id}"),
+        });
+        std::fs::write(
+            wt.join(format!("{run_id}.json")),
+            serde_json::to_vec(&summary).expect("serialize summary"),
+        )
+        .expect("write summary");
+        std::fs::write(
+            wt.join(format!("{run_id}.checks.json")),
+            serde_json::to_vec(&checks_payload).expect("serialize checks"),
+        )
+        .expect("write checks");
+    }
+
+    #[test]
+    fn default_config_holds_verified_run_with_advisory_flags() {
+        let repo = init_repo();
+        std::fs::write(
+            repo.path().join("blyte.toml"),
+            "[dispatch]\ngate = \"true\"\n",
+        )
+        .expect("write blyte.toml");
+        let surface_id = "s00000000000000aa";
+        create_branch_with_commit(
+            repo.path(),
+            "wip/AA1",
+            "aa1.txt",
+            "aa1\n",
+            "feat: advisory default hold",
+        );
+        write_start_record(repo.path(), "AA1", "req-aa-default", surface_id, 100);
+        write_verified_summary_with_checks(
+            repo.path(),
+            "AA1",
+            serde_json::json!({
+                "flags": [
+                    "refused reads: 1 (outside the workspace and --allow-read): /etc/hosts"
+                ],
+                "fallbacks": []
+            }),
+        );
+
+        let readiness = request_readiness(repo.path(), "req-aa-default").expect("readiness");
+        match readiness {
+            Readiness::Waiting { reasons } => {
+                assert!(
+                    reasons.iter().any(|r| r.contains("AA1: flagged")),
+                    "expected flagged waiting reason: {reasons:?}"
+                );
+            }
+            other => panic!("expected Waiting when auto_accept_flags is unset, got {other:?}"),
+        }
+        assert!(
+            !repo.path().join(".wt/AA1.verdict.json").exists(),
+            "verdict must not be written when auto_accept_flags is unset"
+        );
+    }
+
+    #[test]
+    fn auto_accept_advisory_flags_accepts_and_combines_refused_reads_and_medium_review() {
+        let repo = init_repo();
+        std::fs::write(
+            repo.path().join("blyte.toml"),
+            "[dispatch]\ngate = \"true\"\n\n[surface]\nauto_accept_flags = [\"advisory\"]\n",
+        )
+        .expect("write blyte.toml");
+        git(repo.path(), &["add", "-f", "blyte.toml"]);
+        git(
+            repo.path(),
+            &["commit", "-m", "chore: configure blyte.toml"],
+        );
+
+        let surface_id = "s00000000000000ab";
+        let surface = make_surface(repo.path().to_path_buf(), surface_id);
+
+        create_branch_with_commit(
+            repo.path(),
+            "wip/ADV1",
+            "adv1.txt",
+            "adv1\n",
+            "feat: refused reads run",
+        );
+        create_branch_with_commit(
+            repo.path(),
+            "wip/ADV2",
+            "adv2.txt",
+            "adv2\n",
+            "feat: medium review run",
+        );
+        let base_sha = git(repo.path(), &["rev-parse", "main"]);
+        let write_start_with_base = |run_id: &str, started_at: u64| {
+            let wt = repo.path().join(".wt");
+            std::fs::create_dir_all(&wt).expect("mkdir .wt");
+            let payload = serde_json::json!({
+                "id": run_id,
+                "request": "req-adv-ok",
+                "surface": surface_id,
+                "base": "main",
+                "base_sha": base_sha,
+                "started_at": started_at,
+            });
+            std::fs::write(
+                wt.join(format!("{run_id}.start.json")),
+                serde_json::to_vec(&payload).expect("serialize start"),
+            )
+            .expect("write start");
+        };
+        write_start_with_base("ADV1", 100);
+        write_start_with_base("ADV2", 200);
+        write_verified_summary_with_checks(
+            repo.path(),
+            "ADV1",
+            serde_json::json!({
+                "flags": [
+                    "refused reads: 1 (outside the workspace and --allow-read): /etc/hosts",
+                    "fallbacks added: 1 (src/lib.rs:10)"
+                ],
+                "fallbacks": []
+            }),
+        );
+        write_verified_summary_with_checks(
+            repo.path(),
+            "ADV2",
+            serde_json::json!({
+                "flags": [
+                    "model review (1 concern): [medium] adv2.txt:1 consider edge case"
+                ],
+                "fallbacks": [],
+                "model_review": {
+                    "status": "ok",
+                    "model": "test-reviewer",
+                    "concerns": [
+                        {
+                            "file": "adv2.txt",
+                            "line": 1,
+                            "severity": "medium",
+                            "text": "consider edge case"
+                        }
+                    ],
+                    "fallbacks": []
+                }
+            }),
+        );
+
+        let started = maybe_combine(&surface, "req-adv-ok").expect("maybe_combine");
+        assert!(started, "request with only advisory flags must combine");
+        surface.requests.wait_all_idle();
+
+        let rec = load_combine_record(repo.path(), "req-adv-ok")
+            .expect("load combine record")
+            .expect("combine record written");
+        assert_eq!(rec.state, CombineState::Combined);
+        assert_eq!(rec.runs.len(), 2);
+
+        for run_id in ["ADV1", "ADV2"] {
+            assert_eq!(
+                crate::queue_actions::read_verdict(repo.path(), run_id).expect("read verdict"),
+                Some(ReviewVerdict::Accepted)
+            );
+            let raw =
+                std::fs::read_to_string(repo.path().join(format!(".wt/{run_id}.verdict.json")))
+                    .expect("read verdict file");
+            let val: serde_json::Value = serde_json::from_str(&raw).expect("parse verdict");
+            assert_eq!(val["verdict"], "accepted");
+            let notes = val["notes"].as_str().expect("string notes");
+            assert!(
+                notes.starts_with("auto-accepted via [surface] auto_accept_flags:"),
+                "unexpected audit note for {run_id}: {notes}"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_accept_specific_category_only_accepts_configured_category() {
+        let repo = init_repo();
+        std::fs::write(
+            repo.path().join("blyte.toml"),
+            "[dispatch]\ngate = \"true\"\n\n[surface]\nauto_accept_flags = [\"refused_reads\"]\n",
+        )
+        .expect("write blyte.toml");
+        let surface_id = "s00000000000000ac";
+
+        write_start_record(repo.path(), "SPEC1", "req-spec-ok", surface_id, 100);
+        write_verified_summary_with_checks(
+            repo.path(),
+            "SPEC1",
+            serde_json::json!({
+                "flags": [
+                    "refused reads: 1 (outside the workspace and --allow-read): /etc/hosts"
+                ],
+                "fallbacks": []
+            }),
+        );
+        assert_eq!(
+            request_readiness(repo.path(), "req-spec-ok").expect("readiness ok"),
+            Readiness::Ready
+        );
+
+        write_start_record(repo.path(), "SPEC2", "req-spec-hold", surface_id, 200);
+        write_verified_summary_with_checks(
+            repo.path(),
+            "SPEC2",
+            serde_json::json!({
+                "flags": [
+                    "comments added (1): src/lib.rs:3: remove them, and check what each one was covering for"
+                ],
+                "fallbacks": []
+            }),
+        );
+        match request_readiness(repo.path(), "req-spec-hold").expect("readiness hold") {
+            Readiness::Waiting { reasons } => {
+                assert!(
+                    reasons.iter().any(|r| r.contains("SPEC2: flagged")),
+                    "expected comments flag to hold when only refused_reads is configured: {reasons:?}"
+                );
+            }
+            other => panic!("expected Waiting for unconfigured advisory category, got {other:?}"),
+        }
+        assert!(!repo.path().join(".wt/SPEC2.verdict.json").exists());
+    }
+
+    #[test]
+    fn auto_accept_advisory_still_holds_high_model_review_outside_reads_and_held_runs() {
+        let repo = init_repo();
+        std::fs::write(
+            repo.path().join("blyte.toml"),
+            "[dispatch]\ngate = \"true\"\n\n[surface]\nauto_accept_flags = [\"advisory\"]\n",
+        )
+        .expect("write blyte.toml");
+        let surface_id = "s00000000000000ad";
+        let surface = make_surface(repo.path().to_path_buf(), surface_id);
+
+        create_branch_with_commit(
+            repo.path(),
+            "wip/HIGH1",
+            "high1.txt",
+            "high1\n",
+            "feat: high concern",
+        );
+        write_start_record(repo.path(), "HIGH1", "req-high", surface_id, 100);
+        write_verified_summary_with_checks(
+            repo.path(),
+            "HIGH1",
+            serde_json::json!({
+                "flags": [
+                    "model review (2 concerns): [low] high1.txt:1 minor (and 1 more)"
+                ],
+                "fallbacks": [],
+                "model_review": {
+                    "status": "ok",
+                    "model": "test-reviewer",
+                    "concerns": [
+                        {
+                            "file": "high1.txt",
+                            "line": 1,
+                            "severity": "low",
+                            "text": "minor"
+                        },
+                        {
+                            "file": "high1.txt",
+                            "line": 2,
+                            "severity": "high",
+                            "text": "critical security bug"
+                        }
+                    ],
+                    "fallbacks": []
+                }
+            }),
+        );
+        match request_readiness(repo.path(), "req-high").expect("high readiness") {
+            Readiness::Waiting { reasons } => {
+                assert!(
+                    reasons.iter().any(|r| r.contains("HIGH1: flagged")),
+                    "{reasons:?}"
+                );
+            }
+            other => panic!("expected high model-review concern to hold, got {other:?}"),
+        }
+        assert!(!maybe_combine(&surface, "req-high").expect("maybe_combine high"));
+        assert!(!repo.path().join(".wt/HIGH1.verdict.json").exists());
+
+        create_branch_with_commit(
+            repo.path(),
+            "wip/OUT1",
+            "out1.txt",
+            "out1\n",
+            "feat: outside read",
+        );
+        write_start_record(repo.path(), "OUT1", "req-outside", surface_id, 200);
+        write_verified_summary_with_checks(
+            repo.path(),
+            "OUT1",
+            serde_json::json!({
+                "flags": [
+                    "refused reads: 1 (outside the workspace and --allow-read): /etc/hosts",
+                    "1 read(s) outside the repository: see == reads outside the repository"
+                ],
+                "fallbacks": []
+            }),
+        );
+        match request_readiness(repo.path(), "req-outside").expect("outside readiness") {
+            Readiness::Waiting { reasons } => {
+                assert!(
+                    reasons.iter().any(|r| r.contains("OUT1: flagged")),
+                    "{reasons:?}"
+                );
+            }
+            other => panic!("expected outside-repo read to hold, got {other:?}"),
+        }
+        assert!(!maybe_combine(&surface, "req-outside").expect("maybe_combine outside"));
+        assert!(!repo.path().join(".wt/OUT1.verdict.json").exists());
+
+        write_start_record(repo.path(), "HLD1", "req-held", surface_id, 300);
+        write_verified_summary_with_checks(
+            repo.path(),
+            "HLD1",
+            serde_json::json!({
+                "flags": [
+                    "refused reads: 1 (outside the workspace and --allow-read): /etc/hosts"
+                ],
+                "fallbacks": []
+            }),
+        );
+        crate::queue_actions::set_hold(repo.path(), "HLD1", "wait for manual check", 100)
+            .expect("set hold");
+        match request_readiness(repo.path(), "req-held").expect("held readiness") {
+            Readiness::Waiting { reasons } => {
+                assert!(
+                    reasons.iter().any(|r| r.contains("HLD1: on hold")),
+                    "{reasons:?}"
+                );
+            }
+            other => panic!("expected held run to wait, got {other:?}"),
+        }
+        assert!(!repo.path().join(".wt/HLD1.verdict.json").exists());
     }
 }

@@ -442,6 +442,7 @@ fn report_single_run(
         summary.outcome == "verified"
     };
 
+    let mut auto_accepted_note: Option<String> = None;
     let queued_message = if is_research {
         Some((
             format_research_queue_message(run_id, &summary, wt_dir, in_place),
@@ -454,15 +455,55 @@ fn report_single_run(
         ))
     } else if summary.outcome == "verified" {
         let checks_path = wt_dir.join(format!("{run_id}.checks.json"));
-        let (checks_recorded, flags) = crate::replay::read_checks(&checks_path)
+        let checks = crate::replay::read_checks_detailed(&checks_path)
             .map_err(|e| format!("run {run_id}: {}: {e}", checks_path.display()))?;
-        if checks_recorded
-            && crate::replay::card_for_run(false, "verified", checks_recorded, &flags) != "clean"
+        if checks.recorded
+            && crate::replay::card_for_run(false, "verified", checks.recorded, &checks.flags)
+                != "clean"
         {
-            Some((
-                format_flagged_queue_message(run_id, &flags),
-                "review_flagged",
-            ))
+            let cleared = if !in_place {
+                let existing_verdict = crate::queue_actions::read_verdict(&surface.root, run_id)?;
+                if matches!(
+                    existing_verdict,
+                    Some(crate::cli::ReviewVerdict::Accepted | crate::cli::ReviewVerdict::Fixed)
+                ) {
+                    true
+                } else if existing_verdict.is_none()
+                    && crate::queue_actions::read_hold(&surface.root, run_id)?.is_none()
+                {
+                    let allowed = crate::config::load_auto_accept_flags(&surface.root)?;
+                    if let Some(matched) = crate::review_checks::match_auto_accept_flags(
+                        &checks.flags,
+                        checks.model_review.as_ref(),
+                        &allowed,
+                    ) {
+                        let note = matched.verdict_note(&checks.flags);
+                        let now = now_unix_secs()?;
+                        crate::queue_actions::record_auto_accept_verdict(
+                            &surface.root,
+                            run_id,
+                            &note,
+                            now,
+                        )?;
+                        auto_accepted_note = Some(note);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if cleared {
+                None
+            } else {
+                Some((
+                    format_flagged_queue_message(run_id, &checks.flags),
+                    "review_flagged",
+                ))
+            }
         } else {
             None
         }
@@ -479,6 +520,18 @@ fn report_single_run(
                 summary_path.display()
             )
         })?;
+
+    if let Some(ref note) = auto_accepted_note {
+        surface
+            .session
+            .record_decision(run_id, "auto_accept", Some(note), None)
+            .map_err(|e| {
+                format!(
+                    "run {run_id}: failed to record auto-accept session entry for {}: {e}",
+                    summary_path.display()
+                )
+            })?;
+    }
 
     if let Some((msg, event_kind)) = queued_message {
         surface
@@ -655,5 +708,112 @@ mod tests {
         report_finished_runs_with_metrics(&surface, &wt_dir, false, &mut m2).expect("second call");
         assert_eq!(m2.start_dir_scans, 0);
         assert_eq!(m2.start_file_parses, 0);
+    }
+
+    #[test]
+    fn report_finished_runs_auto_accepts_advisory_flags_without_queuing_review_flagged() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::write(
+            root.join("blyte.toml"),
+            "[dispatch]\ngate = \"true\"\n\n[surface]\nauto_accept_flags = [\"advisory\"]\n",
+        )
+        .unwrap();
+        let wt_dir = root.join(".wt");
+        std::fs::create_dir_all(&wt_dir).expect("mkdir .wt");
+
+        let write_run = |id: &str, req: &str, flags: Vec<&str>| {
+            std::fs::write(
+                wt_dir.join(format!("{id}.start.json")),
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "id": id,
+                    "request": req,
+                    "surface": "s00000000000000cd",
+                    "base": "main",
+                    "started_at": 100
+                }))
+                .unwrap()
+                    + "\n",
+            )
+            .unwrap();
+            std::fs::write(
+                wt_dir.join(format!("{id}.json")),
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "id": id,
+                    "outcome": "verified",
+                    "turns": 3,
+                    "cost_usd": 0.1,
+                    "seconds": 30,
+                    "final_message": "done"
+                }))
+                .unwrap()
+                    + "\n",
+            )
+            .unwrap();
+            std::fs::write(
+                wt_dir.join(format!("{id}.checks.json")),
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "flags": flags,
+                    "fallbacks": []
+                }))
+                .unwrap()
+                    + "\n",
+            )
+            .unwrap();
+        };
+
+        write_run(
+            "ADVRUN",
+            "req-adv",
+            vec!["refused reads: 1 (outside the workspace and --allow-read): /etc/hosts"],
+        );
+        write_run(
+            "HARDRUN",
+            "req-hard",
+            vec!["1 read(s) outside the repository: see == reads outside the repository"],
+        );
+
+        let surface = Surface {
+            surface_id: "s00000000000000cd".to_string(),
+            surface_name: "test".to_string(),
+            root: root.to_path_buf(),
+            repo: "test".to_string(),
+            session: Session::start(Box::new(NoopRunner), "test-model".to_string()),
+            session_id: "sess-auto-accept-test".to_string(),
+            started_at: 1_700_000_000,
+            runtime: crate::surface_version::SurfaceRuntimeInfo::current().expect("runtime"),
+            days: 14,
+            token: "tok".to_string(),
+            message_credential: "cred".to_string(),
+            open_codes: OpenCodes::new(),
+            requests: Arc::new(RequestsState::new()),
+            publisher: Arc::new(RealPublisher),
+            mcp: Arc::new(crate::mcp::McpManager::empty_in(root)),
+            reconcile_lock: Mutex::new(()),
+            reconcile_requested: std::sync::atomic::AtomicBool::new(false),
+        };
+
+        super::report_finished_runs(&surface).expect("report_finished_runs");
+
+        assert_eq!(
+            crate::queue_actions::read_verdict(root, "ADVRUN").expect("read adv verdict"),
+            Some(crate::cli::ReviewVerdict::Accepted)
+        );
+        assert_eq!(
+            crate::queue_actions::read_verdict(root, "HARDRUN").expect("read hard verdict"),
+            None
+        );
+
+        let entries = surface.session.entries_after(0, Duration::ZERO);
+        let has_auto_accept = entries.iter().any(|e| {
+            matches!(
+                &e.body,
+                EntryBody::Decision { run, action, note: Some(n) }
+                    if run == "ADVRUN"
+                        && action == "auto_accept"
+                        && n.starts_with("auto-accepted via [surface] auto_accept_flags:")
+            )
+        });
+        assert!(has_auto_accept, "expected auto_accept decision entry");
     }
 }

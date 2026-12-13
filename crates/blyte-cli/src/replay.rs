@@ -187,10 +187,17 @@ fn read_summary(path: &Path) -> Result<DispatchSummaryFields, SummaryReadError> 
     })
 }
 
-pub(crate) fn read_checks(path: &Path) -> Result<(bool, Vec<String>), String> {
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ChecksData {
+    pub(crate) recorded: bool,
+    pub(crate) flags: Vec<String>,
+    pub(crate) model_review: Option<crate::model_review::ModelReviewResult>,
+}
+
+pub(crate) fn read_checks_detailed(path: &Path) -> Result<ChecksData, String> {
     let raw = match std::fs::read_to_string(path) {
         Ok(s) => s,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((false, Vec::new())),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(ChecksData::default()),
         Err(e) => return Err(e.to_string()),
     };
     let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
@@ -204,20 +211,31 @@ pub(crate) fn read_checks(path: &Path) -> Result<(bool, Vec<String>), String> {
         };
         flags.push(s.to_string());
     }
-    match crate::queue_actions::parse_stored_model_review(path, &val) {
+    let model_review = match crate::queue_actions::parse_stored_model_review(path, &val) {
         Ok(Some(mr)) => {
             if let Some(flag) = mr.flag() {
                 if !flags.iter().any(|f| f.starts_with("model review")) {
                     flags.push(flag);
                 }
             }
+            Some(mr)
         }
-        Ok(None) => {}
+        Ok(None) => None,
         Err(e) => {
             flags.push(format!("model review unreadable: {e}"));
+            None
         }
-    }
-    Ok((true, flags))
+    };
+    Ok(ChecksData {
+        recorded: true,
+        flags,
+        model_review,
+    })
+}
+
+pub(crate) fn read_checks(path: &Path) -> Result<(bool, Vec<String>), String> {
+    let checks = read_checks_detailed(path)?;
+    Ok((checks.recorded, checks.flags))
 }
 
 fn read_report(path: &Path) -> Result<Option<String>, String> {
