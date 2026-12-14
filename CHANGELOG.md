@@ -1,3 +1,9 @@
+## v0.166.0 (2026-12-14)
+
+### Feat
+
+- **surface**: default auto_accept_flags to advisory in Auto mode (#817)
+
 ## v0.165.1 (2026-12-14)
 
 ### Fix
