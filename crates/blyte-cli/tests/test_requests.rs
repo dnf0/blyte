@@ -2973,7 +2973,7 @@ fn the_request_list_reports_started_by() {
 }
 
 #[test]
-fn a_request_with_mixed_started_by_is_an_error() {
+fn a_request_with_mixed_started_by_allows_same_surface_follow_up_and_rejects_distinct_peers() {
     let (repo1, base1) = init_repo_with_gate("true");
     let root1 = repo1.path();
     let now = now_secs();
@@ -2989,28 +2989,24 @@ fn a_request_with_mixed_started_by_is_an_error() {
         Some(Value::String("api".to_string())),
     );
     write_start_file_with_started_by(root1, "MS2", Some("req-mix-none"), &base1, now + 1, None);
+    for id in ["MS1", "MS2"] {
+        write_summary(root1, id, "verified", Some(&format!("wip/{id}")));
+        write_checks(root1, id, &[]);
+    }
 
     let (surface1, _) = make_surface(
         root1.to_path_buf(),
         FakePublisher::ok("https://example/mix1"),
     );
-    let list_err1 = list_requests(&surface1).unwrap_err();
-    assert_eq!(
-        list_err1,
-        "request req-mix-none has runs started by different surfaces"
-    );
-    let push_err1 = push_request(&surface1, "req-mix-none").unwrap_err();
-    assert_eq!(
-        push_err1,
-        RequestActionError::BadRequest(
-            "request req-mix-none has runs started by different surfaces".to_string()
-        )
-    );
-    let combine_err1 = maybe_combine(&surface1, "req-mix-none").unwrap_err();
-    assert_eq!(
-        combine_err1,
-        "request req-mix-none has runs started by different surfaces"
-    );
+    let reqs1 = list_requests(&surface1).unwrap();
+    assert_eq!(reqs1.len(), 1);
+    assert_eq!(reqs1[0].request, "req-mix-none");
+    assert_eq!(reqs1[0].started_by.as_deref(), Some("api"));
+    assert!(maybe_combine(&surface1, "req-mix-none").unwrap());
+    surface1.requests.wait_all_idle();
+    let combined_reqs1 = list_requests(&surface1).unwrap();
+    assert_eq!(combined_reqs1[0].state, "combined");
+    assert_eq!(combined_reqs1[0].started_by.as_deref(), Some("api"));
 
     let (repo2, base2) = init_repo_with_gate("true");
     let root2 = repo2.path();
@@ -3048,6 +3044,11 @@ fn a_request_with_mixed_started_by_is_an_error() {
         RequestActionError::BadRequest(
             "request req-mix-names has runs started by different surfaces".to_string()
         )
+    );
+    let combine_err2 = maybe_combine(&surface2, "req-mix-names").unwrap_err();
+    assert_eq!(
+        combine_err2,
+        "request req-mix-names has runs started by different surfaces"
     );
 }
 
