@@ -912,10 +912,24 @@ pub(crate) fn load_start_runs_cached(
 struct RunDiskCache {
     verdicts: HashMap<String, Option<ReviewVerdict>>,
     summaries: HashMap<String, Option<serde_json::Value>>,
-    auto_accept_flags: Option<BTreeSet<crate::config::AutoAcceptFlag>>,
+    is_auto_mode: Option<bool>,
+    auto_accept_flags: Option<crate::config::EffectiveAutoAcceptFlags>,
 }
 
 impl RunDiskCache {
+    fn new(is_auto_mode: Option<bool>) -> Self {
+        Self {
+            is_auto_mode,
+            ..Self::default()
+        }
+    }
+
+    fn for_surface(surface: &Surface) -> Self {
+        Self::new(Some(
+            surface.session.permission_mode() == crate::config::PermissionMode::Auto,
+        ))
+    }
+
     fn verdict(&mut self, root: &Path, run_id: &str) -> Result<Option<ReviewVerdict>, String> {
         if let Some(&v) = self.verdicts.get(run_id) {
             return Ok(v);
@@ -928,9 +942,12 @@ impl RunDiskCache {
     fn auto_accept_flags(
         &mut self,
         root: &Path,
-    ) -> Result<&BTreeSet<crate::config::AutoAcceptFlag>, String> {
+    ) -> Result<&crate::config::EffectiveAutoAcceptFlags, String> {
         if self.auto_accept_flags.is_none() {
-            let loaded = crate::config::load_auto_accept_flags(root)?;
+            let loaded = crate::config::load_effective_auto_accept_flags_with_origin(
+                root,
+                self.is_auto_mode,
+            )?;
             self.auto_accept_flags = Some(loaded);
         }
         Ok(self.auto_accept_flags.as_ref().unwrap())
@@ -1637,22 +1654,24 @@ fn request_readiness_with_index(
                     );
                     if card != "clean" && !cleared_by_verdict {
                         let auto_matched = if !on_hold && verdict.is_none() {
-                            let allowed = disk.auto_accept_flags(root)?;
+                            let effective = disk.auto_accept_flags(root)?;
+                            let origin = effective.origin;
                             crate::review_checks::match_auto_accept_flags(
                                 &checks.flags,
                                 checks.model_review.as_ref(),
-                                allowed,
+                                &effective.flags,
                             )
+                            .map(|matched| (matched, origin))
                         } else {
                             None
                         };
-                        if let Some(matched) = auto_matched {
+                        if let Some((matched, origin)) = auto_matched {
                             if record_auto_accept {
                                 let now = SystemTime::now()
                                     .duration_since(std::time::UNIX_EPOCH)
                                     .map(|d| d.as_secs())
                                     .map_err(|e| format!("system clock before unix epoch: {e}"))?;
-                                let note = matched.verdict_note(&checks.flags);
+                                let note = matched.verdict_note_for_origin(&checks.flags, origin);
                                 crate::queue_actions::record_auto_accept_verdict(
                                     root, id, &note, now,
                                 )?;
@@ -2314,7 +2333,7 @@ fn combine_ready_request_on_demand(
         let wt_dir = surface.root.join(".wt");
         let mut metrics = PollMetrics::default();
         let index = StartIndex::load_for_request(&wt_dir, request, &mut metrics)?;
-        let mut disk = RunDiskCache::default();
+        let mut disk = RunDiskCache::for_surface(surface);
         match request_readiness_with_index(&surface.root, request, &index, &mut disk, true)? {
             Readiness::Waiting { .. } | Readiness::Redone => {
                 return Ok(OnDemandCombineOutcome::NotReady);
@@ -2513,7 +2532,7 @@ pub fn maybe_combine(surface: &Surface, request: &str) -> Result<bool, String> {
     if conversation_busy(surface) {
         return Ok(false);
     }
-    let mut disk = RunDiskCache::default();
+    let mut disk = RunDiskCache::for_surface(surface);
     match request_readiness_with_index(&surface.root, request, &index, &mut disk, true)? {
         Readiness::Waiting { .. } | Readiness::Redone => return Ok(false),
         Readiness::Ready => {}
@@ -2871,7 +2890,7 @@ fn list_requests_for_with_metrics(
         records.push(rec_res);
     }
 
-    let mut disk = RunDiskCache::default();
+    let mut disk = RunDiskCache::for_surface(surface);
     let mut branches = LazyGitBranches::default();
     let mut subjects = CommitSubjectBatch::default();
     let mut ref_tips = LazyRefTipsSnapshot::default();
@@ -3964,7 +3983,11 @@ pub fn verify_auto_publish_branch(
     Ok(expected)
 }
 
-fn format_publish_waiting_reason(root: &Path, status: &RequestStatus) -> Result<String, String> {
+fn format_publish_waiting_reason(
+    root: &Path,
+    status: &RequestStatus,
+    is_auto_mode: bool,
+) -> Result<String, String> {
     let wt_dir = root.join(".wt");
     let left_out: BTreeSet<&str> = status.left_out.iter().map(String::as_str).collect();
     let active_runs: Vec<&str> = status
@@ -3978,7 +4001,7 @@ fn format_publish_waiting_reason(root: &Path, status: &RequestStatus) -> Result<
         return Ok("no active runs for request".to_string());
     }
 
-    let mut disk = RunDiskCache::default();
+    let mut disk = RunDiskCache::new(Some(is_auto_mode));
     let mut still_running: Vec<&str> = Vec::new();
     let mut awaiting_review: Vec<&str> = Vec::new();
     let mut on_hold: Vec<&str> = Vec::new();
@@ -4040,7 +4063,7 @@ fn format_publish_waiting_reason(root: &Path, status: &RequestStatus) -> Result<
                                     if crate::review_checks::match_auto_accept_flags(
                                         &checks.flags,
                                         checks.model_review.as_ref(),
-                                        allowed,
+                                        &allowed.flags,
                                     )
                                     .is_some()
                             );
@@ -4096,13 +4119,17 @@ fn format_publish_waiting_reason(root: &Path, status: &RequestStatus) -> Result<
     }
 }
 
-fn format_publish_not_ready(root: &Path, status: &RequestStatus) -> Result<String, String> {
+fn format_publish_not_ready(
+    root: &Path,
+    status: &RequestStatus,
+    is_auto_mode: bool,
+) -> Result<String, String> {
     let prefix = format!(
         "request {} is not ready to publish (state: {})",
         status.request, status.state
     );
     let detail = match status.state.as_str() {
-        "waiting" => format_publish_waiting_reason(root, status)?,
+        "waiting" => format_publish_waiting_reason(root, status, is_auto_mode)?,
         "combining" | "checking" => {
             "combine is currently running — wait for the combined notification before calling publish".to_string()
         }
@@ -4217,7 +4244,12 @@ pub fn publish_request_with_approval(
         }
     }
     if status.state != "combined" {
-        return Err(format_publish_not_ready(&surface.root, &status)?);
+        let is_auto_mode = surface.session.permission_mode() == crate::config::PermissionMode::Auto;
+        return Err(format_publish_not_ready(
+            &surface.root,
+            &status,
+            is_auto_mode,
+        )?);
     }
     let publish_approval = crate::config::load_with_fallback(&surface.root)?
         .map(|(cfg, _)| cfg.surface.publish)
@@ -5810,5 +5842,270 @@ mod tests {
             other => panic!("expected held run to wait, got {other:?}"),
         }
         assert!(!repo.path().join(".wt/HLD1.verdict.json").exists());
+    }
+
+    #[test]
+    fn auto_mode_defaults_auto_accept_flags_to_advisory_and_respects_opt_out_and_ask_mode() {
+        let repo = init_repo();
+        std::fs::write(
+            repo.path().join("blyte.toml"),
+            "[dispatch]\ngate = \"true\"\n",
+        )
+        .expect("write blyte.toml");
+        git(repo.path(), &["add", "-f", "blyte.toml"]);
+        git(
+            repo.path(),
+            &["commit", "-m", "chore: configure blyte.toml"],
+        );
+
+        let surface_id = "s00000000000000ae";
+        let surface = make_surface(repo.path().to_path_buf(), surface_id);
+        surface
+            .session
+            .set_permission_mode(crate::config::PermissionMode::Auto);
+
+        create_branch_with_commit(
+            repo.path(),
+            "wip/AM1",
+            "am1.txt",
+            "am1\n",
+            "feat: auto mode refused reads and fallbacks",
+        );
+        create_branch_with_commit(
+            repo.path(),
+            "wip/AM2",
+            "am2.txt",
+            "am2\n",
+            "feat: auto mode medium model review",
+        );
+        let base_sha = git(repo.path(), &["rev-parse", "main"]);
+        let write_start_with_base = |run_id: &str, req: &str, started_at: u64| {
+            let wt = repo.path().join(".wt");
+            std::fs::create_dir_all(&wt).expect("mkdir .wt");
+            let payload = serde_json::json!({
+                "id": run_id,
+                "request": req,
+                "surface": surface_id,
+                "base": "main",
+                "base_sha": base_sha,
+                "started_at": started_at,
+            });
+            std::fs::write(
+                wt.join(format!("{run_id}.start.json")),
+                serde_json::to_vec(&payload).expect("serialize start"),
+            )
+            .expect("write start");
+        };
+        write_start_with_base("AM1", "req-am-ok", 100);
+        write_start_with_base("AM2", "req-am-ok", 200);
+        write_verified_summary_with_checks(
+            repo.path(),
+            "AM1",
+            serde_json::json!({
+                "flags": [
+                    "refused reads: 1 (outside the workspace and --allow-read): /etc/hosts",
+                    "fallbacks added: 1 (src/lib.rs:10)"
+                ],
+                "fallbacks": []
+            }),
+        );
+        write_verified_summary_with_checks(
+            repo.path(),
+            "AM2",
+            serde_json::json!({
+                "flags": [
+                    "model review (1 concern): [medium] am2.txt:1 consider edge case"
+                ],
+                "fallbacks": [],
+                "model_review": {
+                    "status": "ok",
+                    "model": "test-reviewer",
+                    "concerns": [
+                        {
+                            "file": "am2.txt",
+                            "line": 1,
+                            "severity": "medium",
+                            "text": "consider edge case"
+                        }
+                    ],
+                    "fallbacks": []
+                }
+            }),
+        );
+
+        let statuses = list_requests(&surface).expect("list_requests in Auto mode");
+        let am_status = statuses
+            .iter()
+            .find(|s| s.request == "req-am-ok")
+            .expect("req-am-ok status");
+        assert!(
+            !am_status
+                .waiting_reasons
+                .iter()
+                .any(|r| r.contains("flagged")),
+            "Auto mode must not report advisory flags as waiting reasons: {:?}",
+            am_status.waiting_reasons
+        );
+
+        let started = maybe_combine(&surface, "req-am-ok").expect("maybe_combine in Auto mode");
+        assert!(started, "Auto mode must combine advisory-only runs");
+        surface.requests.wait_all_idle();
+
+        let rec = load_combine_record(repo.path(), "req-am-ok")
+            .expect("load combine record")
+            .expect("combine record written");
+        assert_eq!(rec.state, CombineState::Combined);
+        assert_eq!(rec.runs.len(), 2);
+
+        for run_id in ["AM1", "AM2"] {
+            assert_eq!(
+                crate::queue_actions::read_verdict(repo.path(), run_id).expect("read verdict"),
+                Some(ReviewVerdict::Accepted)
+            );
+            let raw =
+                std::fs::read_to_string(repo.path().join(format!(".wt/{run_id}.verdict.json")))
+                    .expect("read verdict file");
+            let val: serde_json::Value = serde_json::from_str(&raw).expect("parse verdict");
+            assert_eq!(val["verdict"], "accepted");
+            let notes = val["notes"].as_str().expect("string notes");
+            assert!(
+                notes.starts_with("auto-accepted in Auto mode (advisory):"),
+                "unexpected audit note for {run_id}: {notes}"
+            );
+        }
+
+        create_branch_with_commit(
+            repo.path(),
+            "wip/AMHIGH",
+            "amhigh.txt",
+            "amhigh\n",
+            "feat: auto mode high concern",
+        );
+        write_start_with_base("AMHIGH", "req-am-high", 300);
+        write_verified_summary_with_checks(
+            repo.path(),
+            "AMHIGH",
+            serde_json::json!({
+                "flags": [
+                    "model review (1 concern): [high] amhigh.txt:1 security flaw"
+                ],
+                "fallbacks": [],
+                "model_review": {
+                    "status": "ok",
+                    "model": "test-reviewer",
+                    "concerns": [
+                        {
+                            "file": "amhigh.txt",
+                            "line": 1,
+                            "severity": "high",
+                            "text": "security flaw"
+                        }
+                    ],
+                    "fallbacks": []
+                }
+            }),
+        );
+        assert!(
+            !maybe_combine(&surface, "req-am-high").expect("maybe_combine high in Auto mode"),
+            "[high] model review must still hold in Auto mode"
+        );
+        assert!(!repo.path().join(".wt/AMHIGH.verdict.json").exists());
+
+        create_branch_with_commit(
+            repo.path(),
+            "wip/AMHARD",
+            "amhard.txt",
+            "amhard\n",
+            "feat: auto mode outside read",
+        );
+        write_start_with_base("AMHARD", "req-am-hard", 400);
+        write_verified_summary_with_checks(
+            repo.path(),
+            "AMHARD",
+            serde_json::json!({
+                "flags": [
+                    "1 read(s) outside the repository: see == reads outside the repository"
+                ],
+                "fallbacks": []
+            }),
+        );
+        assert!(
+            !maybe_combine(&surface, "req-am-hard").expect("maybe_combine hard in Auto mode"),
+            "hard security flag must still hold in Auto mode"
+        );
+        assert!(!repo.path().join(".wt/AMHARD.verdict.json").exists());
+
+        create_branch_with_commit(
+            repo.path(),
+            "wip/AMASK",
+            "amask.txt",
+            "amask\n",
+            "feat: ask mode advisory",
+        );
+        write_start_with_base("AMASK", "req-am-ask", 500);
+        write_verified_summary_with_checks(
+            repo.path(),
+            "AMASK",
+            serde_json::json!({
+                "flags": [
+                    "refused reads: 1 (outside the workspace and --allow-read): /etc/hosts"
+                ],
+                "fallbacks": []
+            }),
+        );
+        surface
+            .session
+            .set_permission_mode(crate::config::PermissionMode::Ask);
+        assert!(
+            !maybe_combine(&surface, "req-am-ask").expect("maybe_combine ask mode"),
+            "Ask mode with unset auto_accept_flags must still hold advisory flags"
+        );
+        assert!(!repo.path().join(".wt/AMASK.verdict.json").exists());
+
+        std::fs::write(
+            repo.path().join("blyte.toml"),
+            "[dispatch]\ngate = \"true\"\n\n[surface]\nauto_accept_flags = []\n",
+        )
+        .expect("write opt-out blyte.toml");
+        surface
+            .session
+            .set_permission_mode(crate::config::PermissionMode::Auto);
+        assert!(
+            !maybe_combine(&surface, "req-am-ask").expect("maybe_combine opt-out Auto mode"),
+            "Auto mode with explicit auto_accept_flags = [] must hold advisory flags"
+        );
+        assert!(!repo.path().join(".wt/AMASK.verdict.json").exists());
+
+        let opt_out_statuses = list_requests(&surface).expect("list_requests opt-out");
+        let opt_out_status = opt_out_statuses
+            .iter()
+            .find(|s| s.request == "req-am-ask")
+            .expect("req-am-ask status");
+        assert!(
+            opt_out_status
+                .waiting_reasons
+                .iter()
+                .any(|r| r.contains("AMASK: flagged")),
+            "explicit empty opt-out must surface flagged reason: {:?}",
+            opt_out_status.waiting_reasons
+        );
+
+        std::fs::write(
+            repo.path().join("blyte.toml"),
+            "[dispatch]\ngate = \"true\"\n\n[surface]\npermission_mode = \"auto\"\n",
+        )
+        .expect("write headless auto blyte.toml");
+        assert_eq!(
+            request_readiness(repo.path(), "req-am-ask").expect("headless auto readiness"),
+            Readiness::Ready
+        );
+        let headless_raw = std::fs::read_to_string(repo.path().join(".wt/AMASK.verdict.json"))
+            .expect("read headless verdict");
+        let headless_val: serde_json::Value =
+            serde_json::from_str(&headless_raw).expect("parse headless verdict");
+        assert!(headless_val["notes"]
+            .as_str()
+            .expect("string notes")
+            .starts_with("auto-accepted in Auto mode (advisory):"));
     }
 }

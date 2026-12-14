@@ -198,7 +198,7 @@ Settings merge field-by-field across four precedence layers (lowest to highest):
 | `[surface] include_default_process` | bool (`true`) | Includes built-in `process.md` workflow prompt (`false` relies on tool reference + `AGENTS.md`) |
 | `[surface] permission_mode` | string (`"ask"`) | Default permission mode for direct user turns (`"ask"`, `"trusted"`, or `"auto"`); never weakens `tell`, sandboxes, gates, or redaction |
 | `[surface] yolo` | bool (`false`) | Backward-compatible alias for `[surface] permission_mode = "auto"` (auto-approves direct user turns; never weakens `tell`, sandboxes, gates, or redaction) |
-| `[surface] auto_accept_flags` | string[] (`[]`) | Opt-in advisory review flag categories to auto-accept when a verified run has only covered flags (`"refused_reads"`, `"fallbacks"`, `"comments"`, `"host_commands"`, `"model_review_low"`, `"model_review_medium"`, or `"advisory"` expanding to all six); hard security/integrity flags always hold for human approval |
+| `[surface] auto_accept_flags` | string[] (`[]`, or `["advisory"]` in Auto mode when unset) | Advisory review flag categories to auto-accept when a verified run has only covered flags (`"refused_reads"`, `"fallbacks"`, `"comments"`, `"host_commands"`, `"model_review_low"`, `"model_review_medium"`, or `"advisory"` expanding to all six); unset defaults to `"advisory"` in Auto mode (set `[]` to opt out); hard security/integrity flags always hold for human approval |
 | `[[surface.auth_checks]]` | table[] (`[]`) | Custom CLI authentication health checks (see below) |
 
 ### Custom CLI auth checks
