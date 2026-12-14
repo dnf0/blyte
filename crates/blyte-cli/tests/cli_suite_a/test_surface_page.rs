@@ -2559,14 +2559,71 @@ fn header_shows_not_a_git_repository_when_session_repository_is_false() {
         html.contains("id=\"no-repo-badge\""),
         "surface page must include the no-repo badge element next to repo-name"
     );
+
+    let badge_start = html
+        .find(".no-repo-badge {")
+        .expect(".no-repo-badge CSS rule must exist");
+    let badge_end = html[badge_start..]
+        .find('}')
+        .expect(".no-repo-badge CSS rule must close");
+    let badge_rule = &html[badge_start..=badge_start + badge_end];
+    for prop in [
+        "min-width: 0;",
+        "max-width:",
+        "overflow: hidden;",
+        "text-overflow: ellipsis;",
+        "white-space: nowrap;",
+    ] {
+        assert!(
+            badge_rule.contains(prop),
+            ".no-repo-badge must shrink and truncate cleanly without overlapping siblings (missing {prop}):\n{badge_rule}"
+        );
+    }
+    assert!(
+        !badge_rule.contains("flex-shrink: 0;"),
+        ".no-repo-badge must not disable flex shrinking:\n{badge_rule}"
+    );
+
+    for selector in [
+        ".working-pill {",
+        ".integrations-btn {",
+        ".more-menu-wrap {",
+        ".more-menu-btn {",
+        ".context-ring-wrap {",
+    ] {
+        let start = html
+            .find(selector)
+            .unwrap_or_else(|| panic!("missing top-bar control rule {selector}"));
+        let end = html[start..].find('}').expect("CSS rule must close");
+        let rule = &html[start..=start + end];
+        assert!(
+            rule.contains("flex-shrink: 0;"),
+            "top-bar control {selector} must set flex-shrink: 0:\n{rule}"
+        );
+    }
+
+    let narrow_start = html
+        .find("@media (max-width: 900px)")
+        .expect("narrow viewport media query must exist");
+    let narrow_group_rel = html[narrow_start..]
+        .find(".bar-group {")
+        .expect("narrow .bar-group rule must exist");
+    let narrow_group_start = narrow_start + narrow_group_rel;
+    let narrow_group_end = html[narrow_group_start..]
+        .find('}')
+        .expect("narrow .bar-group rule must close");
+    let narrow_group_rule = &html[narrow_group_start..=narrow_group_start + narrow_group_end];
+    assert!(
+        narrow_group_rule.contains("max-width: 100%;"),
+        "narrow .bar-group must constrain width to viewport:\n{narrow_group_rule}"
+    );
+
     let harness = format!(
         "{}\n{}",
         review_queue_test_prelude(),
         r#"
-assert.strictEqual(
-  renderNoRepoNotice(false),
-  "not a git repository: runs edit this folder in place; combining and publishing are off"
-);
+const fullNotice = "not a git repository: runs edit this folder in place; combining and publishing are off";
+assert.strictEqual(renderNoRepoNotice(false), fullNotice);
 assert.strictEqual(renderNoRepoNotice(true), "");
 assert.strictEqual(renderNoRepoNotice(undefined), "");
 
@@ -2584,10 +2641,9 @@ applySessionState({
   last_seq: 0,
 }, true);
 assert.strictEqual(elements["surface-switcher"].textContent, "notes");
-assert.strictEqual(
-  elements["no-repo-badge"].innerHTML,
-  "not a git repository: runs edit this folder in place; combining and publishing are off"
-);
+assert.strictEqual(elements["no-repo-badge"].innerHTML, fullNotice);
+assert.strictEqual(elements["no-repo-badge"].title, fullNotice);
+assert.strictEqual(elements["no-repo-badge"].getAttribute("title"), fullNotice);
 assert.strictEqual(elements["no-repo-badge"].hidden, false);
 
 applySessionState({
@@ -2604,6 +2660,8 @@ applySessionState({
   last_seq: 0,
 }, true);
 assert.strictEqual(elements["no-repo-badge"].innerHTML, "");
+assert.strictEqual(elements["no-repo-badge"].title, "");
+assert.strictEqual(elements["no-repo-badge"].getAttribute("title"), null);
 assert.strictEqual(elements["no-repo-badge"].hidden, true);
 "#
     );

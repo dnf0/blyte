@@ -516,7 +516,7 @@
     }
 
     .bar-group:first-child {
-      flex: 1 1 auto;
+      flex: 1 2 auto;
     }
 
     .bar-group:last-child {
@@ -634,6 +634,7 @@
       position: relative;
       display: inline-flex;
       align-items: center;
+      flex-shrink: 0;
     }
 
     .context-ring {
@@ -1016,6 +1017,7 @@
       display: inline-flex;
       align-items: center;
       min-width: 0;
+      max-width: 100%;
       flex-shrink: 1;
     }
 
@@ -1651,8 +1653,12 @@
       border-radius: 4px;
       border: 1px dashed var(--color-line);
       background: var(--color-page);
+      flex: 0 4 auto;
+      min-width: 0;
+      max-width: min(32ch, 100%);
+      overflow: hidden;
+      text-overflow: ellipsis;
       white-space: nowrap;
-      flex-shrink: 0;
     }
 
     .no-repo-badge[hidden] {
@@ -1761,6 +1767,7 @@
       position: relative;
       display: inline-flex;
       align-items: center;
+      flex-shrink: 0;
     }
 
     .more-menu-btn {
@@ -1776,6 +1783,7 @@
       color: var(--color-muted);
       font-size: 16px;
       line-height: 1;
+      flex-shrink: 0;
       cursor: pointer;
       transition: color 0.12s ease, border-color 0.12s ease, background 0.12s ease;
     }
@@ -6587,6 +6595,7 @@
       .bar-group {
         flex-wrap: wrap;
         gap: 4px;
+        max-width: 100%;
       }
 
       .bar-group:first-child,
