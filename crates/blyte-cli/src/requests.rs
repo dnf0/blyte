@@ -291,6 +291,7 @@ struct RawStartRunInfo {
     surface: Option<String>,
     started_by: Option<String>,
     base: Option<String>,
+    base_sha: Option<String>,
     started_at: u64,
     is_research_field: bool,
     is_edit: bool,
@@ -344,6 +345,7 @@ pub(crate) struct StartRunInfo {
     pub(crate) surface: Option<String>,
     pub(crate) started_by: Option<String>,
     pub(crate) base: Option<String>,
+    pub(crate) base_sha: Option<String>,
     pub(crate) started_at: u64,
     pub(crate) is_research: bool,
     pub(crate) is_edit: bool,
@@ -428,6 +430,12 @@ fn parse_start_file_raw(path: &Path) -> Result<RawStartRunInfo, String> {
             ));
         }
     };
+    let base_sha = val
+        .get("base_sha")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let is_research_field = is_research_field(&val);
     let is_edit = val.get("kind").and_then(|v| v.as_str()) == Some("edit");
     let started_at = match val.get("started_at") {
@@ -444,6 +452,7 @@ fn parse_start_file_raw(path: &Path) -> Result<RawStartRunInfo, String> {
         surface,
         started_by,
         base,
+        base_sha,
         started_at,
         is_research_field,
         is_edit,
@@ -543,6 +552,7 @@ fn parse_start_file(wt_dir: &Path, path: &Path) -> Result<StartRunInfo, String> 
         surface: raw.surface,
         started_by: raw.started_by,
         base: raw.base,
+        base_sha: raw.base_sha,
         started_at: raw.started_at,
         is_research: raw.is_research_field || has_report,
         is_edit: raw.is_edit,
@@ -553,6 +563,8 @@ fn parse_start_file(wt_dir: &Path, path: &Path) -> Result<StartRunInfo, String> 
 pub(crate) struct StartIndex {
     pub(crate) runs: Vec<StartRunInfo>,
     by_request: BTreeMap<String, Vec<usize>>,
+    by_id: HashMap<String, usize>,
+    hold_ids: HashSet<String>,
 }
 
 impl StartIndex {
@@ -624,12 +636,15 @@ impl StartIndex {
                 return Ok(Arc::new(Self {
                     runs: Vec::new(),
                     by_request: BTreeMap::new(),
+                    by_id: HashMap::new(),
+                    hold_ids: HashSet::new(),
                 }));
             }
             Err(e) => return Err(format!("failed to read {}: {e}", wt_dir.display())),
         };
         let mut start_paths = Vec::new();
         let mut report_ids: HashSet<String> = HashSet::new();
+        let mut hold_ids: HashSet<String> = HashSet::new();
         for entry in read_dir {
             let entry =
                 entry.map_err(|e| format!("failed to read entry in {}: {e}", wt_dir.display()))?;
@@ -640,6 +655,10 @@ impl StartIndex {
                 } else if let Some(id) = name.strip_suffix(".report.md") {
                     if !id.is_empty() {
                         report_ids.insert(id.to_ascii_lowercase());
+                    }
+                } else if let Some(id) = name.strip_suffix(".hold.json") {
+                    if !id.is_empty() {
+                        hold_ids.insert(id.to_ascii_lowercase());
                     }
                 }
             }
@@ -688,6 +707,7 @@ impl StartIndex {
 
         let mut runs = Vec::with_capacity(deduped.len());
         let mut by_request: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut by_id: HashMap<String, usize> = HashMap::with_capacity(deduped.len());
         for raw in deduped {
             let is_research =
                 raw.is_research_field || report_ids.contains(&raw.id.to_ascii_lowercase());
@@ -695,18 +715,28 @@ impl StartIndex {
             if let Some(ref req) = raw.request {
                 by_request.entry(req.clone()).or_default().push(idx);
             }
+            by_id.insert(raw.id.clone(), idx);
+            if !raw.exact_id_match {
+                by_id.entry(raw.file_id).or_insert(idx);
+            }
             runs.push(StartRunInfo {
                 id: raw.id,
                 request: raw.request,
                 surface: raw.surface,
                 started_by: raw.started_by,
                 base: raw.base,
+                base_sha: raw.base_sha,
                 started_at: raw.started_at,
                 is_research,
                 is_edit: raw.is_edit,
             });
         }
-        let index = Arc::new(Self { runs, by_request });
+        let index = Arc::new(Self {
+            runs,
+            by_request,
+            by_id,
+            hold_ids,
+        });
         if let Some(mtime) = stable_mtime {
             let can_cache = target_request.is_none() || (!lenient && !skipped_broken);
             if can_cache {
@@ -739,6 +769,8 @@ impl StartIndex {
                     Arc::new(Self {
                         runs: Vec::new(),
                         by_request: BTreeMap::new(),
+                        by_id: HashMap::new(),
+                        hold_ids: HashSet::new(),
                     }),
                     Vec::new(),
                 ));
@@ -747,6 +779,7 @@ impl StartIndex {
         };
         let mut start_paths = Vec::new();
         let mut report_ids: HashSet<String> = HashSet::new();
+        let mut hold_ids: HashSet<String> = HashSet::new();
         for entry in read_dir {
             let entry =
                 entry.map_err(|e| format!("failed to read entry in {}: {e}", wt_dir.display()))?;
@@ -757,6 +790,10 @@ impl StartIndex {
                 } else if let Some(id) = name.strip_suffix(".report.md") {
                     if !id.is_empty() {
                         report_ids.insert(id.to_ascii_lowercase());
+                    }
+                } else if let Some(id) = name.strip_suffix(".hold.json") {
+                    if !id.is_empty() {
+                        hold_ids.insert(id.to_ascii_lowercase());
                     }
                 }
             }
@@ -790,6 +827,7 @@ impl StartIndex {
 
         let mut runs = Vec::with_capacity(deduped.len());
         let mut by_request: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut by_id: HashMap<String, usize> = HashMap::with_capacity(deduped.len());
         for raw in deduped {
             let is_research =
                 raw.is_research_field || report_ids.contains(&raw.id.to_ascii_lowercase());
@@ -797,18 +835,31 @@ impl StartIndex {
             if let Some(ref req) = raw.request {
                 by_request.entry(req.clone()).or_default().push(idx);
             }
+            by_id.insert(raw.id.clone(), idx);
+            if !raw.exact_id_match {
+                by_id.entry(raw.file_id).or_insert(idx);
+            }
             runs.push(StartRunInfo {
                 id: raw.id,
                 request: raw.request,
                 surface: raw.surface,
                 started_by: raw.started_by,
                 base: raw.base,
+                base_sha: raw.base_sha,
                 started_at: raw.started_at,
                 is_research,
                 is_edit: raw.is_edit,
             });
         }
-        Ok((Arc::new(Self { runs, by_request }), errors))
+        Ok((
+            Arc::new(Self {
+                runs,
+                by_request,
+                by_id,
+                hold_ids,
+            }),
+            errors,
+        ))
     }
 
     fn request_runs(&self, request: &str) -> Vec<&StartRunInfo> {
@@ -817,6 +868,24 @@ impl StartIndex {
             .map(|indices| indices.iter().map(|&i| &self.runs[i]).collect())
             .unwrap_or_default()
     }
+
+    /// Returns the cached `base_sha` recorded in `.start.json` for `run_id`, if present.
+    pub(crate) fn base_sha(&self, run_id: &str) -> Option<&str> {
+        self.by_id
+            .get(run_id)
+            .and_then(|&idx| self.runs[idx].base_sha.as_deref())
+    }
+
+    /// Returns whether a `.hold.json` file was observed for `run_id` in this directory index.
+    pub(crate) fn has_hold(&self, run_id: &str) -> bool {
+        self.hold_ids.contains(&run_id.to_ascii_lowercase())
+    }
+}
+
+/// Loads the cached `StartIndex` for `records_dir` using the process-wide `StartIndex` cache.
+pub(crate) fn load_start_index_cached(records_dir: &Path) -> Result<Arc<StartIndex>, String> {
+    let mut metrics = PollMetrics::default();
+    StartIndex::load(records_dir, &mut metrics)
 }
 
 /// Loads cached start run metadata for `records_dir`, falling back to collecting per-file parse
@@ -5183,6 +5252,88 @@ mod tests {
             other_err.contains("BROKEN.start.json"),
             "unexpected error: {other_err}"
         );
+    }
+
+    #[test]
+    fn start_index_exposes_cached_base_sha_and_hold_presence() {
+        let repo = init_repo();
+        let wt_dir = repo.path().join(".wt");
+        std::fs::create_dir_all(&wt_dir).expect("create .wt");
+        std::fs::write(
+            wt_dir.join("BS1.start.json"),
+            r#"{"id":"BS1","surface":"s0000000000000099","base":"main","base_sha":" deadbeef1234 ","started_at":100}"#,
+        )
+        .expect("write BS1 start");
+        std::fs::write(
+            wt_dir.join("BS2.start.json"),
+            r#"{"id":"BS2","surface":"s0000000000000099","base":"main","started_at":200}"#,
+        )
+        .expect("write BS2 start");
+        std::fs::write(
+            wt_dir.join("BS1.hold.json"),
+            r#"{"by":"user","reason":"wait","ts":101}"#,
+        )
+        .expect("write BS1 hold");
+
+        let old_mtime = SystemTime::now() - Duration::from_secs(10);
+        set_dir_mtime(&wt_dir, old_mtime);
+        let cache = Mutex::new(StartIndexCacheMap::new());
+
+        let mut m1 = PollMetrics::default();
+        let idx1 = StartIndex::load_inner_with_cache(
+            &cache,
+            &wt_dir,
+            None,
+            false,
+            SystemTime::now(),
+            &mut m1,
+        )
+        .expect("first load");
+        assert_eq!(m1.start_dir_scans, 1);
+        assert_eq!(m1.start_file_parses, 2);
+        assert_eq!(idx1.base_sha("BS1"), Some("deadbeef1234"));
+        assert_eq!(idx1.base_sha("BS2"), None);
+        assert_eq!(idx1.base_sha("MISSING"), None);
+        assert!(idx1.has_hold("BS1"));
+        assert!(!idx1.has_hold("BS2"));
+
+        let mut m2 = PollMetrics::default();
+        let idx2 = StartIndex::load_inner_with_cache(
+            &cache,
+            &wt_dir,
+            None,
+            false,
+            SystemTime::now(),
+            &mut m2,
+        )
+        .expect("cached load");
+        assert_eq!(m2.start_dir_scans, 0);
+        assert_eq!(m2.start_file_parses, 0);
+        assert_eq!(idx2.base_sha("BS1"), Some("deadbeef1234"));
+        assert!(idx2.has_hold("BS1"));
+        assert!(!idx2.has_hold("BS2"));
+
+        std::fs::write(
+            wt_dir.join("BS2.hold.json"),
+            r#"{"by":"user","reason":"hold 2","ts":202}"#,
+        )
+        .expect("write BS2 hold");
+
+        let mut m3 = PollMetrics::default();
+        let idx3 = StartIndex::load_inner_with_cache(
+            &cache,
+            &wt_dir,
+            None,
+            false,
+            SystemTime::now(),
+            &mut m3,
+        )
+        .expect("load after new hold");
+        assert_eq!(m3.start_dir_scans, 1);
+        assert_eq!(m3.start_file_parses, 0);
+        assert!(idx3.has_hold("BS1"));
+        assert!(idx3.has_hold("BS2"));
+        assert_eq!(idx3.base_sha("BS1"), Some("deadbeef1234"));
     }
 
     #[test]

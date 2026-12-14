@@ -2,7 +2,7 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use crate::dashboard::{collect_jobs, repo_name, resolve_run_title, strip_ansi, Sources};
+use crate::dashboard::{collect_jobs_for_root, repo_name, resolve_run_title, strip_ansi};
 use crate::replay::{classify_jobs, group_of, Run, Skipped};
 
 const LOG_WINDOW_PAD_BYTES: usize = 4096;
@@ -70,16 +70,7 @@ pub fn collect(root: &Path, now: u64, days: u64) -> Result<LiveRuns, String> {
         });
     }
 
-    let expected_root = wt_dir.parent();
-    let src = Sources {
-        roots: vec![root.to_path_buf()],
-        runs_dirs: Vec::new(),
-        hours: days.saturating_mul(24),
-    };
-    let jobs = collect_jobs(&src, now)
-        .into_iter()
-        .filter(|job| job.root.as_deref() == expected_root)
-        .collect();
+    let jobs = collect_jobs_for_root(root, now, days.saturating_mul(24));
 
     let (running_jobs, mut runs, mut skipped) = classify_jobs(jobs, now, days);
 

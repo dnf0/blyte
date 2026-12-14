@@ -3901,52 +3901,60 @@ fn handle_runs(surface: &Surface, now: u64) -> Response {
             Ok(ids) => ids,
             Err(e) => return json_error(500, e),
         };
+        let start_index = match crate::requests::load_start_index_cached(&surface.root.join(".wt"))
+        {
+            Ok(idx) => idx,
+            Err(e) => return json_error(500, e),
+        };
 
         let ref_snapshot = match crate::clean::RefTipsSnapshot::load(&surface.root) {
             Ok(s) => s,
             Err(e) => return json_error(500, e),
         };
-        let mut merge_cache = match crate::clean::global_merge_cache().lock() {
-            Ok(c) => c,
-            Err(_) => return json_error(500, "merge cache lock poisoned"),
-        };
         let mut clean_ctx = None;
 
         for run in &live.runs {
-            let hold = match crate::queue_actions::read_hold(&surface.root, &run.id) {
-                Ok(h) => h,
-                Err(e) => return json_error(500, e),
+            let hold = if start_index.has_hold(&run.id) {
+                match crate::queue_actions::read_hold(&surface.root, &run.id) {
+                    Ok(h) => h,
+                    Err(e) => return json_error(500, e),
+                }
+            } else {
+                None
             };
             let combined = combined_ids.contains(&run.id);
             let already_merged = if !run.research && run.outcome != "no_changes" {
                 let branch = format!("wip/{}", run.id);
-                let start_base = match crate::clean::run_start_base_sha(&surface.root, &run.id) {
-                    Ok(base) => base,
-                    Err(e) => return json_error(500, e),
-                };
+                let start_base = start_index.base_sha(&run.id);
                 if let Some(tip) = ref_snapshot.branch_tip(&branch) {
-                    let has_new_commit = match start_base.as_deref() {
+                    let has_new_commit = match start_base {
                         Some(base) => base != tip,
                         None => !run.commits.is_empty(),
                     };
                     if has_new_commit {
-                        merge_cache.branch_merged_kind(
+                        match crate::clean::cached_branch_merged_kind(
                             &surface.root,
                             &ref_snapshot,
                             &branch,
                             &mut clean_ctx,
-                        )
+                        ) {
+                            Ok(kind) => kind,
+                            Err(e) => return json_error(500, e),
+                        }
                     } else {
                         None
                     }
                 } else if let Some(last) = run.commits.last() {
-                    if start_base.as_deref() != Some(last.sha.as_str()) {
-                        merge_cache.commit_merged_kind(
+                    if start_base != Some(last.sha.as_str()) {
+                        match crate::clean::cached_commit_merged_kind(
                             &surface.root,
                             &ref_snapshot,
                             &last.sha,
                             &mut clean_ctx,
-                        )
+                        ) {
+                            Ok(kind) => kind,
+                            Err(e) => return json_error(500, e),
+                        }
                     } else {
                         None
                     }
@@ -3970,10 +3978,18 @@ fn handle_runs(surface: &Surface, now: u64) -> Response {
             Ok(dir) => dir,
             Err(e) => return json_error(500, e),
         };
+        let start_index = match crate::requests::load_start_index_cached(&records_dir) {
+            Ok(idx) => idx,
+            Err(e) => return json_error(500, e),
+        };
         for run in &live.runs {
-            let hold = match crate::queue_actions::read_hold_in(&records_dir, &run.id) {
-                Ok(h) => h,
-                Err(e) => return json_error(500, e),
+            let hold = if start_index.has_hold(&run.id) {
+                match crate::queue_actions::read_hold_in(&records_dir, &run.id) {
+                    Ok(h) => h,
+                    Err(e) => return json_error(500, e),
+                }
+            } else {
+                None
             };
             let undone = crate::in_place_review::is_undone(&records_dir, &run.id);
             runs_with_hold.push(RunWithHold {

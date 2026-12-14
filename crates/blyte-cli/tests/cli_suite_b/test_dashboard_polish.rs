@@ -46,7 +46,6 @@ fn the_task_is_its_section_of_the_plan_and_now_skips_headings() {
         &runs.join("P1.report.json"),
         r####"{"outcome":"verified","final_message":"### Summary of Changes\n\nAdded the thing.\nMore."}"####,
     );
-    // A second job on the same plan, whose title isn't in it, keeps its prompt.
     write(
         &runs.join("P2.prompt"),
         &format!(
@@ -78,7 +77,21 @@ fn the_task_is_its_section_of_the_plan_and_now_skips_headings() {
     assert_eq!(p1["now"], "Added the thing.");
 
     let p2 = job(&v, "repo-e/P2");
-    assert!(p2["task"].as_str().unwrap().contains("Task 9: missing"));
+    assert_eq!(p2["task"].as_str().unwrap(), "");
+    let p2_problems: Vec<&str> = p2["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p.as_str())
+        .collect();
+    assert!(
+        p2_problems
+            .iter()
+            .any(|p| p.contains(&plan.display().to_string()) && p.contains("Task 9: missing")),
+        "expected missing plan task problem naming {} and 'Task 9: missing', got {:?}",
+        plan.display(),
+        p2_problems
+    );
     assert_eq!(p2["now"], "Done");
 }
 
