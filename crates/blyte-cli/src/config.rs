@@ -1057,9 +1057,99 @@ pub fn validate_explicit_config(path: &Path, root: &Path) -> Result<(), String> 
 }
 
 pub fn detect(root: &Path) -> Vec<String> {
-    // A Makefile's own targets are how a repository says it is checked: blyte-eval's
-    // `make lint` runs ruff and pyright, which per-language guessing would miss.
-    let make = make_targets(root);
+    let root_steps = detect_dir(root, root);
+    if !root_steps.is_empty() {
+        return root_steps;
+    }
+
+    let mut steps = Vec::new();
+    for rel in discover_monorepo_subprojects(root) {
+        let sub_dir = root.join(&rel);
+        let sub_steps = detect_dir(&sub_dir, root);
+        let quoted_rel = shell_quote_if_needed(&rel);
+        for cmd in sub_steps {
+            steps.push(format!("(cd {quoted_rel} && {cmd})"));
+        }
+    }
+    steps
+}
+
+/// Discovers monorepo subproject relative paths (1–2 levels deep under common directories)
+/// that contain a recognized project manifest or task runner file.
+pub fn discover_monorepo_subprojects(root: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+
+    for direct in ["backend", "frontend", "api", "web", "server", "client"] {
+        let path = root.join(direct);
+        if path.is_dir() && has_project_manifest(&path) {
+            found.push(direct.to_string());
+        }
+    }
+
+    for container in ["apps", "packages", "services", "crates"] {
+        let container_path = root.join(container);
+        let Ok(entries) = std::fs::read_dir(&container_path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(String::from) else {
+                continue;
+            };
+            if name.starts_with('.')
+                || matches!(
+                    name.as_str(),
+                    "node_modules" | "target" | "dist" | "build" | "__pycache__" | "venv"
+                )
+            {
+                continue;
+            }
+            if has_project_manifest(&path) {
+                found.push(format!("{container}/{name}"));
+            }
+        }
+    }
+
+    found.sort();
+    found.dedup();
+    found
+}
+
+fn has_project_manifest(dir: &Path) -> bool {
+    [
+        "Cargo.toml",
+        "pyproject.toml",
+        "package.json",
+        "go.mod",
+        "Makefile",
+        "GNUmakefile",
+        "makefile",
+        "justfile",
+        "Justfile",
+        ".justfile",
+    ]
+    .iter()
+    .any(|name| dir.join(name).is_file())
+}
+
+fn shell_quote_if_needed(s: &str) -> String {
+    let is_safe = !s.is_empty()
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '.' | '/' | ',' | ':' | '@' | '%' | '+' | '=' | '-')
+        });
+    if is_safe {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn detect_dir(dir: &Path, workspace_root: &Path) -> Vec<String> {
+    let make = make_targets(dir);
     if make.iter().any(|t| t == "check") {
         return vec!["make check".to_string()];
     }
@@ -1072,44 +1162,63 @@ pub fn detect(root: &Path) -> Vec<String> {
         return from_make;
     }
 
+    let just = justfile_recipes(dir);
+    if just.iter().any(|r| r == "check") {
+        return vec!["just check".to_string()];
+    }
+    let from_just: Vec<String> = ["lint", "typecheck", "test"]
+        .iter()
+        .filter(|r| just.iter().any(|j| j == *r))
+        .map(|r| format!("just {r}"))
+        .collect();
+    if !from_just.is_empty() {
+        return from_just;
+    }
+
     let mut steps = Vec::new();
 
-    // Rust (Cargo.toml)
-    if root.join("Cargo.toml").exists() {
+    if dir.join("Cargo.toml").exists() {
         steps.push("cargo fmt --all --check".to_string());
         steps.push("cargo clippy --all-targets -- -D warnings".to_string());
         steps.push("cargo test --workspace --all-targets".to_string());
     }
 
-    // Python (pyproject.toml)
-    if root.join("pyproject.toml").exists() {
-        let pyproject = std::fs::read_to_string(root.join("pyproject.toml")).unwrap_or_default();
-        let runner = if root.join("uv.lock").exists() {
+    if dir.join("pyproject.toml").exists() {
+        let pyproject = std::fs::read_to_string(dir.join("pyproject.toml")).unwrap_or_default();
+        let runner = if dir.join("uv.lock").exists() || workspace_root.join("uv.lock").exists() {
             "uv run "
         } else {
             "python3 -m "
         };
-        if pyproject.contains("[tool.ruff") || root.join("ruff.toml").exists() {
+        let has_ruff = pyproject.contains("[tool.ruff")
+            || dir.join("ruff.toml").exists()
+            || dir.join(".ruff.toml").exists()
+            || pyproject_lists_dev_tool(&pyproject, "ruff");
+        if has_ruff {
             steps.push(format!("{runner}ruff check ."));
         }
-        if pyproject.contains("[tool.pytest") || root.join("tests").is_dir() {
+        let has_pytest = pyproject.contains("[tool.pytest")
+            || dir.join("tests").is_dir()
+            || pyproject_lists_dev_tool(&pyproject, "pytest");
+        if has_pytest {
             steps.push(format!("{runner}pytest -q"));
         }
     }
 
-    // Node (package.json)
-    if root.join("package.json").exists() {
-        let runner = if root.join("pnpm-lock.yaml").exists() {
+    if dir.join("package.json").exists() {
+        let runner = if dir.join("pnpm-lock.yaml").exists()
+            || workspace_root.join("pnpm-lock.yaml").exists()
+        {
             "pnpm"
-        } else if root.join("yarn.lock").exists() {
+        } else if dir.join("yarn.lock").exists() || workspace_root.join("yarn.lock").exists() {
             "yarn"
         } else {
             "npm"
         };
-        if let Ok(content) = std::fs::read_to_string(root.join("package.json")) {
+        if let Ok(content) = std::fs::read_to_string(dir.join("package.json")) {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
                 if let Some(scripts) = val.get("scripts").and_then(|s| s.as_object()) {
-                    for script in ["lint", "typecheck", "test"] {
+                    for script in ["lint", "typecheck", "type-check", "check", "test"] {
                         if scripts.contains_key(script) {
                             let cmd = if script == "test" {
                                 format!("{runner} test")
@@ -1126,14 +1235,122 @@ pub fn detect(root: &Path) -> Vec<String> {
         }
     }
 
-    // Go (go.mod)
-    if root.join("go.mod").exists() {
+    if dir.join("go.mod").exists() {
         steps.push(r#"test -z "$(gofmt -l .)""#.to_string());
         steps.push("go vet ./...".to_string());
         steps.push("go test ./...".to_string());
     }
 
     steps
+}
+
+fn pyproject_lists_dev_tool(pyproject: &str, tool: &str) -> bool {
+    let Ok(parsed) = pyproject.parse::<toml::Value>() else {
+        return false;
+    };
+    let matches_req = |val: &toml::Value| -> bool {
+        let Some(s) = val.as_str() else {
+            return false;
+        };
+        let pkg = s
+            .trim()
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+            .next()
+            .unwrap_or("");
+        pkg.eq_ignore_ascii_case(tool)
+    };
+    if let Some(groups) = parsed.get("dependency-groups").and_then(|v| v.as_table()) {
+        for group in groups.values() {
+            if let Some(arr) = group.as_array() {
+                if arr.iter().any(matches_req) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(opt) = parsed
+        .get("project")
+        .and_then(|p| p.get("optional-dependencies"))
+        .and_then(|v| v.as_table())
+    {
+        for group in opt.values() {
+            if let Some(arr) = group.as_array() {
+                if arr.iter().any(matches_req) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(arr) = parsed
+        .get("tool")
+        .and_then(|t| t.get("uv"))
+        .and_then(|u| u.get("dev-dependencies"))
+        .and_then(|v| v.as_array())
+    {
+        if arr.iter().any(matches_req) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The zero-required-argument recipes defined by a `justfile` (or `Justfile`, `.justfile`) at `root`.
+fn justfile_recipes(root: &Path) -> Vec<String> {
+    let text = ["justfile", "Justfile", ".justfile"]
+        .iter()
+        .find_map(|f| std::fs::read_to_string(root.join(f)).ok())
+        .unwrap_or_default();
+    let mut recipes = Vec::new();
+    for line in text.lines() {
+        if line.is_empty()
+            || line.starts_with([' ', '\t', '#', '['])
+            || line.starts_with("set ")
+            || line.starts_with("export ")
+            || line.starts_with("import")
+            || line.starts_with("mod ")
+        {
+            continue;
+        }
+        if let Some(after_alias) = line.strip_prefix("alias ") {
+            if let Some((name, _)) = after_alias.split_once(":=") {
+                let name = name.trim();
+                if is_just_identifier(name) {
+                    recipes.push(name.to_string());
+                }
+            }
+            continue;
+        }
+        let cleaned = line.strip_prefix('@').unwrap_or(line);
+        let Some((lhs, rhs)) = cleaned.split_once(':') else {
+            continue;
+        };
+        if rhs.starts_with('=') {
+            continue;
+        }
+        let mut parts = lhs.split_whitespace();
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        if !is_just_identifier(name) {
+            continue;
+        }
+        let all_optional = parts.all(|p| p.contains('='));
+        if all_optional {
+            recipes.push(name.to_string());
+        }
+    }
+    recipes
+}
+
+fn is_just_identifier(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() && first != '_' {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// The targets a `Makefile` (or `makefile`, `GNUmakefile`) at `root` defines: lines of the form

@@ -10,6 +10,7 @@ mod test_dashboard_attention;
 mod test_dashboard_live_fixes;
 mod test_dashboard_plain_summary;
 mod test_dispatch_in_place;
+mod test_init_monorepo;
 mod test_init_verified;
 mod test_instructions_cmd;
 mod test_plans_chosen_run;

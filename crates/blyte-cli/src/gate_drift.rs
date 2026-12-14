@@ -581,10 +581,43 @@ fn extract_check_key_from_tokens(tokens: &[String]) -> Option<CheckKey> {
     }
 }
 
+fn strip_balanced_outer_parens(s: &str) -> &str {
+    let mut cur = s.trim();
+    while cur.starts_with('(') && cur.ends_with(')') && cur.len() >= 2 {
+        let mut depth: usize = 0;
+        let mut quote: Option<char> = None;
+        let mut wraps_all = true;
+        for (idx, c) in cur.char_indices() {
+            if let Some(q) = quote {
+                if c == q {
+                    quote = None;
+                }
+            } else if c == '"' || c == '\'' {
+                quote = Some(c);
+            } else if c == '(' {
+                depth += 1;
+            } else if c == ')' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && idx + c.len_utf8() < cur.len() {
+                    wraps_all = false;
+                    break;
+                }
+            }
+        }
+        if wraps_all && depth == 0 && quote.is_none() {
+            cur = cur[1..cur.len() - 1].trim();
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
 pub fn extract_check_keys(line: &str) -> Vec<CheckKey> {
     let mut keys = Vec::new();
-    for part in split_pipeline_and_chain(line) {
-        let tokens = tokenize_cmd(&part);
+    for part in split_pipeline_and_chain(strip_balanced_outer_parens(line)) {
+        let cleaned = strip_balanced_outer_parens(&part);
+        let tokens = tokenize_cmd(cleaned);
         let unwrapped = unwrap_wrappers(&tokens);
         if let Some(key) = extract_check_key_from_tokens(unwrapped) {
             keys.push(key);
