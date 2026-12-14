@@ -2230,6 +2230,7 @@ const RUN_RECORD_EXTENSIONS: &[&str] = &[
     "reported.json",
     "report.md",
     "start.json",
+    "edit.json",
     "verdict.json",
     "checks.json",
     "model-review.json",
@@ -2238,8 +2239,11 @@ const RUN_RECORD_EXTENSIONS: &[&str] = &[
     "hold.json",
     "removed.json",
     "refused.json",
+    "tags.json",
     "log",
     "setup.log",
+    "dispatch.out",
+    "edit-finish.out",
 ];
 
 fn archive_run_records_at(root: &Path, id: &str, unix_secs: u64) -> Result<Option<String>, String> {

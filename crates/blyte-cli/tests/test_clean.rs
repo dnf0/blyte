@@ -2924,3 +2924,608 @@ fn test_clean_prunes_idle_manual_and_combine_worktree_caches_only_after_idle_win
     );
     assert!(combine_wt.is_dir(), "combine worktree itself must remain");
 }
+
+fn set_file_mtime_days_ago(path: &Path, days: u64) {
+    let ts = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86400 + 60);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap_or_else(|e| panic!("open {} for set_modified: {e}", path.display()));
+    file.set_modified(ts)
+        .unwrap_or_else(|e| panic!("set_modified {}: {e}", path.display()));
+}
+
+fn backdate_wt_git_admin(wt_path: &Path, days: u64) {
+    let git_dir = std::path::PathBuf::from(git(wt_path, &["rev-parse", "--absolute-git-dir"]));
+    set_file_mtime_days_ago(&git_dir.join("index"), days);
+    set_file_mtime_days_ago(&git_dir.join("HEAD"), days);
+}
+
+#[test]
+fn test_clean_prunes_caches_on_finished_direct_edit_and_removes_abandoned_edit_start() {
+    let repo = init_repo();
+    let root = repo.path();
+    write_file(&root.join(".gitignore"), ".venv/\ntarget/\n");
+    git(root, &["add", ".gitignore"]);
+    git(
+        root,
+        &["commit", "-qm", "chore: gitignore", "--no-gpg-sign"],
+    );
+    let base = git(root, &["rev-parse", "HEAD"]);
+    let wt_dir = root.join(".wt");
+
+    let wt_done = wt_dir.join("EDIT_DONE");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wip/EDIT_DONE",
+            wt_done.to_str().unwrap(),
+        ],
+    );
+    write_file(&wt_done.join("done.txt"), "done\n");
+    git(&wt_done, &["add", "done.txt"]);
+    git(&wt_done, &["commit", "-qm", "feat: done", "--no-gpg-sign"]);
+    write_file(&wt_done.join(".venv/pkg.py"), &"d".repeat(2048));
+    write_file(
+        &wt_dir.join("EDIT_DONE.start.json"),
+        &serde_json::json!({ "id": "EDIT_DONE", "pid": 999999, "kind": "edit" }).to_string(),
+    );
+    write_file(
+        &wt_dir.join("EDIT_DONE.edit.json"),
+        &serde_json::json!({ "id": "EDIT_DONE", "base": "main", "base_sha": base, "started_at": 1000 })
+            .to_string(),
+    );
+    write_file(
+        &wt_dir.join("EDIT_DONE.json"),
+        &serde_json::json!({ "outcome": "verified" }).to_string(),
+    );
+
+    let wt_retry = wt_dir.join("EDIT_RETRY");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wip/EDIT_RETRY",
+            wt_retry.to_str().unwrap(),
+        ],
+    );
+    write_file(&wt_retry.join("retry.txt"), "retry\n");
+    git(&wt_retry, &["add", "retry.txt"]);
+    git(
+        &wt_retry,
+        &["commit", "-qm", "feat: retry", "--no-gpg-sign"],
+    );
+    write_file(&wt_retry.join(".venv/pkg.py"), &"r".repeat(2048));
+    write_file(
+        &wt_dir.join("EDIT_RETRY.start.json"),
+        &serde_json::json!({ "id": "EDIT_RETRY", "pid": 999999, "kind": "edit" }).to_string(),
+    );
+    write_file(
+        &wt_dir.join("EDIT_RETRY.edit.json"),
+        &serde_json::json!({ "id": "EDIT_RETRY", "base": "main", "base_sha": base, "started_at": 1000 })
+            .to_string(),
+    );
+    write_file(
+        &wt_dir.join("EDIT_RETRY.json"),
+        &serde_json::json!({ "outcome": "gate_failed" }).to_string(),
+    );
+
+    let wt_abandoned = wt_dir.join("EDIT_ABANDONED");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wip/EDIT_ABANDONED",
+            wt_abandoned.to_str().unwrap(),
+        ],
+    );
+    let abandoned_edit_file = wt_dir.join("EDIT_ABANDONED.edit.json");
+    write_file(
+        &abandoned_edit_file,
+        &serde_json::json!({ "id": "EDIT_ABANDONED", "base": "main", "base_sha": base, "started_at": 1000 })
+            .to_string(),
+    );
+    write_file(&wt_abandoned.join("scratch.txt"), "abandoned\n");
+    for name in ["README.md", ".gitignore", "scratch.txt"] {
+        let p = wt_abandoned.join(name);
+        if p.is_file() {
+            set_file_mtime_days_ago(&p, 20);
+        }
+    }
+    set_file_mtime_days_ago(&abandoned_edit_file, 20);
+    backdate_wt_git_admin(&wt_abandoned, 20);
+
+    let stats = blyte_cli::clean::clean_repo_with_options(
+        root,
+        14,
+        false,
+        None,
+        true,
+        7,
+        Some(Ok(Vec::new())),
+    );
+    assert!(!stats.had_errors);
+    assert!(
+        wt_done.is_dir() && !wt_done.join(".venv").exists(),
+        "finished direct edit with stale .edit.json must have its .venv pruned"
+    );
+    assert!(
+        wt_retry.join(".venv/pkg.py").is_file(),
+        "retryable gate_failed direct edit must retain its .venv"
+    );
+    assert!(
+        !wt_abandoned.exists(),
+        "abandoned edit-start worktree older than 14 days must be removed"
+    );
+    assert!(
+        !abandoned_edit_file.exists(),
+        "abandoned edit-start .edit.json must be deleted on removal"
+    );
+}
+
+#[test]
+fn test_clean_removes_expired_combine_worktrees_and_idle_unmerged_land_check() {
+    let repo = init_repo();
+    let root = repo.path();
+    let wt_dir = root.join(".wt");
+    let combined_dir = wt_dir.join("combined");
+    std::fs::create_dir_all(&combined_dir).unwrap();
+    let base = git(root, &["rev-parse", "HEAD"]);
+
+    let conflict_wt = wt_dir.join("combine-req-old-conflict");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "blyte/req-old-conflict",
+            conflict_wt.to_str().unwrap(),
+            &base,
+        ],
+    );
+    let conflict_rec = combined_dir.join("req-old-conflict.json");
+    write_file(
+        &conflict_rec,
+        &serde_json::json!({
+            "request": "req-old-conflict",
+            "state": "conflict",
+            "branch": "blyte/req-old-conflict",
+            "base": base,
+            "runs": [{ "id": "C1", "tip": base }],
+            "commits": [],
+            "check": "ran",
+            "conflicting_run": "C1",
+            "conflicting_files": ["a.txt"],
+        })
+        .to_string(),
+    );
+    set_file_mtime_days_ago(&conflict_rec, 20);
+    backdate_wt_git_admin(&conflict_wt, 20);
+
+    let checkfail_wt = wt_dir.join("combine-req-old-checkfail");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "blyte/req-old-checkfail",
+            checkfail_wt.to_str().unwrap(),
+            &base,
+        ],
+    );
+    let checkfail_rec = combined_dir.join("req-old-checkfail.json");
+    write_file(
+        &checkfail_rec,
+        &serde_json::json!({
+            "request": "req-old-checkfail",
+            "state": "check_failed",
+            "branch": "blyte/req-old-checkfail",
+            "base": base,
+            "runs": [{ "id": "F1", "tip": base }],
+            "commits": [],
+            "check": "ran",
+            "failing_step": "cargo test",
+        })
+        .to_string(),
+    );
+    set_file_mtime_days_ago(&checkfail_rec, 20);
+    backdate_wt_git_admin(&checkfail_wt, 20);
+
+    let unpushed_wt = wt_dir.join("combine-req-old-unpushed");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "blyte/req-old-unpushed",
+            unpushed_wt.to_str().unwrap(),
+            &base,
+        ],
+    );
+    write_file(&unpushed_wt.join("unpushed.txt"), "unpushed\n");
+    git(&unpushed_wt, &["add", "unpushed.txt"]);
+    git(
+        &unpushed_wt,
+        &["commit", "-qm", "feat: unpushed", "--no-gpg-sign"],
+    );
+    let unpushed_head = git(&unpushed_wt, &["rev-parse", "HEAD"]);
+    let unpushed_rec = combined_dir.join("req-old-unpushed.json");
+    write_file(
+        &unpushed_rec,
+        &serde_json::json!({
+            "request": "req-old-unpushed",
+            "state": "combined",
+            "branch": "blyte/req-old-unpushed",
+            "base": base,
+            "runs": [{ "id": "U1", "tip": unpushed_head }],
+            "commits": [unpushed_head],
+            "check": "ran",
+        })
+        .to_string(),
+    );
+    git(root, &["branch", "wip/U1", &unpushed_head]);
+    set_file_mtime_days_ago(&unpushed_rec, 20);
+    backdate_wt_git_admin(&unpushed_wt, 20);
+
+    let pushed_wt = wt_dir.join("combine-req-old-pushed");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "blyte/req-old-pushed",
+            pushed_wt.to_str().unwrap(),
+            &base,
+        ],
+    );
+    write_file(&pushed_wt.join("pushed.txt"), "pushed\n");
+    git(&pushed_wt, &["add", "pushed.txt"]);
+    git(
+        &pushed_wt,
+        &["commit", "-qm", "feat: pushed", "--no-gpg-sign"],
+    );
+    let pushed_head = git(&pushed_wt, &["rev-parse", "HEAD"]);
+    let pushed_rec = combined_dir.join("req-old-pushed.json");
+    write_file(
+        &pushed_rec,
+        &serde_json::json!({
+            "request": "req-old-pushed",
+            "state": "combined",
+            "branch": "blyte/req-old-pushed",
+            "base": base,
+            "runs": [{ "id": "P1", "tip": pushed_head }],
+            "commits": [pushed_head],
+            "check": "ran",
+        })
+        .to_string(),
+    );
+    write_file(
+        &combined_dir.join("req-old-pushed.published.json"),
+        &serde_json::json!({
+            "pushed_commit": pushed_head,
+            "pull_request_url": "https://example.com/pr/1",
+        })
+        .to_string(),
+    );
+    git(root, &["branch", "wip/P1", &pushed_head]);
+    set_file_mtime_days_ago(&pushed_rec, 20);
+    backdate_wt_git_admin(&pushed_wt, 20);
+
+    let land_wt = wt_dir.join("land-check");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            land_wt.to_str().unwrap(),
+            &unpushed_head,
+        ],
+    );
+
+    let fresh_stats = blyte_cli::clean::clean_repo_with_options(
+        root,
+        14,
+        false,
+        None,
+        true,
+        7,
+        Some(Ok(Vec::new())),
+    );
+    assert!(!fresh_stats.had_errors);
+    assert!(
+        !conflict_wt.exists(),
+        "expired conflict combine worktree must be removed"
+    );
+    assert!(
+        !checkfail_wt.exists(),
+        "expired check_failed combine worktree must be removed"
+    );
+    assert!(
+        !unpushed_wt.exists(),
+        "expired unpushed combined worktree must be removed"
+    );
+    assert!(
+        pushed_wt.exists(),
+        "pushed combined worktree with open PR must be preserved"
+    );
+    assert!(
+        land_wt.exists(),
+        "fresh unmerged .wt/land-check must be preserved"
+    );
+
+    backdate_wt_git_admin(&land_wt, 8);
+    let land_lock = wt_dir.join("land-check.lock");
+    let guard = blyte_cli::clean::try_acquire_worktree_lock(&land_lock)
+        .unwrap()
+        .expect("acquire land-check.lock");
+    let locked_stats = blyte_cli::clean::clean_repo_with_options(
+        root,
+        14,
+        false,
+        None,
+        true,
+        7,
+        Some(Ok(Vec::new())),
+    );
+    assert!(!locked_stats.had_errors);
+    assert!(
+        land_wt.exists(),
+        "locked idle .wt/land-check must be preserved"
+    );
+    drop(guard);
+
+    let idle_stats = blyte_cli::clean::clean_repo_with_options(
+        root,
+        14,
+        false,
+        None,
+        true,
+        7,
+        Some(Ok(Vec::new())),
+    );
+    assert!(!idle_stats.had_errors);
+    assert!(
+        !land_wt.exists(),
+        "unlocked clean unmerged .wt/land-check idle >= 7 days must be removed"
+    );
+}
+
+#[test]
+fn test_clean_sweeps_orphaned_wip_branches_and_preserves_unmerged_accepted() {
+    let repo = init_repo();
+    let root = repo.path();
+    let wt_dir = root.join(".wt");
+    std::fs::create_dir_all(&wt_dir).unwrap();
+
+    let branch_exists = |name: &str| {
+        Command::new("git")
+            .args(["rev-parse", "--verify", &format!("refs/heads/{name}")])
+            .current_dir(root)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+
+    git(root, &["checkout", "-qb", "wip/ORPHAN_MERGED"]);
+    write_file(&root.join("merged.txt"), "merged\n");
+    git(root, &["add", "merged.txt"]);
+    git(root, &["commit", "-qm", "feat: merged", "--no-gpg-sign"]);
+    git(root, &["checkout", "-q", "main"]);
+    git(root, &["merge", "--ff-only", "wip/ORPHAN_MERGED"]);
+
+    for (name, file) in [
+        ("wip/ORPHAN_REDONE", "redone.txt"),
+        ("wip/ORPHAN_DISMISSED", "dismissed.txt"),
+        ("wip/ORPHAN_NOCHANGES", "nc.txt"),
+        ("wip/ORPHAN_ACCEPTED", "accepted.txt"),
+        ("wip/ORPHAN_FIXED", "fixed.txt"),
+    ] {
+        git(root, &["checkout", "-qb", name]);
+        write_file(&root.join(file), "work\n");
+        git(root, &["add", file]);
+        git(
+            root,
+            &["commit", "-qm", &format!("feat: {name}"), "--no-gpg-sign"],
+        );
+        git(root, &["checkout", "-q", "main"]);
+    }
+
+    write_file(
+        &wt_dir.join("ORPHAN_REDONE.verdict.json"),
+        &serde_json::json!({ "verdict": "redone" }).to_string(),
+    );
+    write_file(
+        &wt_dir.join("ORPHAN_DISMISSED.verdict.json"),
+        &serde_json::json!({ "verdict": "dismissed" }).to_string(),
+    );
+    write_file(
+        &wt_dir.join("ORPHAN_NOCHANGES.json"),
+        &serde_json::json!({ "outcome": "no_changes" }).to_string(),
+    );
+    write_file(
+        &wt_dir.join("ORPHAN_ACCEPTED.verdict.json"),
+        &serde_json::json!({ "verdict": "accepted" }).to_string(),
+    );
+    write_file(
+        &wt_dir.join("ORPHAN_FIXED.verdict.json"),
+        &serde_json::json!({ "verdict": "fixed" }).to_string(),
+    );
+
+    let active_wt = wt_dir.join("ACTIVE_WT");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wip/ACTIVE_WT",
+            active_wt.to_str().unwrap(),
+        ],
+    );
+    write_file(&active_wt.join("dirty.txt"), "uncommitted\n");
+    write_file(
+        &wt_dir.join("ACTIVE_WT.start.json"),
+        &serde_json::json!({ "id": "ACTIVE_WT", "pid": std::process::id() }).to_string(),
+    );
+
+    let stats = blyte_cli::clean::clean_repo(root, 14, false, None, true);
+    assert!(!stats.had_errors);
+    assert!(
+        !branch_exists("wip/ORPHAN_MERGED"),
+        "merged orphaned wip branch must be deleted"
+    );
+    assert!(
+        !branch_exists("wip/ORPHAN_REDONE"),
+        "redone orphaned wip branch must be deleted"
+    );
+    assert!(
+        !branch_exists("wip/ORPHAN_DISMISSED"),
+        "dismissed orphaned wip branch must be deleted"
+    );
+    assert!(
+        !branch_exists("wip/ORPHAN_NOCHANGES"),
+        "no_changes orphaned wip branch must be deleted"
+    );
+    assert!(
+        branch_exists("wip/ORPHAN_ACCEPTED"),
+        "unmerged accepted wip branch must be preserved"
+    );
+    assert!(
+        branch_exists("wip/ORPHAN_FIXED"),
+        "unmerged fixed wip branch must be preserved"
+    );
+    assert!(
+        branch_exists("wip/ACTIVE_WT"),
+        "wip branch with active worktree must be preserved"
+    );
+}
+
+#[test]
+fn test_clean_prunes_stale_land_target_and_sccache_sweeps_passed_and_truncates_clean_log() {
+    let repo = init_repo();
+    let root = repo.path();
+    let wt_dir = root.join(".wt");
+    let land_target = wt_dir.join("land-target");
+    let sccache_dir = wt_dir.join("sccache");
+    let passed_dir = wt_dir.join("passed");
+    write_file(&land_target.join("debug/bin.o"), &"a".repeat(2048));
+    write_file(&sccache_dir.join("cache.o"), &"s".repeat(2048));
+
+    let now = std::time::SystemTime::now();
+    let now_secs = blyte_cli::clean::unix_timestamp_secs(now).unwrap();
+    write_file(
+        &passed_dir.join("fresh.key.json"),
+        &serde_json::json!({ "tree": "fresh", "key": "key", "ts": now_secs }).to_string(),
+    );
+    write_file(
+        &passed_dir.join("expired.key.json"),
+        &serde_json::json!({
+            "tree": "expired",
+            "key": "key",
+            "ts": now_secs - blyte_cli::passed_trees::MAX_AGE_SECS - 120
+        })
+        .to_string(),
+    );
+
+    let clean_log = wt_dir.join("clean.log");
+    let mut big_log = String::new();
+    for i in 0..25_000 {
+        big_log.push_str(&format!(
+            "line-{i:05}-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
+        ));
+    }
+    assert!(big_log.len() as u64 > blyte_cli::clean::CLEAN_LOG_MAX_BYTES);
+    write_file(&clean_log, &big_log);
+
+    let day6_cfg = blyte_cli::clean::CachePruneConfig {
+        now: now + std::time::Duration::from_secs(6 * 86400),
+        ..Default::default()
+    };
+    let stats_day6 = blyte_cli::clean::clean_repo_with_cache_config(
+        root, 14, false, None, true, false, day6_cfg,
+    );
+    assert!(!stats_day6.had_errors);
+    assert!(
+        land_target.exists(),
+        ".wt/land-target modified 6 days ago must be preserved"
+    );
+    assert!(
+        sccache_dir.exists(),
+        ".wt/sccache modified 6 days ago must be preserved"
+    );
+    assert!(
+        passed_dir.join("fresh.key.json").is_file(),
+        "fresh .wt/passed entry must be preserved"
+    );
+    assert!(
+        !passed_dir.join("expired.key.json").exists(),
+        "expired .wt/passed entry must be swept"
+    );
+    let truncated_log = std::fs::read_to_string(&clean_log).unwrap();
+    assert!(
+        (truncated_log.len() as u64) <= blyte_cli::clean::CLEAN_LOG_MAX_BYTES,
+        ".wt/clean.log must be truncated to <= 1 MiB, got {} bytes",
+        truncated_log.len()
+    );
+    assert!(
+        truncated_log.ends_with("line-24999-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"),
+        ".wt/clean.log truncation must retain the latest tail lines"
+    );
+
+    let day8_cfg = blyte_cli::clean::CachePruneConfig {
+        now: now + std::time::Duration::from_secs(8 * 86400),
+        ..Default::default()
+    };
+    let land_lock = wt_dir.join("land-check.lock");
+    let lock_guard = blyte_cli::clean::try_acquire_worktree_lock(&land_lock)
+        .unwrap()
+        .expect("acquire land-check.lock");
+    let stats_day8_locked = blyte_cli::clean::clean_repo_with_cache_config(
+        root, 14, false, None, true, false, day8_cfg,
+    );
+    assert!(!stats_day8_locked.had_errors);
+    assert!(
+        land_target.exists(),
+        "locked stale .wt/land-target must be preserved"
+    );
+    drop(lock_guard);
+
+    let stats_day8 = blyte_cli::clean::clean_repo_with_cache_config(
+        root, 14, false, None, true, false, day8_cfg,
+    );
+    assert!(!stats_day8.had_errors);
+    assert!(
+        !land_target.exists(),
+        "unlocked .wt/land-target idle > 7 days must be pruned"
+    );
+    assert!(
+        sccache_dir.exists(),
+        ".wt/sccache idle 8 days (< 14 days) must still be preserved"
+    );
+
+    let day15_cfg = blyte_cli::clean::CachePruneConfig {
+        now: now + std::time::Duration::from_secs(15 * 86400),
+        ..Default::default()
+    };
+    let stats_day15 = blyte_cli::clean::clean_repo_with_cache_config(
+        root, 14, false, None, true, false, day15_cfg,
+    );
+    assert!(!stats_day15.had_errors);
+    assert!(
+        !sccache_dir.exists(),
+        ".wt/sccache idle > 14 days must be pruned automatically"
+    );
+}

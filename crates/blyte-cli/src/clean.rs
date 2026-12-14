@@ -2393,10 +2393,102 @@ pub(crate) fn is_run_currently_running(root: &Path, id: &str) -> Result<bool, St
     Ok(summary_mtime < started_at)
 }
 
+fn file_mtime_older_than(
+    path: &Path,
+    days: u64,
+    now: std::time::SystemTime,
+) -> Result<bool, String> {
+    let mtime = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map_err(|e| format!("cannot read the time of {}: {e}", path.display()))?;
+    if days == 0 {
+        return Ok(true);
+    }
+    let threshold = std::time::Duration::from_secs(days.saturating_mul(86400));
+    let age = now
+        .duration_since(mtime)
+        .unwrap_or(std::time::Duration::ZERO);
+    Ok(age > threshold)
+}
+
+fn worktree_newest_file_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+    let mut newest: Option<std::time::SystemTime> = None;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name() == ".git" {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            if let Some(t) = worktree_newest_file_mtime(&entry.path()) {
+                if newest.is_none_or(|cur| t > cur) {
+                    newest = Some(t);
+                }
+            }
+        } else if ft.is_file() {
+            if let Ok(t) = entry.metadata().and_then(|m| m.modified()) {
+                if newest.is_none_or(|cur| t > cur) {
+                    newest = Some(t);
+                }
+            }
+        }
+    }
+    newest
+}
+
+fn worktree_has_no_recent_edits(wt_path: &Path, days: u64, now: std::time::SystemTime) -> bool {
+    if days == 0 {
+        return true;
+    }
+    let threshold = std::time::Duration::from_secs(days.saturating_mul(86400));
+    match worktree_newest_file_mtime(wt_path) {
+        Some(mtime) => now.duration_since(mtime).is_ok_and(|age| age > threshold),
+        None => true,
+    }
+}
+
+fn is_combine_expired(
+    root: &Path,
+    wt_path: &Path,
+    request: &str,
+    older_than_days: u64,
+) -> Result<bool, KeptReason> {
+    if is_worktree_git_locked(wt_path).map_err(KeptReason::UnreadableChildState)? {
+        return Ok(false);
+    }
+    if has_active_git_operation(wt_path).map_err(KeptReason::UnreadableChildState)?
+        || !is_worktree_clean(wt_path)
+    {
+        return Ok(false);
+    }
+    let record_path = root
+        .join(".wt")
+        .join("combined")
+        .join(format!("{request}.json"));
+    let now = std::time::SystemTime::now();
+    if !file_mtime_older_than(&record_path, older_than_days, now)
+        .map_err(KeptReason::UnreadableChildState)?
+    {
+        return Ok(false);
+    }
+    match is_worktree_idle(wt_path, older_than_days) {
+        Ok(idle) => Ok(idle),
+        Err(_) => Ok(false),
+    }
+}
+
 fn combine_worktree_completed_state(
     ctx: &mut CleanContext<'_>,
     wt: &GitWorktreeInfo,
     request: &str,
+    older_than_days: u64,
 ) -> Result<&'static str, KeptReason> {
     let published = crate::requests::load_published_record(ctx.root, request)
         .map_err(KeptReason::UnreadableChildState)?;
@@ -2413,9 +2505,15 @@ fn combine_worktree_completed_state(
     };
     match rec.state {
         crate::combine::CombineState::Conflict => {
+            if is_combine_expired(ctx.root, &wt.path, request, older_than_days)? {
+                return Ok("expired");
+            }
             return Err(KeptReason::Custom("combine conflict".to_string()));
         }
         crate::combine::CombineState::CheckFailed => {
+            if is_combine_expired(ctx.root, &wt.path, request, older_than_days)? {
+                return Ok("expired");
+            }
             return Err(KeptReason::Custom("combine check failed".to_string()));
         }
         crate::combine::CombineState::Combined => {}
@@ -2438,12 +2536,22 @@ fn combine_worktree_completed_state(
         return Ok("done");
     }
 
+    let tip = rec.commits.last().unwrap_or(&rec.base).as_str();
+    let is_pushed = published.pushed_commit.as_deref() == Some(tip)
+        || published
+            .pull_request_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
+
     if rec.commits.is_empty()
         || !wt
             .head_sha
             .as_deref()
             .is_some_and(|sha| sha != rec.base.as_str())
     {
+        if !is_pushed && is_combine_expired(ctx.root, &wt.path, request, older_than_days)? {
+            return Ok("expired");
+        }
         return Err(KeptReason::NotMergedYet);
     }
 
@@ -2464,14 +2572,35 @@ fn combine_worktree_completed_state(
     if merged {
         return Ok("merged");
     }
+    if !is_pushed && is_combine_expired(ctx.root, &wt.path, request, older_than_days)? {
+        return Ok("expired");
+    }
     Err(KeptReason::NotMergedYet)
 }
+
+const DEFAULT_ABANDONED_OLDER_THAN_DAYS: u64 = 14;
 
 pub fn check_session_worktree_removable_with_ctx(
     ctx: &mut CleanContext<'_>,
     wt: &GitWorktreeInfo,
     cwds: &Result<Vec<PathBuf>, String>,
     idle_days: u64,
+) -> Result<RemovalReason, KeptReason> {
+    check_session_worktree_removable_with_ctx_and_age(
+        ctx,
+        wt,
+        cwds,
+        idle_days,
+        DEFAULT_ABANDONED_OLDER_THAN_DAYS,
+    )
+}
+
+fn check_session_worktree_removable_with_ctx_and_age(
+    ctx: &mut CleanContext<'_>,
+    wt: &GitWorktreeInfo,
+    cwds: &Result<Vec<PathBuf>, String>,
+    idle_days: u64,
+    older_than_days: u64,
 ) -> Result<RemovalReason, KeptReason> {
     match is_check_worktree_locked(ctx.root, &wt.path) {
         Ok(true) => return Err(KeptReason::InUse),
@@ -2482,7 +2611,7 @@ pub fn check_session_worktree_removable_with_ctx(
     if let Some(request) =
         combine_worktree_request_id(ctx.root, &wt.path).map_err(KeptReason::UnreadableChildState)?
     {
-        let state = combine_worktree_completed_state(ctx, wt, &request)?;
+        let state = combine_worktree_completed_state(ctx, wt, &request, older_than_days)?;
         match cwds {
             Ok(list) => {
                 if is_worktree_in_use(&wt.path, list) {
@@ -2494,6 +2623,101 @@ pub fn check_session_worktree_removable_with_ctx(
             }
         }
         return Ok(RemovalReason::CombineCompleted(state.to_string()));
+    }
+
+    let wt_name = wt_direct_child_name(ctx.root, &wt.path);
+    if wt_name.as_deref() == Some("land-check") {
+        if has_dispatched_runs(&wt.path) {
+            let display_path = display_worktree_path(&wt.path, ctx.root);
+            return Err(KeptReason::HoldsRuns(display_path));
+        }
+        if !is_worktree_clean(&wt.path) {
+            return Err(KeptReason::UncommittedChanges);
+        }
+        match cwds {
+            Ok(list) => {
+                if is_worktree_in_use(&wt.path, list) {
+                    return Err(KeptReason::InUse);
+                }
+            }
+            Err(err) => {
+                return Err(KeptReason::CannotCheckInUse(err.clone()));
+            }
+        }
+        match is_worktree_idle(&wt.path, idle_days) {
+            Ok(true) => {}
+            Ok(false) => return Err(KeptReason::UsedRecently(idle_days)),
+            Err(e) => {
+                return Err(KeptReason::Custom(format!(
+                    "cannot tell when it was last used: {e}"
+                )))
+            }
+        }
+        let is_merged = if let Some(ref branch) = wt.branch {
+            ctx.is_branch_merged_checked(branch)
+                .map_err(KeptReason::UnreadableChildState)?
+        } else if let Some(ref sha) = wt.head_sha {
+            ctx.is_commit_merged(sha)
+        } else {
+            false
+        };
+        if is_merged {
+            let branch_label = wt.branch.clone().unwrap_or_else(|| {
+                wt.head_sha
+                    .as_deref()
+                    .map(|s| s[..s.len().min(7)].to_string())
+                    .unwrap_or_else(|| "detached".to_string())
+            });
+            return Ok(RemovalReason::SessionMerged(branch_label));
+        }
+        return Ok(RemovalReason::OlderThan(idle_days));
+    }
+
+    if let Some(ref name) = wt_name {
+        let wt_dir = ctx.root.join(".wt");
+        let edit_path = wt_dir.join(format!("{name}.edit.json"));
+        let start_path = wt_dir.join(format!("{name}.start.json"));
+        if edit_path.is_file() && !start_path.is_file() {
+            if has_dispatched_runs(&wt.path) {
+                let display_path = display_worktree_path(&wt.path, ctx.root);
+                return Err(KeptReason::HoldsRuns(display_path));
+            }
+            match cwds {
+                Ok(list) => {
+                    if is_worktree_in_use(&wt.path, list) {
+                        return Err(KeptReason::InUse);
+                    }
+                }
+                Err(err) => {
+                    return Err(KeptReason::CannotCheckInUse(err.clone()));
+                }
+            }
+            let now = std::time::SystemTime::now();
+            let edit_old = match file_mtime_older_than(&edit_path, older_than_days, now) {
+                Ok(old) => old,
+                Err(e) => {
+                    return Err(KeptReason::Custom(format!(
+                        "cannot tell when it was last used: {e}"
+                    )))
+                }
+            };
+            if !edit_old {
+                return Err(KeptReason::UsedRecently(older_than_days));
+            }
+            match is_worktree_idle(&wt.path, older_than_days) {
+                Ok(true) => {}
+                Ok(false) => return Err(KeptReason::UsedRecently(older_than_days)),
+                Err(e) => {
+                    return Err(KeptReason::Custom(format!(
+                        "cannot tell when it was last used: {e}"
+                    )))
+                }
+            }
+            if !worktree_has_no_recent_edits(&wt.path, older_than_days, now) {
+                return Err(KeptReason::UsedRecently(older_than_days));
+            }
+            return Ok(RemovalReason::OlderThan(older_than_days));
+        }
     }
 
     let is_merged = if let Some(ref branch) = wt.branch {
@@ -2642,12 +2866,26 @@ fn wt_direct_child_name(root: &Path, wt_path: &Path) -> Option<String> {
 }
 
 fn has_open_edit_record(root: &Path, name: &str) -> bool {
-    let edit_path = root.join(".wt").join(format!("{name}.edit.json"));
+    let wt_dir = root.join(".wt");
+    let edit_path = wt_dir.join(format!("{name}.edit.json"));
     match std::fs::symlink_metadata(&edit_path) {
-        Ok(_) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => true,
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
     }
+    let summary_path = wt_dir.join(format!("{name}.json"));
+    let raw = match std::fs::read_to_string(&summary_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return true,
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    matches!(
+        val.get("outcome").and_then(|v| v.as_str()),
+        Some("gate_failed" | "review_findings" | "out_of_scope" | "error")
+    )
 }
 
 fn find_candidate_cache_dirs(wt_path: &Path) -> Vec<(&'static str, PathBuf)> {
@@ -2898,6 +3136,17 @@ fn clean_repo_internal(
         Vec::new()
     };
 
+    let wt_dir = root.join(".wt");
+    let mut preexisting_wt_ids = HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(&wt_dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                preexisting_wt_ids.insert(entry.file_name().to_string_lossy().to_string());
+            }
+        }
+    }
+    let mut removed_wt_paths = HashSet::new();
+
     let ids = find_blyte_worktrees(root);
     for id in ids {
         if skip_id == Some(&id) {
@@ -3071,6 +3320,8 @@ fn clean_repo_internal(
                     };
 
                     if removed_ok {
+                        removed_wt_paths
+                            .insert(wt_path.canonicalize().unwrap_or_else(|_| wt_path.clone()));
                         freed_bytes += size;
                         removed_worktrees += 1;
                         if !quiet {
@@ -3128,14 +3379,26 @@ fn clean_repo_internal(
         session_indices.sort_by(|a, b| a.0.cmp(&b.0));
 
         if !session_indices.is_empty() {
-            let mut removed_wt_paths = HashSet::new();
-
             for (display_path, idx) in session_indices {
                 let wt = &all_worktrees[idx];
+                let wt_name_opt = wt_direct_child_name(root, &wt.path);
+                if skip_id.is_some() && wt_name_opt.as_deref() == skip_id {
+                    continue;
+                }
                 let wt_canon = wt.path.canonicalize().unwrap_or_else(|_| wt.path.clone());
+                let is_abandoned_edit = wt_name_opt.as_deref().is_some_and(|name| {
+                    wt_dir.join(format!("{name}.edit.json")).is_file()
+                        && !wt_dir.join(format!("{name}.start.json")).is_file()
+                });
                 let check_res = {
                     let cwds = cwds_cache.get_or_insert_with(list_running_process_cwds);
-                    check_session_worktree_removable_with_ctx(&mut ctx, wt, cwds, session_idle_days)
+                    check_session_worktree_removable_with_ctx_and_age(
+                        &mut ctx,
+                        wt,
+                        cwds,
+                        session_idle_days,
+                        older_than_days,
+                    )
                 };
                 match check_res {
                     Err(kept_reason) => {
@@ -3156,11 +3419,11 @@ fn clean_repo_internal(
                                 | KeptReason::CannotCheckInUse(_)
                                 | KeptReason::UnreadableStartRecord(_)
                         ) {
-                            if let Some(wt_name) = wt_direct_child_name(root, &wt.path) {
+                            if let Some(ref wt_name) = wt_name_opt {
                                 let (pruned_bytes, prune_err) = prune_kept_worktree_caches(
                                     root,
                                     &wt.path,
-                                    &wt_name,
+                                    wt_name,
                                     false,
                                     skip_id,
                                     &mut cwds_cache,
@@ -3181,6 +3444,13 @@ fn clean_repo_internal(
                             RemovalReason::CombineCompleted(_) => removal_reason.to_string(),
                             _ => "merged".to_string(),
                         };
+                        let should_delete_branch = |ctx: &mut CleanContext<'_>, branch: &str| {
+                            if is_abandoned_edit {
+                                ctx.is_branch_merged_checked(branch).unwrap_or(false)
+                            } else {
+                                true
+                            }
+                        };
                         if dry_run {
                             removed_wt_paths.insert(wt_canon.clone());
                             if !quiet {
@@ -3195,6 +3465,7 @@ fn clean_repo_internal(
                                         &wt_canon,
                                         branch_name,
                                     ) && ctx.get_branch_tip(branch_name).is_some()
+                                        && should_delete_branch(&mut ctx, branch_name)
                                     {
                                         println!(
                                             "would delete branch {branch_name} ({branch_reason})"
@@ -3236,7 +3507,7 @@ fn clean_repo_internal(
                                 matches!(removal_reason, RemovalReason::CombineCompleted(_));
                             let mut rm_cmd = std::process::Command::new("git");
                             rm_cmd.arg("worktree").arg("remove");
-                            if is_combine_completed {
+                            if is_combine_completed || is_abandoned_edit {
                                 rm_cmd.arg("--force");
                             }
                             let rm_out = rm_cmd.arg(&wt.path).current_dir(root).output();
@@ -3244,6 +3515,13 @@ fn clean_repo_internal(
                             if rm_succeeded {
                                 needs_worktree_prune = true;
                                 removed_wt_paths.insert(wt_canon.clone());
+                                if is_abandoned_edit {
+                                    if let Some(ref name) = wt_name_opt {
+                                        let _ = std::fs::remove_file(
+                                            wt_dir.join(format!("{name}.edit.json")),
+                                        );
+                                    }
+                                }
                                 freed_bytes += size;
                                 removed_worktrees += 1;
                                 if !quiet {
@@ -3259,6 +3537,7 @@ fn clean_repo_internal(
                                         &wt_canon,
                                         branch_name,
                                     ) && ctx.get_branch_tip(branch_name).is_some()
+                                        && should_delete_branch(&mut ctx, branch_name)
                                     {
                                         let del_out = std::process::Command::new("git")
                                             .args(["branch", "-D", branch_name])
@@ -3326,6 +3605,21 @@ fn clean_repo_internal(
             .output();
     }
 
+    if !is_linked
+        && sweep_orphaned_wip_branches(
+            root,
+            &mut ctx,
+            &all_worktrees,
+            &removed_wt_paths,
+            &preexisting_wt_ids,
+            skip_id,
+            dry_run,
+            quiet,
+        )
+    {
+        had_errors = true;
+    }
+
     if !quiet && !is_linked {
         report_other_worktrees_with_ctx(root, &mut ctx, &all_worktrees);
     }
@@ -3342,6 +3636,22 @@ fn clean_repo_internal(
         had_errors = true;
     }
 
+    if !is_linked {
+        let (passed_freed, passed_err) =
+            sweep_expired_passed_trees(root, cache_config.now, dry_run, quiet);
+        freed_bytes += passed_freed;
+        if passed_err {
+            had_errors = true;
+        }
+
+        let (log_freed, log_err) =
+            truncate_log_file_if_oversized(&wt_dir.join("clean.log"), CLEAN_LOG_MAX_BYTES, dry_run);
+        freed_bytes += log_freed;
+        if log_err {
+            had_errors = true;
+        }
+    }
+
     let (cache_freed, cache_err) =
         clean_caches_with_config(root, include_caches, cache_config, dry_run, quiet);
     freed_bytes += cache_freed;
@@ -3356,8 +3666,273 @@ fn clean_repo_internal(
     }
 }
 
+/// Maximum size in bytes retained for `.wt/clean.log` after cleanup truncation (1 MiB).
+pub const CLEAN_LOG_MAX_BYTES: u64 = 1024 * 1024;
+
+#[allow(clippy::too_many_arguments)]
+fn sweep_orphaned_wip_branches(
+    root: &Path,
+    ctx: &mut CleanContext<'_>,
+    all_worktrees: &[GitWorktreeInfo],
+    removed_wt_paths: &HashSet<PathBuf>,
+    preexisting_wt_ids: &HashSet<String>,
+    skip_id: Option<&str>,
+    dry_run: bool,
+    quiet: bool,
+) -> bool {
+    let mut had_errors = false;
+    let mut branches: Vec<String> = ctx.wip_branch_tips.keys().cloned().collect();
+    branches.sort();
+
+    let wt_dir = root.join(".wt");
+    for branch_name in branches {
+        let Some(id) = branch_name.strip_prefix("wip/") else {
+            continue;
+        };
+        if id.is_empty() || skip_id == Some(id) {
+            continue;
+        }
+        if preexisting_wt_ids.contains(id) || wt_dir.join(id).exists() {
+            continue;
+        }
+        let checked_out = all_worktrees.iter().any(|wt| {
+            if !wt.path.exists() {
+                return false;
+            }
+            let wt_canon = wt.path.canonicalize().unwrap_or_else(|_| wt.path.clone());
+            !removed_wt_paths.contains(&wt_canon)
+                && wt.branch.as_deref() == Some(branch_name.as_str())
+        });
+        if checked_out || is_run_record_active(root, id) {
+            continue;
+        }
+
+        let verdict_path = wt_dir.join(format!("{id}.verdict.json"));
+        let verdict = match read_verdict_file(&verdict_path) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("error: {err}");
+                had_errors = true;
+                continue;
+            }
+        };
+
+        let delete_reason = match verdict.as_deref() {
+            Some(v @ ("redone" | "dismissed")) => Some(format!("verdict {v}")),
+            _ => {
+                let summary_path = wt_dir.join(format!("{id}.json"));
+                let is_no_changes = std::fs::read_to_string(&summary_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .is_some_and(|v| {
+                        v.get("outcome").and_then(|o| o.as_str()) == Some("no_changes")
+                    });
+                if is_no_changes {
+                    Some("no changes".to_string())
+                } else {
+                    match ctx.check_run_merged(id) {
+                        Ok(Some(RemovalReason::Merged)) => Some("merged".to_string()),
+                        Ok(_) => None,
+                        Err(err) => {
+                            eprintln!("error: {err}");
+                            had_errors = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+        };
+
+        let Some(reason) = delete_reason else {
+            continue;
+        };
+
+        if dry_run {
+            if !quiet {
+                println!("would delete branch {branch_name} ({reason})");
+            }
+        } else {
+            let del_out = std::process::Command::new("git")
+                .args(["branch", "-D", &branch_name])
+                .current_dir(root)
+                .output();
+            match del_out {
+                Ok(o) if o.status.success() => {
+                    ctx.remove_branch(&branch_name);
+                    if !quiet {
+                        println!("deleted branch {branch_name} ({reason})");
+                    }
+                }
+                Ok(o) => {
+                    eprintln!(
+                        "error: could not delete branch {branch_name}: {}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    );
+                    had_errors = true;
+                }
+                Err(e) => {
+                    eprintln!("error: could not delete branch {branch_name}: {e}");
+                    had_errors = true;
+                }
+            }
+        }
+    }
+
+    had_errors
+}
+
+fn sweep_expired_passed_trees(
+    root: &Path,
+    now: std::time::SystemTime,
+    dry_run: bool,
+    quiet: bool,
+) -> (u64, bool) {
+    let passed_dir = root.join(".wt").join("passed");
+    let entries = match std::fs::read_dir(&passed_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, false),
+        Err(e) => {
+            eprintln!("error: could not read {}: {e}", passed_dir.display());
+            return (0, true);
+        }
+    };
+    let now_secs = unix_secs_from_system_time(now).unwrap_or(0);
+    let mut freed_bytes = 0u64;
+    let mut had_errors = false;
+    let mut removed_count = 0usize;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.ends_with(".json") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+
+        let expired = match std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| v.get("ts").and_then(|t| t.as_u64()))
+        {
+            Some(ts) => now_secs.saturating_sub(ts) > crate::passed_trees::MAX_AGE_SECS,
+            None => meta
+                .modified()
+                .ok()
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .is_some_and(|age| age.as_secs() > crate::passed_trees::MAX_AGE_SECS),
+        };
+        if !expired {
+            continue;
+        }
+
+        let size = meta.len();
+        if dry_run {
+            freed_bytes += size;
+            removed_count += 1;
+        } else {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    freed_bytes += size;
+                    removed_count += 1;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    eprintln!("error: could not remove {}: {e}", path.display());
+                    had_errors = true;
+                }
+            }
+        }
+    }
+
+    if removed_count > 0 && !quiet {
+        let verb = if dry_run { "would remove" } else { "removed" };
+        println!(
+            "{verb} {removed_count} expired .wt/passed entries ({})",
+            format_size(freed_bytes)
+        );
+    }
+
+    (freed_bytes, had_errors)
+}
+
+fn truncate_log_file_if_oversized(log_path: &Path, max_bytes: u64, dry_run: bool) -> (u64, bool) {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let meta = match std::fs::symlink_metadata(log_path) {
+        Ok(m) if m.file_type().is_file() => m,
+        Ok(_) => return (0, false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, false),
+        Err(e) => {
+            eprintln!("error: could not inspect {}: {e}", log_path.display());
+            return (0, true);
+        }
+    };
+    let len = meta.len();
+    if len <= max_bytes {
+        return (0, false);
+    }
+    if dry_run {
+        return (len.saturating_sub(max_bytes), false);
+    }
+
+    let mut file = match std::fs::File::open(log_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, false),
+        Err(e) => {
+            eprintln!("error: could not open {}: {e}", log_path.display());
+            return (0, true);
+        }
+    };
+    let start = len.saturating_sub(max_bytes);
+    if let Err(e) = file.seek(SeekFrom::Start(start)) {
+        eprintln!("error: could not seek {}: {e}", log_path.display());
+        return (0, true);
+    }
+    let mut tail = Vec::new();
+    if let Err(e) = file.read_to_end(&mut tail) {
+        eprintln!("error: could not read {}: {e}", log_path.display());
+        return (0, true);
+    }
+    let slice = if let Some(pos) = tail.iter().position(|&b| b == b'\n') {
+        if pos + 1 < tail.len() {
+            &tail[pos + 1..]
+        } else {
+            &tail[..]
+        }
+    } else {
+        &tail[..]
+    };
+    let Some(parent) = log_path.parent() else {
+        return (0, false);
+    };
+    let seq = LOCK_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = parent.join(format!("clean.log.tmp.{}.{seq}", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp_path, slice) {
+        let _ = std::fs::remove_file(&tmp_path);
+        eprintln!("error: could not write {}: {e}", tmp_path.display());
+        return (0, true);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, log_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        eprintln!("error: could not replace {}: {e}", log_path.display());
+        return (0, true);
+    }
+    (len.saturating_sub(slice.len() as u64), false)
+}
+
 /// Default threshold above which an idle `.wt/land-target` directory is pruned automatically.
 pub const LAND_TARGET_AUTO_PRUNE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// Default idle age in days after which `.wt/land-target` is pruned automatically.
+pub const LAND_TARGET_STALE_DAYS: u64 = 7;
 
 /// Default threshold above which an idle `.wt/base-check/target` directory is pruned automatically.
 pub const BASE_CHECK_TARGET_AUTO_PRUNE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
@@ -3365,12 +3940,17 @@ pub const BASE_CHECK_TARGET_AUTO_PRUNE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 /// Default idle age in days after which `.wt/base-check/target` is pruned automatically.
 pub const BASE_CHECK_TARGET_STALE_DAYS: u64 = 7;
 
+/// Default idle age in days after which `.wt/sccache` is pruned automatically.
+pub const SCCACHE_STALE_DAYS: u64 = 14;
+
 /// Configurable thresholds and reference clock for automatic build-cache pruning.
 #[derive(Debug, Clone, Copy)]
 pub struct CachePruneConfig {
     pub land_target_max_bytes: u64,
+    pub land_target_stale_days: u64,
     pub base_target_max_bytes: u64,
     pub base_target_stale_days: u64,
+    pub sccache_stale_days: u64,
     pub now: std::time::SystemTime,
 }
 
@@ -3378,15 +3958,17 @@ impl Default for CachePruneConfig {
     fn default() -> Self {
         Self {
             land_target_max_bytes: LAND_TARGET_AUTO_PRUNE_BYTES,
+            land_target_stale_days: LAND_TARGET_STALE_DAYS,
             base_target_max_bytes: BASE_CHECK_TARGET_AUTO_PRUNE_BYTES,
             base_target_stale_days: BASE_CHECK_TARGET_STALE_DAYS,
+            sccache_stale_days: SCCACHE_STALE_DAYS,
             now: std::time::SystemTime::now(),
         }
     }
 }
 
-/// Prunes `.wt/land-target` when idle and oversized, `.wt/base-check/target` when idle and
-/// oversized or stale, and all caches (including `.wt/sccache`) when `include_caches` is true.
+/// Prunes `.wt/land-target` when idle and oversized or stale, `.wt/base-check/target` when idle and
+/// oversized or stale, `.wt/sccache` when stale, and all caches when `include_caches` is true.
 pub fn clean_caches_with_threshold(
     root: &Path,
     include_caches: bool,
@@ -3421,13 +4003,29 @@ pub fn clean_caches_with_config(
     let land_target = wt_dir.join("land-target");
     if land_target.exists() {
         let land_lock = wt_dir.join("land-check.lock");
-        let size = dir_size(&land_target);
-        let should_prune = include_caches || size > config.land_target_max_bytes;
+        let (size, newest_file_mtime) = dir_size_and_newest_file_mtime(&land_target);
+        let last_modified = newest_file_mtime.or_else(|| {
+            std::fs::symlink_metadata(&land_target)
+                .ok()
+                .and_then(|m| m.modified().ok())
+        });
+        let is_oversized = size > config.land_target_max_bytes;
+        let stale_threshold =
+            std::time::Duration::from_secs(config.land_target_stale_days.saturating_mul(86400));
+        let is_stale = last_modified.is_some_and(|mtime| {
+            config
+                .now
+                .duration_since(mtime)
+                .is_ok_and(|age| age > stale_threshold)
+        });
+        let should_prune = include_caches || is_oversized || is_stale;
         if should_prune {
             let reason = if include_caches {
                 "cache"
-            } else {
+            } else if is_oversized {
                 "oversized cache"
+            } else {
+                "stale cache"
             };
             if dry_run {
                 match is_worktree_lock_active(&land_lock) {
@@ -3560,13 +4158,31 @@ pub fn clean_caches_with_config(
         }
     }
 
-    if include_caches {
-        let sccache_dir = wt_dir.join("sccache");
-        if sccache_dir.exists() {
-            let size = dir_size(&sccache_dir);
+    let sccache_dir = wt_dir.join("sccache");
+    if sccache_dir.exists() {
+        let (size, newest_file_mtime) = dir_size_and_newest_file_mtime(&sccache_dir);
+        let last_modified = newest_file_mtime.or_else(|| {
+            std::fs::symlink_metadata(&sccache_dir)
+                .ok()
+                .and_then(|m| m.modified().ok())
+        });
+        let stale_threshold =
+            std::time::Duration::from_secs(config.sccache_stale_days.saturating_mul(86400));
+        let is_stale = last_modified.is_some_and(|mtime| {
+            config
+                .now
+                .duration_since(mtime)
+                .is_ok_and(|age| age > stale_threshold)
+        });
+        if include_caches || is_stale {
+            let reason = if include_caches {
+                "cache"
+            } else {
+                "stale cache"
+            };
             if dry_run {
                 if !quiet {
-                    println!("would remove .wt/sccache (cache, {})", format_size(size));
+                    println!("would remove .wt/sccache ({reason}, {})", format_size(size));
                 }
                 freed_bytes += size;
             } else {
@@ -3574,7 +4190,7 @@ pub fn clean_caches_with_config(
                     Ok(()) => {
                         freed_bytes += size;
                         if !quiet {
-                            println!("removed .wt/sccache (cache, {})", format_size(size));
+                            println!("removed .wt/sccache ({reason}, {})", format_size(size));
                         }
                     }
                     Err(err) => {
@@ -3752,9 +4368,48 @@ pub fn ensure_disk_space_or_prune_caches_to<W: std::io::Write>(
     ensure_disk_space_or_prune_caches_with(main_root, threshold, available_disk_bytes, notice_out)
 }
 
+fn cross_repo_candidates(main_root: &Path) -> Vec<PathBuf> {
+    if std::env::var_os("BLYTE_STATE_DIR").is_none() && crate::registry::is_transient(main_root) {
+        return Vec::new();
+    }
+    let main_canon = main_root
+        .canonicalize()
+        .unwrap_or_else(|_| main_root.to_path_buf());
+    crate::registry::registered()
+        .into_iter()
+        .filter(|repo| {
+            let repo_canon = repo.canonicalize().unwrap_or_else(|_| repo.clone());
+            repo_canon != main_canon
+        })
+        .collect()
+}
+
 /// Injectable low-disk auto-prune guard used by [`ensure_disk_space_or_prune_caches`] and tests.
 pub fn ensure_disk_space_or_prune_caches_with<F, W>(
     main_root: &Path,
+    min_free_bytes: u64,
+    probe: F,
+    notice_out: &mut W,
+) -> Result<(), String>
+where
+    F: FnMut(&Path) -> Result<u64, String>,
+    W: std::io::Write,
+{
+    let extra_repos = cross_repo_candidates(main_root);
+    ensure_disk_space_or_prune_caches_with_repos(
+        main_root,
+        &extra_repos,
+        min_free_bytes,
+        probe,
+        notice_out,
+    )
+}
+
+/// Like [`ensure_disk_space_or_prune_caches_with`], with an explicit list of other registered
+/// repositories to prune if `main_root` remains below `min_free_bytes`.
+pub fn ensure_disk_space_or_prune_caches_with_repos<F, W>(
+    main_root: &Path,
+    extra_repos: &[PathBuf],
     min_free_bytes: u64,
     mut probe: F,
     notice_out: &mut W,
@@ -3783,8 +4438,37 @@ where
         return Ok(());
     }
 
-    let (freed_bytes, _had_errors) =
+    let (mut freed_bytes, _had_errors) =
         clean_caches_with_config(main_root, true, CachePruneConfig::default(), false, true);
+
+    let mut available_after = match probe(main_root) {
+        Ok(bytes) => bytes,
+        Err(_) => available_before.saturating_add(freed_bytes),
+    };
+
+    if available_after < min_free_bytes && !extra_repos.is_empty() {
+        let main_canon = main_root
+            .canonicalize()
+            .unwrap_or_else(|_| main_root.to_path_buf());
+        for repo in extra_repos {
+            let repo_canon = repo.canonicalize().unwrap_or_else(|_| repo.clone());
+            if repo_canon == main_canon {
+                continue;
+            }
+            let (repo_freed, _) =
+                clean_caches_with_config(repo, true, CachePruneConfig::default(), false, true);
+            if repo_freed > 0 {
+                freed_bytes += repo_freed;
+                available_after = match probe(main_root) {
+                    Ok(bytes) => bytes,
+                    Err(_) => available_after.saturating_add(repo_freed),
+                };
+                if available_after >= min_free_bytes {
+                    break;
+                }
+            }
+        }
+    }
 
     if freed_bytes > 0 {
         let _ = writeln!(
@@ -3794,11 +4478,6 @@ where
             format_disk_bytes(freed_bytes),
         );
     }
-
-    let available_after = match probe(main_root) {
-        Ok(bytes) => bytes,
-        Err(_) => available_before.saturating_add(freed_bytes),
-    };
 
     let hard_floor = DEFAULT_HARD_MIN_FREE_BYTES.min(min_free_bytes);
     if available_after < hard_floor {
@@ -4378,10 +5057,35 @@ fn acquire_clean_lock(root: &Path) -> LockOutcome {
 
 /// Runs the `blyte clean` command.
 pub fn run(args: &crate::cli::CleanArgs) -> i32 {
-    if (args.quiet || args.skip.is_some()) && (args.all || args.dry_run) {
-        eprintln!("error: --quiet and --skip cannot be combined with --all or --dry-run");
+    if (args.quiet && args.dry_run) || (args.skip.is_some() && (args.all || args.dry_run)) {
+        eprintln!("error: --quiet cannot be combined with --dry-run and --skip cannot be combined with --all or --dry-run");
         return 2;
     }
+
+    let _global_lock = if args.all && args.quiet {
+        if let Some(state_dir) = crate::registry::state_dir() {
+            let lock_path = state_dir.join("clean-all.lock");
+            match try_acquire_worktree_lock(&lock_path) {
+                Ok(Some(guard)) => {
+                    let _ = truncate_log_file_if_oversized(
+                        &state_dir.join("clean-all.log"),
+                        CLEAN_LOG_MAX_BYTES,
+                        false,
+                    );
+                    Some(guard)
+                }
+                Ok(None) => return 0,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let repos = if args.all {
         let tidy_res = if args.dry_run {
@@ -4391,20 +5095,22 @@ pub fn run(args: &crate::cli::CleanArgs) -> i32 {
         };
         match tidy_res {
             Ok(removed) if !removed.is_empty() => {
-                let verb = if args.dry_run {
-                    "would forget"
-                } else {
-                    "forgot"
-                };
-                let list = removed
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                println!(
-                    "{verb} {} repositories that no longer exist: {list}",
-                    removed.len()
-                );
+                if !args.quiet {
+                    let verb = if args.dry_run {
+                        "would forget"
+                    } else {
+                        "forgot"
+                    };
+                    let list = removed
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    println!(
+                        "{verb} {} repositories that no longer exist: {list}",
+                        removed.len()
+                    );
+                }
             }
             Ok(_) => {}
             Err(err) => {
@@ -4425,7 +5131,7 @@ pub fn run(args: &crate::cli::CleanArgs) -> i32 {
         }
     };
 
-    let _lock_guard = if args.quiet {
+    let _single_lock_guard = if args.quiet && !args.all {
         let Some(root) = repos.first() else {
             eprintln!("error: blyte clean --quiet found no repository to clean");
             return 1;
@@ -4445,6 +5151,19 @@ pub fn run(args: &crate::cli::CleanArgs) -> i32 {
     let mut total_freed = 0;
     let mut had_errors = false;
     for repo in &repos {
+        let _repo_lock = if args.quiet && args.all {
+            match acquire_clean_lock(repo) {
+                LockOutcome::Acquired(guard) => Some(guard),
+                LockOutcome::AlreadyRunning => continue,
+                LockOutcome::Error(e) => {
+                    eprintln!("error: {e}");
+                    had_errors = true;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         let stats = clean_repo_with_caches(
             repo,
             args.older_than,
@@ -4689,6 +5408,9 @@ pub fn try_acquire_worktree_lock(lock_path: &Path) -> Result<Option<WorktreeLock
 
 pub const BACKGROUND_CLEAN_DEBOUNCE_SECS: u64 = 60;
 
+/// Global debounce interval (24 hours) for background cross-repo `blyte clean --all --quiet`.
+pub const BACKGROUND_CLEAN_ALL_DEBOUNCE_SECS: u64 = 24 * 60 * 60;
+
 pub fn unix_timestamp_secs(now: std::time::SystemTime) -> Result<u64, String> {
     now.duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -4722,6 +5444,72 @@ pub fn try_claim_background_clean_slot(root: &Path, now_secs: u64) -> Result<boo
     Ok(true)
 }
 
+/// Claims the global daily debounce slot at `<state_dir>/clean-all.last` if unlocked and older
+/// than [`BACKGROUND_CLEAN_ALL_DEBOUNCE_SECS`].
+pub fn try_claim_background_clean_all_slot(
+    state_dir: &Path,
+    now_secs: u64,
+) -> Result<bool, std::io::Error> {
+    std::fs::create_dir_all(state_dir)?;
+    match is_worktree_lock_active(&state_dir.join("clean-all.lock")) {
+        Ok(true) => return Ok(false),
+        Ok(false) => {}
+        Err(e) => return Err(std::io::Error::other(e)),
+    }
+    let stamp_path = state_dir.join("clean-all.last");
+    if let Ok(contents) = std::fs::read_to_string(&stamp_path) {
+        if let Ok(last_secs) = contents.trim().parse::<u64>() {
+            if now_secs.saturating_sub(last_secs) < BACKGROUND_CLEAN_ALL_DEBOUNCE_SECS {
+                return Ok(false);
+            }
+        }
+    }
+    let pid = std::process::id();
+    let seq = LOCK_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = state_dir.join(format!("clean-all.last.tmp.{pid}.{seq}"));
+    std::fs::write(&tmp_path, format!("{now_secs}\n"))?;
+    if let Err(e) = std::fs::rename(&tmp_path, &stamp_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(true)
+}
+
+fn spawn_background_clean_all(exe: &Path, root: &Path, now_secs: u64) -> Result<(), String> {
+    if std::env::var_os("BLYTE_STATE_DIR").is_none() && crate::registry::is_transient(root) {
+        return Ok(());
+    }
+    let Some(state_dir) = crate::registry::state_dir() else {
+        return Ok(());
+    };
+    if !try_claim_background_clean_all_slot(&state_dir, now_secs)
+        .map_err(|e| format!("failed to claim background clean-all slot: {e}"))?
+    {
+        return Ok(());
+    }
+    let log_path = state_dir.join("clean-all.log");
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| format!("failed to open {}: {e}", log_path.display()))?;
+    let stderr_file = log_file
+        .try_clone()
+        .map_err(|e| format!("failed to clone {}: {e}", log_path.display()))?;
+    let mut cmd =
+        blyte_agent::shell::nice_command(exe, blyte_agent::shell::BACKGROUND_NICE_PRIORITY);
+    cmd.args(["clean", "--all", "--quiet"])
+        .current_dir(root)
+        .env_remove(blyte_agent::shell::MODEL_SHELL_ENV)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log_file))
+        .stderr(std::process::Stdio::from(stderr_file));
+    let _child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn background clean --all: {e}"))?;
+    Ok(())
+}
+
 /// Returns `true` only when `exe` is the `blyte` CLI executable (`blyte` or `blyte.exe`).
 pub(crate) fn is_blyte_cli_executable(exe: &Path) -> bool {
     exe.file_name()
@@ -4731,7 +5519,8 @@ pub(crate) fn is_blyte_cli_executable(exe: &Path) -> bool {
         })
 }
 
-/// Starts `blyte clean --quiet [--skip <ID>]` in the background without waiting for it.
+/// Starts `blyte clean --quiet [--skip <ID>]` in the background without waiting for it, and
+/// triggers a daily low-priority `blyte clean --all --quiet` sweep over registered repos.
 pub fn spawn_background_clean(root: &Path, skip_id: Option<&str>) {
     let res: Result<(), String> = (|| {
         let exe = std::env::current_exe()
@@ -4740,35 +5529,37 @@ pub fn spawn_background_clean(root: &Path, skip_id: Option<&str>) {
             return Ok(());
         }
         let now_secs = unix_timestamp_secs(std::time::SystemTime::now())?;
-        if !try_claim_background_clean_slot(root, now_secs)
+        if try_claim_background_clean_slot(root, now_secs)
             .map_err(|e| format!("failed to claim background clean slot: {e}"))?
         {
-            return Ok(());
+            let wt_dir = root.join(".wt");
+            let log_path = wt_dir.join("clean.log");
+            let log_file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .map_err(|e| format!("failed to open {}: {e}", log_path.display()))?;
+            let stderr_file = log_file
+                .try_clone()
+                .map_err(|e| format!("failed to clone {}: {e}", log_path.display()))?;
+            let mut cmd = blyte_agent::shell::nice_command(
+                &exe,
+                blyte_agent::shell::BACKGROUND_NICE_PRIORITY,
+            );
+            cmd.arg("clean").arg("--quiet");
+            if let Some(id) = skip_id {
+                cmd.arg("--skip").arg(id);
+            }
+            cmd.current_dir(root)
+                .env_remove(blyte_agent::shell::MODEL_SHELL_ENV)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::from(log_file))
+                .stderr(std::process::Stdio::from(stderr_file));
+            let _child = cmd
+                .spawn()
+                .map_err(|e| format!("failed to spawn background clean: {e}"))?;
         }
-        let wt_dir = root.join(".wt");
-        let log_path = wt_dir.join("clean.log");
-        let log_file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .map_err(|e| format!("failed to open {}: {e}", log_path.display()))?;
-        let stderr_file = log_file
-            .try_clone()
-            .map_err(|e| format!("failed to clone {}: {e}", log_path.display()))?;
-        let mut cmd =
-            blyte_agent::shell::nice_command(&exe, blyte_agent::shell::BACKGROUND_NICE_PRIORITY);
-        cmd.arg("clean").arg("--quiet");
-        if let Some(id) = skip_id {
-            cmd.arg("--skip").arg(id);
-        }
-        cmd.current_dir(root)
-            .env_remove(blyte_agent::shell::MODEL_SHELL_ENV)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::from(log_file))
-            .stderr(std::process::Stdio::from(stderr_file));
-        let _child = cmd
-            .spawn()
-            .map_err(|e| format!("failed to spawn background clean: {e}"))?;
+        spawn_background_clean_all(&exe, root, now_secs)?;
         Ok(())
     })();
     if let Err(e) = res {
@@ -6365,6 +7156,79 @@ mod tests {
         assert!(land_target.exists());
         assert!(base_target.exists());
         assert!(sccache.exists());
+    }
+
+    #[test]
+    fn ensure_disk_space_prunes_other_registered_repos_when_main_still_low() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let main_repo = tmp.path().join("main-repo");
+        let idle_repo_b = tmp.path().join("idle-repo-b");
+        let idle_repo_c = tmp.path().join("idle-repo-c");
+        std::fs::create_dir_all(&main_repo).unwrap();
+        std::fs::create_dir_all(&idle_repo_b).unwrap();
+        std::fs::create_dir_all(&idle_repo_c).unwrap();
+
+        let (main_land, _, _) = create_sample_caches(&main_repo);
+        let (b_land, b_base, b_sccache) = create_sample_caches(&idle_repo_b);
+        let (c_land, _, _) = create_sample_caches(&idle_repo_c);
+
+        let mut notice = Vec::new();
+        let mut calls = 0usize;
+        let res = super::ensure_disk_space_or_prune_caches_with_repos(
+            &main_repo,
+            &[idle_repo_b.clone(), idle_repo_c.clone()],
+            super::DEFAULT_MIN_FREE_BYTES,
+            |_p| {
+                calls += 1;
+                match calls {
+                    1 => Ok(super::GIB_BYTES),
+                    2 => Ok(super::GIB_BYTES + super::GIB_BYTES / 2),
+                    _ => Ok(6 * super::GIB_BYTES),
+                }
+            },
+            &mut notice,
+        );
+
+        assert!(res.is_ok(), "{res:?}");
+        assert!(!main_land.exists(), "main repo caches must be pruned first");
+        assert!(
+            !b_land.exists() && !b_base.exists() && !b_sccache.exists(),
+            "first idle registered repo caches must be pruned when still below threshold"
+        );
+        assert!(
+            c_land.exists(),
+            "subsequent registered repos must not be pruned once disk recovers above threshold"
+        );
+    }
+
+    #[test]
+    fn try_claim_background_clean_all_slot_enforces_daily_debounce_and_lock() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_dir = tmp.path().join("state");
+
+        assert!(super::try_claim_background_clean_all_slot(&state_dir, 100_000).unwrap());
+        assert!(!super::try_claim_background_clean_all_slot(&state_dir, 100_000 + 3600).unwrap());
+        assert!(!super::try_claim_background_clean_all_slot(
+            &state_dir,
+            100_000 + super::BACKGROUND_CLEAN_ALL_DEBOUNCE_SECS - 1
+        )
+        .unwrap());
+
+        let lock_guard = super::try_acquire_worktree_lock(&state_dir.join("clean-all.lock"))
+            .unwrap()
+            .expect("acquire clean-all.lock");
+        assert!(!super::try_claim_background_clean_all_slot(
+            &state_dir,
+            100_000 + super::BACKGROUND_CLEAN_ALL_DEBOUNCE_SECS
+        )
+        .unwrap());
+        drop(lock_guard);
+
+        assert!(super::try_claim_background_clean_all_slot(
+            &state_dir,
+            100_000 + super::BACKGROUND_CLEAN_ALL_DEBOUNCE_SECS
+        )
+        .unwrap());
     }
 
     #[test]
