@@ -1,3 +1,9 @@
+## v0.165.1 (2026-12-14)
+
+### Fix
+
+- **init,dashboard**: support monorepo init/--print template and keep reviewing runs visible (#816)
+
 ## v0.165.0 (2026-12-14)
 
 ### Feat
