@@ -1,6 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use serde::Serialize;
 
@@ -110,6 +112,59 @@ pub fn card_for_run(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    mtime: SystemTime,
+    len: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?;
+    Some(FileStamp {
+        mtime,
+        len: meta.len(),
+    })
+}
+
+const REPLAY_FILE_CACHE_MAX_ENTRIES: usize = 4096;
+const REPLAY_REPORT_CACHE_MAX_ENTRIES: usize = 1024;
+
+#[derive(Clone)]
+struct CachedSummary {
+    stamp: FileStamp,
+    fields: DispatchSummaryFields,
+}
+
+#[derive(Clone)]
+struct CachedChecks {
+    stamp: FileStamp,
+    data: ChecksData,
+}
+
+#[derive(Clone)]
+struct CachedReport {
+    stamp: FileStamp,
+    content: String,
+}
+
+static SUMMARY_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSummary>>> = OnceLock::new();
+static CHECKS_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedChecks>>> = OnceLock::new();
+static REPORT_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedReport>>> = OnceLock::new();
+
+fn summary_cache() -> &'static Mutex<HashMap<PathBuf, CachedSummary>> {
+    SUMMARY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn checks_cache() -> &'static Mutex<HashMap<PathBuf, CachedChecks>> {
+    CHECKS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn report_cache() -> &'static Mutex<HashMap<PathBuf, CachedReport>> {
+    REPORT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Clone)]
 struct DispatchSummaryFields {
     outcome: String,
     seconds: u64,
@@ -141,12 +196,27 @@ fn parse_seconds(val: &serde_json::Value) -> Result<u64, String> {
     Err("seconds is not a number".to_string())
 }
 
-fn read_summary(path: &Path) -> Result<DispatchSummaryFields, SummaryReadError> {
+fn read_summary_with_cache(
+    cache: &Mutex<HashMap<PathBuf, CachedSummary>>,
+    path: &Path,
+    mut on_parse: impl FnMut(),
+) -> Result<DispatchSummaryFields, SummaryReadError> {
+    let stamp = file_stamp(path);
+    if let Some(stamp) = stamp {
+        if let Ok(guard) = cache.lock() {
+            if let Some(entry) = guard.get(path) {
+                if entry.stamp == stamp {
+                    return Ok(entry.fields.clone());
+                }
+            }
+        }
+    }
     let raw = match std::fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) if e.kind() == ErrorKind::NotFound => return Err(SummaryReadError::Missing),
         Err(e) => return Err(SummaryReadError::Unreadable(e.to_string())),
     };
+    on_parse();
     let val: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| SummaryReadError::Unreadable(e.to_string()))?;
     let outcome = match val.get("outcome").and_then(|v| v.as_str()) {
@@ -176,7 +246,7 @@ fn read_summary(path: &Path) -> Result<DispatchSummaryFields, SummaryReadError> 
         .and_then(|n| u32::try_from(n).ok());
     let insertions = val.get("insertions").and_then(|v| v.as_u64());
     let deletions = val.get("deletions").and_then(|v| v.as_u64());
-    Ok(DispatchSummaryFields {
+    let fields = DispatchSummaryFields {
         outcome,
         seconds,
         final_message,
@@ -184,7 +254,26 @@ fn read_summary(path: &Path) -> Result<DispatchSummaryFields, SummaryReadError> 
         gate_attempts,
         insertions,
         deletions,
-    })
+    };
+    if let Some(stamp) = stamp {
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= REPLAY_FILE_CACHE_MAX_ENTRIES && !guard.contains_key(path) {
+                guard.clear();
+            }
+            guard.insert(
+                path.to_path_buf(),
+                CachedSummary {
+                    stamp,
+                    fields: fields.clone(),
+                },
+            );
+        }
+    }
+    Ok(fields)
+}
+
+fn read_summary(path: &Path) -> Result<DispatchSummaryFields, SummaryReadError> {
+    read_summary_with_cache(summary_cache(), path, || {})
 }
 
 #[derive(Debug, Clone, Default)]
@@ -195,6 +284,16 @@ pub(crate) struct ChecksData {
 }
 
 pub(crate) fn read_checks_detailed(path: &Path) -> Result<ChecksData, String> {
+    let stamp = file_stamp(path);
+    if let Some(stamp) = stamp {
+        if let Ok(guard) = checks_cache().lock() {
+            if let Some(entry) = guard.get(path) {
+                if entry.stamp == stamp {
+                    return Ok(entry.data.clone());
+                }
+            }
+        }
+    }
     let raw = match std::fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(ChecksData::default()),
@@ -226,11 +325,26 @@ pub(crate) fn read_checks_detailed(path: &Path) -> Result<ChecksData, String> {
             None
         }
     };
-    Ok(ChecksData {
+    let data = ChecksData {
         recorded: true,
         flags,
         model_review,
-    })
+    };
+    if let Some(stamp) = stamp {
+        if let Ok(mut guard) = checks_cache().lock() {
+            if guard.len() >= REPLAY_FILE_CACHE_MAX_ENTRIES && !guard.contains_key(path) {
+                guard.clear();
+            }
+            guard.insert(
+                path.to_path_buf(),
+                CachedChecks {
+                    stamp,
+                    data: data.clone(),
+                },
+            );
+        }
+    }
+    Ok(data)
 }
 
 pub(crate) fn read_checks(path: &Path) -> Result<(bool, Vec<String>), String> {
@@ -239,8 +353,34 @@ pub(crate) fn read_checks(path: &Path) -> Result<(bool, Vec<String>), String> {
 }
 
 fn read_report(path: &Path) -> Result<Option<String>, String> {
+    let stamp = file_stamp(path);
+    if let Some(stamp) = stamp {
+        if let Ok(guard) = report_cache().lock() {
+            if let Some(entry) = guard.get(path) {
+                if entry.stamp == stamp {
+                    return Ok(Some(entry.content.clone()));
+                }
+            }
+        }
+    }
     match std::fs::read_to_string(path) {
-        Ok(content) => Ok(Some(content)),
+        Ok(content) => {
+            if let Some(stamp) = stamp {
+                if let Ok(mut guard) = report_cache().lock() {
+                    if guard.len() >= REPLAY_REPORT_CACHE_MAX_ENTRIES && !guard.contains_key(path) {
+                        guard.clear();
+                    }
+                    guard.insert(
+                        path.to_path_buf(),
+                        CachedReport {
+                            stamp,
+                            content: content.clone(),
+                        },
+                    );
+                }
+            }
+            Ok(Some(content))
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
     }
@@ -411,5 +551,59 @@ pub fn collect(src: &Sources, now: u64, days: u64) -> Replay {
         window_days: days,
         skipped,
         runs,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn read_summary_caches_by_stamp_and_invalidates_on_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let summary_path = tmp.path().join("R1.json");
+        std::fs::write(
+            &summary_path,
+            r#"{"outcome":"verified","seconds":12,"final_message":"first"}"#,
+        )
+        .unwrap();
+
+        let cache = Mutex::new(HashMap::new());
+        let mut parses = 0usize;
+
+        let first = read_summary_with_cache(&cache, &summary_path, || parses += 1)
+            .ok()
+            .expect("first summary read");
+        assert_eq!(parses, 1);
+        assert_eq!(first.outcome, "verified");
+        assert_eq!(first.seconds, 12);
+        assert_eq!(first.final_message.as_deref(), Some("first"));
+
+        let second = read_summary_with_cache(&cache, &summary_path, || parses += 1)
+            .ok()
+            .expect("cached summary read");
+        assert_eq!(parses, 1);
+        assert_eq!(second.final_message.as_deref(), Some("first"));
+
+        std::fs::write(
+            &summary_path,
+            r#"{"outcome":"failed","seconds":45,"final_message":"updated message"}"#,
+        )
+        .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&summary_path)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+
+        let third = read_summary_with_cache(&cache, &summary_path, || parses += 1)
+            .ok()
+            .expect("invalidated summary read");
+        assert_eq!(parses, 2);
+        assert_eq!(third.outcome, "failed");
+        assert_eq!(third.seconds, 45);
+        assert_eq!(third.final_message.as_deref(), Some("updated message"));
     }
 }

@@ -690,23 +690,34 @@ pub struct CleanContext<'a> {
 
 impl<'a> CleanContext<'a> {
     pub fn new(root: &'a Path) -> Self {
+        Self::new_inner(root, true)
+    }
+
+    /// Creates a `CleanContext` without scanning `.wt/*.start.json`, for commit/branch merge checks.
+    pub fn new_for_merge_check(root: &'a Path) -> Self {
+        Self::new_inner(root, false)
+    }
+
+    fn new_inner(root: &'a Path, load_start_files: bool) -> Self {
         let mut start_files = HashMap::new();
         let mut all_run_ids = Vec::new();
-        let wt_dir = root.join(".wt");
-        if let Ok(entries) = std::fs::read_dir(&wt_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if let Some(id) = name.strip_suffix(".start.json") {
-                    all_run_ids.push(id.to_string());
-                    if let Ok(content) = std::fs::read_to_string(entry.path()) {
-                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-                            start_files.insert(id.to_string(), val);
+        if load_start_files {
+            let wt_dir = root.join(".wt");
+            if let Ok(entries) = std::fs::read_dir(&wt_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if let Some(id) = name.strip_suffix(".start.json") {
+                        all_run_ids.push(id.to_string());
+                        if let Ok(content) = std::fs::read_to_string(entry.path()) {
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+                                start_files.insert(id.to_string(), val);
+                            }
                         }
                     }
                 }
             }
+            all_run_ids.sort();
         }
-        all_run_ids.sort();
 
         let (refs, refs_loaded) = load_refs(root);
 
@@ -5533,24 +5544,156 @@ impl RefTipsSnapshot {
     }
 }
 
-type MergeCacheKey = (Option<String>, Option<String>, String);
+const MERGE_CACHE_MAX_REPOS: usize = 256;
+const MERGE_CACHE_MAX_ENTRIES_PER_REPO: usize = 16_384;
+
+fn git_is_ancestor(root: &Path, ancestor: &str, descendant: &str) -> bool {
+    std::process::Command::new("git")
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .current_dir(root)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn check_tip_advance(
+    root: &Path,
+    old_default: Option<&str>,
+    old_origin: Option<&str>,
+    new_default: Option<&str>,
+    new_origin: Option<&str>,
+) -> (bool, usize) {
+    let mut checks = 0usize;
+    let check_one = |old: Option<&str>, new: Option<&str>, checks: &mut usize| -> bool {
+        if old == new {
+            return true;
+        }
+        match (old, new) {
+            (None, Some(_)) => true,
+            (Some(_), None) | (None, None) => false,
+            (Some(o), Some(n)) => {
+                *checks += 1;
+                git_is_ancestor(root, o, n)
+            }
+        }
+    };
+    let def_ff = check_one(old_default, new_default, &mut checks);
+    if !def_ff {
+        return (false, checks);
+    }
+    let origin_ff = if old_origin == old_default && new_origin == new_default {
+        true
+    } else {
+        check_one(old_origin, new_origin, &mut checks)
+    };
+    (origin_ff, checks)
+}
+
+#[derive(Debug, Default)]
+struct RepoMergeCache {
+    default_branch_tip: Option<String>,
+    origin_default_tip: Option<String>,
+    entries: HashMap<String, Option<String>>,
+}
+
+enum MergeCacheSync {
+    UpToDate,
+    NeedsAdvance {
+        old_default: Option<String>,
+        old_origin: Option<String>,
+    },
+}
 
 /// In-memory ref-tip-cached wrapper around `CleanContext` merge detection.
+///
+/// Preserves positive (`Some(_)`) merge entries across fast-forward advances of the default branch
+/// and only invalidates unmerged (`None`) entries, resetting all entries for a repository only on
+/// non-fast-forward changes.
 #[derive(Debug, Default)]
 pub struct RefTipMergeCache {
-    entries: HashMap<MergeCacheKey, Option<String>>,
+    repos: HashMap<PathBuf, RepoMergeCache>,
+    #[cfg(test)]
+    merge_base_checks: usize,
 }
 
 impl RefTipMergeCache {
     /// Creates an empty ref-tip merge cache.
     pub fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
+        Self::default()
+    }
+
+    fn check_sync(&self, root: &Path, snapshot: &RefTipsSnapshot) -> MergeCacheSync {
+        match self.repos.get(root) {
+            Some(repo)
+                if repo.default_branch_tip == snapshot.default_branch_tip
+                    && repo.origin_default_tip == snapshot.origin_default_tip =>
+            {
+                MergeCacheSync::UpToDate
+            }
+            Some(repo) => MergeCacheSync::NeedsAdvance {
+                old_default: repo.default_branch_tip.clone(),
+                old_origin: repo.origin_default_tip.clone(),
+            },
+            None => MergeCacheSync::UpToDate,
+        }
+    }
+
+    fn apply_advance(
+        &mut self,
+        root: &Path,
+        snapshot: &RefTipsSnapshot,
+        expected_old: (Option<String>, Option<String>),
+        fast_forward: bool,
+        checks: usize,
+    ) -> bool {
+        #[cfg(test)]
+        {
+            self.merge_base_checks += checks;
+        }
+        #[cfg(not(test))]
+        let _ = checks;
+
+        let Some(repo) = self.repos.get_mut(root) else {
+            return true;
+        };
+        if repo.default_branch_tip != expected_old.0 || repo.origin_default_tip != expected_old.1 {
+            return repo.default_branch_tip == snapshot.default_branch_tip
+                && repo.origin_default_tip == snapshot.origin_default_tip;
+        }
+        if fast_forward {
+            repo.entries.retain(|_, v| v.is_some());
+        } else {
+            repo.entries.clear();
+        }
+        repo.default_branch_tip = snapshot.default_branch_tip.clone();
+        repo.origin_default_tip = snapshot.origin_default_tip.clone();
+        true
+    }
+
+    fn sync_for_snapshot(&mut self, root: &Path, snapshot: &RefTipsSnapshot) {
+        if let MergeCacheSync::NeedsAdvance {
+            old_default,
+            old_origin,
+        } = self.check_sync(root, snapshot)
+        {
+            let (fast_forward, checks) = check_tip_advance(
+                root,
+                old_default.as_deref(),
+                old_origin.as_deref(),
+                snapshot.default_branch_tip.as_deref(),
+                snapshot.origin_default_tip.as_deref(),
+            );
+            self.apply_advance(
+                root,
+                snapshot,
+                (old_default, old_origin),
+                fast_forward,
+                checks,
+            );
         }
     }
 
     /// Returns the merge kind (`"ancestor"`, `"cherry-pick"`, or `"squash"`) if `branch` is
-    /// already merged into the default branch, reusing cached results when ref tips match.
+    /// already merged into the default branch, reusing cached results across fast-forward advances.
     pub fn branch_merged_kind<'a>(
         &mut self,
         root: &'a Path,
@@ -5559,21 +5702,11 @@ impl RefTipMergeCache {
         ctx: &mut Option<CleanContext<'a>>,
     ) -> Option<String> {
         let tip = snapshot.branch_tip(branch)?;
-        let key = (
-            snapshot.default_branch_tip.clone(),
-            snapshot.origin_default_tip.clone(),
-            tip.to_string(),
-        );
-        if let Some(cached) = self.entries.get(&key) {
-            return cached.clone();
-        }
-        let clean_ctx = ctx.get_or_insert_with(|| CleanContext::new(root));
-        let kind = clean_ctx.is_commit_merged_kind(tip).map(str::to_string);
-        self.entries.insert(key, kind.clone());
-        kind
+        self.commit_merged_kind(root, snapshot, tip, ctx)
     }
 
-    /// Returns the merge kind for a commit SHA directly, keyed by `(default_tip, origin_tip, sha)`.
+    /// Returns the merge kind for a commit SHA directly, preserving merged entries across
+    /// fast-forward default-branch advances.
     pub fn commit_merged_kind<'a>(
         &mut self,
         root: &'a Path,
@@ -5581,57 +5714,76 @@ impl RefTipMergeCache {
         sha: &str,
         ctx: &mut Option<CleanContext<'a>>,
     ) -> Option<String> {
-        let key = (
-            snapshot.default_branch_tip.clone(),
-            snapshot.origin_default_tip.clone(),
-            sha.to_string(),
-        );
-        if let Some(cached) = self.entries.get(&key) {
-            return cached.clone();
+        self.sync_for_snapshot(root, snapshot);
+        if let Some(cached) = self.get_commit_merged_kind(root, snapshot, sha) {
+            return cached;
         }
-        let clean_ctx = ctx.get_or_insert_with(|| CleanContext::new(root));
+        let clean_ctx = ctx.get_or_insert_with(|| CleanContext::new_for_merge_check(root));
         let kind = clean_ctx.is_commit_merged_kind(sha).map(str::to_string);
-        self.entries.insert(key, kind.clone());
+        self.insert_commit_merged_kind(root, snapshot, sha, kind.clone());
         kind
     }
 
-    /// Looks up a cached merge result for `sha` under `snapshot` without running git.
+    /// Looks up a cached merge result for `sha` under `root` and `snapshot` without running git.
     pub fn get_commit_merged_kind(
         &self,
+        root: &Path,
         snapshot: &RefTipsSnapshot,
         sha: &str,
     ) -> Option<Option<String>> {
-        let key = (
-            snapshot.default_branch_tip.clone(),
-            snapshot.origin_default_tip.clone(),
-            sha.to_string(),
-        );
-        self.entries.get(&key).cloned()
+        let repo = self.repos.get(root)?;
+        if repo.default_branch_tip != snapshot.default_branch_tip
+            || repo.origin_default_tip != snapshot.origin_default_tip
+        {
+            return None;
+        }
+        repo.entries.get(sha).cloned()
     }
 
-    /// Inserts a computed merge result for `sha` under `snapshot`.
+    /// Inserts a computed merge result for `sha` under `root` and `snapshot`.
     pub fn insert_commit_merged_kind(
         &mut self,
+        root: &Path,
         snapshot: &RefTipsSnapshot,
         sha: &str,
         kind: Option<String>,
     ) {
-        let key = (
-            snapshot.default_branch_tip.clone(),
-            snapshot.origin_default_tip.clone(),
-            sha.to_string(),
-        );
-        self.entries.insert(key, kind);
+        if self.repos.len() >= MERGE_CACHE_MAX_REPOS && !self.repos.contains_key(root) {
+            self.repos.clear();
+        }
+        let repo = self
+            .repos
+            .entry(root.to_path_buf())
+            .or_insert_with(|| RepoMergeCache {
+                default_branch_tip: snapshot.default_branch_tip.clone(),
+                origin_default_tip: snapshot.origin_default_tip.clone(),
+                entries: HashMap::new(),
+            });
+        if repo.default_branch_tip != snapshot.default_branch_tip
+            || repo.origin_default_tip != snapshot.origin_default_tip
+        {
+            return;
+        }
+        if repo.entries.len() >= MERGE_CACHE_MAX_ENTRIES_PER_REPO && !repo.entries.contains_key(sha)
+        {
+            repo.entries.clear();
+        }
+        repo.entries.insert(sha.to_string(), kind);
     }
 
-    /// Returns the number of cached entries (for diagnostics and testing).
+    /// Returns the total number of cached entries across repositories (for diagnostics and testing).
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.repos.values().map(|r| r.entries.len()).sum()
     }
 
     /// Returns whether the cache is empty.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.repos.values().all(|r| r.entries.is_empty())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn merge_base_checks(&self) -> usize {
+        self.merge_base_checks
     }
 }
 
@@ -5661,7 +5813,7 @@ pub fn global_merge_cache() -> &'static std::sync::Mutex<RefTipMergeCache> {
 }
 
 /// Returns the merge kind for `sha` using `cache`, acquiring the mutex only for cache lookup and
-/// insertion so `CleanContext` git subprocesses never run while holding the lock.
+/// insertion so `CleanContext` and `git merge-base` subprocesses never run while holding the lock.
 pub fn cached_commit_merged_kind_in<'a>(
     cache: &std::sync::Mutex<RefTipMergeCache>,
     root: &'a Path,
@@ -5669,21 +5821,61 @@ pub fn cached_commit_merged_kind_in<'a>(
     sha: &str,
     ctx: &mut Option<CleanContext<'a>>,
 ) -> Result<Option<String>, String> {
-    {
-        let guard = cache
+    for _ in 0..3 {
+        let advance = {
+            let guard = cache
+                .lock()
+                .map_err(|_| "merge cache lock poisoned".to_string())?;
+            match guard.check_sync(root, snapshot) {
+                MergeCacheSync::UpToDate => {
+                    if let Some(cached) = guard.get_commit_merged_kind(root, snapshot, sha) {
+                        return Ok(cached);
+                    }
+                    None
+                }
+                MergeCacheSync::NeedsAdvance {
+                    old_default,
+                    old_origin,
+                } => Some((old_default, old_origin)),
+            }
+        };
+
+        let Some((old_default, old_origin)) = advance else {
+            break;
+        };
+
+        let (fast_forward, checks) = check_tip_advance(
+            root,
+            old_default.as_deref(),
+            old_origin.as_deref(),
+            snapshot.default_branch_tip.as_deref(),
+            snapshot.origin_default_tip.as_deref(),
+        );
+
+        let mut guard = cache
             .lock()
             .map_err(|_| "merge cache lock poisoned".to_string())?;
-        if let Some(cached) = guard.get_commit_merged_kind(snapshot, sha) {
-            return Ok(cached);
+        if guard.apply_advance(
+            root,
+            snapshot,
+            (old_default, old_origin),
+            fast_forward,
+            checks,
+        ) {
+            if let Some(cached) = guard.get_commit_merged_kind(root, snapshot, sha) {
+                return Ok(cached);
+            }
+            break;
         }
     }
-    let clean_ctx = ctx.get_or_insert_with(|| CleanContext::new(root));
+
+    let clean_ctx = ctx.get_or_insert_with(|| CleanContext::new_for_merge_check(root));
     let kind = clean_ctx.is_commit_merged_kind(sha).map(str::to_string);
     {
         let mut guard = cache
             .lock()
             .map_err(|_| "merge cache lock poisoned".to_string())?;
-        guard.insert_commit_merged_kind(snapshot, sha, kind.clone());
+        guard.insert_commit_merged_kind(root, snapshot, sha, kind.clone());
     }
     Ok(kind)
 }
@@ -6242,7 +6434,8 @@ mod tests {
             .expect("post-merge lookup");
         assert_eq!(merged.as_deref(), Some("ancestor"));
         assert!(ctx2.is_some());
-        assert_eq!(cache.lock().unwrap().len(), 2);
+        assert_eq!(cache.lock().unwrap().len(), 1);
+        assert_eq!(cache.lock().unwrap().merge_base_checks(), 1);
 
         let mut ctx2_hit = None;
         let merged_hit =
@@ -6250,5 +6443,187 @@ mod tests {
                 .expect("post-merge cache hit");
         assert_eq!(merged_hit.as_deref(), Some("ancestor"));
         assert!(ctx2_hit.is_none());
+        assert_eq!(cache.lock().unwrap().merge_base_checks(), 1);
+    }
+
+    #[test]
+    fn merge_cache_preserves_merged_entries_on_fast_forward_and_resets_on_force_push() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(root.join("base.txt"), "base\n").unwrap();
+        run_git(&["add", "base.txt"]);
+        run_git(&["commit", "--no-gpg-sign", "-m", "initial"]);
+        let initial_sha = run_git(&["rev-parse", "HEAD"]);
+
+        run_git(&["checkout", "-b", "wip/MERGED"]);
+        std::fs::write(root.join("merged.txt"), "merged\n").unwrap();
+        run_git(&["add", "merged.txt"]);
+        run_git(&["commit", "--no-gpg-sign", "-m", "merged feat"]);
+        let merged_tip = run_git(&["rev-parse", "HEAD"]);
+
+        run_git(&["checkout", "main"]);
+        run_git(&[
+            "merge",
+            "--no-ff",
+            "--no-gpg-sign",
+            "wip/MERGED",
+            "-m",
+            "merge wip/MERGED",
+        ]);
+        let main_after_first = run_git(&["rev-parse", "HEAD"]);
+
+        run_git(&["checkout", "-b", "wip/LANDING"]);
+        std::fs::write(root.join("landing.txt"), "landing\n").unwrap();
+        run_git(&["add", "landing.txt"]);
+        run_git(&["commit", "--no-gpg-sign", "-m", "landing feat"]);
+
+        run_git(&["checkout", "main"]);
+        run_git(&["checkout", "-b", "wip/OPEN"]);
+        std::fs::write(root.join("open.txt"), "open\n").unwrap();
+        run_git(&["add", "open.txt"]);
+        run_git(&["commit", "--no-gpg-sign", "-m", "open feat"]);
+        run_git(&["checkout", "main"]);
+
+        let cache = std::sync::Mutex::new(super::RefTipMergeCache::new());
+        let snap1 = super::RefTipsSnapshot::load(root).expect("load snap1");
+
+        let mut ctx = None;
+        assert_eq!(
+            super::cached_branch_merged_kind_in(&cache, root, &snap1, "wip/MERGED", &mut ctx)
+                .unwrap()
+                .as_deref(),
+            Some("ancestor")
+        );
+        assert_eq!(
+            super::cached_branch_merged_kind_in(&cache, root, &snap1, "wip/LANDING", &mut ctx)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            super::cached_branch_merged_kind_in(&cache, root, &snap1, "wip/OPEN", &mut ctx)
+                .unwrap(),
+            None
+        );
+        assert_eq!(cache.lock().unwrap().len(), 3);
+        assert_eq!(cache.lock().unwrap().merge_base_checks(), 0);
+
+        run_git(&[
+            "merge",
+            "--no-ff",
+            "--no-gpg-sign",
+            "wip/LANDING",
+            "-m",
+            "merge wip/LANDING",
+        ]);
+        let snap2 = super::RefTipsSnapshot::load(root).expect("load snap2");
+
+        let mut ctx_preserved = None;
+        let still_merged = super::cached_commit_merged_kind_in(
+            &cache,
+            root,
+            &snap2,
+            &merged_tip,
+            &mut ctx_preserved,
+        )
+        .expect("already-merged commit should hit cache after fast-forward");
+        assert_eq!(still_merged.as_deref(), Some("ancestor"));
+        assert!(
+            ctx_preserved.is_none(),
+            "already-merged commit must not create CleanContext or run extra merge git calls"
+        );
+        assert_eq!(cache.lock().unwrap().merge_base_checks(), 1);
+        assert_eq!(cache.lock().unwrap().len(), 1);
+
+        let mut ctx_landing = None;
+        let now_merged = super::cached_branch_merged_kind_in(
+            &cache,
+            root,
+            &snap2,
+            "wip/LANDING",
+            &mut ctx_landing,
+        )
+        .expect("previously unmerged commit should be re-checked");
+        assert_eq!(now_merged.as_deref(), Some("ancestor"));
+        assert!(ctx_landing.is_some());
+        assert_eq!(cache.lock().unwrap().merge_base_checks(), 1);
+
+        let mut ctx_open = None;
+        let still_open =
+            super::cached_branch_merged_kind_in(&cache, root, &snap2, "wip/OPEN", &mut ctx_open)
+                .expect("still unmerged commit should be re-checked");
+        assert_eq!(still_open, None);
+        assert!(ctx_open.is_some());
+        assert_eq!(cache.lock().unwrap().merge_base_checks(), 1);
+        assert_eq!(cache.lock().unwrap().len(), 3);
+
+        run_git(&["reset", "--hard", &main_after_first]);
+        let snap_rewind = super::RefTipsSnapshot::load(root).expect("load snap_rewind");
+
+        let mut ctx_rewound_landing = None;
+        let rewound_landing = super::cached_branch_merged_kind_in(
+            &cache,
+            root,
+            &snap_rewind,
+            "wip/LANDING",
+            &mut ctx_rewound_landing,
+        )
+        .expect("force-push/reset must invalidate previously merged commit");
+        assert_eq!(rewound_landing, None);
+        assert!(ctx_rewound_landing.is_some());
+        assert_eq!(cache.lock().unwrap().merge_base_checks(), 2);
+
+        let mut ctx_rewound_merged = None;
+        let rewound_merged = super::cached_commit_merged_kind_in(
+            &cache,
+            root,
+            &snap_rewind,
+            &merged_tip,
+            &mut ctx_rewound_merged,
+        )
+        .expect("non-fast-forward reset must flush all cached merged entries");
+        assert_eq!(rewound_merged.as_deref(), Some("ancestor"));
+        assert!(
+            ctx_rewound_merged.is_some(),
+            "previously merged commit must be recomputed after non-fast-forward reset"
+        );
+
+        run_git(&["reset", "--hard", &initial_sha]);
+        std::fs::write(root.join("force.txt"), "diverged\n").unwrap();
+        run_git(&["add", "force.txt"]);
+        run_git(&["commit", "--no-gpg-sign", "-m", "diverged main"]);
+        let snap_force = super::RefTipsSnapshot::load(root).expect("load snap_force");
+
+        let mut ctx_force = None;
+        let after_force = super::cached_commit_merged_kind_in(
+            &cache,
+            root,
+            &snap_force,
+            &merged_tip,
+            &mut ctx_force,
+        )
+        .expect("diverged force-push must invalidate cached merged commit");
+        assert_eq!(after_force, None);
+        assert!(ctx_force.is_some());
+        assert_eq!(cache.lock().unwrap().merge_base_checks(), 3);
     }
 }

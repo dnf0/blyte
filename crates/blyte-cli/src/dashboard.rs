@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub struct Sources {
@@ -1456,12 +1456,976 @@ pub fn repo_name(checkout: &Path) -> String {
     raw
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    mtime: SystemTime,
+    len: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?;
+    Some(FileStamp {
+        mtime,
+        len: meta.len(),
+    })
+}
+
+fn stamp_unix_secs(t: SystemTime) -> Option<u64> {
+    t.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
+}
+
+#[derive(Clone, Copy, Default)]
+struct RunFilePresence {
+    has_start: bool,
+    has_summary: bool,
+    has_report_json: bool,
+    has_report_md: bool,
+    has_verdict: bool,
+    has_tags: bool,
+    has_log: bool,
+}
+
+#[derive(Clone)]
+struct WtRunEntry {
+    id: String,
+    files: RunFilePresence,
+}
+
+#[derive(Clone)]
+struct CachedWtListing {
+    dir_mtime: SystemTime,
+    entries: Arc<Vec<WtRunEntry>>,
+}
+
+type PathStamp = (PathBuf, Option<FileStamp>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FinishedJobStamps {
+    start: Option<FileStamp>,
+    summary: Option<FileStamp>,
+    report: Option<FileStamp>,
+    verdict: Option<FileStamp>,
+    tags: Option<FileStamp>,
+    log: Option<FileStamp>,
+    report_md: Option<FileStamp>,
+    task_file: Option<PathStamp>,
+    plan_file: Option<PathStamp>,
+}
+
+#[derive(Clone)]
+struct CachedFinishedJob {
+    stamps: FinishedJobStamps,
+    job: Arc<Job>,
+}
+
+type WtListingCacheMap = HashMap<PathBuf, CachedWtListing>;
+type FinishedJobCacheMap = HashMap<(PathBuf, String), CachedFinishedJob>;
+type PlanFileCache = HashMap<PathBuf, (Option<FileStamp>, Option<String>)>;
+
+const WT_LISTING_MTIME_SAFETY_WINDOW: Duration = Duration::from_secs(2);
+const WT_LISTING_CACHE_MAX_ENTRIES: usize = 256;
+const FINISHED_JOB_CACHE_MAX_ENTRIES: usize = 4096;
+
+static WT_LISTING_CACHE: OnceLock<Mutex<WtListingCacheMap>> = OnceLock::new();
+static FINISHED_JOB_CACHE: OnceLock<Mutex<FinishedJobCacheMap>> = OnceLock::new();
+
+fn wt_listing_cache() -> &'static Mutex<WtListingCacheMap> {
+    WT_LISTING_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn finished_job_cache() -> &'static Mutex<FinishedJobCacheMap> {
+    FINISHED_JOB_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_wt_dir_mtime_stable(dir_mtime: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(dir_mtime)
+        .is_ok_and(|age| age >= WT_LISTING_MTIME_SAFETY_WINDOW)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct WtCollectMetrics {
+    dir_scans: usize,
+    finished_job_cache_hits: usize,
+    finished_job_parses: usize,
+}
+
+fn load_wt_listing_with_cache(
+    listing_cache: &Mutex<WtListingCacheMap>,
+    wt_dir: &Path,
+    now_sys: SystemTime,
+    metrics: &mut WtCollectMetrics,
+) -> Arc<Vec<WtRunEntry>> {
+    let dir_mtime = std::fs::metadata(wt_dir)
+        .ok()
+        .and_then(|meta| meta.modified().ok());
+    let stable_mtime = dir_mtime.filter(|&mtime| is_wt_dir_mtime_stable(mtime, now_sys));
+
+    if let Some(mtime) = stable_mtime {
+        if let Ok(guard) = listing_cache.lock() {
+            if let Some(cached) = guard.get(wt_dir) {
+                if cached.dir_mtime == mtime {
+                    return Arc::clone(&cached.entries);
+                }
+            }
+        }
+    }
+
+    metrics.dir_scans += 1;
+    let mut by_id: HashMap<String, RunFilePresence> = HashMap::new();
+    if let Ok(entries) = std::fs::read_dir(wt_dir) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if let Some(id) = fname.strip_suffix(".start.json") {
+                if !id.is_empty() {
+                    by_id.entry(id.to_string()).or_default().has_start = true;
+                }
+            } else if let Some(id) = fname.strip_suffix(".report.json") {
+                if !id.is_empty() && !id.ends_with(".fix") {
+                    by_id.entry(id.to_string()).or_default().has_report_json = true;
+                }
+            } else if let Some(id) = fname.strip_suffix(".report.md") {
+                if !id.is_empty() {
+                    by_id.entry(id.to_string()).or_default().has_report_md = true;
+                }
+            } else if let Some(id) = fname.strip_suffix(".verdict.json") {
+                if !id.is_empty() {
+                    by_id.entry(id.to_string()).or_default().has_verdict = true;
+                }
+            } else if let Some(id) = fname.strip_suffix(".tags.json") {
+                if !id.is_empty() {
+                    by_id.entry(id.to_string()).or_default().has_tags = true;
+                }
+            } else if let Some(id) = fname.strip_suffix(".log") {
+                if !id.is_empty() {
+                    by_id.entry(id.to_string()).or_default().has_log = true;
+                }
+            } else if let Some(id) = fname.strip_suffix(".json") {
+                if !id.is_empty() {
+                    by_id.entry(id.to_string()).or_default().has_summary = true;
+                }
+            }
+        }
+    }
+
+    let mut run_entries: Vec<WtRunEntry> = by_id
+        .into_iter()
+        .filter(|(_, files)| files.has_start || files.has_report_json)
+        .map(|(id, files)| WtRunEntry { id, files })
+        .collect();
+    run_entries.sort_by(|a, b| a.id.cmp(&b.id));
+    let entries = Arc::new(run_entries);
+
+    if let Some(mtime) = stable_mtime {
+        if let Ok(mut guard) = listing_cache.lock() {
+            if guard.len() >= WT_LISTING_CACHE_MAX_ENTRIES && !guard.contains_key(wt_dir) {
+                guard.clear();
+            }
+            guard.insert(
+                wt_dir.to_path_buf(),
+                CachedWtListing {
+                    dir_mtime: mtime,
+                    entries: Arc::clone(&entries),
+                },
+            );
+        }
+    }
+
+    entries
+}
+
+fn finished_stamps_match(
+    wt_dir: &Path,
+    repo: &str,
+    id: &str,
+    files: RunFilePresence,
+    report_stamp: Option<FileStamp>,
+    log_stamp: Option<FileStamp>,
+    cached: &CachedFinishedJob,
+) -> bool {
+    if cached.job.repo != repo {
+        return false;
+    }
+    let s = &cached.stamps;
+    if s.report != report_stamp || s.log != log_stamp {
+        return false;
+    }
+    let start_stamp = files
+        .has_start
+        .then(|| file_stamp(&wt_dir.join(format!("{id}.start.json"))))
+        .flatten();
+    if s.start != start_stamp {
+        return false;
+    }
+    let summary_stamp = files
+        .has_summary
+        .then(|| file_stamp(&wt_dir.join(format!("{id}.json"))))
+        .flatten();
+    if s.summary != summary_stamp {
+        return false;
+    }
+    let verdict_stamp = files
+        .has_verdict
+        .then(|| file_stamp(&wt_dir.join(format!("{id}.verdict.json"))))
+        .flatten();
+    if s.verdict != verdict_stamp {
+        return false;
+    }
+    let tags_stamp = files
+        .has_tags
+        .then(|| file_stamp(&wt_dir.join(format!("{id}.tags.json"))))
+        .flatten();
+    if s.tags != tags_stamp {
+        return false;
+    }
+    if cached.job.research {
+        let report_md_stamp = files
+            .has_report_md
+            .then(|| file_stamp(&wt_dir.join(format!("{id}.report.md"))))
+            .flatten();
+        if s.report_md != report_md_stamp {
+            return false;
+        }
+    }
+    if let Some((ref path, expected)) = s.task_file {
+        if file_stamp(path) != expected {
+            return false;
+        }
+    }
+    if let Some((ref path, expected)) = s.plan_file {
+        if file_stamp(path) != expected {
+            return false;
+        }
+    }
+    true
+}
+
+fn finalize_raw_job(
+    raw: RawJob,
+    now: u64,
+    cutoff: u64,
+    check_worktree_exists: bool,
+    plan_cache: &mut PlanFileCache,
+) -> Option<(Job, Option<PathStamp>)> {
+    let plan = extract_plan(&raw.task);
+    let prompt_task_title = extract_prompt_task_title(&raw.task);
+    let plan_file = raw.start_plan.clone().or_else(|| plan.clone());
+    let plan_task = raw.start_plan_task.clone().or_else(|| {
+        prompt_task_title
+            .clone()
+            .or_else(|| extract_first_task_id(&raw.task))
+    });
+    let title = resolve_run_title(
+        &raw.id,
+        raw.research,
+        &raw.commits,
+        raw.research_report.as_deref(),
+        plan_task.as_deref(),
+        &raw.task,
+    );
+
+    let mut plan_file_stamp = None;
+    let task_content = if let (Some(ref p_str), Some(ref t_title)) = (&plan, &prompt_task_title) {
+        let p_path = if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            expand_home(p_str, &home)
+        } else {
+            PathBuf::from(p_str)
+        };
+        let (cached_stamp, cached_plan) = plan_cache
+            .entry(p_path.clone())
+            .or_insert_with(|| (file_stamp(&p_path), std::fs::read_to_string(&p_path).ok()));
+        plan_file_stamp = Some((p_path, *cached_stamp));
+        if let Some(plan_text) = cached_plan {
+            extract_task_from_plan(plan_text, t_title).unwrap_or_else(|| raw.task.clone())
+        } else {
+            raw.task.clone()
+        }
+    } else {
+        raw.task.clone()
+    };
+
+    let mut problems = raw.problems;
+
+    let mut file_tags = raw.file_tags.clone();
+    if let OptionalFile::Ok(arr) = read_optional_json::<Vec<String>>(&raw.tags_path, &mut problems)
+    {
+        for t in arr {
+            if !file_tags.contains(&t) {
+                file_tags.push(t);
+            }
+        }
+    }
+
+    let mut tags = Vec::new();
+    tags.push(format!("repo: {}", raw.repo));
+    if let Some(ref p) = plan {
+        if let Some(stem) = Path::new(p).file_stem().and_then(|s| s.to_str()) {
+            tags.push(format!("plan: {stem}"));
+        }
+    }
+    for t in &file_tags {
+        if !tags.contains(t) {
+            tags.push(t.clone());
+        }
+    }
+
+    let (verdict, verdict_notes, verdict_ts) =
+        match read_optional_json::<serde_json::Value>(&raw.verdict_path, &mut problems) {
+            OptionalFile::Ok(val) => {
+                let v = val["verdict"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                if v.is_none() {
+                    problems.push(format!(
+                        "{}: missing required field 'verdict'",
+                        raw.verdict_path.display()
+                    ));
+                }
+                let notes = val["notes"].as_str().map(|s| s.to_string());
+                let ts = val["ts"].as_u64().or_else(|| file_mtime(&raw.verdict_path));
+                (v, notes, ts)
+            }
+            OptionalFile::Missing | OptionalFile::Err => (None, None, None),
+        };
+
+    let log_info = parse_log(&raw.log_path, &mut problems);
+
+    let report_state = read_optional_json::<serde_json::Value>(&raw.report_path, &mut problems);
+    let report_mtime = file_mtime(&raw.report_path);
+
+    let (
+        status,
+        gate_running,
+        cost_usd,
+        turns,
+        gate_attempts,
+        gate_failures,
+        model,
+        finished_at,
+        elapsed_s,
+        now_str,
+    ) = match report_state {
+        OptionalFile::Ok(report) => {
+            let outcome = match report.get("outcome") {
+                Some(v) => match v.as_str() {
+                    Some(s) if !s.is_empty() => s.to_string(),
+                    _ => {
+                        problems.push(format!(
+                            "{}: invalid 'outcome' field (expected non-empty string)",
+                            raw.report_path.display()
+                        ));
+                        "error".to_string()
+                    }
+                },
+                None => {
+                    problems.push(format!(
+                        "{}: missing required field 'outcome'",
+                        raw.report_path.display()
+                    ));
+                    "error".to_string()
+                }
+            };
+            let cost = report["cost_usd"].as_f64();
+            let turns = read_required_u64(&report, "turns", &raw.report_path, &mut problems);
+            let gate_attempts =
+                read_required_u64(&report, "gate_attempts", &raw.report_path, &mut problems);
+            let model = report["model_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .or_else(|| raw.summary_model.clone());
+
+            let gate_failures = match report.get("gate_failures") {
+                None | Some(serde_json::Value::Null) => Vec::new(),
+                Some(serde_json::Value::Array(arr)) => {
+                    let skip = arr.len().saturating_sub(2);
+                    let mut failures = Vec::new();
+                    for (idx, v) in arr.iter().enumerate() {
+                        match v.as_str() {
+                            Some(s) => {
+                                if idx >= skip {
+                                    let count = s.chars().count();
+                                    if count > 1500 {
+                                        failures.push(s.chars().skip(count - 1500).collect());
+                                    } else {
+                                        failures.push(s.to_string());
+                                    }
+                                }
+                            }
+                            None => {
+                                problems.push(format!(
+                                    "{}: gate_failures[{idx}] is not a string",
+                                    raw.report_path.display()
+                                ));
+                            }
+                        }
+                    }
+                    failures
+                }
+                Some(_) => {
+                    problems.push(format!(
+                        "{}: invalid 'gate_failures' field (expected array)",
+                        raw.report_path.display()
+                    ));
+                    Vec::new()
+                }
+            };
+
+            let finished_at = report_mtime;
+            let elapsed_s = if let Some(dur) = report["duration_seconds"].as_f64() {
+                Some(dur.round() as u64)
+            } else if let (Some(fin), Some(st)) = (finished_at, raw.started_at) {
+                if fin >= st {
+                    Some(fin - st)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let report_final_msg = report["final_message"].as_str();
+            let now_from_msg = raw
+                .summary_final_msg
+                .as_deref()
+                .or(report_final_msg)
+                .map(extract_now_from_final_message)
+                .filter(|s| !s.is_empty());
+            let now_str = if let Some(s) = now_from_msg {
+                s
+            } else if let Some(ref tool) = log_info.last_tool {
+                tool.clone()
+            } else {
+                String::new()
+            };
+
+            (
+                outcome,
+                false,
+                cost,
+                turns,
+                gate_attempts,
+                gate_failures,
+                model,
+                finished_at,
+                elapsed_s,
+                now_str,
+            )
+        }
+        OptionalFile::Err => {
+            let finished_at = report_mtime;
+            let elapsed_s = match (finished_at, raw.started_at) {
+                (Some(fin), Some(st)) if fin >= st => Some(fin - st),
+                _ => None,
+            };
+            let now_str = log_info.last_tool.clone().unwrap_or_default();
+            (
+                "error".to_string(),
+                false,
+                None,
+                log_info.turns,
+                raw.summary_gate_attempts.unwrap_or(log_info.gate_attempts),
+                Vec::new(),
+                raw.summary_model.clone(),
+                finished_at,
+                elapsed_s,
+                now_str,
+            )
+        }
+        OptionalFile::Missing => {
+            let pid_alive = |p: i64| {
+                p > 0
+                    && unsafe { libc::kill(p as libc::pid_t, 0) == 0 }
+                    && (!raw.is_runs_dir || started_with_job(p, raw.started_at, now))
+            };
+            let is_alive =
+                raw.pid.is_some_and(pid_alive) || raw.dispatch_pid.is_some_and(pid_alive);
+            let status = if is_alive {
+                "running".to_string()
+            } else {
+                "stopped".to_string()
+            };
+            let gate_running = if status == "running" {
+                log_info.gate_running
+            } else {
+                false
+            };
+            let cost = None;
+            let turns = log_info.turns;
+            let gate_attempts = raw.summary_gate_attempts.unwrap_or(log_info.gate_attempts);
+            let gate_failures = Vec::new();
+            let model = raw.summary_model.clone();
+            let finished_at = None;
+            let elapsed_s = if status == "running" {
+                raw.started_at.map(|s| now.saturating_sub(s))
+            } else {
+                None
+            };
+            let now_str = log_info.last_tool.clone().unwrap_or_default();
+
+            (
+                status,
+                gate_running,
+                cost,
+                turns,
+                gate_attempts,
+                gate_failures,
+                model,
+                finished_at,
+                elapsed_s,
+                now_str,
+            )
+        }
+    };
+
+    let keep = if status == "running" {
+        true
+    } else {
+        let effective_finished = finished_at.or(log_info.mtime).or(if !problems.is_empty() {
+            raw.problem_mtime
+        } else {
+            None
+        });
+        if let Some(fin) = effective_finished {
+            fin >= cutoff
+        } else {
+            false
+        }
+    };
+    if !keep {
+        return None;
+    }
+
+    let task_truncated: String = task_content.chars().take(2000).collect();
+    let worktree_exists = if check_worktree_exists {
+        raw.worktree.as_deref().map(|wt| Path::new(wt).is_dir())
+    } else {
+        None
+    };
+    let computed_diffstat = if status != "running"
+        && !raw.commits.is_empty()
+        && (raw.summary_insertions.is_none() || raw.summary_deletions.is_none())
+    {
+        raw.root
+            .as_deref()
+            .and_then(|root| cached_git_diffstat(root, raw.base_sha.as_deref(), &raw.commits))
+    } else {
+        None
+    };
+    let insertions = raw
+        .summary_insertions
+        .or_else(|| computed_diffstat.map(|(ins, _)| ins));
+    let deletions = raw
+        .summary_deletions
+        .or_else(|| computed_diffstat.map(|(_, del)| del));
+
+    Some((
+        Job {
+            key: format!("{}/{}", raw.repo, raw.id),
+            id: raw.id,
+            repo: raw.repo,
+            status,
+            gate_running,
+            title,
+            task: task_truncated,
+            plan,
+            now: now_str,
+            started_at: raw.started_at,
+            finished_at,
+            elapsed_s,
+            cost_usd,
+            turns,
+            gate_attempts,
+            gate_failures,
+            model,
+            last_tool: log_info.last_tool,
+            worktree: raw.worktree,
+            worktree_exists,
+            log: raw.log_path.display().to_string(),
+            commits: raw.commits,
+            changed_files: raw.changed_files,
+            insertions,
+            deletions,
+            tags,
+            verdict,
+            problems,
+            root: raw.root,
+            plan_file,
+            plan_task,
+            request: raw.request,
+            task_file: raw.task_file,
+            start_plan: raw.start_plan,
+            file_tags,
+            verdict_notes,
+            verdict_ts,
+            log_mtime: log_info.mtime,
+            research: raw.research,
+        },
+        plan_file_stamp,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_wt_dir_jobs_with_caches(
+    wt_dir: &Path,
+    now: u64,
+    cutoff: u64,
+    now_sys: SystemTime,
+    check_worktree_exists: bool,
+    seen_keys: &mut HashSet<String>,
+    plan_cache: &mut PlanFileCache,
+    listing_cache: &Mutex<WtListingCacheMap>,
+    job_cache: &Mutex<FinishedJobCacheMap>,
+    metrics: &mut WtCollectMetrics,
+    out_jobs: &mut Vec<Job>,
+) {
+    let repo = wt_dir
+        .parent()
+        .map(repo_name)
+        .unwrap_or_else(|| "unknown".to_string());
+    let listing = load_wt_listing_with_cache(listing_cache, wt_dir, now_sys, metrics);
+
+    for entry in listing.iter() {
+        let id = &entry.id;
+        let files = entry.files;
+        let key = format!("{repo}/{id}");
+        if !seen_keys.insert(key) {
+            continue;
+        }
+
+        let report_path = wt_dir.join(format!("{id}.report.json"));
+        let log_path = wt_dir.join(format!("{id}.log"));
+        let report_stamp = files
+            .has_report_json
+            .then(|| file_stamp(&report_path))
+            .flatten();
+        let log_stamp = files.has_log.then(|| file_stamp(&log_path)).flatten();
+        let report_mtime = report_stamp.and_then(|s| stamp_unix_secs(s.mtime));
+        let log_mtime = log_stamp.and_then(|s| stamp_unix_secs(s.mtime));
+
+        if report_mtime.is_some_and(|m| m < cutoff) && log_mtime.is_none_or(|m| m < cutoff) {
+            continue;
+        }
+
+        let can_use_finished_cache = files.has_report_json || files.has_summary;
+        if can_use_finished_cache {
+            let cached_opt = job_cache
+                .lock()
+                .ok()
+                .and_then(|guard| guard.get(&(wt_dir.to_path_buf(), id.clone())).cloned());
+            if let Some(cached) = cached_opt {
+                if finished_stamps_match(wt_dir, &repo, id, files, report_stamp, log_stamp, &cached)
+                {
+                    metrics.finished_job_cache_hits += 1;
+                    let effective_finished = cached.job.finished_at.or(cached.job.log_mtime);
+                    if effective_finished.is_some_and(|fin| fin >= cutoff) {
+                        let mut job = (*cached.job).clone();
+                        job.worktree_exists = if check_worktree_exists {
+                            job.worktree.as_deref().map(|wt| Path::new(wt).is_dir())
+                        } else {
+                            None
+                        };
+                        out_jobs.push(job);
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let mut problems = Vec::new();
+        let start_path = wt_dir.join(format!("{id}.start.json"));
+        let start_stamp = files.has_start.then(|| file_stamp(&start_path)).flatten();
+        let start_val = if files.has_start {
+            match read_optional_json::<serde_json::Value>(&start_path, &mut problems) {
+                OptionalFile::Ok(v) => Some(v),
+                OptionalFile::Missing | OptionalFile::Err => None,
+            }
+        } else {
+            None
+        };
+        let start_mtime = start_stamp.and_then(|s| stamp_unix_secs(s.mtime));
+        let pid = start_val.as_ref().and_then(|v| v["pid"].as_i64());
+
+        if report_mtime.is_none() && log_mtime.is_none_or(|m| m < cutoff) {
+            let has_recent_problem =
+                !problems.is_empty() && start_mtime.is_some_and(|m| m >= cutoff);
+            let is_alive =
+                pid.is_some_and(|p| p > 0 && unsafe { libc::kill(p as libc::pid_t, 0) == 0 });
+            if !is_alive && !has_recent_problem {
+                continue;
+            }
+        }
+
+        metrics.finished_job_parses += 1;
+        let started_at = start_val.as_ref().and_then(|v| v["started_at"].as_u64());
+        let dispatch_pid = start_val.as_ref().and_then(|v| v["dispatch_pid"].as_i64());
+        let research = start_val
+            .as_ref()
+            .and_then(|v| v.get("research"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let start_plan = start_val
+            .as_ref()
+            .and_then(|v| v["plan"].as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty());
+        let start_plan_task = start_val
+            .as_ref()
+            .and_then(|v| v["plan_task"].as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty());
+        let request = start_val
+            .as_ref()
+            .and_then(|v| v["request"].as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty());
+        let base_sha = start_val
+            .as_ref()
+            .and_then(|v| {
+                v.get("base_sha")
+                    .and_then(|b| b.as_str())
+                    .map(str::trim)
+                    .filter(|s| is_hex_commit_sha(s))
+                    .or_else(|| {
+                        v.get("base")
+                            .and_then(|b| b.as_str())
+                            .map(str::trim)
+                            .filter(|s| is_hex_commit_sha(s))
+                    })
+            })
+            .map(|s| s.to_string());
+        let task_file = start_val
+            .as_ref()
+            .and_then(|v| v["task_file"].as_str())
+            .map(|s| s.to_string());
+        let task_file_stamp = task_file
+            .as_deref()
+            .map(|p| (PathBuf::from(p), file_stamp(Path::new(p))));
+        let task = match task_file.as_deref() {
+            Some(p) => match read_optional_string(Path::new(p), &mut problems) {
+                OptionalFile::Ok(s) => s,
+                OptionalFile::Missing | OptionalFile::Err => String::new(),
+            },
+            None => String::new(),
+        };
+        let mut file_tags = Vec::new();
+        if let Some(tags_arr) = start_val.as_ref().and_then(|v| v["tags"].as_array()) {
+            for t in tags_arr {
+                if let Some(s) = t.as_str() {
+                    file_tags.push(s.to_string());
+                }
+            }
+        }
+        if let Some(s) = start_val
+            .as_ref()
+            .and_then(|v| v["session"].as_str())
+            .filter(|s| !s.is_empty())
+        {
+            let prefix: String = s.chars().take(8).collect();
+            let tag = format!("session:{prefix}");
+            if !file_tags.contains(&tag) {
+                file_tags.push(tag);
+            }
+        }
+
+        let summary_path = wt_dir.join(format!("{id}.json"));
+        let summary_stamp = files
+            .has_summary
+            .then(|| file_stamp(&summary_path))
+            .flatten();
+        let mut commits = Vec::new();
+        let mut changed_files = Vec::new();
+        let mut summary_final_msg = None;
+        let mut summary_model = None;
+        let mut summary_gate_attempts = None;
+        let mut summary_insertions = None;
+        let mut summary_deletions = None;
+        let mut worktree = None;
+        if files.has_summary {
+            if let OptionalFile::Ok(val) =
+                read_optional_json::<serde_json::Value>(&summary_path, &mut problems)
+            {
+                if let Some(arr) = val["commits"].as_array() {
+                    for c in arr {
+                        if let (Some(sha), Some(subject)) =
+                            (c["sha"].as_str(), c["subject"].as_str())
+                        {
+                            commits.push(CommitRecord {
+                                sha: sha.to_string(),
+                                subject: subject.to_string(),
+                            });
+                        }
+                    }
+                }
+                if let Some(arr) = val["changed_files"].as_array() {
+                    for f in arr {
+                        if let Some(s) = f.as_str() {
+                            changed_files.push(s.to_string());
+                        }
+                    }
+                }
+                summary_final_msg = val["final_message"].as_str().map(|s| s.to_string());
+                summary_model = val
+                    .get("model")
+                    .or_else(|| val.get("model_id"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                summary_gate_attempts = val.get("gate_attempts").and_then(|v| v.as_u64());
+                summary_insertions = val.get("insertions").and_then(|v| v.as_u64());
+                summary_deletions = val.get("deletions").and_then(|v| v.as_u64());
+                worktree = val["worktree"].as_str().map(|s| s.to_string());
+            }
+        }
+
+        let report_md_path = wt_dir.join(format!("{id}.report.md"));
+        let report_md_stamp = (research && files.has_report_md)
+            .then(|| file_stamp(&report_md_path))
+            .flatten();
+        let research_report = if research && files.has_report_md {
+            std::fs::read_to_string(&report_md_path).ok()
+        } else {
+            None
+        };
+
+        let tags_path = wt_dir.join(format!("{id}.tags.json"));
+        let verdict_path = wt_dir.join(format!("{id}.verdict.json"));
+        let tags_stamp = files.has_tags.then(|| file_stamp(&tags_path)).flatten();
+        let verdict_stamp = files
+            .has_verdict
+            .then(|| file_stamp(&verdict_path))
+            .flatten();
+
+        let raw = RawJob {
+            id: id.clone(),
+            repo: repo.clone(),
+            root: wt_dir.parent().map(|p| p.to_path_buf()),
+            task,
+            task_file,
+            pid,
+            dispatch_pid,
+            started_at,
+            research,
+            start_plan,
+            start_plan_task,
+            request,
+            base_sha,
+            file_tags,
+            log_path,
+            report_path,
+            tags_path,
+            verdict_path,
+            worktree,
+            commits,
+            changed_files,
+            summary_final_msg,
+            summary_model,
+            summary_gate_attempts,
+            summary_insertions,
+            summary_deletions,
+            research_report,
+            is_runs_dir: false,
+            problems,
+            problem_mtime: start_mtime,
+        };
+
+        if let Some((job, plan_file_stamp)) =
+            finalize_raw_job(raw, now, cutoff, check_worktree_exists, plan_cache)
+        {
+            if job.status != "running"
+                && job.problems.is_empty()
+                && (report_stamp.is_some() || summary_stamp.is_some())
+            {
+                let stamps = FinishedJobStamps {
+                    start: start_stamp,
+                    summary: summary_stamp,
+                    report: report_stamp,
+                    verdict: verdict_stamp,
+                    tags: tags_stamp,
+                    log: log_stamp,
+                    report_md: report_md_stamp,
+                    task_file: task_file_stamp,
+                    plan_file: plan_file_stamp,
+                };
+                if let Ok(mut guard) = job_cache.lock() {
+                    let cache_key = (wt_dir.to_path_buf(), id.clone());
+                    if guard.len() >= FINISHED_JOB_CACHE_MAX_ENTRIES
+                        && !guard.contains_key(&cache_key)
+                    {
+                        guard.clear();
+                    }
+                    guard.insert(
+                        cache_key,
+                        CachedFinishedJob {
+                            stamps,
+                            job: Arc::new(job.clone()),
+                        },
+                    );
+                }
+            }
+            out_jobs.push(job);
+        }
+    }
+}
+
+fn sort_jobs(jobs: &mut [Job]) {
+    jobs.sort_by(|a, b| {
+        let a_running = a.status == "running";
+        let b_running = b.status == "running";
+        match (a_running, b_running) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (true, true) => b
+                .started_at
+                .unwrap_or(0)
+                .cmp(&a.started_at.unwrap_or(0))
+                .then_with(|| a.key.cmp(&b.key)),
+            (false, false) => {
+                let a_fin = a.finished_at.or(a.log_mtime).unwrap_or(0);
+                let b_fin = b.finished_at.or(b.log_mtime).unwrap_or(0);
+                b_fin.cmp(&a_fin).then_with(|| a.key.cmp(&b.key))
+            }
+        }
+    });
+}
+
+/// Collects jobs strictly from `root/.wt`, reusing cached directory listings and finished job metadata.
+pub(crate) fn collect_jobs_for_root(root: &Path, now: u64, hours: u64) -> Vec<Job> {
+    let wt_dir = root.join(".wt");
+    if !wt_dir.is_dir() {
+        return Vec::new();
+    }
+    let cutoff = now.saturating_sub(hours.saturating_mul(3600));
+    let mut seen_keys = HashSet::new();
+    let mut plan_cache = PlanFileCache::new();
+    let mut metrics = WtCollectMetrics::default();
+    let mut jobs = Vec::new();
+    collect_wt_dir_jobs_with_caches(
+        &wt_dir,
+        now,
+        cutoff,
+        SystemTime::now(),
+        false,
+        &mut seen_keys,
+        &mut plan_cache,
+        wt_listing_cache(),
+        finished_job_cache(),
+        &mut metrics,
+        &mut jobs,
+    );
+    sort_jobs(&mut jobs);
+    jobs
+}
+
 pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
     let cutoff = now.saturating_sub(src.hours.saturating_mul(3600));
-    let mut raw_jobs = Vec::new();
+    let now_sys = SystemTime::now();
     let mut seen_keys = HashSet::new();
+    let mut plan_cache = PlanFileCache::new();
+    let mut metrics = WtCollectMetrics::default();
+    let mut jobs = Vec::new();
 
-    // 1. Dispatch layout
     let mut wt_dirs = Vec::new();
     for root in &src.roots {
         let r_wt = root.join(".wt");
@@ -1482,213 +2446,22 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
     }
 
     for wt_dir in &wt_dirs {
-        let repo = wt_dir
-            .parent()
-            .map(repo_name)
-            .unwrap_or_else(|| "unknown".to_string());
-
-        if let Ok(entries) = std::fs::read_dir(wt_dir) {
-            for entry in entries.flatten() {
-                let fname = entry.file_name().to_string_lossy().to_string();
-                let id = if let Some(id) = fname.strip_suffix(".start.json") {
-                    Some(id)
-                } else if let Some(id) = fname.strip_suffix(".report.json") {
-                    (!id.ends_with(".fix") && !id.is_empty()).then_some(id)
-                } else {
-                    None
-                };
-                if let Some(id) = id {
-                    let id = id.to_string();
-                    let key = format!("{repo}/{id}");
-                    if !seen_keys.insert(key) {
-                        continue;
-                    }
-
-                    let report_path = wt_dir.join(format!("{id}.report.json"));
-                    let log_path = wt_dir.join(format!("{id}.log"));
-                    let report_mtime = file_mtime(&report_path);
-                    let log_mtime = file_mtime(&log_path);
-                    if report_mtime.is_some_and(|m| m < cutoff)
-                        && log_mtime.is_none_or(|m| m < cutoff)
-                    {
-                        continue;
-                    }
-
-                    let mut problems = Vec::new();
-                    let start_path = wt_dir.join(format!("{id}.start.json"));
-                    let start_val =
-                        match read_optional_json::<serde_json::Value>(&start_path, &mut problems) {
-                            OptionalFile::Ok(v) => Some(v),
-                            OptionalFile::Missing | OptionalFile::Err => None,
-                        };
-                    let start_mtime = file_mtime(&start_path);
-                    let pid = start_val.as_ref().and_then(|v| v["pid"].as_i64());
-
-                    if report_mtime.is_none() && log_mtime.is_none_or(|m| m < cutoff) {
-                        let has_recent_problem =
-                            !problems.is_empty() && start_mtime.is_some_and(|m| m >= cutoff);
-                        let is_alive = pid.is_some_and(|p| {
-                            p > 0 && unsafe { libc::kill(p as libc::pid_t, 0) == 0 }
-                        });
-                        if !is_alive && !has_recent_problem {
-                            continue;
-                        }
-                    }
-
-                    let started_at = start_val.as_ref().and_then(|v| v["started_at"].as_u64());
-                    let dispatch_pid = start_val.as_ref().and_then(|v| v["dispatch_pid"].as_i64());
-                    let research = start_val
-                        .as_ref()
-                        .and_then(|v| v.get("research"))
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let start_plan = start_val
-                        .as_ref()
-                        .and_then(|v| v["plan"].as_str())
-                        .map(|s| s.to_string())
-                        .filter(|s| !s.is_empty());
-                    let start_plan_task = start_val
-                        .as_ref()
-                        .and_then(|v| v["plan_task"].as_str())
-                        .map(|s| s.to_string())
-                        .filter(|s| !s.is_empty());
-                    let request = start_val
-                        .as_ref()
-                        .and_then(|v| v["request"].as_str())
-                        .map(|s| s.to_string())
-                        .filter(|s| !s.is_empty());
-                    let base_sha = start_val
-                        .as_ref()
-                        .and_then(|v| {
-                            v.get("base_sha")
-                                .and_then(|b| b.as_str())
-                                .map(str::trim)
-                                .filter(|s| is_hex_commit_sha(s))
-                                .or_else(|| {
-                                    v.get("base")
-                                        .and_then(|b| b.as_str())
-                                        .map(str::trim)
-                                        .filter(|s| is_hex_commit_sha(s))
-                                })
-                        })
-                        .map(|s| s.to_string());
-                    let task_file = start_val
-                        .as_ref()
-                        .and_then(|v| v["task_file"].as_str())
-                        .map(|s| s.to_string());
-                    let task = match task_file.as_deref() {
-                        Some(p) => match read_optional_string(Path::new(p), &mut problems) {
-                            OptionalFile::Ok(s) => s,
-                            OptionalFile::Missing | OptionalFile::Err => String::new(),
-                        },
-                        None => String::new(),
-                    };
-                    let mut file_tags = Vec::new();
-                    if let Some(tags_arr) = start_val.as_ref().and_then(|v| v["tags"].as_array()) {
-                        for t in tags_arr {
-                            if let Some(s) = t.as_str() {
-                                file_tags.push(s.to_string());
-                            }
-                        }
-                    }
-                    if let Some(s) = start_val
-                        .as_ref()
-                        .and_then(|v| v["session"].as_str())
-                        .filter(|s| !s.is_empty())
-                    {
-                        let prefix: String = s.chars().take(8).collect();
-                        let tag = format!("session:{prefix}");
-                        if !file_tags.contains(&tag) {
-                            file_tags.push(tag);
-                        }
-                    }
-
-                    let summary_path = wt_dir.join(format!("{id}.json"));
-                    let mut commits = Vec::new();
-                    let mut changed_files = Vec::new();
-                    let mut summary_final_msg = None;
-                    let mut summary_model = None;
-                    let mut summary_gate_attempts = None;
-                    let mut summary_insertions = None;
-                    let mut summary_deletions = None;
-                    let mut worktree = None;
-                    if let OptionalFile::Ok(val) =
-                        read_optional_json::<serde_json::Value>(&summary_path, &mut problems)
-                    {
-                        if let Some(arr) = val["commits"].as_array() {
-                            for c in arr {
-                                if let (Some(sha), Some(subject)) =
-                                    (c["sha"].as_str(), c["subject"].as_str())
-                                {
-                                    commits.push(CommitRecord {
-                                        sha: sha.to_string(),
-                                        subject: subject.to_string(),
-                                    });
-                                }
-                            }
-                        }
-                        if let Some(arr) = val["changed_files"].as_array() {
-                            for f in arr {
-                                if let Some(s) = f.as_str() {
-                                    changed_files.push(s.to_string());
-                                }
-                            }
-                        }
-                        summary_final_msg = val["final_message"].as_str().map(|s| s.to_string());
-                        summary_model = val
-                            .get("model")
-                            .or_else(|| val.get("model_id"))
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                            .map(|s| s.to_string());
-                        summary_gate_attempts = val.get("gate_attempts").and_then(|v| v.as_u64());
-                        summary_insertions = val.get("insertions").and_then(|v| v.as_u64());
-                        summary_deletions = val.get("deletions").and_then(|v| v.as_u64());
-                        worktree = val["worktree"].as_str().map(|s| s.to_string());
-                    }
-
-                    let research_report = if research {
-                        std::fs::read_to_string(wt_dir.join(format!("{id}.report.md"))).ok()
-                    } else {
-                        None
-                    };
-
-                    raw_jobs.push(RawJob {
-                        id: id.clone(),
-                        repo: repo.clone(),
-                        root: wt_dir.parent().map(|p| p.to_path_buf()),
-                        task,
-                        task_file,
-                        pid,
-                        dispatch_pid,
-                        started_at,
-                        research,
-                        start_plan,
-                        start_plan_task,
-                        request,
-                        base_sha,
-                        file_tags,
-                        log_path,
-                        report_path,
-                        tags_path: wt_dir.join(format!("{id}.tags.json")),
-                        verdict_path: wt_dir.join(format!("{id}.verdict.json")),
-                        worktree,
-                        commits,
-                        changed_files,
-                        summary_final_msg,
-                        summary_model,
-                        summary_gate_attempts,
-                        summary_insertions,
-                        summary_deletions,
-                        research_report,
-                        is_runs_dir: false,
-                        problems,
-                        problem_mtime: start_mtime,
-                    });
-                }
-            }
-        }
+        collect_wt_dir_jobs_with_caches(
+            wt_dir,
+            now,
+            cutoff,
+            now_sys,
+            true,
+            &mut seen_keys,
+            &mut plan_cache,
+            wt_listing_cache(),
+            finished_job_cache(),
+            &mut metrics,
+            &mut jobs,
+        );
     }
+
+    let mut raw_jobs = Vec::new();
 
     // 2. Runs-dir layout
     for runs_dir in &src.runs_dirs {
@@ -1863,382 +2636,13 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
         }
     }
 
-    let mut jobs = Vec::new();
-    let mut plan_cache: std::collections::HashMap<PathBuf, Option<String>> =
-        std::collections::HashMap::new();
-
     for raw in raw_jobs {
-        let plan = extract_plan(&raw.task);
-        let prompt_task_title = extract_prompt_task_title(&raw.task);
-        let plan_file = raw.start_plan.clone().or_else(|| plan.clone());
-        let plan_task = raw.start_plan_task.clone().or_else(|| {
-            prompt_task_title
-                .clone()
-                .or_else(|| extract_first_task_id(&raw.task))
-        });
-        let title = resolve_run_title(
-            &raw.id,
-            raw.research,
-            &raw.commits,
-            raw.research_report.as_deref(),
-            plan_task.as_deref(),
-            &raw.task,
-        );
-
-        let task_content = if let (Some(ref p_str), Some(ref t_title)) = (&plan, &prompt_task_title)
-        {
-            let p_path = if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-                expand_home(p_str, &home)
-            } else {
-                PathBuf::from(p_str)
-            };
-            let cached_plan = plan_cache
-                .entry(p_path.clone())
-                .or_insert_with(|| std::fs::read_to_string(&p_path).ok());
-            if let Some(plan_text) = cached_plan {
-                extract_task_from_plan(plan_text, t_title).unwrap_or_else(|| raw.task.clone())
-            } else {
-                raw.task.clone()
-            }
-        } else {
-            raw.task.clone()
-        };
-
-        let mut problems = raw.problems;
-
-        let mut file_tags = raw.file_tags.clone();
-        if let OptionalFile::Ok(arr) =
-            read_optional_json::<Vec<String>>(&raw.tags_path, &mut problems)
-        {
-            for t in arr {
-                if !file_tags.contains(&t) {
-                    file_tags.push(t);
-                }
-            }
+        if let Some((job, _)) = finalize_raw_job(raw, now, cutoff, true, &mut plan_cache) {
+            jobs.push(job);
         }
-
-        let mut tags = Vec::new();
-        tags.push(format!("repo: {}", raw.repo));
-        if let Some(ref p) = plan {
-            if let Some(stem) = Path::new(p).file_stem().and_then(|s| s.to_str()) {
-                tags.push(format!("plan: {stem}"));
-            }
-        }
-        for t in &file_tags {
-            if !tags.contains(t) {
-                tags.push(t.clone());
-            }
-        }
-
-        let (verdict, verdict_notes, verdict_ts) =
-            match read_optional_json::<serde_json::Value>(&raw.verdict_path, &mut problems) {
-                OptionalFile::Ok(val) => {
-                    let v = val["verdict"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string());
-                    if v.is_none() {
-                        problems.push(format!(
-                            "{}: missing required field 'verdict'",
-                            raw.verdict_path.display()
-                        ));
-                    }
-                    let notes = val["notes"].as_str().map(|s| s.to_string());
-                    let ts = val["ts"].as_u64().or_else(|| file_mtime(&raw.verdict_path));
-                    (v, notes, ts)
-                }
-                OptionalFile::Missing | OptionalFile::Err => (None, None, None),
-            };
-
-        let log_info = parse_log(&raw.log_path, &mut problems);
-
-        let report_state = read_optional_json::<serde_json::Value>(&raw.report_path, &mut problems);
-        let report_mtime = file_mtime(&raw.report_path);
-
-        let (
-            status,
-            gate_running,
-            cost_usd,
-            turns,
-            gate_attempts,
-            gate_failures,
-            model,
-            finished_at,
-            elapsed_s,
-            now_str,
-        ) = match report_state {
-            OptionalFile::Ok(report) => {
-                let outcome = match report.get("outcome") {
-                    Some(v) => match v.as_str() {
-                        Some(s) if !s.is_empty() => s.to_string(),
-                        _ => {
-                            problems.push(format!(
-                                "{}: invalid 'outcome' field (expected non-empty string)",
-                                raw.report_path.display()
-                            ));
-                            "error".to_string()
-                        }
-                    },
-                    None => {
-                        problems.push(format!(
-                            "{}: missing required field 'outcome'",
-                            raw.report_path.display()
-                        ));
-                        "error".to_string()
-                    }
-                };
-                let cost = report["cost_usd"].as_f64();
-                let turns = read_required_u64(&report, "turns", &raw.report_path, &mut problems);
-                let gate_attempts =
-                    read_required_u64(&report, "gate_attempts", &raw.report_path, &mut problems);
-                let model = report["model_id"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
-                    .or_else(|| raw.summary_model.clone());
-
-                let gate_failures = match report.get("gate_failures") {
-                    None | Some(serde_json::Value::Null) => Vec::new(),
-                    Some(serde_json::Value::Array(arr)) => {
-                        let skip = arr.len().saturating_sub(2);
-                        let mut failures = Vec::new();
-                        for (idx, v) in arr.iter().enumerate() {
-                            match v.as_str() {
-                                Some(s) => {
-                                    if idx >= skip {
-                                        let count = s.chars().count();
-                                        if count > 1500 {
-                                            failures.push(s.chars().skip(count - 1500).collect());
-                                        } else {
-                                            failures.push(s.to_string());
-                                        }
-                                    }
-                                }
-                                None => {
-                                    problems.push(format!(
-                                        "{}: gate_failures[{idx}] is not a string",
-                                        raw.report_path.display()
-                                    ));
-                                }
-                            }
-                        }
-                        failures
-                    }
-                    Some(_) => {
-                        problems.push(format!(
-                            "{}: invalid 'gate_failures' field (expected array)",
-                            raw.report_path.display()
-                        ));
-                        Vec::new()
-                    }
-                };
-
-                let finished_at = report_mtime;
-                let elapsed_s = if let Some(dur) = report["duration_seconds"].as_f64() {
-                    Some(dur.round() as u64)
-                } else if let (Some(fin), Some(st)) = (finished_at, raw.started_at) {
-                    if fin >= st {
-                        Some(fin - st)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                let report_final_msg = report["final_message"].as_str();
-                let now_from_msg = raw
-                    .summary_final_msg
-                    .as_deref()
-                    .or(report_final_msg)
-                    .map(extract_now_from_final_message)
-                    .filter(|s| !s.is_empty());
-                let now_str = if let Some(s) = now_from_msg {
-                    s
-                } else if let Some(ref tool) = log_info.last_tool {
-                    tool.clone()
-                } else {
-                    String::new()
-                };
-
-                (
-                    outcome,
-                    false,
-                    cost,
-                    turns,
-                    gate_attempts,
-                    gate_failures,
-                    model,
-                    finished_at,
-                    elapsed_s,
-                    now_str,
-                )
-            }
-            OptionalFile::Err => {
-                let finished_at = report_mtime;
-                let elapsed_s = match (finished_at, raw.started_at) {
-                    (Some(fin), Some(st)) if fin >= st => Some(fin - st),
-                    _ => None,
-                };
-                let now_str = log_info.last_tool.clone().unwrap_or_default();
-                (
-                    "error".to_string(),
-                    false,
-                    None,
-                    log_info.turns,
-                    raw.summary_gate_attempts.unwrap_or(log_info.gate_attempts),
-                    Vec::new(),
-                    raw.summary_model.clone(),
-                    finished_at,
-                    elapsed_s,
-                    now_str,
-                )
-            }
-            OptionalFile::Missing => {
-                let pid_alive = |p: i64| {
-                    p > 0
-                        && unsafe { libc::kill(p as libc::pid_t, 0) == 0 }
-                        && (!raw.is_runs_dir || started_with_job(p, raw.started_at, now))
-                };
-                let is_alive =
-                    raw.pid.is_some_and(pid_alive) || raw.dispatch_pid.is_some_and(pid_alive);
-                let status = if is_alive {
-                    "running".to_string()
-                } else {
-                    "stopped".to_string()
-                };
-                let gate_running = if status == "running" {
-                    log_info.gate_running
-                } else {
-                    false
-                };
-                let cost = None;
-                let turns = log_info.turns;
-                let gate_attempts = raw.summary_gate_attempts.unwrap_or(log_info.gate_attempts);
-                let gate_failures = Vec::new();
-                let model = raw.summary_model.clone();
-                let finished_at = None;
-                let elapsed_s = if status == "running" {
-                    raw.started_at.map(|s| now.saturating_sub(s))
-                } else {
-                    None
-                };
-                let now_str = log_info.last_tool.clone().unwrap_or_default();
-
-                (
-                    status,
-                    gate_running,
-                    cost,
-                    turns,
-                    gate_attempts,
-                    gate_failures,
-                    model,
-                    finished_at,
-                    elapsed_s,
-                    now_str,
-                )
-            }
-        };
-
-        let keep = if status == "running" {
-            true
-        } else {
-            let effective_finished = finished_at.or(log_info.mtime).or(if !problems.is_empty() {
-                raw.problem_mtime
-            } else {
-                None
-            });
-            if let Some(fin) = effective_finished {
-                fin >= cutoff
-            } else {
-                false
-            }
-        };
-        if !keep {
-            continue;
-        }
-
-        let task_truncated: String = task_content.chars().take(2000).collect();
-        let worktree_exists = raw.worktree.as_deref().map(|wt| Path::new(wt).is_dir());
-        let computed_diffstat = if status != "running"
-            && !raw.commits.is_empty()
-            && (raw.summary_insertions.is_none() || raw.summary_deletions.is_none())
-        {
-            raw.root
-                .as_deref()
-                .and_then(|root| cached_git_diffstat(root, raw.base_sha.as_deref(), &raw.commits))
-        } else {
-            None
-        };
-        let insertions = raw
-            .summary_insertions
-            .or_else(|| computed_diffstat.map(|(ins, _)| ins));
-        let deletions = raw
-            .summary_deletions
-            .or_else(|| computed_diffstat.map(|(_, del)| del));
-
-        jobs.push(Job {
-            key: format!("{}/{}", raw.repo, raw.id),
-            id: raw.id,
-            repo: raw.repo,
-            status,
-            gate_running,
-            title,
-            task: task_truncated,
-            plan,
-            now: now_str,
-            started_at: raw.started_at,
-            finished_at,
-            elapsed_s,
-            cost_usd,
-            turns,
-            gate_attempts,
-            gate_failures,
-            model,
-            last_tool: log_info.last_tool,
-            worktree: raw.worktree,
-            worktree_exists,
-            log: raw.log_path.display().to_string(),
-            commits: raw.commits,
-            changed_files: raw.changed_files,
-            insertions,
-            deletions,
-            tags,
-            verdict,
-            problems,
-            root: raw.root,
-            plan_file,
-            plan_task,
-            request: raw.request,
-            task_file: raw.task_file,
-            start_plan: raw.start_plan,
-            file_tags,
-            verdict_notes,
-            verdict_ts,
-            log_mtime: log_info.mtime,
-            research: raw.research,
-        });
     }
 
-    // Sort jobs: running jobs first, newest started_at first; then the rest, newest finished_at first.
-    jobs.sort_by(|a, b| {
-        let a_running = a.status == "running";
-        let b_running = b.status == "running";
-        match (a_running, b_running) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            (true, true) => b
-                .started_at
-                .unwrap_or(0)
-                .cmp(&a.started_at.unwrap_or(0))
-                .then_with(|| a.key.cmp(&b.key)),
-            (false, false) => {
-                let a_fin = a.finished_at.or(a.log_mtime).unwrap_or(0);
-                let b_fin = b.finished_at.or(b.log_mtime).unwrap_or(0);
-                b_fin.cmp(&a_fin).then_with(|| a.key.cmp(&b.key))
-            }
-        }
-    });
+    sort_jobs(&mut jobs);
 
     jobs
 }
@@ -2815,5 +3219,236 @@ mod tests {
         let _ = parse_log_with_cache(&cache, &dir_as_log, &mut problems2, || parses += 1);
         assert_eq!(problems2.len(), 1);
         assert_eq!(parses, 0);
+    }
+
+    #[test]
+    fn finished_run_cache_hits_unchanged_and_invalidates_on_file_change_or_add() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join(".wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let cutoff = now.saturating_sub(24 * 3600);
+
+        let write_finished_run = |id: &str, subject: &str| {
+            let start = serde_json::json!({
+                "id": id,
+                "pid": 999_999_999,
+                "started_at": now.saturating_sub(120),
+            });
+            let summary = serde_json::json!({
+                "outcome": "verified",
+                "seconds": 30,
+                "final_message": format!("done {id}"),
+                "commits": [{ "sha": "1111111", "subject": subject }],
+                "changed_files": ["src/lib.rs"],
+                "insertions": 10,
+                "deletions": 2,
+            });
+            let report = serde_json::json!({
+                "outcome": "verified",
+                "turns": 4,
+                "gate_attempts": 1,
+                "duration_seconds": 30.0,
+                "cost_usd": 0.25,
+            });
+            std::fs::write(
+                wt.join(format!("{id}.start.json")),
+                serde_json::to_string(&start).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                wt.join(format!("{id}.json")),
+                serde_json::to_string(&summary).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                wt.join(format!("{id}.report.json")),
+                serde_json::to_string(&report).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(wt.join(format!("{id}.log")), "[Turn 4]\n✓ Gate passed\n").unwrap();
+        };
+
+        write_finished_run("FIN1", "feat: first finished run");
+        let live_start = serde_json::json!({
+            "id": "LIVE1",
+            "pid": std::process::id(),
+            "started_at": now.saturating_sub(20),
+        });
+        std::fs::write(
+            wt.join("LIVE1.start.json"),
+            serde_json::to_string(&live_start).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(wt.join("LIVE1.log"), "[Turn 2]\n● bash cargo test\n").unwrap();
+
+        let listing_cache = Mutex::new(WtListingCacheMap::new());
+        let job_cache = Mutex::new(FinishedJobCacheMap::new());
+
+        let dir_mtime_1 = std::fs::metadata(&wt).unwrap().modified().unwrap();
+        let past_window_1 = dir_mtime_1 + WT_LISTING_MTIME_SAFETY_WINDOW + Duration::from_secs(1);
+
+        let mut m1 = WtCollectMetrics::default();
+        let mut jobs1 = Vec::new();
+        collect_wt_dir_jobs_with_caches(
+            &wt,
+            now,
+            cutoff,
+            past_window_1,
+            false,
+            &mut HashSet::new(),
+            &mut PlanFileCache::new(),
+            &listing_cache,
+            &job_cache,
+            &mut m1,
+            &mut jobs1,
+        );
+        assert_eq!(m1.dir_scans, 1);
+        assert_eq!(m1.finished_job_cache_hits, 0);
+        assert_eq!(m1.finished_job_parses, 2);
+        assert_eq!(jobs1.len(), 2);
+        assert_eq!(
+            jobs1.iter().find(|j| j.id == "FIN1").unwrap().title,
+            "feat: first finished run"
+        );
+        assert_eq!(
+            jobs1.iter().find(|j| j.id == "LIVE1").unwrap().status,
+            "running"
+        );
+
+        let mut m2 = WtCollectMetrics::default();
+        let mut jobs2 = Vec::new();
+        collect_wt_dir_jobs_with_caches(
+            &wt,
+            now,
+            cutoff,
+            past_window_1,
+            false,
+            &mut HashSet::new(),
+            &mut PlanFileCache::new(),
+            &listing_cache,
+            &job_cache,
+            &mut m2,
+            &mut jobs2,
+        );
+        assert_eq!(m2.dir_scans, 0);
+        assert_eq!(m2.finished_job_cache_hits, 1);
+        assert_eq!(m2.finished_job_parses, 1);
+        assert_eq!(jobs2.len(), 2);
+
+        let within_window_1 = dir_mtime_1 + Duration::from_secs(1);
+        let mut m_window = WtCollectMetrics::default();
+        let mut jobs_window = Vec::new();
+        collect_wt_dir_jobs_with_caches(
+            &wt,
+            now,
+            cutoff,
+            within_window_1,
+            false,
+            &mut HashSet::new(),
+            &mut PlanFileCache::new(),
+            &listing_cache,
+            &job_cache,
+            &mut m_window,
+            &mut jobs_window,
+        );
+        assert_eq!(m_window.dir_scans, 1);
+        assert_eq!(m_window.finished_job_cache_hits, 1);
+        assert_eq!(m_window.finished_job_parses, 1);
+
+        let updated_summary = serde_json::json!({
+            "outcome": "verified",
+            "seconds": 35,
+            "final_message": "updated summary",
+            "commits": [{ "sha": "2222222", "subject": "feat: updated summary title" }],
+            "changed_files": ["src/lib.rs", "src/new.rs"],
+            "insertions": 25,
+            "deletions": 4,
+        });
+        let fin1_summary_path = wt.join("FIN1.json");
+        std::fs::write(
+            &fin1_summary_path,
+            serde_json::to_string(&updated_summary).unwrap(),
+        )
+        .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&fin1_summary_path)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+
+        let mut m3 = WtCollectMetrics::default();
+        let mut jobs3 = Vec::new();
+        collect_wt_dir_jobs_with_caches(
+            &wt,
+            now,
+            cutoff,
+            past_window_1,
+            false,
+            &mut HashSet::new(),
+            &mut PlanFileCache::new(),
+            &listing_cache,
+            &job_cache,
+            &mut m3,
+            &mut jobs3,
+        );
+        assert_eq!(m3.finished_job_cache_hits, 0);
+        assert_eq!(m3.finished_job_parses, 2);
+        assert_eq!(
+            jobs3.iter().find(|j| j.id == "FIN1").unwrap().title,
+            "feat: updated summary title"
+        );
+
+        write_finished_run("FIN2", "feat: second finished run");
+        let dir_mtime_2 = std::fs::metadata(&wt).unwrap().modified().unwrap();
+        let past_window_2 = dir_mtime_2 + WT_LISTING_MTIME_SAFETY_WINDOW + Duration::from_secs(1);
+
+        let mut m4 = WtCollectMetrics::default();
+        let mut jobs4 = Vec::new();
+        collect_wt_dir_jobs_with_caches(
+            &wt,
+            now,
+            cutoff,
+            past_window_2,
+            false,
+            &mut HashSet::new(),
+            &mut PlanFileCache::new(),
+            &listing_cache,
+            &job_cache,
+            &mut m4,
+            &mut jobs4,
+        );
+        assert_eq!(m4.dir_scans, 1);
+        assert_eq!(m4.finished_job_cache_hits, 1);
+        assert_eq!(m4.finished_job_parses, 2);
+        assert_eq!(jobs4.len(), 3);
+        assert_eq!(
+            jobs4.iter().find(|j| j.id == "FIN2").unwrap().title,
+            "feat: second finished run"
+        );
+
+        let mut m5 = WtCollectMetrics::default();
+        let mut jobs5 = Vec::new();
+        collect_wt_dir_jobs_with_caches(
+            &wt,
+            now,
+            cutoff,
+            past_window_2,
+            false,
+            &mut HashSet::new(),
+            &mut PlanFileCache::new(),
+            &listing_cache,
+            &job_cache,
+            &mut m5,
+            &mut jobs5,
+        );
+        assert_eq!(m5.dir_scans, 0);
+        assert_eq!(m5.finished_job_cache_hits, 2);
+        assert_eq!(m5.finished_job_parses, 1);
+        assert_eq!(jobs5.len(), 3);
     }
 }
