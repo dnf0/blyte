@@ -2405,9 +2405,12 @@ fn file_mtime_older_than(
         return Ok(true);
     }
     let threshold = std::time::Duration::from_secs(days.saturating_mul(86400));
-    let age = now
-        .duration_since(mtime)
-        .unwrap_or(std::time::Duration::ZERO);
+    let age = now.duration_since(mtime).map_err(|e| {
+        format!(
+            "modification time of {} is in the future: {e}",
+            path.display()
+        )
+    })?;
     Ok(age > threshold)
 }
 
@@ -3110,6 +3113,41 @@ fn prune_kept_worktree_caches(
     (freed, had_errors)
 }
 
+fn canonicalize_worktree_path(path: &Path) -> Result<PathBuf, String> {
+    path.canonicalize()
+        .map_err(|e| format!("cannot resolve worktree path {}: {e}", path.display()))
+}
+
+fn canonicalize_worktree_if_present(path: &Path) -> Result<Option<PathBuf>, String> {
+    match path.canonicalize() {
+        Ok(canon) => Ok(Some(canon)),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(path)
+                    .is_err_and(|meta_err| meta_err.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(format!(
+            "cannot resolve worktree path {}: {e}",
+            path.display()
+        )),
+    }
+}
+
+fn should_delete_session_branch(
+    ctx: &mut CleanContext<'_>,
+    is_abandoned_edit: bool,
+    branch: &str,
+) -> Result<bool, String> {
+    if is_abandoned_edit {
+        ctx.is_branch_merged_checked(branch)
+            .map_err(|err| format!("cannot check merge status of branch {branch}: {err}"))
+    } else {
+        Ok(true)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn clean_repo_internal(
     root: &Path,
@@ -3285,6 +3323,18 @@ fn clean_repo_internal(
                         continue;
                     }
 
+                    let wt_canon = match canonicalize_worktree_path(&wt_path) {
+                        Ok(path) => path,
+                        Err(err) => {
+                            eprintln!("error: {err}");
+                            had_errors = true;
+                            if !quiet {
+                                println!("kept .wt/{id} (cannot resolve worktree path)");
+                            }
+                            continue;
+                        }
+                    };
+
                     let had_prior_record = crate::removal_record::path(root, &id).exists();
                     if let Err(err) =
                         crate::removal_record::record_removal(root, &id, &removal_reason)
@@ -3320,8 +3370,7 @@ fn clean_repo_internal(
                     };
 
                     if removed_ok {
-                        removed_wt_paths
-                            .insert(wt_path.canonicalize().unwrap_or_else(|_| wt_path.clone()));
+                        removed_wt_paths.insert(wt_canon);
                         freed_bytes += size;
                         removed_worktrees += 1;
                         if !quiet {
@@ -3444,13 +3493,6 @@ fn clean_repo_internal(
                             RemovalReason::CombineCompleted(_) => removal_reason.to_string(),
                             _ => "merged".to_string(),
                         };
-                        let should_delete_branch = |ctx: &mut CleanContext<'_>, branch: &str| {
-                            if is_abandoned_edit {
-                                ctx.is_branch_merged_checked(branch).unwrap_or(false)
-                            } else {
-                                true
-                            }
-                        };
                         if dry_run {
                             removed_wt_paths.insert(wt_canon.clone());
                             if !quiet {
@@ -3458,18 +3500,32 @@ fn clean_repo_internal(
                                     "would remove {display_path} ({removal_reason}, {})",
                                     format_size(size)
                                 );
-                                if let Some(ref branch_name) = wt.branch {
-                                    if !branch_checked_out_elsewhere(
-                                        &all_worktrees,
-                                        &removed_wt_paths,
-                                        &wt_canon,
+                            }
+                            if let Some(ref branch_name) = wt.branch {
+                                if !branch_checked_out_elsewhere(
+                                    &all_worktrees,
+                                    &removed_wt_paths,
+                                    &wt_canon,
+                                    branch_name,
+                                ) && ctx.get_branch_tip(branch_name).is_some()
+                                {
+                                    match should_delete_session_branch(
+                                        &mut ctx,
+                                        is_abandoned_edit,
                                         branch_name,
-                                    ) && ctx.get_branch_tip(branch_name).is_some()
-                                        && should_delete_branch(&mut ctx, branch_name)
-                                    {
-                                        println!(
-                                            "would delete branch {branch_name} ({branch_reason})"
-                                        );
+                                    ) {
+                                        Ok(true) => {
+                                            if !quiet {
+                                                println!(
+                                                    "would delete branch {branch_name} ({branch_reason})"
+                                                );
+                                            }
+                                        }
+                                        Ok(false) => {}
+                                        Err(err) => {
+                                            eprintln!("error: {err}");
+                                            had_errors = true;
+                                        }
                                     }
                                 }
                             }
@@ -3537,32 +3593,45 @@ fn clean_repo_internal(
                                         &wt_canon,
                                         branch_name,
                                     ) && ctx.get_branch_tip(branch_name).is_some()
-                                        && should_delete_branch(&mut ctx, branch_name)
                                     {
-                                        let del_out = std::process::Command::new("git")
-                                            .args(["branch", "-D", branch_name])
-                                            .current_dir(root)
-                                            .output();
-                                        match del_out {
-                                            Ok(o) if o.status.success() => {
-                                                ctx.remove_branch(branch_name);
-                                                if !quiet {
-                                                    println!(
-                                                        "deleted branch {branch_name} ({branch_reason})"
-                                                    );
+                                        match should_delete_session_branch(
+                                            &mut ctx,
+                                            is_abandoned_edit,
+                                            branch_name,
+                                        ) {
+                                            Ok(true) => {
+                                                let del_out = std::process::Command::new("git")
+                                                    .args(["branch", "-D", branch_name])
+                                                    .current_dir(root)
+                                                    .output();
+                                                match del_out {
+                                                    Ok(o) if o.status.success() => {
+                                                        ctx.remove_branch(branch_name);
+                                                        if !quiet {
+                                                            println!(
+                                                                "deleted branch {branch_name} ({branch_reason})"
+                                                            );
+                                                        }
+                                                    }
+                                                    Ok(o) => {
+                                                        eprintln!(
+                                                            "error: could not delete branch {branch_name}: {}",
+                                                            String::from_utf8_lossy(&o.stderr)
+                                                                .trim()
+                                                        );
+                                                        had_errors = true;
+                                                    }
+                                                    Err(e) => {
+                                                        eprintln!(
+                                                            "error: could not delete branch {branch_name}: {e}"
+                                                        );
+                                                        had_errors = true;
+                                                    }
                                                 }
                                             }
-                                            Ok(o) => {
-                                                eprintln!(
-                                                    "error: could not delete branch {branch_name}: {}",
-                                                    String::from_utf8_lossy(&o.stderr).trim()
-                                                );
-                                                had_errors = true;
-                                            }
-                                            Err(e) => {
-                                                eprintln!(
-                                                    "error: could not delete branch {branch_name}: {e}"
-                                                );
+                                            Ok(false) => {}
+                                            Err(err) => {
+                                                eprintln!("error: {err}");
                                                 had_errors = true;
                                             }
                                         }
@@ -3695,15 +3764,29 @@ fn sweep_orphaned_wip_branches(
         if preexisting_wt_ids.contains(id) || wt_dir.join(id).exists() {
             continue;
         }
-        let checked_out = all_worktrees.iter().any(|wt| {
-            if !wt.path.exists() {
-                return false;
+        let mut checked_out = false;
+        let mut canon_failed = false;
+        for wt in all_worktrees {
+            if wt.branch.as_deref() != Some(branch_name.as_str()) {
+                continue;
             }
-            let wt_canon = wt.path.canonicalize().unwrap_or_else(|_| wt.path.clone());
-            !removed_wt_paths.contains(&wt_canon)
-                && wt.branch.as_deref() == Some(branch_name.as_str())
-        });
-        if checked_out || is_run_record_active(root, id) {
+            match canonicalize_worktree_if_present(&wt.path) {
+                Ok(Some(wt_canon)) => {
+                    if !removed_wt_paths.contains(&wt_canon) {
+                        checked_out = true;
+                        break;
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("error: {err} (while checking branch {branch_name})");
+                    had_errors = true;
+                    canon_failed = true;
+                    break;
+                }
+            }
+        }
+        if checked_out || canon_failed || is_run_record_active(root, id) {
             continue;
         }
 
@@ -3787,16 +3870,31 @@ fn sweep_expired_passed_trees(
     dry_run: bool,
     quiet: bool,
 ) -> (u64, bool) {
+    match sweep_expired_passed_trees_inner(root, now, dry_run, quiet) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("error: {err}");
+            (0, true)
+        }
+    }
+}
+
+fn sweep_expired_passed_trees_inner(
+    root: &Path,
+    now: std::time::SystemTime,
+    dry_run: bool,
+    quiet: bool,
+) -> Result<(u64, bool), String> {
     let passed_dir = root.join(".wt").join("passed");
     let entries = match std::fs::read_dir(&passed_dir) {
         Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, false)),
         Err(e) => {
-            eprintln!("error: could not read {}: {e}", passed_dir.display());
-            return (0, true);
+            return Err(format!("could not read {}: {e}", passed_dir.display()));
         }
     };
-    let now_secs = unix_secs_from_system_time(now).unwrap_or(0);
+    let now_secs = unix_secs_from_system_time(now)
+        .map_err(|e| format!("cannot sweep {}: {e}", passed_dir.display()))?;
     let mut freed_bytes = 0u64;
     let mut had_errors = false;
     let mut removed_count = 0usize;
@@ -3860,7 +3958,7 @@ fn sweep_expired_passed_trees(
         );
     }
 
-    (freed_bytes, had_errors)
+    Ok((freed_bytes, had_errors))
 }
 
 fn truncate_log_file_if_oversized(log_path: &Path, max_bytes: u64, dry_run: bool) -> (u64, bool) {
@@ -4368,20 +4466,37 @@ pub fn ensure_disk_space_or_prune_caches_to<W: std::io::Write>(
     ensure_disk_space_or_prune_caches_with(main_root, threshold, available_disk_bytes, notice_out)
 }
 
-fn cross_repo_candidates(main_root: &Path) -> Vec<PathBuf> {
-    if std::env::var_os("BLYTE_STATE_DIR").is_none() && crate::registry::is_transient(main_root) {
-        return Vec::new();
+fn filter_cross_repo_candidates(
+    main_root: &Path,
+    repos: &[PathBuf],
+) -> Result<Vec<PathBuf>, String> {
+    let main_canon = main_root.canonicalize().map_err(|e| {
+        format!(
+            "cannot resolve repository root {}: {e}",
+            main_root.display()
+        )
+    })?;
+    let mut candidates = Vec::new();
+    for repo in repos {
+        let repo_canon = repo.canonicalize().map_err(|e| {
+            format!(
+                "cannot resolve registered repository {}: {e}",
+                repo.display()
+            )
+        })?;
+        if repo_canon != main_canon {
+            candidates.push(repo.clone());
+        }
     }
-    let main_canon = main_root
-        .canonicalize()
-        .unwrap_or_else(|_| main_root.to_path_buf());
-    crate::registry::registered()
-        .into_iter()
-        .filter(|repo| {
-            let repo_canon = repo.canonicalize().unwrap_or_else(|_| repo.clone());
-            repo_canon != main_canon
-        })
-        .collect()
+    Ok(candidates)
+}
+
+fn cross_repo_candidates(main_root: &Path) -> Result<Vec<PathBuf>, String> {
+    if std::env::var_os("BLYTE_STATE_DIR").is_none() && crate::registry::is_transient(main_root) {
+        return Ok(Vec::new());
+    }
+    let repos = crate::registry::registered();
+    filter_cross_repo_candidates(main_root, &repos)
 }
 
 /// Injectable low-disk auto-prune guard used by [`ensure_disk_space_or_prune_caches`] and tests.
@@ -4395,7 +4510,10 @@ where
     F: FnMut(&Path) -> Result<u64, String>,
     W: std::io::Write,
 {
-    let extra_repos = cross_repo_candidates(main_root);
+    if min_free_bytes == 0 {
+        return Ok(());
+    }
+    let extra_repos = cross_repo_candidates(main_root)?;
     ensure_disk_space_or_prune_caches_with_repos(
         main_root,
         &extra_repos,
@@ -4447,11 +4565,19 @@ where
     };
 
     if available_after < min_free_bytes && !extra_repos.is_empty() {
-        let main_canon = main_root
-            .canonicalize()
-            .unwrap_or_else(|_| main_root.to_path_buf());
+        let main_canon = main_root.canonicalize().map_err(|e| {
+            format!(
+                "cannot resolve repository root {}: {e}",
+                main_root.display()
+            )
+        })?;
         for repo in extra_repos {
-            let repo_canon = repo.canonicalize().unwrap_or_else(|_| repo.clone());
+            let repo_canon = repo.canonicalize().map_err(|e| {
+                format!(
+                    "cannot resolve registered repository {}: {e}",
+                    repo.display()
+                )
+            })?;
             if repo_canon == main_canon {
                 continue;
             }
@@ -7489,5 +7615,304 @@ mod tests {
         assert_eq!(after_force, None);
         assert!(ctx_force.is_some());
         assert_eq!(cache.lock().unwrap().merge_base_checks(), 3);
+    }
+
+    #[test]
+    fn file_mtime_older_than_rejects_future_mtime() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("record.json");
+        std::fs::write(&file, "{}").unwrap();
+        let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let earlier_now = mtime - std::time::Duration::from_secs(60);
+
+        let err = super::file_mtime_older_than(&file, 7, earlier_now)
+            .expect_err("future mtime must return an error");
+        assert!(
+            err.contains(&file.display().to_string()),
+            "error must name file path: {err}"
+        );
+        assert!(
+            err.contains("in the future"),
+            "error must explain future mtime: {err}"
+        );
+    }
+
+    #[test]
+    fn canonicalize_worktree_path_fails_on_missing_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing = tmp.path().join(".wt").join("MISSING_WT");
+
+        let err = super::canonicalize_worktree_path(&missing)
+            .expect_err("missing worktree path must return an error");
+        assert!(
+            err.contains(&missing.display().to_string()),
+            "error must name missing worktree path: {err}"
+        );
+    }
+
+    #[test]
+    fn should_delete_session_branch_propagates_merge_check_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(root.join("base.txt"), "base\n").unwrap();
+        run_git(&["add", "base.txt"]);
+        run_git(&["commit", "--no-gpg-sign", "-m", "initial"]);
+
+        let wt_dir = root.join(".wt");
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        let edit_wt = wt_dir.join("EDIT1");
+        run_git(&[
+            "worktree",
+            "add",
+            "-b",
+            "wip/EDIT1",
+            edit_wt.to_str().unwrap(),
+        ]);
+        std::fs::write(edit_wt.join("change.txt"), "edit\n").unwrap();
+        let out = std::process::Command::new("git")
+            .args(["add", "change.txt"])
+            .current_dir(&edit_wt)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let out = std::process::Command::new("git")
+            .args(["commit", "--no-gpg-sign", "-m", "unmerged edit"])
+            .current_dir(&edit_wt)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        std::fs::write(wt_dir.join("EDIT1.edit.json"), "{}").unwrap();
+        std::fs::write(
+            wt_dir.join("CHILD1.start.json"),
+            r#"{"base":"wip/EDIT1","started_at":1}"#,
+        )
+        .unwrap();
+        std::fs::write(wt_dir.join("CHILD1.verdict.json"), "not valid json").unwrap();
+
+        let mut ctx = super::CleanContext::new(root);
+        let err = super::should_delete_session_branch(&mut ctx, true, "wip/EDIT1")
+            .expect_err("corrupt child verdict must fail branch merge check");
+        assert!(
+            err.contains("wip/EDIT1"),
+            "error must name branch wip/EDIT1: {err}"
+        );
+        assert!(
+            err.contains("CHILD1.verdict.json"),
+            "error must name unreadable verdict file: {err}"
+        );
+
+        let dry_stats =
+            super::clean_repo_with_options(root, 0, true, None, true, 0, Some(Ok(Vec::new())));
+        assert!(
+            dry_stats.had_errors,
+            "dry-run clean must report merge check error"
+        );
+
+        let stats =
+            super::clean_repo_with_options(root, 0, false, None, true, 0, Some(Ok(Vec::new())));
+        assert!(stats.had_errors, "clean must report merge check error");
+        let branch_check = std::process::Command::new("git")
+            .args(["rev-parse", "--verify", "refs/heads/wip/EDIT1"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            branch_check.status.success(),
+            "branch wip/EDIT1 must not be deleted when merge check errors"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_orphaned_wip_branches_fails_loudly_on_unresolvable_worktree_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(root.join("base.txt"), "base\n").unwrap();
+        run_git(&["add", "base.txt"]);
+        run_git(&["commit", "--no-gpg-sign", "-m", "initial"]);
+        run_git(&["branch", "wip/ORPHAN"]);
+
+        let broken_link = root.join("broken-wt");
+        std::os::unix::fs::symlink(root.join("missing-target"), &broken_link).unwrap();
+
+        let err = super::canonicalize_worktree_if_present(&broken_link)
+            .expect_err("broken symlink worktree path must return an error");
+        assert!(
+            err.contains(&broken_link.display().to_string()),
+            "error must name unresolvable worktree path: {err}"
+        );
+
+        let all_worktrees = vec![super::GitWorktreeInfo {
+            path: broken_link,
+            head_sha: None,
+            branch: Some("wip/ORPHAN".to_string()),
+            is_bare: false,
+        }];
+        let mut ctx = super::CleanContext::new(root);
+        let had_errors = super::sweep_orphaned_wip_branches(
+            root,
+            &mut ctx,
+            &all_worktrees,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            None,
+            false,
+            true,
+        );
+        assert!(
+            had_errors,
+            "sweep must report an error when a worktree path cannot be resolved"
+        );
+        let branch_check = std::process::Command::new("git")
+            .args(["rev-parse", "--verify", "refs/heads/wip/ORPHAN"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            branch_check.status.success(),
+            "wip/ORPHAN must not be deleted when its worktree path cannot be resolved"
+        );
+    }
+
+    #[test]
+    fn sweep_expired_passed_trees_fails_loudly_when_now_before_unix_epoch() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let passed_dir = tmp.path().join(".wt").join("passed");
+        std::fs::create_dir_all(&passed_dir).unwrap();
+        let entry = passed_dir.join("entry.json");
+        std::fs::write(&entry, r#"{"ts":1}"#).unwrap();
+
+        let pre_epoch = std::time::UNIX_EPOCH - std::time::Duration::from_secs(60);
+        let err = super::sweep_expired_passed_trees_inner(tmp.path(), pre_epoch, false, true)
+            .expect_err("pre-epoch clock must return an error");
+        assert!(
+            err.contains(&passed_dir.display().to_string()),
+            "error must name passed directory: {err}"
+        );
+        assert!(
+            err.contains("UNIX_EPOCH"),
+            "error must explain UNIX_EPOCH failure: {err}"
+        );
+
+        let (freed, had_errors) =
+            super::sweep_expired_passed_trees(tmp.path(), pre_epoch, false, true);
+        assert_eq!(freed, 0);
+        assert!(had_errors);
+        assert!(
+            entry.exists(),
+            "passed tree entry must not be deleted on clock error"
+        );
+    }
+
+    #[test]
+    fn filter_cross_repo_candidates_fails_on_unresolvable_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let existing_main = tmp.path().join("main");
+        let existing_other = tmp.path().join("other");
+        std::fs::create_dir_all(&existing_main).unwrap();
+        std::fs::create_dir_all(&existing_other).unwrap();
+
+        let missing_main = tmp.path().join("missing-main");
+        let err_main = super::filter_cross_repo_candidates(
+            &missing_main,
+            std::slice::from_ref(&existing_other),
+        )
+        .expect_err("missing main_root must fail");
+        assert!(
+            err_main.contains(&missing_main.display().to_string()),
+            "error must name missing main_root: {err_main}"
+        );
+
+        let missing_repo = tmp.path().join("missing-repo");
+        let err_repo = super::filter_cross_repo_candidates(
+            &existing_main,
+            std::slice::from_ref(&missing_repo),
+        )
+        .expect_err("missing registered repo must fail");
+        assert!(
+            err_repo.contains(&missing_repo.display().to_string()),
+            "error must name missing registered repo: {err_repo}"
+        );
+    }
+
+    #[test]
+    fn ensure_disk_space_with_repos_fails_on_unresolvable_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let existing_main = tmp.path().join("main");
+        let existing_extra = tmp.path().join("extra");
+        std::fs::create_dir_all(&existing_main).unwrap();
+        std::fs::create_dir_all(&existing_extra).unwrap();
+
+        let missing_main = tmp.path().join("missing-main");
+        let mut notice = Vec::new();
+        let err_main = super::ensure_disk_space_or_prune_caches_with_repos(
+            &missing_main,
+            std::slice::from_ref(&existing_extra),
+            super::DEFAULT_MIN_FREE_BYTES,
+            |_p| Ok(super::GIB_BYTES),
+            &mut notice,
+        )
+        .expect_err("missing main_root must fail when pruning extra repos");
+        assert!(
+            err_main.contains(&missing_main.display().to_string()),
+            "error must name missing main_root: {err_main}"
+        );
+
+        let missing_extra = tmp.path().join("missing-extra");
+        let err_extra = super::ensure_disk_space_or_prune_caches_with_repos(
+            &existing_main,
+            std::slice::from_ref(&missing_extra),
+            super::DEFAULT_MIN_FREE_BYTES,
+            |_p| Ok(super::GIB_BYTES),
+            &mut notice,
+        )
+        .expect_err("missing extra repo must fail");
+        assert!(
+            err_extra.contains(&missing_extra.display().to_string()),
+            "error must name missing extra repo: {err_extra}"
+        );
     }
 }
