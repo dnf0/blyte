@@ -1524,6 +1524,500 @@ pub struct StreamSnapshot {
     pub background_shells: Vec<StreamingShell>,
 }
 
+/// Maximum age in seconds for a peer link to remain visible (4 hours).
+pub const PEER_LINK_RECENCY_WINDOW_SECS: u64 = 4 * 60 * 60;
+/// Maximum character count for a single-line peer link preview.
+pub const PEER_LINK_PREVIEW_MAX_CHARS: usize = 80;
+
+/// Aggregate direction of recent `tell` messages exchanged with a peer surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerLinkDirection {
+    Sent,
+    Received,
+    Both,
+}
+
+/// Direction of the single most recent `tell` message exchanged with a peer surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerLinkLastDirection {
+    Sent,
+    Received,
+}
+
+/// Summary of recent `tell` exchanges between the active surface and one peer surface.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PeerLink {
+    #[serde(default)]
+    pub surface_id: Option<String>,
+    pub name: String,
+    pub direction: PeerLinkDirection,
+    pub last_at: u64,
+    pub last_direction: PeerLinkLastDirection,
+    pub preview: String,
+}
+
+/// Formats a message preview as a single whitespace-collapsed line of at most
+/// [`PEER_LINK_PREVIEW_MAX_CHARS`] characters.
+pub fn format_peer_link_preview(text: &str) -> String {
+    let normalized = text.replace(" ↵ ", " ");
+    let collapsed = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= PEER_LINK_PREVIEW_MAX_CHARS {
+        return collapsed;
+    }
+    let mut out: String = collapsed
+        .chars()
+        .take(PEER_LINK_PREVIEW_MAX_CHARS.saturating_sub(1))
+        .collect();
+    while out.ends_with(char::is_whitespace) {
+        out.pop();
+    }
+    out.push('…');
+    out
+}
+
+fn is_valid_surface_id(candidate: &str) -> bool {
+    blyte_agent::sandbox::validate_surface_id(candidate).is_ok()
+}
+
+fn decode_json_string_prefix(raw: &str) -> String {
+    let mut out = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            break;
+        }
+        if ch == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('/') => out.push('/'),
+                Some('b') => out.push('\u{0008}'),
+                Some('f') => out.push('\u{000C}'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('u') => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        if let Some(h) = chars.next() {
+                            hex.push(h);
+                        }
+                    }
+                    if hex.len() == 4 {
+                        if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                            if let Some(decoded) = char::from_u32(code) {
+                                out.push(decoded);
+                            }
+                        }
+                    }
+                }
+                Some(other) => out.push(other),
+                None => break,
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    if out.ends_with('…') && !raw.contains('"') {
+        out.pop();
+    }
+    out
+}
+
+fn extract_json_string_field(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut search_start = 0;
+    while let Some(rel) = raw[search_start..].find(&needle) {
+        let after_key = search_start + rel + needle.len();
+        let rest = raw[after_key..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let value_rest = after_colon.trim_start();
+            if let Some(after_quote) = value_rest.strip_prefix('"') {
+                return Some(decode_json_string_prefix(after_quote));
+            }
+        }
+        search_start = after_key;
+    }
+    None
+}
+
+struct ParsedTellInput {
+    name: Option<String>,
+    folder: Option<String>,
+    message: String,
+}
+
+fn parse_tell_input(input: &str) -> Option<ParsedTellInput> {
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(input) {
+        let name = map
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let folder = map
+            .get("folder")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let message = map
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        return Some(ParsedTellInput {
+            name,
+            folder,
+            message,
+        });
+    }
+    let name = extract_json_string_field(input, "name")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let folder = extract_json_string_field(input, "folder")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let message = extract_json_string_field(input, "message").unwrap_or_default();
+    if name.is_none() && folder.is_none() && message.is_empty() {
+        return None;
+    }
+    Some(ParsedTellInput {
+        name,
+        folder,
+        message,
+    })
+}
+
+fn parse_tell_summary_target(summary: &str) -> Option<String> {
+    let trimmed = summary.trim();
+    if let Some(rest) = trimmed.strip_prefix("delivered to ") {
+        let target = rest.trim();
+        if !target.is_empty() {
+            return Some(target.to_string());
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("held by ") {
+        let target = rest.split(':').next().unwrap_or("").trim();
+        if !target.is_empty() {
+            return Some(target.to_string());
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("started surface ") {
+        let target = rest.split(" in ").next().unwrap_or("").trim();
+        if !target.is_empty() {
+            return Some(target.to_string());
+        }
+    }
+    None
+}
+
+fn folder_fallback_name(folder: &str) -> Option<String> {
+    Path::new(folder)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+struct PeerLinkAcc {
+    surface_id: Option<String>,
+    name: String,
+    has_sent: bool,
+    has_received: bool,
+    last_at: u64,
+    last_seq: u64,
+    last_direction: PeerLinkLastDirection,
+    preview: String,
+}
+
+fn resolve_peer_identity(
+    mut surface_id: Option<String>,
+    mut name: Option<String>,
+    known_ids_by_name: &HashMap<String, String>,
+    known_names_by_id: &HashMap<String, String>,
+) -> Option<(Option<String>, String)> {
+    if let Some(ref raw_name) = name {
+        if is_valid_surface_id(raw_name) {
+            if surface_id.is_none() {
+                surface_id = Some(raw_name.clone());
+            }
+            if let Some(resolved_name) = known_names_by_id.get(raw_name) {
+                name = Some(resolved_name.clone());
+            }
+        }
+    }
+    if surface_id.is_none() {
+        if let Some(ref n) = name {
+            if let Some(id) = known_ids_by_name.get(n) {
+                surface_id = Some(id.clone());
+            }
+        }
+    }
+    if let Some(ref id) = surface_id {
+        let name_missing_or_id = name
+            .as_deref()
+            .is_none_or(|n| n.is_empty() || n == id.as_str());
+        if name_missing_or_id {
+            if let Some(resolved_name) = known_names_by_id.get(id) {
+                name = Some(resolved_name.clone());
+            }
+        }
+    }
+    let final_name = match name.filter(|s| !s.is_empty()) {
+        Some(n) => n,
+        None => surface_id.clone()?,
+    };
+    Some((surface_id, final_name))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_peer_exchange(
+    links: &mut Vec<PeerLinkAcc>,
+    surface_id: Option<String>,
+    name: String,
+    direction: PeerLinkLastDirection,
+    ts: u64,
+    seq: u64,
+    preview: String,
+    self_id: Option<&str>,
+    self_name: Option<&str>,
+) {
+    if let Some(sid) = self_id {
+        if surface_id.as_deref() == Some(sid) || name == sid {
+            return;
+        }
+    }
+    if let Some(sname) = self_name {
+        if name == sname {
+            return;
+        }
+    }
+    let existing_idx = links.iter().position(|acc| {
+        if let (Some(ref a), Some(ref b)) = (&acc.surface_id, &surface_id) {
+            if a == b {
+                return true;
+            }
+        }
+        acc.name == name
+    });
+    if let Some(idx) = existing_idx {
+        let acc = &mut links[idx];
+        if acc.surface_id.is_none() && surface_id.is_some() {
+            acc.surface_id = surface_id;
+        }
+        if is_valid_surface_id(&acc.name) && !is_valid_surface_id(&name) {
+            acc.name = name;
+        }
+        match direction {
+            PeerLinkLastDirection::Sent => acc.has_sent = true,
+            PeerLinkLastDirection::Received => acc.has_received = true,
+        }
+        if ts > acc.last_at || (ts == acc.last_at && seq >= acc.last_seq) {
+            acc.last_at = ts;
+            acc.last_seq = seq;
+            acc.last_direction = direction;
+            acc.preview = preview;
+        }
+    } else {
+        links.push(PeerLinkAcc {
+            surface_id,
+            name,
+            has_sent: matches!(direction, PeerLinkLastDirection::Sent),
+            has_received: matches!(direction, PeerLinkLastDirection::Received),
+            last_at: ts,
+            last_seq: seq,
+            last_direction: direction,
+            preview,
+        });
+    }
+}
+
+struct PendingTellCall {
+    seq: u64,
+    ts: u64,
+    input: ParsedTellInput,
+}
+
+fn resolve_outgoing_tell_target(
+    input: &ParsedTellInput,
+    summary: Option<&str>,
+    known_ids_by_name: &HashMap<String, String>,
+    known_names_by_id: &HashMap<String, String>,
+) -> Option<(Option<String>, String)> {
+    let mut surface_id: Option<String> = None;
+    let mut name: Option<String> = None;
+    if let Some(ref input_name) = input.name {
+        if is_valid_surface_id(input_name) {
+            surface_id = Some(input_name.clone());
+        } else {
+            name = Some(input_name.clone());
+        }
+    }
+    if let Some(summary_str) = summary {
+        if let Some(summary_target) = parse_tell_summary_target(summary_str) {
+            if is_valid_surface_id(&summary_target) {
+                if surface_id.is_none() {
+                    surface_id = Some(summary_target);
+                }
+            } else {
+                name = Some(summary_target);
+            }
+        }
+    }
+    if name.is_none() && surface_id.is_none() {
+        if let Some(ref folder) = input.folder {
+            name = folder_fallback_name(folder);
+        }
+    }
+    resolve_peer_identity(surface_id, name, known_ids_by_name, known_names_by_id)
+}
+
+fn extract_peer_links_with_identities(
+    entries: &[Entry],
+    now: u64,
+    self_id: Option<&str>,
+    self_name: Option<&str>,
+    known_ids_by_name: &HashMap<String, String>,
+    known_names_by_id: &HashMap<String, String>,
+) -> Vec<PeerLink> {
+    let mut accs: Vec<PeerLinkAcc> = Vec::new();
+    let mut pending_tells: VecDeque<PendingTellCall> = VecDeque::new();
+
+    for entry in entries {
+        match &entry.body {
+            EntryBody::PeerMessage {
+                from_name, text, ..
+            } => {
+                if now.saturating_sub(entry.ts) > PEER_LINK_RECENCY_WINDOW_SECS {
+                    continue;
+                }
+                let trimmed_from = from_name.trim();
+                if trimmed_from.is_empty() {
+                    continue;
+                }
+                if let Some((surface_id, name)) = resolve_peer_identity(
+                    None,
+                    Some(trimmed_from.to_string()),
+                    known_ids_by_name,
+                    known_names_by_id,
+                ) {
+                    record_peer_exchange(
+                        &mut accs,
+                        surface_id,
+                        name,
+                        PeerLinkLastDirection::Received,
+                        entry.ts,
+                        entry.seq,
+                        format_peer_link_preview(text),
+                        self_id,
+                        self_name,
+                    );
+                }
+            }
+            EntryBody::ToolStarted { name, input } if name == "tell" => {
+                if let Some(parsed) = parse_tell_input(input) {
+                    pending_tells.push_back(PendingTellCall {
+                        seq: entry.seq,
+                        ts: entry.ts,
+                        input: parsed,
+                    });
+                }
+            }
+            EntryBody::ToolFinished {
+                name,
+                summary,
+                is_error,
+                ..
+            } if name == "tell" => {
+                let Some(pending) = pending_tells.pop_front() else {
+                    continue;
+                };
+                if *is_error {
+                    continue;
+                }
+                if now.saturating_sub(entry.ts) > PEER_LINK_RECENCY_WINDOW_SECS {
+                    continue;
+                }
+                if let Some((surface_id, peer_name)) = resolve_outgoing_tell_target(
+                    &pending.input,
+                    Some(summary),
+                    known_ids_by_name,
+                    known_names_by_id,
+                ) {
+                    record_peer_exchange(
+                        &mut accs,
+                        surface_id,
+                        peer_name,
+                        PeerLinkLastDirection::Sent,
+                        entry.ts,
+                        entry.seq,
+                        format_peer_link_preview(&pending.input.message),
+                        self_id,
+                        self_name,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for pending in pending_tells {
+        if now.saturating_sub(pending.ts) > PEER_LINK_RECENCY_WINDOW_SECS {
+            continue;
+        }
+        if let Some((surface_id, peer_name)) =
+            resolve_outgoing_tell_target(&pending.input, None, known_ids_by_name, known_names_by_id)
+        {
+            record_peer_exchange(
+                &mut accs,
+                surface_id,
+                peer_name,
+                PeerLinkLastDirection::Sent,
+                pending.ts,
+                pending.seq,
+                format_peer_link_preview(&pending.input.message),
+                self_id,
+                self_name,
+            );
+        }
+    }
+
+    let mut links: Vec<PeerLink> = accs
+        .into_iter()
+        .map(|acc| PeerLink {
+            surface_id: acc.surface_id,
+            name: acc.name,
+            direction: match (acc.has_sent, acc.has_received) {
+                (true, true) => PeerLinkDirection::Both,
+                (true, false) => PeerLinkDirection::Sent,
+                (false, true) => PeerLinkDirection::Received,
+                (false, false) => PeerLinkDirection::Received,
+            },
+            last_at: acc.last_at,
+            last_direction: acc.last_direction,
+            preview: acc.preview,
+        })
+        .collect();
+    links.sort_by(|a, b| b.last_at.cmp(&a.last_at).then_with(|| a.name.cmp(&b.name)));
+    links
+}
+
+/// Derives recent peer links within [`PEER_LINK_RECENCY_WINDOW_SECS`] from session log entries.
+pub fn extract_peer_links(
+    entries: &[Entry],
+    now: u64,
+    self_id: Option<&str>,
+    self_name: Option<&str>,
+) -> Vec<PeerLink> {
+    let empty_ids = HashMap::new();
+    let empty_names = HashMap::new();
+    extract_peer_links_with_identities(entries, now, self_id, self_name, &empty_ids, &empty_names)
+}
+
 /// Live streaming events broadcast to connected SSE subscribers during an active turn or shell command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamEvent {
@@ -1567,6 +2061,7 @@ pub enum StreamEvent {
     SummaryUpdated {
         updated_at: Option<u64>,
     },
+    PeerLinksUpdated,
 }
 
 const STREAM_SUBSCRIBER_CAPACITY: usize = 1024;
@@ -3005,6 +3500,8 @@ struct SessionState {
     last_seen: Option<Instant>,
     notification_state_path: Option<PathBuf>,
     persisted_unread_reply: bool,
+    known_peer_ids_by_name: HashMap<String, String>,
+    known_peer_names_by_id: HashMap<String, String>,
 }
 
 impl SessionState {
@@ -3358,6 +3855,8 @@ impl Shared {
                 last_seen: None,
                 notification_state_path: None,
                 persisted_unread_reply: false,
+                known_peer_ids_by_name: HashMap::new(),
+                known_peer_names_by_id: HashMap::new(),
             }),
             stream_hub: Arc::new(Mutex::new(StreamHub::new())),
             activity_hook: Mutex::new(None),
@@ -3509,6 +4008,8 @@ impl Shared {
             last_seen: None,
             notification_state_path,
             persisted_unread_reply: persisted_notification.unread_reply,
+            known_peer_ids_by_name: HashMap::new(),
+            known_peer_names_by_id: HashMap::new(),
         };
         if had_entries {
             let notice = match resume_memory {
@@ -3715,6 +4216,12 @@ impl Shared {
     fn stream_summary_updated(&self, updated_at: Option<u64>) -> Result<(), String> {
         let mut hub = self.lock_stream_hub()?;
         hub.broadcast(StreamEvent::SummaryUpdated { updated_at });
+        Ok(())
+    }
+
+    fn stream_peer_links_updated(&self) -> Result<(), String> {
+        let mut hub = self.lock_stream_hub()?;
+        hub.broadcast(StreamEvent::PeerLinksUpdated);
         Ok(())
     }
 
@@ -4415,32 +4922,36 @@ impl Session {
             return Err("a peer message needs text".to_string());
         }
         let full_prompt = peer_prompt(from_name, from_repository, text);
-        let mut state = self.guard.shared.lock_state();
-        if state.reloading {
-            return Err(RELOAD_IN_PROGRESS_ERR.to_string());
-        }
-        let held = state.effective_peer_count() >= MAX_PEER_TURNS;
-        let queued = state.busy || !state.queue.is_empty();
-        let seq = state.push_entry(EntryBody::PeerMessage {
-            from_name: from_name.to_string(),
-            from_repository: from_repository.to_string(),
-            text: text.to_string(),
-            queued,
-            held,
-        });
-        let request_id = state.next_request_id();
-        state.queue.push_back(QueuedMessage {
-            seq: Some(seq),
-            request_id,
-            prompt: full_prompt,
-            reports: Vec::new(),
-            attachments: Vec::new(),
-            pastes: Vec::new(),
-            peer: Some(from_name.to_string()),
-            origin: QueueOrigin::PeerTell,
-        });
-        self.guard.shared.work_cv.notify_one();
-        self.guard.shared.log_cv.notify_all();
+        let held = {
+            let mut state = self.guard.shared.lock_state();
+            if state.reloading {
+                return Err(RELOAD_IN_PROGRESS_ERR.to_string());
+            }
+            let held = state.effective_peer_count() >= MAX_PEER_TURNS;
+            let queued = state.busy || !state.queue.is_empty();
+            let seq = state.push_entry(EntryBody::PeerMessage {
+                from_name: from_name.to_string(),
+                from_repository: from_repository.to_string(),
+                text: text.to_string(),
+                queued,
+                held,
+            });
+            let request_id = state.next_request_id();
+            state.queue.push_back(QueuedMessage {
+                seq: Some(seq),
+                request_id,
+                prompt: full_prompt,
+                reports: Vec::new(),
+                attachments: Vec::new(),
+                pastes: Vec::new(),
+                peer: Some(from_name.to_string()),
+                origin: QueueOrigin::PeerTell,
+            });
+            self.guard.shared.work_cv.notify_one();
+            self.guard.shared.log_cv.notify_all();
+            held
+        };
+        let _ = self.guard.shared.stream_peer_links_updated();
         Ok(if held {
             PeerDelivery::Held
         } else {
@@ -5100,6 +5611,41 @@ impl Session {
     /// Returns a cloned handle to this surface's [`SurfaceSummaryStore`].
     pub fn summary_store(&self) -> SurfaceSummaryStore {
         self.guard.shared.summary_store.clone()
+    }
+
+    /// Records a resolved `(surface_id, name)` mapping for a peer surface observed during `tell`.
+    pub fn record_peer_identity(&self, surface_id: &str, name: &str) {
+        let id = surface_id.trim();
+        let name = name.trim();
+        if id.is_empty() || name.is_empty() || !is_valid_surface_id(id) {
+            return;
+        }
+        let mut state = self.guard.shared.lock_state();
+        state
+            .known_peer_ids_by_name
+            .insert(name.to_string(), id.to_string());
+        state
+            .known_peer_names_by_id
+            .insert(id.to_string(), name.to_string());
+    }
+
+    /// Returns recent peer links within [`PEER_LINK_RECENCY_WINDOW_SECS`] derived from the
+    /// session log entries and any known peer identities.
+    pub fn peer_links(
+        &self,
+        now: u64,
+        self_id: Option<&str>,
+        self_name: Option<&str>,
+    ) -> Vec<PeerLink> {
+        let state = self.guard.shared.lock_state();
+        extract_peer_links_with_identities(
+            &state.entries,
+            now,
+            self_id,
+            self_name,
+            &state.known_peer_ids_by_name,
+            &state.known_peer_names_by_id,
+        )
     }
 
     /// Queues a lightweight internal turn asking the surface model to refresh the rolling summary.
@@ -6840,12 +7386,26 @@ fn worker_loop(mut runner: Box<dyn PromptRunner>, shared: Arc<Shared>) {
                         }
                         _ => {}
                     }
-                    let mut state = emit_shared.lock_state();
-                    if let EntryBody::Turn { input_tokens, .. } = &body {
-                        state.last_input_tokens = *input_tokens;
+                    let is_peer_link_update = match &body {
+                        EntryBody::PeerMessage { .. } => true,
+                        EntryBody::ToolFinished {
+                            name,
+                            is_error: false,
+                            ..
+                        } => name == "tell",
+                        _ => false,
+                    };
+                    {
+                        let mut state = emit_shared.lock_state();
+                        if let EntryBody::Turn { input_tokens, .. } = &body {
+                            state.last_input_tokens = *input_tokens;
+                        }
+                        state.push_entry(body);
+                        emit_shared.log_cv.notify_all();
                     }
-                    state.push_entry(body);
-                    emit_shared.log_cv.notify_all();
+                    if is_peer_link_update {
+                        let _ = emit_shared.stream_peer_links_updated();
+                    }
                 };
 
                 let outcome = match prepared {

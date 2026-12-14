@@ -2923,6 +2923,11 @@ fn session_response(surface: &Surface, now: u64) -> Response {
         Ok(v) => v,
         Err(err) => return json_error(500, err),
     };
+    let peer_links = surface.session.peer_links(
+        now,
+        Some(surface.surface_id.as_str()),
+        Some(surface.surface_name.as_str()),
+    );
     let permission_mode = surface.session.permission_mode();
     Response::json(
         200,
@@ -2950,6 +2955,7 @@ fn session_response(surface: &Surface, now: u64) -> Response {
             "permission_mode": permission_mode,
             "yolo": permission_mode == crate::config::PermissionMode::Auto,
             "summary_updated_at": summary_updated_at,
+            "peer_links": peer_links,
             "context": context_json(surface),
             "streaming_draft": streaming_draft,
             "streaming_shell": streaming_shell,
@@ -3069,6 +3075,9 @@ fn format_stream_event(event: &StreamEvent) -> Result<String, String> {
             "summary_updated",
             &serde_json::json!({ "updated_at": updated_at }),
         ),
+        StreamEvent::PeerLinksUpdated => {
+            format_sse_frame("peer_links_updated", &serde_json::json!({}))
+        }
     }
 }
 
@@ -8077,16 +8086,22 @@ where
             return 1;
         }
     };
-    blyte_agent::tools::set_peer_tools(Some(Arc::new(crate::tell::SurfacePeerTools {
-        registry_dir: registry_dir.clone(),
-        state_dir: Some(state_dir.clone()),
-        surface_id: surface_id.clone(),
-        surface_name: surface_name.clone(),
-        repository: repo.clone(),
-        root: Some(main_checkout.clone()),
-        approver: Some(session.approver()),
-        exe: None,
-    })));
+    let peer_tools_session = session.clone();
+    blyte_agent::tools::set_peer_tools(Some(Arc::new(
+        crate::tell::SurfacePeerTools {
+            registry_dir: registry_dir.clone(),
+            state_dir: Some(state_dir.clone()),
+            surface_id: surface_id.clone(),
+            surface_name: surface_name.clone(),
+            repository: repo.clone(),
+            root: Some(main_checkout.clone()),
+            approver: Some(session.approver()),
+            exe: None,
+        }
+        .into_tracked(move |delivery| {
+            peer_tools_session.record_peer_identity(&delivery.surface_id, &delivery.surface_name);
+        }),
+    )));
     let runtime = match crate::surface_version::SurfaceRuntimeInfo::current() {
         Ok(info) => info,
         Err(e) => {
@@ -9465,6 +9480,12 @@ mod tests {
             frame,
             "event: summary_updated\ndata: {\"updated_at\":1796907000}\n\n"
         );
+    }
+
+    #[test]
+    fn format_stream_event_emits_peer_links_updated_frame() {
+        let frame = format_stream_event(&StreamEvent::PeerLinksUpdated).unwrap();
+        assert_eq!(frame, "event: peer_links_updated\ndata: {}\n\n");
     }
 
     struct NoopPromptRunner;
