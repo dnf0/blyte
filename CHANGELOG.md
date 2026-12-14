@@ -1,3 +1,9 @@
+## v0.166.2 (2026-12-14)
+
+### Fix
+
+- **requests,surface-ui**: allow same-surface follow-ups in peer requests and fix Ctrl/Cmd+Enter interrupt (#822)
+
 ## v0.166.1 (2026-12-14)
 
 ### Fix
