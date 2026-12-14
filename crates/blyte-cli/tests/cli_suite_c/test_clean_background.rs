@@ -229,8 +229,11 @@ fn test_clean_quiet_unlocked_stale_lock_file_runs_and_releases_lock() {
 
 #[test]
 fn test_clean_quiet_rejects_all_and_dry_run_and_hides_flags_in_help() {
+    assert!(
+        blyte_cli::cli::Cli::try_parse_from(["blyte", "clean", "--quiet", "--all"]).is_ok(),
+        "expected --quiet --all to be accepted"
+    );
     for bad_args in [
-        &["blyte", "clean", "--quiet", "--all"][..],
         &["blyte", "clean", "--quiet", "--dry-run"][..],
         &["blyte", "clean", "--skip", "A", "--all"][..],
         &["blyte", "clean", "--skip", "A", "--dry-run"][..],
@@ -543,4 +546,37 @@ fn test_combine_acquires_combine_lock_and_clean_recognizes_combine_worktree_lock
         !blyte_cli::clean::is_check_worktree_locked(root, &combine_wt).unwrap(),
         "combine worktree lock must report inactive once released"
     );
+}
+
+#[test]
+fn test_clean_all_quiet_sweeps_registered_idle_repos_silently() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let repo_a = setup_repo_with_runs(&["A1"], &[]);
+    let repo_b = setup_repo_with_runs(&["B1"], &[]);
+
+    write_file(
+        &state_dir.path().join("repos"),
+        &format!("{}\n{}\n", repo_a.path().display(), repo_b.path().display()),
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_blyte"))
+        .args(["clean", "--all", "--quiet"])
+        .current_dir(repo_a.path())
+        .env("BLYTE_STATE_DIR", state_dir.path())
+        .env("BLYTE_NO_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "expected empty stdout, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(!repo_a.path().join(".wt/A1").exists());
+    assert!(!repo_b.path().join(".wt/B1").exists());
 }

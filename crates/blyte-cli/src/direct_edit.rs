@@ -440,6 +440,13 @@ pub fn run_edit_finish(args: &EditFinishArgs) -> i32 {
     run_edit_finish_in(&root, &start_dir, &current_exe, args, None)
 }
 
+fn is_retryable_edit_outcome(outcome: &str) -> bool {
+    matches!(
+        outcome,
+        "gate_failed" | "review_findings" | "out_of_scope" | "error"
+    )
+}
+
 fn is_retryable_edit_summary(summary_path: &Path) -> bool {
     let Ok(raw) = std::fs::read_to_string(summary_path) else {
         return false;
@@ -447,10 +454,9 @@ fn is_retryable_edit_summary(summary_path: &Path) -> bool {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return false;
     };
-    matches!(
-        val.get("outcome").and_then(|v| v.as_str()),
-        Some("gate_failed" | "review_findings" | "out_of_scope" | "error")
-    )
+    val.get("outcome")
+        .and_then(|v| v.as_str())
+        .is_some_and(is_retryable_edit_outcome)
 }
 
 fn remove_if_file(path: &Path) -> Result<(), String> {
@@ -703,16 +709,16 @@ pub fn run_edit_finish_in(
         return 2;
     }
 
-    if !edit_path.exists() {
-        eprintln!("error: missing edit record {}", edit_path.display());
-        return 2;
-    }
     if summary_path.exists() && !is_retryable_edit_summary(&summary_path) {
         eprintln!(
             "error: edit {} has already finished ({})",
             args.id,
             summary_path.display()
         );
+        return 2;
+    }
+    if !edit_path.exists() {
+        eprintln!("error: missing edit record {}", edit_path.display());
         return 2;
     }
 
@@ -1344,6 +1350,12 @@ pub fn run_edit_finish_in(
     if let Err(e) = write_json_atomic(&summary_path, &summary) {
         eprintln!("error: {e}");
         return 2;
+    }
+
+    if !is_retryable_edit_outcome(summary.outcome) {
+        if let Err(e) = remove_if_file(&edit_path) {
+            eprintln!("warning: {e}");
+        }
     }
 
     notify_surface(root, &args.id);

@@ -32,6 +32,8 @@ pub struct Decision {
 
 pub(crate) struct ReviewComputation {
     pub(crate) wt: PathBuf,
+    pub(crate) records_dir: PathBuf,
+    pub(crate) is_archived: bool,
     pub(crate) wt_exists: bool,
     pub(crate) is_research: bool,
     pub(crate) base: String,
@@ -508,13 +510,29 @@ fn compute_review_res_with_runner(
     before_git: Option<&dyn Fn()>,
     run_git: &dyn Fn(&Path, &[&str]) -> WtGit,
 ) -> Result<ReviewComputation, ReviewError> {
-    let wt = root.join(".wt").join(id);
+    let wt_dir = root.join(".wt");
+    let wt = wt_dir.join(id);
     let mut wt_exists = wt_present(&wt);
-    let is_research = crate::clean::is_research(root, id)
-        || root.join(".wt").join(format!("{id}.report.md")).exists();
-    let report_file = root.join(".wt").join(format!("{id}.report.json"));
-    let summary_file = root.join(".wt").join(format!("{id}.json"));
+    let flat_has_run = wt_exists
+        || wt_dir.join(format!("{id}.start.json")).exists()
+        || wt_dir.join(format!("{id}.json")).exists()
+        || wt_dir.join(format!("{id}.report.json")).exists()
+        || wt_dir.join(format!("{id}.report.md")).exists();
+    let (records_dir, is_archived) = if flat_has_run {
+        (wt_dir, false)
+    } else if let Some(archived_dir) = crate::clean::find_archived_run_dir(&wt_dir, id) {
+        (archived_dir, true)
+    } else {
+        (wt_dir, false)
+    };
+    let is_research = crate::clean::is_research_in(&records_dir, id)
+        || records_dir.join(format!("{id}.report.md")).exists();
+    let report_file = records_dir.join(format!("{id}.report.json"));
+    let summary_file = records_dir.join(format!("{id}.json"));
     let missing_wt_err = |wt: &Path| -> Option<ReviewError> {
+        if is_archived && (report_file.exists() || summary_file.exists()) {
+            return None;
+        }
         if !is_research {
             if !report_file.exists() && summary_file.exists() {
                 return None;
@@ -576,7 +594,7 @@ fn compute_review_res_with_runner(
         subjects,
     } = git_data;
 
-    let log_file = root.join(".wt").join(format!("{id}.log"));
+    let log_file = records_dir.join(format!("{id}.log"));
     let log_content_opt = match std::fs::read_to_string(&log_file) {
         Ok(content) => Some(content),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -634,7 +652,7 @@ fn compute_review_res_with_runner(
         })
         .filter(|v| !v.is_empty())
         .or_else(|| {
-            let start_file = root.join(".wt").join(format!("{id}.start.json"));
+            let start_file = records_dir.join(format!("{id}.start.json"));
             let content = std::fs::read_to_string(&start_file).ok()?;
             let val: serde_json::Value = serde_json::from_str(&content).ok()?;
             let arr = val.get("gate_left_out")?.as_array()?;
@@ -850,6 +868,8 @@ fn compute_review_res_with_runner(
 
     Ok(ReviewComputation {
         wt,
+        records_dir,
+        is_archived,
         wt_exists,
         is_research,
         base,
@@ -870,11 +890,11 @@ fn compute_review_res_with_runner(
     })
 }
 
-pub fn read_stored_model_review(
-    root: &Path,
+pub fn read_stored_model_review_in(
+    records_dir: &Path,
     id: &str,
 ) -> Result<Option<crate::model_review::ModelReviewResult>, String> {
-    let checks_path = root.join(".wt").join(format!("{id}.checks.json"));
+    let checks_path = records_dir.join(format!("{id}.checks.json"));
     let raw = match std::fs::read_to_string(&checks_path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -883,6 +903,13 @@ pub fn read_stored_model_review(
     let val: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|e| format!("cannot parse {}: {e}", checks_path.display()))?;
     parse_stored_model_review(&checks_path, &val)
+}
+
+pub fn read_stored_model_review(
+    root: &Path,
+    id: &str,
+) -> Result<Option<crate::model_review::ModelReviewResult>, String> {
+    read_stored_model_review_in(&root.join(".wt"), id)
 }
 
 pub(crate) fn parse_stored_model_review(
