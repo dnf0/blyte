@@ -47,7 +47,7 @@ fn rust_is_detected_with_fmt_clippy_and_tests() {
     let r = tempfile::tempdir().unwrap();
     std::fs::write(r.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
     assert_eq!(
-        detect(r.path()),
+        detect(r.path()).unwrap(),
         vec![
             "cargo fmt --all --check",
             "cargo clippy --all-targets -- -D warnings",
@@ -67,12 +67,12 @@ fn python_uses_uv_when_locked_and_only_the_tools_it_has() {
     std::fs::write(r.path().join("uv.lock"), "").unwrap();
     std::fs::create_dir(r.path().join("tests")).unwrap();
     assert_eq!(
-        detect(r.path()),
+        detect(r.path()).unwrap(),
         vec!["uv run ruff check .", "uv run pytest -q"]
     );
     std::fs::remove_file(r.path().join("uv.lock")).unwrap();
     assert_eq!(
-        detect(r.path()),
+        detect(r.path()).unwrap(),
         vec!["python3 -m ruff check .", "python3 -m pytest -q"]
     );
 }
@@ -86,7 +86,10 @@ fn node_runs_the_scripts_it_defines_with_its_package_manager() {
     )
     .unwrap();
     std::fs::write(r.path().join("pnpm-lock.yaml"), "").unwrap();
-    assert_eq!(detect(r.path()), vec!["pnpm run lint", "pnpm test"]);
+    assert_eq!(
+        detect(r.path()).unwrap(),
+        vec!["pnpm run lint", "pnpm test"]
+    );
 }
 
 #[test]
@@ -205,11 +208,11 @@ fn makefile_targets_win_over_guessing() {
         ".PHONY: lint test\nVENV := .venv\nlint:\n\truff check .\n\tpyright\ntest:\n\tpytest -q\n",
     )
     .unwrap();
-    assert_eq!(detect(r.path()), vec!["make lint", "make test"]);
+    assert_eq!(detect(r.path()).unwrap(), vec!["make lint", "make test"]);
     std::fs::write(
         r.path().join("Makefile"),
         "check: lint test\nlint:\n\ttrue\n",
     )
     .unwrap();
-    assert_eq!(detect(r.path()), vec!["make check"]);
+    assert_eq!(detect(r.path()).unwrap(), vec!["make check"]);
 }

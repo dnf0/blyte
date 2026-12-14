@@ -315,6 +315,7 @@ fn parse_workflow(content: &str) -> (Vec<String>, Vec<String>, Vec<(String, Stri
     let mut current_block_key: Option<String> = None;
 
     let mut steps_indent: Option<usize> = None;
+    let mut step_item_indent: Option<usize> = None;
     let mut current_step_indent: Option<usize> = None;
     let mut current_step: Option<StepCandidate> = None;
     let mut candidates: Vec<StepCandidate> = Vec::new();
@@ -352,11 +353,15 @@ fn parse_workflow(content: &str) -> (Vec<String>, Vec<String>, Vec<(String, Stri
                     candidates.push(step);
                 }
                 current_step_indent = None;
+                step_item_indent = None;
                 steps_indent = None;
             }
         }
         if let Some(cs_indent) = current_step_indent {
-            if indent < cs_indent || (indent == cs_indent && clean_line.starts_with('-')) {
+            if indent < cs_indent
+                || (indent == cs_indent && clean_line.starts_with('-'))
+                || (step_item_indent == Some(indent) && clean_line.starts_with('-'))
+            {
                 if let Some(step) = current_step.take() {
                     candidates.push(step);
                 }
@@ -405,6 +410,7 @@ fn parse_workflow(content: &str) -> (Vec<String>, Vec<String>, Vec<(String, Stri
                     candidates.push(step);
                 }
                 current_step_indent = None;
+                step_item_indent = None;
                 steps_indent = None;
                 job_sub_indent = None;
                 current_job += 1;
@@ -547,6 +553,7 @@ fn parse_workflow(content: &str) -> (Vec<String>, Vec<String>, Vec<(String, Stri
                 continue;
             } else if clean_line == "steps:" {
                 steps_indent = Some(indent);
+                step_item_indent = None;
                 i += 1;
                 continue;
             }
@@ -560,7 +567,13 @@ fn parse_workflow(content: &str) -> (Vec<String>, Vec<String>, Vec<(String, Stri
             continue;
         }
 
-        if steps_indent.is_some() && clean_line.starts_with('-') {
+        let is_new_step_item = steps_indent.is_some()
+            && clean_line.starts_with('-')
+            && (step_item_indent.is_none() || step_item_indent == Some(indent));
+        if is_new_step_item {
+            if step_item_indent.is_none() {
+                step_item_indent = Some(indent);
+            }
             let after_dash = clean_line[1..].trim_start();
             let dash_offset = clean_line.len() - after_dash.len();
             let step_key_indent = indent + dash_offset;
@@ -573,7 +586,7 @@ fn parse_workflow(content: &str) -> (Vec<String>, Vec<String>, Vec<(String, Stri
 
         let step_clean = if Some(indent) == current_step_indent {
             Some(clean_line)
-        } else if current_step_indent.is_some() && clean_line.starts_with('-') {
+        } else if is_new_step_item {
             let after_dash = clean_line[1..].trim_start();
             Some(after_dash)
         } else {
@@ -712,52 +725,204 @@ fn parse_workflow(content: &str) -> (Vec<String>, Vec<String>, Vec<(String, Stri
             effective_env.insert(k.clone(), v.clone());
         }
 
+        let mut step_wd = effective_wd;
+
         for raw_cmd in &cand.commands {
             let combos =
-                expand_step_combinations(raw_cmd, effective_wd.as_deref(), &effective_env, matrix);
-            for (exp_cmd, exp_wd, exp_env) in combos {
-                for part in split_chain(&exp_cmd) {
-                    if let Some(uv_sync) = filter_uv_sync_command(&part) {
-                        if is_non_root_wd(exp_wd.as_deref()) {
-                            if let Some(reason) =
-                                check_left_out_reason(&uv_sync, exp_wd.as_deref(), &exp_env, matrix)
-                            {
-                                if seen_left_out.insert(uv_sync.clone()) {
-                                    left_out.push((uv_sync, reason));
-                                }
-                            } else {
-                                let rendered = format!(
-                                    "({})",
-                                    render_step_command(&uv_sync, exp_wd.as_deref(), &exp_env)
-                                );
-                                if seen_setup.insert(rendered.clone()) {
-                                    setup_cmds.push(rendered);
-                                }
-                            }
-                        }
+                expand_step_combinations(raw_cmd, step_wd.as_deref(), &effective_env, matrix);
+            if combos.len() == 1 {
+                let single_parts = split_chain(&combos[0].0);
+                if single_parts.len() == 1 {
+                    if let Some(cd_target) = parse_cd_target(&single_parts[0]) {
+                        step_wd = join_rel_wd(step_wd.as_deref(), &cd_target);
                         continue;
-                    }
-                    let Some(kept) = filter_and_clean_command(&part) else {
-                        continue;
-                    };
-                    if let Some(reason) =
-                        check_left_out_reason(&kept, exp_wd.as_deref(), &exp_env, matrix)
-                    {
-                        if seen_left_out.insert(kept.clone()) {
-                            left_out.push((kept, reason));
-                        }
-                    } else {
-                        let rendered = render_step_command(&kept, exp_wd.as_deref(), &exp_env);
-                        if seen.insert(rendered.clone()) {
-                            result.push(rendered);
-                        }
                     }
                 }
+            }
+            for (exp_cmd, exp_wd, exp_env) in combos {
+                process_command_chain(
+                    &exp_cmd,
+                    exp_wd,
+                    &exp_env,
+                    matrix,
+                    &mut result,
+                    &mut seen,
+                    &mut setup_cmds,
+                    &mut seen_setup,
+                    &mut left_out,
+                    &mut seen_left_out,
+                );
             }
         }
     }
 
     (result, setup_cmds, left_out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_command_chain(
+    cmd: &str,
+    mut cur_wd: Option<String>,
+    exp_env: &BTreeMap<String, String>,
+    matrix: &[(String, Vec<String>)],
+    result: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    setup_cmds: &mut Vec<String>,
+    seen_setup: &mut HashSet<String>,
+    left_out: &mut Vec<(String, String)>,
+    seen_left_out: &mut HashSet<String>,
+) {
+    let trimmed = cmd.trim();
+    if let Some(inner) = strip_balanced_outer_parens(trimmed) {
+        process_command_chain(
+            inner,
+            cur_wd,
+            exp_env,
+            matrix,
+            result,
+            seen,
+            setup_cmds,
+            seen_setup,
+            left_out,
+            seen_left_out,
+        );
+        return;
+    }
+
+    for part in split_chain(trimmed) {
+        if let Some(inner) = strip_balanced_outer_parens(part.trim()) {
+            process_command_chain(
+                inner,
+                cur_wd.clone(),
+                exp_env,
+                matrix,
+                result,
+                seen,
+                setup_cmds,
+                seen_setup,
+                left_out,
+                seen_left_out,
+            );
+            continue;
+        }
+        if let Some(cd_target) = parse_cd_target(&part) {
+            cur_wd = join_rel_wd(cur_wd.as_deref(), &cd_target);
+            continue;
+        }
+        if let Some(setup_cmd) = filter_ci_setup_command(&part) {
+            if is_non_root_wd(cur_wd.as_deref()) {
+                if let Some(reason) =
+                    check_left_out_reason(&setup_cmd, cur_wd.as_deref(), exp_env, matrix)
+                {
+                    if seen_left_out.insert(setup_cmd.clone()) {
+                        left_out.push((setup_cmd, reason));
+                    }
+                } else {
+                    let rendered = format!(
+                        "({})",
+                        render_step_command(&setup_cmd, cur_wd.as_deref(), exp_env)
+                    );
+                    if seen_setup.insert(rendered.clone()) {
+                        setup_cmds.push(rendered);
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(kept) = filter_and_clean_command(&part) else {
+            continue;
+        };
+        if let Some(reason) = check_left_out_reason(&kept, cur_wd.as_deref(), exp_env, matrix) {
+            if seen_left_out.insert(kept.clone()) {
+                left_out.push((kept, reason));
+            }
+        } else {
+            let rendered = render_step_command(&kept, cur_wd.as_deref(), exp_env);
+            if seen.insert(rendered.clone()) {
+                result.push(rendered);
+            }
+        }
+    }
+}
+
+fn strip_balanced_outer_parens(s: &str) -> Option<&str> {
+    if !s.starts_with('(') || !s.ends_with(')') || s.len() < 2 {
+        return None;
+    }
+    let mut depth: usize = 0;
+    let mut quote: Option<char> = None;
+    for (idx, c) in s.char_indices() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+        } else if c == '(' {
+            depth += 1;
+        } else if c == ')' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 && idx + c.len_utf8() < s.len() {
+                return None;
+            }
+        }
+    }
+    if depth == 0 && quote.is_none() {
+        Some(s[1..s.len() - 1].trim())
+    } else {
+        None
+    }
+}
+
+fn parse_cd_target(part: &str) -> Option<String> {
+    let tokens = tokenize(part.trim());
+    if tokens.len() != 2 || tokens[0] != "cd" {
+        return None;
+    }
+    let target = unquote(&tokens[1]);
+    if target.is_empty()
+        || target == "-"
+        || target.starts_with('/')
+        || target.starts_with('~')
+        || (target.contains('$') && !target.contains("${{"))
+    {
+        return None;
+    }
+    Some(target.to_string())
+}
+
+fn join_rel_wd(base: Option<&str>, target: &str) -> Option<String> {
+    if target.contains("${{") {
+        return match base {
+            Some(b) if is_non_root_wd(Some(b)) => {
+                Some(format!("{}/{}", b.trim_end_matches('/'), target))
+            }
+            _ => Some(target.to_string()),
+        };
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(b) = base {
+        for seg in b.split('/') {
+            if !seg.is_empty() && seg != "." {
+                parts.push(seg);
+            }
+        }
+    }
+    for seg in target.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            parts.pop()?;
+        } else {
+            parts.push(seg);
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
 }
 
 fn strip_yaml_comment(s: &str) -> &str {
@@ -1037,11 +1202,15 @@ fn is_non_root_wd(wd: Option<&str>) -> bool {
     wd.is_some_and(|dir| !dir.is_empty() && dir != "." && dir != "./")
 }
 
-fn filter_uv_sync_command(cmd: &str) -> Option<String> {
+fn filter_ci_setup_command(cmd: &str) -> Option<String> {
     let tokens = tokenize(cmd.trim());
-    if tokens.first().map(String::as_str) == Some("uv")
-        && tokens.get(1).map(String::as_str) == Some("sync")
-    {
+    let first = tokens.first().map(String::as_str)?;
+    let second = tokens.get(1).map(String::as_str)?;
+    let is_setup = matches!(
+        (first, second),
+        ("uv", "sync") | ("pnpm", "install" | "i") | ("npm", "ci") | ("yarn", "install")
+    );
+    if is_setup {
         Some(tokens.join(" "))
     } else {
         None
@@ -1070,11 +1239,12 @@ fn render_step_command(cmd: &str, wd: Option<&str>, env: &BTreeMap<String, Strin
     out
 }
 
-/// Split a shell line on `&&`, `||` and `;` outside quotes.
+/// Split a shell line on `&&`, `||` and `;` outside quotes and parenthesized subshells.
 fn split_chain(cmd: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
+    let mut paren_depth: usize = 0;
     let chars: Vec<char> = cmd.chars().collect();
     let mut i = 0;
     while i < chars.len() {
@@ -1087,10 +1257,16 @@ fn split_chain(cmd: &str) -> Vec<String> {
         } else if c == '"' || c == '\'' {
             quote = Some(c);
             current.push(c);
-        } else if (c == '&' || c == '|') && chars.get(i + 1) == Some(&c) {
+        } else if c == '(' {
+            paren_depth += 1;
+            current.push(c);
+        } else if c == ')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            current.push(c);
+        } else if paren_depth == 0 && (c == '&' || c == '|') && chars.get(i + 1) == Some(&c) {
             parts.push(std::mem::take(&mut current));
             i += 1;
-        } else if c == ';' {
+        } else if paren_depth == 0 && c == ';' {
             parts.push(std::mem::take(&mut current));
         } else {
             current.push(c);
@@ -1142,44 +1318,126 @@ fn join_continuation_lines(lines: &[&str]) -> Vec<String> {
     result
 }
 
-fn filter_and_clean_command(cmd: &str) -> Option<String> {
-    let trimmed = cmd.trim();
-    let prefixes = [
-        "uv run ",
-        "poetry run ",
-        "pdm run ",
-        "npx ",
-        "pipenv run ",
-        "pnpm exec ",
-        "bunx ",
-    ];
-    let mut stripped = trimmed;
-    let mut had_prefix = false;
-    for p in &prefixes {
-        if stripped.starts_with(p) {
-            stripped = stripped[p.len()..].trim_start();
-            had_prefix = true;
-            break;
+fn strip_runner_prefix(cmd: &str) -> &str {
+    let mut stripped = cmd.trim();
+    loop {
+        let before = stripped;
+        if let Some(rest) = stripped
+            .strip_prefix("mise exec ")
+            .or_else(|| stripped.strip_prefix("mise x "))
+        {
+            if let Some((_, after_sep)) = rest.split_once("-- ") {
+                stripped = after_sep.trim_start();
+                continue;
+            }
         }
-    }
-    if had_prefix {
-        while stripped.starts_with('-') {
-            let Some((flag, rest)) = stripped.split_once(char::is_whitespace) else {
-                break;
-            };
-            stripped = rest.trim_start();
-            if matches!(
-                flag,
-                "--python" | "-p" | "--package" | "--directory" | "--group" | "--extra" | "--with"
-            ) {
-                if let Some((_, after_val)) = stripped.split_once(char::is_whitespace) {
-                    stripped = after_val.trim_start();
-                } else {
+        if let Some(rest) = stripped.strip_prefix("uv ") {
+            let mut scan = rest.trim_start();
+            let mut advanced = false;
+            while scan.starts_with('-') {
+                let Some((flag, after_flag)) = scan.split_once(char::is_whitespace) else {
                     break;
+                };
+                scan = after_flag.trim_start();
+                if matches!(flag, "--directory" | "--project" | "--config-file") {
+                    let Some((_, after_val)) = scan.split_once(char::is_whitespace) else {
+                        break;
+                    };
+                    scan = after_val.trim_start();
+                }
+                advanced = true;
+            }
+            if advanced {
+                if let Some(after_run) = scan.strip_prefix("run ") {
+                    stripped = skip_runner_flags(after_run.trim_start());
+                    continue;
                 }
             }
         }
+        if let Some(rest) = stripped.strip_prefix("pnpm ") {
+            let mut scan = rest.trim_start();
+            let mut advanced = false;
+            while scan.starts_with('-') {
+                let Some((flag, after_flag)) = scan.split_once(char::is_whitespace) else {
+                    break;
+                };
+                scan = after_flag.trim_start();
+                if matches!(flag, "-C" | "--dir" | "--filter" | "-F") {
+                    let Some((_, after_val)) = scan.split_once(char::is_whitespace) else {
+                        break;
+                    };
+                    scan = after_val.trim_start();
+                }
+                advanced = true;
+            }
+            if advanced {
+                if let Some(after_exec) = scan.strip_prefix("exec ") {
+                    stripped = skip_runner_flags(after_exec.trim_start());
+                    continue;
+                }
+            }
+        }
+        let prefixes = [
+            "uv run ",
+            "uvx ",
+            "poetry run ",
+            "pdm run ",
+            "npx ",
+            "pipenv run ",
+            "pnpm exec ",
+            "yarn exec ",
+            "npm exec -- ",
+            "bunx ",
+        ];
+        for p in &prefixes {
+            if let Some(rest) = stripped.strip_prefix(p) {
+                stripped = skip_runner_flags(rest.trim_start());
+                break;
+            }
+        }
+        if stripped == before {
+            break;
+        }
     }
+    stripped
+}
+
+fn skip_runner_flags(mut s: &str) -> &str {
+    while s.starts_with('-') {
+        let Some((flag, rest)) = s.split_once(char::is_whitespace) else {
+            break;
+        };
+        s = rest.trim_start();
+        if flag == "--" {
+            break;
+        }
+        if matches!(
+            flag,
+            "--python"
+                | "-p"
+                | "--package"
+                | "--directory"
+                | "--project"
+                | "--group"
+                | "--extra"
+                | "--with"
+                | "--from"
+                | "--env-file"
+                | "-C"
+        ) {
+            if let Some((_, after_val)) = s.split_once(char::is_whitespace) {
+                s = after_val.trim_start();
+            } else {
+                break;
+            }
+        }
+    }
+    s
+}
+
+fn filter_and_clean_command(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim();
+    let stripped = strip_runner_prefix(trimmed);
 
     let check_cmds = [
         "pytest",
@@ -1191,13 +1449,18 @@ fn filter_and_clean_command(cmd: &str) -> Option<String> {
         "nox",
         "ruff",
         "pyright",
+        "basedpyright",
         "mypy",
+        "ty check",
+        "flake8",
         "black",
         "isort",
         "pre-commit run",
         "cargo fmt",
         "cargo clippy",
         "cargo test",
+        "cargo check",
+        "cargo nextest",
         "go test",
         "go vet",
         "golangci-lint",
@@ -1217,6 +1480,15 @@ fn filter_and_clean_command(cmd: &str) -> Option<String> {
         "vitest",
         "jest",
         "tsc",
+        "biome check",
+        "biome ci",
+        "biome lint",
+        "oxlint",
+        "prettier --check",
+        "svelte-check",
+        "vue-tsc",
+        "astro check",
+        "next lint",
     ];
 
     let text = if let Some(idx) = trimmed.find("| tee") {
@@ -1233,13 +1505,15 @@ fn filter_and_clean_command(cmd: &str) -> Option<String> {
         } else {
             false
         }
-    }) || is_make_check(text);
+    }) || is_make_check(stripped)
+        || is_just_check(stripped)
+        || is_mise_check(stripped)
+        || is_js_pkg_check(stripped);
 
     if !is_check {
         return None;
     }
 
-    // Reporting options go, with their value when it is a separate word (`--cov-report xml:out`).
     let tokens = tokenize(text);
     let mut kept_tokens: Vec<String> = Vec::new();
     let mut iter = tokens.into_iter().peekable();
@@ -1251,7 +1525,6 @@ fn filter_and_clean_command(cmd: &str) -> Option<String> {
             kept_tokens.push(tok);
             continue;
         }
-        // These always take a value; a bare `--cov` takes one unless it is the last word.
         let value_follows = iter.peek().is_some_and(|n| !n.starts_with('-'));
         let always = matches!(tok.as_str(), "--cov-report" | "--junitxml" | "--junit-xml");
         if value_follows && (always || (tok == "--cov" && iter.len() > 1)) {
@@ -1260,6 +1533,213 @@ fn filter_and_clean_command(cmd: &str) -> Option<String> {
     }
 
     Some(kept_tokens.join(" "))
+}
+
+fn is_check_recipe_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let segments: Vec<&str> = lower
+        .split(['-', '_', ':'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return false;
+    }
+    if segments.iter().any(|&s| {
+        matches!(
+            s,
+            "fix"
+                | "install"
+                | "deploy"
+                | "publish"
+                | "release"
+                | "clean"
+                | "start"
+                | "dev"
+                | "serve"
+                | "setup"
+                | "watch"
+        )
+    }) {
+        return false;
+    }
+    segments.iter().any(|&s| {
+        matches!(
+            s,
+            "check"
+                | "checks"
+                | "lint"
+                | "test"
+                | "tests"
+                | "typecheck"
+                | "validate"
+                | "ci"
+                | "verify"
+        )
+    })
+}
+
+fn is_non_check_verb(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "fix"
+            | "install"
+            | "deploy"
+            | "publish"
+            | "release"
+            | "clean"
+            | "start"
+            | "dev"
+            | "serve"
+            | "setup"
+            | "build"
+            | "run"
+    )
+}
+
+fn is_just_check(cmd: &str) -> bool {
+    let tokens = tokenize(cmd);
+    if tokens.first().map(String::as_str) != Some("just") {
+        return false;
+    }
+    let mut positional = Vec::new();
+    let mut i = 1;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if matches!(tok, "-d" | "--working-directory" | "-f" | "--justfile") {
+            if i + 1 >= tokens.len() || tokens[i + 1].is_empty() {
+                return false;
+            }
+            i += 2;
+        } else if tok.starts_with("-d=")
+            || tok.starts_with("--working-directory=")
+            || tok.starts_with("-f=")
+            || tok.starts_with("--justfile=")
+            || tok.starts_with("--color=")
+            || matches!(tok, "-q" | "--quiet" | "--unsorted")
+        {
+            i += 1;
+        } else if tok.starts_with('-') || tok.contains('=') {
+            return false;
+        } else {
+            positional.push(unquote(tok));
+            i += 1;
+        }
+    }
+    match positional.as_slice() {
+        [] => false,
+        [recipe] => is_check_recipe_name(recipe),
+        [module, recipe] => !is_non_check_verb(module) && is_check_recipe_name(recipe),
+        many => many.iter().all(|r| is_check_recipe_name(r)),
+    }
+}
+
+fn is_mise_check(cmd: &str) -> bool {
+    let tokens = tokenize(cmd);
+    if tokens.first().map(String::as_str) != Some("mise") {
+        return false;
+    }
+    if !matches!(tokens.get(1).map(String::as_str), Some("run" | "r")) {
+        return false;
+    }
+    let mut i = 2;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok == "--" {
+            break;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+        } else {
+            return is_check_recipe_name(unquote(tok));
+        }
+    }
+    false
+}
+
+fn is_js_pkg_check(cmd: &str) -> bool {
+    let tokens = tokenize(cmd);
+    let Some(pm) = tokens.first().map(String::as_str) else {
+        return false;
+    };
+    if !matches!(pm, "npm" | "pnpm" | "yarn" | "bun") {
+        return false;
+    }
+    let mut i = 1;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok.starts_with('-') {
+            let takes_val = match pm {
+                "pnpm" => matches!(tok, "-C" | "--dir" | "--filter" | "-F"),
+                "npm" => matches!(tok, "--prefix" | "-w" | "--workspace"),
+                "yarn" | "bun" => matches!(tok, "--cwd"),
+                _ => false,
+            };
+            if takes_val {
+                if i + 1 >= tokens.len() {
+                    return false;
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    let Some(sub) = tokens.get(i).map(|s| unquote(s)) else {
+        return false;
+    };
+    if sub == "run" {
+        let mut j = i + 1;
+        while j < tokens.len() && tokens[j].starts_with('-') {
+            j += 1;
+        }
+        let Some(script) = tokens.get(j).map(|s| unquote(s)) else {
+            return false;
+        };
+        return is_check_recipe_name(script);
+    }
+    match pm {
+        "npm" | "bun" => sub == "test",
+        "pnpm" | "yarn" => {
+            if matches!(
+                sub,
+                "install"
+                    | "i"
+                    | "ci"
+                    | "add"
+                    | "remove"
+                    | "rm"
+                    | "update"
+                    | "up"
+                    | "upgrade"
+                    | "publish"
+                    | "pack"
+                    | "exec"
+                    | "dlx"
+                    | "create"
+                    | "init"
+                    | "config"
+                    | "cache"
+                    | "link"
+                    | "unlink"
+                    | "fetch"
+                    | "prune"
+                    | "rebuild"
+                    | "import"
+                    | "node"
+                    | "store"
+                    | "audit"
+                    | "why"
+                    | "list"
+                    | "ls"
+            ) {
+                return false;
+            }
+            is_check_recipe_name(sub)
+        }
+        _ => false,
+    }
 }
 
 fn is_make_check(cmd: &str) -> bool {
@@ -1353,18 +1833,29 @@ fn tokenize(s: &str) -> Vec<String> {
 /// Detect repository environment settings (such as UV_FROZEN and UV_OFFLINE).
 pub fn detect_env(root: &Path) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
-    if root.join("uv.lock").exists() {
-        map.insert("UV_FROZEN".to_string(), "1".to_string());
-        if let Ok(content) = std::fs::read_to_string(root.join("pyproject.toml")) {
-            if let Ok(parsed) = content.parse::<toml::Value>() {
-                if let Some(tool) = parsed.get("tool").and_then(|t| t.get("uv")) {
-                    if let Some(indexes) = tool.get("index").and_then(|i| i.as_array()) {
-                        for idx in indexes {
-                            if let Some(url) = idx.get("url").and_then(|u| u.as_str()) {
-                                if !url.contains("pypi.org") {
-                                    map.insert("UV_OFFLINE".to_string(), "1".to_string());
-                                    break;
-                                }
+    detect_uv_env_in_dir(root, &mut map);
+    if map.is_empty() {
+        for rel in crate::config::discover_monorepo_subprojects(root) {
+            detect_uv_env_in_dir(&root.join(rel), &mut map);
+        }
+    }
+    map
+}
+
+fn detect_uv_env_in_dir(dir: &Path, map: &mut BTreeMap<String, String>) {
+    if !dir.join("uv.lock").exists() {
+        return;
+    }
+    map.insert("UV_FROZEN".to_string(), "1".to_string());
+    if let Ok(content) = std::fs::read_to_string(dir.join("pyproject.toml")) {
+        if let Ok(parsed) = content.parse::<toml::Value>() {
+            if let Some(tool) = parsed.get("tool").and_then(|t| t.get("uv")) {
+                if let Some(indexes) = tool.get("index").and_then(|i| i.as_array()) {
+                    for idx in indexes {
+                        if let Some(url) = idx.get("url").and_then(|u| u.as_str()) {
+                            if !url.contains("pypi.org") {
+                                map.insert("UV_OFFLINE".to_string(), "1".to_string());
+                                break;
                             }
                         }
                     }
@@ -1372,7 +1863,6 @@ pub fn detect_env(root: &Path) -> BTreeMap<String, String> {
             }
         }
     }
-    map
 }
 
 /// Propose a worktree setup command when the repository uses a supported package manager.
@@ -1382,6 +1872,32 @@ pub fn detect_setup(root: &Path) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Propose subproject-scoped worktree setup commands for a monorepo without a root manifest.
+pub fn detect_monorepo_setup(root: &Path) -> Vec<String> {
+    let has_root_manifest = ["Cargo.toml", "pyproject.toml", "package.json", "go.mod"]
+        .iter()
+        .any(|f| root.join(f).is_file());
+    if has_root_manifest {
+        return Vec::new();
+    }
+    let mut setup = Vec::new();
+    for rel in crate::config::discover_monorepo_subprojects(root) {
+        let sub = root.join(&rel);
+        let quoted = shell_quote_if_needed(&rel);
+        if sub.join("uv.lock").exists() {
+            setup.push(format!("(cd {quoted} && uv sync)"));
+        }
+        if sub.join("pnpm-lock.yaml").exists() {
+            setup.push(format!("(cd {quoted} && pnpm install --frozen-lockfile)"));
+        } else if sub.join("package-lock.json").exists() {
+            setup.push(format!("(cd {quoted} && npm ci)"));
+        } else if sub.join("yarn.lock").exists() {
+            setup.push(format!("(cd {quoted} && yarn install --frozen-lockfile)"));
+        }
+    }
+    setup
 }
 
 /// Classify step output into Passed, Environment problem, or Failed.
@@ -1532,6 +2048,35 @@ pub fn render_verified(
     }
 
     out
+}
+
+/// Render a commented `blyte.toml` template when no toolchain or CI checks are detected.
+pub fn render_template(land_check: Option<&str>) -> String {
+    let land_example = land_check.unwrap_or("gh pr checks {pr} --watch");
+    let escaped_land = land_example.replace('\\', "\\\\").replace('"', "\\\"");
+    format!(
+        "# blyte.toml: how this repository's work is checked, for `blyte dispatch`.\n\
+         # No toolchain or CI checks were detected; uncomment and edit `gate` below.\n\
+         \n\
+         [dispatch]\n\
+         # prepares each new worktree before the implementer starts\n\
+         # setup = \"uv sync\"\n\
+         # gate = \"\"\"\n\
+         # pytest\n\
+         # \"\"\"\n\
+         # model = \"gemini-3.8-flash-high\"\n\
+         # max_cost = 8.0\n\
+         # network = \"on\"\n\
+         # fold_budget = 60000\n\
+         # fix_round = true\n\
+         \n\
+         # [dispatch.env]\n\
+         # UV_FROZEN = \"1\"   # settings for every command and the gate; never credentials\n\
+         \n\
+         # [surface]\n\
+         # publish = \"auto\"   # \"auto\" or \"ask\"\n\
+         # land_check = \"{escaped_land}\"\n"
+    )
 }
 
 /// What to show of a failing step: the test runner's own summary lines when it printed any
@@ -1781,7 +2326,13 @@ pub fn run(args: &InitArgs) -> i32 {
             true,
         )
     } else {
-        let detected = crate::config::detect(&root);
+        let detected = match crate::config::detect(&root) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 2;
+            }
+        };
         (
             detected
                 .into_iter()
@@ -1796,6 +2347,11 @@ pub fn run(args: &InitArgs) -> i32 {
     };
 
     if steps.is_empty() && left_out_init_steps.is_empty() {
+        if args.print {
+            let land_check = detect_land_check(&root);
+            print!("{}", render_template(land_check.as_deref()));
+            return 0;
+        }
         eprintln!(
             "no toolchain detected: write blyte.toml by hand (see blyte init --print for the format)"
         );
@@ -1808,6 +2364,9 @@ pub fn run(args: &InitArgs) -> i32 {
         setup_parts.push(root_setup);
     }
     setup_parts.extend(detect_ci_setup(&root));
+    if setup_parts.is_empty() {
+        setup_parts.extend(detect_monorepo_setup(&root));
+    }
     let setup = if setup_parts.is_empty() {
         None
     } else {
@@ -1838,7 +2397,13 @@ pub fn run(args: &InitArgs) -> i32 {
             .iter()
             .any(|s| matches!(s.verdict, Some(Verdict::Passed)));
         if !any_passed {
-            let detected = crate::config::detect(&root);
+            let detected = match crate::config::detect(&root) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            };
             let not_all_identical = !detected.is_empty()
                 && !detected
                     .iter()
