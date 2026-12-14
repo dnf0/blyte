@@ -1,3 +1,9 @@
+## v0.165.0 (2026-12-14)
+
+### Feat
+
+- **clean**: auto-expire .wt/archive entries after 3 days (#814)
+
 ## v0.164.1 (2026-12-14)
 
 ### Fix
