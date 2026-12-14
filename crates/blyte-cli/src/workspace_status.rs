@@ -680,4 +680,83 @@ mod tests {
             .expect_err("expected error for non-NotFound canonicalize failure");
         assert!(err.contains("ED_LOOP"), "error should name edit id: {err}");
     }
+
+    #[test]
+    fn collect_workspace_status_keeps_reviewing_run_visible_until_summary_written() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let init = std::process::Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(root)
+            .output()
+            .expect("git init");
+        assert!(init.status.success(), "git init failed");
+
+        let wt = root.join(".wt");
+        std::fs::create_dir_all(&wt).expect("create .wt");
+        let now = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("now")
+            .as_secs();
+        let started_at = now.saturating_sub(60);
+
+        std::fs::write(
+            wt.join("REV_WS.start.json"),
+            serde_json::json!({
+                "id": "REV_WS",
+                "pid": 999_999_999,
+                "dispatch_pid": std::process::id(),
+                "started_at": started_at,
+            })
+            .to_string(),
+        )
+        .expect("write start");
+        std::fs::write(
+            wt.join("REV_WS.report.json"),
+            serde_json::json!({
+                "outcome": "verified",
+                "gate_passed": true,
+                "turns": 9,
+                "gate_attempts": 1,
+                "duration_seconds": 25.0,
+            })
+            .to_string(),
+        )
+        .expect("write report");
+        std::fs::write(wt.join("REV_WS.log"), "[Turn 9]\n✓ Gate passed\n").expect("write log");
+
+        let during_review = super::collect_workspace_status(root, now, false, None)
+            .expect("collect workspace status during review");
+        assert_eq!(during_review.running.len(), 1);
+        assert!(during_review.runs.is_empty());
+        assert_eq!(during_review.running[0].id, "REV_WS");
+        assert_eq!(during_review.running[0].activity, "reviewing");
+        assert_eq!(during_review.running[0].turns, 9);
+        assert_eq!(during_review.running[0].elapsed_s, Some(60));
+        assert!(!during_review.running[0].gate_running);
+
+        std::fs::write(
+            wt.join("REV_WS.json"),
+            serde_json::json!({
+                "outcome": "verified",
+                "seconds": 65,
+                "commits": [],
+                "changed_files": [],
+            })
+            .to_string(),
+        )
+        .expect("write summary");
+        std::fs::write(
+            wt.join("REV_WS.checks.json"),
+            serde_json::json!({"ts": now, "flags": []}).to_string(),
+        )
+        .expect("write checks");
+
+        let after_summary = super::collect_workspace_status(root, now, false, None)
+            .expect("collect workspace status after summary");
+        assert!(after_summary.running.is_empty());
+        assert_eq!(after_summary.runs.len(), 1);
+        assert_eq!(after_summary.runs[0].id, "REV_WS");
+        assert_eq!(after_summary.runs[0].outcome, "verified");
+    }
 }
