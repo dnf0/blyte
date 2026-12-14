@@ -1056,22 +1056,22 @@ pub fn validate_explicit_config(path: &Path, root: &Path) -> Result<(), String> 
     Ok(())
 }
 
-pub fn detect(root: &Path) -> Vec<String> {
-    let root_steps = detect_dir(root, root);
+pub fn detect(root: &Path) -> Result<Vec<String>, String> {
+    let root_steps = detect_dir(root, root)?;
     if !root_steps.is_empty() {
-        return root_steps;
+        return Ok(root_steps);
     }
 
     let mut steps = Vec::new();
     for rel in discover_monorepo_subprojects(root) {
         let sub_dir = root.join(&rel);
-        let sub_steps = detect_dir(&sub_dir, root);
+        let sub_steps = detect_dir(&sub_dir, root)?;
         let quoted_rel = shell_quote_if_needed(&rel);
         for cmd in sub_steps {
             steps.push(format!("(cd {quoted_rel} && {cmd})"));
         }
     }
-    steps
+    Ok(steps)
 }
 
 /// Discovers monorepo subproject relative paths (1–2 levels deep under common directories)
@@ -1148,10 +1148,10 @@ fn shell_quote_if_needed(s: &str) -> String {
     }
 }
 
-fn detect_dir(dir: &Path, workspace_root: &Path) -> Vec<String> {
+fn detect_dir(dir: &Path, workspace_root: &Path) -> Result<Vec<String>, String> {
     let make = make_targets(dir);
     if make.iter().any(|t| t == "check") {
-        return vec!["make check".to_string()];
+        return Ok(vec!["make check".to_string()]);
     }
     let from_make: Vec<String> = ["lint", "test"]
         .iter()
@@ -1159,12 +1159,12 @@ fn detect_dir(dir: &Path, workspace_root: &Path) -> Vec<String> {
         .map(|t| format!("make {t}"))
         .collect();
     if !from_make.is_empty() {
-        return from_make;
+        return Ok(from_make);
     }
 
-    let just = justfile_recipes(dir);
+    let just = justfile_recipes(dir)?;
     if just.iter().any(|r| r == "check") {
-        return vec!["just check".to_string()];
+        return Ok(vec!["just check".to_string()]);
     }
     let from_just: Vec<String> = ["lint", "typecheck", "test"]
         .iter()
@@ -1172,7 +1172,7 @@ fn detect_dir(dir: &Path, workspace_root: &Path) -> Vec<String> {
         .map(|r| format!("just {r}"))
         .collect();
     if !from_just.is_empty() {
-        return from_just;
+        return Ok(from_just);
     }
 
     let mut steps = Vec::new();
@@ -1183,8 +1183,13 @@ fn detect_dir(dir: &Path, workspace_root: &Path) -> Vec<String> {
         steps.push("cargo test --workspace --all-targets".to_string());
     }
 
-    if dir.join("pyproject.toml").exists() {
-        let pyproject = std::fs::read_to_string(dir.join("pyproject.toml")).unwrap_or_default();
+    let pyproject_path = dir.join("pyproject.toml");
+    let pyproject = match std::fs::read_to_string(&pyproject_path) {
+        Ok(content) => Some(content),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", pyproject_path.display())),
+    };
+    if let Some(pyproject) = pyproject {
         let runner = if dir.join("uv.lock").exists() || workspace_root.join("uv.lock").exists() {
             "uv run "
         } else {
@@ -1241,7 +1246,7 @@ fn detect_dir(dir: &Path, workspace_root: &Path) -> Vec<String> {
         steps.push("go test ./...".to_string());
     }
 
-    steps
+    Ok(steps)
 }
 
 fn pyproject_lists_dev_tool(pyproject: &str, tool: &str) -> bool {
@@ -1295,11 +1300,22 @@ fn pyproject_lists_dev_tool(pyproject: &str, tool: &str) -> bool {
 }
 
 /// The zero-required-argument recipes defined by a `justfile` (or `Justfile`, `.justfile`) at `root`.
-fn justfile_recipes(root: &Path) -> Vec<String> {
-    let text = ["justfile", "Justfile", ".justfile"]
-        .iter()
-        .find_map(|f| std::fs::read_to_string(root.join(f)).ok())
-        .unwrap_or_default();
+fn justfile_recipes(root: &Path) -> Result<Vec<String>, String> {
+    let mut text = None;
+    for name in ["justfile", "Justfile", ".justfile"] {
+        let path = root.join(name);
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                text = Some(content);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    let Some(text) = text else {
+        return Ok(Vec::new());
+    };
     let mut recipes = Vec::new();
     for line in text.lines() {
         if line.is_empty()
@@ -1339,7 +1355,7 @@ fn justfile_recipes(root: &Path) -> Vec<String> {
             recipes.push(name.to_string());
         }
     }
-    recipes
+    Ok(recipes)
 }
 
 fn is_just_identifier(s: &str) -> bool {

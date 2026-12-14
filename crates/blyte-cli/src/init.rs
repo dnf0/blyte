@@ -2326,7 +2326,13 @@ pub fn run(args: &InitArgs) -> i32 {
             true,
         )
     } else {
-        let detected = crate::config::detect(&root);
+        let detected = match crate::config::detect(&root) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 2;
+            }
+        };
         (
             detected
                 .into_iter()
@@ -2391,7 +2397,13 @@ pub fn run(args: &InitArgs) -> i32 {
             .iter()
             .any(|s| matches!(s.verdict, Some(Verdict::Passed)));
         if !any_passed {
-            let detected = crate::config::detect(&root);
+            let detected = match crate::config::detect(&root) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 2;
+                }
+            };
             let not_all_identical = !detected.is_empty()
                 && !detected
                     .iter()

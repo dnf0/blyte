@@ -124,7 +124,7 @@ fn init_detects_monorepo_subprojects_without_root_manifests() {
         vec!["apps/backend", "apps/frontend"]
     );
     assert_eq!(
-        detect(r),
+        detect(r).unwrap(),
         vec![
             "(cd apps/backend && uv run ruff check .)",
             "(cd apps/backend && uv run pytest -q)",
@@ -199,7 +199,7 @@ fn init_detects_direct_and_container_monorepo_layouts() {
         r#"{"scripts":{"check":"biome check ."}}"#,
     );
     assert_eq!(
-        detect(d1.path()),
+        detect(d1.path()).unwrap(),
         vec![
             "(cd backend && python3 -m ruff check .)",
             "(cd frontend && npm run check)",
@@ -219,7 +219,7 @@ fn init_detects_direct_and_container_monorepo_layouts() {
         &d2.path().join("crates/core/Cargo.toml"),
         "[package]\nname = \"core\"\n",
     );
-    let steps = detect(d2.path());
+    let steps = detect(d2.path()).unwrap();
     assert!(
         steps.contains(&"(cd crates/core && cargo test --workspace --all-targets)".to_string()),
         "{steps:?}"
@@ -380,7 +380,7 @@ fn init_detects_root_justfile_and_falls_through_when_no_check_recipe() {
     git(r1, &["add", "."]);
     git(r1, &["commit", "-qm", "init", "--no-gpg-sign"]);
 
-    assert_eq!(detect(r1), vec!["just check"]);
+    assert_eq!(detect(r1).unwrap(), vec!["just check"]);
     let out = blyte(r1, &["init", "--print", "--no-verify"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(0));
@@ -394,8 +394,62 @@ fn init_detects_root_justfile_and_falls_through_when_no_check_recipe() {
     );
     write(&d2.path().join("apps/backend/uv.lock"), "");
     assert_eq!(
-        detect(d2.path()),
+        detect(d2.path()).unwrap(),
         vec!["(cd apps/backend && uv run ruff check .)"]
+    );
+}
+
+#[test]
+fn detect_fails_loudly_when_pyproject_toml_cannot_be_read() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    git(r, &["init", "-q"]);
+    std::fs::write(r.join("pyproject.toml"), [0xff, 0xfe]).unwrap();
+    git(r, &["add", "."]);
+    git(r, &["commit", "-qm", "init", "--no-gpg-sign"]);
+
+    let err = detect(r).unwrap_err();
+    assert!(err.contains("pyproject.toml"), "{err}");
+
+    let out = blyte(r, &["init", "--no-verify"]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("pyproject.toml"), "{stderr}");
+
+    let sub = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(sub.path().join("apps/backend")).unwrap();
+    std::fs::write(sub.path().join("apps/backend/pyproject.toml"), [0xff, 0xfe]).unwrap();
+    let sub_err = detect(sub.path()).unwrap_err();
+    assert!(
+        sub_err.contains("apps/backend") && sub_err.contains("pyproject.toml"),
+        "{sub_err}"
+    );
+}
+
+#[test]
+fn detect_fails_loudly_when_justfile_cannot_be_read() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    git(r, &["init", "-q"]);
+    std::fs::write(r.join("justfile"), [0xff, 0xfe]).unwrap();
+    git(r, &["add", "."]);
+    git(r, &["commit", "-qm", "init", "--no-gpg-sign"]);
+
+    let err = detect(r).unwrap_err();
+    assert!(err.contains("justfile"), "{err}");
+
+    let out = blyte(r, &["init", "--no-verify"]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("justfile"), "{stderr}");
+
+    let sub = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(sub.path().join("apps/backend")).unwrap();
+    std::fs::write(sub.path().join("apps/backend/.justfile"), [0xff, 0xfe]).unwrap();
+    let sub_err = detect(sub.path()).unwrap_err();
+    assert!(
+        sub_err.contains("apps/backend") && sub_err.contains(".justfile"),
+        "{sub_err}"
     );
 }
 
