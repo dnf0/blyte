@@ -1082,21 +1082,21 @@ fn read_optional_json<T: serde::de::DeserializeOwned>(
     }
 }
 
-fn read_required_u64(
+fn read_required_u64_opt(
     report: &serde_json::Value,
     field: &str,
     path: &Path,
     problems: &mut Vec<String>,
-) -> u64 {
+) -> Option<u64> {
     match report.get(field) {
         Some(v) => match v.as_u64() {
-            Some(n) => n,
+            Some(n) => Some(n),
             None => {
                 problems.push(format!(
                     "{}: invalid '{field}' field (expected non-negative integer)",
                     path.display()
                 ));
-                0
+                None
             }
         },
         None => {
@@ -1104,9 +1104,18 @@ fn read_required_u64(
                 "{}: missing required field '{field}'",
                 path.display()
             ));
-            0
+            None
         }
     }
+}
+
+fn read_required_u64(
+    report: &serde_json::Value,
+    field: &str,
+    path: &Path,
+    problems: &mut Vec<String>,
+) -> u64 {
+    read_required_u64_opt(report, field, path, problems).unwrap_or_default()
 }
 
 fn parse_log_content(raw: &str, mtime: Option<u64>) -> LogInfo {
@@ -1413,6 +1422,8 @@ struct RawJob {
     summary_insertions: Option<u64>,
     summary_deletions: Option<u64>,
     research_report: Option<String>,
+    has_summary: bool,
+    fix_round_active: bool,
     is_runs_dir: bool,
     problems: Vec<String>,
     problem_mtime: Option<u64>,
@@ -1480,6 +1491,8 @@ struct RunFilePresence {
     has_start: bool,
     has_summary: bool,
     has_report_json: bool,
+    has_fixround: bool,
+    has_fix_report_json: bool,
     has_report_md: bool,
     has_verdict: bool,
     has_tags: bool,
@@ -1580,9 +1593,17 @@ fn load_wt_listing_with_cache(
                 if !id.is_empty() {
                     by_id.entry(id.to_string()).or_default().has_start = true;
                 }
+            } else if let Some(id) = fname.strip_suffix(".fix.report.json") {
+                if !id.is_empty() {
+                    by_id.entry(id.to_string()).or_default().has_fix_report_json = true;
+                }
             } else if let Some(id) = fname.strip_suffix(".report.json") {
-                if !id.is_empty() && !id.ends_with(".fix") {
+                if !id.is_empty() {
                     by_id.entry(id.to_string()).or_default().has_report_json = true;
+                }
+            } else if let Some(id) = fname.strip_suffix(".fixround.json") {
+                if !id.is_empty() {
+                    by_id.entry(id.to_string()).or_default().has_fixround = true;
                 }
             } else if let Some(id) = fname.strip_suffix(".report.md") {
                 if !id.is_empty() {
@@ -1804,6 +1825,14 @@ fn finalize_raw_job(
     let report_state = read_optional_json::<serde_json::Value>(&raw.report_path, &mut problems);
     let report_mtime = file_mtime(&raw.report_path);
 
+    let pid_alive = |p: i64| {
+        p > 0
+            && unsafe { libc::kill(p as libc::pid_t, 0) == 0 }
+            && (!raw.is_runs_dir || started_with_job(p, raw.started_at, now))
+    };
+    let is_alive = raw.pid.is_some_and(pid_alive) || raw.dispatch_pid.is_some_and(pid_alive);
+    let post_report_running = !raw.is_runs_dir && !raw.has_summary && is_alive;
+
     let (
         status,
         gate_running,
@@ -1816,6 +1845,48 @@ fn finalize_raw_job(
         elapsed_s,
         now_str,
     ) = match report_state {
+        OptionalFile::Ok(report) if post_report_running => {
+            let cost = report["cost_usd"].as_f64();
+            let turns = read_required_u64(&report, "turns", &raw.report_path, &mut problems);
+            let gate_attempts = match read_required_u64_opt(
+                &report,
+                "gate_attempts",
+                &raw.report_path,
+                &mut problems,
+            ) {
+                Some(report_gate_attempts) => report_gate_attempts.max(log_info.gate_attempts),
+                None => 0,
+            };
+            let model = report["model_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .or_else(|| raw.summary_model.clone());
+            let gate_running = if raw.fix_round_active {
+                log_info.gate_running
+            } else {
+                false
+            };
+            let elapsed_s = raw.started_at.map(|s| now.saturating_sub(s));
+            let now_str = if raw.fix_round_active {
+                "fixing review findings".to_string()
+            } else {
+                "reviewing".to_string()
+            };
+
+            (
+                "running".to_string(),
+                gate_running,
+                cost,
+                turns,
+                gate_attempts,
+                Vec::new(),
+                model,
+                None,
+                elapsed_s,
+                now_str,
+            )
+        }
         OptionalFile::Ok(report) => {
             let outcome = match report.get("outcome") {
                 Some(v) => match v.as_str() {
@@ -1923,6 +1994,31 @@ fn finalize_raw_job(
                 now_str,
             )
         }
+        OptionalFile::Err if post_report_running => {
+            let gate_running = if raw.fix_round_active {
+                log_info.gate_running
+            } else {
+                false
+            };
+            let elapsed_s = raw.started_at.map(|s| now.saturating_sub(s));
+            let now_str = if raw.fix_round_active {
+                "fixing review findings".to_string()
+            } else {
+                "reviewing".to_string()
+            };
+            (
+                "running".to_string(),
+                gate_running,
+                None,
+                log_info.turns,
+                raw.summary_gate_attempts.unwrap_or(log_info.gate_attempts),
+                Vec::new(),
+                raw.summary_model.clone(),
+                None,
+                elapsed_s,
+                now_str,
+            )
+        }
         OptionalFile::Err => {
             let finished_at = report_mtime;
             let elapsed_s = match (finished_at, raw.started_at) {
@@ -1944,13 +2040,6 @@ fn finalize_raw_job(
             )
         }
         OptionalFile::Missing => {
-            let pid_alive = |p: i64| {
-                p > 0
-                    && unsafe { libc::kill(p as libc::pid_t, 0) == 0 }
-                    && (!raw.is_runs_dir || started_with_job(p, raw.started_at, now))
-            };
-            let is_alive =
-                raw.pid.is_some_and(pid_alive) || raw.dispatch_pid.is_some_and(pid_alive);
             let status = if is_alive {
                 "running".to_string()
             } else {
@@ -2117,7 +2206,10 @@ fn collect_wt_dir_jobs_with_caches(
         let report_mtime = report_stamp.and_then(|s| stamp_unix_secs(s.mtime));
         let log_mtime = log_stamp.and_then(|s| stamp_unix_secs(s.mtime));
 
-        if report_mtime.is_some_and(|m| m < cutoff) && log_mtime.is_none_or(|m| m < cutoff) {
+        if report_mtime.is_some_and(|m| m < cutoff)
+            && log_mtime.is_none_or(|m| m < cutoff)
+            && (files.has_summary || !files.has_start)
+        {
             continue;
         }
 
@@ -2159,20 +2251,29 @@ fn collect_wt_dir_jobs_with_caches(
         };
         let start_mtime = start_stamp.and_then(|s| stamp_unix_secs(s.mtime));
         let pid = start_val.as_ref().and_then(|v| v["pid"].as_i64());
+        let dispatch_pid = start_val.as_ref().and_then(|v| v["dispatch_pid"].as_i64());
+        let start_pid_alive = |p: i64| p > 0 && unsafe { libc::kill(p as libc::pid_t, 0) == 0 };
+        let start_alive =
+            pid.is_some_and(start_pid_alive) || dispatch_pid.is_some_and(start_pid_alive);
+
+        if !files.has_summary
+            && report_mtime.is_some_and(|m| m < cutoff)
+            && log_mtime.is_none_or(|m| m < cutoff)
+            && !start_alive
+        {
+            continue;
+        }
 
         if report_mtime.is_none() && log_mtime.is_none_or(|m| m < cutoff) {
             let has_recent_problem =
                 !problems.is_empty() && start_mtime.is_some_and(|m| m >= cutoff);
-            let is_alive =
-                pid.is_some_and(|p| p > 0 && unsafe { libc::kill(p as libc::pid_t, 0) == 0 });
-            if !is_alive && !has_recent_problem {
+            if !start_alive && !has_recent_problem {
                 continue;
             }
         }
 
         metrics.finished_job_parses += 1;
         let started_at = start_val.as_ref().and_then(|v| v["started_at"].as_u64());
-        let dispatch_pid = start_val.as_ref().and_then(|v| v["dispatch_pid"].as_i64());
         let research = start_val
             .as_ref()
             .and_then(|v| v.get("research"))
@@ -2310,6 +2411,16 @@ fn collect_wt_dir_jobs_with_caches(
             .then(|| file_stamp(&verdict_path))
             .flatten();
 
+        let fix_round_active =
+            if !files.has_summary && files.has_fixround && !files.has_fix_report_json {
+                matches!(
+                    crate::fix_round::load_record(&wt_dir.join(format!("{id}.fixround.json"))),
+                    Ok(Some(crate::fix_round::FixRoundRecord::Started { .. }))
+                )
+            } else {
+                false
+            };
+
         let raw = RawJob {
             id: id.clone(),
             repo: repo.clone(),
@@ -2338,6 +2449,8 @@ fn collect_wt_dir_jobs_with_caches(
             summary_insertions,
             summary_deletions,
             research_report,
+            has_summary: files.has_summary,
+            fix_round_active,
             is_runs_dir: false,
             problems,
             problem_mtime: start_mtime,
@@ -2642,6 +2755,8 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
                                     summary_insertions: None,
                                     summary_deletions: None,
                                     research_report: None,
+                                    has_summary: false,
+                                    fix_round_active: false,
                                     is_runs_dir: true,
                                     problems,
                                     problem_mtime: log_mtime,
@@ -3081,6 +3196,298 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].id, "REV1");
         assert_eq!(jobs[0].status, "running");
+    }
+
+    #[test]
+    fn collect_jobs_keeps_run_running_during_review_and_fix_round_until_summary_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let wt = repo.join(".wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let started_at = now.saturating_sub(45);
+        let start = serde_json::json!({
+            "id": "REV2",
+            "pid": 999_999_999,
+            "dispatch_pid": std::process::id(),
+            "started_at": started_at,
+        });
+        std::fs::write(
+            wt.join("REV2.start.json"),
+            serde_json::to_string(&start).unwrap(),
+        )
+        .unwrap();
+        let report = serde_json::json!({
+            "outcome": "verified",
+            "gate_passed": true,
+            "turns": 12,
+            "gate_attempts": 1,
+            "duration_seconds": 20.0,
+            "cost_usd": 0.42,
+            "model_id": "claude-opus",
+            "final_message": "done implementing",
+        });
+        std::fs::write(
+            wt.join("REV2.report.json"),
+            serde_json::to_string(&report).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            wt.join("REV2.log"),
+            "[Turn 12]\n● bash cargo test\n✓ Gate passed (attempt 1)\n",
+        )
+        .unwrap();
+
+        let src = Sources {
+            roots: vec![repo.to_path_buf()],
+            runs_dirs: Vec::new(),
+            hours: 24,
+        };
+        let jobs = collect_jobs(&src, now);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, "REV2");
+        assert_eq!(jobs[0].status, "running");
+        assert_eq!(jobs[0].now, "reviewing");
+        assert_eq!(jobs[0].turns, 12);
+        assert!(!jobs[0].gate_running);
+        assert_eq!(jobs[0].elapsed_s, Some(45));
+        assert_eq!(jobs[0].finished_at, None);
+        assert_eq!(jobs[0].model.as_deref(), Some("claude-opus"));
+
+        let live = crate::live_runs::collect(repo, now, 7).unwrap();
+        assert_eq!(live.running.len(), 1);
+        assert!(live.runs.is_empty());
+        assert!(live.skipped.is_empty());
+        assert_eq!(live.running[0].id, "REV2");
+        assert_eq!(live.running[0].activity, "reviewing");
+        assert_eq!(live.running[0].turns, 12);
+        assert!(!live.running[0].gate_running);
+
+        let fixround_started = crate::fix_round::FixRoundRecord::Started {
+            pre_round_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            fallbacks_sent: Vec::new(),
+            concerns_sent: Vec::new(),
+            started_at: now.saturating_sub(10),
+        };
+        crate::fix_round::write_record(&wt.join("REV2.fixround.json"), &fixround_started).unwrap();
+        std::fs::write(
+            wt.join("REV2.log"),
+            "[Turn 12]\n✓ Gate passed (attempt 1)\n== fix round\n[Turn 1]\n⏳ Gate running\n",
+        )
+        .unwrap();
+
+        let jobs_fixing = collect_jobs(&src, now);
+        assert_eq!(jobs_fixing.len(), 1);
+        assert_eq!(jobs_fixing[0].status, "running");
+        assert_eq!(jobs_fixing[0].now, "fixing review findings");
+        assert!(jobs_fixing[0].gate_running);
+        assert_eq!(jobs_fixing[0].turns, 12);
+
+        std::fs::write(
+            wt.join("REV2.fix.report.json"),
+            serde_json::json!({"outcome": "verified", "turns": 2}).to_string(),
+        )
+        .unwrap();
+        let jobs_second_review = collect_jobs(&src, now);
+        assert_eq!(jobs_second_review.len(), 1);
+        assert_eq!(jobs_second_review[0].status, "running");
+        assert_eq!(jobs_second_review[0].now, "reviewing");
+        assert!(!jobs_second_review[0].gate_running);
+
+        std::fs::write(
+            wt.join("REV2.json"),
+            serde_json::json!({
+                "outcome": "verified",
+                "seconds": 50,
+                "final_message": "done",
+                "commits": [],
+                "changed_files": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            wt.join("REV2.checks.json"),
+            serde_json::json!({"ts": now, "flags": []}).to_string(),
+        )
+        .unwrap();
+
+        let jobs_done = collect_jobs(&src, now);
+        assert_eq!(jobs_done.len(), 1);
+        assert_eq!(jobs_done[0].status, "verified");
+        assert!(jobs_done[0].finished_at.is_some());
+        assert_eq!(jobs_done[0].elapsed_s, Some(20));
+
+        let live_done = crate::live_runs::collect(repo, now, 7).unwrap();
+        assert!(live_done.running.is_empty());
+        assert_eq!(live_done.runs.len(), 1);
+        assert_eq!(live_done.runs[0].id, "REV2");
+        assert_eq!(live_done.runs[0].outcome, "verified");
+    }
+
+    #[test]
+    fn collect_jobs_transitions_out_of_running_when_dispatch_pid_exits_without_summary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join(".wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        std::fs::write(
+            wt.join("REV3.start.json"),
+            serde_json::json!({
+                "id": "REV3",
+                "pid": 999_999_998,
+                "dispatch_pid": 999_999_999,
+                "started_at": now.saturating_sub(40),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            wt.join("REV3.report.json"),
+            serde_json::json!({
+                "outcome": "verified",
+                "gate_passed": true,
+                "turns": 7,
+                "gate_attempts": 1,
+                "duration_seconds": 15.0,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let src = Sources {
+            roots: vec![tmp.path().to_path_buf()],
+            runs_dirs: Vec::new(),
+            hours: 24,
+        };
+        let jobs = collect_jobs(&src, now);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, "REV3");
+        assert_eq!(jobs[0].status, "verified");
+        assert_eq!(jobs[0].turns, 7);
+        assert_eq!(jobs[0].elapsed_s, Some(15));
+        assert!(jobs[0].finished_at.is_some());
+    }
+
+    #[test]
+    fn collect_jobs_post_report_running_records_problems_for_missing_or_invalid_turns_and_gate_attempts(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join(".wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        std::fs::write(
+            wt.join("PM1.start.json"),
+            serde_json::json!({
+                "id": "PM1",
+                "pid": 999_999_998,
+                "dispatch_pid": std::process::id(),
+                "started_at": now.saturating_sub(30),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(wt.join("PM1.log"), "[Turn 7]\n✓ Gate passed (attempt 1)\n").unwrap();
+        let missing_report = wt.join("PM1.report.json");
+        std::fs::write(
+            &missing_report,
+            serde_json::json!({
+                "outcome": "verified",
+                "gate_passed": true,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        std::fs::write(
+            wt.join("PM2.start.json"),
+            serde_json::json!({
+                "id": "PM2",
+                "pid": 999_999_997,
+                "dispatch_pid": std::process::id(),
+                "started_at": now.saturating_sub(25),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(wt.join("PM2.log"), "[Turn 5]\n✓ Gate passed (attempt 1)\n").unwrap();
+        let invalid_report = wt.join("PM2.report.json");
+        std::fs::write(
+            &invalid_report,
+            serde_json::json!({
+                "outcome": "verified",
+                "gate_passed": true,
+                "turns": "five",
+                "gate_attempts": -1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let src = Sources {
+            roots: vec![tmp.path().to_path_buf()],
+            runs_dirs: Vec::new(),
+            hours: 24,
+        };
+        let jobs = collect_jobs(&src, now);
+        let by_id: HashMap<_, _> = jobs.into_iter().map(|j| (j.id.clone(), j)).collect();
+
+        let pm1 = by_id.get("PM1").expect("job PM1 missing");
+        assert_eq!(pm1.status, "running");
+        assert_eq!(pm1.now, "reviewing");
+        assert_eq!(pm1.turns, 0);
+        assert_eq!(pm1.gate_attempts, 0);
+        assert!(
+            pm1.problems
+                .iter()
+                .any(|p| p.contains(&missing_report.display().to_string()) && p.contains("turns")),
+            "expected missing turns problem for {}, got {:?}",
+            missing_report.display(),
+            pm1.problems
+        );
+        assert!(
+            pm1.problems
+                .iter()
+                .any(|p| p.contains(&missing_report.display().to_string())
+                    && p.contains("gate_attempts")),
+            "expected missing gate_attempts problem for {}, got {:?}",
+            missing_report.display(),
+            pm1.problems
+        );
+
+        let pm2 = by_id.get("PM2").expect("job PM2 missing");
+        assert_eq!(pm2.status, "running");
+        assert_eq!(pm2.now, "reviewing");
+        assert_eq!(pm2.turns, 0);
+        assert_eq!(pm2.gate_attempts, 0);
+        assert!(
+            pm2.problems
+                .iter()
+                .any(|p| p.contains(&invalid_report.display().to_string()) && p.contains("turns")),
+            "expected invalid turns problem for {}, got {:?}",
+            invalid_report.display(),
+            pm2.problems
+        );
+        assert!(
+            pm2.problems
+                .iter()
+                .any(|p| p.contains(&invalid_report.display().to_string())
+                    && p.contains("gate_attempts")),
+            "expected invalid gate_attempts problem for {}, got {:?}",
+            invalid_report.display(),
+            pm2.problems
+        );
     }
 
     #[test]
