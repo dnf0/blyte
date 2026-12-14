@@ -287,65 +287,165 @@ pub fn resolve_auto_accept_flags(
     Ok(resolved)
 }
 
-fn deserialize_auto_accept_flags<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+/// Origin of the effective auto-accept advisory flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoAcceptOrigin {
+    /// Explicitly configured via `[surface] auto_accept_flags` (or empty when not in Auto mode).
+    Configured,
+    /// Implicitly defaulted to `"advisory"` because the surface is in Auto mode with
+    /// `[surface] auto_accept_flags` unset.
+    AutoModeDefault,
+}
+
+/// Effective auto-accept advisory flags together with their origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveAutoAcceptFlags {
+    pub flags: std::collections::BTreeSet<AutoAcceptFlag>,
+    pub origin: AutoAcceptOrigin,
+}
+
+fn deserialize_optional_auto_accept_flags<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let raw: Vec<String> = serde::Deserialize::deserialize(deserializer)?;
-    resolve_auto_accept_flags(&raw).map_err(serde::de::Error::custom)?;
+    let raw: Option<Vec<String>> = serde::Deserialize::deserialize(deserializer)?;
+    if let Some(ref entries) = raw {
+        resolve_auto_accept_flags(entries).map_err(serde::de::Error::custom)?;
+    }
     Ok(raw)
 }
 
+/// Loads the repository's effective `[surface] auto_accept_flags` configuration together with its
+/// origin.
+///
+/// When `is_auto_mode` is `Some(value)`, that live surface mode takes precedence over config;
+/// when `None`, the configured `[surface]` effective permission mode is used (defaulting to
+/// `false` when no config is present).
+///
+/// If `[surface] auto_accept_flags` was explicitly configured in any layer (including explicit
+/// `[]` opt-out), that set is returned. Otherwise, when in Auto mode, the `"advisory"` set is
+/// returned with [`AutoAcceptOrigin::AutoModeDefault`]; in Ask/Trusted mode, an empty set is
+/// returned.
+pub fn load_effective_auto_accept_flags_with_origin(
+    root: &Path,
+    is_auto_mode: Option<bool>,
+) -> Result<EffectiveAutoAcceptFlags, String> {
+    match load_with_fallback(root)? {
+        Some((cfg, _)) => {
+            let effective_auto = is_auto_mode
+                .unwrap_or_else(|| cfg.surface.effective_permission_mode() == PermissionMode::Auto);
+            cfg.surface.effective_auto_accept_flags(effective_auto)
+        }
+        None => SurfaceConfig::default().effective_auto_accept_flags(is_auto_mode.unwrap_or(false)),
+    }
+}
+
+/// Loads the repository's effective `[surface] auto_accept_flags` set for the given Auto-mode
+/// state.
+///
+/// When `[surface] auto_accept_flags` is explicitly configured in any layer (including `[]`),
+/// that set is returned. When unset, returns all `"advisory"` categories in Auto mode and an
+/// empty set otherwise.
+pub fn load_effective_auto_accept_flags(
+    root: &Path,
+    is_auto_mode: bool,
+) -> Result<std::collections::BTreeSet<AutoAcceptFlag>, String> {
+    Ok(load_effective_auto_accept_flags_with_origin(root, Some(is_auto_mode))?.flags)
+}
+
 /// Loads the repository's effective `[surface] auto_accept_flags` configuration and resolves it
-/// into concrete [`AutoAcceptFlag`] categories. Returns an empty set when no config is present.
+/// into concrete [`AutoAcceptFlag`] categories without Auto-mode defaulting. Returns an empty
+/// set when no config is present.
 pub fn load_auto_accept_flags(
     root: &Path,
 ) -> Result<std::collections::BTreeSet<AutoAcceptFlag>, String> {
-    let Some((cfg, _)) = load_with_fallback(root)? else {
-        return Ok(std::collections::BTreeSet::new());
-    };
-    cfg.surface.resolved_auto_accept_flags()
+    load_effective_auto_accept_flags(root, false)
 }
 
 fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawSurfaceConfig {
+    #[serde(default)]
+    publish: PublishApproval,
+    #[serde(default)]
+    land_check: Option<String>,
+    #[serde(default)]
+    gh_user: Option<String>,
+    #[serde(default)]
+    gh_users: BTreeMap<String, String>,
+    #[serde(default)]
+    auth_checks: Vec<CustomAuthCheckConfig>,
+    #[serde(default = "default_true")]
+    web: bool,
+    #[serde(default = "default_true")]
+    browser: bool,
+    #[serde(default = "default_true")]
+    include_default_process: bool,
+    #[serde(default)]
+    yolo: bool,
+    #[serde(default)]
+    permission_mode: Option<PermissionMode>,
+    #[serde(default, deserialize_with = "deserialize_optional_auto_accept_flags")]
+    auto_accept_flags: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(from = "RawSurfaceConfig")]
 pub struct SurfaceConfig {
-    #[serde(default)]
     pub publish: PublishApproval,
-    #[serde(default)]
     pub land_check: Option<String>,
     /// Optional GitHub CLI username used to resolve `GH_TOKEN` via `gh auth token --user <user>`
     /// when `GH_TOKEN` is not already set in the environment.
-    #[serde(default)]
     pub gh_user: Option<String>,
     /// Optional mapping from lowercase GitHub repository owner to GitHub CLI username used to
     /// resolve `GH_TOKEN` via `gh auth token --user <user>` when `gh_user` and `GH_TOKEN` are unset.
-    #[serde(default)]
     pub gh_users: BTreeMap<String, String>,
-    #[serde(default)]
     pub auth_checks: Vec<CustomAuthCheckConfig>,
-    #[serde(default = "default_true")]
     pub web: bool,
-    #[serde(default = "default_true")]
     pub browser: bool,
     /// Whether to include blyte's built-in `process.md` workflow prompt in the conversation
     /// model's system prompt. Defaults to `true`.
-    #[serde(default = "default_true")]
     pub include_default_process: bool,
     /// Auto-approve unsandboxed commands, writes, MCP tools, publish, and land in this surface.
-    #[serde(default)]
     pub yolo: bool,
     /// Structured direct-turn permission mode (`ask`, `trusted`, or `auto`). Overrides `yolo` when set.
-    #[serde(default)]
     pub permission_mode: Option<PermissionMode>,
     /// Opt-in list of advisory review flag categories to auto-accept when a verified run has
-    /// only flags covered by this list. Defaults to empty (all flags require human review).
-    #[serde(default, deserialize_with = "deserialize_auto_accept_flags")]
+    /// only flags covered by this list. Defaults to `"advisory"` in Auto mode when unset, or
+    /// empty in Ask/Trusted mode.
     pub auto_accept_flags: Vec<String>,
+    /// Whether `[surface] auto_accept_flags` was explicitly configured in any config layer
+    /// (distinguishing an explicit `[]` opt-out from an unset default).
+    pub auto_accept_flags_explicit: bool,
+}
+
+impl From<RawSurfaceConfig> for SurfaceConfig {
+    fn from(raw: RawSurfaceConfig) -> Self {
+        let (auto_accept_flags, auto_accept_flags_explicit) = match raw.auto_accept_flags {
+            Some(flags) => (flags, true),
+            None => (Vec::new(), false),
+        };
+        Self {
+            publish: raw.publish,
+            land_check: raw.land_check,
+            gh_user: raw.gh_user,
+            gh_users: raw.gh_users,
+            auth_checks: raw.auth_checks,
+            web: raw.web,
+            browser: raw.browser,
+            include_default_process: raw.include_default_process,
+            yolo: raw.yolo,
+            permission_mode: raw.permission_mode,
+            auto_accept_flags,
+            auto_accept_flags_explicit,
+        }
+    }
 }
 
 impl SurfaceConfig {
@@ -365,6 +465,29 @@ impl SurfaceConfig {
     ) -> Result<std::collections::BTreeSet<AutoAcceptFlag>, String> {
         resolve_auto_accept_flags(&self.auto_accept_flags)
     }
+
+    /// Returns the effective advisory flags and their origin for the given Auto-mode state.
+    pub fn effective_auto_accept_flags(
+        &self,
+        is_auto_mode: bool,
+    ) -> Result<EffectiveAutoAcceptFlags, String> {
+        if self.auto_accept_flags_explicit || !self.auto_accept_flags.is_empty() {
+            Ok(EffectiveAutoAcceptFlags {
+                flags: resolve_auto_accept_flags(&self.auto_accept_flags)?,
+                origin: AutoAcceptOrigin::Configured,
+            })
+        } else if is_auto_mode {
+            Ok(EffectiveAutoAcceptFlags {
+                flags: AutoAcceptFlag::ALL_ADVISORY.iter().copied().collect(),
+                origin: AutoAcceptOrigin::AutoModeDefault,
+            })
+        } else {
+            Ok(EffectiveAutoAcceptFlags {
+                flags: std::collections::BTreeSet::new(),
+                origin: AutoAcceptOrigin::Configured,
+            })
+        }
+    }
 }
 
 impl Default for SurfaceConfig {
@@ -381,6 +504,7 @@ impl Default for SurfaceConfig {
             yolo: false,
             permission_mode: None,
             auto_accept_flags: Vec::new(),
+            auto_accept_flags_explicit: false,
         }
     }
 }
@@ -560,6 +684,7 @@ fn apply_partial(target: &mut RepoConfig, layer: PartialRepoConfig) {
     }
     if let Some(auto_accept_flags) = layer.surface.auto_accept_flags {
         target.surface.auto_accept_flags = auto_accept_flags;
+        target.surface.auto_accept_flags_explicit = true;
     }
 }
 
@@ -1309,5 +1434,157 @@ auto_accept_flags = [
             overridden.config.surface.auto_accept_flags,
             vec!["advisory".to_string()]
         );
+    }
+
+    #[test]
+    fn auto_accept_flags_auto_mode_defaults_to_advisory_and_respects_explicit_empty() {
+        let all_advisory: BTreeSet<AutoAcceptFlag> =
+            AutoAcceptFlag::ALL_ADVISORY.iter().copied().collect();
+
+        let default_cfg = RepoConfig::default();
+        assert!(!default_cfg.surface.auto_accept_flags_explicit);
+        let auto_default = default_cfg
+            .surface
+            .effective_auto_accept_flags(true)
+            .unwrap();
+        assert_eq!(auto_default.flags, all_advisory);
+        assert_eq!(auto_default.origin, AutoAcceptOrigin::AutoModeDefault);
+        let ask_default = default_cfg
+            .surface
+            .effective_auto_accept_flags(false)
+            .unwrap();
+        assert!(ask_default.flags.is_empty());
+        assert_eq!(ask_default.origin, AutoAcceptOrigin::Configured);
+
+        let parsed_unset: RepoConfig = toml::from_str("").unwrap();
+        assert!(!parsed_unset.surface.auto_accept_flags_explicit);
+        assert_eq!(
+            parsed_unset
+                .surface
+                .effective_auto_accept_flags(true)
+                .unwrap()
+                .flags,
+            all_advisory
+        );
+
+        let parsed_empty: RepoConfig =
+            toml::from_str("[surface]\nauto_accept_flags = []\n").unwrap();
+        assert!(parsed_empty.surface.auto_accept_flags_explicit);
+        assert!(parsed_empty.surface.auto_accept_flags.is_empty());
+        let empty_in_auto = parsed_empty
+            .surface
+            .effective_auto_accept_flags(true)
+            .unwrap();
+        assert!(empty_in_auto.flags.is_empty());
+        assert_eq!(empty_in_auto.origin, AutoAcceptOrigin::Configured);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let user_cfg = tmp.path().join("user.toml");
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::write(&user_cfg, "[dispatch]\ngate = \"true\"\n").unwrap();
+        std::fs::write(repo_dir.join("blyte.toml"), "[surface]\nweb = true\n").unwrap();
+
+        let unset_layered = load_layered_from(&repo_dir, Some(&user_cfg), None).unwrap();
+        assert!(!unset_layered.config.surface.auto_accept_flags_explicit);
+        let eff_auto = unset_layered
+            .config
+            .surface
+            .effective_auto_accept_flags(true)
+            .unwrap();
+        assert_eq!(eff_auto.flags, all_advisory);
+        assert_eq!(eff_auto.origin, AutoAcceptOrigin::AutoModeDefault);
+        assert!(unset_layered
+            .config
+            .surface
+            .effective_auto_accept_flags(false)
+            .unwrap()
+            .flags
+            .is_empty());
+
+        std::fs::write(
+            repo_dir.join("blyte.toml"),
+            "[surface]\nauto_accept_flags = []\n",
+        )
+        .unwrap();
+        let opt_out_layered = load_layered_from(&repo_dir, Some(&user_cfg), None).unwrap();
+        assert!(opt_out_layered.config.surface.auto_accept_flags_explicit);
+        assert!(opt_out_layered
+            .config
+            .surface
+            .effective_auto_accept_flags(true)
+            .unwrap()
+            .flags
+            .is_empty());
+
+        std::fs::write(
+            &user_cfg,
+            "[surface]\nauto_accept_flags = [\"refused_reads\"]\n",
+        )
+        .unwrap();
+        std::fs::write(repo_dir.join("blyte.toml"), "[surface]\nweb = true\n").unwrap();
+        let user_narrow = load_layered_from(&repo_dir, Some(&user_cfg), None).unwrap();
+        assert!(user_narrow.config.surface.auto_accept_flags_explicit);
+        let eff_narrow = user_narrow
+            .config
+            .surface
+            .effective_auto_accept_flags(true)
+            .unwrap();
+        assert_eq!(
+            eff_narrow.flags,
+            BTreeSet::from([AutoAcceptFlag::RefusedReads])
+        );
+        assert_eq!(eff_narrow.origin, AutoAcceptOrigin::Configured);
+
+        std::fs::write(
+            repo_dir.join("blyte.toml"),
+            "[surface]\nauto_accept_flags = []\n",
+        )
+        .unwrap();
+        let repo_opt_out = load_layered_from(&repo_dir, Some(&user_cfg), None).unwrap();
+        assert!(repo_opt_out.config.surface.auto_accept_flags_explicit);
+        assert!(repo_opt_out
+            .config
+            .surface
+            .effective_auto_accept_flags(true)
+            .unwrap()
+            .flags
+            .is_empty());
+
+        let helper_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            helper_dir.path().join("blyte.toml"),
+            "[dispatch]\ngate = \"true\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            load_effective_auto_accept_flags(helper_dir.path(), true).unwrap(),
+            all_advisory
+        );
+        assert!(load_effective_auto_accept_flags(helper_dir.path(), false)
+            .unwrap()
+            .is_empty());
+
+        std::fs::write(
+            helper_dir.path().join("blyte.toml"),
+            "[surface]\nauto_accept_flags = []\n",
+        )
+        .unwrap();
+        assert!(load_effective_auto_accept_flags(helper_dir.path(), true)
+            .unwrap()
+            .is_empty());
+
+        std::fs::write(
+            helper_dir.path().join("blyte.toml"),
+            "[surface]\npermission_mode = \"auto\"\n",
+        )
+        .unwrap();
+        let headless_auto =
+            load_effective_auto_accept_flags_with_origin(helper_dir.path(), None).unwrap();
+        assert_eq!(headless_auto.flags, all_advisory);
+        assert_eq!(headless_auto.origin, AutoAcceptOrigin::AutoModeDefault);
+        let live_ask_override =
+            load_effective_auto_accept_flags_with_origin(helper_dir.path(), Some(false)).unwrap();
+        assert!(live_ask_override.flags.is_empty());
     }
 }

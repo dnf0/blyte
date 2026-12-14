@@ -147,20 +147,32 @@ pub struct AutoAcceptMatch {
 }
 
 impl AutoAcceptMatch {
-    /// Formats the auditable verdict note recorded when a run is auto-accepted.
+    /// Formats the auditable verdict note recorded when a run is auto-accepted via explicit
+    /// `[surface] auto_accept_flags`.
     pub fn verdict_note(&self, flags: &[String]) -> String {
+        self.verdict_note_for_origin(flags, crate::config::AutoAcceptOrigin::Configured)
+    }
+
+    /// Formats the auditable verdict note recorded when a run is auto-accepted, indicating whether
+    /// it came from explicit `[surface] auto_accept_flags` or the Auto-mode advisory default.
+    pub fn verdict_note_for_origin(
+        &self,
+        flags: &[String],
+        origin: crate::config::AutoAcceptOrigin,
+    ) -> String {
         let categories: Vec<&str> = self.matched_categories.iter().map(|c| c.as_str()).collect();
+        let prefix = match origin {
+            crate::config::AutoAcceptOrigin::Configured => {
+                "auto-accepted via [surface] auto_accept_flags"
+            }
+            crate::config::AutoAcceptOrigin::AutoModeDefault => {
+                "auto-accepted in Auto mode (advisory)"
+            }
+        };
         if flags.is_empty() {
-            format!(
-                "auto-accepted via [surface] auto_accept_flags: [{}]",
-                categories.join(", ")
-            )
+            format!("{prefix}: [{}]", categories.join(", "))
         } else {
-            format!(
-                "auto-accepted via [surface] auto_accept_flags: {} [{}]",
-                flags.join("; "),
-                categories.join(", ")
-            )
+            format!("{prefix}: {} [{}]", flags.join("; "), categories.join(", "))
         }
     }
 }
@@ -528,6 +540,9 @@ mod tests {
         assert!(matched
             .verdict_note(&refused)
             .starts_with("auto-accepted via [surface] auto_accept_flags:"));
+        assert!(matched
+            .verdict_note_for_origin(&refused, crate::config::AutoAcceptOrigin::AutoModeDefault)
+            .starts_with("auto-accepted in Auto mode (advisory):"));
 
         let all_advisory_flags = vec![
             "refused reads: 1 (outside the workspace and --allow-read): /etc/hosts".to_string(),

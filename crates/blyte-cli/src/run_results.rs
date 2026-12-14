@@ -471,13 +471,18 @@ fn report_single_run(
                 } else if existing_verdict.is_none()
                     && crate::queue_actions::read_hold(&surface.root, run_id)?.is_none()
                 {
-                    let allowed = crate::config::load_auto_accept_flags(&surface.root)?;
+                    let is_auto_mode =
+                        surface.session.permission_mode() == crate::config::PermissionMode::Auto;
+                    let allowed = crate::config::load_effective_auto_accept_flags_with_origin(
+                        &surface.root,
+                        Some(is_auto_mode),
+                    )?;
                     if let Some(matched) = crate::review_checks::match_auto_accept_flags(
                         &checks.flags,
                         checks.model_review.as_ref(),
-                        &allowed,
+                        &allowed.flags,
                     ) {
-                        let note = matched.verdict_note(&checks.flags);
+                        let note = matched.verdict_note_for_origin(&checks.flags, allowed.origin);
                         let now = now_unix_secs()?;
                         crate::queue_actions::record_auto_accept_verdict(
                             &surface.root,
@@ -815,5 +820,253 @@ mod tests {
             )
         });
         assert!(has_auto_accept, "expected auto_accept decision entry");
+    }
+
+    #[test]
+    fn report_finished_runs_auto_mode_defaults_advisory_holds_hard_flags_and_respects_opt_out() {
+        let make_surface = |root: &std::path::Path,
+                            surface_id: &str,
+                            mode: crate::config::PermissionMode| {
+            let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+            session.set_permission_mode(mode);
+            Surface {
+                surface_id: surface_id.to_string(),
+                surface_name: "test".to_string(),
+                root: root.to_path_buf(),
+                repo: "test".to_string(),
+                session,
+                session_id: format!("sess-{surface_id}"),
+                started_at: 1_700_000_000,
+                runtime: crate::surface_version::SurfaceRuntimeInfo::current().expect("runtime"),
+                days: 14,
+                token: "tok".to_string(),
+                message_credential: "cred".to_string(),
+                open_codes: OpenCodes::new(),
+                requests: Arc::new(RequestsState::new()),
+                publisher: Arc::new(RealPublisher),
+                mcp: Arc::new(crate::mcp::McpManager::empty_in(root)),
+                reconcile_lock: Mutex::new(()),
+                reconcile_requested: std::sync::atomic::AtomicBool::new(false),
+            }
+        };
+
+        let write_run = |wt_dir: &std::path::Path,
+                         surface_id: &str,
+                         id: &str,
+                         req: &str,
+                         checks_payload: serde_json::Value| {
+            std::fs::write(
+                wt_dir.join(format!("{id}.start.json")),
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "id": id,
+                    "request": req,
+                    "surface": surface_id,
+                    "base": "main",
+                    "started_at": 100
+                }))
+                .unwrap()
+                    + "\n",
+            )
+            .unwrap();
+            std::fs::write(
+                wt_dir.join(format!("{id}.json")),
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "id": id,
+                    "outcome": "verified",
+                    "turns": 3,
+                    "cost_usd": 0.1,
+                    "seconds": 30,
+                    "final_message": "done"
+                }))
+                .unwrap()
+                    + "\n",
+            )
+            .unwrap();
+            std::fs::write(
+                wt_dir.join(format!("{id}.checks.json")),
+                serde_json::to_string_pretty(&checks_payload).unwrap() + "\n",
+            )
+            .unwrap();
+        };
+
+        let auto_tmp = tempfile::tempdir().expect("tempdir");
+        let auto_root = auto_tmp.path();
+        std::fs::write(
+            auto_root.join("blyte.toml"),
+            "[dispatch]\ngate = \"true\"\n",
+        )
+        .unwrap();
+        let auto_wt = auto_root.join(".wt");
+        std::fs::create_dir_all(&auto_wt).unwrap();
+        let auto_sid = "s00000000000000d1";
+        write_run(
+            &auto_wt,
+            auto_sid,
+            "AUTOADV1",
+            "req-auto-adv1",
+            serde_json::json!({
+                "flags": [
+                    "refused reads: 1 (outside the workspace and --allow-read): /etc/hosts",
+                    "fallbacks added: 1 (src/lib.rs:10)"
+                ],
+                "fallbacks": []
+            }),
+        );
+        write_run(
+            &auto_wt,
+            auto_sid,
+            "AUTOADV2",
+            "req-auto-adv2",
+            serde_json::json!({
+                "flags": [
+                    "model review (1 concern): [medium] src/lib.rs:5 edge case"
+                ],
+                "fallbacks": [],
+                "model_review": {
+                    "status": "ok",
+                    "model": "test-reviewer",
+                    "concerns": [
+                        {
+                            "file": "src/lib.rs",
+                            "line": 5,
+                            "severity": "medium",
+                            "text": "edge case"
+                        }
+                    ],
+                    "fallbacks": []
+                }
+            }),
+        );
+        write_run(
+            &auto_wt,
+            auto_sid,
+            "AUTOHIGH",
+            "req-auto-high",
+            serde_json::json!({
+                "flags": [
+                    "model review (1 concern): [high] src/lib.rs:9 critical bug"
+                ],
+                "fallbacks": [],
+                "model_review": {
+                    "status": "ok",
+                    "model": "test-reviewer",
+                    "concerns": [
+                        {
+                            "file": "src/lib.rs",
+                            "line": 9,
+                            "severity": "high",
+                            "text": "critical bug"
+                        }
+                    ],
+                    "fallbacks": []
+                }
+            }),
+        );
+        write_run(
+            &auto_wt,
+            auto_sid,
+            "AUTOHARD",
+            "req-auto-hard",
+            serde_json::json!({
+                "flags": [
+                    "1 read(s) outside the repository: see == reads outside the repository"
+                ],
+                "fallbacks": []
+            }),
+        );
+
+        let auto_surface = make_surface(auto_root, auto_sid, crate::config::PermissionMode::Auto);
+        super::report_finished_runs(&auto_surface).expect("report_finished_runs auto");
+
+        for run_id in ["AUTOADV1", "AUTOADV2"] {
+            assert_eq!(
+                crate::queue_actions::read_verdict(auto_root, run_id).expect("read verdict"),
+                Some(crate::cli::ReviewVerdict::Accepted)
+            );
+            let raw = std::fs::read_to_string(auto_wt.join(format!("{run_id}.verdict.json")))
+                .expect("read verdict file");
+            let val: serde_json::Value = serde_json::from_str(&raw).expect("parse verdict");
+            let notes = val["notes"].as_str().expect("string notes");
+            assert!(
+                notes.starts_with("auto-accepted in Auto mode (advisory):"),
+                "unexpected audit note for {run_id}: {notes}"
+            );
+        }
+        assert_eq!(
+            crate::queue_actions::read_verdict(auto_root, "AUTOHIGH").expect("read high verdict"),
+            None
+        );
+        assert_eq!(
+            crate::queue_actions::read_verdict(auto_root, "AUTOHARD").expect("read hard verdict"),
+            None
+        );
+        let auto_entries = auto_surface.session.entries_after(0, Duration::ZERO);
+        assert!(auto_entries.iter().any(|e| {
+            matches!(
+                &e.body,
+                EntryBody::Decision { run, action, note: Some(n) }
+                    if run == "AUTOADV1"
+                        && action == "auto_accept"
+                        && n.starts_with("auto-accepted in Auto mode (advisory):")
+            )
+        }));
+
+        let opt_out_tmp = tempfile::tempdir().expect("tempdir");
+        let opt_out_root = opt_out_tmp.path();
+        std::fs::write(
+            opt_out_root.join("blyte.toml"),
+            "[dispatch]\ngate = \"true\"\n\n[surface]\nauto_accept_flags = []\n",
+        )
+        .unwrap();
+        let opt_out_wt = opt_out_root.join(".wt");
+        std::fs::create_dir_all(&opt_out_wt).unwrap();
+        let opt_out_sid = "s00000000000000d2";
+        write_run(
+            &opt_out_wt,
+            opt_out_sid,
+            "OPTOUT1",
+            "req-opt-out",
+            serde_json::json!({
+                "flags": [
+                    "refused reads: 1 (outside the workspace and --allow-read): /etc/hosts"
+                ],
+                "fallbacks": []
+            }),
+        );
+        let opt_out_surface = make_surface(
+            opt_out_root,
+            opt_out_sid,
+            crate::config::PermissionMode::Auto,
+        );
+        super::report_finished_runs(&opt_out_surface).expect("report_finished_runs opt out");
+        assert_eq!(
+            crate::queue_actions::read_verdict(opt_out_root, "OPTOUT1").expect("opt out verdict"),
+            None
+        );
+
+        let ask_tmp = tempfile::tempdir().expect("tempdir");
+        let ask_root = ask_tmp.path();
+        std::fs::write(ask_root.join("blyte.toml"), "[dispatch]\ngate = \"true\"\n").unwrap();
+        let ask_wt = ask_root.join(".wt");
+        std::fs::create_dir_all(&ask_wt).unwrap();
+        let ask_sid = "s00000000000000d3";
+        write_run(
+            &ask_wt,
+            ask_sid,
+            "ASKADV1",
+            "req-ask-adv",
+            serde_json::json!({
+                "flags": [
+                    "refused reads: 1 (outside the workspace and --allow-read): /etc/hosts"
+                ],
+                "fallbacks": []
+            }),
+        );
+        let ask_surface = make_surface(ask_root, ask_sid, crate::config::PermissionMode::Ask);
+        super::report_finished_runs(&ask_surface).expect("report_finished_runs ask");
+        assert_eq!(
+            crate::queue_actions::read_verdict(ask_root, "ASKADV1").expect("ask verdict"),
+            None
+        );
     }
 }
