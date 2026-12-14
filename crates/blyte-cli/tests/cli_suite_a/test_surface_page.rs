@@ -4196,6 +4196,14 @@ const assert = require("node:assert");
   );
   assert.deepStrictEqual(
     fireKeydown({ key: "Enter", metaKey: true }),
+    { prevented: true, submits: 0 }
+  );
+  assert.deepStrictEqual(
+    fireKeydown({ key: "Enter", metaKey: true, shiftKey: true }),
+    { prevented: false, submits: 0 }
+  );
+  assert.deepStrictEqual(
+    fireKeydown({ key: "Enter", metaKey: true, altKey: true }),
     { prevented: false, submits: 0 }
   );
   assert.deepStrictEqual(
@@ -4424,6 +4432,265 @@ const assert = require("node:assert");
   assert.strictEqual(calls.length, 1);
   assert.strictEqual(calls[0].url, "/api/shell");
   assert.strictEqual(JSON.parse(calls[0].options.body).command, "echo hi");
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+    run_surface_script(harness);
+}
+
+#[test]
+fn composer_ctrl_and_cmd_enter_interrupt_empty_and_in_flight_shell() {
+    let harness = r#"
+const assert = require("node:assert");
+
+(async () => {
+  const elements = {};
+  function makeStub(id) {
+    const classes = new Set();
+    return {
+      id,
+      value: "",
+      textContent: "",
+      innerHTML: "",
+      hidden: false,
+      disabled: false,
+      scrollHeight: 40,
+      scrollTop: 0,
+      children: [],
+      style: { height: "", overflowY: "" },
+      classList: {
+        add(...xs) { xs.forEach(x => classes.add(x)); },
+        remove(...xs) { xs.forEach(x => classes.delete(x)); },
+        toggle(x, f) { if (f === undefined) { classes.has(x) ? classes.delete(x) : classes.add(x); } else if (f) { classes.add(x); } else { classes.delete(x); } },
+        contains(x) { return classes.has(x); },
+      },
+      appendChild(child) {
+        child.parentNode = this;
+        this.children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const idx = this.children.indexOf(child);
+        if (idx !== -1) this.children.splice(idx, 1);
+      },
+      focus() {},
+      requestSubmit() {
+        submitMessage();
+      },
+    };
+  }
+  for (const id of [
+    "conversation-input",
+    "conversation-form",
+    "conversation-send",
+    "composer-error",
+    "composer-shell-hint",
+    "conversation-attachments",
+    "conversation-thread",
+    "working-indicator",
+  ]) {
+    elements[id] = makeStub(id);
+  }
+  global.document = {
+    getElementById(id) { return elements[id] || null; },
+    createElement() {
+      const wrap = { _html: "", firstElementChild: null, children: [] };
+      Object.defineProperty(wrap, "innerHTML", {
+        get() { return wrap._html; },
+        set(val) {
+          wrap._html = String(val);
+          const child = {
+            innerHTML: wrap._html,
+            parentNode: null,
+            remove() {
+              if (this.parentNode && typeof this.parentNode.removeChild === "function") {
+                this.parentNode.removeChild(this);
+              }
+            },
+            querySelector() { return null; },
+          };
+          wrap.firstElementChild = child;
+          wrap.children = [child];
+        },
+      });
+      return wrap;
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+  global.window = { innerHeight: 900 };
+
+  const calls = [];
+  let deferredShellResolvers = [];
+  let deferShellRequests = false;
+  let nextSeq = 1;
+  global.fetch = (url, options) => {
+    calls.push({ url, options });
+    if (url === "/api/session/cancel") {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        async json() { return { cancelled: true, kind: shellInFlight ? "shell" : "turn" }; },
+      });
+    }
+    if (url === "/api/shell" && deferShellRequests) {
+      return new Promise(resolve => {
+        deferredShellResolvers.push(resolve);
+      });
+    }
+    const seq = nextSeq++;
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      async json() { return { seq }; },
+    });
+  };
+  surfaceToken = "test-token";
+
+  function fireKeydown(event) {
+    let prevented = false;
+    handleComposerKeydown({
+      shiftKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      isComposing: false,
+      keyCode: 13,
+      preventDefault() { prevented = true; },
+      ...event,
+    });
+    return prevented;
+  }
+
+  elements["conversation-input"].value = "cmd interrupt";
+  const cmdPrevented = fireKeydown({ key: "Enter", metaKey: true });
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(cmdPrevented, true);
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].url, "/api/session/messages");
+  assert.strictEqual(JSON.parse(calls[0].options.body).text, "cmd interrupt");
+  assert.strictEqual(JSON.parse(calls[0].options.body).interrupt, true);
+
+  calls.length = 0;
+  elements["conversation-input"].value = "ignored combos";
+  for (const combo of [
+    { key: "Enter", ctrlKey: true, metaKey: true },
+    { key: "Enter", metaKey: true, shiftKey: true },
+    { key: "Enter", ctrlKey: true, shiftKey: true },
+    { key: "Enter", metaKey: true, altKey: true },
+    { key: "Enter", ctrlKey: true, altKey: true },
+  ]) {
+    assert.strictEqual(fireKeydown(combo), false);
+  }
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(calls.length, 0);
+
+  calls.length = 0;
+  sessionBusy = false;
+  sessionState = { busy: false };
+  shellInFlight = false;
+  elements["conversation-input"].value = "";
+  assert.strictEqual(fireKeydown({ key: "Enter", ctrlKey: true }), true);
+  assert.strictEqual(fireKeydown({ key: "Enter", metaKey: true }), true);
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(calls.length, 0, "empty Ctrl/Cmd+Enter while idle must not cancel or send");
+
+  calls.length = 0;
+  sessionBusy = true;
+  sessionState = { busy: true };
+  elements["conversation-input"].value = "";
+  assert.strictEqual(fireKeydown({ key: "Enter" }), true);
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(calls.length, 0, "plain Enter on empty composer while busy must not cancel");
+
+  calls.length = 0;
+  elements["conversation-input"].value = "   ";
+  assert.strictEqual(fireKeydown({ key: "Enter", ctrlKey: true }), true);
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].url, "/api/session/cancel");
+  assert.strictEqual(calls[0].options.method, "POST");
+
+  calls.length = 0;
+  sessionBusy = false;
+  sessionState = { busy: false };
+  shellInFlight = true;
+  elements["conversation-input"].value = "";
+  assert.strictEqual(fireKeydown({ key: "Enter", metaKey: true }), true);
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].url, "/api/session/cancel");
+  assert.strictEqual(calls[0].options.method, "POST");
+  shellInFlight = false;
+
+  calls.length = 0;
+  deferShellRequests = true;
+  deferredShellResolvers = [];
+  elements["conversation-input"].value = "! sleep 60";
+  const firstShellPromise = submitMessage();
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(shellInFlight, true);
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].url, "/api/shell");
+  assert.deepStrictEqual(JSON.parse(calls[0].options.body), { command: "sleep 60", quiet: false });
+
+  elements["conversation-input"].value = "! echo blocked";
+  assert.strictEqual(fireKeydown({ key: "Enter" }), true);
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(calls.length, 1, "plain Enter on shell command while shellInFlight must remain blocked");
+
+  elements["conversation-input"].value = "! echo urgent";
+  assert.strictEqual(fireKeydown({ key: "Enter", ctrlKey: true }), true);
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(calls.length, 2, "Ctrl+Enter on shell command while shellInFlight must send interrupt");
+  assert.strictEqual(calls[1].url, "/api/shell");
+  assert.deepStrictEqual(JSON.parse(calls[1].options.body), {
+    command: "echo urgent",
+    quiet: false,
+    interrupt: true,
+  });
+  assert.strictEqual(shellInFlight, true);
+
+  deferredShellResolvers[0]({
+    ok: true,
+    status: 200,
+    async json() { return { seq: 10 }; },
+  });
+  await firstShellPromise;
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(shellInFlight, true, "superseded shell finishing must not clear shellInFlight while interrupting shell runs");
+
+  deferredShellResolvers[1]({
+    ok: true,
+    status: 200,
+    async json() { return { seq: 11 }; },
+  });
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(shellInFlight, false);
+  assert.strictEqual(elements["conversation-send"].disabled, false);
+
+  calls.length = 0;
+  deferredShellResolvers = [];
+  shellInFlight = true;
+  elements["conversation-input"].value = "!! echo quiet-cmd";
+  assert.strictEqual(fireKeydown({ key: "Enter", metaKey: true }), true);
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].url, "/api/shell");
+  assert.deepStrictEqual(JSON.parse(calls[0].options.body), {
+    command: "echo quiet-cmd",
+    quiet: true,
+    interrupt: true,
+  });
+  deferredShellResolvers[0]({
+    ok: true,
+    status: 200,
+    async json() { return { seq: 12 }; },
+  });
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(shellInFlight, false);
 })().catch(err => {
   console.error(err);
   process.exit(1);

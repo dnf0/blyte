@@ -12,6 +12,7 @@
     }
 
     let shellInFlight = false;
+    let shellRequestSeq = 0;
     let pendingShellCardEl = null;
     let pendingShellTimer = null;
     const queuedShellCards = [];
@@ -7047,7 +7048,11 @@
         return;
       }
       if (e.key === "Enter") {
-        if (e.ctrlKey && !e.shiftKey && !e.metaKey && !e.altKey) {
+        const isInterruptShortcut =
+          ((e.ctrlKey && !e.metaKey) || (e.metaKey && !e.ctrlKey)) &&
+          !e.shiftKey &&
+          !e.altKey;
+        if (isInterruptShortcut) {
           e.preventDefault();
           submitMessage({ interrupt: true });
           return;
@@ -7579,7 +7584,7 @@
       const reqGen = surfaceSwitchGeneration;
       const sendBtn = document.getElementById("conversation-send");
       if (isShellModeValue(rawInput)) {
-        if (shellInFlight) return;
+        if (shellInFlight && !interrupt) return;
         const quiet = isQuietShellModeValue(rawInput);
         const command = parseShellCommand(rawInput);
         if (!command) {
@@ -7587,8 +7592,9 @@
           return;
         }
         const willQueue = sessionBusy && !interrupt;
+        const shellReqId = ++shellRequestSeq;
         const restoreShellInput = () => {
-          if (reqGen !== surfaceSwitchGeneration) return;
+          if (reqGen !== surfaceSwitchGeneration || shellReqId !== shellRequestSeq) return;
           if (input.value === "") {
             input.value = rawInput;
             resizeComposer();
@@ -7618,7 +7624,7 @@
           if (reqGen !== surfaceSwitchGeneration) return;
           if (!res.ok) {
             const errMsg = await parseErrorPayload(res, "/api/shell");
-            if (reqGen !== surfaceSwitchGeneration) return;
+            if (reqGen !== surfaceSwitchGeneration || shellReqId !== shellRequestSeq) return;
             setComposerError(errMsg);
             restoreShellInput();
             return;
@@ -7627,7 +7633,7 @@
           try {
             data = await res.json();
           } catch (err) {
-            if (reqGen !== surfaceSwitchGeneration) return;
+            if (reqGen !== surfaceSwitchGeneration || shellReqId !== shellRequestSeq) return;
             setComposerError("/api/shell returned invalid JSON: " + (err && err.message ? err.message : String(err)));
             restoreShellInput();
             return;
@@ -7635,7 +7641,9 @@
           if (reqGen !== surfaceSwitchGeneration) return;
           const historyText = (quiet ? "!! " : "! ") + command;
           if (isPlainObject(data) && data.backgrounded === true) {
-            removePendingShellCard();
+            if (shellReqId === shellRequestSeq) {
+              removePendingShellCard();
+            }
             if (typeof data.job_id === "string" && data.job_id) {
               transitionStreamingShellToBackground(data.job_id, {
                 job_id: data.job_id,
@@ -7646,11 +7654,15 @@
             pushComposerHistory(historyText);
             recordShellHistoryCommand(historyText);
             resetComposerHistoryNavigation(true);
-            setComposerError("");
+            if (shellReqId === shellRequestSeq) {
+              setComposerError("");
+            }
             return;
           }
           if (res.status === 202 || (isPlainObject(data) && data.queued === true)) {
-            removePendingShellCard();
+            if (shellReqId === shellRequestSeq) {
+              removePendingShellCard();
+            }
             const queuedSeq = isPlainObject(data) && typeof data.seq === "number" && Number.isFinite(data.seq)
               ? data.seq
               : null;
@@ -7658,25 +7670,31 @@
             pushComposerHistory(historyText);
             recordShellHistoryCommand(historyText);
             resetComposerHistoryNavigation(true);
-            setComposerError("");
+            if (shellReqId === shellRequestSeq) {
+              setComposerError("");
+            }
             return;
           }
           if (!isPlainObject(data) || typeof data.seq !== "number" || !Number.isFinite(data.seq)) {
-            setComposerError("/api/shell: missing or invalid field seq");
-            restoreShellInput();
+            if (shellReqId === shellRequestSeq) {
+              setComposerError("/api/shell: missing or invalid field seq");
+              restoreShellInput();
+            }
             return;
           }
           composerHistorySeqs.add(data.seq);
           pushComposerHistory(historyText);
           recordShellHistoryCommand(historyText);
           resetComposerHistoryNavigation(true);
-          setComposerError("");
+          if (shellReqId === shellRequestSeq) {
+            setComposerError("");
+          }
         } catch (err) {
-          if (reqGen !== surfaceSwitchGeneration) return;
+          if (reqGen !== surfaceSwitchGeneration || shellReqId !== shellRequestSeq) return;
           setComposerError("/api/shell failed: " + (err && err.message ? err.message : String(err)));
           restoreShellInput();
         } finally {
-          if (reqGen === surfaceSwitchGeneration) {
+          if (reqGen === surfaceSwitchGeneration && shellReqId === shellRequestSeq) {
             shellInFlight = false;
             removePendingShellCard();
             updateComposerMode();
@@ -7686,7 +7704,12 @@
       }
       const rawText = rawInput.trim();
       pruneDeletedPastes(rawText);
-      if (!rawText && pendingAttachments.length === 0) return;
+      if (!rawText && pendingAttachments.length === 0) {
+        if (interrupt && hasActiveSessionWork()) {
+          await cancelActiveWork();
+        }
+        return;
+      }
       const text = buildOutgoingMessageText(rawText, pendingAttachments);
       const reports = attachedReports.map(r => r.id);
       const attachments = pendingAttachments.map(a => a.id);

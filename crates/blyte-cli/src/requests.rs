@@ -1433,16 +1433,30 @@ pub(crate) enum RequestOwnershipError {
     IoOrParse(String),
 }
 
+fn resolve_request_started_by(
+    request: &str,
+    peer_started_bys: &BTreeSet<String>,
+) -> Result<Option<String>, String> {
+    if peer_started_bys.len() > 1 {
+        return Err(format!(
+            "request {request} has runs started by different surfaces"
+        ));
+    }
+    Ok(peer_started_bys.iter().next().cloned())
+}
+
 fn check_request_ownership_in_index(
     surface_id: &str,
     index: &StartIndex,
     request: &str,
 ) -> Result<RequestOwnership, RequestOwnershipError> {
     let mut owners: HashSet<Option<String>> = HashSet::new();
-    let mut started_bys: HashSet<Option<String>> = HashSet::new();
+    let mut peer_started_bys: BTreeSet<String> = BTreeSet::new();
     for info in index.request_runs(request) {
         owners.insert(info.surface.clone());
-        started_bys.insert(info.started_by.clone());
+        if let Some(ref peer) = info.started_by {
+            peer_started_bys.insert(peer.clone());
+        }
     }
     if owners.is_empty() {
         return Ok(RequestOwnership::NotFound);
@@ -1452,11 +1466,7 @@ fn check_request_ownership_in_index(
             "request {request} has runs from more than one surface"
         )));
     }
-    if started_bys.len() > 1 {
-        return Err(RequestOwnershipError::Mixed(format!(
-            "request {request} has runs started by different surfaces"
-        )));
-    }
+    resolve_request_started_by(request, &peer_started_bys).map_err(RequestOwnershipError::Mixed)?;
     match owners.into_iter().next().flatten() {
         Some(owner) if owner == surface_id => Ok(RequestOwnership::Owned),
         Some(_) => Ok(RequestOwnership::OtherSurface),
@@ -2779,7 +2789,7 @@ struct RequestGroup {
     max_started_at: u64,
     runs: Vec<(u64, String)>,
     owners: HashSet<Option<String>>,
-    started_bys: HashSet<Option<String>>,
+    peer_started_bys: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -2838,10 +2848,12 @@ fn list_requests_for_with_metrics(
                 max_started_at: 0,
                 runs: Vec::new(),
                 owners: HashSet::new(),
-                started_bys: HashSet::new(),
+                peer_started_bys: BTreeSet::new(),
             });
         entry.owners.insert(info.surface.clone());
-        entry.started_bys.insert(info.started_by.clone());
+        if let Some(ref peer) = info.started_by {
+            entry.peer_started_bys.insert(peer.clone());
+        }
         if info.is_research {
             continue;
         }
@@ -2859,12 +2871,7 @@ fn list_requests_for_with_metrics(
                 group.request
             ));
         }
-        if group.started_bys.len() > 1 {
-            return Err(format!(
-                "request {} has runs started by different surfaces",
-                group.request
-            ));
-        }
+        resolve_request_started_by(&group.request, &group.peer_started_bys)?;
         if group.runs.is_empty() {
             continue;
         }
@@ -2915,7 +2922,7 @@ fn list_requests_for_with_metrics(
             .runs
             .sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let run_ids: Vec<String> = group.runs.into_iter().map(|(_, id)| id).collect();
-        let started_by = group.started_bys.into_iter().next().flatten();
+        let started_by = resolve_request_started_by(&group.request, &group.peer_started_bys)?;
         let is_combining = surface.requests.is_combining(&group.request);
         let is_landing = surface.requests.is_landing(&group.request);
         result.push(build_request_status(
@@ -2975,10 +2982,12 @@ pub fn list_workspace_requests(root: &Path) -> Result<Vec<RequestStatus>, String
                 max_started_at: 0,
                 runs: Vec::new(),
                 owners: HashSet::new(),
-                started_bys: HashSet::new(),
+                peer_started_bys: BTreeSet::new(),
             });
         entry.owners.insert(info.surface.clone());
-        entry.started_bys.insert(info.started_by.clone());
+        if let Some(ref peer) = info.started_by {
+            entry.peer_started_bys.insert(peer.clone());
+        }
         if info.is_research {
             continue;
         }
@@ -2991,6 +3000,7 @@ pub fn list_workspace_requests(root: &Path) -> Result<Vec<RequestStatus>, String
     let mut seen_requests: HashSet<String> = HashSet::new();
     let mut ordered: Vec<RequestGroup> = Vec::new();
     for group in groups.into_values() {
+        resolve_request_started_by(&group.request, &group.peer_started_bys)?;
         if group.runs.is_empty() {
             continue;
         }
@@ -3029,7 +3039,7 @@ pub fn list_workspace_requests(root: &Path) -> Result<Vec<RequestStatus>, String
             .runs
             .sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let run_ids: Vec<String> = group.runs.into_iter().map(|(_, id)| id).collect();
-        let started_by = group.started_bys.into_iter().next().flatten();
+        let started_by = resolve_request_started_by(&group.request, &group.peer_started_bys)?;
         result.push(build_request_status(
             root,
             false,
@@ -6107,5 +6117,159 @@ mod tests {
             .as_str()
             .expect("string notes")
             .starts_with("auto-accepted in Auto mode (advisory):"));
+    }
+
+    #[test]
+    fn same_surface_follow_up_run_in_peer_request_preserves_started_by_and_combines() {
+        let repo = init_repo();
+        std::fs::write(
+            repo.path().join("blyte.toml"),
+            "[dispatch]\ngate = \"true\"\n",
+        )
+        .expect("write blyte.toml");
+        git(repo.path(), &["add", "-f", "blyte.toml"]);
+        git(
+            repo.path(),
+            &["commit", "-m", "chore: configure blyte.toml"],
+        );
+        let base_sha = git(repo.path(), &["rev-parse", "main"]);
+
+        let surface_id = "s00000000000000aa";
+        let surface = make_surface(repo.path().to_path_buf(), surface_id);
+
+        create_branch_with_commit(repo.path(), "wip/P1", "p1.txt", "p1\n", "feat: p1");
+        create_branch_with_commit(repo.path(), "wip/P2", "p2.txt", "p2\n", "feat: p2");
+        create_branch_with_commit(repo.path(), "wip/L1", "l1.txt", "l1\n", "feat: l1");
+
+        let write_start = |run_id: &str, req: &str, started_at: u64, started_by: Option<&str>| {
+            let wt = repo.path().join(".wt");
+            std::fs::create_dir_all(&wt).expect("mkdir .wt");
+            let mut payload = serde_json::json!({
+                "id": run_id,
+                "request": req,
+                "surface": surface_id,
+                "base": "main",
+                "base_sha": base_sha,
+                "started_at": started_at,
+            });
+            if let Some(peer) = started_by {
+                payload["started_by"] = serde_json::json!(peer);
+            }
+            std::fs::write(
+                wt.join(format!("{run_id}.start.json")),
+                serde_json::to_vec(&payload).expect("serialize start"),
+            )
+            .expect("write start");
+        };
+
+        write_start("P1", "req-peer-followup", 100, Some("peer-a"));
+        write_start("P2", "req-peer-followup", 200, None);
+        write_start("L1", "req-local-only", 50, None);
+        for run_id in ["P1", "P2", "L1"] {
+            write_run_summary_and_accept(repo.path(), run_id);
+        }
+
+        assert!(matches!(
+            check_request_ownership(&surface, "req-peer-followup"),
+            Ok(RequestOwnership::Owned)
+        ));
+        assert_eq!(
+            request_readiness(repo.path(), "req-peer-followup").expect("readiness"),
+            Readiness::Ready
+        );
+
+        let listed = list_requests(&surface).expect("list_requests");
+        let peer_req = listed
+            .iter()
+            .find(|r| r.request == "req-peer-followup")
+            .expect("req-peer-followup in list_requests");
+        assert_eq!(peer_req.started_by.as_deref(), Some("peer-a"));
+        let local_req = listed
+            .iter()
+            .find(|r| r.request == "req-local-only")
+            .expect("req-local-only in list_requests");
+        assert_eq!(local_req.started_by, None);
+
+        let workspace_listed =
+            list_workspace_requests(repo.path()).expect("list_workspace_requests");
+        let ws_peer_req = workspace_listed
+            .iter()
+            .find(|r| r.request == "req-peer-followup")
+            .expect("req-peer-followup in list_workspace_requests");
+        assert_eq!(ws_peer_req.started_by.as_deref(), Some("peer-a"));
+        let ws_local_req = workspace_listed
+            .iter()
+            .find(|r| r.request == "req-local-only")
+            .expect("req-local-only in list_workspace_requests");
+        assert_eq!(ws_local_req.started_by, None);
+
+        let started =
+            maybe_combine(&surface, "req-peer-followup").expect("maybe_combine peer followup");
+        assert!(started, "expected peer-followup request to combine");
+        surface.requests.wait_all_idle();
+
+        let rec = load_combine_record(repo.path(), "req-peer-followup")
+            .expect("load combine record")
+            .expect("combine record present");
+        assert_eq!(rec.state, CombineState::Combined);
+        assert_eq!(rec.runs.len(), 2);
+
+        let listed_after = list_requests(&surface).expect("list_requests after combine");
+        let peer_req_after = listed_after
+            .iter()
+            .find(|r| r.request == "req-peer-followup")
+            .expect("req-peer-followup after combine");
+        assert_eq!(peer_req_after.state, "combined");
+        assert_eq!(peer_req_after.started_by.as_deref(), Some("peer-a"));
+    }
+
+    #[test]
+    fn request_with_runs_started_by_distinct_peers_fails() {
+        let repo = init_repo();
+        let surface_id = "s00000000000000bb";
+        let surface = make_surface(repo.path().to_path_buf(), surface_id);
+
+        create_branch_with_commit(repo.path(), "wip/DP1", "dp1.txt", "1\n", "feat: dp1");
+        create_branch_with_commit(repo.path(), "wip/DP2", "dp2.txt", "2\n", "feat: dp2");
+        create_branch_with_commit(repo.path(), "wip/DP3", "dp3.txt", "3\n", "feat: dp3");
+
+        let write_start = |run_id: &str, started_at: u64, started_by: Option<&str>| {
+            let wt = repo.path().join(".wt");
+            std::fs::create_dir_all(&wt).expect("mkdir .wt");
+            let mut payload = serde_json::json!({
+                "id": run_id,
+                "request": "req-two-peers",
+                "surface": surface_id,
+                "base": "main",
+                "started_at": started_at,
+            });
+            if let Some(peer) = started_by {
+                payload["started_by"] = serde_json::json!(peer);
+            }
+            std::fs::write(
+                wt.join(format!("{run_id}.start.json")),
+                serde_json::to_vec(&payload).expect("serialize start"),
+            )
+            .expect("write start");
+        };
+
+        write_start("DP1", 100, Some("peer-a"));
+        write_start("DP2", 200, None);
+        write_start("DP3", 300, Some("peer-b"));
+
+        let expected = "request req-two-peers has runs started by different surfaces";
+        match check_request_ownership(&surface, "req-two-peers") {
+            Err(RequestOwnershipError::Mixed(msg)) => assert_eq!(msg, expected),
+            Ok(_) => panic!("expected Mixed error from check_request_ownership"),
+            Err(RequestOwnershipError::IoOrParse(msg)) => {
+                panic!("expected Mixed error, got IoOrParse: {msg}")
+            }
+        }
+        assert_eq!(
+            maybe_combine(&surface, "req-two-peers").unwrap_err(),
+            expected
+        );
+        assert_eq!(list_requests(&surface).unwrap_err(), expected);
+        assert_eq!(list_workspace_requests(repo.path()).unwrap_err(), expected);
     }
 }
