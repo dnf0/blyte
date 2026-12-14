@@ -1082,21 +1082,21 @@ fn read_optional_json<T: serde::de::DeserializeOwned>(
     }
 }
 
-fn read_required_u64(
+fn read_required_u64_opt(
     report: &serde_json::Value,
     field: &str,
     path: &Path,
     problems: &mut Vec<String>,
-) -> u64 {
+) -> Option<u64> {
     match report.get(field) {
         Some(v) => match v.as_u64() {
-            Some(n) => n,
+            Some(n) => Some(n),
             None => {
                 problems.push(format!(
                     "{}: invalid '{field}' field (expected non-negative integer)",
                     path.display()
                 ));
-                0
+                None
             }
         },
         None => {
@@ -1104,9 +1104,18 @@ fn read_required_u64(
                 "{}: missing required field '{field}'",
                 path.display()
             ));
-            0
+            None
         }
     }
+}
+
+fn read_required_u64(
+    report: &serde_json::Value,
+    field: &str,
+    path: &Path,
+    problems: &mut Vec<String>,
+) -> u64 {
+    read_required_u64_opt(report, field, path, problems).unwrap_or_default()
 }
 
 fn parse_log_content(raw: &str, mtime: Option<u64>) -> LogInfo {
@@ -1838,9 +1847,16 @@ fn finalize_raw_job(
     ) = match report_state {
         OptionalFile::Ok(report) if post_report_running => {
             let cost = report["cost_usd"].as_f64();
-            let turns = report["turns"].as_u64().unwrap_or(log_info.turns);
-            let report_gate_attempts = report["gate_attempts"].as_u64().unwrap_or(0);
-            let gate_attempts = report_gate_attempts.max(log_info.gate_attempts);
+            let turns = read_required_u64(&report, "turns", &raw.report_path, &mut problems);
+            let gate_attempts = match read_required_u64_opt(
+                &report,
+                "gate_attempts",
+                &raw.report_path,
+                &mut problems,
+            ) {
+                Some(report_gate_attempts) => report_gate_attempts.max(log_info.gate_attempts),
+                None => 0,
+            };
             let model = report["model_id"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -3358,6 +3374,120 @@ mod tests {
         assert_eq!(jobs[0].turns, 7);
         assert_eq!(jobs[0].elapsed_s, Some(15));
         assert!(jobs[0].finished_at.is_some());
+    }
+
+    #[test]
+    fn collect_jobs_post_report_running_records_problems_for_missing_or_invalid_turns_and_gate_attempts(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join(".wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        std::fs::write(
+            wt.join("PM1.start.json"),
+            serde_json::json!({
+                "id": "PM1",
+                "pid": 999_999_998,
+                "dispatch_pid": std::process::id(),
+                "started_at": now.saturating_sub(30),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(wt.join("PM1.log"), "[Turn 7]\n✓ Gate passed (attempt 1)\n").unwrap();
+        let missing_report = wt.join("PM1.report.json");
+        std::fs::write(
+            &missing_report,
+            serde_json::json!({
+                "outcome": "verified",
+                "gate_passed": true,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        std::fs::write(
+            wt.join("PM2.start.json"),
+            serde_json::json!({
+                "id": "PM2",
+                "pid": 999_999_997,
+                "dispatch_pid": std::process::id(),
+                "started_at": now.saturating_sub(25),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(wt.join("PM2.log"), "[Turn 5]\n✓ Gate passed (attempt 1)\n").unwrap();
+        let invalid_report = wt.join("PM2.report.json");
+        std::fs::write(
+            &invalid_report,
+            serde_json::json!({
+                "outcome": "verified",
+                "gate_passed": true,
+                "turns": "five",
+                "gate_attempts": -1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let src = Sources {
+            roots: vec![tmp.path().to_path_buf()],
+            runs_dirs: Vec::new(),
+            hours: 24,
+        };
+        let jobs = collect_jobs(&src, now);
+        let by_id: HashMap<_, _> = jobs.into_iter().map(|j| (j.id.clone(), j)).collect();
+
+        let pm1 = by_id.get("PM1").expect("job PM1 missing");
+        assert_eq!(pm1.status, "running");
+        assert_eq!(pm1.now, "reviewing");
+        assert_eq!(pm1.turns, 0);
+        assert_eq!(pm1.gate_attempts, 0);
+        assert!(
+            pm1.problems
+                .iter()
+                .any(|p| p.contains(&missing_report.display().to_string()) && p.contains("turns")),
+            "expected missing turns problem for {}, got {:?}",
+            missing_report.display(),
+            pm1.problems
+        );
+        assert!(
+            pm1.problems
+                .iter()
+                .any(|p| p.contains(&missing_report.display().to_string())
+                    && p.contains("gate_attempts")),
+            "expected missing gate_attempts problem for {}, got {:?}",
+            missing_report.display(),
+            pm1.problems
+        );
+
+        let pm2 = by_id.get("PM2").expect("job PM2 missing");
+        assert_eq!(pm2.status, "running");
+        assert_eq!(pm2.now, "reviewing");
+        assert_eq!(pm2.turns, 0);
+        assert_eq!(pm2.gate_attempts, 0);
+        assert!(
+            pm2.problems
+                .iter()
+                .any(|p| p.contains(&invalid_report.display().to_string()) && p.contains("turns")),
+            "expected invalid turns problem for {}, got {:?}",
+            invalid_report.display(),
+            pm2.problems
+        );
+        assert!(
+            pm2.problems
+                .iter()
+                .any(|p| p.contains(&invalid_report.display().to_string())
+                    && p.contains("gate_attempts")),
+            "expected invalid gate_attempts problem for {}, got {:?}",
+            invalid_report.display(),
+            pm2.problems
+        );
     }
 
     #[test]
