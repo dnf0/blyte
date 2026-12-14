@@ -1,3 +1,9 @@
+## v0.164.0 (2026-12-14)
+
+### Feat
+
+- **clean**: close stale worktree leaks, prune idle caches, and auto-archive cold metadata (#810)
+
 ## v0.163.1 (2026-12-14)
 
 ### Perf
