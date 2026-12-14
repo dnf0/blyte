@@ -1383,44 +1383,65 @@ fn dispatch_after_land_mints_fresh_request_id() {
 
     let counter = Arc::new(std::sync::atomic::AtomicU64::new(2));
     let counter_clone = Arc::clone(&counter);
-    blyte_agent::tools::set_blyte_request_with_minter(
-        "req-land".to_string(),
-        Arc::new(move || {
-            let n = counter_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            format!("req-land-{n}")
-        }),
+    let minter: blyte_agent::tools::RequestIdMinter = Arc::new(move || {
+        let n = counter_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        format!("req-land-{n}")
+    });
+    blyte_agent::tools::set_blyte_request_with_minter("req-land".to_string(), Arc::clone(&minter));
+
+    assert_eq!(
+        blyte_agent::tools::resolve_blyte_request_for_dispatch_with_base(
+            root,
+            Some("blyte/req-land"),
+        )
+        .unwrap()
+        .as_deref(),
+        Some("req-land"),
+        "before land, explicit --base blyte/<req> follow-up stays on the published request ID"
     );
 
     assert_eq!(
         blyte_agent::tools::resolve_blyte_request_for_dispatch(root)
             .unwrap()
             .as_deref(),
-        Some("req-land"),
-        "before land, dispatches stay on the active request ID"
+        Some("req-land-2"),
+        "before land, a new dispatch without --base blyte/<req> must not attach to a published request"
     );
 
+    blyte_agent::tools::set_blyte_request_with_minter("req-land".to_string(), Arc::clone(&minter));
     let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
     let surface = make_surface(root, "surf-a", session);
     let lander = FakeLander::ready();
     let approver = FakeApprover::new(Approval::Approved);
     let _ = land_request(&surface, approver.clone(), lander.clone(), "req-land").unwrap();
+
+    assert_eq!(
+        blyte_agent::tools::blyte_request().as_deref(),
+        Some("req-land-3"),
+        "starting land must immediately rotate the active request ID"
+    );
+
     surface
         .requests
         .wait_for_land_idle("req-land")
         .expect("wait for land idle");
 
+    blyte_agent::tools::set_blyte_request_with_minter("req-land".to_string(), Arc::clone(&minter));
     assert_eq!(
-        blyte_agent::tools::resolve_blyte_request_for_dispatch(root)
-            .unwrap()
-            .as_deref(),
-        Some("req-land-2"),
-        "after land in the same turn, dispatch must mint a fresh request ID"
+        blyte_agent::tools::resolve_blyte_request_for_dispatch_with_base(
+            root,
+            Some("blyte/req-land"),
+        )
+        .unwrap()
+        .as_deref(),
+        Some("req-land-4"),
+        "after land, even --base blyte/<req> must mint a fresh request ID"
     );
     assert_eq!(
         blyte_agent::tools::resolve_blyte_request_for_dispatch(root)
             .unwrap()
             .as_deref(),
-        Some("req-land-2"),
+        Some("req-land-4"),
         "subsequent dispatches in the same turn reuse the newly minted request ID"
     );
 
@@ -2300,4 +2321,233 @@ fn concurrent_land_requests_in_ask_mode_release_lock_during_approval_and_seriali
     assert!(events
         .iter()
         .all(|(kind, _)| kind.as_deref() == Some("land_ok")));
+}
+
+#[test]
+fn dispatch_and_edit_while_landing_receive_fresh_request_and_combine_cleanly() {
+    let _guard = ToolLockGuard::acquire();
+    let toml =
+        format!("[dispatch]\ngate = \"true\"\n\n[surface]\nland_check = {LAND_CHECK_CMD:?}\n");
+    let dir = init_repo_with_toml(Some(&toml));
+    let root = dir.path();
+    let main_sha = git(root, &["rev-parse", "main"]);
+    seed_published_request(root, "req-bg", "surf-a");
+
+    let session = Session::start(Box::new(NoopRunner), "test-model".to_string());
+    let surface = make_surface(root, "surf-a", session);
+    let (lander, entered_rx, release_tx) = BlockingCheckLander::new();
+    let approver = FakeApprover::new(Approval::Approved);
+
+    let land_tool = Arc::new(SurfaceLandTool::with_lander(
+        Arc::clone(&surface),
+        approver.clone(),
+        Arc::clone(&lander) as Arc<dyn Lander>,
+    ));
+    set_land_tool(Some(Arc::clone(&land_tool) as Arc<dyn LandTool>));
+
+    let counter = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    let minter: blyte_agent::tools::RequestIdMinter = {
+        let counter = Arc::clone(&counter);
+        Arc::new(move || {
+            let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            format!("req-bg-fresh-{n}")
+        })
+    };
+    blyte_agent::tools::set_blyte_request_with_minter("req-bg".to_string(), Arc::clone(&minter));
+
+    let _ = land_tool.land("req-bg").expect("start background land");
+    entered_rx
+        .recv_timeout(WAIT)
+        .expect("background land check must start");
+
+    assert!(
+        surface.requests.is_landing("req-bg"),
+        "req-bg must be in flight"
+    );
+    assert!(
+        load_published_record(root, "req-bg")
+            .unwrap()
+            .landed_head
+            .is_none(),
+        "landed_head must not be set yet while land check is running"
+    );
+    assert_eq!(
+        blyte_agent::tools::blyte_request().as_deref(),
+        Some("req-bg-fresh-1"),
+        "starting land must rotate the current turn away from req-bg"
+    );
+
+    blyte_agent::tools::set_blyte_request_with_minter("req-bg".to_string(), Arc::clone(&minter));
+    let fresh_req = blyte_agent::tools::resolve_blyte_request_for_dispatch_with_base(
+        root,
+        Some("blyte/req-bg"),
+    )
+    .expect("resolve while landing")
+    .expect("fresh request id");
+    assert_eq!(
+        fresh_req, "req-bg-fresh-2",
+        "even a turn carrying req-bg with --base blyte/req-bg must mint a fresh request while landing"
+    );
+
+    release_tx
+        .send(Ok(CheckReport {
+            passed: true,
+            exit_code: Some(0),
+            output_tail: String::new(),
+            output_log: root.join("land-check.log"),
+        }))
+        .expect("release land check");
+    surface
+        .requests
+        .wait_for_land_idle("req-bg")
+        .expect("wait for background land");
+    assert!(
+        load_published_record(root, "req-bg")
+            .unwrap()
+            .landed_head
+            .is_some(),
+        "req-bg must now be landed"
+    );
+
+    git(root, &["checkout", "-q", "-b", "wip/V05", "main"]);
+    std::fs::write(root.join("v05.txt"), "new work\n").unwrap();
+    git(root, &["add", "v05.txt"]);
+    git(root, &["commit", "-q", "-m", "feat: v05"]);
+    git(root, &["checkout", "-q", "main"]);
+
+    let wt_dir = root.join(".wt");
+    std::fs::write(
+        wt_dir.join("V05.start.json"),
+        serde_json::to_string_pretty(&json!({
+            "id": "V05",
+            "request": fresh_req,
+            "surface": "surf-a",
+            "base": "main",
+            "base_sha": main_sha,
+            "started_at": 1700000100u64,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        wt_dir.join("V05.json"),
+        serde_json::to_string_pretty(&json!({
+            "id": "V05",
+            "outcome": "verified",
+            "branch": "wip/V05",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        wt_dir.join("V05.checks.json"),
+        serde_json::to_string_pretty(&json!({
+            "flags": [],
+            "fallbacks": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + WAIT;
+    while surface.session.info().busy || surface.session.info().queued > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for session idle"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let started = blyte_cli::requests::maybe_combine(&surface, &fresh_req).expect("maybe_combine");
+    assert!(started, "new run in fresh request must combine");
+    surface.requests.wait_all_idle();
+
+    let combined = blyte_cli::requests::load_combine_record(root, &fresh_req)
+        .expect("load combine record")
+        .expect("combine record written");
+    assert_eq!(combined.state, blyte_cli::combine::CombineState::Combined);
+    assert_eq!(combined.runs.len(), 1);
+    assert_eq!(combined.runs[0].id, "V05");
+
+    let events = harness_events(&surface.session);
+    assert!(
+        events.iter().any(|(kind, text)| {
+            kind.as_deref() == Some("combine_ok") && text.contains(&fresh_req)
+        }),
+        "fresh request must emit combine_ok notification; events: {events:?}"
+    );
+
+    blyte_agent::tools::set_blyte_request(None);
+}
+
+#[test]
+fn land_ok_turn_receives_fresh_request_id() {
+    type SeenTurns = Arc<Mutex<Vec<(String, Option<String>)>>>;
+    struct CaptureRequestRunner {
+        seen: SeenTurns,
+        done_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+    impl PromptRunner for CaptureRequestRunner {
+        fn run(
+            &mut self,
+            prompt: &str,
+            _model: &str,
+            _emit: &(dyn Fn(EntryBody) + Sync),
+        ) -> Result<(), String> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((prompt.to_string(), blyte_agent::tools::blyte_request()));
+            if let Some(tx) = self.done_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            Ok(())
+        }
+    }
+
+    let _guard = ToolLockGuard::acquire();
+    let toml =
+        format!("[dispatch]\ngate = \"true\"\n\n[surface]\nland_check = {LAND_CHECK_CMD:?}\n");
+    let dir = init_repo_with_toml(Some(&toml));
+    let root = dir.path();
+    seed_published_request(root, "req-land", "surf-a");
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let session = Session::start(
+        Box::new(CaptureRequestRunner {
+            seen: Arc::clone(&seen),
+            done_tx: Mutex::new(Some(done_tx)),
+        }),
+        "test-model".to_string(),
+    );
+    let surface = make_surface(root, "surf-a", session);
+    let lander = FakeLander::ready();
+    let approver = FakeApprover::new(Approval::Approved);
+
+    let _ = land_request(&surface, approver, lander, "req-land").expect("start land");
+    surface
+        .requests
+        .wait_for_land_idle("req-land")
+        .expect("wait for land");
+    done_rx
+        .recv_timeout(WAIT)
+        .expect("land_ok turn must execute");
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "expected one land_ok turn: {seen:?}");
+    assert!(
+        seen[0].0.contains("Merged pull request #42"),
+        "unexpected prompt: {:?}",
+        seen[0]
+    );
+    assert!(
+        seen[0].1.is_some(),
+        "land_ok turn must have an active request ID"
+    );
+    assert_ne!(
+        seen[0].1.as_deref(),
+        Some("req-land"),
+        "land_ok turn must receive a fresh request ID rather than the landed request ID"
+    );
 }

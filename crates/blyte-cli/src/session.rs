@@ -5824,6 +5824,18 @@ impl Session {
             .queue_harness_event(Some(request_id), text, event_kind)
     }
 
+    /// Queues a harness event under a freshly minted request ID rather than reusing an
+    /// existing request ID (for example after a request has finished landing).
+    pub fn queue_harness_event_fresh(
+        &self,
+        text: &str,
+        event_kind: Option<&str>,
+    ) -> Result<u64, String> {
+        self.guard
+            .shared
+            .queue_harness_event(None, text, event_kind)
+    }
+
     pub fn record_error(&self, message: &str) -> u64 {
         let mut state = self.guard.shared.lock_state();
         let seq = state.push_entry(EntryBody::Error {
