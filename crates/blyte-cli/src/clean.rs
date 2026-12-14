@@ -4510,13 +4510,9 @@ where
     F: FnMut(&Path) -> Result<u64, String>,
     W: std::io::Write,
 {
-    if min_free_bytes == 0 {
-        return Ok(());
-    }
-    let extra_repos = cross_repo_candidates(main_root)?;
-    ensure_disk_space_or_prune_caches_with_repos(
+    ensure_disk_space_or_prune_caches_inner(
         main_root,
-        &extra_repos,
+        || cross_repo_candidates(main_root),
         min_free_bytes,
         probe,
         notice_out,
@@ -4529,10 +4525,31 @@ pub fn ensure_disk_space_or_prune_caches_with_repos<F, W>(
     main_root: &Path,
     extra_repos: &[PathBuf],
     min_free_bytes: u64,
+    probe: F,
+    notice_out: &mut W,
+) -> Result<(), String>
+where
+    F: FnMut(&Path) -> Result<u64, String>,
+    W: std::io::Write,
+{
+    ensure_disk_space_or_prune_caches_inner(
+        main_root,
+        || Ok(extra_repos.to_vec()),
+        min_free_bytes,
+        probe,
+        notice_out,
+    )
+}
+
+fn ensure_disk_space_or_prune_caches_inner<R, F, W>(
+    main_root: &Path,
+    resolve_extra_repos: R,
+    min_free_bytes: u64,
     mut probe: F,
     notice_out: &mut W,
 ) -> Result<(), String>
 where
+    R: FnOnce() -> Result<Vec<PathBuf>, String>,
     F: FnMut(&Path) -> Result<u64, String>,
     W: std::io::Write,
 {
@@ -4564,33 +4581,36 @@ where
         Err(_) => available_before.saturating_add(freed_bytes),
     };
 
-    if available_after < min_free_bytes && !extra_repos.is_empty() {
-        let main_canon = main_root.canonicalize().map_err(|e| {
-            format!(
-                "cannot resolve repository root {}: {e}",
-                main_root.display()
-            )
-        })?;
-        for repo in extra_repos {
-            let repo_canon = repo.canonicalize().map_err(|e| {
+    if available_after < min_free_bytes {
+        let extra_repos = resolve_extra_repos()?;
+        if !extra_repos.is_empty() {
+            let main_canon = main_root.canonicalize().map_err(|e| {
                 format!(
-                    "cannot resolve registered repository {}: {e}",
-                    repo.display()
+                    "cannot resolve repository root {}: {e}",
+                    main_root.display()
                 )
             })?;
-            if repo_canon == main_canon {
-                continue;
-            }
-            let (repo_freed, _) =
-                clean_caches_with_config(repo, true, CachePruneConfig::default(), false, true);
-            if repo_freed > 0 {
-                freed_bytes += repo_freed;
-                available_after = match probe(main_root) {
-                    Ok(bytes) => bytes,
-                    Err(_) => available_after.saturating_add(repo_freed),
-                };
-                if available_after >= min_free_bytes {
-                    break;
+            for repo in &extra_repos {
+                let repo_canon = repo.canonicalize().map_err(|e| {
+                    format!(
+                        "cannot resolve registered repository {}: {e}",
+                        repo.display()
+                    )
+                })?;
+                if repo_canon == main_canon {
+                    continue;
+                }
+                let (repo_freed, _) =
+                    clean_caches_with_config(repo, true, CachePruneConfig::default(), false, true);
+                if repo_freed > 0 {
+                    freed_bytes += repo_freed;
+                    available_after = match probe(main_root) {
+                        Ok(bytes) => bytes,
+                        Err(_) => available_after.saturating_add(repo_freed),
+                    };
+                    if available_after >= min_free_bytes {
+                        break;
+                    }
                 }
             }
         }
