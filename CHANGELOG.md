@@ -1,3 +1,9 @@
+## v0.163.1 (2026-12-14)
+
+### Perf
+
+- **surface**: eliminate /api/runs merge-cache stampede and cache finished run metadata (#806)
+
 ## v0.163.0 (2026-12-14)
 
 ### Feat
