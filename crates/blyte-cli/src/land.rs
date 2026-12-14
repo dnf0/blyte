@@ -1198,6 +1198,10 @@ impl blyte_agent::tools::LandTool for SurfaceLandTool {
             request,
         )
     }
+
+    fn is_landing(&self, request: &str) -> bool {
+        self.surface.requests.is_landing(request)
+    }
 }
 
 fn report_land_failure(session: &crate::session::Session, request: &str, msg: &str) {
@@ -1419,15 +1423,19 @@ pub fn land_request(
             drop(land_lock);
 
             let completion_msg = format!("{notice}\n{update_line}");
-            if let Err(e) =
-                session.queue_harness_event(&request_owned, &completion_msg, Some("land_ok"))
-            {
+            if let Err(e) = session.queue_harness_event_fresh(&completion_msg, Some("land_ok")) {
                 session.record_error(&format!(
                     "failed to queue land result for {request_owned}: {e}"
                 ));
             }
         })
         .map_err(|e| format!("failed to start background land thread: {e}"))?;
+
+    if let Err(err) = blyte_agent::tools::rotate_blyte_request_if_matching(request) {
+        surface.session.record_error(&format!(
+            "failed to rotate active request after starting land for {request}: {err}"
+        ));
+    }
 
     Ok(format!(
         "Started landing pull request #{pr_number} ({url}) in the background (running: {expanded}). You will be notified when it merges or fails."

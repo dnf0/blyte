@@ -48,6 +48,11 @@ pub trait PublishTool: Send + Sync {
 
 pub trait LandTool: Send + Sync {
     fn land(&self, request: &str) -> Result<String, String>;
+
+    /// Returns whether a background land is currently in flight for `request`.
+    fn is_landing(&self, _request: &str) -> bool {
+        false
+    }
 }
 
 pub trait McpToolAccess: Send + Sync {
@@ -810,24 +815,67 @@ pub fn blyte_request() -> Option<String> {
     })
 }
 
-fn published_request_is_closed(root: &Path, request_id: &str) -> Result<bool, String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestPublishState {
+    Open,
+    Published,
+    Closed,
+}
+
+fn published_request_state(root: &Path, request_id: &str) -> Result<RequestPublishState, String> {
     let path = root
         .join(".wt")
         .join("combined")
         .join(format!("{request_id}.published.json"));
     let raw = match std::fs::read_to_string(&path) {
         Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RequestPublishState::Open);
+        }
         Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
     };
     let val = serde_json::from_str::<Value>(&raw)
         .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
-    let landed = val
-        .get("landed_head")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| !s.is_empty());
+    let has_non_empty_str = |key: &str| {
+        val.get(key)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    let landed = has_non_empty_str("landed_head");
     let archived = val.get("archived_at").and_then(|v| v.as_u64()).is_some();
-    Ok(landed || archived)
+    if landed || archived {
+        return Ok(RequestPublishState::Closed);
+    }
+    if has_non_empty_str("pull_request_url") || has_non_empty_str("pushed_commit") {
+        return Ok(RequestPublishState::Published);
+    }
+    Ok(RequestPublishState::Open)
+}
+
+fn request_is_landing(request_id: &str) -> bool {
+    land_tool().is_some_and(|tool| tool.is_landing(request_id))
+}
+
+fn base_targets_request(explicit_base: Option<&str>, request_id: &str) -> bool {
+    let Some(base) = explicit_base.map(str::trim).filter(|b| !b.is_empty()) else {
+        return false;
+    };
+    let target = base.strip_prefix("refs/heads/").unwrap_or(base);
+    target.strip_prefix("blyte/") == Some(request_id)
+}
+
+fn read_edit_record_base(root: &Path, edit_id: &str) -> Option<String> {
+    if validate_dispatch_id(edit_id).is_err() {
+        return None;
+    }
+    let path = root.join(".wt").join(format!("{edit_id}.edit.json"));
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let val = serde_json::from_str::<Value>(&raw).ok()?;
+    val.get("base")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 fn mint_fallback_request_id() -> Result<String, String> {
@@ -839,9 +887,47 @@ fn mint_fallback_request_id() -> Result<String, String> {
     Ok(format!("r{secs}-{seq}"))
 }
 
-/// Returns the active request ID for a new dispatch, minting a fresh ID when
-/// the current request has already been landed or archived.
+/// Rotates the active thread-local request ID to a freshly minted ID when it currently
+/// matches `request`, so subsequent dispatches, edits, or background commands in the same
+/// turn do not attach to `request`.
+pub fn rotate_blyte_request_if_matching(request: &str) -> Result<Option<String>, String> {
+    let Some(handle) = blyte_request_handle() else {
+        return Ok(None);
+    };
+    let mut state = handle
+        .0
+        .lock()
+        .map_err(|_| "active request state lock poisoned".to_string())?;
+    if state.id != request {
+        return Ok(Some(state.id.clone()));
+    }
+    let next = match state.minter.as_ref() {
+        Some(minter) => minter(),
+        None => mint_fallback_request_id()?,
+    };
+    if next == state.id {
+        return Err(format!(
+            "request ID minter returned already-active request ID `{next}`"
+        ));
+    }
+    state.id = next.clone();
+    Ok(Some(next))
+}
+
+/// Returns the active request ID for a new dispatch or direct edit without an explicit
+/// follow-up base branch, minting a fresh ID when the current request is published,
+/// landing, landed, or archived.
 pub fn resolve_blyte_request_for_dispatch(root: &Path) -> Result<Option<String>, String> {
+    resolve_blyte_request_for_dispatch_with_base(root, None)
+}
+
+/// Returns the active request ID for a new dispatch or direct edit, minting a fresh ID
+/// whenever the current request is landing, landed, or archived, or when it is already
+/// published and `explicit_base` does not explicitly target `blyte/<current-request>`.
+pub fn resolve_blyte_request_for_dispatch_with_base(
+    root: &Path,
+    explicit_base: Option<&str>,
+) -> Result<Option<String>, String> {
     let Some(handle) = blyte_request_handle() else {
         return Ok(None);
     };
@@ -850,7 +936,13 @@ pub fn resolve_blyte_request_for_dispatch(root: &Path) -> Result<Option<String>,
         .lock()
         .map_err(|_| "active request state lock poisoned".to_string())?;
     for _ in 0..64 {
-        if !published_request_is_closed(root, &state.id)? {
+        let can_reuse = !request_is_landing(&state.id)
+            && match published_request_state(root, &state.id)? {
+                RequestPublishState::Open => true,
+                RequestPublishState::Published => base_targets_request(explicit_base, &state.id),
+                RequestPublishState::Closed => false,
+            };
+        if can_reuse {
             return Ok(Some(state.id.clone()));
         }
         let next = match state.minter.as_ref() {
@@ -859,7 +951,7 @@ pub fn resolve_blyte_request_for_dispatch(root: &Path) -> Result<Option<String>,
         };
         if next == state.id {
             return Err(format!(
-                "request ID minter returned already-closed request ID `{next}`"
+                "request ID minter returned unavailable request ID `{next}`"
             ));
         }
         state.id = next;
@@ -3111,6 +3203,7 @@ fn execute_unbounded(
 
             let mut exec_args = cmd_args.clone();
             let mut dispatch_id: Option<String> = None;
+            let mut explicit_base: Option<String> = None;
             let mut background_out_dir: Option<PathBuf> = None;
             if matches!(first, "dispatch" | "edit-finish") {
                 if cmd_args
@@ -3186,15 +3279,24 @@ fn execute_unbounded(
                         };
                         exec_args.insert(id_idx + 1, task_path.to_string_lossy().into_owned());
                     }
+                    explicit_base = parsed.base;
                     dispatch_id = parsed.id.map(|(_, id)| id).filter(|id| !id.is_empty());
                 } else if first == "edit-finish" {
                     if background {
                         background_out_dir = Some(root.join(".wt"));
                     }
                     dispatch_id = parse_edit_finish_id(&cmd_args);
+                    if is_repo {
+                        explicit_base = dispatch_id
+                            .as_deref()
+                            .and_then(|id| read_edit_record_base(root, id));
+                    }
                 }
                 let resolved_req = if is_repo {
-                    match resolve_blyte_request_for_dispatch(root) {
+                    match resolve_blyte_request_for_dispatch_with_base(
+                        root,
+                        explicit_base.as_deref(),
+                    ) {
                         Ok(req) => req,
                         Err(e) => return ToolOutcome::err(e),
                     }
@@ -3503,6 +3605,7 @@ const BACKGROUND_STARTUP_POLL: Duration = Duration::from_millis(50);
 
 struct ParsedDispatchArgs {
     id: Option<(usize, String)>,
+    base: Option<String>,
     has_task_file: bool,
     has_plan: bool,
     has_plan_task: bool,
@@ -3512,6 +3615,7 @@ fn parse_dispatch_args(cmd_args: &[String]) -> ParsedDispatchArgs {
     let mut i = 1;
     let mut after_dd = false;
     let mut id: Option<(usize, String)> = None;
+    let mut base: Option<String> = None;
     let mut has_task_file = false;
     let mut has_plan = false;
     let mut has_plan_task = false;
@@ -3520,6 +3624,18 @@ fn parse_dispatch_args(cmd_args: &[String]) -> ParsedDispatchArgs {
         if !after_dd {
             if arg == "--" {
                 after_dd = true;
+                i += 1;
+                continue;
+            }
+            if arg == "--base" {
+                if let Some(val) = cmd_args.get(i + 1) {
+                    base = Some(val.clone());
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(val) = arg.strip_prefix("--base=") {
+                base = Some(val.to_string());
                 i += 1;
                 continue;
             }
@@ -3547,6 +3663,7 @@ fn parse_dispatch_args(cmd_args: &[String]) -> ParsedDispatchArgs {
     }
     ParsedDispatchArgs {
         id,
+        base,
         has_task_file,
         has_plan,
         has_plan_task,
@@ -4595,6 +4712,146 @@ mod tests {
         );
 
         set_blyte_request(None);
+    }
+
+    #[test]
+    fn resolve_dispatch_mints_fresh_request_after_publish_unless_base_targets_request() {
+        let root = tempfile::tempdir().unwrap();
+        let combined_dir = root.path().join(".wt").join("combined");
+        std::fs::create_dir_all(&combined_dir).unwrap();
+
+        let seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let make_minter = |seq: &Arc<std::sync::atomic::AtomicU64>| -> RequestIdMinter {
+            let seq_clone = Arc::clone(seq);
+            Arc::new(move || {
+                let n = seq_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                format!("sess-req-{n}")
+            })
+        };
+
+        std::fs::write(
+            combined_dir.join("sess-req-1.published.json"),
+            r#"{"pushed_commit":"abc1234","pull_request_url":"https://github.com/example/repo/pull/25"}"#,
+        )
+        .unwrap();
+
+        set_blyte_request_with_minter("sess-req-1".to_string(), make_minter(&seq));
+        assert_eq!(
+            resolve_blyte_request_for_dispatch_with_base(root.path(), Some("blyte/sess-req-1"))
+                .unwrap()
+                .as_deref(),
+            Some("sess-req-1")
+        );
+        assert_eq!(
+            resolve_blyte_request_for_dispatch_with_base(
+                root.path(),
+                Some("refs/heads/blyte/sess-req-1"),
+            )
+            .unwrap()
+            .as_deref(),
+            Some("sess-req-1")
+        );
+        assert_eq!(
+            resolve_blyte_request_for_dispatch_with_base(root.path(), Some("main"))
+                .unwrap()
+                .as_deref(),
+            Some("sess-req-2")
+        );
+
+        std::fs::write(
+            combined_dir.join("sess-req-2.published.json"),
+            r#"{"pushed_commit":"def5678"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_blyte_request_for_dispatch(root.path())
+                .unwrap()
+                .as_deref(),
+            Some("sess-req-3")
+        );
+
+        std::fs::write(
+            combined_dir.join("sess-req-3.published.json"),
+            r#"{"pushed_commit":"def5678","pull_request_url":"https://github.com/example/repo/pull/26","archived_at":1700000001}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_blyte_request_for_dispatch_with_base(root.path(), Some("blyte/sess-req-3"))
+                .unwrap()
+                .as_deref(),
+            Some("sess-req-4")
+        );
+
+        std::fs::write(
+            combined_dir.join("sess-req-4.published.json"),
+            r#"{"pushed_commit":"def5678","pull_request_url":"https://github.com/example/repo/pull/27","landed_head":"def5678"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_blyte_request_for_dispatch_with_base(root.path(), Some("blyte/sess-req-4"))
+                .unwrap()
+                .as_deref(),
+            Some("sess-req-5")
+        );
+
+        set_blyte_request(None);
+    }
+
+    #[test]
+    fn resolve_dispatch_mints_fresh_request_while_landing_even_with_explicit_base() {
+        struct LandingFake(String);
+        impl LandTool for LandingFake {
+            fn land(&self, _request: &str) -> Result<String, String> {
+                Ok(String::new())
+            }
+            fn is_landing(&self, request: &str) -> bool {
+                request == self.0
+            }
+        }
+        struct ResetLandTool;
+        impl Drop for ResetLandTool {
+            fn drop(&mut self) {
+                set_land_tool(None);
+                set_blyte_request(None);
+            }
+        }
+        let _reset = ResetLandTool;
+
+        let root = tempfile::tempdir().unwrap();
+        let combined_dir = root.path().join(".wt").join("combined");
+        std::fs::create_dir_all(&combined_dir).unwrap();
+        std::fs::write(
+            combined_dir.join("sess-landing-1.published.json"),
+            r#"{"pushed_commit":"abc1234","pull_request_url":"https://github.com/example/repo/pull/99"}"#,
+        )
+        .unwrap();
+
+        set_land_tool(Some(Arc::new(LandingFake("sess-landing-1".to_string()))));
+        let seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let seq_clone = Arc::clone(&seq);
+        set_blyte_request_with_minter(
+            "sess-landing-1".to_string(),
+            Arc::new(move || {
+                let n = seq_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                format!("sess-landing-{n}")
+            }),
+        );
+
+        assert_eq!(
+            resolve_blyte_request_for_dispatch_with_base(
+                root.path(),
+                Some("blyte/sess-landing-1"),
+            )
+            .unwrap()
+            .as_deref(),
+            Some("sess-landing-2")
+        );
+        assert_eq!(
+            resolve_blyte_request_for_dispatch(root.path())
+                .unwrap()
+                .as_deref(),
+            Some("sess-landing-2")
+        );
     }
 
     #[test]

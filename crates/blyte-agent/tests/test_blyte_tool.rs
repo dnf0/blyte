@@ -1,14 +1,16 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use blyte_agent::fs::LocalFs;
 use blyte_agent::shell::LocalShell;
 use blyte_agent::tools::{
     blyte_command_timeout, blyte_started_by, blyte_surface, execute, set_background_startup_wait,
-    set_blyte_request, set_blyte_started_by, set_blyte_surface, set_blyte_tool, specs,
-    BLYTE_TOOL_COMMANDS, COMMAND_TIMEOUT, EDIT_FINISH_TIMEOUT, READ_LINE_BUDGET,
+    set_blyte_request, set_blyte_request_with_minter, set_blyte_started_by, set_blyte_surface,
+    set_blyte_tool, set_land_tool, specs, LandTool, BLYTE_TOOL_COMMANDS, COMMAND_TIMEOUT,
+    EDIT_FINISH_TIMEOUT, READ_LINE_BUDGET,
 };
 use serde_json::json;
 
@@ -1618,5 +1620,212 @@ fn background_edit_finish_early_exit_reports_status_and_output() {
         ok.content.contains("verified"),
         "content was: {:?}",
         ok.content
+    );
+}
+
+#[test]
+fn dispatch_and_edit_finish_rotate_request_id_for_published_landing_and_landed_requests() {
+    struct LandingTool(String);
+    impl LandTool for LandingTool {
+        fn land(&self, _request: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn is_landing(&self, request: &str) -> bool {
+            request == self.0
+        }
+    }
+    struct Cleanup;
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            set_land_tool(None);
+            set_blyte_request(None);
+        }
+    }
+
+    let root = git_tempdir();
+    let _g = BlyteToolGuard::acquire_script("for a in \"$@\"; do printf '%s\\n' \"$a\"; done\n");
+    let _cleanup = Cleanup;
+
+    let wt_dir = root.path().join(".wt");
+    let combined_dir = wt_dir.join("combined");
+    std::fs::create_dir_all(&combined_dir).unwrap();
+    std::fs::write(
+        combined_dir.join("req-1.published.json"),
+        r#"{"pushed_commit":"abc1234","pull_request_url":"https://github.com/example/repo/pull/25"}"#,
+    )
+    .unwrap();
+
+    let seq = Arc::new(AtomicU64::new(1));
+    let minter: blyte_agent::tools::RequestIdMinter = {
+        let seq = Arc::clone(&seq);
+        Arc::new(move || format!("req-{}", seq.fetch_add(1, Ordering::SeqCst) + 1))
+    };
+
+    set_blyte_request_with_minter("req-1".to_string(), Arc::clone(&minter));
+    let followup_dispatch = execute(
+        root.path(),
+        &LocalShell,
+        &LocalFs,
+        "blyte",
+        &json!({"args": ["dispatch", "FIX1", "task.md", "--base", "blyte/req-1"]}),
+    );
+    assert!(!followup_dispatch.is_error, "{}", followup_dispatch.content);
+    let followup_lines: Vec<&str> = followup_dispatch.content.lines().collect();
+    assert_eq!(
+        followup_lines,
+        vec![
+            "dispatch",
+            "FIX1",
+            "task.md",
+            "--base",
+            "blyte/req-1",
+            "--request",
+            "req-1"
+        ]
+    );
+
+    std::fs::write(
+        wt_dir.join("E_FIX.edit.json"),
+        r#"{"id":"E_FIX","base":"blyte/req-1","base_sha":"abc1234","started_at":1700000000}"#,
+    )
+    .unwrap();
+    let followup_edit = execute(
+        root.path(),
+        &LocalShell,
+        &LocalFs,
+        "blyte",
+        &json!({"args": ["edit-finish", "E_FIX", "--message", "fix: pr 25"]}),
+    );
+    assert!(!followup_edit.is_error, "{}", followup_edit.content);
+    let followup_edit_lines: Vec<&str> = followup_edit.content.lines().collect();
+    assert_eq!(
+        followup_edit_lines,
+        vec![
+            "edit-finish",
+            "E_FIX",
+            "--message",
+            "fix: pr 25",
+            "--request",
+            "req-1"
+        ]
+    );
+
+    let unrelated_dispatch = execute(
+        root.path(),
+        &LocalShell,
+        &LocalFs,
+        "blyte",
+        &json!({"args": ["dispatch", "NEW1", "task.md"]}),
+    );
+    assert!(
+        !unrelated_dispatch.is_error,
+        "{}",
+        unrelated_dispatch.content
+    );
+    let unrelated_lines: Vec<&str> = unrelated_dispatch.content.lines().collect();
+    assert_eq!(
+        unrelated_lines,
+        vec!["dispatch", "NEW1", "task.md", "--request", "req-2"]
+    );
+
+    set_blyte_request_with_minter("req-1".to_string(), Arc::clone(&minter));
+    std::fs::write(
+        wt_dir.join("E_NEW.edit.json"),
+        r#"{"id":"E_NEW","base":"HEAD","base_sha":"abc1234","started_at":1700000000}"#,
+    )
+    .unwrap();
+    let unrelated_edit = execute(
+        root.path(),
+        &LocalShell,
+        &LocalFs,
+        "blyte",
+        &json!({"args": ["edit-finish", "E_NEW", "--message", "feat: new edit"]}),
+    );
+    assert!(!unrelated_edit.is_error, "{}", unrelated_edit.content);
+    let unrelated_edit_lines: Vec<&str> = unrelated_edit.content.lines().collect();
+    assert_eq!(
+        unrelated_edit_lines,
+        vec![
+            "edit-finish",
+            "E_NEW",
+            "--message",
+            "feat: new edit",
+            "--request",
+            "req-3"
+        ]
+    );
+
+    set_land_tool(Some(Arc::new(LandingTool("req-1".to_string()))));
+    set_blyte_request_with_minter("req-1".to_string(), Arc::clone(&minter));
+    let landing_dispatch = execute(
+        root.path(),
+        &LocalShell,
+        &LocalFs,
+        "blyte",
+        &json!({"args": ["dispatch", "L1", "task.md", "--base=blyte/req-1"]}),
+    );
+    assert!(!landing_dispatch.is_error, "{}", landing_dispatch.content);
+    let landing_lines: Vec<&str> = landing_dispatch.content.lines().collect();
+    assert_eq!(
+        landing_lines,
+        vec![
+            "dispatch",
+            "L1",
+            "task.md",
+            "--base=blyte/req-1",
+            "--request",
+            "req-4"
+        ]
+    );
+
+    set_blyte_request_with_minter("req-1".to_string(), Arc::clone(&minter));
+    let landing_edit = execute(
+        root.path(),
+        &LocalShell,
+        &LocalFs,
+        "blyte",
+        &json!({"args": ["edit-finish", "E_FIX", "--message", "fix: while landing"]}),
+    );
+    assert!(!landing_edit.is_error, "{}", landing_edit.content);
+    let landing_edit_lines: Vec<&str> = landing_edit.content.lines().collect();
+    assert_eq!(
+        landing_edit_lines,
+        vec![
+            "edit-finish",
+            "E_FIX",
+            "--message",
+            "fix: while landing",
+            "--request",
+            "req-5"
+        ]
+    );
+    set_land_tool(None);
+
+    std::fs::write(
+        combined_dir.join("req-1.published.json"),
+        r#"{"pushed_commit":"abc1234","pull_request_url":"https://github.com/example/repo/pull/25","landed_head":"abc1234"}"#,
+    )
+    .unwrap();
+    set_blyte_request_with_minter("req-1".to_string(), Arc::clone(&minter));
+    let landed_dispatch = execute(
+        root.path(),
+        &LocalShell,
+        &LocalFs,
+        "blyte",
+        &json!({"args": ["dispatch", "D1", "task.md", "--base", "blyte/req-1"]}),
+    );
+    assert!(!landed_dispatch.is_error, "{}", landed_dispatch.content);
+    let landed_lines: Vec<&str> = landed_dispatch.content.lines().collect();
+    assert_eq!(
+        landed_lines,
+        vec![
+            "dispatch",
+            "D1",
+            "task.md",
+            "--base",
+            "blyte/req-1",
+            "--request",
+            "req-6"
+        ]
     );
 }

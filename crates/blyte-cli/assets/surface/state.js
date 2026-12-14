@@ -3587,6 +3587,10 @@
         const noRepoEl = document.getElementById("no-repo-badge");
         if (noRepoEl) {
           noRepoEl.innerHTML = "";
+          noRepoEl.title = "";
+          if (typeof noRepoEl.removeAttribute === "function") {
+            noRepoEl.removeAttribute("title");
+          }
           noRepoEl.hidden = true;
         }
         renderSurfaceBranch(null, false);
@@ -4370,9 +4374,11 @@
       }
     }
 
+    const NO_REPO_NOTICE_TEXT = "not a git repository: runs edit this folder in place; combining and publishing are off";
+
     function renderNoRepoNotice(repository) {
       if (repository === false) {
-        return escapeHtml("not a git repository: runs edit this folder in place; combining and publishing are off");
+        return escapeHtml(NO_REPO_NOTICE_TEXT);
       }
       return "";
     }
@@ -4591,6 +4597,17 @@
       if (noRepoEl) {
         const notice = renderNoRepoNotice(data.repository);
         noRepoEl.innerHTML = notice;
+        if (notice) {
+          noRepoEl.title = NO_REPO_NOTICE_TEXT;
+          if (typeof noRepoEl.setAttribute === "function") {
+            noRepoEl.setAttribute("title", NO_REPO_NOTICE_TEXT);
+          }
+        } else {
+          noRepoEl.title = "";
+          if (typeof noRepoEl.removeAttribute === "function") {
+            noRepoEl.removeAttribute("title");
+          }
+        }
         noRepoEl.hidden = !notice;
       }
       renderSurfaceBranch(data.git_branch, data.git_dirty);
