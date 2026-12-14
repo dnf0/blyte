@@ -469,3 +469,488 @@ fn a_peer_turn_marks_its_runs_started_by_the_sender() {
     assert_eq!(after, vec![None, None]);
     assert_eq!(blyte_agent::tools::blyte_started_by(), None);
 }
+
+#[test]
+fn extract_peer_links_incoming_only() {
+    use blyte_cli::session::{extract_peer_links, PeerLinkDirection, PeerLinkLastDirection};
+
+    let now = 1_700_010_000;
+    let entries = vec![Entry {
+        seq: 1,
+        ts: now - 120,
+        body: EntryBody::PeerMessage {
+            from_name: "whizz".to_string(),
+            from_repository: "whizz".to_string(),
+            text: "  hello\nfrom   whizz  ".to_string(),
+            queued: false,
+            held: false,
+        },
+    }];
+
+    let links = extract_peer_links(&entries, now, Some("s0000000000000001"), Some("blyte"));
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].surface_id, None);
+    assert_eq!(links[0].name, "whizz");
+    assert_eq!(links[0].direction, PeerLinkDirection::Received);
+    assert_eq!(links[0].last_at, now - 120);
+    assert_eq!(links[0].last_direction, PeerLinkLastDirection::Received);
+    assert_eq!(links[0].preview, "hello from whizz");
+}
+
+#[test]
+fn extract_peer_links_outgoing_tell_only_including_folder_and_id_and_errors() {
+    use blyte_cli::session::{extract_peer_links, PeerLinkDirection, PeerLinkLastDirection};
+
+    let now = 1_700_020_000;
+    let long_truncated_input = format!(
+        r#"{{"name":"long-peer","message":"{}…"#,
+        "word ".repeat(500)
+    );
+    let entries = vec![
+        Entry {
+            seq: 1,
+            ts: now - 300,
+            body: EntryBody::ToolStarted {
+                name: "tell".to_string(),
+                input: r#"{"name":"whizz","message":"please check CI"}"#.to_string(),
+            },
+        },
+        Entry {
+            seq: 2,
+            ts: now - 299,
+            body: EntryBody::ToolFinished {
+                name: "tell".to_string(),
+                summary: "delivered to whizz".to_string(),
+                is_error: false,
+                attachments: Vec::new(),
+            },
+        },
+        Entry {
+            seq: 3,
+            ts: now - 200,
+            body: EntryBody::ToolStarted {
+                name: "tell".to_string(),
+                input: r#"{"folder":"/tmp/repos/orchestrator","message":"status update"}"#
+                    .to_string(),
+            },
+        },
+        Entry {
+            seq: 4,
+            ts: now - 199,
+            body: EntryBody::ToolFinished {
+                name: "tell".to_string(),
+                summary: "started surface job-orchestrator in /tmp/repos/orchestrator and delivered message"
+                    .to_string(),
+                is_error: false,
+                attachments: Vec::new(),
+            },
+        },
+        Entry {
+            seq: 5,
+            ts: now - 150,
+            body: EntryBody::ToolStarted {
+                name: "tell".to_string(),
+                input: r#"{"name":"s00000000000000cc","message":"ping by id"}"#.to_string(),
+            },
+        },
+        Entry {
+            seq: 6,
+            ts: now - 149,
+            body: EntryBody::ToolFinished {
+                name: "tell".to_string(),
+                summary: "delivered to id-peer".to_string(),
+                is_error: false,
+                attachments: Vec::new(),
+            },
+        },
+        Entry {
+            seq: 7,
+            ts: now - 100,
+            body: EntryBody::ToolStarted {
+                name: "tell".to_string(),
+                input: r#"{"name":"ghost","message":"should fail"}"#.to_string(),
+            },
+        },
+        Entry {
+            seq: 8,
+            ts: now - 99,
+            body: EntryBody::ToolFinished {
+                name: "tell".to_string(),
+                summary: "no running surface named ghost".to_string(),
+                is_error: true,
+                attachments: Vec::new(),
+            },
+        },
+        Entry {
+            seq: 9,
+            ts: now - 50,
+            body: EntryBody::ToolStarted {
+                name: "tell".to_string(),
+                input: long_truncated_input,
+            },
+        },
+        Entry {
+            seq: 10,
+            ts: now - 49,
+            body: EntryBody::ToolFinished {
+                name: "tell".to_string(),
+                summary: "delivered to long-peer".to_string(),
+                is_error: false,
+                attachments: Vec::new(),
+            },
+        },
+    ];
+
+    let links = extract_peer_links(&entries, now, Some("s0000000000000001"), Some("blyte"));
+    assert_eq!(links.len(), 4);
+    assert!(links.iter().all(|l| l.name != "ghost"));
+
+    assert_eq!(links[0].name, "long-peer");
+    assert_eq!(links[0].direction, PeerLinkDirection::Sent);
+    assert!(links[0].preview.chars().count() <= 80);
+    assert!(links[0].preview.ends_with('…'));
+
+    assert_eq!(links[1].name, "id-peer");
+    assert_eq!(links[1].surface_id.as_deref(), Some("s00000000000000cc"));
+    assert_eq!(links[1].direction, PeerLinkDirection::Sent);
+    assert_eq!(links[1].preview, "ping by id");
+
+    assert_eq!(links[2].name, "job-orchestrator");
+    assert_eq!(links[2].direction, PeerLinkDirection::Sent);
+    assert_eq!(links[2].preview, "status update");
+
+    assert_eq!(links[3].name, "whizz");
+    assert_eq!(links[3].direction, PeerLinkDirection::Sent);
+    assert_eq!(links[3].last_direction, PeerLinkLastDirection::Sent);
+    assert_eq!(links[3].preview, "please check CI");
+}
+
+#[test]
+fn extract_peer_links_bidirectional_and_multiple_peers_simultaneously() {
+    use blyte_cli::session::{extract_peer_links, PeerLinkDirection, PeerLinkLastDirection};
+
+    let now = 1_700_030_000;
+    let entries = vec![
+        Entry {
+            seq: 1,
+            ts: now - 1000,
+            body: EntryBody::ToolStarted {
+                name: "tell".to_string(),
+                input: r#"{"name":"whizz","message":"can you verify?"}"#.to_string(),
+            },
+        },
+        Entry {
+            seq: 2,
+            ts: now - 999,
+            body: EntryBody::ToolFinished {
+                name: "tell".to_string(),
+                summary: "delivered to whizz".to_string(),
+                is_error: false,
+                attachments: Vec::new(),
+            },
+        },
+        Entry {
+            seq: 3,
+            ts: now - 500,
+            body: EntryBody::PeerMessage {
+                from_name: "whizz".to_string(),
+                from_repository: "whizz".to_string(),
+                text: "all green now".to_string(),
+                queued: false,
+                held: false,
+            },
+        },
+        Entry {
+            seq: 4,
+            ts: now - 400,
+            body: EntryBody::ToolStarted {
+                name: "tell".to_string(),
+                input: r#"{"name":"job-orchestrator","message":"deploying v2"}"#.to_string(),
+            },
+        },
+        Entry {
+            seq: 5,
+            ts: now - 399,
+            body: EntryBody::ToolFinished {
+                name: "tell".to_string(),
+                summary: "delivered to job-orchestrator".to_string(),
+                is_error: false,
+                attachments: Vec::new(),
+            },
+        },
+        Entry {
+            seq: 6,
+            ts: now - 100,
+            body: EntryBody::PeerMessage {
+                from_name: "docs".to_string(),
+                from_repository: "docs".to_string(),
+                text: "updated changelog".to_string(),
+                queued: false,
+                held: false,
+            },
+        },
+        Entry {
+            seq: 7,
+            ts: now - 50,
+            body: EntryBody::PeerMessage {
+                from_name: "blyte".to_string(),
+                from_repository: "blyte".to_string(),
+                text: "self ignored".to_string(),
+                queued: false,
+                held: false,
+            },
+        },
+    ];
+
+    let links = extract_peer_links(&entries, now, Some("s0000000000000001"), Some("blyte"));
+    assert_eq!(links.len(), 3);
+
+    assert_eq!(links[0].name, "docs");
+    assert_eq!(links[0].direction, PeerLinkDirection::Received);
+    assert_eq!(links[0].last_direction, PeerLinkLastDirection::Received);
+    assert_eq!(links[0].last_at, now - 100);
+    assert_eq!(links[0].preview, "updated changelog");
+
+    assert_eq!(links[1].name, "job-orchestrator");
+    assert_eq!(links[1].direction, PeerLinkDirection::Sent);
+    assert_eq!(links[1].last_direction, PeerLinkLastDirection::Sent);
+    assert_eq!(links[1].last_at, now - 399);
+    assert_eq!(links[1].preview, "deploying v2");
+
+    assert_eq!(links[2].name, "whizz");
+    assert_eq!(links[2].direction, PeerLinkDirection::Both);
+    assert_eq!(links[2].last_direction, PeerLinkLastDirection::Received);
+    assert_eq!(links[2].last_at, now - 500);
+    assert_eq!(links[2].preview, "all green now");
+}
+
+#[test]
+fn extract_peer_links_truncates_preview_and_enforces_four_hour_cutoff() {
+    use blyte_cli::session::{
+        extract_peer_links, format_peer_link_preview, PeerLinkDirection,
+        PEER_LINK_PREVIEW_MAX_CHARS, PEER_LINK_RECENCY_WINDOW_SECS,
+    };
+
+    let long = format!("  {}\n\t{}  ", "a".repeat(60), "b".repeat(60));
+    let preview = format_peer_link_preview(&long);
+    assert_eq!(preview.chars().count(), PEER_LINK_PREVIEW_MAX_CHARS);
+    assert!(preview.ends_with('…'));
+    assert!(!preview.contains('\n'));
+    assert!(!preview.contains('\t'));
+
+    let now = 1_700_050_000;
+    let entries = vec![
+        Entry {
+            seq: 1,
+            ts: now - PEER_LINK_RECENCY_WINDOW_SECS - 1,
+            body: EntryBody::PeerMessage {
+                from_name: "expired-peer".to_string(),
+                from_repository: "expired".to_string(),
+                text: "too old".to_string(),
+                queued: false,
+                held: false,
+            },
+        },
+        Entry {
+            seq: 2,
+            ts: now - PEER_LINK_RECENCY_WINDOW_SECS - 100,
+            body: EntryBody::PeerMessage {
+                from_name: "mixed-peer".to_string(),
+                from_repository: "mixed".to_string(),
+                text: "old incoming".to_string(),
+                queued: false,
+                held: false,
+            },
+        },
+        Entry {
+            seq: 3,
+            ts: now - PEER_LINK_RECENCY_WINDOW_SECS,
+            body: EntryBody::PeerMessage {
+                from_name: "boundary-peer".to_string(),
+                from_repository: "boundary".to_string(),
+                text: "exact 4h boundary".to_string(),
+                queued: false,
+                held: false,
+            },
+        },
+        Entry {
+            seq: 4,
+            ts: now - 300,
+            body: EntryBody::ToolStarted {
+                name: "tell".to_string(),
+                input: r#"{"name":"mixed-peer","message":"fresh outgoing"}"#.to_string(),
+            },
+        },
+        Entry {
+            seq: 5,
+            ts: now - 299,
+            body: EntryBody::ToolFinished {
+                name: "tell".to_string(),
+                summary: "delivered to mixed-peer".to_string(),
+                is_error: false,
+                attachments: Vec::new(),
+            },
+        },
+    ];
+
+    let links = extract_peer_links(&entries, now, Some("s0000000000000001"), Some("blyte"));
+    assert_eq!(links.len(), 2);
+    assert!(links.iter().all(|l| l.name != "expired-peer"));
+
+    assert_eq!(links[0].name, "mixed-peer");
+    assert_eq!(links[0].direction, PeerLinkDirection::Sent);
+    assert_eq!(links[0].preview, "fresh outgoing");
+
+    assert_eq!(links[1].name, "boundary-peer");
+    assert_eq!(links[1].direction, PeerLinkDirection::Received);
+    assert_eq!(links[1].preview, "exact 4h boundary");
+}
+
+#[test]
+fn session_peer_links_records_peer_identity_and_broadcasts_stream_event() {
+    use blyte_cli::session::StreamEvent;
+
+    let (runner, _seen) = RecordingRunner::immediate();
+    let session = Session::start(Box::new(runner), "test-model".to_string());
+    let (_snap, sub) = session.subscribe_stream_snapshot().unwrap();
+
+    session.record_peer_identity("s00000000000000aa", "whizz");
+    assert_eq!(
+        session
+            .submit_peer("whizz", "whizz", "hello there")
+            .unwrap(),
+        PeerDelivery::Delivered
+    );
+
+    let mut saw_peer_links_event = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match sub.recv_timeout(Duration::from_millis(50)) {
+            Ok(StreamEvent::PeerLinksUpdated) => {
+                saw_peer_links_event = true;
+                break;
+            }
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+    }
+    assert!(
+        saw_peer_links_event,
+        "submit_peer must broadcast PeerLinksUpdated"
+    );
+    wait_for_idle_count(&session, 1);
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let links = session.peer_links(now, Some("s0000000000000001"), Some("blyte"));
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].surface_id.as_deref(), Some("s00000000000000aa"));
+    assert_eq!(links[0].name, "whizz");
+}
+
+#[test]
+fn extract_peer_links_ignores_malformed_tell_inputs_missing_message() {
+    use blyte_cli::session::{extract_peer_links, PeerLinkDirection};
+
+    let now = 1_700_060_000;
+    let entries = vec![
+        Entry {
+            seq: 1,
+            ts: now - 300,
+            body: EntryBody::ToolStarted {
+                name: "tell".to_string(),
+                input: r#"{"name":"missing-msg"}"#.to_string(),
+            },
+        },
+        Entry {
+            seq: 2,
+            ts: now - 299,
+            body: EntryBody::ToolFinished {
+                name: "tell".to_string(),
+                summary: "delivered to missing-msg".to_string(),
+                is_error: false,
+                attachments: Vec::new(),
+            },
+        },
+        Entry {
+            seq: 3,
+            ts: now - 250,
+            body: EntryBody::ToolStarted {
+                name: "tell".to_string(),
+                input: r#"{"name":"non-string-msg","message":123}"#.to_string(),
+            },
+        },
+        Entry {
+            seq: 4,
+            ts: now - 249,
+            body: EntryBody::ToolFinished {
+                name: "tell".to_string(),
+                summary: "delivered to non-string-msg".to_string(),
+                is_error: false,
+                attachments: Vec::new(),
+            },
+        },
+        Entry {
+            seq: 5,
+            ts: now - 200,
+            body: EntryBody::ToolStarted {
+                name: "tell".to_string(),
+                input: r#"{"name":"raw-missing-msg","other":"truncated…"#.to_string(),
+            },
+        },
+        Entry {
+            seq: 6,
+            ts: now - 199,
+            body: EntryBody::ToolFinished {
+                name: "tell".to_string(),
+                summary: "delivered to raw-missing-msg".to_string(),
+                is_error: false,
+                attachments: Vec::new(),
+            },
+        },
+        Entry {
+            seq: 7,
+            ts: now - 150,
+            body: EntryBody::ToolStarted {
+                name: "tell".to_string(),
+                input: r#"{"name":"bad-in-batch"}"#.to_string(),
+            },
+        },
+        Entry {
+            seq: 8,
+            ts: now - 149,
+            body: EntryBody::ToolStarted {
+                name: "tell".to_string(),
+                input: r#"{"name":"whizz","message":"valid after malformed"}"#.to_string(),
+            },
+        },
+        Entry {
+            seq: 9,
+            ts: now - 148,
+            body: EntryBody::ToolFinished {
+                name: "tell".to_string(),
+                summary: "tell needs a name or folder, and a message".to_string(),
+                is_error: true,
+                attachments: Vec::new(),
+            },
+        },
+        Entry {
+            seq: 10,
+            ts: now - 147,
+            body: EntryBody::ToolFinished {
+                name: "tell".to_string(),
+                summary: "delivered to whizz".to_string(),
+                is_error: false,
+                attachments: Vec::new(),
+            },
+        },
+    ];
+
+    let links = extract_peer_links(&entries, now, Some("s0000000000000001"), Some("blyte"));
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].name, "whizz");
+    assert_eq!(links[0].direction, PeerLinkDirection::Sent);
+    assert_eq!(links[0].preview, "valid after malformed");
+}

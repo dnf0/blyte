@@ -223,6 +223,26 @@ pub fn tell(
     tell_entry(&entry, from_name, from_repository, text)
 }
 
+/// Delivers `text` to a running surface identified by `target` (name or id) and returns the
+/// resolved target surface metadata together with the delivery outcome.
+pub fn tell_resolved(
+    registry_dir: &Path,
+    from_name: &str,
+    from_repository: &str,
+    target: &str,
+    text: &str,
+) -> Result<TellDelivery, String> {
+    let entry = crate::surface_registry::find_by_name(registry_dir, target)?;
+    let outcome = tell_entry(&entry, from_name, from_repository, text)?;
+    Ok(TellDelivery {
+        surface_id: entry.id,
+        surface_name: entry.name,
+        folder: Some(entry.root),
+        started: false,
+        outcome,
+    })
+}
+
 pub struct TellFolderOptions<'a> {
     pub registry_dir: &'a Path,
     pub state_dir: &'a Path,
@@ -444,6 +464,98 @@ impl SurfacePeerTools {
         }
         crate::surface_registry::state_dir()
     }
+
+    /// Wraps these peer tools so successful outgoing `tell` deliveries invoke `on_delivered`
+    /// with the resolved [`TellDelivery`].
+    pub fn into_tracked<F>(self, on_delivered: F) -> TrackedSurfacePeerTools
+    where
+        F: Fn(&TellDelivery) + Send + Sync + 'static,
+    {
+        TrackedSurfacePeerTools {
+            inner: self,
+            on_delivered: Arc::new(on_delivered),
+        }
+    }
+
+    fn deliver_by_name(&self, name: &str, message: &str) -> Result<TellDelivery, String> {
+        if name == self.surface_name || name == self.surface_id {
+            return Err("a surface cannot tell itself".to_string());
+        }
+        tell_resolved(
+            &self.registry_dir,
+            &self.surface_name,
+            &self.repository,
+            name,
+            message,
+        )
+    }
+
+    fn deliver_by_folder(
+        &self,
+        name: Option<&str>,
+        folder_raw: &str,
+        message: &str,
+    ) -> Result<TellDelivery, String> {
+        if let Some(target_name) = name {
+            if target_name == self.surface_name || target_name == self.surface_id {
+                return Err("a surface cannot tell itself".to_string());
+            }
+        }
+        let state_dir = self.resolved_state_dir()?;
+        let fallback_approver = blyte_agent::approval::NoApprover;
+        let approver: &dyn blyte_agent::approval::Approver = match &self.approver {
+            Some(a) => a.as_ref(),
+            None => &fallback_approver,
+        };
+        let opts = TellFolderOptions {
+            registry_dir: &self.registry_dir,
+            state_dir: &state_dir,
+            from_name: &self.surface_name,
+            from_repository: &self.repository,
+            target_name: name,
+            folder: folder_raw,
+            base_dir: self.root.as_deref(),
+            self_id: Some(&self.surface_id),
+            approver: Some(approver),
+            exe: self.exe.as_deref(),
+        };
+        tell_folder(&opts, message)
+    }
+}
+
+/// [`SurfacePeerTools`] wrapper that notifies a callback after each successful `tell` delivery.
+pub struct TrackedSurfacePeerTools {
+    inner: SurfacePeerTools,
+    on_delivered: Arc<dyn Fn(&TellDelivery) + Send + Sync>,
+}
+
+impl blyte_agent::tools::PeerTools for TrackedSurfacePeerTools {
+    fn surfaces(&self) -> Result<String, String> {
+        self.inner.surfaces()
+    }
+
+    fn tell(&self, name: &str, message: &str) -> Result<String, String> {
+        let delivery = self.inner.deliver_by_name(name, message)?;
+        (self.on_delivered)(&delivery);
+        Ok(format_outcome(name, delivery.outcome))
+    }
+
+    fn tell_target(
+        &self,
+        name: Option<&str>,
+        folder: Option<&str>,
+        message: &str,
+    ) -> Result<String, String> {
+        let Some(folder_raw) = folder else {
+            let Some(target_name) = name else {
+                return Err("tell needs a name or folder, and a message".to_string());
+            };
+            return self.tell(target_name, message);
+        };
+        let delivery = self.inner.deliver_by_folder(name, folder_raw, message)?;
+        (self.on_delivered)(&delivery);
+        Ok(format_delivery(&delivery))
+    }
 }
 
 impl blyte_agent::tools::PeerTools for SurfacePeerTools {
@@ -463,17 +575,8 @@ impl blyte_agent::tools::PeerTools for SurfacePeerTools {
     }
 
     fn tell(&self, name: &str, message: &str) -> Result<String, String> {
-        if name == self.surface_name || name == self.surface_id {
-            return Err("a surface cannot tell itself".to_string());
-        }
-        let outcome = tell(
-            &self.registry_dir,
-            &self.surface_name,
-            &self.repository,
-            name,
-            message,
-        )?;
-        Ok(format_outcome(name, outcome))
+        let delivery = self.deliver_by_name(name, message)?;
+        Ok(format_outcome(name, delivery.outcome))
     }
 
     fn tell_target(
@@ -482,36 +585,13 @@ impl blyte_agent::tools::PeerTools for SurfacePeerTools {
         folder: Option<&str>,
         message: &str,
     ) -> Result<String, String> {
-        if let Some(target_name) = name {
-            if target_name == self.surface_name || target_name == self.surface_id {
-                return Err("a surface cannot tell itself".to_string());
-            }
-        }
         let Some(folder_raw) = folder else {
             let Some(target_name) = name else {
                 return Err("tell needs a name or folder, and a message".to_string());
             };
             return self.tell(target_name, message);
         };
-        let state_dir = self.resolved_state_dir()?;
-        let fallback_approver = blyte_agent::approval::NoApprover;
-        let approver: &dyn blyte_agent::approval::Approver = match &self.approver {
-            Some(a) => a.as_ref(),
-            None => &fallback_approver,
-        };
-        let opts = TellFolderOptions {
-            registry_dir: &self.registry_dir,
-            state_dir: &state_dir,
-            from_name: &self.surface_name,
-            from_repository: &self.repository,
-            target_name: name,
-            folder: folder_raw,
-            base_dir: self.root.as_deref(),
-            self_id: Some(&self.surface_id),
-            approver: Some(approver),
-            exe: self.exe.as_deref(),
-        };
-        let delivery = tell_folder(&opts, message)?;
+        let delivery = self.deliver_by_folder(name, folder_raw, message)?;
         Ok(format_delivery(&delivery))
     }
 }

@@ -82,6 +82,10 @@
     let reloadAllStaleSummary = "";
     let cachedRunningSurfaces = [];
     let cachedSurfacesUpdatedAt = 0;
+    let lastSurfaceSwitcherStopped = [];
+    let lastSurfaceSwitcherFolders = [];
+    const PEER_LINK_ACTIVE_SECS = 30 * 60;
+    const PEER_LINK_RECENT_SECS = 4 * 60 * 60;
     let commandPaletteOpen = false;
     let commandPaletteQuery = "";
     let commandPaletteActiveIndex = 0;
@@ -1368,6 +1372,21 @@
         !isTimestamp(data.summary_updated_at)
       ) {
         return route + ": invalid field summary_updated_at";
+      }
+      if (hasOwn(data, "peer_links") && data.peer_links !== undefined) {
+        const isValidPeerLink = (p) => (
+          isPlainObject(p) &&
+          (!hasOwn(p, "surface_id") || p.surface_id === null || p.surface_id === undefined || typeof p.surface_id === "string") &&
+          typeof p.name === "string" &&
+          (p.direction === "sent" || p.direction === "received" || p.direction === "both") &&
+          typeof p.last_at === "number" &&
+          Number.isFinite(p.last_at) &&
+          (p.last_direction === "sent" || p.last_direction === "received") &&
+          typeof p.preview === "string"
+        );
+        if (!Array.isArray(data.peer_links) || !data.peer_links.every(isValidPeerLink)) {
+          return route + ": invalid field peer_links";
+        }
       }
       return null;
     }
@@ -2776,6 +2795,139 @@
       }
     }
 
+    function getActivePeerLinks() {
+      if (isPlainObject(sessionState) && Array.isArray(sessionState.peer_links)) {
+        return sessionState.peer_links;
+      }
+      return [];
+    }
+
+    function getActiveSurfaceDisplayName() {
+      if (isPlainObject(sessionState)) {
+        if (typeof sessionState.surface_name === "string" && sessionState.surface_name.trim()) {
+          return sessionState.surface_name.trim();
+        }
+        if (typeof sessionState.repo === "string" && sessionState.repo.trim()) {
+          return sessionState.repo.trim();
+        }
+      }
+      const list = Array.isArray(state.surfacesList) && state.surfacesList.length > 0
+        ? state.surfacesList
+        : cachedRunningSurfaces;
+      if (Array.isArray(list)) {
+        const current = list.find(s => isActiveSurfaceEntry(s));
+        if (current && typeof current.name === "string" && current.name.trim()) {
+          return current.name.trim();
+        }
+      }
+      return "current";
+    }
+
+    function formatPeerLinkRelativeTime(ageSec) {
+      const secs = Math.max(0, Math.floor(ageSec));
+      if (secs < 60) {
+        return "just now";
+      }
+      if (secs < 3600) {
+        return String(Math.floor(secs / 60)) + "m ago";
+      }
+      const hours = Math.floor(secs / 3600);
+      const mins = Math.floor((secs % 3600) / 60);
+      return mins > 0 ? String(hours) + "h " + String(mins) + "m ago" : String(hours) + "h ago";
+    }
+
+    function peerLinkDirectionGlyph(direction) {
+      if (direction === "sent") return "\u2192";
+      if (direction === "received") return "\u2190";
+      return "\u2194";
+    }
+
+    function formatPeerLinkTooltip(peerName, activeName, link, ageSec) {
+      const rel = formatPeerLinkRelativeTime(ageSec);
+      const glyph = peerLinkDirectionGlyph(link.direction);
+      const pair = link.direction === "both"
+        ? peerName + " " + glyph + " " + activeName
+        : activeName + " " + glyph + " " + peerName;
+      const preview = typeof link.preview === "string" ? link.preview.trim() : "";
+      if (preview) {
+        return pair + " \u00b7 " + rel + ' \u00b7 "' + preview + '"';
+      }
+      return pair + " \u00b7 " + rel;
+    }
+
+    function resolvePeerLinkForSurface(surface, peerLinks, nowMs) {
+      if (!isPlainObject(surface) || isActiveSurfaceEntry(surface)) {
+        return null;
+      }
+      const links = Array.isArray(peerLinks) ? peerLinks : getActivePeerLinks();
+      if (links.length === 0) {
+        return null;
+      }
+      const surfaceId = typeof surface.id === "string" && surface.id.trim() ? surface.id.trim() : "";
+      const surfaceName = typeof surface.name === "string" && surface.name.trim() ? surface.name.trim() : "";
+      let matched = null;
+      if (surfaceId) {
+        matched = links.find(
+          l => isPlainObject(l) && typeof l.surface_id === "string" && l.surface_id.trim() === surfaceId
+        ) || null;
+      }
+      if (!matched && surfaceName) {
+        matched = links.find(
+          l => isPlainObject(l) && typeof l.name === "string" && l.name.trim() === surfaceName
+        ) || null;
+      }
+      if (!matched || typeof matched.last_at !== "number" || !Number.isFinite(matched.last_at)) {
+        return null;
+      }
+      const nowSec = Math.floor((typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now()) / 1000);
+      const ageSec = Math.max(0, nowSec - matched.last_at);
+      if (ageSec > PEER_LINK_RECENT_SECS) {
+        return null;
+      }
+      const tier = ageSec < PEER_LINK_ACTIVE_SECS ? "active" : "recent";
+      const tierClass = tier === "active" ? "surface-peer-active" : "surface-peer-recent";
+      const badgeClass = tier === "active"
+        ? "surface-peer-badge surface-peer-badge-active"
+        : "surface-peer-badge surface-peer-badge-recent";
+      const glyph = peerLinkDirectionGlyph(matched.direction);
+      const peerLabel = surfaceName || matched.name || surfaceId;
+      const activeLabel = getActiveSurfaceDisplayName();
+      const tooltip = formatPeerLinkTooltip(peerLabel, activeLabel, matched, ageSec);
+      return {
+        link: matched,
+        tier,
+        tierClass,
+        badgeClass,
+        direction: matched.direction,
+        glyph,
+        ageSec,
+        tooltip,
+      };
+    }
+
+    function refreshOpenSurfaceSwitcherPeerHighlights() {
+      if (
+        !surfaceSwitcherOpen ||
+        surfaceStarting ||
+        surfaceStopConfirming ||
+        surfaceStartConfirmFolder !== null ||
+        typeof document === "undefined"
+      ) {
+        return;
+      }
+      const active = document.activeElement;
+      if (active && active.id === "surface-start-folder") {
+        return;
+      }
+      const list = document.getElementById("surface-switcher-list");
+      const surfaces = Array.isArray(state.surfacesList) && state.surfacesList.length > 0
+        ? state.surfacesList
+        : cachedRunningSurfaces;
+      if (list && Array.isArray(surfaces) && surfaces.length > 0) {
+        renderSurfaceList(list, surfaces, lastSurfaceSwitcherStopped, lastSurfaceSwitcherFolders);
+      }
+    }
+
     function renderSurfaceList(container, surfaces, stopped, folders) {
       const needsAttn = typeof isSurfaceNeedingAttention === "function"
         ? isSurfaceNeedingAttention
@@ -2785,6 +2937,8 @@
         : [];
       const stoppedList = Array.isArray(stopped) ? stopped : [];
       const folderList = Array.isArray(folders) ? folders : [];
+      lastSurfaceSwitcherStopped = stoppedList.slice();
+      lastSurfaceSwitcherFolders = folderList.slice();
       container.textContent = "";
 
       const staleCount = list.filter(s => s && s.stale === true).length;
@@ -2828,6 +2982,7 @@
         const doingStr = s && s.doing != null ? String(s.doing) : "";
         const stateStr = s && typeof s.state === "string" ? s.state : "idle";
 
+        const peerMatch = isCurrent ? null : resolvePeerLinkForSurface(s);
         let row;
         if (isCurrent) {
           row = document.createElement("div");
@@ -2838,7 +2993,9 @@
           row.setAttribute("data-surface-id", idStr);
         } else if (!hasUrl) {
           row = document.createElement("div");
-          row.className = "surface-switcher-row surface-switcher-disabled";
+          row.className = peerMatch
+            ? "surface-switcher-row surface-switcher-disabled " + peerMatch.tierClass
+            : "surface-switcher-row surface-switcher-disabled";
           row.setAttribute("role", "option");
           row.setAttribute("aria-selected", "false");
           row.setAttribute("aria-disabled", "true");
@@ -2846,7 +3003,9 @@
           row.setAttribute("data-surface-id", idStr);
         } else {
           row = document.createElement("div");
-          row.className = "surface-switcher-row surface-switcher-item";
+          row.className = peerMatch
+            ? "surface-switcher-row surface-switcher-item " + peerMatch.tierClass
+            : "surface-switcher-row surface-switcher-item";
           row.setAttribute("role", "option");
           row.setAttribute("tabindex", "0");
           row.setAttribute("aria-selected", "false");
@@ -2863,6 +3022,9 @@
               navigateToSurface(s.url, idStr || undefined);
             }
           });
+        }
+        if (peerMatch) {
+          row.setAttribute("title", peerMatch.tooltip);
         }
 
         const head = document.createElement("div");
@@ -2929,6 +3091,17 @@
           stateBadge.className = "surface-switcher-state-badge surface-switcher-state-working";
           stateBadge.textContent = "working";
           head.appendChild(stateBadge);
+        }
+
+        if (peerMatch) {
+          const peerBadge = document.createElement("span");
+          peerBadge.className = peerMatch.badgeClass;
+          peerBadge.textContent = peerMatch.glyph;
+          peerBadge.setAttribute("title", peerMatch.tooltip);
+          peerBadge.setAttribute("aria-label", peerMatch.tooltip);
+          peerBadge.setAttribute("data-peer-direction", peerMatch.direction);
+          peerBadge.setAttribute("data-peer-tier", peerMatch.tier);
+          head.appendChild(peerBadge);
         }
 
         const stopErrorEl = document.createElement("div");
@@ -4460,6 +4633,8 @@
       if (hasOwn(data, "background_shells") && typeof syncBackgroundShellsFromSession === "function") {
         syncBackgroundShellsFromSession(data.background_shells);
       }
+      renderWorkspaceRail();
+      refreshOpenSurfaceSwitcherPeerHighlights();
       updateWorkingState();
     }
 
@@ -5829,6 +6004,7 @@
           : "";
         const isCurrent = isActiveSurfaceEntry(s);
         const url = typeof s.url === "string" && s.url ? s.url : "";
+        const peerMatch = isCurrent ? null : resolvePeerLinkForSurface(s);
         const meta = workspaceRailStateMeta(typeof s.state === "string" ? s.state : "idle");
         const dotHtml =
           '<span class="workspace-rail-dot workspace-rail-dot-' + meta.key + '"' +
@@ -5836,6 +6012,16 @@
           ' title="' + escapeHtml(meta.label) + '"' +
           ' aria-label="' + escapeHtml(meta.label) + '"></span>';
         const nameHtml = '<span class="workspace-rail-name">' + escapeHtml(name) + '</span>';
+        const peerBadgeHtml = peerMatch
+          ? '<span class="' + peerMatch.badgeClass + '"' +
+              ' data-peer-direction="' + escapeHtml(peerMatch.direction) + '"' +
+              ' data-peer-tier="' + escapeHtml(peerMatch.tier) + '"' +
+              ' title="' + escapeHtml(peerMatch.tooltip) + '"' +
+              ' aria-label="' + escapeHtml(peerMatch.tooltip) + '">' +
+              peerMatch.glyph +
+            '</span>'
+          : "";
+        const peerTitleAttr = peerMatch ? ' title="' + escapeHtml(peerMatch.tooltip) + '"' : "";
         const stopState = surfaceStopStates.get(closeId) || "idle";
         const stopStateAttr = stopState === "confirm" || stopState === "force" ? stopState : "idle";
         const closeClass = stopStateAttr === "confirm"
@@ -5844,9 +6030,10 @@
         const closeLabel = stopStateAttr === "confirm"
           ? "Close?"
           : (stopStateAttr === "force" ? "Force close?" : "\u00d7");
-        const rowClass = isCurrent
+        const baseRowClass = isCurrent
           ? "workspace-rail-row is-active"
           : (url ? "workspace-rail-row" : "workspace-rail-row is-disabled");
+        const rowClass = peerMatch ? baseRowClass + " " + peerMatch.tierClass : baseRowClass;
         let itemHtml;
         if (isCurrent) {
           itemHtml =
@@ -5856,15 +6043,17 @@
             '</button>';
         } else if (url) {
           itemHtml =
-            '<button type="button" class="workspace-rail-item" data-rail-surface-url="' + escapeHtml(url) + '"' + idAttr + '>' +
+            '<button type="button" class="workspace-rail-item" data-rail-surface-url="' + escapeHtml(url) + '"' + idAttr + peerTitleAttr + '>' +
               dotHtml +
               nameHtml +
+              peerBadgeHtml +
             '</button>';
         } else {
           itemHtml =
-            '<button type="button" class="workspace-rail-item is-disabled" disabled' + idAttr + '>' +
+            '<button type="button" class="workspace-rail-item is-disabled" disabled' + idAttr + peerTitleAttr + '>' +
               dotHtml +
               nameHtml +
+              peerBadgeHtml +
             '</button>';
         }
         const closeHtml =
@@ -5877,7 +6066,7 @@
             ' aria-label="Close ' + escapeHtml(name) + '">' +
             closeLabel +
           '</button>';
-        html += '<div class="' + rowClass + '" role="listitem">' + itemHtml + closeHtml + '</div>';
+        html += '<div class="' + rowClass + '" role="listitem"' + peerTitleAttr + '>' + itemHtml + closeHtml + '</div>';
       }
       listEl.innerHTML = html;
     }

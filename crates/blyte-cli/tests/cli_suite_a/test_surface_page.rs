@@ -31396,3 +31396,364 @@ const assert = require("assert");
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn peer_link_highlighting_renders_in_sidebar_and_dropdown_and_updates_live() {
+    let html = load_surface_html();
+    for needle in [
+        ".workspace-rail-row.surface-peer-active:not(.is-active)",
+        ".surface-switcher-row.surface-peer-active:not(.surface-switcher-current)",
+        ".surface-peer-badge {",
+        ".surface-peer-badge-active {",
+        ".surface-peer-badge-recent {",
+    ] {
+        assert!(
+            html.contains(needle),
+            "surface CSS must contain peer-link rule {needle}"
+        );
+    }
+
+    let harness = r##"
+const assert = require("assert");
+
+function makeNode(tag) {
+  const attrs = new Map();
+  const classes = new Set();
+  let textVal = "";
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    get textContent() { return textVal; },
+    set textContent(v) {
+      textVal = String(v);
+      if (textVal === "") this.children.length = 0;
+    },
+    innerHTML: "",
+    hidden: false,
+    disabled: false,
+    children: [],
+    dataset: {},
+    style: {},
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (classes.has(c)) classes.delete(c);
+          else classes.add(c);
+        } else if (force) {
+          classes.add(c);
+        } else {
+          classes.delete(c);
+        }
+      },
+      contains(c) { return classes.has(c); },
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    appendChild(child) { this.children.push(child); return child; },
+    addEventListener() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+  return node;
+}
+
+const elements = new Map();
+function getEl(id) {
+  if (!elements.has(id)) {
+    const el = makeNode("div");
+    el.id = id;
+    elements.set(id, el);
+  }
+  return elements.get(id);
+}
+
+const fakeEventSources = [];
+class FakeEventSource {
+  constructor(url) {
+    this.url = url;
+    this.readyState = 1;
+    this.listeners = new Map();
+    fakeEventSources.push(this);
+  }
+  addEventListener(name, fn) {
+    if (!this.listeners.has(name)) this.listeners.set(name, []);
+    this.listeners.get(name).push(fn);
+  }
+  emit(name, payload) {
+    for (const fn of (this.listeners.get(name) || [])) {
+      fn({ data: JSON.stringify(payload || {}) });
+    }
+  }
+  close() { this.readyState = 2; }
+}
+
+global.EventSource = FakeEventSource;
+global.window = {
+  location: { pathname: "/", search: "", hash: "" },
+  history: { replaceState() {} },
+  sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+  addEventListener() {},
+};
+global.document = {
+  title: "",
+  visibilityState: "visible",
+  activeElement: null,
+  getElementById(id) { return getEl(id); },
+  createElement(tag) {
+    if (tag === "template") {
+      return {
+        _inner: "",
+        set innerHTML(v) { this._inner = v; },
+        get innerHTML() { return this._inner; },
+        get content() { return { firstElementChild: makeNode("div") }; },
+      };
+    }
+    return makeNode(tag);
+  },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+
+const nowSec = Math.floor(Date.now() / 1000);
+const baseSession = {
+  session_id: "sess-1",
+  surface_id: "s0000000000000001",
+  surface_name: "blyte",
+  repo: "blyte",
+  model: "claude",
+  started_at: nowSec - 3600,
+  effort: null,
+  effort_supported: false,
+  busy: false,
+  queued: 0,
+  last_seq: 10,
+  peer_links: [
+    {
+      surface_id: "s0000000000000002",
+      name: "whizz",
+      direction: "both",
+      last_at: nowSec - 240,
+      last_direction: "received",
+      preview: "all tests green",
+    },
+    {
+      surface_id: null,
+      name: "job-orchestrator",
+      direction: "sent",
+      last_at: nowSec - 3600,
+      last_direction: "sent",
+      preview: "deploying batch",
+    },
+    {
+      surface_id: "s0000000000000004",
+      name: "stale-peer",
+      direction: "received",
+      last_at: nowSec - (4 * 3600 + 60),
+      last_direction: "received",
+      preview: "ancient note",
+    },
+    {
+      surface_id: "s0000000000000001",
+      name: "blyte",
+      direction: "both",
+      last_at: nowSec - 10,
+      last_direction: "sent",
+      preview: "self must never highlight",
+    },
+  ],
+};
+
+assert.strictEqual(validateSession(baseSession, "/api/session"), null);
+assert.notStrictEqual(
+  validateSession(Object.assign({}, baseSession, { peer_links: [{ name: "bad", direction: "nope" }] }), "/api/session"),
+  null,
+  "validateSession must reject invalid peer_links entries"
+);
+
+const surfaces = [
+  { id: "s0000000000000001", name: "blyte", root: "/tmp/blyte", state: "idle", current: true, url: "http://127.0.0.1:4001/#token=a" },
+  { id: "s0000000000000003", name: "job-orchestrator", root: "/tmp/orch", state: "idle", current: false, url: "http://127.0.0.1:4003/#token=c" },
+  { id: "s0000000000000004", name: "stale-peer", root: "/tmp/stale", state: "idle", current: false, url: "http://127.0.0.1:4004/#token=d" },
+  { id: "s0000000000000002", name: "whizz", root: "/tmp/whizz", state: "working", current: false, url: "http://127.0.0.1:4002/#token=b" },
+];
+
+hostSurfaceId = "s0000000000000001";
+activeSurfaceId = "s0000000000000001";
+workspaceRailOpen = true;
+state.surfacesList = surfaces.slice();
+cachedRunningSurfaces = surfaces.slice();
+
+applySessionState(baseSession, true);
+
+const selfMatch = resolvePeerLinkForSurface(surfaces[0]);
+assert.strictEqual(selfMatch, null, "active surface must never be highlighted as its own peer");
+
+const whizzMatch = resolvePeerLinkForSurface(surfaces[3]);
+assert.ok(whizzMatch);
+assert.strictEqual(whizzMatch.tier, "active");
+assert.strictEqual(whizzMatch.tierClass, "surface-peer-active");
+assert.strictEqual(whizzMatch.glyph, "\u2194");
+assert.ok(whizzMatch.tooltip.includes("whizz \u2194 blyte"), whizzMatch.tooltip);
+assert.ok(whizzMatch.tooltip.includes("4m ago"), whizzMatch.tooltip);
+assert.ok(whizzMatch.tooltip.includes('"all tests green"'), whizzMatch.tooltip);
+
+const orchMatch = resolvePeerLinkForSurface(surfaces[1]);
+assert.ok(orchMatch);
+assert.strictEqual(orchMatch.tier, "recent");
+assert.strictEqual(orchMatch.tierClass, "surface-peer-recent");
+assert.strictEqual(orchMatch.glyph, "\u2192");
+assert.ok(orchMatch.tooltip.includes("1h ago"), orchMatch.tooltip);
+
+const staleMatch = resolvePeerLinkForSurface(surfaces[2]);
+assert.strictEqual(staleMatch, null, "peer links older than 4 hours must be hidden");
+
+const railList = getEl("workspace-rail-list");
+const railHtml = railList.innerHTML;
+const railOrder = Array.from(railHtml.matchAll(/class="workspace-rail-name">([^<]+)</g)).map(m => m[1]);
+assert.deepStrictEqual(
+  railOrder,
+  ["blyte", "job-orchestrator", "stale-peer", "whizz"],
+  "sidebar must preserve stable surface order"
+);
+assert.ok(
+  railHtml.includes('class="workspace-rail-row is-active" role="listitem"'),
+  "active rail row must not receive peer highlight classes"
+);
+assert.ok(
+  railHtml.includes('class="workspace-rail-row surface-peer-active"'),
+  "active peer (< 30m) must receive surface-peer-active class in sidebar: " + railHtml
+);
+assert.ok(
+  railHtml.includes('class="workspace-rail-row surface-peer-recent"'),
+  "recent peer (30m-4h) must receive surface-peer-recent class in sidebar: " + railHtml
+);
+assert.ok(
+  railHtml.includes('data-peer-direction="both" data-peer-tier="active"') && railHtml.includes(">\u2194</span>"),
+  "bidirectional active peer must render ↔ badge in sidebar"
+);
+assert.ok(
+  railHtml.includes('data-peer-direction="sent" data-peer-tier="recent"') && railHtml.includes(">\u2192</span>"),
+  "sent recent peer must render → badge in sidebar"
+);
+assert.strictEqual(
+  (railHtml.match(/class="surface-peer-badge /g) || []).length,
+  2,
+  "only the 2 non-expired, non-self peers must render badges in sidebar"
+);
+
+const switcherList = getEl("surface-switcher-list");
+surfaceSwitcherOpen = true;
+renderSurfaceList(switcherList, surfaces, [], []);
+
+const switcherRows = switcherList.children.filter(c => c.className.includes("surface-switcher-row"));
+const switcherOrder = switcherRows.map(r => r.children[0].children.find(c => c.className === "surface-switcher-name").textContent);
+assert.deepStrictEqual(
+  switcherOrder,
+  ["blyte", "job-orchestrator", "stale-peer", "whizz"],
+  "dropdown must preserve stable surface order"
+);
+assert.ok(!switcherRows[0].className.includes("surface-peer-"));
+assert.ok(switcherRows[1].className.includes("surface-peer-recent"));
+assert.ok(!switcherRows[2].className.includes("surface-peer-"));
+assert.ok(switcherRows[3].className.includes("surface-peer-active"));
+
+const whizzHeadChildren = switcherRows[3].children[0].children;
+const whizzBadgeIdx = whizzHeadChildren.findIndex(c => c.className.includes("surface-peer-badge-active"));
+const whizzStopIdx = whizzHeadChildren.findIndex(c => c.className.includes("surface-switcher-stop-btn"));
+assert.ok(whizzBadgeIdx !== -1 && whizzStopIdx !== -1 && whizzBadgeIdx < whizzStopIdx, "peer badge must render before close button in dropdown");
+assert.strictEqual(whizzHeadChildren[whizzBadgeIdx].textContent, "\u2194");
+assert.ok(switcherRows[3].getAttribute("title").includes("whizz \u2194 blyte"));
+
+(async () => {
+  surfaceToken = "tok-peer-live";
+  pollingStopped = false;
+  let sessionRefreshCount = 0;
+  let nextPeerLinks = [
+    {
+      surface_id: "s0000000000000003",
+      name: "job-orchestrator",
+      direction: "received",
+      last_at: Math.floor(Date.now() / 1000) - 30,
+      last_direction: "received",
+      preview: "fresh incoming ping",
+    },
+  ];
+  global.fetch = async (url) => {
+    if (String(url).includes("/api/session")) {
+      sessionRefreshCount += 1;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get() { return "application/json"; } },
+        async json() {
+          return Object.assign({}, baseSession, { peer_links: nextPeerLinks });
+        },
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: { get() { return "application/json"; } },
+      async json() { return {}; },
+    };
+  };
+
+  connectSessionStream();
+  assert.strictEqual(fakeEventSources.length, 1);
+  fakeEventSources[0].emit("peer_links_updated", {});
+  await new Promise(r => setTimeout(r, 20));
+
+  assert.strictEqual(sessionRefreshCount, 1, "peer_links_updated SSE event must refresh /api/session");
+  assert.ok(
+    getEl("workspace-rail-list").innerHTML.includes('data-peer-direction="received" data-peer-tier="active"'),
+    "sidebar must update live after peer_links_updated SSE refresh: " + getEl("workspace-rail-list").innerHTML + " | sessionPeerLinks=" + JSON.stringify(sessionState && sessionState.peer_links)
+  );
+  const updatedSwitcherRows = switcherList.children.filter(c => c.className.includes("surface-switcher-row"));
+  assert.ok(
+    updatedSwitcherRows[1].className.includes("surface-peer-active"),
+    "open dropdown must update live after peer_links_updated SSE refresh"
+  );
+  assert.ok(
+    !updatedSwitcherRows[3].className.includes("surface-peer-"),
+    "previously linked peer must clear when no longer in active peer_links"
+  );
+
+  applyLogEntries([
+    {
+      seq: 501,
+      kind: "tool_finished",
+      ts: Math.floor(Date.now() / 1000),
+      name: "tell",
+      summary: "delivered to whizz",
+      is_error: false,
+    },
+  ], { isReplay: false });
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(sessionRefreshCount, 2, "live tell tool_finished must trigger refreshSessionState");
+
+  applyLogEntries([
+    {
+      seq: 502,
+      kind: "peer_message",
+      ts: Math.floor(Date.now() / 1000),
+      from_name: "whizz",
+      from_repository: "whizz",
+      text: "ping back",
+      queued: false,
+      held: false,
+    },
+  ], { isReplay: false });
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(sessionRefreshCount, 3, "live peer_message must trigger refreshSessionState");
+
+  stopAllPolling();
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}

@@ -386,6 +386,7 @@ fn session_info_shape() {
         "permission_mode",
         "yolo",
         "summary_updated_at",
+        "peer_links",
     ]
     .into_iter()
     .collect();
@@ -394,6 +395,7 @@ fn session_info_shape() {
         obj.get("summary_updated_at").unwrap(),
         &serde_json::Value::Null
     );
+    assert_eq!(obj.get("peer_links").unwrap(), &serde_json::json!([]));
     assert_eq!(
         obj.get("streaming_draft").unwrap(),
         &serde_json::Value::Null
@@ -12068,4 +12070,145 @@ fn resumed_session_suppresses_duplicate_combine_error_across_restart_notice() {
             .is_none(),
         "record_error_if_new must suppress immediately repeated error"
     );
+}
+
+#[test]
+fn session_endpoint_exposes_peer_links_for_incoming_outgoing_and_bidirectional_exchanges() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("peer-links-api-repo");
+    init_repo_with_commit(&repo);
+
+    struct TellEmittingRunner;
+    impl PromptRunner for TellEmittingRunner {
+        fn run(
+            &mut self,
+            _prompt: &str,
+            _model: &str,
+            emit: &(dyn Fn(EntryBody) + Sync),
+        ) -> Result<(), String> {
+            emit(EntryBody::ToolStarted {
+                name: "tell".to_string(),
+                input: r#"{"name":"whizz","message":"ping from blyte"}"#.to_string(),
+            });
+            emit(EntryBody::ToolFinished {
+                name: "tell".to_string(),
+                summary: "delivered to whizz".to_string(),
+                is_error: false,
+                attachments: Vec::new(),
+            });
+            emit(EntryBody::ToolStarted {
+                name: "tell".to_string(),
+                input: r#"{"name":"orchestrator","message":"ready to roll"}"#.to_string(),
+            });
+            emit(EntryBody::ToolFinished {
+                name: "tell".to_string(),
+                summary: "delivered to orchestrator".to_string(),
+                is_error: false,
+                attachments: Vec::new(),
+            });
+            emit(EntryBody::Turn {
+                n: 1,
+                text: "done".to_string(),
+                input_tokens: 1,
+                output_tokens: 1,
+                cost_usd: None,
+                cached_tokens: None,
+                thinking_tokens: None,
+                first_event_ms: None,
+                first_output_ms: None,
+                total_ms: None,
+                retries: None,
+                retry_wait_ms: None,
+            });
+            Ok(())
+        }
+    }
+
+    let session = Session::start(Box::new(TellEmittingRunner), "gemini-4-neon".to_string());
+    session.record_peer_identity("s00000000000000bb", "whizz");
+    let mcp = Arc::new(blyte_cli::mcp::McpManager::empty_in(&repo));
+    let surface = Surface {
+        surface_id: "s00000000000000aa".to_string(),
+        surface_name: "blyte".to_string(),
+        root: repo.clone(),
+        repo: "blyte".to_string(),
+        session,
+        session_id: "sess-peer-links".to_string(),
+        started_at: 1_700_000_000,
+        runtime: blyte_cli::surface_version::SurfaceRuntimeInfo::current().unwrap(),
+        days: 14,
+        token: generate_token().unwrap(),
+        message_credential: generate_token().unwrap(),
+        open_codes: blyte_cli::serve::OpenCodes::new(),
+        requests: Arc::new(blyte_cli::requests::RequestsState::new()),
+        publisher: Arc::new(blyte_cli::requests::RealPublisher),
+        mcp,
+        reconcile_lock: Mutex::new(()),
+        reconcile_requested: std::sync::atomic::AtomicBool::new(false),
+    };
+    surface.set_custom_auth_checks_user_path(None);
+
+    let now = now_secs();
+    let initial = route(&surface, &get(&surface, "/api/session", vec![]), now);
+    assert_eq!(initial.status, 200);
+    assert_eq!(parse_json(&initial)["peer_links"], serde_json::json!([]));
+
+    surface
+        .session
+        .submit_peer("whizz", "whizz", "hey blyte, check tests")
+        .unwrap();
+    let deadline = Instant::now() + WAIT;
+    let mut after_seq = 0;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for peer turn to finish"
+        );
+        let batch = surface
+            .session
+            .entries_after(after_seq, Duration::from_millis(50));
+        let mut saw_idle = false;
+        for entry in batch {
+            after_seq = entry.seq;
+            if matches!(entry.body, EntryBody::Idle { .. }) {
+                saw_idle = true;
+            }
+        }
+        if saw_idle && !surface.session.info().busy {
+            break;
+        }
+    }
+
+    let after = route(&surface, &get(&surface, "/api/session", vec![]), now_secs());
+    assert_eq!(after.status, 200);
+    let body = parse_json(&after);
+    let links = body["peer_links"].as_array().expect("peer_links array");
+    assert_eq!(links.len(), 2);
+
+    let whizz = links
+        .iter()
+        .find(|l| l["name"] == "whizz")
+        .expect("whizz link");
+    assert_eq!(whizz["surface_id"], "s00000000000000bb");
+    assert_eq!(whizz["direction"], "both");
+    assert_eq!(whizz["last_direction"], "sent");
+    assert_eq!(whizz["preview"], "ping from blyte");
+    assert!(whizz["last_at"].as_u64().is_some());
+
+    let orch = links
+        .iter()
+        .find(|l| l["name"] == "orchestrator")
+        .expect("orchestrator link");
+    assert!(orch["surface_id"].is_null());
+    assert_eq!(orch["direction"], "sent");
+    assert_eq!(orch["last_direction"], "sent");
+    assert_eq!(orch["preview"], "ready to roll");
+
+    let expired = route(
+        &surface,
+        &get(&surface, "/api/session", vec![]),
+        now_secs() + blyte_cli::session::PEER_LINK_RECENCY_WINDOW_SECS + 10,
+    );
+    assert_eq!(expired.status, 200);
+    assert_eq!(parse_json(&expired)["peer_links"], serde_json::json!([]));
 }
