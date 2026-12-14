@@ -1,3 +1,9 @@
+## v0.163.0 (2026-12-14)
+
+### Feat
+
+- **surface-ui**: highlight linked peer surfaces in sidebar and switcher dropdown (#804)
+
 ## v0.162.0 (2026-12-13)
 
 ### Feat
