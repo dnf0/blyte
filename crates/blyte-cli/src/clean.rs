@@ -1998,6 +1998,7 @@ pub struct CleanRepoStats {
     pub archived_runs: usize,
     pub archived_requests: usize,
     pub archived_bytes: u64,
+    pub expired_archive_entries: usize,
     pub swept_transient_files: usize,
 }
 
@@ -3175,6 +3176,7 @@ fn clean_repo_internal(
     let mut archived_runs = 0;
     let mut archived_requests = 0;
     let mut archived_bytes = 0;
+    let mut expired_archive_entries = 0;
     let mut swept_transient_files = 0;
     let mut needs_worktree_prune = false;
     let mut cwds_cache = process_cwds;
@@ -3741,6 +3743,14 @@ fn clean_repo_internal(
             had_errors = true;
         }
 
+        let (exp_archive_count, exp_archive_freed, exp_archive_err) =
+            sweep_expired_archive_entries(root, cache_config.now, dry_run, quiet);
+        expired_archive_entries += exp_archive_count;
+        freed_bytes += exp_archive_freed;
+        if exp_archive_err {
+            had_errors = true;
+        }
+
         let (swept_count, swept_freed, swept_err) =
             sweep_old_transient_logs(root, older_than_days, cache_config.now, dry_run, quiet);
         swept_transient_files += swept_count;
@@ -3771,9 +3781,13 @@ fn clean_repo_internal(
         archived_runs,
         archived_requests,
         archived_bytes,
+        expired_archive_entries,
         swept_transient_files,
     }
 }
+
+/// Retention period in days for archived entries under `.wt/archive/` before automatic expiration.
+pub const ARCHIVE_RETENTION_DAYS: u64 = 3;
 
 /// Canonical per-run sidecar extensions stored directly under `.wt/` as `<id>.<ext>`.
 ///
@@ -4243,6 +4257,13 @@ fn archive_cold_runs_and_requests(
                 std::fs::rename(src, dst)
             }) {
                 Ok((moved_files, moved_bytes)) if moved_files > 0 => {
+                    if let Err(e) = set_path_mtime(&dest_dir, now) {
+                        eprintln!(
+                            "error: could not update mtime for {}: {e}",
+                            dest_dir.display()
+                        );
+                        had_errors = true;
+                    }
                     archived_runs += 1;
                     archived_bytes += moved_bytes;
                     archived_run_ids_lower.insert(id.to_ascii_lowercase());
@@ -4344,6 +4365,10 @@ fn archive_cold_runs_and_requests(
                 match std::fs::rename(&src, &dst) {
                     Ok(()) => {
                         req_moved_bytes += size;
+                        if let Err(e) = set_path_mtime(&dst, now) {
+                            eprintln!("error: could not update mtime for {}: {e}", dst.display());
+                            had_errors = true;
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => {
@@ -4390,6 +4415,329 @@ fn archive_cold_runs_and_requests(
     }
 
     (archived_runs, archived_requests, archived_bytes, had_errors)
+}
+
+#[cfg(unix)]
+fn set_path_mtime(path: &Path, time: std::time::SystemTime) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let (tv_sec, tv_nsec) = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as libc::time_t, d.subsec_nanos() as _),
+        Err(e) => {
+            let d = e.duration();
+            let secs = d.as_secs() as libc::time_t;
+            let nanos = d.subsec_nanos() as i64;
+            if nanos == 0 {
+                (-secs, 0 as _)
+            } else {
+                (-secs - 1, (1_000_000_000 - nanos) as _)
+            }
+        }
+    };
+    let times = [
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        },
+        libc::timespec { tv_sec, tv_nsec },
+    ];
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: `c_path` is a valid NUL-terminated C string and `times` is a 2-element timespec array.
+    let rc = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn set_path_mtime(path: &Path, time: std::time::SystemTime) -> std::io::Result<()> {
+    if path.is_dir() {
+        return Ok(());
+    }
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    file.set_modified(time)
+}
+
+fn is_year_month_dir_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() != 7 || bytes[4] != b'-' {
+        return false;
+    }
+    if !bytes[0..4].iter().all(u8::is_ascii_digit) || !bytes[5..7].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    matches!(
+        &name[5..7],
+        "01" | "02" | "03" | "04" | "05" | "06" | "07" | "08" | "09" | "10" | "11" | "12"
+    )
+}
+
+fn is_archive_entry_expired(mtime: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    let threshold = std::time::Duration::from_secs(ARCHIVE_RETENTION_DAYS.saturating_mul(86_400));
+    now.duration_since(mtime).is_ok_and(|age| age >= threshold)
+}
+
+fn remove_dir_if_empty(dir: &Path, had_errors: &mut bool) {
+    let mut entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            eprintln!("error: could not read {}: {e}", dir.display());
+            *had_errors = true;
+            return;
+        }
+    };
+    if entries.next().is_some() {
+        return;
+    }
+    match std::fs::remove_dir(dir) {
+        Ok(()) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::DirectoryNotEmpty
+                    | std::io::ErrorKind::AlreadyExists
+            ) => {}
+        Err(e) => {
+            eprintln!("error: could not remove {}: {e}", dir.display());
+            *had_errors = true;
+        }
+    }
+}
+
+fn read_sorted_dir_entries(dir: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
+    let entries = std::fs::read_dir(dir)?;
+    let mut list: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_string();
+            Some((name, entry.path()))
+        })
+        .collect();
+    list.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(list)
+}
+
+fn sweep_expired_archive_entries(
+    root: &Path,
+    now: std::time::SystemTime,
+    dry_run: bool,
+    quiet: bool,
+) -> (usize, u64, bool) {
+    let archive_root = root.join(".wt").join("archive");
+    let top_entries = match read_sorted_dir_entries(&archive_root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, 0, false),
+        Err(e) => {
+            eprintln!("error: could not read {}: {e}", archive_root.display());
+            return (0, 0, true);
+        }
+    };
+
+    let mut expired_count = 0usize;
+    let mut freed_bytes = 0u64;
+    let mut had_errors = false;
+
+    for (name, path) in top_entries {
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                eprintln!("error: could not inspect {}: {e}", path.display());
+                had_errors = true;
+                continue;
+            }
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+
+        if is_year_month_dir_name(&name) {
+            let sub_entries = match read_sorted_dir_entries(&path) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    eprintln!("error: could not read {}: {e}", path.display());
+                    had_errors = true;
+                    continue;
+                }
+            };
+
+            for (sub_name, sub_path) in sub_entries {
+                let sub_meta = match std::fs::symlink_metadata(&sub_path) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        eprintln!("error: could not inspect {}: {e}", sub_path.display());
+                        had_errors = true;
+                        continue;
+                    }
+                };
+                if !sub_meta.file_type().is_dir() {
+                    continue;
+                }
+
+                if sub_name == "combined" {
+                    let combined_entries = match read_sorted_dir_entries(&sub_path) {
+                        Ok(entries) => entries,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            eprintln!("error: could not read {}: {e}", sub_path.display());
+                            had_errors = true;
+                            continue;
+                        }
+                    };
+                    for (_, file_path) in combined_entries {
+                        let file_meta = match std::fs::symlink_metadata(&file_path) {
+                            Ok(m) => m,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(e) => {
+                                eprintln!("error: could not inspect {}: {e}", file_path.display());
+                                had_errors = true;
+                                continue;
+                            }
+                        };
+                        if !file_meta.file_type().is_file() {
+                            continue;
+                        }
+                        let mtime = match file_meta.modified() {
+                            Ok(m) => m,
+                            Err(e) => {
+                                eprintln!(
+                                    "error: could not read mtime for {}: {e}",
+                                    file_path.display()
+                                );
+                                had_errors = true;
+                                continue;
+                            }
+                        };
+                        if !is_archive_entry_expired(mtime, now) {
+                            continue;
+                        }
+                        let size = file_meta.len();
+                        if dry_run {
+                            expired_count += 1;
+                            freed_bytes += size;
+                        } else {
+                            match std::fs::remove_file(&file_path) {
+                                Ok(()) => {
+                                    expired_count += 1;
+                                    freed_bytes += size;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(e) => {
+                                    eprintln!(
+                                        "error: could not remove {}: {e}",
+                                        file_path.display()
+                                    );
+                                    had_errors = true;
+                                }
+                            }
+                        }
+                    }
+                    if !dry_run {
+                        remove_dir_if_empty(&sub_path, &mut had_errors);
+                    }
+                } else {
+                    let mtime = match sub_meta.modified() {
+                        Ok(m) => m,
+                        Err(e) => {
+                            eprintln!(
+                                "error: could not read mtime for {}: {e}",
+                                sub_path.display()
+                            );
+                            had_errors = true;
+                            continue;
+                        }
+                    };
+                    if !is_archive_entry_expired(mtime, now) {
+                        continue;
+                    }
+                    let size = dir_size(&sub_path);
+                    if dry_run {
+                        expired_count += 1;
+                        freed_bytes += size;
+                    } else {
+                        match std::fs::remove_dir_all(&sub_path) {
+                            Ok(()) => {
+                                expired_count += 1;
+                                freed_bytes += size;
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => {
+                                eprintln!("error: could not remove {}: {e}", sub_path.display());
+                                had_errors = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !dry_run {
+                remove_dir_if_empty(&path, &mut had_errors);
+            }
+        } else {
+            let mtime = match meta.modified() {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("error: could not read mtime for {}: {e}", path.display());
+                    had_errors = true;
+                    continue;
+                }
+            };
+            if !is_archive_entry_expired(mtime, now) {
+                continue;
+            }
+            let size = dir_size(&path);
+            if dry_run {
+                expired_count += 1;
+                freed_bytes += size;
+            } else {
+                match std::fs::remove_dir_all(&path) {
+                    Ok(()) => {
+                        expired_count += 1;
+                        freed_bytes += size;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        eprintln!("error: could not remove {}: {e}", path.display());
+                        had_errors = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if !dry_run {
+        remove_dir_if_empty(&archive_root, &mut had_errors);
+    }
+
+    if expired_count > 0 && !quiet {
+        let verb = if dry_run { "would remove" } else { "removed" };
+        let noun = if expired_count == 1 {
+            "expired archive entry"
+        } else {
+            "expired archive entries"
+        };
+        println!(
+            "{verb} {expired_count} {noun} ({})",
+            format_size(freed_bytes)
+        );
+    }
+
+    (expired_count, freed_bytes, had_errors)
 }
 
 enum TransientWtEntry {
@@ -8895,5 +9243,134 @@ mod tests {
         assert_eq!(super::find_archived_run_dir(&wt_dir, "a/b"), None);
         assert_eq!(super::find_archived_run_dir(&wt_dir, ""), None);
         assert_eq!(super::find_archived_run_dir(&wt_dir, "MISSING"), None);
+    }
+
+    #[test]
+    fn is_year_month_dir_name_distinguishes_month_buckets_from_id_reuse_dirs() {
+        assert!(super::is_year_month_dir_name("2026-01"));
+        assert!(super::is_year_month_dir_name("2026-12"));
+        assert!(super::is_year_month_dir_name("1970-01"));
+        assert!(!super::is_year_month_dir_name("2026-00"));
+        assert!(!super::is_year_month_dir_name("2026-13"));
+        assert!(!super::is_year_month_dir_name("2026-1"));
+        assert!(!super::is_year_month_dir_name("R1-1700000000"));
+        assert!(!super::is_year_month_dir_name("R1-1700000000-2"));
+        assert!(!super::is_year_month_dir_name("combined"));
+        assert!(!super::is_year_month_dir_name(""));
+    }
+
+    #[test]
+    fn is_archive_entry_expired_enforces_three_day_boundary() {
+        assert_eq!(super::ARCHIVE_RETENTION_DAYS, 3);
+        let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let three_days = std::time::Duration::from_secs(3 * 86_400);
+
+        assert!(!super::is_archive_entry_expired(
+            now - (three_days - std::time::Duration::from_secs(1)),
+            now
+        ));
+        assert!(super::is_archive_entry_expired(now - three_days, now));
+        assert!(super::is_archive_entry_expired(
+            now - (three_days + std::time::Duration::from_secs(1)),
+            now
+        ));
+        assert!(!super::is_archive_entry_expired(
+            now + std::time::Duration::from_secs(60),
+            now
+        ));
+    }
+
+    #[test]
+    fn sweep_expired_archive_entries_deletes_expired_and_cleans_empty_parents() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let archive_root = root.join(".wt").join("archive");
+        let now = std::time::SystemTime::now();
+        let day = |d: u64| now - std::time::Duration::from_secs(d * 86_400 + 60);
+
+        let old_month = archive_root.join("2026-01");
+        let old_run = old_month.join("OLD_RUN");
+        std::fs::create_dir_all(&old_run).unwrap();
+        let old_run_file = old_run.join("OLD_RUN.log");
+        std::fs::write(&old_run_file, "expired run log").unwrap();
+        super::set_path_mtime(&old_run_file, day(20)).unwrap();
+        super::set_path_mtime(&old_run, day(4)).unwrap();
+
+        let old_combined = old_month.join("combined");
+        std::fs::create_dir_all(&old_combined).unwrap();
+        let old_req_json = old_combined.join("req-old.json");
+        let old_req_pub = old_combined.join("req-old.published.json");
+        std::fs::write(&old_req_json, r#"{"request":"req-old"}"#).unwrap();
+        std::fs::write(&old_req_pub, r#"{"landed_head":"abc"}"#).unwrap();
+        super::set_path_mtime(&old_req_json, day(4)).unwrap();
+        super::set_path_mtime(&old_req_pub, day(4)).unwrap();
+
+        let mixed_month = archive_root.join("2026-02");
+        let fresh_run = mixed_month.join("FRESH_RUN");
+        std::fs::create_dir_all(&fresh_run).unwrap();
+        let fresh_run_file = fresh_run.join("FRESH_RUN.log");
+        std::fs::write(&fresh_run_file, "fresh run log").unwrap();
+        super::set_path_mtime(&fresh_run_file, day(20)).unwrap();
+        super::set_path_mtime(&fresh_run, day(1)).unwrap();
+
+        let expired_run2 = mixed_month.join("EXPIRED_RUN2");
+        std::fs::create_dir_all(&expired_run2).unwrap();
+        let expired_run2_file = expired_run2.join("EXPIRED_RUN2.log");
+        std::fs::write(&expired_run2_file, "expired run 2 log").unwrap();
+        super::set_path_mtime(&expired_run2, day(3)).unwrap();
+
+        let mixed_combined = mixed_month.join("combined");
+        std::fs::create_dir_all(&mixed_combined).unwrap();
+        let mixed_exp = mixed_combined.join("req-exp.json");
+        let mixed_fresh = mixed_combined.join("req-fresh.json");
+        std::fs::write(&mixed_exp, r#"{"request":"req-exp"}"#).unwrap();
+        std::fs::write(&mixed_fresh, r#"{"request":"req-fresh"}"#).unwrap();
+        super::set_path_mtime(&mixed_exp, day(3)).unwrap();
+        super::set_path_mtime(&mixed_fresh, day(1)).unwrap();
+
+        let old_reuse = archive_root.join("REUSED-1700000000");
+        std::fs::create_dir_all(&old_reuse).unwrap();
+        std::fs::write(old_reuse.join("REUSED.log"), "old reuse payload").unwrap();
+        super::set_path_mtime(&old_reuse, day(4)).unwrap();
+
+        let fresh_reuse = archive_root.join("REUSED-1700000001");
+        std::fs::create_dir_all(&fresh_reuse).unwrap();
+        std::fs::write(fresh_reuse.join("REUSED.log"), "fresh reuse payload").unwrap();
+        super::set_path_mtime(&fresh_reuse, day(1)).unwrap();
+
+        let expected_freed = super::dir_size(&old_run)
+            + std::fs::metadata(&old_req_json).unwrap().len()
+            + std::fs::metadata(&old_req_pub).unwrap().len()
+            + super::dir_size(&expired_run2)
+            + std::fs::metadata(&mixed_exp).unwrap().len()
+            + super::dir_size(&old_reuse);
+
+        let (dry_count, dry_freed, dry_err) =
+            super::sweep_expired_archive_entries(root, now, true, true);
+        assert!(!dry_err);
+        assert_eq!(dry_count, 6);
+        assert_eq!(dry_freed, expected_freed);
+        assert!(old_run.exists());
+        assert!(old_req_json.exists());
+        assert!(old_reuse.exists());
+
+        let (count, freed, err) = super::sweep_expired_archive_entries(root, now, false, true);
+        assert!(!err);
+        assert_eq!(count, 6);
+        assert_eq!(freed, expected_freed);
+        assert!(!old_month.exists());
+        assert!(!expired_run2.exists());
+        assert!(!mixed_exp.exists());
+        assert!(!old_reuse.exists());
+        assert!(fresh_run.is_dir());
+        assert!(mixed_fresh.is_file());
+        assert!(fresh_reuse.is_dir());
+
+        let later = now + std::time::Duration::from_secs(3 * 86_400);
+        let (count2, freed2, err2) = super::sweep_expired_archive_entries(root, later, false, true);
+        assert!(!err2);
+        assert_eq!(count2, 3);
+        assert!(freed2 > 0);
+        assert!(!archive_root.exists());
     }
 }

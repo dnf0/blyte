@@ -4223,3 +4223,228 @@ fn test_status_and_review_cold_read_fallback_finds_archived_run() {
         "read-only review fallback must not write checks file back into flat .wt"
     );
 }
+
+#[cfg(unix)]
+fn set_path_mtime_days_ago(path: &Path, days: u64) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as libc::time_t;
+    let target = now_secs - (days as libc::time_t * 86_400 + 60);
+    let times = [
+        libc::timespec {
+            tv_sec: target,
+            tv_nsec: 0,
+        },
+        libc::timespec {
+            tv_sec: target,
+            tv_nsec: 0,
+        },
+    ];
+    let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_path` is a valid NUL-terminated C string and `times` is a 2-element timespec array.
+    let rc = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    assert_eq!(
+        rc,
+        0,
+        "utimensat failed on {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
+#[test]
+fn test_clean_keeps_newly_archived_runs_and_requests_during_grace_window_then_expires() {
+    let repo = init_repo();
+    let root = repo.path();
+    let wt_dir = root.join(".wt");
+    let combined_dir = wt_dir.join("combined");
+    std::fs::create_dir_all(&combined_dir).unwrap();
+    let head = git(root, &["rev-parse", "HEAD"]);
+
+    write_file(
+        &wt_dir.join("GRACE1.start.json"),
+        &serde_json::json!({
+            "id": "GRACE1",
+            "pid": 999999,
+            "started_at": 1_700_000_000u64,
+            "request": "req-grace",
+        })
+        .to_string(),
+    );
+    write_file(
+        &wt_dir.join("GRACE1.json"),
+        &serde_json::json!({ "id": "GRACE1", "outcome": "verified" }).to_string(),
+    );
+    write_file(&wt_dir.join("GRACE1.log"), "archived run log payload\n");
+    for ext in ["start.json", "json", "log"] {
+        set_file_mtime_days_ago(&wt_dir.join(format!("GRACE1.{ext}")), 20);
+    }
+
+    write_file(
+        &combined_dir.join("req-grace.json"),
+        &serde_json::json!({
+            "request": "req-grace",
+            "branch": "blyte/req-grace",
+            "base": head,
+            "runs": [{ "id": "GRACE1", "tip": head }],
+            "commits": [],
+            "state": "combined",
+        })
+        .to_string(),
+    );
+    write_file(
+        &combined_dir.join("req-grace.attempt.json"),
+        &serde_json::json!({
+            "runs": [{ "id": "GRACE1", "tip": head }],
+            "result": "combined",
+            "reported": true,
+        })
+        .to_string(),
+    );
+    write_file(
+        &combined_dir.join("req-grace.published.json"),
+        &serde_json::json!({ "landed_head": head }).to_string(),
+    );
+    for ext in ["json", "attempt.json", "published.json"] {
+        set_file_mtime_days_ago(&combined_dir.join(format!("req-grace.{ext}")), 20);
+    }
+
+    let t0 = std::time::SystemTime::now();
+    let cfg_t0 = blyte_cli::clean::CachePruneConfig {
+        now: t0,
+        ..Default::default()
+    };
+    let stats_t0 =
+        blyte_cli::clean::clean_repo_with_cache_config(root, 14, false, None, true, false, cfg_t0);
+    assert!(!stats_t0.had_errors);
+    assert_eq!(stats_t0.archived_runs, 1);
+    assert_eq!(stats_t0.archived_requests, 1);
+    assert_eq!(stats_t0.expired_archive_entries, 0);
+
+    let archived_run = blyte_cli::clean::find_archived_run_dir(&wt_dir, "GRACE1")
+        .expect("newly archived run must be kept during 3-day grace window");
+    let month_dir = archived_run.parent().unwrap().to_path_buf();
+    let archived_combined = month_dir.join("combined");
+    for ext in ["json", "attempt.json", "published.json"] {
+        assert!(
+            archived_combined.join(format!("req-grace.{ext}")).is_file(),
+            "newly archived combined file req-grace.{ext} must be kept during grace window"
+        );
+    }
+
+    let cfg_day2 = blyte_cli::clean::CachePruneConfig {
+        now: t0 + std::time::Duration::from_secs(2 * 86_400),
+        ..Default::default()
+    };
+    let stats_day2 = blyte_cli::clean::clean_repo_with_cache_config(
+        root, 14, false, None, true, false, cfg_day2,
+    );
+    assert!(!stats_day2.had_errors);
+    assert_eq!(stats_day2.expired_archive_entries, 0);
+    assert!(archived_run.is_dir());
+    assert!(archived_combined.join("req-grace.published.json").is_file());
+
+    let cfg_day3 = blyte_cli::clean::CachePruneConfig {
+        now: t0
+            + std::time::Duration::from_secs(blyte_cli::clean::ARCHIVE_RETENTION_DAYS * 86_400 + 5),
+        ..Default::default()
+    };
+    let stats_day3 = blyte_cli::clean::clean_repo_with_cache_config(
+        root, 14, false, None, true, false, cfg_day3,
+    );
+    assert!(!stats_day3.had_errors);
+    assert_eq!(stats_day3.expired_archive_entries, 4);
+    assert!(stats_day3.freed_bytes > 0);
+    assert!(
+        !wt_dir.join("archive").exists(),
+        ".wt/archive must be removed once all expired entries and empty month dirs are deleted"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_clean_cli_expires_archive_entries_and_respects_dry_run() {
+    let repo = init_repo();
+    let root = repo.path();
+    let wt_dir = root.join(".wt");
+    let archive_root = wt_dir.join("archive");
+
+    let old_month = archive_root.join("2026-01");
+    let expired_run = old_month.join("EXPIRED1");
+    write_file(&expired_run.join("EXPIRED1.log"), "expired run log bytes\n");
+    set_path_mtime_days_ago(&expired_run, 5);
+
+    let old_combined = old_month.join("combined");
+    let old_req_json = old_combined.join("req-old.json");
+    let old_req_pub = old_combined.join("req-old.published.json");
+    write_file(&old_req_json, r#"{"request":"req-old"}"#);
+    write_file(&old_req_pub, r#"{"landed_head":"deadbeef"}"#);
+    set_path_mtime_days_ago(&old_req_json, 5);
+    set_path_mtime_days_ago(&old_req_pub, 5);
+
+    let expired_reuse = archive_root.join("REUSED1-1700000000");
+    write_file(
+        &expired_reuse.join("REUSED1.log"),
+        "expired id-reuse archive bytes\n",
+    );
+    set_path_mtime_days_ago(&expired_reuse, 5);
+
+    let fresh_month = archive_root.join("2026-02");
+    let fresh_run = fresh_month.join("FRESH1");
+    write_file(&fresh_run.join("FRESH1.log"), "fresh run log bytes\n");
+    set_path_mtime_days_ago(&fresh_run, 1);
+
+    let dry_out = blyte_output(root, &["clean", "--dry-run"]);
+    let dry_stdout = String::from_utf8_lossy(&dry_out.stdout);
+    let dry_stderr = String::from_utf8_lossy(&dry_out.stderr);
+    assert!(
+        dry_out.status.success(),
+        "clean --dry-run failed: stdout={dry_stdout} stderr={dry_stderr}"
+    );
+    assert!(
+        dry_stdout.contains("would remove 4 expired archive entries ("),
+        "expected dry-run archive expiry report: {dry_stdout}"
+    );
+    assert!(
+        dry_stdout.contains("would free ") && !dry_stdout.contains("would free 0 B"),
+        "expected non-zero dry-run freed bytes: {dry_stdout}"
+    );
+    assert!(expired_run.is_dir());
+    assert!(old_req_json.is_file());
+    assert!(old_req_pub.is_file());
+    assert!(expired_reuse.is_dir());
+    assert!(fresh_run.is_dir());
+
+    let out = blyte_output(root, &["clean"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "clean failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("removed 4 expired archive entries ("),
+        "expected archive expiry report: {stdout}"
+    );
+    assert!(
+        stdout.contains("freed ") && !stdout.contains("freed 0 B"),
+        "expected non-zero freed bytes: {stdout}"
+    );
+    assert!(!expired_run.exists());
+    assert!(!old_combined.exists());
+    assert!(!old_month.exists());
+    assert!(!expired_reuse.exists());
+    assert!(fresh_run.is_dir());
+    assert!(archive_root.is_dir());
+}
