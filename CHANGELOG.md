@@ -1,3 +1,9 @@
+## v0.166.1 (2026-12-14)
+
+### Fix
+
+- **dashboard**: keep runs in running state during post-gate review and fix rounds (#820)
+
 ## v0.166.0 (2026-12-14)
 
 ### Feat
