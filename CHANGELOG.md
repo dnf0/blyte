@@ -1,3 +1,9 @@
+## v0.164.1 (2026-12-14)
+
+### Fix
+
+- **requests,surface-ui**: rotate request id on publish/land and prevent non-git topbar overlap (#812)
+
 ## v0.164.0 (2026-12-14)
 
 ### Feat
