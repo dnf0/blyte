@@ -2119,12 +2119,12 @@ pub(crate) fn extract_reported_issues(
     }
 }
 
-fn load_review_reported_issues(
-    root: &Path,
+fn load_review_reported_issues_in(
+    records_dir: &Path,
     id: &str,
     report_val: Option<&serde_json::Value>,
 ) -> Result<Vec<blyte_agent::ReportedIssue>, String> {
-    let summary_path = root.join(".wt").join(format!("{id}.json"));
+    let summary_path = records_dir.join(format!("{id}.json"));
     let summary_val = match std::fs::read_to_string(&summary_path) {
         Ok(raw) => {
             let parsed = serde_json::from_str::<serde_json::Value>(&raw)
@@ -2143,7 +2143,7 @@ fn load_review_reported_issues(
         }
     }
     if let Some(val) = report_val {
-        let report_path = root.join(".wt").join(format!("{id}.report.json"));
+        let report_path = records_dir.join(format!("{id}.report.json"));
         let source_path = if report_path.exists() {
             report_path
         } else {
@@ -2152,6 +2152,15 @@ fn load_review_reported_issues(
         return extract_reported_issues(val, &source_path);
     }
     Ok(Vec::new())
+}
+
+#[cfg(test)]
+fn load_review_reported_issues(
+    root: &Path,
+    id: &str,
+    report_val: Option<&serde_json::Value>,
+) -> Result<Vec<blyte_agent::ReportedIssue>, String> {
+    load_review_reported_issues_in(&root.join(".wt"), id, report_val)
 }
 
 /// Prints the `== reported issues` review section when `issues` is non-empty.
@@ -2230,6 +2239,7 @@ const RUN_RECORD_EXTENSIONS: &[&str] = &[
     "reported.json",
     "report.md",
     "start.json",
+    "edit.json",
     "verdict.json",
     "checks.json",
     "model-review.json",
@@ -2238,8 +2248,11 @@ const RUN_RECORD_EXTENSIONS: &[&str] = &[
     "hold.json",
     "removed.json",
     "refused.json",
+    "tags.json",
     "log",
     "setup.log",
+    "dispatch.out",
+    "edit-finish.out",
 ];
 
 fn archive_run_records_at(root: &Path, id: &str, unix_secs: u64) -> Result<Option<String>, String> {
@@ -3917,7 +3930,8 @@ pub fn run_review(args: &ReviewArgs) -> i32 {
     };
 
     let summary_issues =
-        match load_review_reported_issues(&root, &args.id, data.report_val.as_ref()) {
+        match load_review_reported_issues_in(&data.records_dir, &args.id, data.report_val.as_ref())
+        {
             Ok(issues) => issues,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -3928,7 +3942,7 @@ pub fn run_review(args: &ReviewArgs) -> i32 {
     let stored_model_review = if args.model_review {
         None
     } else {
-        match crate::queue_actions::read_stored_model_review(&root, &args.id) {
+        match crate::queue_actions::read_stored_model_review_in(&data.records_dir, &args.id) {
             Ok(mr) => mr,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -3957,7 +3971,7 @@ pub fn run_review(args: &ReviewArgs) -> i32 {
         }
     }
 
-    if !args.model_review {
+    if !args.model_review && !data.is_archived {
         if let Err(e) = crate::queue_actions::write_checks_file(
             &root,
             &args.id,
@@ -3972,6 +3986,8 @@ pub fn run_review(args: &ReviewArgs) -> i32 {
 
     let crate::queue_actions::ReviewComputation {
         wt,
+        records_dir,
+        is_archived,
         wt_exists,
         is_research: _,
         base,
@@ -4093,7 +4109,7 @@ pub fn run_review(args: &ReviewArgs) -> i32 {
 
     print_reported_issues(&summary_issues);
 
-    let research_report_file = root.join(".wt").join(format!("{}.report.md", args.id));
+    let research_report_file = records_dir.join(format!("{}.report.md", args.id));
     if research_report_file.exists() {
         println!("== research report");
         println!("{}", research_report_file.display());
@@ -4146,7 +4162,7 @@ pub fn run_review(args: &ReviewArgs) -> i32 {
             eprintln!("{e}");
             return 2;
         }
-    } else if args.model_review {
+    } else if args.model_review && !is_archived {
         checks
             .flags
             .extend(crate::fallback_check::flags_for_review(&fallbacks, None));
@@ -4519,15 +4535,30 @@ pub fn run_status(id: &str, json: bool) -> i32 {
         }
     };
 
-    let start_path = records_dir.join(format!("{id}.start.json"));
-    let start_raw = match std::fs::read_to_string(&start_path) {
-        Ok(s) => s,
+    let flat_start_path = records_dir.join(format!("{id}.start.json"));
+    let (run_dir, start_path, start_raw) = match std::fs::read_to_string(&flat_start_path) {
+        Ok(s) => (records_dir, flat_start_path, s),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("no dispatch {id} here");
-            return 2;
+            if let Some(archived_dir) = crate::clean::find_archived_run_dir(&records_dir, id) {
+                let archived_start = archived_dir.join(format!("{id}.start.json"));
+                match std::fs::read_to_string(&archived_start) {
+                    Ok(s) => (archived_dir, archived_start, s),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        eprintln!("no dispatch {id} here");
+                        return 2;
+                    }
+                    Err(e) => {
+                        eprintln!("error reading {}: {e}", archived_start.display());
+                        return 2;
+                    }
+                }
+            } else {
+                eprintln!("no dispatch {id} here");
+                return 2;
+            }
         }
         Err(e) => {
-            eprintln!("error reading {}: {e}", start_path.display());
+            eprintln!("error reading {}: {e}", flat_start_path.display());
             return 2;
         }
     };
@@ -4554,8 +4585,8 @@ pub fn run_status(id: &str, json: bool) -> i32 {
         return 2;
     };
 
-    let summary_exists = records_dir.join(format!("{id}.json")).exists();
-    let report_path = records_dir.join(format!("{id}.report.json"));
+    let summary_exists = run_dir.join(format!("{id}.json")).exists();
+    let report_path = run_dir.join(format!("{id}.report.json"));
     let report_json: Option<serde_json::Value> = match std::fs::read_to_string(&report_path) {
         Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
             Ok(v) if v.is_object() => Some(v),
@@ -4620,7 +4651,7 @@ pub fn run_status(id: &str, json: bool) -> i32 {
         now.saturating_sub(started_at)
     };
 
-    let log_path = records_dir.join(format!("{id}.log"));
+    let log_path = run_dir.join(format!("{id}.log"));
     let log_content = match std::fs::read_to_string(&log_path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),

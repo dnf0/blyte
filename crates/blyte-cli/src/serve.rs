@@ -4124,35 +4124,30 @@ fn handle_run_log(surface: &Surface, id: &str, req: &Request, now: u64) -> Respo
         .unwrap_or(200)
         .clamp(1, 1_000);
 
-    let (log_path, start_path, summary_path) = if !is_repo {
-        let records_dir = match crate::dispatch_in_place::records_dir_for(&surface.root) {
+    let base_dir = if !is_repo {
+        match crate::dispatch_in_place::records_dir_for(&surface.root) {
             Ok(dir) => dir,
             Err(e) => return json_error(500, e),
-        };
-        let log_path = records_dir.join(format!("{id}.log"));
-        let start_path = records_dir.join(format!("{id}.start.json"));
-        let summary_path = records_dir.join(format!("{id}.json"));
-        if !start_path.exists() && !summary_path.exists() && !log_path.exists() {
-            return json_error(404, format!("unknown run: {id}"));
         }
-        if let Err(err) = crate::requests::run_owner_check_in(&records_dir, &surface.surface_id, id)
-        {
-            return request_action_error_response(err);
-        }
-        (log_path, start_path, summary_path)
     } else {
-        let wt_dir = surface.root.join(".wt");
-        let log_path = wt_dir.join(format!("{id}.log"));
-        let start_path = wt_dir.join(format!("{id}.start.json"));
-        let summary_path = wt_dir.join(format!("{id}.json"));
-        if !start_path.exists() && !summary_path.exists() && !log_path.exists() {
-            return json_error(404, format!("unknown run: {id}"));
-        }
-        if let Err(err) = crate::requests::run_owner_check(surface, id) {
-            return request_action_error_response(err);
-        }
-        (log_path, start_path, summary_path)
+        surface.root.join(".wt")
     };
+    let flat_log = base_dir.join(format!("{id}.log"));
+    let flat_start = base_dir.join(format!("{id}.start.json"));
+    let flat_summary = base_dir.join(format!("{id}.json"));
+    let run_dir = if flat_start.exists() || flat_summary.exists() || flat_log.exists() {
+        base_dir
+    } else if let Some(archived_dir) = crate::clean::find_archived_run_dir(&base_dir, id) {
+        archived_dir
+    } else {
+        return json_error(404, format!("unknown run: {id}"));
+    };
+    if let Err(err) = crate::requests::run_owner_check_in(&run_dir, &surface.surface_id, id) {
+        return request_action_error_response(err);
+    }
+    let log_path = run_dir.join(format!("{id}.log"));
+    let start_path = run_dir.join(format!("{id}.start.json"));
+    let summary_path = run_dir.join(format!("{id}.json"));
 
     match crate::live_runs::read_run_log_snapshot_with_redactor(
         &log_path,
@@ -9869,6 +9864,94 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(1200),
             "expected parallel probes (~250ms) instead of serial, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn handle_run_log_falls_back_read_only_to_archived_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let init_out = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(root)
+            .output()
+            .expect("git init");
+        assert!(init_out.status.success());
+
+        let surface_id = "s0000000000000a01";
+        let other_surface_id = "s0000000000000a02";
+        let surface = test_surface_for_proxy(root, surface_id);
+
+        let arch_own = root.join(".wt/archive/2026-03/ARCH_OWN");
+        std::fs::create_dir_all(&arch_own).unwrap();
+        std::fs::write(
+            arch_own.join("ARCH_OWN.start.json"),
+            serde_json::json!({
+                "id": "ARCH_OWN",
+                "pid": 999999,
+                "started_at": 1_700_000_000u64,
+                "surface": surface_id,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            arch_own.join("ARCH_OWN.json"),
+            serde_json::json!({ "id": "ARCH_OWN", "outcome": "verified" }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            arch_own.join("ARCH_OWN.log"),
+            "[Turn 1]\n● bash echo archived-log-line -> exit 0\n",
+        )
+        .unwrap();
+
+        let arch_other = root.join(".wt/archive/2026-03/ARCH_OTHER");
+        std::fs::create_dir_all(&arch_other).unwrap();
+        std::fs::write(
+            arch_other.join("ARCH_OTHER.start.json"),
+            serde_json::json!({
+                "id": "ARCH_OTHER",
+                "pid": 999999,
+                "started_at": 1_700_000_000u64,
+                "surface": other_surface_id,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(arch_other.join("ARCH_OTHER.log"), "secret\n").unwrap();
+
+        let req_own = Request {
+            method: "GET".to_string(),
+            path: "/api/runs/ARCH_OWN/log".to_string(),
+            query: Vec::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let resp_own = handle_run_log(&surface, "ARCH_OWN", &req_own, 1_700_000_100);
+        assert_eq!(resp_own.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&resp_own.body).unwrap();
+        assert_eq!(body["id"], "ARCH_OWN");
+        assert_eq!(body["running"], false);
+        assert!(
+            body["tail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("archived-log-line"),
+            "expected archived log tail, got: {body}"
+        );
+
+        let req_other = Request {
+            method: "GET".to_string(),
+            path: "/api/runs/ARCH_OTHER/log".to_string(),
+            query: Vec::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let resp_other = handle_run_log(&surface, "ARCH_OTHER", &req_other, 1_700_000_100);
+        assert_eq!(
+            resp_other.status, 403,
+            "archived run owned by another surface must remain isolated"
         );
     }
 }

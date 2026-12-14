@@ -2417,3 +2417,53 @@ fn edit_finish_out_of_scope_reports_via_run_results() {
         got_prompts[0]
     );
 }
+
+#[test]
+fn edit_finish_deletes_edit_record_on_verified_and_preserves_on_gate_failed() {
+    let repo = setup_repo("[dispatch]\ngate = \"test -f ok.txt\"\n");
+    let root = repo.path();
+
+    let start_out = run_blyte(root, &["edit-start", "e-cleanup", "--task", "Add ok.txt"]);
+    assert!(start_out.status.success());
+    let wt = root.join(".wt/e-cleanup");
+    let edit_path = root.join(".wt/e-cleanup.edit.json");
+    assert!(edit_path.is_file());
+
+    std::fs::write(wt.join("draft.txt"), "draft\n").unwrap();
+    let fail_out = run_blyte(
+        root,
+        &["edit-finish", "e-cleanup", "--message", "feat: draft"],
+    );
+    assert_eq!(fail_out.status.code(), Some(1));
+    assert!(
+        edit_path.is_file(),
+        "retryable gate_failed outcome must preserve .edit.json"
+    );
+    assert_eq!(
+        blyte_agent::sandbox::open_edit_worktrees(root).unwrap(),
+        vec![wt.clone()]
+    );
+
+    std::fs::write(wt.join("ok.txt"), "ok\n").unwrap();
+    let pass_out = run_blyte(
+        root,
+        &["edit-finish", "e-cleanup", "--message", "fix: add ok.txt"],
+    );
+    assert_eq!(
+        pass_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    assert!(
+        !edit_path.exists(),
+        "terminal verified outcome must delete .edit.json"
+    );
+    assert!(root.join(".wt/e-cleanup.json").is_file());
+    assert!(
+        blyte_agent::sandbox::open_edit_worktrees(root)
+            .unwrap()
+            .is_empty(),
+        "verified edit must not remain open in sandbox"
+    );
+}

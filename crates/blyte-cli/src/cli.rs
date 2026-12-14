@@ -543,7 +543,7 @@ pub struct CleanArgs {
     #[arg(long)]
     pub caches: bool,
 
-    #[arg(long, hide = true, conflicts_with_all = ["all", "dry_run"])]
+    #[arg(long, hide = true, conflicts_with = "dry_run")]
     pub quiet: bool,
 
     #[arg(long, hide = true, value_name = "ID", conflicts_with_all = ["all", "dry_run"])]

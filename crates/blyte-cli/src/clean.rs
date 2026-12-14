@@ -329,9 +329,9 @@ pub fn find_repo_root() -> Result<PathBuf, String> {
     }
 }
 
-/// Checks whether a run is a research run from its start file.
-pub fn is_research(root: &Path, id: &str) -> bool {
-    let start_path = root.join(".wt").join(format!("{id}.start.json"));
+/// Checks whether a run is a research run from its start file in `records_dir`.
+pub fn is_research_in(records_dir: &Path, id: &str) -> bool {
+    let start_path = records_dir.join(format!("{id}.start.json"));
     if let Ok(s) = std::fs::read_to_string(&start_path) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&s) {
             return val
@@ -341,6 +341,11 @@ pub fn is_research(root: &Path, id: &str) -> bool {
         }
     }
     false
+}
+
+/// Checks whether a run is a research run from its start file.
+pub fn is_research(root: &Path, id: &str) -> bool {
+    is_research_in(&root.join(".wt"), id)
 }
 
 /// Checks whether a worktree has uncommitted changes via `git status --porcelain`.
@@ -1990,6 +1995,10 @@ pub struct CleanRepoStats {
     pub removed_worktrees: usize,
     pub freed_bytes: u64,
     pub had_errors: bool,
+    pub archived_runs: usize,
+    pub archived_requests: usize,
+    pub archived_bytes: u64,
+    pub swept_transient_files: usize,
 }
 
 /// Default idle threshold in days for session worktrees.
@@ -2393,10 +2402,105 @@ pub(crate) fn is_run_currently_running(root: &Path, id: &str) -> Result<bool, St
     Ok(summary_mtime < started_at)
 }
 
+fn file_mtime_older_than(
+    path: &Path,
+    days: u64,
+    now: std::time::SystemTime,
+) -> Result<bool, String> {
+    let mtime = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map_err(|e| format!("cannot read the time of {}: {e}", path.display()))?;
+    if days == 0 {
+        return Ok(true);
+    }
+    let threshold = std::time::Duration::from_secs(days.saturating_mul(86400));
+    let age = now.duration_since(mtime).map_err(|e| {
+        format!(
+            "modification time of {} is in the future: {e}",
+            path.display()
+        )
+    })?;
+    Ok(age > threshold)
+}
+
+fn worktree_newest_file_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+    let mut newest: Option<std::time::SystemTime> = None;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name() == ".git" {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            if let Some(t) = worktree_newest_file_mtime(&entry.path()) {
+                if newest.is_none_or(|cur| t > cur) {
+                    newest = Some(t);
+                }
+            }
+        } else if ft.is_file() {
+            if let Ok(t) = entry.metadata().and_then(|m| m.modified()) {
+                if newest.is_none_or(|cur| t > cur) {
+                    newest = Some(t);
+                }
+            }
+        }
+    }
+    newest
+}
+
+fn worktree_has_no_recent_edits(wt_path: &Path, days: u64, now: std::time::SystemTime) -> bool {
+    if days == 0 {
+        return true;
+    }
+    let threshold = std::time::Duration::from_secs(days.saturating_mul(86400));
+    match worktree_newest_file_mtime(wt_path) {
+        Some(mtime) => now.duration_since(mtime).is_ok_and(|age| age > threshold),
+        None => true,
+    }
+}
+
+fn is_combine_expired(
+    root: &Path,
+    wt_path: &Path,
+    request: &str,
+    older_than_days: u64,
+) -> Result<bool, KeptReason> {
+    if is_worktree_git_locked(wt_path).map_err(KeptReason::UnreadableChildState)? {
+        return Ok(false);
+    }
+    if has_active_git_operation(wt_path).map_err(KeptReason::UnreadableChildState)?
+        || !is_worktree_clean(wt_path)
+    {
+        return Ok(false);
+    }
+    let record_path = root
+        .join(".wt")
+        .join("combined")
+        .join(format!("{request}.json"));
+    let now = std::time::SystemTime::now();
+    if !file_mtime_older_than(&record_path, older_than_days, now)
+        .map_err(KeptReason::UnreadableChildState)?
+    {
+        return Ok(false);
+    }
+    match is_worktree_idle(wt_path, older_than_days) {
+        Ok(idle) => Ok(idle),
+        Err(_) => Ok(false),
+    }
+}
+
 fn combine_worktree_completed_state(
     ctx: &mut CleanContext<'_>,
     wt: &GitWorktreeInfo,
     request: &str,
+    older_than_days: u64,
 ) -> Result<&'static str, KeptReason> {
     let published = crate::requests::load_published_record(ctx.root, request)
         .map_err(KeptReason::UnreadableChildState)?;
@@ -2413,9 +2517,15 @@ fn combine_worktree_completed_state(
     };
     match rec.state {
         crate::combine::CombineState::Conflict => {
+            if is_combine_expired(ctx.root, &wt.path, request, older_than_days)? {
+                return Ok("expired");
+            }
             return Err(KeptReason::Custom("combine conflict".to_string()));
         }
         crate::combine::CombineState::CheckFailed => {
+            if is_combine_expired(ctx.root, &wt.path, request, older_than_days)? {
+                return Ok("expired");
+            }
             return Err(KeptReason::Custom("combine check failed".to_string()));
         }
         crate::combine::CombineState::Combined => {}
@@ -2438,12 +2548,22 @@ fn combine_worktree_completed_state(
         return Ok("done");
     }
 
+    let tip = rec.commits.last().unwrap_or(&rec.base).as_str();
+    let is_pushed = published.pushed_commit.as_deref() == Some(tip)
+        || published
+            .pull_request_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
+
     if rec.commits.is_empty()
         || !wt
             .head_sha
             .as_deref()
             .is_some_and(|sha| sha != rec.base.as_str())
     {
+        if !is_pushed && is_combine_expired(ctx.root, &wt.path, request, older_than_days)? {
+            return Ok("expired");
+        }
         return Err(KeptReason::NotMergedYet);
     }
 
@@ -2464,14 +2584,35 @@ fn combine_worktree_completed_state(
     if merged {
         return Ok("merged");
     }
+    if !is_pushed && is_combine_expired(ctx.root, &wt.path, request, older_than_days)? {
+        return Ok("expired");
+    }
     Err(KeptReason::NotMergedYet)
 }
+
+const DEFAULT_ABANDONED_OLDER_THAN_DAYS: u64 = 14;
 
 pub fn check_session_worktree_removable_with_ctx(
     ctx: &mut CleanContext<'_>,
     wt: &GitWorktreeInfo,
     cwds: &Result<Vec<PathBuf>, String>,
     idle_days: u64,
+) -> Result<RemovalReason, KeptReason> {
+    check_session_worktree_removable_with_ctx_and_age(
+        ctx,
+        wt,
+        cwds,
+        idle_days,
+        DEFAULT_ABANDONED_OLDER_THAN_DAYS,
+    )
+}
+
+fn check_session_worktree_removable_with_ctx_and_age(
+    ctx: &mut CleanContext<'_>,
+    wt: &GitWorktreeInfo,
+    cwds: &Result<Vec<PathBuf>, String>,
+    idle_days: u64,
+    older_than_days: u64,
 ) -> Result<RemovalReason, KeptReason> {
     match is_check_worktree_locked(ctx.root, &wt.path) {
         Ok(true) => return Err(KeptReason::InUse),
@@ -2482,7 +2623,7 @@ pub fn check_session_worktree_removable_with_ctx(
     if let Some(request) =
         combine_worktree_request_id(ctx.root, &wt.path).map_err(KeptReason::UnreadableChildState)?
     {
-        let state = combine_worktree_completed_state(ctx, wt, &request)?;
+        let state = combine_worktree_completed_state(ctx, wt, &request, older_than_days)?;
         match cwds {
             Ok(list) => {
                 if is_worktree_in_use(&wt.path, list) {
@@ -2494,6 +2635,101 @@ pub fn check_session_worktree_removable_with_ctx(
             }
         }
         return Ok(RemovalReason::CombineCompleted(state.to_string()));
+    }
+
+    let wt_name = wt_direct_child_name(ctx.root, &wt.path);
+    if wt_name.as_deref() == Some("land-check") {
+        if has_dispatched_runs(&wt.path) {
+            let display_path = display_worktree_path(&wt.path, ctx.root);
+            return Err(KeptReason::HoldsRuns(display_path));
+        }
+        if !is_worktree_clean(&wt.path) {
+            return Err(KeptReason::UncommittedChanges);
+        }
+        match cwds {
+            Ok(list) => {
+                if is_worktree_in_use(&wt.path, list) {
+                    return Err(KeptReason::InUse);
+                }
+            }
+            Err(err) => {
+                return Err(KeptReason::CannotCheckInUse(err.clone()));
+            }
+        }
+        match is_worktree_idle(&wt.path, idle_days) {
+            Ok(true) => {}
+            Ok(false) => return Err(KeptReason::UsedRecently(idle_days)),
+            Err(e) => {
+                return Err(KeptReason::Custom(format!(
+                    "cannot tell when it was last used: {e}"
+                )))
+            }
+        }
+        let is_merged = if let Some(ref branch) = wt.branch {
+            ctx.is_branch_merged_checked(branch)
+                .map_err(KeptReason::UnreadableChildState)?
+        } else if let Some(ref sha) = wt.head_sha {
+            ctx.is_commit_merged(sha)
+        } else {
+            false
+        };
+        if is_merged {
+            let branch_label = wt.branch.clone().unwrap_or_else(|| {
+                wt.head_sha
+                    .as_deref()
+                    .map(|s| s[..s.len().min(7)].to_string())
+                    .unwrap_or_else(|| "detached".to_string())
+            });
+            return Ok(RemovalReason::SessionMerged(branch_label));
+        }
+        return Ok(RemovalReason::OlderThan(idle_days));
+    }
+
+    if let Some(ref name) = wt_name {
+        let wt_dir = ctx.root.join(".wt");
+        let edit_path = wt_dir.join(format!("{name}.edit.json"));
+        let start_path = wt_dir.join(format!("{name}.start.json"));
+        if edit_path.is_file() && !start_path.is_file() {
+            if has_dispatched_runs(&wt.path) {
+                let display_path = display_worktree_path(&wt.path, ctx.root);
+                return Err(KeptReason::HoldsRuns(display_path));
+            }
+            match cwds {
+                Ok(list) => {
+                    if is_worktree_in_use(&wt.path, list) {
+                        return Err(KeptReason::InUse);
+                    }
+                }
+                Err(err) => {
+                    return Err(KeptReason::CannotCheckInUse(err.clone()));
+                }
+            }
+            let now = std::time::SystemTime::now();
+            let edit_old = match file_mtime_older_than(&edit_path, older_than_days, now) {
+                Ok(old) => old,
+                Err(e) => {
+                    return Err(KeptReason::Custom(format!(
+                        "cannot tell when it was last used: {e}"
+                    )))
+                }
+            };
+            if !edit_old {
+                return Err(KeptReason::UsedRecently(older_than_days));
+            }
+            match is_worktree_idle(&wt.path, older_than_days) {
+                Ok(true) => {}
+                Ok(false) => return Err(KeptReason::UsedRecently(older_than_days)),
+                Err(e) => {
+                    return Err(KeptReason::Custom(format!(
+                        "cannot tell when it was last used: {e}"
+                    )))
+                }
+            }
+            if !worktree_has_no_recent_edits(&wt.path, older_than_days, now) {
+                return Err(KeptReason::UsedRecently(older_than_days));
+            }
+            return Ok(RemovalReason::OlderThan(older_than_days));
+        }
     }
 
     let is_merged = if let Some(ref branch) = wt.branch {
@@ -2642,12 +2878,26 @@ fn wt_direct_child_name(root: &Path, wt_path: &Path) -> Option<String> {
 }
 
 fn has_open_edit_record(root: &Path, name: &str) -> bool {
-    let edit_path = root.join(".wt").join(format!("{name}.edit.json"));
+    let wt_dir = root.join(".wt");
+    let edit_path = wt_dir.join(format!("{name}.edit.json"));
     match std::fs::symlink_metadata(&edit_path) {
-        Ok(_) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => true,
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
     }
+    let summary_path = wt_dir.join(format!("{name}.json"));
+    let raw = match std::fs::read_to_string(&summary_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return true,
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    matches!(
+        val.get("outcome").and_then(|v| v.as_str()),
+        Some("gate_failed" | "review_findings" | "out_of_scope" | "error")
+    )
 }
 
 fn find_candidate_cache_dirs(wt_path: &Path) -> Vec<(&'static str, PathBuf)> {
@@ -2872,6 +3122,41 @@ fn prune_kept_worktree_caches(
     (freed, had_errors)
 }
 
+fn canonicalize_worktree_path(path: &Path) -> Result<PathBuf, String> {
+    path.canonicalize()
+        .map_err(|e| format!("cannot resolve worktree path {}: {e}", path.display()))
+}
+
+fn canonicalize_worktree_if_present(path: &Path) -> Result<Option<PathBuf>, String> {
+    match path.canonicalize() {
+        Ok(canon) => Ok(Some(canon)),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(path)
+                    .is_err_and(|meta_err| meta_err.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(format!(
+            "cannot resolve worktree path {}: {e}",
+            path.display()
+        )),
+    }
+}
+
+fn should_delete_session_branch(
+    ctx: &mut CleanContext<'_>,
+    is_abandoned_edit: bool,
+    branch: &str,
+) -> Result<bool, String> {
+    if is_abandoned_edit {
+        ctx.is_branch_merged_checked(branch)
+            .map_err(|err| format!("cannot check merge status of branch {branch}: {err}"))
+    } else {
+        Ok(true)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn clean_repo_internal(
     root: &Path,
@@ -2887,6 +3172,10 @@ fn clean_repo_internal(
     let mut removed_worktrees = 0;
     let mut freed_bytes = 0;
     let mut had_errors = false;
+    let mut archived_runs = 0;
+    let mut archived_requests = 0;
+    let mut archived_bytes = 0;
+    let mut swept_transient_files = 0;
     let mut needs_worktree_prune = false;
     let mut cwds_cache = process_cwds;
 
@@ -2897,6 +3186,17 @@ fn clean_repo_internal(
     } else {
         Vec::new()
     };
+
+    let wt_dir = root.join(".wt");
+    let mut preexisting_wt_ids = HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(&wt_dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                preexisting_wt_ids.insert(entry.file_name().to_string_lossy().to_string());
+            }
+        }
+    }
+    let mut removed_wt_paths = HashSet::new();
 
     let ids = find_blyte_worktrees(root);
     for id in ids {
@@ -3036,6 +3336,18 @@ fn clean_repo_internal(
                         continue;
                     }
 
+                    let wt_canon = match canonicalize_worktree_path(&wt_path) {
+                        Ok(path) => path,
+                        Err(err) => {
+                            eprintln!("error: {err}");
+                            had_errors = true;
+                            if !quiet {
+                                println!("kept .wt/{id} (cannot resolve worktree path)");
+                            }
+                            continue;
+                        }
+                    };
+
                     let had_prior_record = crate::removal_record::path(root, &id).exists();
                     if let Err(err) =
                         crate::removal_record::record_removal(root, &id, &removal_reason)
@@ -3071,6 +3383,7 @@ fn clean_repo_internal(
                     };
 
                     if removed_ok {
+                        removed_wt_paths.insert(wt_canon);
                         freed_bytes += size;
                         removed_worktrees += 1;
                         if !quiet {
@@ -3128,14 +3441,26 @@ fn clean_repo_internal(
         session_indices.sort_by(|a, b| a.0.cmp(&b.0));
 
         if !session_indices.is_empty() {
-            let mut removed_wt_paths = HashSet::new();
-
             for (display_path, idx) in session_indices {
                 let wt = &all_worktrees[idx];
+                let wt_name_opt = wt_direct_child_name(root, &wt.path);
+                if skip_id.is_some() && wt_name_opt.as_deref() == skip_id {
+                    continue;
+                }
                 let wt_canon = wt.path.canonicalize().unwrap_or_else(|_| wt.path.clone());
+                let is_abandoned_edit = wt_name_opt.as_deref().is_some_and(|name| {
+                    wt_dir.join(format!("{name}.edit.json")).is_file()
+                        && !wt_dir.join(format!("{name}.start.json")).is_file()
+                });
                 let check_res = {
                     let cwds = cwds_cache.get_or_insert_with(list_running_process_cwds);
-                    check_session_worktree_removable_with_ctx(&mut ctx, wt, cwds, session_idle_days)
+                    check_session_worktree_removable_with_ctx_and_age(
+                        &mut ctx,
+                        wt,
+                        cwds,
+                        session_idle_days,
+                        older_than_days,
+                    )
                 };
                 match check_res {
                     Err(kept_reason) => {
@@ -3156,11 +3481,11 @@ fn clean_repo_internal(
                                 | KeptReason::CannotCheckInUse(_)
                                 | KeptReason::UnreadableStartRecord(_)
                         ) {
-                            if let Some(wt_name) = wt_direct_child_name(root, &wt.path) {
+                            if let Some(ref wt_name) = wt_name_opt {
                                 let (pruned_bytes, prune_err) = prune_kept_worktree_caches(
                                     root,
                                     &wt.path,
-                                    &wt_name,
+                                    wt_name,
                                     false,
                                     skip_id,
                                     &mut cwds_cache,
@@ -3188,17 +3513,32 @@ fn clean_repo_internal(
                                     "would remove {display_path} ({removal_reason}, {})",
                                     format_size(size)
                                 );
-                                if let Some(ref branch_name) = wt.branch {
-                                    if !branch_checked_out_elsewhere(
-                                        &all_worktrees,
-                                        &removed_wt_paths,
-                                        &wt_canon,
+                            }
+                            if let Some(ref branch_name) = wt.branch {
+                                if !branch_checked_out_elsewhere(
+                                    &all_worktrees,
+                                    &removed_wt_paths,
+                                    &wt_canon,
+                                    branch_name,
+                                ) && ctx.get_branch_tip(branch_name).is_some()
+                                {
+                                    match should_delete_session_branch(
+                                        &mut ctx,
+                                        is_abandoned_edit,
                                         branch_name,
-                                    ) && ctx.get_branch_tip(branch_name).is_some()
-                                    {
-                                        println!(
-                                            "would delete branch {branch_name} ({branch_reason})"
-                                        );
+                                    ) {
+                                        Ok(true) => {
+                                            if !quiet {
+                                                println!(
+                                                    "would delete branch {branch_name} ({branch_reason})"
+                                                );
+                                            }
+                                        }
+                                        Ok(false) => {}
+                                        Err(err) => {
+                                            eprintln!("error: {err}");
+                                            had_errors = true;
+                                        }
                                     }
                                 }
                             }
@@ -3236,7 +3576,7 @@ fn clean_repo_internal(
                                 matches!(removal_reason, RemovalReason::CombineCompleted(_));
                             let mut rm_cmd = std::process::Command::new("git");
                             rm_cmd.arg("worktree").arg("remove");
-                            if is_combine_completed {
+                            if is_combine_completed || is_abandoned_edit {
                                 rm_cmd.arg("--force");
                             }
                             let rm_out = rm_cmd.arg(&wt.path).current_dir(root).output();
@@ -3244,6 +3584,13 @@ fn clean_repo_internal(
                             if rm_succeeded {
                                 needs_worktree_prune = true;
                                 removed_wt_paths.insert(wt_canon.clone());
+                                if is_abandoned_edit {
+                                    if let Some(ref name) = wt_name_opt {
+                                        let _ = std::fs::remove_file(
+                                            wt_dir.join(format!("{name}.edit.json")),
+                                        );
+                                    }
+                                }
                                 freed_bytes += size;
                                 removed_worktrees += 1;
                                 if !quiet {
@@ -3260,30 +3607,44 @@ fn clean_repo_internal(
                                         branch_name,
                                     ) && ctx.get_branch_tip(branch_name).is_some()
                                     {
-                                        let del_out = std::process::Command::new("git")
-                                            .args(["branch", "-D", branch_name])
-                                            .current_dir(root)
-                                            .output();
-                                        match del_out {
-                                            Ok(o) if o.status.success() => {
-                                                ctx.remove_branch(branch_name);
-                                                if !quiet {
-                                                    println!(
-                                                        "deleted branch {branch_name} ({branch_reason})"
-                                                    );
+                                        match should_delete_session_branch(
+                                            &mut ctx,
+                                            is_abandoned_edit,
+                                            branch_name,
+                                        ) {
+                                            Ok(true) => {
+                                                let del_out = std::process::Command::new("git")
+                                                    .args(["branch", "-D", branch_name])
+                                                    .current_dir(root)
+                                                    .output();
+                                                match del_out {
+                                                    Ok(o) if o.status.success() => {
+                                                        ctx.remove_branch(branch_name);
+                                                        if !quiet {
+                                                            println!(
+                                                                "deleted branch {branch_name} ({branch_reason})"
+                                                            );
+                                                        }
+                                                    }
+                                                    Ok(o) => {
+                                                        eprintln!(
+                                                            "error: could not delete branch {branch_name}: {}",
+                                                            String::from_utf8_lossy(&o.stderr)
+                                                                .trim()
+                                                        );
+                                                        had_errors = true;
+                                                    }
+                                                    Err(e) => {
+                                                        eprintln!(
+                                                            "error: could not delete branch {branch_name}: {e}"
+                                                        );
+                                                        had_errors = true;
+                                                    }
                                                 }
                                             }
-                                            Ok(o) => {
-                                                eprintln!(
-                                                    "error: could not delete branch {branch_name}: {}",
-                                                    String::from_utf8_lossy(&o.stderr).trim()
-                                                );
-                                                had_errors = true;
-                                            }
-                                            Err(e) => {
-                                                eprintln!(
-                                                    "error: could not delete branch {branch_name}: {e}"
-                                                );
+                                            Ok(false) => {}
+                                            Err(err) => {
+                                                eprintln!("error: {err}");
                                                 had_errors = true;
                                             }
                                         }
@@ -3326,6 +3687,21 @@ fn clean_repo_internal(
             .output();
     }
 
+    if !is_linked
+        && sweep_orphaned_wip_branches(
+            root,
+            &mut ctx,
+            &all_worktrees,
+            &removed_wt_paths,
+            &preexisting_wt_ids,
+            skip_id,
+            dry_run,
+            quiet,
+        )
+    {
+        had_errors = true;
+    }
+
     if !quiet && !is_linked {
         report_other_worktrees_with_ctx(root, &mut ctx, &all_worktrees);
     }
@@ -3342,6 +3718,45 @@ fn clean_repo_internal(
         had_errors = true;
     }
 
+    if !is_linked {
+        let (passed_freed, passed_err) =
+            sweep_expired_passed_trees(root, cache_config.now, dry_run, quiet);
+        freed_bytes += passed_freed;
+        if passed_err {
+            had_errors = true;
+        }
+
+        let (arc_runs, arc_reqs, arc_bytes, arc_err) = archive_cold_runs_and_requests(
+            root,
+            older_than_days,
+            skip_id,
+            cache_config.now,
+            dry_run,
+            quiet,
+        );
+        archived_runs += arc_runs;
+        archived_requests += arc_reqs;
+        archived_bytes += arc_bytes;
+        if arc_err {
+            had_errors = true;
+        }
+
+        let (swept_count, swept_freed, swept_err) =
+            sweep_old_transient_logs(root, older_than_days, cache_config.now, dry_run, quiet);
+        swept_transient_files += swept_count;
+        freed_bytes += swept_freed;
+        if swept_err {
+            had_errors = true;
+        }
+
+        let (log_freed, log_err) =
+            truncate_log_file_if_oversized(&wt_dir.join("clean.log"), CLEAN_LOG_MAX_BYTES, dry_run);
+        freed_bytes += log_freed;
+        if log_err {
+            had_errors = true;
+        }
+    }
+
     let (cache_freed, cache_err) =
         clean_caches_with_config(root, include_caches, cache_config, dry_run, quiet);
     freed_bytes += cache_freed;
@@ -3353,11 +3768,1107 @@ fn clean_repo_internal(
         removed_worktrees,
         freed_bytes,
         had_errors,
+        archived_runs,
+        archived_requests,
+        archived_bytes,
+        swept_transient_files,
     }
+}
+
+/// Canonical per-run sidecar extensions stored directly under `.wt/` as `<id>.<ext>`.
+///
+/// Ordered with `"start.json"` last so archival moves every other sidecar before renaming
+/// `<id>.start.json`, preventing concurrent readers from observing a half-moved run.
+pub const RUN_ARTIFACT_EXTENSIONS: &[&str] = &[
+    "json",
+    "report.json",
+    "report.md",
+    "log",
+    "setup.log",
+    "task.md",
+    "verdict.json",
+    "checks.json",
+    "model-review.json",
+    "fixround.json",
+    "fix.report.json",
+    "hold.json",
+    "reported.json",
+    "removed.json",
+    "refused.json",
+    "tags.json",
+    "edit.json",
+    "dispatch.out",
+    "edit-finish.out",
+    "start.json",
+];
+
+/// Collects all existing per-run artifact files for `id` under `wt_dir` (including
+/// `.wt/tasks/<id>.md` if present), returning `(source_path, archive_relative_path, size_bytes)`
+/// with `<id>.start.json` ordered strictly last.
+pub fn collect_run_artifacts(
+    wt_dir: &Path,
+    id: &str,
+) -> Result<Vec<(PathBuf, PathBuf, u64)>, String> {
+    let mut artifacts = Vec::new();
+    for &ext in RUN_ARTIFACT_EXTENSIONS {
+        if ext == "start.json" {
+            continue;
+        }
+        let file_name = format!("{id}.{ext}");
+        let src = wt_dir.join(&file_name);
+        match std::fs::symlink_metadata(&src) {
+            Ok(meta) => artifacts.push((src, PathBuf::from(file_name), meta.len())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("could not inspect {}: {e}", src.display())),
+        }
+    }
+
+    let task_file = wt_dir.join("tasks").join(format!("{id}.md"));
+    match std::fs::symlink_metadata(&task_file) {
+        Ok(meta) => artifacts.push((
+            task_file,
+            PathBuf::from("tasks").join(format!("{id}.md")),
+            meta.len(),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("could not inspect {}: {e}", task_file.display())),
+    }
+
+    let start_name = format!("{id}.start.json");
+    let start_src = wt_dir.join(&start_name);
+    match std::fs::symlink_metadata(&start_src) {
+        Ok(meta) => artifacts.push((start_src, PathBuf::from(start_name), meta.len())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("could not inspect {}: {e}", start_src.display())),
+    }
+
+    Ok(artifacts)
+}
+
+fn format_utc_year_month_secs(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}")
+}
+
+fn format_utc_year_month(ts: std::time::SystemTime) -> Result<String, String> {
+    let secs = unix_secs_from_system_time(ts)?;
+    Ok(format_utc_year_month_secs(secs))
+}
+
+fn is_safe_single_component(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains('\0')
+}
+
+fn dir_has_core_run_file(dir: &Path, id: &str) -> bool {
+    dir.is_dir()
+        && [
+            format!("{id}.start.json"),
+            format!("{id}.json"),
+            format!("{id}.report.json"),
+            format!("{id}.report.md"),
+            format!("{id}.log"),
+        ]
+        .iter()
+        .any(|name| dir.join(name).is_file())
+}
+
+/// Looks up an archived run directory for `id` under `<records_dir>/archive/*/<id>/`.
+///
+/// Intended strictly for explicit single-ID cold-read fallbacks (never called during poll loops).
+/// Returns the newest matching `<YYYY-MM>/<id>` (or `<YYYY-MM>/<id>-<n>` on same-month collision).
+pub fn find_archived_run_dir(records_dir: &Path, id: &str) -> Option<PathBuf> {
+    if !is_safe_single_component(id) {
+        return None;
+    }
+    let archive_root = records_dir.join("archive");
+    let entries = std::fs::read_dir(&archive_root).ok()?;
+    let mut buckets: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let ft = entry.file_type().ok()?;
+            if !ft.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().to_str()?.to_string();
+            Some((name, entry.path()))
+        })
+        .collect();
+    buckets.sort_by(|a, b| b.0.cmp(&a.0));
+
+    for (_, bucket_path) in buckets {
+        let base_dir = bucket_path.join(id);
+        let mut best_collision: Option<PathBuf> = None;
+        let mut suffix: u64 = 2;
+        loop {
+            let candidate = bucket_path.join(format!("{id}-{suffix}"));
+            if !candidate.exists() {
+                break;
+            }
+            if dir_has_core_run_file(&candidate, id) {
+                best_collision = Some(candidate);
+            }
+            suffix += 1;
+        }
+        if let Some(found) = best_collision {
+            return Some(found);
+        }
+        if dir_has_core_run_file(&base_dir, id) {
+            return Some(base_dir);
+        }
+    }
+    None
+}
+
+fn is_mtime_older_than_days(
+    mtime: std::time::SystemTime,
+    older_than_days: u64,
+    now: std::time::SystemTime,
+) -> bool {
+    if older_than_days == 0 {
+        return true;
+    }
+    let threshold = std::time::Duration::from_secs(older_than_days.saturating_mul(86_400));
+    now.duration_since(mtime).is_ok_and(|age| age > threshold)
+}
+
+fn run_finish_mtime(wt_dir: &Path, id: &str) -> Option<std::time::SystemTime> {
+    let mut newest: Option<std::time::SystemTime> = None;
+    for ext in ["json", "report.json", "start.json"] {
+        let path = wt_dir.join(format!("{id}.{ext}"));
+        if let Ok(mtime) = std::fs::metadata(&path).and_then(|m| m.modified()) {
+            if newest.is_none_or(|cur| mtime > cur) {
+                newest = Some(mtime);
+            }
+        }
+    }
+    newest
+}
+
+fn path_is_absent(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn resolve_run_archive_dest_dir(archive_month_dir: &Path, id: &str) -> PathBuf {
+    let base = archive_month_dir.join(id);
+    if !base.join(format!("{id}.start.json")).exists() {
+        return base;
+    }
+    let mut suffix: u64 = 2;
+    loop {
+        let candidate = archive_month_dir.join(format!("{id}-{suffix}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn archive_single_run_with_rename<F>(
+    wt_dir: &Path,
+    id: &str,
+    dest_dir: &Path,
+    mut rename_fn: F,
+) -> Result<(usize, u64), String>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    let artifacts = collect_run_artifacts(wt_dir, id)?;
+    if artifacts.is_empty() {
+        return Ok((0, 0));
+    }
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("could not create {}: {e}", dest_dir.display()))?;
+    let mut moved_files = 0usize;
+    let mut moved_bytes = 0u64;
+    for (src, rel, size) in artifacts {
+        let dst = dest_dir.join(&rel);
+        if let Some(parent) = dst.parent() {
+            if parent != dest_dir {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+            }
+        }
+        match rename_fn(&src, &dst) {
+            Ok(()) => {
+                moved_files += 1;
+                moved_bytes += size;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "could not rename {} to {}: {e}",
+                    src.display(),
+                    dst.display()
+                ));
+            }
+        }
+    }
+    Ok((moved_files, moved_bytes))
+}
+
+fn request_name_from_combined_file(name: &str) -> Option<&str> {
+    if let Some(req) = name.strip_suffix(".published.json") {
+        if !req.is_empty() {
+            return Some(req);
+        }
+    } else if let Some(req) = name.strip_suffix(".attempt.json") {
+        if !req.is_empty() {
+            return Some(req);
+        }
+    } else if let Some(req) = name.strip_suffix(".json") {
+        if !req.is_empty() {
+            return Some(req);
+        }
+    }
+    None
+}
+
+fn archive_cold_runs_and_requests(
+    root: &Path,
+    older_than_days: u64,
+    skip_id: Option<&str>,
+    now: std::time::SystemTime,
+    dry_run: bool,
+    quiet: bool,
+) -> (usize, usize, u64, bool) {
+    let wt_dir = root.join(".wt");
+    let entries = match std::fs::read_dir(&wt_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, 0, 0, false),
+        Err(e) => {
+            eprintln!("error: could not read {}: {e}", wt_dir.display());
+            return (0, 0, 0, true);
+        }
+    };
+
+    let mut had_errors = false;
+    let mut start_run_ids: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if let Some(id) = name_str.strip_suffix(".start.json") {
+            if !id.is_empty() && is_safe_single_component(id) {
+                start_run_ids.push(id.to_string());
+            }
+        }
+    }
+    start_run_ids.sort();
+
+    let combined_dir = wt_dir.join("combined");
+    let mut combined_requests: Vec<String> = Vec::new();
+    if let Ok(comb_entries) = std::fs::read_dir(&combined_dir) {
+        let mut seen_comb = HashSet::new();
+        for entry in comb_entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if let Some(req) = request_name_from_combined_file(name_str) {
+                if seen_comb.insert(req.to_string()) {
+                    combined_requests.push(req.to_string());
+                }
+            }
+        }
+    }
+    combined_requests.sort();
+
+    if start_run_ids.is_empty() && combined_requests.is_empty() {
+        return (0, 0, 0, false);
+    }
+
+    let mut start_records: HashMap<String, serde_json::Value> = HashMap::new();
+    let mut run_to_request: HashMap<String, String> = HashMap::new();
+    let mut all_requests: HashSet<String> = combined_requests.iter().cloned().collect();
+    let mut request_constituent_runs: HashMap<String, HashSet<String>> = HashMap::new();
+
+    for id in &start_run_ids {
+        if let Ok(Some(val)) = read_start_record(root, id) {
+            if let Some(req) = val
+                .get("request")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let req_owned = req.to_string();
+                all_requests.insert(req_owned.clone());
+                run_to_request.insert(id.clone(), req_owned.clone());
+                request_constituent_runs
+                    .entry(req_owned)
+                    .or_default()
+                    .insert(id.clone());
+            }
+            start_records.insert(id.clone(), val);
+        }
+    }
+
+    let mut active_requests: HashSet<String> = HashSet::new();
+    let mut unparseable_requests: HashSet<String> = HashSet::new();
+    for req in &all_requests {
+        match crate::requests::load_published_record(root, req) {
+            Ok(published) => {
+                if published.landed_head.is_none() && published.archived_at.is_none() {
+                    active_requests.insert(req.clone());
+                }
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                had_errors = true;
+                active_requests.insert(req.clone());
+                unparseable_requests.insert(req.clone());
+            }
+        }
+    }
+
+    let mut protected_run_ids_lower: HashSet<String> = HashSet::new();
+    for req in &combined_requests {
+        let is_active = active_requests.contains(req);
+        match crate::requests::load_combine_record(root, req) {
+            Ok(Some(rec)) => {
+                for r in &rec.runs {
+                    request_constituent_runs
+                        .entry(req.clone())
+                        .or_default()
+                        .insert(r.id.clone());
+                    if is_active {
+                        protected_run_ids_lower.insert(r.id.to_ascii_lowercase());
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("error: {err}");
+                had_errors = true;
+                unparseable_requests.insert(req.clone());
+            }
+        }
+        match crate::requests::load_attempt_record(root, req) {
+            Ok(Some(attempt)) => {
+                for r in &attempt.runs {
+                    request_constituent_runs
+                        .entry(req.clone())
+                        .or_default()
+                        .insert(r.id.clone());
+                    if is_active {
+                        protected_run_ids_lower.insert(r.id.to_ascii_lowercase());
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("error: {err}");
+                had_errors = true;
+                unparseable_requests.insert(req.clone());
+            }
+        }
+    }
+
+    let mut archived_runs = 0usize;
+    let mut archived_requests = 0usize;
+    let mut archived_bytes = 0u64;
+    let mut archived_run_ids_lower: HashSet<String> = HashSet::new();
+
+    for id in &start_run_ids {
+        if skip_id == Some(id.as_str()) {
+            continue;
+        }
+        if !path_is_absent(&wt_dir.join(id)) {
+            continue;
+        }
+        let Some(start_val) = start_records.get(id) else {
+            continue;
+        };
+        if !matches!(run_process_alive(start_val), Ok(false)) {
+            continue;
+        }
+        if !path_is_absent(&wt_dir.join(format!("{id}.hold.json"))) {
+            continue;
+        }
+        if protected_run_ids_lower.contains(&id.to_ascii_lowercase()) {
+            continue;
+        }
+        if let Some(req) = run_to_request.get(id) {
+            if active_requests.contains(req) {
+                continue;
+            }
+        }
+        let Some(finish_mtime) = run_finish_mtime(&wt_dir, id) else {
+            continue;
+        };
+        if !is_mtime_older_than_days(finish_mtime, older_than_days, now) {
+            continue;
+        }
+        let year_month = match format_utc_year_month(finish_mtime) {
+            Ok(ym) => ym,
+            Err(err) => {
+                eprintln!("error: could not archive run {id}: {err}");
+                had_errors = true;
+                continue;
+            }
+        };
+
+        if dry_run {
+            match collect_run_artifacts(&wt_dir, id) {
+                Ok(artifacts) if !artifacts.is_empty() => {
+                    let bytes: u64 = artifacts.iter().map(|(_, _, sz)| *sz).sum();
+                    archived_runs += 1;
+                    archived_bytes += bytes;
+                    archived_run_ids_lower.insert(id.to_ascii_lowercase());
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("error: could not archive run {id}: {err}");
+                    had_errors = true;
+                }
+            }
+        } else {
+            let month_dir = wt_dir.join("archive").join(&year_month);
+            let dest_dir = resolve_run_archive_dest_dir(&month_dir, id);
+            match archive_single_run_with_rename(&wt_dir, id, &dest_dir, |src, dst| {
+                std::fs::rename(src, dst)
+            }) {
+                Ok((moved_files, moved_bytes)) if moved_files > 0 => {
+                    archived_runs += 1;
+                    archived_bytes += moved_bytes;
+                    archived_run_ids_lower.insert(id.to_ascii_lowercase());
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("error: could not archive run {id}: {err}");
+                    had_errors = true;
+                }
+            }
+        }
+    }
+
+    let remaining_flat_run_ids_lower: HashSet<String> = start_run_ids
+        .iter()
+        .map(|id| id.to_ascii_lowercase())
+        .filter(|lower| !archived_run_ids_lower.contains(lower))
+        .collect();
+
+    for req in &combined_requests {
+        if active_requests.contains(req) || unparseable_requests.contains(req) {
+            continue;
+        }
+        if !path_is_absent(&wt_dir.join(format!("combine-{req}"))) {
+            continue;
+        }
+        let mut any_constituent_remaining = false;
+        if let Some(runs) = request_constituent_runs.get(req) {
+            for run_id in runs {
+                let lower = run_id.to_ascii_lowercase();
+                if remaining_flat_run_ids_lower.contains(&lower) {
+                    any_constituent_remaining = true;
+                    break;
+                }
+                if !dry_run
+                    && (!path_is_absent(&wt_dir.join(format!("{run_id}.start.json")))
+                        || !path_is_absent(&wt_dir.join(run_id)))
+                {
+                    any_constituent_remaining = true;
+                    break;
+                }
+            }
+        }
+        if any_constituent_remaining {
+            continue;
+        }
+
+        let pub_path = combined_dir.join(format!("{req}.published.json"));
+        let Ok(pub_mtime) = std::fs::metadata(&pub_path).and_then(|m| m.modified()) else {
+            continue;
+        };
+        if !is_mtime_older_than_days(pub_mtime, older_than_days, now) {
+            continue;
+        }
+        let year_month = match format_utc_year_month(pub_mtime) {
+            Ok(ym) => ym,
+            Err(err) => {
+                eprintln!("error: could not archive request {req}: {err}");
+                had_errors = true;
+                continue;
+            }
+        };
+
+        let mut req_files: Vec<(PathBuf, String, u64)> = Vec::new();
+        let mut inspect_err = false;
+        for ext in ["json", "attempt.json", "published.json"] {
+            let file_name = format!("{req}.{ext}");
+            let src = combined_dir.join(&file_name);
+            match std::fs::symlink_metadata(&src) {
+                Ok(meta) => req_files.push((src, file_name, meta.len())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    eprintln!("error: could not inspect {}: {e}", src.display());
+                    had_errors = true;
+                    inspect_err = true;
+                    break;
+                }
+            }
+        }
+        if inspect_err || req_files.is_empty() {
+            continue;
+        }
+
+        if dry_run {
+            let bytes: u64 = req_files.iter().map(|(_, _, sz)| *sz).sum();
+            archived_requests += 1;
+            archived_bytes += bytes;
+        } else {
+            let dest_dir = wt_dir.join("archive").join(&year_month).join("combined");
+            if let Err(e) = std::fs::create_dir_all(&dest_dir) {
+                eprintln!("error: could not create {}: {e}", dest_dir.display());
+                had_errors = true;
+                continue;
+            }
+            let mut req_moved_bytes = 0u64;
+            let mut req_failed = false;
+            for (src, file_name, size) in req_files {
+                let dst = dest_dir.join(&file_name);
+                match std::fs::rename(&src, &dst) {
+                    Ok(()) => {
+                        req_moved_bytes += size;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        eprintln!(
+                            "error: could not rename {} to {}: {e}",
+                            src.display(),
+                            dst.display()
+                        );
+                        had_errors = true;
+                        req_failed = true;
+                        break;
+                    }
+                }
+            }
+            if !req_failed {
+                archived_requests += 1;
+                archived_bytes += req_moved_bytes;
+            }
+        }
+    }
+
+    if !quiet && (archived_runs > 0 || archived_requests > 0) {
+        let verb = if dry_run { "would archive" } else { "archived" };
+        let runs_part = if archived_runs == 1 {
+            "1 cold run".to_string()
+        } else {
+            format!("{archived_runs} cold runs")
+        };
+        let reqs_part = if archived_requests == 1 {
+            "1 completed request".to_string()
+        } else {
+            format!("{archived_requests} completed requests")
+        };
+        let summary = match (archived_runs > 0, archived_requests > 0) {
+            (true, true) => format!("{runs_part} and {reqs_part}"),
+            (true, false) => runs_part,
+            (false, true) => reqs_part,
+            (false, false) => String::new(),
+        };
+        println!(
+            "{verb} {summary} into .wt/archive/ ({})",
+            format_size(archived_bytes)
+        );
+    }
+
+    (archived_runs, archived_requests, archived_bytes, had_errors)
+}
+
+enum TransientWtEntry {
+    Log,
+    CombineLock(String),
+}
+
+fn classify_transient_wt_entry(wt_dir: &Path, name: &str) -> Option<TransientWtEntry> {
+    if let Some(rest) = name
+        .strip_prefix("bash-")
+        .and_then(|s| s.strip_suffix(".log"))
+    {
+        if !rest.is_empty() {
+            let stem = name.strip_suffix(".log")?;
+            if path_is_absent(&wt_dir.join(format!("{stem}.start.json"))) {
+                return Some(TransientWtEntry::Log);
+            }
+        }
+        return None;
+    }
+    if let Some(rest) = name
+        .strip_prefix("land-")
+        .and_then(|s| s.strip_suffix(".check.log"))
+    {
+        if !rest.is_empty() {
+            return Some(TransientWtEntry::Log);
+        }
+        return None;
+    }
+    for prefix in ["land-", "init-", "combine-"] {
+        if let Some(rest) = name
+            .strip_prefix(prefix)
+            .and_then(|s| s.strip_suffix(".setup.log"))
+        {
+            if !rest.is_empty() {
+                let stem = name.strip_suffix(".setup.log")?;
+                if path_is_absent(&wt_dir.join(format!("{stem}.start.json"))) {
+                    return Some(TransientWtEntry::Log);
+                }
+            }
+            return None;
+        }
+    }
+    if let Some(req) = name
+        .strip_prefix("combine-")
+        .and_then(|s| s.strip_suffix(".lock"))
+    {
+        if !req.is_empty() {
+            return Some(TransientWtEntry::CombineLock(req.to_string()));
+        }
+    }
+    None
+}
+
+fn sweep_old_transient_logs(
+    root: &Path,
+    older_than_days: u64,
+    now: std::time::SystemTime,
+    dry_run: bool,
+    quiet: bool,
+) -> (usize, u64, bool) {
+    let wt_dir = root.join(".wt");
+    let entries = match std::fs::read_dir(&wt_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, 0, false),
+        Err(e) => {
+            eprintln!("error: could not read {}: {e}", wt_dir.display());
+            return (0, 0, true);
+        }
+    };
+
+    let mut candidates: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_string();
+            Some((name, entry.path()))
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut swept_count = 0usize;
+    let mut freed_bytes = 0u64;
+    let mut had_errors = false;
+
+    for (name, path) in candidates {
+        let Some(kind) = classify_transient_wt_entry(&wt_dir, &name) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Ok(mtime) = meta.modified() else {
+            continue;
+        };
+        if !is_mtime_older_than_days(mtime, older_than_days, now) {
+            continue;
+        }
+        let size = meta.len();
+
+        match kind {
+            TransientWtEntry::Log => {
+                if dry_run {
+                    swept_count += 1;
+                    freed_bytes += size;
+                } else {
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => {
+                            swept_count += 1;
+                            freed_bytes += size;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            eprintln!("error: could not remove {}: {e}", path.display());
+                            had_errors = true;
+                        }
+                    }
+                }
+            }
+            TransientWtEntry::CombineLock(req) => {
+                let combine_wt = wt_dir.join(format!("combine-{req}"));
+                if !path_is_absent(&combine_wt) {
+                    continue;
+                }
+                if dry_run {
+                    match is_worktree_lock_active(&path) {
+                        Ok(false) => {
+                            swept_count += 1;
+                            freed_bytes += size;
+                        }
+                        Ok(true) => {}
+                        Err(err) => {
+                            eprintln!("error: {err}");
+                            had_errors = true;
+                        }
+                    }
+                } else {
+                    match try_acquire_worktree_lock(&path) {
+                        Ok(Some(_guard)) => {
+                            if !path_is_absent(&combine_wt) {
+                                continue;
+                            }
+                            match std::fs::remove_file(&path) {
+                                Ok(()) => {
+                                    swept_count += 1;
+                                    freed_bytes += size;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(e) => {
+                                    eprintln!("error: could not remove {}: {e}", path.display());
+                                    had_errors = true;
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            eprintln!("error: {err}");
+                            had_errors = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if swept_count > 0 && !quiet {
+        let verb = if dry_run { "would remove" } else { "removed" };
+        let noun = if swept_count == 1 {
+            "transient log/lock"
+        } else {
+            "transient logs/locks"
+        };
+        println!(
+            "{verb} {swept_count} old {noun} ({})",
+            format_size(freed_bytes)
+        );
+    }
+
+    (swept_count, freed_bytes, had_errors)
+}
+
+/// Maximum size in bytes retained for `.wt/clean.log` after cleanup truncation (1 MiB).
+pub const CLEAN_LOG_MAX_BYTES: u64 = 1024 * 1024;
+
+#[allow(clippy::too_many_arguments)]
+fn sweep_orphaned_wip_branches(
+    root: &Path,
+    ctx: &mut CleanContext<'_>,
+    all_worktrees: &[GitWorktreeInfo],
+    removed_wt_paths: &HashSet<PathBuf>,
+    preexisting_wt_ids: &HashSet<String>,
+    skip_id: Option<&str>,
+    dry_run: bool,
+    quiet: bool,
+) -> bool {
+    let mut had_errors = false;
+    let mut branches: Vec<String> = ctx.wip_branch_tips.keys().cloned().collect();
+    branches.sort();
+
+    let wt_dir = root.join(".wt");
+    for branch_name in branches {
+        let Some(id) = branch_name.strip_prefix("wip/") else {
+            continue;
+        };
+        if id.is_empty() || skip_id == Some(id) {
+            continue;
+        }
+        if preexisting_wt_ids.contains(id) || wt_dir.join(id).exists() {
+            continue;
+        }
+        let mut checked_out = false;
+        let mut canon_failed = false;
+        for wt in all_worktrees {
+            if wt.branch.as_deref() != Some(branch_name.as_str()) {
+                continue;
+            }
+            match canonicalize_worktree_if_present(&wt.path) {
+                Ok(Some(wt_canon)) => {
+                    if !removed_wt_paths.contains(&wt_canon) {
+                        checked_out = true;
+                        break;
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("error: {err} (while checking branch {branch_name})");
+                    had_errors = true;
+                    canon_failed = true;
+                    break;
+                }
+            }
+        }
+        if checked_out || canon_failed || is_run_record_active(root, id) {
+            continue;
+        }
+
+        let verdict_path = wt_dir.join(format!("{id}.verdict.json"));
+        let verdict = match read_verdict_file(&verdict_path) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("error: {err}");
+                had_errors = true;
+                continue;
+            }
+        };
+
+        let delete_reason = match verdict.as_deref() {
+            Some(v @ ("redone" | "dismissed")) => Some(format!("verdict {v}")),
+            _ => {
+                let summary_path = wt_dir.join(format!("{id}.json"));
+                let is_no_changes = std::fs::read_to_string(&summary_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .is_some_and(|v| {
+                        v.get("outcome").and_then(|o| o.as_str()) == Some("no_changes")
+                    });
+                if is_no_changes {
+                    Some("no changes".to_string())
+                } else {
+                    match ctx.check_run_merged(id) {
+                        Ok(Some(RemovalReason::Merged)) => Some("merged".to_string()),
+                        Ok(_) => None,
+                        Err(err) => {
+                            eprintln!("error: {err}");
+                            had_errors = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+        };
+
+        let Some(reason) = delete_reason else {
+            continue;
+        };
+
+        if dry_run {
+            if !quiet {
+                println!("would delete branch {branch_name} ({reason})");
+            }
+        } else {
+            let del_out = std::process::Command::new("git")
+                .args(["branch", "-D", &branch_name])
+                .current_dir(root)
+                .output();
+            match del_out {
+                Ok(o) if o.status.success() => {
+                    ctx.remove_branch(&branch_name);
+                    if !quiet {
+                        println!("deleted branch {branch_name} ({reason})");
+                    }
+                }
+                Ok(o) => {
+                    eprintln!(
+                        "error: could not delete branch {branch_name}: {}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    );
+                    had_errors = true;
+                }
+                Err(e) => {
+                    eprintln!("error: could not delete branch {branch_name}: {e}");
+                    had_errors = true;
+                }
+            }
+        }
+    }
+
+    had_errors
+}
+
+fn sweep_expired_passed_trees(
+    root: &Path,
+    now: std::time::SystemTime,
+    dry_run: bool,
+    quiet: bool,
+) -> (u64, bool) {
+    match sweep_expired_passed_trees_inner(root, now, dry_run, quiet) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("error: {err}");
+            (0, true)
+        }
+    }
+}
+
+fn sweep_expired_passed_trees_inner(
+    root: &Path,
+    now: std::time::SystemTime,
+    dry_run: bool,
+    quiet: bool,
+) -> Result<(u64, bool), String> {
+    let passed_dir = root.join(".wt").join("passed");
+    let entries = match std::fs::read_dir(&passed_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, false)),
+        Err(e) => {
+            return Err(format!("could not read {}: {e}", passed_dir.display()));
+        }
+    };
+    let now_secs = unix_secs_from_system_time(now)
+        .map_err(|e| format!("cannot sweep {}: {e}", passed_dir.display()))?;
+    let mut freed_bytes = 0u64;
+    let mut had_errors = false;
+    let mut removed_count = 0usize;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.ends_with(".json") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+
+        let expired = match std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| v.get("ts").and_then(|t| t.as_u64()))
+        {
+            Some(ts) => now_secs.saturating_sub(ts) > crate::passed_trees::MAX_AGE_SECS,
+            None => meta
+                .modified()
+                .ok()
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .is_some_and(|age| age.as_secs() > crate::passed_trees::MAX_AGE_SECS),
+        };
+        if !expired {
+            continue;
+        }
+
+        let size = meta.len();
+        if dry_run {
+            freed_bytes += size;
+            removed_count += 1;
+        } else {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    freed_bytes += size;
+                    removed_count += 1;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    eprintln!("error: could not remove {}: {e}", path.display());
+                    had_errors = true;
+                }
+            }
+        }
+    }
+
+    if removed_count > 0 && !quiet {
+        let verb = if dry_run { "would remove" } else { "removed" };
+        println!(
+            "{verb} {removed_count} expired .wt/passed entries ({})",
+            format_size(freed_bytes)
+        );
+    }
+
+    Ok((freed_bytes, had_errors))
+}
+
+fn truncate_log_file_if_oversized(log_path: &Path, max_bytes: u64, dry_run: bool) -> (u64, bool) {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let meta = match std::fs::symlink_metadata(log_path) {
+        Ok(m) if m.file_type().is_file() => m,
+        Ok(_) => return (0, false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, false),
+        Err(e) => {
+            eprintln!("error: could not inspect {}: {e}", log_path.display());
+            return (0, true);
+        }
+    };
+    let len = meta.len();
+    if len <= max_bytes {
+        return (0, false);
+    }
+    if dry_run {
+        return (len.saturating_sub(max_bytes), false);
+    }
+
+    let mut file = match std::fs::File::open(log_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, false),
+        Err(e) => {
+            eprintln!("error: could not open {}: {e}", log_path.display());
+            return (0, true);
+        }
+    };
+    let start = len.saturating_sub(max_bytes);
+    if let Err(e) = file.seek(SeekFrom::Start(start)) {
+        eprintln!("error: could not seek {}: {e}", log_path.display());
+        return (0, true);
+    }
+    let mut tail = Vec::new();
+    if let Err(e) = file.read_to_end(&mut tail) {
+        eprintln!("error: could not read {}: {e}", log_path.display());
+        return (0, true);
+    }
+    let slice = if let Some(pos) = tail.iter().position(|&b| b == b'\n') {
+        if pos + 1 < tail.len() {
+            &tail[pos + 1..]
+        } else {
+            &tail[..]
+        }
+    } else {
+        &tail[..]
+    };
+    let Some(parent) = log_path.parent() else {
+        return (0, false);
+    };
+    let seq = LOCK_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = parent.join(format!("clean.log.tmp.{}.{seq}", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp_path, slice) {
+        let _ = std::fs::remove_file(&tmp_path);
+        eprintln!("error: could not write {}: {e}", tmp_path.display());
+        return (0, true);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, log_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        eprintln!("error: could not replace {}: {e}", log_path.display());
+        return (0, true);
+    }
+    (len.saturating_sub(slice.len() as u64), false)
 }
 
 /// Default threshold above which an idle `.wt/land-target` directory is pruned automatically.
 pub const LAND_TARGET_AUTO_PRUNE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// Default idle age in days after which `.wt/land-target` is pruned automatically.
+pub const LAND_TARGET_STALE_DAYS: u64 = 7;
 
 /// Default threshold above which an idle `.wt/base-check/target` directory is pruned automatically.
 pub const BASE_CHECK_TARGET_AUTO_PRUNE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
@@ -3365,12 +4876,17 @@ pub const BASE_CHECK_TARGET_AUTO_PRUNE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 /// Default idle age in days after which `.wt/base-check/target` is pruned automatically.
 pub const BASE_CHECK_TARGET_STALE_DAYS: u64 = 7;
 
+/// Default idle age in days after which `.wt/sccache` is pruned automatically.
+pub const SCCACHE_STALE_DAYS: u64 = 14;
+
 /// Configurable thresholds and reference clock for automatic build-cache pruning.
 #[derive(Debug, Clone, Copy)]
 pub struct CachePruneConfig {
     pub land_target_max_bytes: u64,
+    pub land_target_stale_days: u64,
     pub base_target_max_bytes: u64,
     pub base_target_stale_days: u64,
+    pub sccache_stale_days: u64,
     pub now: std::time::SystemTime,
 }
 
@@ -3378,15 +4894,17 @@ impl Default for CachePruneConfig {
     fn default() -> Self {
         Self {
             land_target_max_bytes: LAND_TARGET_AUTO_PRUNE_BYTES,
+            land_target_stale_days: LAND_TARGET_STALE_DAYS,
             base_target_max_bytes: BASE_CHECK_TARGET_AUTO_PRUNE_BYTES,
             base_target_stale_days: BASE_CHECK_TARGET_STALE_DAYS,
+            sccache_stale_days: SCCACHE_STALE_DAYS,
             now: std::time::SystemTime::now(),
         }
     }
 }
 
-/// Prunes `.wt/land-target` when idle and oversized, `.wt/base-check/target` when idle and
-/// oversized or stale, and all caches (including `.wt/sccache`) when `include_caches` is true.
+/// Prunes `.wt/land-target` when idle and oversized or stale, `.wt/base-check/target` when idle and
+/// oversized or stale, `.wt/sccache` when stale, and all caches when `include_caches` is true.
 pub fn clean_caches_with_threshold(
     root: &Path,
     include_caches: bool,
@@ -3421,13 +4939,29 @@ pub fn clean_caches_with_config(
     let land_target = wt_dir.join("land-target");
     if land_target.exists() {
         let land_lock = wt_dir.join("land-check.lock");
-        let size = dir_size(&land_target);
-        let should_prune = include_caches || size > config.land_target_max_bytes;
+        let (size, newest_file_mtime) = dir_size_and_newest_file_mtime(&land_target);
+        let last_modified = newest_file_mtime.or_else(|| {
+            std::fs::symlink_metadata(&land_target)
+                .ok()
+                .and_then(|m| m.modified().ok())
+        });
+        let is_oversized = size > config.land_target_max_bytes;
+        let stale_threshold =
+            std::time::Duration::from_secs(config.land_target_stale_days.saturating_mul(86400));
+        let is_stale = last_modified.is_some_and(|mtime| {
+            config
+                .now
+                .duration_since(mtime)
+                .is_ok_and(|age| age > stale_threshold)
+        });
+        let should_prune = include_caches || is_oversized || is_stale;
         if should_prune {
             let reason = if include_caches {
                 "cache"
-            } else {
+            } else if is_oversized {
                 "oversized cache"
+            } else {
+                "stale cache"
             };
             if dry_run {
                 match is_worktree_lock_active(&land_lock) {
@@ -3560,13 +5094,31 @@ pub fn clean_caches_with_config(
         }
     }
 
-    if include_caches {
-        let sccache_dir = wt_dir.join("sccache");
-        if sccache_dir.exists() {
-            let size = dir_size(&sccache_dir);
+    let sccache_dir = wt_dir.join("sccache");
+    if sccache_dir.exists() {
+        let (size, newest_file_mtime) = dir_size_and_newest_file_mtime(&sccache_dir);
+        let last_modified = newest_file_mtime.or_else(|| {
+            std::fs::symlink_metadata(&sccache_dir)
+                .ok()
+                .and_then(|m| m.modified().ok())
+        });
+        let stale_threshold =
+            std::time::Duration::from_secs(config.sccache_stale_days.saturating_mul(86400));
+        let is_stale = last_modified.is_some_and(|mtime| {
+            config
+                .now
+                .duration_since(mtime)
+                .is_ok_and(|age| age > stale_threshold)
+        });
+        if include_caches || is_stale {
+            let reason = if include_caches {
+                "cache"
+            } else {
+                "stale cache"
+            };
             if dry_run {
                 if !quiet {
-                    println!("would remove .wt/sccache (cache, {})", format_size(size));
+                    println!("would remove .wt/sccache ({reason}, {})", format_size(size));
                 }
                 freed_bytes += size;
             } else {
@@ -3574,7 +5126,7 @@ pub fn clean_caches_with_config(
                     Ok(()) => {
                         freed_bytes += size;
                         if !quiet {
-                            println!("removed .wt/sccache (cache, {})", format_size(size));
+                            println!("removed .wt/sccache ({reason}, {})", format_size(size));
                         }
                     }
                     Err(err) => {
@@ -3752,14 +5304,90 @@ pub fn ensure_disk_space_or_prune_caches_to<W: std::io::Write>(
     ensure_disk_space_or_prune_caches_with(main_root, threshold, available_disk_bytes, notice_out)
 }
 
+fn filter_cross_repo_candidates(
+    main_root: &Path,
+    repos: &[PathBuf],
+) -> Result<Vec<PathBuf>, String> {
+    let main_canon = main_root.canonicalize().map_err(|e| {
+        format!(
+            "cannot resolve repository root {}: {e}",
+            main_root.display()
+        )
+    })?;
+    let mut candidates = Vec::new();
+    for repo in repos {
+        let repo_canon = repo.canonicalize().map_err(|e| {
+            format!(
+                "cannot resolve registered repository {}: {e}",
+                repo.display()
+            )
+        })?;
+        if repo_canon != main_canon {
+            candidates.push(repo.clone());
+        }
+    }
+    Ok(candidates)
+}
+
+fn cross_repo_candidates(main_root: &Path) -> Result<Vec<PathBuf>, String> {
+    if std::env::var_os("BLYTE_STATE_DIR").is_none() && crate::registry::is_transient(main_root) {
+        return Ok(Vec::new());
+    }
+    let repos = crate::registry::registered();
+    filter_cross_repo_candidates(main_root, &repos)
+}
+
 /// Injectable low-disk auto-prune guard used by [`ensure_disk_space_or_prune_caches`] and tests.
 pub fn ensure_disk_space_or_prune_caches_with<F, W>(
     main_root: &Path,
+    min_free_bytes: u64,
+    probe: F,
+    notice_out: &mut W,
+) -> Result<(), String>
+where
+    F: FnMut(&Path) -> Result<u64, String>,
+    W: std::io::Write,
+{
+    ensure_disk_space_or_prune_caches_inner(
+        main_root,
+        || cross_repo_candidates(main_root),
+        min_free_bytes,
+        probe,
+        notice_out,
+    )
+}
+
+/// Like [`ensure_disk_space_or_prune_caches_with`], with an explicit list of other registered
+/// repositories to prune if `main_root` remains below `min_free_bytes`.
+pub fn ensure_disk_space_or_prune_caches_with_repos<F, W>(
+    main_root: &Path,
+    extra_repos: &[PathBuf],
+    min_free_bytes: u64,
+    probe: F,
+    notice_out: &mut W,
+) -> Result<(), String>
+where
+    F: FnMut(&Path) -> Result<u64, String>,
+    W: std::io::Write,
+{
+    ensure_disk_space_or_prune_caches_inner(
+        main_root,
+        || Ok(extra_repos.to_vec()),
+        min_free_bytes,
+        probe,
+        notice_out,
+    )
+}
+
+fn ensure_disk_space_or_prune_caches_inner<R, F, W>(
+    main_root: &Path,
+    resolve_extra_repos: R,
     min_free_bytes: u64,
     mut probe: F,
     notice_out: &mut W,
 ) -> Result<(), String>
 where
+    R: FnOnce() -> Result<Vec<PathBuf>, String>,
     F: FnMut(&Path) -> Result<u64, String>,
     W: std::io::Write,
 {
@@ -3783,8 +5411,48 @@ where
         return Ok(());
     }
 
-    let (freed_bytes, _had_errors) =
+    let (mut freed_bytes, _had_errors) =
         clean_caches_with_config(main_root, true, CachePruneConfig::default(), false, true);
+
+    let mut available_after = match probe(main_root) {
+        Ok(bytes) => bytes,
+        Err(_) => available_before.saturating_add(freed_bytes),
+    };
+
+    if available_after < min_free_bytes {
+        let extra_repos = resolve_extra_repos()?;
+        if !extra_repos.is_empty() {
+            let main_canon = main_root.canonicalize().map_err(|e| {
+                format!(
+                    "cannot resolve repository root {}: {e}",
+                    main_root.display()
+                )
+            })?;
+            for repo in &extra_repos {
+                let repo_canon = repo.canonicalize().map_err(|e| {
+                    format!(
+                        "cannot resolve registered repository {}: {e}",
+                        repo.display()
+                    )
+                })?;
+                if repo_canon == main_canon {
+                    continue;
+                }
+                let (repo_freed, _) =
+                    clean_caches_with_config(repo, true, CachePruneConfig::default(), false, true);
+                if repo_freed > 0 {
+                    freed_bytes += repo_freed;
+                    available_after = match probe(main_root) {
+                        Ok(bytes) => bytes,
+                        Err(_) => available_after.saturating_add(repo_freed),
+                    };
+                    if available_after >= min_free_bytes {
+                        break;
+                    }
+                }
+            }
+        }
+    }
 
     if freed_bytes > 0 {
         let _ = writeln!(
@@ -3794,11 +5462,6 @@ where
             format_disk_bytes(freed_bytes),
         );
     }
-
-    let available_after = match probe(main_root) {
-        Ok(bytes) => bytes,
-        Err(_) => available_before.saturating_add(freed_bytes),
-    };
 
     let hard_floor = DEFAULT_HARD_MIN_FREE_BYTES.min(min_free_bytes);
     if available_after < hard_floor {
@@ -4378,10 +6041,35 @@ fn acquire_clean_lock(root: &Path) -> LockOutcome {
 
 /// Runs the `blyte clean` command.
 pub fn run(args: &crate::cli::CleanArgs) -> i32 {
-    if (args.quiet || args.skip.is_some()) && (args.all || args.dry_run) {
-        eprintln!("error: --quiet and --skip cannot be combined with --all or --dry-run");
+    if (args.quiet && args.dry_run) || (args.skip.is_some() && (args.all || args.dry_run)) {
+        eprintln!("error: --quiet cannot be combined with --dry-run and --skip cannot be combined with --all or --dry-run");
         return 2;
     }
+
+    let _global_lock = if args.all && args.quiet {
+        if let Some(state_dir) = crate::registry::state_dir() {
+            let lock_path = state_dir.join("clean-all.lock");
+            match try_acquire_worktree_lock(&lock_path) {
+                Ok(Some(guard)) => {
+                    let _ = truncate_log_file_if_oversized(
+                        &state_dir.join("clean-all.log"),
+                        CLEAN_LOG_MAX_BYTES,
+                        false,
+                    );
+                    Some(guard)
+                }
+                Ok(None) => return 0,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let repos = if args.all {
         let tidy_res = if args.dry_run {
@@ -4391,20 +6079,22 @@ pub fn run(args: &crate::cli::CleanArgs) -> i32 {
         };
         match tidy_res {
             Ok(removed) if !removed.is_empty() => {
-                let verb = if args.dry_run {
-                    "would forget"
-                } else {
-                    "forgot"
-                };
-                let list = removed
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                println!(
-                    "{verb} {} repositories that no longer exist: {list}",
-                    removed.len()
-                );
+                if !args.quiet {
+                    let verb = if args.dry_run {
+                        "would forget"
+                    } else {
+                        "forgot"
+                    };
+                    let list = removed
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    println!(
+                        "{verb} {} repositories that no longer exist: {list}",
+                        removed.len()
+                    );
+                }
             }
             Ok(_) => {}
             Err(err) => {
@@ -4425,7 +6115,7 @@ pub fn run(args: &crate::cli::CleanArgs) -> i32 {
         }
     };
 
-    let _lock_guard = if args.quiet {
+    let _single_lock_guard = if args.quiet && !args.all {
         let Some(root) = repos.first() else {
             eprintln!("error: blyte clean --quiet found no repository to clean");
             return 1;
@@ -4445,6 +6135,19 @@ pub fn run(args: &crate::cli::CleanArgs) -> i32 {
     let mut total_freed = 0;
     let mut had_errors = false;
     for repo in &repos {
+        let _repo_lock = if args.quiet && args.all {
+            match acquire_clean_lock(repo) {
+                LockOutcome::Acquired(guard) => Some(guard),
+                LockOutcome::AlreadyRunning => continue,
+                LockOutcome::Error(e) => {
+                    eprintln!("error: {e}");
+                    had_errors = true;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         let stats = clean_repo_with_caches(
             repo,
             args.older_than,
@@ -4689,6 +6392,9 @@ pub fn try_acquire_worktree_lock(lock_path: &Path) -> Result<Option<WorktreeLock
 
 pub const BACKGROUND_CLEAN_DEBOUNCE_SECS: u64 = 60;
 
+/// Global debounce interval (24 hours) for background cross-repo `blyte clean --all --quiet`.
+pub const BACKGROUND_CLEAN_ALL_DEBOUNCE_SECS: u64 = 24 * 60 * 60;
+
 pub fn unix_timestamp_secs(now: std::time::SystemTime) -> Result<u64, String> {
     now.duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -4722,6 +6428,72 @@ pub fn try_claim_background_clean_slot(root: &Path, now_secs: u64) -> Result<boo
     Ok(true)
 }
 
+/// Claims the global daily debounce slot at `<state_dir>/clean-all.last` if unlocked and older
+/// than [`BACKGROUND_CLEAN_ALL_DEBOUNCE_SECS`].
+pub fn try_claim_background_clean_all_slot(
+    state_dir: &Path,
+    now_secs: u64,
+) -> Result<bool, std::io::Error> {
+    std::fs::create_dir_all(state_dir)?;
+    match is_worktree_lock_active(&state_dir.join("clean-all.lock")) {
+        Ok(true) => return Ok(false),
+        Ok(false) => {}
+        Err(e) => return Err(std::io::Error::other(e)),
+    }
+    let stamp_path = state_dir.join("clean-all.last");
+    if let Ok(contents) = std::fs::read_to_string(&stamp_path) {
+        if let Ok(last_secs) = contents.trim().parse::<u64>() {
+            if now_secs.saturating_sub(last_secs) < BACKGROUND_CLEAN_ALL_DEBOUNCE_SECS {
+                return Ok(false);
+            }
+        }
+    }
+    let pid = std::process::id();
+    let seq = LOCK_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = state_dir.join(format!("clean-all.last.tmp.{pid}.{seq}"));
+    std::fs::write(&tmp_path, format!("{now_secs}\n"))?;
+    if let Err(e) = std::fs::rename(&tmp_path, &stamp_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(true)
+}
+
+fn spawn_background_clean_all(exe: &Path, root: &Path, now_secs: u64) -> Result<(), String> {
+    if std::env::var_os("BLYTE_STATE_DIR").is_none() && crate::registry::is_transient(root) {
+        return Ok(());
+    }
+    let Some(state_dir) = crate::registry::state_dir() else {
+        return Ok(());
+    };
+    if !try_claim_background_clean_all_slot(&state_dir, now_secs)
+        .map_err(|e| format!("failed to claim background clean-all slot: {e}"))?
+    {
+        return Ok(());
+    }
+    let log_path = state_dir.join("clean-all.log");
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| format!("failed to open {}: {e}", log_path.display()))?;
+    let stderr_file = log_file
+        .try_clone()
+        .map_err(|e| format!("failed to clone {}: {e}", log_path.display()))?;
+    let mut cmd =
+        blyte_agent::shell::nice_command(exe, blyte_agent::shell::BACKGROUND_NICE_PRIORITY);
+    cmd.args(["clean", "--all", "--quiet"])
+        .current_dir(root)
+        .env_remove(blyte_agent::shell::MODEL_SHELL_ENV)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log_file))
+        .stderr(std::process::Stdio::from(stderr_file));
+    let _child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn background clean --all: {e}"))?;
+    Ok(())
+}
+
 /// Returns `true` only when `exe` is the `blyte` CLI executable (`blyte` or `blyte.exe`).
 pub(crate) fn is_blyte_cli_executable(exe: &Path) -> bool {
     exe.file_name()
@@ -4731,7 +6503,8 @@ pub(crate) fn is_blyte_cli_executable(exe: &Path) -> bool {
         })
 }
 
-/// Starts `blyte clean --quiet [--skip <ID>]` in the background without waiting for it.
+/// Starts `blyte clean --quiet [--skip <ID>]` in the background without waiting for it, and
+/// triggers a daily low-priority `blyte clean --all --quiet` sweep over registered repos.
 pub fn spawn_background_clean(root: &Path, skip_id: Option<&str>) {
     let res: Result<(), String> = (|| {
         let exe = std::env::current_exe()
@@ -4740,35 +6513,37 @@ pub fn spawn_background_clean(root: &Path, skip_id: Option<&str>) {
             return Ok(());
         }
         let now_secs = unix_timestamp_secs(std::time::SystemTime::now())?;
-        if !try_claim_background_clean_slot(root, now_secs)
+        if try_claim_background_clean_slot(root, now_secs)
             .map_err(|e| format!("failed to claim background clean slot: {e}"))?
         {
-            return Ok(());
+            let wt_dir = root.join(".wt");
+            let log_path = wt_dir.join("clean.log");
+            let log_file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .map_err(|e| format!("failed to open {}: {e}", log_path.display()))?;
+            let stderr_file = log_file
+                .try_clone()
+                .map_err(|e| format!("failed to clone {}: {e}", log_path.display()))?;
+            let mut cmd = blyte_agent::shell::nice_command(
+                &exe,
+                blyte_agent::shell::BACKGROUND_NICE_PRIORITY,
+            );
+            cmd.arg("clean").arg("--quiet");
+            if let Some(id) = skip_id {
+                cmd.arg("--skip").arg(id);
+            }
+            cmd.current_dir(root)
+                .env_remove(blyte_agent::shell::MODEL_SHELL_ENV)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::from(log_file))
+                .stderr(std::process::Stdio::from(stderr_file));
+            let _child = cmd
+                .spawn()
+                .map_err(|e| format!("failed to spawn background clean: {e}"))?;
         }
-        let wt_dir = root.join(".wt");
-        let log_path = wt_dir.join("clean.log");
-        let log_file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .map_err(|e| format!("failed to open {}: {e}", log_path.display()))?;
-        let stderr_file = log_file
-            .try_clone()
-            .map_err(|e| format!("failed to clone {}: {e}", log_path.display()))?;
-        let mut cmd =
-            blyte_agent::shell::nice_command(&exe, blyte_agent::shell::BACKGROUND_NICE_PRIORITY);
-        cmd.arg("clean").arg("--quiet");
-        if let Some(id) = skip_id {
-            cmd.arg("--skip").arg(id);
-        }
-        cmd.current_dir(root)
-            .env_remove(blyte_agent::shell::MODEL_SHELL_ENV)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::from(log_file))
-            .stderr(std::process::Stdio::from(stderr_file));
-        let _child = cmd
-            .spawn()
-            .map_err(|e| format!("failed to spawn background clean: {e}"))?;
+        spawn_background_clean_all(&exe, root, now_secs)?;
         Ok(())
     })();
     if let Err(e) = res {
@@ -6368,6 +8143,79 @@ mod tests {
     }
 
     #[test]
+    fn ensure_disk_space_prunes_other_registered_repos_when_main_still_low() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let main_repo = tmp.path().join("main-repo");
+        let idle_repo_b = tmp.path().join("idle-repo-b");
+        let idle_repo_c = tmp.path().join("idle-repo-c");
+        std::fs::create_dir_all(&main_repo).unwrap();
+        std::fs::create_dir_all(&idle_repo_b).unwrap();
+        std::fs::create_dir_all(&idle_repo_c).unwrap();
+
+        let (main_land, _, _) = create_sample_caches(&main_repo);
+        let (b_land, b_base, b_sccache) = create_sample_caches(&idle_repo_b);
+        let (c_land, _, _) = create_sample_caches(&idle_repo_c);
+
+        let mut notice = Vec::new();
+        let mut calls = 0usize;
+        let res = super::ensure_disk_space_or_prune_caches_with_repos(
+            &main_repo,
+            &[idle_repo_b.clone(), idle_repo_c.clone()],
+            super::DEFAULT_MIN_FREE_BYTES,
+            |_p| {
+                calls += 1;
+                match calls {
+                    1 => Ok(super::GIB_BYTES),
+                    2 => Ok(super::GIB_BYTES + super::GIB_BYTES / 2),
+                    _ => Ok(6 * super::GIB_BYTES),
+                }
+            },
+            &mut notice,
+        );
+
+        assert!(res.is_ok(), "{res:?}");
+        assert!(!main_land.exists(), "main repo caches must be pruned first");
+        assert!(
+            !b_land.exists() && !b_base.exists() && !b_sccache.exists(),
+            "first idle registered repo caches must be pruned when still below threshold"
+        );
+        assert!(
+            c_land.exists(),
+            "subsequent registered repos must not be pruned once disk recovers above threshold"
+        );
+    }
+
+    #[test]
+    fn try_claim_background_clean_all_slot_enforces_daily_debounce_and_lock() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state_dir = tmp.path().join("state");
+
+        assert!(super::try_claim_background_clean_all_slot(&state_dir, 100_000).unwrap());
+        assert!(!super::try_claim_background_clean_all_slot(&state_dir, 100_000 + 3600).unwrap());
+        assert!(!super::try_claim_background_clean_all_slot(
+            &state_dir,
+            100_000 + super::BACKGROUND_CLEAN_ALL_DEBOUNCE_SECS - 1
+        )
+        .unwrap());
+
+        let lock_guard = super::try_acquire_worktree_lock(&state_dir.join("clean-all.lock"))
+            .unwrap()
+            .expect("acquire clean-all.lock");
+        assert!(!super::try_claim_background_clean_all_slot(
+            &state_dir,
+            100_000 + super::BACKGROUND_CLEAN_ALL_DEBOUNCE_SECS
+        )
+        .unwrap());
+        drop(lock_guard);
+
+        assert!(super::try_claim_background_clean_all_slot(
+            &state_dir,
+            100_000 + super::BACKGROUND_CLEAN_ALL_DEBOUNCE_SECS
+        )
+        .unwrap());
+    }
+
+    #[test]
     fn cached_merge_kind_in_hits_cache_and_invalidates_on_tip_change() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = tmp.path();
@@ -6625,5 +8473,427 @@ mod tests {
         assert_eq!(after_force, None);
         assert!(ctx_force.is_some());
         assert_eq!(cache.lock().unwrap().merge_base_checks(), 3);
+    }
+
+    #[test]
+    fn file_mtime_older_than_rejects_future_mtime() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("record.json");
+        std::fs::write(&file, "{}").unwrap();
+        let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let earlier_now = mtime - std::time::Duration::from_secs(60);
+
+        let err = super::file_mtime_older_than(&file, 7, earlier_now)
+            .expect_err("future mtime must return an error");
+        assert!(
+            err.contains(&file.display().to_string()),
+            "error must name file path: {err}"
+        );
+        assert!(
+            err.contains("in the future"),
+            "error must explain future mtime: {err}"
+        );
+    }
+
+    #[test]
+    fn canonicalize_worktree_path_fails_on_missing_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing = tmp.path().join(".wt").join("MISSING_WT");
+
+        let err = super::canonicalize_worktree_path(&missing)
+            .expect_err("missing worktree path must return an error");
+        assert!(
+            err.contains(&missing.display().to_string()),
+            "error must name missing worktree path: {err}"
+        );
+    }
+
+    #[test]
+    fn should_delete_session_branch_propagates_merge_check_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(root.join("base.txt"), "base\n").unwrap();
+        run_git(&["add", "base.txt"]);
+        run_git(&["commit", "--no-gpg-sign", "-m", "initial"]);
+
+        let wt_dir = root.join(".wt");
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        let edit_wt = wt_dir.join("EDIT1");
+        run_git(&[
+            "worktree",
+            "add",
+            "-b",
+            "wip/EDIT1",
+            edit_wt.to_str().unwrap(),
+        ]);
+        std::fs::write(edit_wt.join("change.txt"), "edit\n").unwrap();
+        let out = std::process::Command::new("git")
+            .args(["add", "change.txt"])
+            .current_dir(&edit_wt)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let out = std::process::Command::new("git")
+            .args(["commit", "--no-gpg-sign", "-m", "unmerged edit"])
+            .current_dir(&edit_wt)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        std::fs::write(wt_dir.join("EDIT1.edit.json"), "{}").unwrap();
+        std::fs::write(
+            wt_dir.join("CHILD1.start.json"),
+            r#"{"base":"wip/EDIT1","started_at":1}"#,
+        )
+        .unwrap();
+        std::fs::write(wt_dir.join("CHILD1.verdict.json"), "not valid json").unwrap();
+
+        let mut ctx = super::CleanContext::new(root);
+        let err = super::should_delete_session_branch(&mut ctx, true, "wip/EDIT1")
+            .expect_err("corrupt child verdict must fail branch merge check");
+        assert!(
+            err.contains("wip/EDIT1"),
+            "error must name branch wip/EDIT1: {err}"
+        );
+        assert!(
+            err.contains("CHILD1.verdict.json"),
+            "error must name unreadable verdict file: {err}"
+        );
+
+        let dry_stats =
+            super::clean_repo_with_options(root, 0, true, None, true, 0, Some(Ok(Vec::new())));
+        assert!(
+            dry_stats.had_errors,
+            "dry-run clean must report merge check error"
+        );
+
+        let stats =
+            super::clean_repo_with_options(root, 0, false, None, true, 0, Some(Ok(Vec::new())));
+        assert!(stats.had_errors, "clean must report merge check error");
+        let branch_check = std::process::Command::new("git")
+            .args(["rev-parse", "--verify", "refs/heads/wip/EDIT1"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            branch_check.status.success(),
+            "branch wip/EDIT1 must not be deleted when merge check errors"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_orphaned_wip_branches_fails_loudly_on_unresolvable_worktree_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(root.join("base.txt"), "base\n").unwrap();
+        run_git(&["add", "base.txt"]);
+        run_git(&["commit", "--no-gpg-sign", "-m", "initial"]);
+        run_git(&["branch", "wip/ORPHAN"]);
+
+        let broken_link = root.join("broken-wt");
+        std::os::unix::fs::symlink(root.join("missing-target"), &broken_link).unwrap();
+
+        let err = super::canonicalize_worktree_if_present(&broken_link)
+            .expect_err("broken symlink worktree path must return an error");
+        assert!(
+            err.contains(&broken_link.display().to_string()),
+            "error must name unresolvable worktree path: {err}"
+        );
+
+        let all_worktrees = vec![super::GitWorktreeInfo {
+            path: broken_link,
+            head_sha: None,
+            branch: Some("wip/ORPHAN".to_string()),
+            is_bare: false,
+        }];
+        let mut ctx = super::CleanContext::new(root);
+        let had_errors = super::sweep_orphaned_wip_branches(
+            root,
+            &mut ctx,
+            &all_worktrees,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            None,
+            false,
+            true,
+        );
+        assert!(
+            had_errors,
+            "sweep must report an error when a worktree path cannot be resolved"
+        );
+        let branch_check = std::process::Command::new("git")
+            .args(["rev-parse", "--verify", "refs/heads/wip/ORPHAN"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            branch_check.status.success(),
+            "wip/ORPHAN must not be deleted when its worktree path cannot be resolved"
+        );
+    }
+
+    #[test]
+    fn sweep_expired_passed_trees_fails_loudly_when_now_before_unix_epoch() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let passed_dir = tmp.path().join(".wt").join("passed");
+        std::fs::create_dir_all(&passed_dir).unwrap();
+        let entry = passed_dir.join("entry.json");
+        std::fs::write(&entry, r#"{"ts":1}"#).unwrap();
+
+        let pre_epoch = std::time::UNIX_EPOCH - std::time::Duration::from_secs(60);
+        let err = super::sweep_expired_passed_trees_inner(tmp.path(), pre_epoch, false, true)
+            .expect_err("pre-epoch clock must return an error");
+        assert!(
+            err.contains(&passed_dir.display().to_string()),
+            "error must name passed directory: {err}"
+        );
+        assert!(
+            err.contains("UNIX_EPOCH"),
+            "error must explain UNIX_EPOCH failure: {err}"
+        );
+
+        let (freed, had_errors) =
+            super::sweep_expired_passed_trees(tmp.path(), pre_epoch, false, true);
+        assert_eq!(freed, 0);
+        assert!(had_errors);
+        assert!(
+            entry.exists(),
+            "passed tree entry must not be deleted on clock error"
+        );
+    }
+
+    #[test]
+    fn filter_cross_repo_candidates_fails_on_unresolvable_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let existing_main = tmp.path().join("main");
+        let existing_other = tmp.path().join("other");
+        std::fs::create_dir_all(&existing_main).unwrap();
+        std::fs::create_dir_all(&existing_other).unwrap();
+
+        let missing_main = tmp.path().join("missing-main");
+        let err_main = super::filter_cross_repo_candidates(
+            &missing_main,
+            std::slice::from_ref(&existing_other),
+        )
+        .expect_err("missing main_root must fail");
+        assert!(
+            err_main.contains(&missing_main.display().to_string()),
+            "error must name missing main_root: {err_main}"
+        );
+
+        let missing_repo = tmp.path().join("missing-repo");
+        let err_repo = super::filter_cross_repo_candidates(
+            &existing_main,
+            std::slice::from_ref(&missing_repo),
+        )
+        .expect_err("missing registered repo must fail");
+        assert!(
+            err_repo.contains(&missing_repo.display().to_string()),
+            "error must name missing registered repo: {err_repo}"
+        );
+    }
+
+    #[test]
+    fn ensure_disk_space_with_repos_fails_on_unresolvable_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let existing_main = tmp.path().join("main");
+        let existing_extra = tmp.path().join("extra");
+        std::fs::create_dir_all(&existing_main).unwrap();
+        std::fs::create_dir_all(&existing_extra).unwrap();
+
+        let missing_main = tmp.path().join("missing-main");
+        let mut notice = Vec::new();
+        let err_main = super::ensure_disk_space_or_prune_caches_with_repos(
+            &missing_main,
+            std::slice::from_ref(&existing_extra),
+            super::DEFAULT_MIN_FREE_BYTES,
+            |_p| Ok(super::GIB_BYTES),
+            &mut notice,
+        )
+        .expect_err("missing main_root must fail when pruning extra repos");
+        assert!(
+            err_main.contains(&missing_main.display().to_string()),
+            "error must name missing main_root: {err_main}"
+        );
+
+        let missing_extra = tmp.path().join("missing-extra");
+        let err_extra = super::ensure_disk_space_or_prune_caches_with_repos(
+            &existing_main,
+            std::slice::from_ref(&missing_extra),
+            super::DEFAULT_MIN_FREE_BYTES,
+            |_p| Ok(super::GIB_BYTES),
+            &mut notice,
+        )
+        .expect_err("missing extra repo must fail");
+        assert!(
+            err_extra.contains(&missing_extra.display().to_string()),
+            "error must name missing extra repo: {err_extra}"
+        );
+    }
+
+    #[test]
+    fn format_utc_year_month_secs_handles_epoch_leap_year_and_month_boundaries() {
+        assert_eq!(super::format_utc_year_month_secs(0), "1970-01");
+        assert_eq!(super::format_utc_year_month_secs(1_700_000_000), "2023-11");
+        assert_eq!(super::format_utc_year_month_secs(1_709_164_800), "2024-02");
+        assert_eq!(super::format_utc_year_month_secs(1_709_251_200), "2024-03");
+        assert_eq!(super::format_utc_year_month_secs(1_735_689_599), "2024-12");
+        assert_eq!(super::format_utc_year_month_secs(1_735_689_600), "2025-01");
+    }
+
+    #[test]
+    fn archive_single_run_moves_all_artifacts_and_renames_start_json_last() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wt_dir = tmp.path().join(".wt");
+        let tasks_dir = wt_dir.join("tasks");
+        std::fs::create_dir_all(&tasks_dir).unwrap();
+
+        for &ext in super::RUN_ARTIFACT_EXTENSIONS {
+            std::fs::write(wt_dir.join(format!("R1.{ext}")), format!("content-{ext}")).unwrap();
+        }
+        std::fs::write(tasks_dir.join("R1.md"), "task prompt").unwrap();
+
+        let dest_dir = wt_dir.join("archive").join("2026-03").join("R1");
+        let mut order: Vec<String> = Vec::new();
+        let (moved, bytes) =
+            super::archive_single_run_with_rename(&wt_dir, "R1", &dest_dir, |src, dst| {
+                order.push(
+                    src.strip_prefix(&wt_dir)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+                std::fs::rename(src, dst)
+            })
+            .expect("archive run");
+
+        assert_eq!(moved, super::RUN_ARTIFACT_EXTENSIONS.len() + 1);
+        assert!(bytes > 0);
+        assert_eq!(
+            order.last().map(String::as_str),
+            Some("R1.start.json"),
+            "start.json must be renamed strictly last, got order: {order:?}"
+        );
+        assert!(
+            order.iter().any(|p| p == "tasks/R1.md"),
+            "tasks/R1.md must be moved before start.json: {order:?}"
+        );
+
+        for &ext in super::RUN_ARTIFACT_EXTENSIONS {
+            assert!(!wt_dir.join(format!("R1.{ext}")).exists());
+            assert_eq!(
+                std::fs::read_to_string(dest_dir.join(format!("R1.{ext}"))).unwrap(),
+                format!("content-{ext}")
+            );
+        }
+        assert!(!tasks_dir.join("R1.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(dest_dir.join("tasks").join("R1.md")).unwrap(),
+            "task prompt"
+        );
+    }
+
+    #[test]
+    fn archive_single_run_leaves_start_json_in_place_when_sidecar_rename_fails() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wt_dir = tmp.path().join(".wt");
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        std::fs::write(wt_dir.join("R2.json"), "{}").unwrap();
+        std::fs::write(wt_dir.join("R2.log"), "log").unwrap();
+        std::fs::write(wt_dir.join("R2.start.json"), r#"{"id":"R2"}"#).unwrap();
+
+        let dest_dir = wt_dir.join("archive").join("2026-03").join("R2");
+        let err = super::archive_single_run_with_rename(&wt_dir, "R2", &dest_dir, |src, dst| {
+            if src.file_name().and_then(|n| n.to_str()) == Some("R2.log") {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated failure",
+                ));
+            }
+            std::fs::rename(src, dst)
+        })
+        .expect_err("simulated sidecar rename failure must return error");
+        assert!(
+            err.contains("R2.log"),
+            "error should name failed file: {err}"
+        );
+        assert!(
+            wt_dir.join("R2.start.json").is_file(),
+            "R2.start.json must remain in flat .wt when an earlier sidecar rename fails"
+        );
+        assert!(
+            !dest_dir.join("R2.start.json").exists(),
+            "R2.start.json must not be moved into archive on failure"
+        );
+    }
+
+    #[test]
+    fn find_archived_run_dir_prefers_newest_month_and_collision_suffix() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wt_dir = tmp.path().join(".wt");
+        let jan = wt_dir.join("archive").join("2026-01").join("R1");
+        let mar = wt_dir.join("archive").join("2026-03").join("R1");
+        let mar2 = wt_dir.join("archive").join("2026-03").join("R1-2");
+        std::fs::create_dir_all(&jan).unwrap();
+        std::fs::create_dir_all(&mar).unwrap();
+        std::fs::write(jan.join("R1.start.json"), "{}").unwrap();
+        std::fs::write(mar.join("R1.start.json"), "{}").unwrap();
+
+        assert_eq!(
+            super::find_archived_run_dir(&wt_dir, "R1"),
+            Some(mar.clone())
+        );
+
+        std::fs::create_dir_all(&mar2).unwrap();
+        std::fs::write(mar2.join("R1.start.json"), "{}").unwrap();
+        assert_eq!(super::find_archived_run_dir(&wt_dir, "R1"), Some(mar2));
+
+        assert_eq!(super::find_archived_run_dir(&wt_dir, "../R1"), None);
+        assert_eq!(super::find_archived_run_dir(&wt_dir, "a/b"), None);
+        assert_eq!(super::find_archived_run_dir(&wt_dir, ""), None);
+        assert_eq!(super::find_archived_run_dir(&wt_dir, "MISSING"), None);
     }
 }

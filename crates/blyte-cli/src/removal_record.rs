@@ -11,6 +11,7 @@ const KNOWN_REASONS: &[&str] = &[
     "merged_into",
     "merged_through",
     "session_merged",
+    "combine_completed",
     "verdict",
     "no_changes",
     "research_report",
@@ -160,6 +161,12 @@ mod tests {
                 "session_merged",
                 Some("feat/s".to_string()),
                 true,
+            ),
+            (
+                RemovalReason::CombineCompleted("landed".to_string()),
+                "combine_completed",
+                Some("landed".to_string()),
+                false,
             ),
             (
                 RemovalReason::Verdict("redone".to_string()),
