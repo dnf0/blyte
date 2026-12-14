@@ -849,3 +849,108 @@ fn session_peer_links_records_peer_identity_and_broadcasts_stream_event() {
     assert_eq!(links[0].surface_id.as_deref(), Some("s00000000000000aa"));
     assert_eq!(links[0].name, "whizz");
 }
+
+#[test]
+fn extract_peer_links_ignores_malformed_tell_inputs_missing_message() {
+    use blyte_cli::session::{extract_peer_links, PeerLinkDirection};
+
+    let now = 1_700_060_000;
+    let entries = vec![
+        Entry {
+            seq: 1,
+            ts: now - 300,
+            body: EntryBody::ToolStarted {
+                name: "tell".to_string(),
+                input: r#"{"name":"missing-msg"}"#.to_string(),
+            },
+        },
+        Entry {
+            seq: 2,
+            ts: now - 299,
+            body: EntryBody::ToolFinished {
+                name: "tell".to_string(),
+                summary: "delivered to missing-msg".to_string(),
+                is_error: false,
+                attachments: Vec::new(),
+            },
+        },
+        Entry {
+            seq: 3,
+            ts: now - 250,
+            body: EntryBody::ToolStarted {
+                name: "tell".to_string(),
+                input: r#"{"name":"non-string-msg","message":123}"#.to_string(),
+            },
+        },
+        Entry {
+            seq: 4,
+            ts: now - 249,
+            body: EntryBody::ToolFinished {
+                name: "tell".to_string(),
+                summary: "delivered to non-string-msg".to_string(),
+                is_error: false,
+                attachments: Vec::new(),
+            },
+        },
+        Entry {
+            seq: 5,
+            ts: now - 200,
+            body: EntryBody::ToolStarted {
+                name: "tell".to_string(),
+                input: r#"{"name":"raw-missing-msg","other":"truncated…"#.to_string(),
+            },
+        },
+        Entry {
+            seq: 6,
+            ts: now - 199,
+            body: EntryBody::ToolFinished {
+                name: "tell".to_string(),
+                summary: "delivered to raw-missing-msg".to_string(),
+                is_error: false,
+                attachments: Vec::new(),
+            },
+        },
+        Entry {
+            seq: 7,
+            ts: now - 150,
+            body: EntryBody::ToolStarted {
+                name: "tell".to_string(),
+                input: r#"{"name":"bad-in-batch"}"#.to_string(),
+            },
+        },
+        Entry {
+            seq: 8,
+            ts: now - 149,
+            body: EntryBody::ToolStarted {
+                name: "tell".to_string(),
+                input: r#"{"name":"whizz","message":"valid after malformed"}"#.to_string(),
+            },
+        },
+        Entry {
+            seq: 9,
+            ts: now - 148,
+            body: EntryBody::ToolFinished {
+                name: "tell".to_string(),
+                summary: "tell needs a name or folder, and a message".to_string(),
+                is_error: true,
+                attachments: Vec::new(),
+            },
+        },
+        Entry {
+            seq: 10,
+            ts: now - 147,
+            body: EntryBody::ToolFinished {
+                name: "tell".to_string(),
+                summary: "delivered to whizz".to_string(),
+                is_error: false,
+                attachments: Vec::new(),
+            },
+        },
+    ];
+
+    let links = extract_peer_links(&entries, now, Some("s0000000000000001"), Some("blyte"));
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].name, "whizz");
+    assert_eq!(links[0].direction, PeerLinkDirection::Sent);
+    assert_eq!(links[0].preview, "valid after malformed");
+}

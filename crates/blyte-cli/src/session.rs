@@ -1643,36 +1643,47 @@ fn extract_json_string_field(raw: &str, key: &str) -> Option<String> {
     None
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct ParsedTellInput {
     name: Option<String>,
     folder: Option<String>,
     message: String,
 }
 
-fn parse_tell_input(input: &str) -> Option<ParsedTellInput> {
-    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(input) {
-        let name = map
-            .get("name")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-        let folder = map
-            .get("folder")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-        let message = map
-            .get("message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        return Some(ParsedTellInput {
-            name,
-            folder,
-            message,
-        });
+fn parse_tell_input(input: &str) -> Result<ParsedTellInput, String> {
+    match serde_json::from_str::<serde_json::Value>(input) {
+        Ok(serde_json::Value::Object(map)) => {
+            let name = map
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let folder = map
+                .get("folder")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let message = match map.get("message") {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(_) => {
+                    return Err("tell tool input field `message` must be a string".to_string());
+                }
+                None => {
+                    return Err("tell tool input is missing required field `message`".to_string());
+                }
+            };
+            return Ok(ParsedTellInput {
+                name,
+                folder,
+                message,
+            });
+        }
+        Ok(_) => {
+            return Err("tell tool input must be a JSON object".to_string());
+        }
+        Err(_) => {}
     }
     let name = extract_json_string_field(input, "name")
         .map(|s| s.trim().to_string())
@@ -1680,11 +1691,9 @@ fn parse_tell_input(input: &str) -> Option<ParsedTellInput> {
     let folder = extract_json_string_field(input, "folder")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let message = extract_json_string_field(input, "message").unwrap_or_default();
-    if name.is_none() && folder.is_none() && message.is_empty() {
-        return None;
-    }
-    Some(ParsedTellInput {
+    let message = extract_json_string_field(input, "message")
+        .ok_or_else(|| "tell tool input is missing required string field `message`".to_string())?;
+    Ok(ParsedTellInput {
         name,
         folder,
         message,
@@ -1839,7 +1848,7 @@ fn record_peer_exchange(
 struct PendingTellCall {
     seq: u64,
     ts: u64,
-    input: ParsedTellInput,
+    input: Result<ParsedTellInput, String>,
 }
 
 fn resolve_outgoing_tell_target(
@@ -1919,13 +1928,11 @@ fn extract_peer_links_with_identities(
                 }
             }
             EntryBody::ToolStarted { name, input } if name == "tell" => {
-                if let Some(parsed) = parse_tell_input(input) {
-                    pending_tells.push_back(PendingTellCall {
-                        seq: entry.seq,
-                        ts: entry.ts,
-                        input: parsed,
-                    });
-                }
+                pending_tells.push_back(PendingTellCall {
+                    seq: entry.seq,
+                    ts: entry.ts,
+                    input: parse_tell_input(input),
+                });
             }
             EntryBody::ToolFinished {
                 name,
@@ -1942,8 +1949,11 @@ fn extract_peer_links_with_identities(
                 if now.saturating_sub(entry.ts) > PEER_LINK_RECENCY_WINDOW_SECS {
                     continue;
                 }
+                let Ok(parsed) = pending.input else {
+                    continue;
+                };
                 if let Some((surface_id, peer_name)) = resolve_outgoing_tell_target(
-                    &pending.input,
+                    &parsed,
                     Some(summary),
                     known_ids_by_name,
                     known_names_by_id,
@@ -1955,7 +1965,7 @@ fn extract_peer_links_with_identities(
                         PeerLinkLastDirection::Sent,
                         entry.ts,
                         entry.seq,
-                        format_peer_link_preview(&pending.input.message),
+                        format_peer_link_preview(&parsed.message),
                         self_id,
                         self_name,
                     );
@@ -1969,8 +1979,11 @@ fn extract_peer_links_with_identities(
         if now.saturating_sub(pending.ts) > PEER_LINK_RECENCY_WINDOW_SECS {
             continue;
         }
+        let Ok(parsed) = pending.input else {
+            continue;
+        };
         if let Some((surface_id, peer_name)) =
-            resolve_outgoing_tell_target(&pending.input, None, known_ids_by_name, known_names_by_id)
+            resolve_outgoing_tell_target(&parsed, None, known_ids_by_name, known_names_by_id)
         {
             record_peer_exchange(
                 &mut accs,
@@ -1979,7 +1992,7 @@ fn extract_peer_links_with_identities(
                 PeerLinkLastDirection::Sent,
                 pending.ts,
                 pending.seq,
-                format_peer_link_preview(&pending.input.message),
+                format_peer_link_preview(&parsed.message),
                 self_id,
                 self_name,
             );
@@ -9020,5 +9033,54 @@ mod tests {
             err.contains("shell output buffer") && err.contains("poisoned"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn parse_tell_input_rejects_missing_or_non_string_message() {
+        let missing_json = parse_tell_input(r#"{"name":"whizz"}"#).unwrap_err();
+        assert!(
+            missing_json.contains("message") && missing_json.contains("missing"),
+            "expected missing message error, got: {missing_json}"
+        );
+
+        for bad_json in [
+            r#"{"name":"whizz","message":42}"#,
+            r#"{"name":"whizz","message":null}"#,
+            r#"{"name":"whizz","message":["hi"]}"#,
+        ] {
+            let err = parse_tell_input(bad_json).unwrap_err();
+            assert!(
+                err.contains("message") && err.contains("string"),
+                "expected non-string message error for {bad_json}, got: {err}"
+            );
+        }
+
+        let non_object = parse_tell_input(r#"["whizz","hi"]"#).unwrap_err();
+        assert!(
+            non_object.contains("JSON object"),
+            "expected JSON object error, got: {non_object}"
+        );
+
+        for raw_missing in [
+            r#"{"name":"whizz","other":"truncated…"#,
+            r#"{"folder":"/tmp/repo","message":123…"#,
+            "not json at all",
+        ] {
+            let err = parse_tell_input(raw_missing).unwrap_err();
+            assert!(
+                err.contains("message") && err.contains("missing"),
+                "expected missing raw message error for {raw_missing}, got: {err}"
+            );
+        }
+
+        let valid = parse_tell_input(r#"{"name":"whizz","message":"hello"}"#).unwrap();
+        assert_eq!(valid.name.as_deref(), Some("whizz"));
+        assert_eq!(valid.folder, None);
+        assert_eq!(valid.message, "hello");
+
+        let truncated_valid =
+            parse_tell_input(r#"{"name":"whizz","message":"hello world…"#).unwrap();
+        assert_eq!(truncated_valid.name.as_deref(), Some("whizz"));
+        assert_eq!(truncated_valid.message, "hello world");
     }
 }
