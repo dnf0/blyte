@@ -1724,6 +1724,8 @@ fn finalize_raw_job(
         &raw.task,
     );
 
+    let mut problems = raw.problems;
+
     let mut plan_file_stamp = None;
     let task_content = if let (Some(ref p_str), Some(ref t_title)) = (&plan, &prompt_task_title) {
         let p_path = if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
@@ -1734,17 +1736,25 @@ fn finalize_raw_job(
         let (cached_stamp, cached_plan) = plan_cache
             .entry(p_path.clone())
             .or_insert_with(|| (file_stamp(&p_path), std::fs::read_to_string(&p_path).ok()));
-        plan_file_stamp = Some((p_path, *cached_stamp));
+        plan_file_stamp = Some((p_path.clone(), *cached_stamp));
         if let Some(plan_text) = cached_plan {
-            extract_task_from_plan(plan_text, t_title).unwrap_or_else(|| raw.task.clone())
+            match extract_task_from_plan(plan_text, t_title) {
+                Some(section) => section,
+                None => {
+                    problems.push(format!(
+                        "{}: missing task '{}' in plan",
+                        p_path.display(),
+                        t_title
+                    ));
+                    String::new()
+                }
+            }
         } else {
             raw.task.clone()
         }
     } else {
         raw.task.clone()
     };
-
-    let mut problems = raw.problems;
 
     let mut file_tags = raw.file_tags.clone();
     if let OptionalFile::Ok(arr) = read_optional_json::<Vec<String>>(&raw.tags_path, &mut problems)
@@ -2079,11 +2089,14 @@ fn collect_wt_dir_jobs_with_caches(
     job_cache: &Mutex<FinishedJobCacheMap>,
     metrics: &mut WtCollectMetrics,
     out_jobs: &mut Vec<Job>,
-) {
-    let repo = wt_dir
-        .parent()
-        .map(repo_name)
-        .unwrap_or_else(|| "unknown".to_string());
+) -> Result<(), String> {
+    let Some(parent) = wt_dir.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err(format!(
+            "cannot determine repo name: worktree directory '{}' has no parent directory",
+            wt_dir.display()
+        ));
+    };
+    let repo = repo_name(parent);
     let listing = load_wt_listing_with_cache(listing_cache, wt_dir, now_sys, metrics);
 
     for entry in listing.iter() {
@@ -2367,6 +2380,7 @@ fn collect_wt_dir_jobs_with_caches(
             out_jobs.push(job);
         }
     }
+    Ok(())
 }
 
 fn sort_jobs(jobs: &mut [Job]) {
@@ -2401,7 +2415,7 @@ pub(crate) fn collect_jobs_for_root(root: &Path, now: u64, hours: u64) -> Vec<Jo
     let mut plan_cache = PlanFileCache::new();
     let mut metrics = WtCollectMetrics::default();
     let mut jobs = Vec::new();
-    collect_wt_dir_jobs_with_caches(
+    if let Err(err) = collect_wt_dir_jobs_with_caches(
         &wt_dir,
         now,
         cutoff,
@@ -2413,7 +2427,9 @@ pub(crate) fn collect_jobs_for_root(root: &Path, now: u64, hours: u64) -> Vec<Jo
         finished_job_cache(),
         &mut metrics,
         &mut jobs,
-    );
+    ) {
+        panic!("{err}");
+    }
     sort_jobs(&mut jobs);
     jobs
 }
@@ -2446,7 +2462,7 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
     }
 
     for wt_dir in &wt_dirs {
-        collect_wt_dir_jobs_with_caches(
+        if let Err(err) = collect_wt_dir_jobs_with_caches(
             wt_dir,
             now,
             cutoff,
@@ -2458,7 +2474,9 @@ pub fn collect_jobs(src: &Sources, now: u64) -> Vec<Job> {
             finished_job_cache(),
             &mut metrics,
             &mut jobs,
-        );
+        ) {
+            panic!("{err}");
+        }
     }
 
     let mut raw_jobs = Vec::new();
@@ -3305,7 +3323,8 @@ mod tests {
             &job_cache,
             &mut m1,
             &mut jobs1,
-        );
+        )
+        .unwrap();
         assert_eq!(m1.dir_scans, 1);
         assert_eq!(m1.finished_job_cache_hits, 0);
         assert_eq!(m1.finished_job_parses, 2);
@@ -3333,7 +3352,8 @@ mod tests {
             &job_cache,
             &mut m2,
             &mut jobs2,
-        );
+        )
+        .unwrap();
         assert_eq!(m2.dir_scans, 0);
         assert_eq!(m2.finished_job_cache_hits, 1);
         assert_eq!(m2.finished_job_parses, 1);
@@ -3354,7 +3374,8 @@ mod tests {
             &job_cache,
             &mut m_window,
             &mut jobs_window,
-        );
+        )
+        .unwrap();
         assert_eq!(m_window.dir_scans, 1);
         assert_eq!(m_window.finished_job_cache_hits, 1);
         assert_eq!(m_window.finished_job_parses, 1);
@@ -3395,7 +3416,8 @@ mod tests {
             &job_cache,
             &mut m3,
             &mut jobs3,
-        );
+        )
+        .unwrap();
         assert_eq!(m3.finished_job_cache_hits, 0);
         assert_eq!(m3.finished_job_parses, 2);
         assert_eq!(
@@ -3421,7 +3443,8 @@ mod tests {
             &job_cache,
             &mut m4,
             &mut jobs4,
-        );
+        )
+        .unwrap();
         assert_eq!(m4.dir_scans, 1);
         assert_eq!(m4.finished_job_cache_hits, 1);
         assert_eq!(m4.finished_job_parses, 2);
@@ -3445,10 +3468,47 @@ mod tests {
             &job_cache,
             &mut m5,
             &mut jobs5,
-        );
+        )
+        .unwrap();
         assert_eq!(m5.dir_scans, 0);
         assert_eq!(m5.finished_job_cache_hits, 2);
         assert_eq!(m5.finished_job_parses, 1);
         assert_eq!(jobs5.len(), 3);
+    }
+
+    #[test]
+    fn collect_wt_dir_jobs_fails_when_wt_dir_has_no_parent() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let cutoff = now.saturating_sub(24 * 3600);
+        let listing_cache = Mutex::new(WtListingCacheMap::new());
+        let job_cache = Mutex::new(FinishedJobCacheMap::new());
+
+        for bad_dir in [Path::new("/"), Path::new(""), Path::new(".wt")] {
+            let mut metrics = WtCollectMetrics::default();
+            let mut jobs = Vec::new();
+            let err = collect_wt_dir_jobs_with_caches(
+                bad_dir,
+                now,
+                cutoff,
+                SystemTime::now(),
+                false,
+                &mut HashSet::new(),
+                &mut PlanFileCache::new(),
+                &listing_cache,
+                &job_cache,
+                &mut metrics,
+                &mut jobs,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("parent directory") && err.contains(&bad_dir.display().to_string()),
+                "expected error naming missing parent directory for '{}', got: {err}",
+                bad_dir.display()
+            );
+            assert!(jobs.is_empty());
+        }
     }
 }
