@@ -3529,3 +3529,697 @@ fn test_clean_prunes_stale_land_target_and_sccache_sweeps_passed_and_truncates_c
         ".wt/sccache idle > 14 days must be pruned automatically"
     );
 }
+
+#[test]
+fn test_clean_auto_archives_cold_run_and_protects_ineligible_runs() {
+    let repo = init_repo();
+    let root = repo.path();
+    let wt_dir = root.join(".wt");
+    std::fs::create_dir_all(wt_dir.join("tasks")).unwrap();
+    std::fs::create_dir_all(wt_dir.join("combined")).unwrap();
+
+    for &ext in blyte_cli::clean::RUN_ARTIFACT_EXTENSIONS {
+        if ext == "hold.json" {
+            continue;
+        }
+        let path = wt_dir.join(format!("COLD1.{ext}"));
+        let content = match ext {
+            "start.json" => serde_json::json!({
+                "id": "COLD1",
+                "pid": 999999,
+                "started_at": 1_700_000_000u64,
+            })
+            .to_string(),
+            "json" | "report.json" => serde_json::json!({
+                "id": "COLD1",
+                "outcome": "verified",
+            })
+            .to_string(),
+            _ => format!("sidecar-{ext}"),
+        };
+        write_file(&path, &content);
+        set_file_mtime_days_ago(&path, 20);
+    }
+    let cold_task = wt_dir.join("tasks/COLD1.md");
+    write_file(&cold_task, "# cold task\n");
+    set_file_mtime_days_ago(&cold_task, 20);
+
+    let active_wt = wt_dir.join("WITH_WT");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wip/WITH_WT",
+            active_wt.to_str().unwrap(),
+        ],
+    );
+    write_file(&active_wt.join("dirty.txt"), "uncommitted\n");
+    write_file(
+        &wt_dir.join("WITH_WT.start.json"),
+        &serde_json::json!({ "id": "WITH_WT", "pid": 999999, "started_at": 1_700_000_000u64 })
+            .to_string(),
+    );
+    write_file(
+        &wt_dir.join("WITH_WT.json"),
+        &serde_json::json!({ "outcome": "verified" }).to_string(),
+    );
+    set_file_mtime_days_ago(&wt_dir.join("WITH_WT.start.json"), 20);
+    set_file_mtime_days_ago(&wt_dir.join("WITH_WT.json"), 20);
+
+    write_file(
+        &wt_dir.join("LIVE1.start.json"),
+        &serde_json::json!({
+            "id": "LIVE1",
+            "pid": std::process::id(),
+            "started_at": 1_700_000_000u64,
+        })
+        .to_string(),
+    );
+    write_file(
+        &wt_dir.join("LIVE1.json"),
+        &serde_json::json!({ "outcome": "verified" }).to_string(),
+    );
+    set_file_mtime_days_ago(&wt_dir.join("LIVE1.start.json"), 20);
+    set_file_mtime_days_ago(&wt_dir.join("LIVE1.json"), 20);
+
+    write_file(
+        &wt_dir.join("HELD1.start.json"),
+        &serde_json::json!({ "id": "HELD1", "pid": 999999, "started_at": 1_700_000_000u64 })
+            .to_string(),
+    );
+    write_file(
+        &wt_dir.join("HELD1.json"),
+        &serde_json::json!({ "outcome": "verified" }).to_string(),
+    );
+    write_file(
+        &wt_dir.join("HELD1.hold.json"),
+        &serde_json::json!({ "note": "keep", "ts": 1_700_000_000u64 }).to_string(),
+    );
+    set_file_mtime_days_ago(&wt_dir.join("HELD1.start.json"), 20);
+    set_file_mtime_days_ago(&wt_dir.join("HELD1.json"), 20);
+    set_file_mtime_days_ago(&wt_dir.join("HELD1.hold.json"), 20);
+
+    write_file(
+        &wt_dir.join("OPEN_REQ.start.json"),
+        &serde_json::json!({
+            "id": "OPEN_REQ",
+            "pid": 999999,
+            "started_at": 1_700_000_000u64,
+            "request": "req-open-start",
+        })
+        .to_string(),
+    );
+    write_file(
+        &wt_dir.join("OPEN_REQ.json"),
+        &serde_json::json!({ "outcome": "verified" }).to_string(),
+    );
+    set_file_mtime_days_ago(&wt_dir.join("OPEN_REQ.start.json"), 20);
+    set_file_mtime_days_ago(&wt_dir.join("OPEN_REQ.json"), 20);
+
+    write_file(
+        &wt_dir.join("OPEN_COMB.start.json"),
+        &serde_json::json!({
+            "id": "OPEN_COMB",
+            "pid": 999999,
+            "started_at": 1_700_000_000u64,
+        })
+        .to_string(),
+    );
+    write_file(
+        &wt_dir.join("OPEN_COMB.json"),
+        &serde_json::json!({ "outcome": "verified" }).to_string(),
+    );
+    set_file_mtime_days_ago(&wt_dir.join("OPEN_COMB.start.json"), 20);
+    set_file_mtime_days_ago(&wt_dir.join("OPEN_COMB.json"), 20);
+    let head = git(root, &["rev-parse", "HEAD"]);
+    write_file(
+        &wt_dir.join("combined/req-comb-open.json"),
+        &serde_json::json!({
+            "request": "req-comb-open",
+            "branch": "blyte/req-comb-open",
+            "base": head,
+            "runs": [{ "id": "OPEN_COMB", "tip": head }],
+            "commits": [],
+            "state": "combined",
+        })
+        .to_string(),
+    );
+    write_file(
+        &wt_dir.join("combined/req-comb-open.published.json"),
+        &serde_json::json!({
+            "pushed_commit": head,
+            "pull_request_url": "https://example.com/pr/1",
+        })
+        .to_string(),
+    );
+    set_file_mtime_days_ago(&wt_dir.join("combined/req-comb-open.json"), 20);
+    set_file_mtime_days_ago(&wt_dir.join("combined/req-comb-open.published.json"), 20);
+
+    write_file(
+        &wt_dir.join("RECENT1.start.json"),
+        &serde_json::json!({ "id": "RECENT1", "pid": 999999, "started_at": 1_700_000_000u64 })
+            .to_string(),
+    );
+    write_file(
+        &wt_dir.join("RECENT1.json"),
+        &serde_json::json!({ "outcome": "verified" }).to_string(),
+    );
+    set_file_mtime_days_ago(&wt_dir.join("RECENT1.start.json"), 2);
+    set_file_mtime_days_ago(&wt_dir.join("RECENT1.json"), 2);
+
+    let out = blyte_output(root, &["clean"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "clean failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("archived 1 cold run into .wt/archive/"),
+        "expected archival summary line in stdout: {stdout}"
+    );
+
+    let archived_dir = blyte_cli::clean::find_archived_run_dir(&wt_dir, "COLD1")
+        .expect("COLD1 should be archived");
+    assert!(archived_dir.starts_with(wt_dir.join("archive")));
+    assert_eq!(
+        archived_dir.file_name().and_then(|n| n.to_str()),
+        Some("COLD1")
+    );
+    for &ext in blyte_cli::clean::RUN_ARTIFACT_EXTENSIONS {
+        if ext == "hold.json" {
+            continue;
+        }
+        assert!(
+            !wt_dir.join(format!("COLD1.{ext}")).exists(),
+            "flat COLD1.{ext} should be moved"
+        );
+        assert!(
+            archived_dir.join(format!("COLD1.{ext}")).is_file(),
+            "archived COLD1.{ext} should exist"
+        );
+    }
+    assert!(!cold_task.exists(), ".wt/tasks/COLD1.md should be moved");
+    assert!(
+        archived_dir.join("tasks/COLD1.md").is_file(),
+        "archived tasks/COLD1.md should exist"
+    );
+
+    for protected in [
+        "WITH_WT",
+        "LIVE1",
+        "HELD1",
+        "OPEN_REQ",
+        "OPEN_COMB",
+        "RECENT1",
+    ] {
+        assert!(
+            wt_dir.join(format!("{protected}.start.json")).is_file(),
+            "ineligible run {protected} must remain in flat .wt"
+        );
+        assert!(
+            blyte_cli::clean::find_archived_run_dir(&wt_dir, protected).is_none(),
+            "ineligible run {protected} must not be archived"
+        );
+    }
+    assert!(
+        wt_dir.join("combined/req-comb-open.json").is_file(),
+        "open request must remain in .wt/combined"
+    );
+}
+
+#[test]
+fn test_clean_archives_completed_requests_after_constituent_runs_archived() {
+    let repo = init_repo();
+    let root = repo.path();
+    let wt_dir = root.join(".wt");
+    let combined_dir = wt_dir.join("combined");
+    std::fs::create_dir_all(&combined_dir).unwrap();
+    let head = git(root, &["rev-parse", "HEAD"]);
+
+    let setup_run = |id: &str, request: &str, days: u64, held: bool| {
+        let start = wt_dir.join(format!("{id}.start.json"));
+        let summary = wt_dir.join(format!("{id}.json"));
+        write_file(
+            &start,
+            &serde_json::json!({
+                "id": id,
+                "pid": 999999,
+                "started_at": 1_700_000_000u64,
+                "request": request,
+            })
+            .to_string(),
+        );
+        write_file(
+            &summary,
+            &serde_json::json!({ "id": id, "outcome": "verified" }).to_string(),
+        );
+        set_file_mtime_days_ago(&start, days);
+        set_file_mtime_days_ago(&summary, days);
+        if held {
+            let hold = wt_dir.join(format!("{id}.hold.json"));
+            write_file(&hold, r#"{"note":"hold","ts":1700000000}"#);
+            set_file_mtime_days_ago(&hold, days);
+        }
+    };
+
+    setup_run("LAND_R1", "req-landed", 20, false);
+    write_file(
+        &combined_dir.join("req-landed.json"),
+        &serde_json::json!({
+            "request": "req-landed",
+            "branch": "blyte/req-landed",
+            "base": head,
+            "runs": [{ "id": "LAND_R1", "tip": head }],
+            "commits": [],
+            "state": "combined",
+        })
+        .to_string(),
+    );
+    write_file(
+        &combined_dir.join("req-landed.attempt.json"),
+        &serde_json::json!({
+            "runs": [{ "id": "LAND_R1", "tip": head }],
+            "result": "combined",
+            "reported": true,
+        })
+        .to_string(),
+    );
+    write_file(
+        &combined_dir.join("req-landed.published.json"),
+        &serde_json::json!({ "landed_head": head }).to_string(),
+    );
+    for ext in ["json", "attempt.json", "published.json"] {
+        set_file_mtime_days_ago(&combined_dir.join(format!("req-landed.{ext}")), 20);
+    }
+
+    setup_run("ARC_R1", "req-archived", 20, false);
+    write_file(
+        &combined_dir.join("req-archived.json"),
+        &serde_json::json!({
+            "request": "req-archived",
+            "branch": "blyte/req-archived",
+            "base": head,
+            "runs": [{ "id": "ARC_R1", "tip": head }],
+            "commits": [],
+            "state": "combined",
+        })
+        .to_string(),
+    );
+    write_file(
+        &combined_dir.join("req-archived.published.json"),
+        &serde_json::json!({ "archived_at": 1_700_000_000u64 }).to_string(),
+    );
+    for ext in ["json", "published.json"] {
+        set_file_mtime_days_ago(&combined_dir.join(format!("req-archived.{ext}")), 20);
+    }
+
+    setup_run("PART_OLD", "req-partial", 20, false);
+    setup_run("PART_HELD", "req-partial", 20, true);
+    write_file(
+        &combined_dir.join("req-partial.json"),
+        &serde_json::json!({
+            "request": "req-partial",
+            "branch": "blyte/req-partial",
+            "base": head,
+            "runs": [
+                { "id": "PART_OLD", "tip": head },
+                { "id": "PART_HELD", "tip": head },
+            ],
+            "commits": [],
+            "state": "combined",
+        })
+        .to_string(),
+    );
+    write_file(
+        &combined_dir.join("req-partial.published.json"),
+        &serde_json::json!({ "landed_head": head }).to_string(),
+    );
+    for ext in ["json", "published.json"] {
+        set_file_mtime_days_ago(&combined_dir.join(format!("req-partial.{ext}")), 20);
+    }
+
+    let stats1 = blyte_cli::clean::clean_repo(root, 14, false, None, true);
+    assert!(!stats1.had_errors);
+    assert_eq!(stats1.archived_runs, 3);
+    assert_eq!(stats1.archived_requests, 2);
+
+    assert!(blyte_cli::clean::find_archived_run_dir(&wt_dir, "LAND_R1").is_some());
+    assert!(blyte_cli::clean::find_archived_run_dir(&wt_dir, "ARC_R1").is_some());
+    assert!(blyte_cli::clean::find_archived_run_dir(&wt_dir, "PART_OLD").is_some());
+    assert!(
+        wt_dir.join("PART_HELD.start.json").is_file(),
+        "held constituent run must remain in flat .wt"
+    );
+
+    assert!(!combined_dir.join("req-landed.json").exists());
+    assert!(!combined_dir.join("req-landed.attempt.json").exists());
+    assert!(!combined_dir.join("req-landed.published.json").exists());
+    assert!(!combined_dir.join("req-archived.json").exists());
+    assert!(!combined_dir.join("req-archived.published.json").exists());
+
+    assert!(
+        combined_dir.join("req-partial.json").is_file()
+            && combined_dir.join("req-partial.published.json").is_file(),
+        "completed request must not be archived while a constituent run remains in flat .wt"
+    );
+
+    let archive_root = wt_dir.join("archive");
+    let month_dir = std::fs::read_dir(&archive_root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.is_dir())
+        .expect("archive month dir");
+    let archived_combined = month_dir.join("combined");
+    assert!(archived_combined.join("req-landed.json").is_file());
+    assert!(archived_combined.join("req-landed.attempt.json").is_file());
+    assert!(archived_combined
+        .join("req-landed.published.json")
+        .is_file());
+    assert!(archived_combined.join("req-archived.json").is_file());
+    assert!(archived_combined
+        .join("req-archived.published.json")
+        .is_file());
+
+    std::fs::remove_file(wt_dir.join("PART_HELD.hold.json")).unwrap();
+    let stats2 = blyte_cli::clean::clean_repo(root, 14, false, None, true);
+    assert!(!stats2.had_errors);
+    assert_eq!(stats2.archived_runs, 1);
+    assert_eq!(stats2.archived_requests, 1);
+    assert!(!combined_dir.join("req-partial.json").exists());
+    assert!(!combined_dir.join("req-partial.published.json").exists());
+    assert!(archived_combined.join("req-partial.json").is_file());
+    assert!(archived_combined
+        .join("req-partial.published.json")
+        .is_file());
+}
+
+#[test]
+fn test_clean_sweeps_old_transient_logs_and_stale_combine_locks() {
+    let repo = init_repo();
+    let root = repo.path();
+    let wt_dir = root.join(".wt");
+    std::fs::create_dir_all(&wt_dir).unwrap();
+
+    let old_logs = [
+        "bash-old1.log",
+        "land-10.check.log",
+        "land-10.setup.log",
+        "init-42.setup.log",
+        "combine-req1.setup.log",
+    ];
+    let recent_logs = [
+        "bash-new1.log",
+        "land-11.check.log",
+        "land-11.setup.log",
+        "init-43.setup.log",
+        "combine-req2.setup.log",
+    ];
+
+    for name in old_logs {
+        let p = wt_dir.join(name);
+        write_file(&p, "old transient log payload\n");
+        set_file_mtime_days_ago(&p, 20);
+    }
+    for name in recent_logs {
+        let p = wt_dir.join(name);
+        write_file(&p, "recent transient log payload\n");
+        set_file_mtime_days_ago(&p, 2);
+    }
+
+    let stale_lock = wt_dir.join("combine-stale.lock");
+    write_file(&stale_lock, "999999\n");
+    set_file_mtime_days_ago(&stale_lock, 20);
+
+    let recent_lock = wt_dir.join("combine-recent.lock");
+    write_file(&recent_lock, "999999\n");
+    set_file_mtime_days_ago(&recent_lock, 2);
+
+    let active_lock_path = wt_dir.join("combine-active.lock");
+    let _active_lock_guard = blyte_cli::clean::try_acquire_worktree_lock(&active_lock_path)
+        .unwrap()
+        .expect("acquire active combine lock");
+    set_file_mtime_days_ago(&active_lock_path, 20);
+
+    let haswt_dir = wt_dir.join("combine-haswt");
+    std::fs::create_dir_all(&haswt_dir).unwrap();
+    let haswt_lock = wt_dir.join("combine-haswt.lock");
+    write_file(&haswt_lock, "999999\n");
+    set_file_mtime_days_ago(&haswt_lock, 20);
+
+    let out = blyte_output(root, &["clean"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "clean failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("removed 6 old transient logs/locks"),
+        "expected swept transient summary in stdout: {stdout}"
+    );
+
+    for name in old_logs {
+        assert!(!wt_dir.join(name).exists(), "{name} should be swept");
+    }
+    assert!(!stale_lock.exists(), "stale combine lock should be swept");
+
+    for name in recent_logs {
+        assert!(wt_dir.join(name).is_file(), "recent {name} must be kept");
+    }
+    assert!(recent_lock.is_file(), "recent combine lock must be kept");
+    assert!(
+        active_lock_path.is_file(),
+        "actively locked combine lock must be kept"
+    );
+    assert!(
+        haswt_lock.is_file(),
+        "combine lock whose combine-<req> worktree exists must be kept"
+    );
+}
+
+#[test]
+fn test_clean_dry_run_leaves_cold_runs_requests_and_logs_untouched() {
+    let repo = init_repo();
+    let root = repo.path();
+    let wt_dir = root.join(".wt");
+    let combined_dir = wt_dir.join("combined");
+    std::fs::create_dir_all(&combined_dir).unwrap();
+    let head = git(root, &["rev-parse", "HEAD"]);
+
+    write_file(
+        &wt_dir.join("DRY1.start.json"),
+        &serde_json::json!({
+            "id": "DRY1",
+            "pid": 999999,
+            "started_at": 1_700_000_000u64,
+            "request": "req-dry",
+        })
+        .to_string(),
+    );
+    write_file(
+        &wt_dir.join("DRY1.json"),
+        &serde_json::json!({ "id": "DRY1", "outcome": "verified" }).to_string(),
+    );
+    set_file_mtime_days_ago(&wt_dir.join("DRY1.start.json"), 20);
+    set_file_mtime_days_ago(&wt_dir.join("DRY1.json"), 20);
+
+    write_file(
+        &combined_dir.join("req-dry.json"),
+        &serde_json::json!({
+            "request": "req-dry",
+            "branch": "blyte/req-dry",
+            "base": head,
+            "runs": [{ "id": "DRY1", "tip": head }],
+            "commits": [],
+            "state": "combined",
+        })
+        .to_string(),
+    );
+    write_file(
+        &combined_dir.join("req-dry.published.json"),
+        &serde_json::json!({ "landed_head": head }).to_string(),
+    );
+    set_file_mtime_days_ago(&combined_dir.join("req-dry.json"), 20);
+    set_file_mtime_days_ago(&combined_dir.join("req-dry.published.json"), 20);
+
+    let old_log = wt_dir.join("bash-dry.log");
+    write_file(&old_log, "dry log\n");
+    set_file_mtime_days_ago(&old_log, 20);
+
+    let out = blyte_output(root, &["clean", "--dry-run"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "clean --dry-run failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("would archive 1 cold run and 1 completed request into .wt/archive/"),
+        "expected dry-run archive report in stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("would remove 1 old transient log/lock"),
+        "expected dry-run transient sweep report in stdout: {stdout}"
+    );
+
+    assert!(
+        !wt_dir.join("archive").exists(),
+        "--dry-run must not create .wt/archive"
+    );
+    assert!(wt_dir.join("DRY1.start.json").is_file());
+    assert!(wt_dir.join("DRY1.json").is_file());
+    assert!(combined_dir.join("req-dry.json").is_file());
+    assert!(combined_dir.join("req-dry.published.json").is_file());
+    assert!(old_log.is_file());
+}
+
+#[test]
+fn test_status_and_review_cold_read_fallback_finds_archived_run() {
+    let repo = init_repo();
+    let root = repo.path();
+    let wt_dir = root.join(".wt");
+    std::fs::create_dir_all(&wt_dir).unwrap();
+
+    write_file(
+        &wt_dir.join("ARCH_CODE.start.json"),
+        &serde_json::json!({
+            "id": "ARCH_CODE",
+            "pid": 999999,
+            "started_at": 1_700_000_000u64,
+        })
+        .to_string(),
+    );
+    write_file(
+        &wt_dir.join("ARCH_CODE.json"),
+        &serde_json::json!({
+            "id": "ARCH_CODE",
+            "outcome": "verified",
+            "turns": 3,
+            "cost_usd": 0.12,
+            "final_message": "implemented feature cleanly",
+        })
+        .to_string(),
+    );
+    write_file(
+        &wt_dir.join("ARCH_CODE.report.json"),
+        &serde_json::json!({
+            "outcome": "verified",
+            "turns": 3,
+            "cost_usd": 0.12,
+            "duration_seconds": 45.0,
+            "final_message": "implemented feature cleanly",
+        })
+        .to_string(),
+    );
+    write_file(
+        &wt_dir.join("ARCH_CODE.log"),
+        "[Turn 3]\n● bash cargo test -> exit 0\n✓ Gate passed\n",
+    );
+    for ext in ["start.json", "json", "report.json", "log"] {
+        set_file_mtime_days_ago(&wt_dir.join(format!("ARCH_CODE.{ext}")), 20);
+    }
+
+    write_file(
+        &wt_dir.join("ARCH_RES.start.json"),
+        &serde_json::json!({
+            "id": "ARCH_RES",
+            "pid": 999999,
+            "started_at": 1_700_000_000u64,
+            "research": true,
+        })
+        .to_string(),
+    );
+    write_file(
+        &wt_dir.join("ARCH_RES.json"),
+        &serde_json::json!({
+            "id": "ARCH_RES",
+            "outcome": "verified",
+            "final_message": "research complete",
+        })
+        .to_string(),
+    );
+    write_file(
+        &wt_dir.join("ARCH_RES.report.json"),
+        &serde_json::json!({
+            "outcome": "verified",
+            "turns": 2,
+            "final_message": "research complete",
+        })
+        .to_string(),
+    );
+    write_file(
+        &wt_dir.join("ARCH_RES.report.md"),
+        "# Findings\nArchived research findings body.\n",
+    );
+    for ext in ["start.json", "json", "report.json", "report.md"] {
+        set_file_mtime_days_ago(&wt_dir.join(format!("ARCH_RES.{ext}")), 20);
+    }
+
+    let clean_out = blyte_output(root, &["clean"]);
+    assert!(
+        clean_out.status.success(),
+        "clean failed: {}",
+        String::from_utf8_lossy(&clean_out.stderr)
+    );
+    assert!(!wt_dir.join("ARCH_CODE.start.json").exists());
+    assert!(!wt_dir.join("ARCH_RES.start.json").exists());
+
+    let status_out = blyte_output(root, &["status", "ARCH_CODE", "--json"]);
+    let status_stdout = String::from_utf8_lossy(&status_out.stdout);
+    let status_stderr = String::from_utf8_lossy(&status_out.stderr);
+    assert!(
+        status_out.status.success(),
+        "blyte status ARCH_CODE failed: stdout={status_stdout} stderr={status_stderr}"
+    );
+    let status_val: serde_json::Value = serde_json::from_str(&status_stdout).unwrap();
+    assert_eq!(status_val["id"], "ARCH_CODE");
+    assert_eq!(status_val["state"], "finished");
+    assert_eq!(status_val["turn"], 3);
+    assert_eq!(status_val["gate_passed"], true);
+    assert_eq!(status_val["outcome"], "verified");
+    assert_eq!(status_val["final_message"], "implemented feature cleanly");
+
+    let review_code_out = blyte_output(root, &["review", "ARCH_CODE"]);
+    let review_code_stdout = String::from_utf8_lossy(&review_code_out.stdout);
+    let review_code_stderr = String::from_utf8_lossy(&review_code_out.stderr);
+    assert!(
+        review_code_out.status.success(),
+        "blyte review ARCH_CODE failed: stdout={review_code_stdout} stderr={review_code_stderr}"
+    );
+    assert!(
+        review_code_stdout.contains("outcome: verified"),
+        "{review_code_stdout}"
+    );
+    assert!(
+        review_code_stdout.contains("final_message: implemented feature cleanly"),
+        "{review_code_stdout}"
+    );
+    assert!(
+        review_code_stdout.contains("(worktree removed)"),
+        "{review_code_stdout}"
+    );
+    assert!(
+        !wt_dir.join("ARCH_CODE.checks.json").exists(),
+        "read-only review fallback must not write checks file back into flat .wt"
+    );
+
+    let review_res_out = blyte_output(root, &["review", "ARCH_RES"]);
+    let review_res_stdout = String::from_utf8_lossy(&review_res_out.stdout);
+    let review_res_stderr = String::from_utf8_lossy(&review_res_out.stderr);
+    assert!(
+        review_res_out.status.success(),
+        "blyte review ARCH_RES failed: stdout={review_res_stdout} stderr={review_res_stderr}"
+    );
+    assert!(
+        review_res_stdout.contains("Archived research findings body."),
+        "{review_res_stdout}"
+    );
+    assert!(
+        !wt_dir.join("ARCH_RES.checks.json").exists(),
+        "read-only review fallback must not write checks file back into flat .wt"
+    );
+}

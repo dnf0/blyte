@@ -329,9 +329,9 @@ pub fn find_repo_root() -> Result<PathBuf, String> {
     }
 }
 
-/// Checks whether a run is a research run from its start file.
-pub fn is_research(root: &Path, id: &str) -> bool {
-    let start_path = root.join(".wt").join(format!("{id}.start.json"));
+/// Checks whether a run is a research run from its start file in `records_dir`.
+pub fn is_research_in(records_dir: &Path, id: &str) -> bool {
+    let start_path = records_dir.join(format!("{id}.start.json"));
     if let Ok(s) = std::fs::read_to_string(&start_path) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&s) {
             return val
@@ -341,6 +341,11 @@ pub fn is_research(root: &Path, id: &str) -> bool {
         }
     }
     false
+}
+
+/// Checks whether a run is a research run from its start file.
+pub fn is_research(root: &Path, id: &str) -> bool {
+    is_research_in(&root.join(".wt"), id)
 }
 
 /// Checks whether a worktree has uncommitted changes via `git status --porcelain`.
@@ -1990,6 +1995,10 @@ pub struct CleanRepoStats {
     pub removed_worktrees: usize,
     pub freed_bytes: u64,
     pub had_errors: bool,
+    pub archived_runs: usize,
+    pub archived_requests: usize,
+    pub archived_bytes: u64,
+    pub swept_transient_files: usize,
 }
 
 /// Default idle threshold in days for session worktrees.
@@ -3163,6 +3172,10 @@ fn clean_repo_internal(
     let mut removed_worktrees = 0;
     let mut freed_bytes = 0;
     let mut had_errors = false;
+    let mut archived_runs = 0;
+    let mut archived_requests = 0;
+    let mut archived_bytes = 0;
+    let mut swept_transient_files = 0;
     let mut needs_worktree_prune = false;
     let mut cwds_cache = process_cwds;
 
@@ -3713,6 +3726,29 @@ fn clean_repo_internal(
             had_errors = true;
         }
 
+        let (arc_runs, arc_reqs, arc_bytes, arc_err) = archive_cold_runs_and_requests(
+            root,
+            older_than_days,
+            skip_id,
+            cache_config.now,
+            dry_run,
+            quiet,
+        );
+        archived_runs += arc_runs;
+        archived_requests += arc_reqs;
+        archived_bytes += arc_bytes;
+        if arc_err {
+            had_errors = true;
+        }
+
+        let (swept_count, swept_freed, swept_err) =
+            sweep_old_transient_logs(root, older_than_days, cache_config.now, dry_run, quiet);
+        swept_transient_files += swept_count;
+        freed_bytes += swept_freed;
+        if swept_err {
+            had_errors = true;
+        }
+
         let (log_freed, log_err) =
             truncate_log_file_if_oversized(&wt_dir.join("clean.log"), CLEAN_LOG_MAX_BYTES, dry_run);
         freed_bytes += log_freed;
@@ -3732,7 +3768,809 @@ fn clean_repo_internal(
         removed_worktrees,
         freed_bytes,
         had_errors,
+        archived_runs,
+        archived_requests,
+        archived_bytes,
+        swept_transient_files,
     }
+}
+
+/// Canonical per-run sidecar extensions stored directly under `.wt/` as `<id>.<ext>`.
+///
+/// Ordered with `"start.json"` last so archival moves every other sidecar before renaming
+/// `<id>.start.json`, preventing concurrent readers from observing a half-moved run.
+pub const RUN_ARTIFACT_EXTENSIONS: &[&str] = &[
+    "json",
+    "report.json",
+    "report.md",
+    "log",
+    "setup.log",
+    "task.md",
+    "verdict.json",
+    "checks.json",
+    "model-review.json",
+    "fixround.json",
+    "fix.report.json",
+    "hold.json",
+    "reported.json",
+    "removed.json",
+    "refused.json",
+    "tags.json",
+    "edit.json",
+    "dispatch.out",
+    "edit-finish.out",
+    "start.json",
+];
+
+/// Collects all existing per-run artifact files for `id` under `wt_dir` (including
+/// `.wt/tasks/<id>.md` if present), returning `(source_path, archive_relative_path, size_bytes)`
+/// with `<id>.start.json` ordered strictly last.
+pub fn collect_run_artifacts(
+    wt_dir: &Path,
+    id: &str,
+) -> Result<Vec<(PathBuf, PathBuf, u64)>, String> {
+    let mut artifacts = Vec::new();
+    for &ext in RUN_ARTIFACT_EXTENSIONS {
+        if ext == "start.json" {
+            continue;
+        }
+        let file_name = format!("{id}.{ext}");
+        let src = wt_dir.join(&file_name);
+        match std::fs::symlink_metadata(&src) {
+            Ok(meta) => artifacts.push((src, PathBuf::from(file_name), meta.len())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("could not inspect {}: {e}", src.display())),
+        }
+    }
+
+    let task_file = wt_dir.join("tasks").join(format!("{id}.md"));
+    match std::fs::symlink_metadata(&task_file) {
+        Ok(meta) => artifacts.push((
+            task_file,
+            PathBuf::from("tasks").join(format!("{id}.md")),
+            meta.len(),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("could not inspect {}: {e}", task_file.display())),
+    }
+
+    let start_name = format!("{id}.start.json");
+    let start_src = wt_dir.join(&start_name);
+    match std::fs::symlink_metadata(&start_src) {
+        Ok(meta) => artifacts.push((start_src, PathBuf::from(start_name), meta.len())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("could not inspect {}: {e}", start_src.display())),
+    }
+
+    Ok(artifacts)
+}
+
+fn format_utc_year_month_secs(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}")
+}
+
+fn format_utc_year_month(ts: std::time::SystemTime) -> Result<String, String> {
+    let secs = unix_secs_from_system_time(ts)?;
+    Ok(format_utc_year_month_secs(secs))
+}
+
+fn is_safe_single_component(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains('\0')
+}
+
+fn dir_has_core_run_file(dir: &Path, id: &str) -> bool {
+    dir.is_dir()
+        && [
+            format!("{id}.start.json"),
+            format!("{id}.json"),
+            format!("{id}.report.json"),
+            format!("{id}.report.md"),
+            format!("{id}.log"),
+        ]
+        .iter()
+        .any(|name| dir.join(name).is_file())
+}
+
+/// Looks up an archived run directory for `id` under `<records_dir>/archive/*/<id>/`.
+///
+/// Intended strictly for explicit single-ID cold-read fallbacks (never called during poll loops).
+/// Returns the newest matching `<YYYY-MM>/<id>` (or `<YYYY-MM>/<id>-<n>` on same-month collision).
+pub fn find_archived_run_dir(records_dir: &Path, id: &str) -> Option<PathBuf> {
+    if !is_safe_single_component(id) {
+        return None;
+    }
+    let archive_root = records_dir.join("archive");
+    let entries = std::fs::read_dir(&archive_root).ok()?;
+    let mut buckets: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let ft = entry.file_type().ok()?;
+            if !ft.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().to_str()?.to_string();
+            Some((name, entry.path()))
+        })
+        .collect();
+    buckets.sort_by(|a, b| b.0.cmp(&a.0));
+
+    for (_, bucket_path) in buckets {
+        let base_dir = bucket_path.join(id);
+        let mut best_collision: Option<PathBuf> = None;
+        let mut suffix: u64 = 2;
+        loop {
+            let candidate = bucket_path.join(format!("{id}-{suffix}"));
+            if !candidate.exists() {
+                break;
+            }
+            if dir_has_core_run_file(&candidate, id) {
+                best_collision = Some(candidate);
+            }
+            suffix += 1;
+        }
+        if let Some(found) = best_collision {
+            return Some(found);
+        }
+        if dir_has_core_run_file(&base_dir, id) {
+            return Some(base_dir);
+        }
+    }
+    None
+}
+
+fn is_mtime_older_than_days(
+    mtime: std::time::SystemTime,
+    older_than_days: u64,
+    now: std::time::SystemTime,
+) -> bool {
+    if older_than_days == 0 {
+        return true;
+    }
+    let threshold = std::time::Duration::from_secs(older_than_days.saturating_mul(86_400));
+    now.duration_since(mtime).is_ok_and(|age| age > threshold)
+}
+
+fn run_finish_mtime(wt_dir: &Path, id: &str) -> Option<std::time::SystemTime> {
+    let mut newest: Option<std::time::SystemTime> = None;
+    for ext in ["json", "report.json", "start.json"] {
+        let path = wt_dir.join(format!("{id}.{ext}"));
+        if let Ok(mtime) = std::fs::metadata(&path).and_then(|m| m.modified()) {
+            if newest.is_none_or(|cur| mtime > cur) {
+                newest = Some(mtime);
+            }
+        }
+    }
+    newest
+}
+
+fn path_is_absent(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn resolve_run_archive_dest_dir(archive_month_dir: &Path, id: &str) -> PathBuf {
+    let base = archive_month_dir.join(id);
+    if !base.join(format!("{id}.start.json")).exists() {
+        return base;
+    }
+    let mut suffix: u64 = 2;
+    loop {
+        let candidate = archive_month_dir.join(format!("{id}-{suffix}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn archive_single_run_with_rename<F>(
+    wt_dir: &Path,
+    id: &str,
+    dest_dir: &Path,
+    mut rename_fn: F,
+) -> Result<(usize, u64), String>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    let artifacts = collect_run_artifacts(wt_dir, id)?;
+    if artifacts.is_empty() {
+        return Ok((0, 0));
+    }
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("could not create {}: {e}", dest_dir.display()))?;
+    let mut moved_files = 0usize;
+    let mut moved_bytes = 0u64;
+    for (src, rel, size) in artifacts {
+        let dst = dest_dir.join(&rel);
+        if let Some(parent) = dst.parent() {
+            if parent != dest_dir {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+            }
+        }
+        match rename_fn(&src, &dst) {
+            Ok(()) => {
+                moved_files += 1;
+                moved_bytes += size;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "could not rename {} to {}: {e}",
+                    src.display(),
+                    dst.display()
+                ));
+            }
+        }
+    }
+    Ok((moved_files, moved_bytes))
+}
+
+fn request_name_from_combined_file(name: &str) -> Option<&str> {
+    if let Some(req) = name.strip_suffix(".published.json") {
+        if !req.is_empty() {
+            return Some(req);
+        }
+    } else if let Some(req) = name.strip_suffix(".attempt.json") {
+        if !req.is_empty() {
+            return Some(req);
+        }
+    } else if let Some(req) = name.strip_suffix(".json") {
+        if !req.is_empty() {
+            return Some(req);
+        }
+    }
+    None
+}
+
+fn archive_cold_runs_and_requests(
+    root: &Path,
+    older_than_days: u64,
+    skip_id: Option<&str>,
+    now: std::time::SystemTime,
+    dry_run: bool,
+    quiet: bool,
+) -> (usize, usize, u64, bool) {
+    let wt_dir = root.join(".wt");
+    let entries = match std::fs::read_dir(&wt_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, 0, 0, false),
+        Err(e) => {
+            eprintln!("error: could not read {}: {e}", wt_dir.display());
+            return (0, 0, 0, true);
+        }
+    };
+
+    let mut had_errors = false;
+    let mut start_run_ids: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if let Some(id) = name_str.strip_suffix(".start.json") {
+            if !id.is_empty() && is_safe_single_component(id) {
+                start_run_ids.push(id.to_string());
+            }
+        }
+    }
+    start_run_ids.sort();
+
+    let combined_dir = wt_dir.join("combined");
+    let mut combined_requests: Vec<String> = Vec::new();
+    if let Ok(comb_entries) = std::fs::read_dir(&combined_dir) {
+        let mut seen_comb = HashSet::new();
+        for entry in comb_entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if let Some(req) = request_name_from_combined_file(name_str) {
+                if seen_comb.insert(req.to_string()) {
+                    combined_requests.push(req.to_string());
+                }
+            }
+        }
+    }
+    combined_requests.sort();
+
+    if start_run_ids.is_empty() && combined_requests.is_empty() {
+        return (0, 0, 0, false);
+    }
+
+    let mut start_records: HashMap<String, serde_json::Value> = HashMap::new();
+    let mut run_to_request: HashMap<String, String> = HashMap::new();
+    let mut all_requests: HashSet<String> = combined_requests.iter().cloned().collect();
+    let mut request_constituent_runs: HashMap<String, HashSet<String>> = HashMap::new();
+
+    for id in &start_run_ids {
+        if let Ok(Some(val)) = read_start_record(root, id) {
+            if let Some(req) = val
+                .get("request")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let req_owned = req.to_string();
+                all_requests.insert(req_owned.clone());
+                run_to_request.insert(id.clone(), req_owned.clone());
+                request_constituent_runs
+                    .entry(req_owned)
+                    .or_default()
+                    .insert(id.clone());
+            }
+            start_records.insert(id.clone(), val);
+        }
+    }
+
+    let mut active_requests: HashSet<String> = HashSet::new();
+    let mut unparseable_requests: HashSet<String> = HashSet::new();
+    for req in &all_requests {
+        match crate::requests::load_published_record(root, req) {
+            Ok(published) => {
+                if published.landed_head.is_none() && published.archived_at.is_none() {
+                    active_requests.insert(req.clone());
+                }
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                had_errors = true;
+                active_requests.insert(req.clone());
+                unparseable_requests.insert(req.clone());
+            }
+        }
+    }
+
+    let mut protected_run_ids_lower: HashSet<String> = HashSet::new();
+    for req in &combined_requests {
+        let is_active = active_requests.contains(req);
+        match crate::requests::load_combine_record(root, req) {
+            Ok(Some(rec)) => {
+                for r in &rec.runs {
+                    request_constituent_runs
+                        .entry(req.clone())
+                        .or_default()
+                        .insert(r.id.clone());
+                    if is_active {
+                        protected_run_ids_lower.insert(r.id.to_ascii_lowercase());
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("error: {err}");
+                had_errors = true;
+                unparseable_requests.insert(req.clone());
+            }
+        }
+        match crate::requests::load_attempt_record(root, req) {
+            Ok(Some(attempt)) => {
+                for r in &attempt.runs {
+                    request_constituent_runs
+                        .entry(req.clone())
+                        .or_default()
+                        .insert(r.id.clone());
+                    if is_active {
+                        protected_run_ids_lower.insert(r.id.to_ascii_lowercase());
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("error: {err}");
+                had_errors = true;
+                unparseable_requests.insert(req.clone());
+            }
+        }
+    }
+
+    let mut archived_runs = 0usize;
+    let mut archived_requests = 0usize;
+    let mut archived_bytes = 0u64;
+    let mut archived_run_ids_lower: HashSet<String> = HashSet::new();
+
+    for id in &start_run_ids {
+        if skip_id == Some(id.as_str()) {
+            continue;
+        }
+        if !path_is_absent(&wt_dir.join(id)) {
+            continue;
+        }
+        let Some(start_val) = start_records.get(id) else {
+            continue;
+        };
+        if !matches!(run_process_alive(start_val), Ok(false)) {
+            continue;
+        }
+        if !path_is_absent(&wt_dir.join(format!("{id}.hold.json"))) {
+            continue;
+        }
+        if protected_run_ids_lower.contains(&id.to_ascii_lowercase()) {
+            continue;
+        }
+        if let Some(req) = run_to_request.get(id) {
+            if active_requests.contains(req) {
+                continue;
+            }
+        }
+        let Some(finish_mtime) = run_finish_mtime(&wt_dir, id) else {
+            continue;
+        };
+        if !is_mtime_older_than_days(finish_mtime, older_than_days, now) {
+            continue;
+        }
+        let year_month = match format_utc_year_month(finish_mtime) {
+            Ok(ym) => ym,
+            Err(err) => {
+                eprintln!("error: could not archive run {id}: {err}");
+                had_errors = true;
+                continue;
+            }
+        };
+
+        if dry_run {
+            match collect_run_artifacts(&wt_dir, id) {
+                Ok(artifacts) if !artifacts.is_empty() => {
+                    let bytes: u64 = artifacts.iter().map(|(_, _, sz)| *sz).sum();
+                    archived_runs += 1;
+                    archived_bytes += bytes;
+                    archived_run_ids_lower.insert(id.to_ascii_lowercase());
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("error: could not archive run {id}: {err}");
+                    had_errors = true;
+                }
+            }
+        } else {
+            let month_dir = wt_dir.join("archive").join(&year_month);
+            let dest_dir = resolve_run_archive_dest_dir(&month_dir, id);
+            match archive_single_run_with_rename(&wt_dir, id, &dest_dir, |src, dst| {
+                std::fs::rename(src, dst)
+            }) {
+                Ok((moved_files, moved_bytes)) if moved_files > 0 => {
+                    archived_runs += 1;
+                    archived_bytes += moved_bytes;
+                    archived_run_ids_lower.insert(id.to_ascii_lowercase());
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("error: could not archive run {id}: {err}");
+                    had_errors = true;
+                }
+            }
+        }
+    }
+
+    let remaining_flat_run_ids_lower: HashSet<String> = start_run_ids
+        .iter()
+        .map(|id| id.to_ascii_lowercase())
+        .filter(|lower| !archived_run_ids_lower.contains(lower))
+        .collect();
+
+    for req in &combined_requests {
+        if active_requests.contains(req) || unparseable_requests.contains(req) {
+            continue;
+        }
+        if !path_is_absent(&wt_dir.join(format!("combine-{req}"))) {
+            continue;
+        }
+        let mut any_constituent_remaining = false;
+        if let Some(runs) = request_constituent_runs.get(req) {
+            for run_id in runs {
+                let lower = run_id.to_ascii_lowercase();
+                if remaining_flat_run_ids_lower.contains(&lower) {
+                    any_constituent_remaining = true;
+                    break;
+                }
+                if !dry_run
+                    && (!path_is_absent(&wt_dir.join(format!("{run_id}.start.json")))
+                        || !path_is_absent(&wt_dir.join(run_id)))
+                {
+                    any_constituent_remaining = true;
+                    break;
+                }
+            }
+        }
+        if any_constituent_remaining {
+            continue;
+        }
+
+        let pub_path = combined_dir.join(format!("{req}.published.json"));
+        let Ok(pub_mtime) = std::fs::metadata(&pub_path).and_then(|m| m.modified()) else {
+            continue;
+        };
+        if !is_mtime_older_than_days(pub_mtime, older_than_days, now) {
+            continue;
+        }
+        let year_month = match format_utc_year_month(pub_mtime) {
+            Ok(ym) => ym,
+            Err(err) => {
+                eprintln!("error: could not archive request {req}: {err}");
+                had_errors = true;
+                continue;
+            }
+        };
+
+        let mut req_files: Vec<(PathBuf, String, u64)> = Vec::new();
+        let mut inspect_err = false;
+        for ext in ["json", "attempt.json", "published.json"] {
+            let file_name = format!("{req}.{ext}");
+            let src = combined_dir.join(&file_name);
+            match std::fs::symlink_metadata(&src) {
+                Ok(meta) => req_files.push((src, file_name, meta.len())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    eprintln!("error: could not inspect {}: {e}", src.display());
+                    had_errors = true;
+                    inspect_err = true;
+                    break;
+                }
+            }
+        }
+        if inspect_err || req_files.is_empty() {
+            continue;
+        }
+
+        if dry_run {
+            let bytes: u64 = req_files.iter().map(|(_, _, sz)| *sz).sum();
+            archived_requests += 1;
+            archived_bytes += bytes;
+        } else {
+            let dest_dir = wt_dir.join("archive").join(&year_month).join("combined");
+            if let Err(e) = std::fs::create_dir_all(&dest_dir) {
+                eprintln!("error: could not create {}: {e}", dest_dir.display());
+                had_errors = true;
+                continue;
+            }
+            let mut req_moved_bytes = 0u64;
+            let mut req_failed = false;
+            for (src, file_name, size) in req_files {
+                let dst = dest_dir.join(&file_name);
+                match std::fs::rename(&src, &dst) {
+                    Ok(()) => {
+                        req_moved_bytes += size;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        eprintln!(
+                            "error: could not rename {} to {}: {e}",
+                            src.display(),
+                            dst.display()
+                        );
+                        had_errors = true;
+                        req_failed = true;
+                        break;
+                    }
+                }
+            }
+            if !req_failed {
+                archived_requests += 1;
+                archived_bytes += req_moved_bytes;
+            }
+        }
+    }
+
+    if !quiet && (archived_runs > 0 || archived_requests > 0) {
+        let verb = if dry_run { "would archive" } else { "archived" };
+        let runs_part = if archived_runs == 1 {
+            "1 cold run".to_string()
+        } else {
+            format!("{archived_runs} cold runs")
+        };
+        let reqs_part = if archived_requests == 1 {
+            "1 completed request".to_string()
+        } else {
+            format!("{archived_requests} completed requests")
+        };
+        let summary = match (archived_runs > 0, archived_requests > 0) {
+            (true, true) => format!("{runs_part} and {reqs_part}"),
+            (true, false) => runs_part,
+            (false, true) => reqs_part,
+            (false, false) => String::new(),
+        };
+        println!(
+            "{verb} {summary} into .wt/archive/ ({})",
+            format_size(archived_bytes)
+        );
+    }
+
+    (archived_runs, archived_requests, archived_bytes, had_errors)
+}
+
+enum TransientWtEntry {
+    Log,
+    CombineLock(String),
+}
+
+fn classify_transient_wt_entry(wt_dir: &Path, name: &str) -> Option<TransientWtEntry> {
+    if let Some(rest) = name
+        .strip_prefix("bash-")
+        .and_then(|s| s.strip_suffix(".log"))
+    {
+        if !rest.is_empty() {
+            let stem = name.strip_suffix(".log")?;
+            if path_is_absent(&wt_dir.join(format!("{stem}.start.json"))) {
+                return Some(TransientWtEntry::Log);
+            }
+        }
+        return None;
+    }
+    if let Some(rest) = name
+        .strip_prefix("land-")
+        .and_then(|s| s.strip_suffix(".check.log"))
+    {
+        if !rest.is_empty() {
+            return Some(TransientWtEntry::Log);
+        }
+        return None;
+    }
+    for prefix in ["land-", "init-", "combine-"] {
+        if let Some(rest) = name
+            .strip_prefix(prefix)
+            .and_then(|s| s.strip_suffix(".setup.log"))
+        {
+            if !rest.is_empty() {
+                let stem = name.strip_suffix(".setup.log")?;
+                if path_is_absent(&wt_dir.join(format!("{stem}.start.json"))) {
+                    return Some(TransientWtEntry::Log);
+                }
+            }
+            return None;
+        }
+    }
+    if let Some(req) = name
+        .strip_prefix("combine-")
+        .and_then(|s| s.strip_suffix(".lock"))
+    {
+        if !req.is_empty() {
+            return Some(TransientWtEntry::CombineLock(req.to_string()));
+        }
+    }
+    None
+}
+
+fn sweep_old_transient_logs(
+    root: &Path,
+    older_than_days: u64,
+    now: std::time::SystemTime,
+    dry_run: bool,
+    quiet: bool,
+) -> (usize, u64, bool) {
+    let wt_dir = root.join(".wt");
+    let entries = match std::fs::read_dir(&wt_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, 0, false),
+        Err(e) => {
+            eprintln!("error: could not read {}: {e}", wt_dir.display());
+            return (0, 0, true);
+        }
+    };
+
+    let mut candidates: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_string();
+            Some((name, entry.path()))
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut swept_count = 0usize;
+    let mut freed_bytes = 0u64;
+    let mut had_errors = false;
+
+    for (name, path) in candidates {
+        let Some(kind) = classify_transient_wt_entry(&wt_dir, &name) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Ok(mtime) = meta.modified() else {
+            continue;
+        };
+        if !is_mtime_older_than_days(mtime, older_than_days, now) {
+            continue;
+        }
+        let size = meta.len();
+
+        match kind {
+            TransientWtEntry::Log => {
+                if dry_run {
+                    swept_count += 1;
+                    freed_bytes += size;
+                } else {
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => {
+                            swept_count += 1;
+                            freed_bytes += size;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            eprintln!("error: could not remove {}: {e}", path.display());
+                            had_errors = true;
+                        }
+                    }
+                }
+            }
+            TransientWtEntry::CombineLock(req) => {
+                let combine_wt = wt_dir.join(format!("combine-{req}"));
+                if !path_is_absent(&combine_wt) {
+                    continue;
+                }
+                if dry_run {
+                    match is_worktree_lock_active(&path) {
+                        Ok(false) => {
+                            swept_count += 1;
+                            freed_bytes += size;
+                        }
+                        Ok(true) => {}
+                        Err(err) => {
+                            eprintln!("error: {err}");
+                            had_errors = true;
+                        }
+                    }
+                } else {
+                    match try_acquire_worktree_lock(&path) {
+                        Ok(Some(_guard)) => {
+                            if !path_is_absent(&combine_wt) {
+                                continue;
+                            }
+                            match std::fs::remove_file(&path) {
+                                Ok(()) => {
+                                    swept_count += 1;
+                                    freed_bytes += size;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(e) => {
+                                    eprintln!("error: could not remove {}: {e}", path.display());
+                                    had_errors = true;
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            eprintln!("error: {err}");
+                            had_errors = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if swept_count > 0 && !quiet {
+        let verb = if dry_run { "would remove" } else { "removed" };
+        let noun = if swept_count == 1 {
+            "transient log/lock"
+        } else {
+            "transient logs/locks"
+        };
+        println!(
+            "{verb} {swept_count} old {noun} ({})",
+            format_size(freed_bytes)
+        );
+    }
+
+    (swept_count, freed_bytes, had_errors)
 }
 
 /// Maximum size in bytes retained for `.wt/clean.log` after cleanup truncation (1 MiB).
@@ -7934,5 +8772,128 @@ mod tests {
             err_extra.contains(&missing_extra.display().to_string()),
             "error must name missing extra repo: {err_extra}"
         );
+    }
+
+    #[test]
+    fn format_utc_year_month_secs_handles_epoch_leap_year_and_month_boundaries() {
+        assert_eq!(super::format_utc_year_month_secs(0), "1970-01");
+        assert_eq!(super::format_utc_year_month_secs(1_700_000_000), "2023-11");
+        assert_eq!(super::format_utc_year_month_secs(1_709_164_800), "2024-02");
+        assert_eq!(super::format_utc_year_month_secs(1_709_251_200), "2024-03");
+        assert_eq!(super::format_utc_year_month_secs(1_735_689_599), "2024-12");
+        assert_eq!(super::format_utc_year_month_secs(1_735_689_600), "2025-01");
+    }
+
+    #[test]
+    fn archive_single_run_moves_all_artifacts_and_renames_start_json_last() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wt_dir = tmp.path().join(".wt");
+        let tasks_dir = wt_dir.join("tasks");
+        std::fs::create_dir_all(&tasks_dir).unwrap();
+
+        for &ext in super::RUN_ARTIFACT_EXTENSIONS {
+            std::fs::write(wt_dir.join(format!("R1.{ext}")), format!("content-{ext}")).unwrap();
+        }
+        std::fs::write(tasks_dir.join("R1.md"), "task prompt").unwrap();
+
+        let dest_dir = wt_dir.join("archive").join("2026-03").join("R1");
+        let mut order: Vec<String> = Vec::new();
+        let (moved, bytes) =
+            super::archive_single_run_with_rename(&wt_dir, "R1", &dest_dir, |src, dst| {
+                order.push(
+                    src.strip_prefix(&wt_dir)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+                std::fs::rename(src, dst)
+            })
+            .expect("archive run");
+
+        assert_eq!(moved, super::RUN_ARTIFACT_EXTENSIONS.len() + 1);
+        assert!(bytes > 0);
+        assert_eq!(
+            order.last().map(String::as_str),
+            Some("R1.start.json"),
+            "start.json must be renamed strictly last, got order: {order:?}"
+        );
+        assert!(
+            order.iter().any(|p| p == "tasks/R1.md"),
+            "tasks/R1.md must be moved before start.json: {order:?}"
+        );
+
+        for &ext in super::RUN_ARTIFACT_EXTENSIONS {
+            assert!(!wt_dir.join(format!("R1.{ext}")).exists());
+            assert_eq!(
+                std::fs::read_to_string(dest_dir.join(format!("R1.{ext}"))).unwrap(),
+                format!("content-{ext}")
+            );
+        }
+        assert!(!tasks_dir.join("R1.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(dest_dir.join("tasks").join("R1.md")).unwrap(),
+            "task prompt"
+        );
+    }
+
+    #[test]
+    fn archive_single_run_leaves_start_json_in_place_when_sidecar_rename_fails() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wt_dir = tmp.path().join(".wt");
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        std::fs::write(wt_dir.join("R2.json"), "{}").unwrap();
+        std::fs::write(wt_dir.join("R2.log"), "log").unwrap();
+        std::fs::write(wt_dir.join("R2.start.json"), r#"{"id":"R2"}"#).unwrap();
+
+        let dest_dir = wt_dir.join("archive").join("2026-03").join("R2");
+        let err = super::archive_single_run_with_rename(&wt_dir, "R2", &dest_dir, |src, dst| {
+            if src.file_name().and_then(|n| n.to_str()) == Some("R2.log") {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated failure",
+                ));
+            }
+            std::fs::rename(src, dst)
+        })
+        .expect_err("simulated sidecar rename failure must return error");
+        assert!(
+            err.contains("R2.log"),
+            "error should name failed file: {err}"
+        );
+        assert!(
+            wt_dir.join("R2.start.json").is_file(),
+            "R2.start.json must remain in flat .wt when an earlier sidecar rename fails"
+        );
+        assert!(
+            !dest_dir.join("R2.start.json").exists(),
+            "R2.start.json must not be moved into archive on failure"
+        );
+    }
+
+    #[test]
+    fn find_archived_run_dir_prefers_newest_month_and_collision_suffix() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wt_dir = tmp.path().join(".wt");
+        let jan = wt_dir.join("archive").join("2026-01").join("R1");
+        let mar = wt_dir.join("archive").join("2026-03").join("R1");
+        let mar2 = wt_dir.join("archive").join("2026-03").join("R1-2");
+        std::fs::create_dir_all(&jan).unwrap();
+        std::fs::create_dir_all(&mar).unwrap();
+        std::fs::write(jan.join("R1.start.json"), "{}").unwrap();
+        std::fs::write(mar.join("R1.start.json"), "{}").unwrap();
+
+        assert_eq!(
+            super::find_archived_run_dir(&wt_dir, "R1"),
+            Some(mar.clone())
+        );
+
+        std::fs::create_dir_all(&mar2).unwrap();
+        std::fs::write(mar2.join("R1.start.json"), "{}").unwrap();
+        assert_eq!(super::find_archived_run_dir(&wt_dir, "R1"), Some(mar2));
+
+        assert_eq!(super::find_archived_run_dir(&wt_dir, "../R1"), None);
+        assert_eq!(super::find_archived_run_dir(&wt_dir, "a/b"), None);
+        assert_eq!(super::find_archived_run_dir(&wt_dir, ""), None);
+        assert_eq!(super::find_archived_run_dir(&wt_dir, "MISSING"), None);
     }
 }
