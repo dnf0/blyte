@@ -1,3 +1,9 @@
+## v0.167.0 (2026-12-15)
+
+### Feat
+
+- **surface**: add inline review Q&A box with surface context and send-to-chat handoff (#826)
+
 ## v0.166.3 (2026-12-15)
 
 ### Fix
