@@ -549,8 +549,12 @@
         renderAttachedReports();
       });
 
-      document.getElementById("report-reader").addEventListener("click", (e) => {
+      const reportReaderEl = document.getElementById("report-reader");
+      reportReaderEl.addEventListener("click", (e) => {
         if (handleCodeBlockClick(e)) {
+          return;
+        }
+        if (handleReviewAskClick(e)) {
           return;
         }
         if (e.target.closest("#report-close")) {
@@ -584,7 +588,19 @@
         }
       });
 
-      document.getElementById("report-reader").addEventListener("dblclick", handleInlineCodeDblClick);
+      reportReaderEl.addEventListener("input", (e) => {
+        handleReviewAskInput(e);
+      });
+
+      reportReaderEl.addEventListener("keydown", (e) => {
+        handleReviewAskKeydown(e);
+      });
+
+      reportReaderEl.addEventListener("submit", (e) => {
+        handleReviewAskSubmit(e);
+      });
+
+      reportReaderEl.addEventListener("dblclick", handleInlineCodeDblClick);
 
       document.getElementById("map").addEventListener("click", (e) => {
         const runningItem = e.target.closest("[data-map-running-key]");
@@ -960,6 +976,35 @@
 
       const queueEl = document.getElementById("queue");
       queueEl.addEventListener("click", (e) => {
+        if (typeof handleCodeBlockClick === "function" && handleCodeBlockClick(e)) {
+          return;
+        }
+        if (handleReviewAskClick(e)) {
+          return;
+        }
+        const askOpenBtn = e.target.closest("[data-review-ask-open]");
+        if (askOpenBtn) {
+          const key = askOpenBtn.dataset.reviewAskOpen;
+          const run = findRunByKey(key);
+          if (!openDetails.has(key)) {
+            openDetails.add(key);
+            renderAll(true);
+            if (run && run.card !== "research") {
+              loadRunDiff(run);
+            }
+          }
+          const escKey = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(key) : key;
+          const askInput = queueEl.querySelector('[data-review-ask-input="' + escKey + '"]');
+          if (askInput) {
+            if (typeof askInput.scrollIntoView === "function") {
+              askInput.scrollIntoView({ block: "nearest" });
+            }
+            if (typeof askInput.focus === "function") {
+              askInput.focus();
+            }
+          }
+          return;
+        }
         const dismissAllBtn = e.target.closest("[data-dismiss-all-merged]");
         if (dismissAllBtn) {
           e.preventDefault();
@@ -1063,6 +1108,9 @@
       }, true);
 
       queueEl.addEventListener("input", (e) => {
+        if (handleReviewAskInput(e)) {
+          return;
+        }
         const noteInp = e.target.closest("[data-note-input]");
         if (noteInp) {
           const key = noteInp.dataset.noteInput;
@@ -1071,7 +1119,14 @@
         }
       });
 
+      queueEl.addEventListener("keydown", (e) => {
+        handleReviewAskKeydown(e);
+      });
+
       queueEl.addEventListener("submit", (e) => {
+        if (handleReviewAskSubmit(e)) {
+          return;
+        }
         const noteForm = e.target.closest("[data-note-form]");
         if (noteForm) {
           e.preventDefault();
