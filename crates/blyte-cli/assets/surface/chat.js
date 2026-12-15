@@ -5763,6 +5763,15 @@
               continue;
             }
           }
+          if (raw[i] === "<") {
+            const brMatch = raw.slice(i).match(/^<br\s*\/?>/i);
+            if (brMatch) {
+              flush();
+              out += "<br>";
+              i += brMatch[0].length;
+              continue;
+            }
+          }
           if (raw[i] === "*" && raw[i + 1] === "*") {
             const end = raw.indexOf("**", i + 2);
             if (end > i + 2) {
