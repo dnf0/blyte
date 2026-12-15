@@ -1,3 +1,9 @@
+## v0.166.3 (2026-12-15)
+
+### Fix
+
+- **surface-ui**: render inline <br> tags as line breaks in markdown tables and prose (#824)
+
 ## v0.166.2 (2026-12-14)
 
 ### Fix
