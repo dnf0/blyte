@@ -85,6 +85,7 @@ fn page_calls_every_route() {
         "/api/runs",
         "/decision",
         "/diff",
+        "/ask",
         "/api/map",
         "/api/requests",
         "/archive",
@@ -32081,4 +32082,372 @@ assert.ok(switcherRows[3].getAttribute("title").includes("whizz \u2194 blyte"));
 });
 "##;
     run_surface_script(harness);
+}
+
+#[test]
+fn review_ask_inline_panel_chips_markdown_history_keyboard_and_errors() {
+    let script = format!(
+        r##"{}
+(async () => {{
+  const listeners = new Map();
+  const origGetEl = global.document.getElementById;
+  global.document.addEventListener = () => {{}};
+  global.window = {{ innerHeight: 900, addEventListener() {{}}, location: {{ hash: "", pathname: "/", search: "" }}, history: {{ replaceState() {{}} }} }};
+  global.CSS = {{ escape(s) {{ return String(s); }} }};
+  global.document.getElementById = (id) => {{
+    const el = origGetEl(id);
+    if (!el.addEventListener) {{
+      el.addEventListener = (type, fn) => {{
+        const key = id + ":" + type;
+        if (!listeners.has(key)) listeners.set(key, []);
+        listeners.get(key).push(fn);
+      }};
+    }}
+    return el;
+  }};
+
+  bindEvents();
+  surfaceToken = "tok-review-ask";
+  hostSurfaceId = "surf-alpha";
+  activeSurfaceId = "surf-alpha";
+
+  stubRunsFetch([
+    makeRun("CLEAN1", {{ card: "clean", flags: [], already_merged: null }}),
+    makeRun("FLAG1", {{ card: "exception", flags: ["missing test coverage"], already_merged: null }}),
+    makeRun("RES1", {{ card: "research", research: true, group: null, report: "# Report\nDone.", flags: ["broad scope"] }}),
+  ]);
+
+  const askRequests = [];
+  let nextAskHandler = null;
+  const origFetch = global.fetch;
+  global.fetch = async (url, opts) => {{
+    if (String(url).endsWith("/diff")) {{
+      return {{ ok: true, status: 200, async text() {{ return "+let ok = true;\n"; }} }};
+    }}
+    if (String(url).endsWith("/ask")) {{
+      const payload = JSON.parse(opts.body);
+      askRequests.push({{ url: String(url), method: opts.method, headers: opts.headers, body: payload }});
+      if (nextAskHandler) {{
+        return await nextAskHandler(url, opts, payload);
+      }}
+    }}
+    return origFetch(url, opts);
+  }};
+
+  await fetchRuns();
+  switchMode("review");
+
+  openDetails.add("CLEAN1");
+  openDetails.add("FLAG1");
+  renderAll(true);
+
+  const byId = new Map(liveRuns.runs.map(r => [r.id, r]));
+  const cleanDetailsHtml = renderDetailsHtml(byId.get("CLEAN1"));
+  assert.ok(cleanDetailsHtml.includes("Ask about this review"), cleanDetailsHtml);
+  assert.ok(cleanDetailsHtml.includes('data-review-ask-chip="Summarize changes"'), cleanDetailsHtml);
+  assert.ok(cleanDetailsHtml.includes('data-review-ask-chip="Any risks?"'), cleanDetailsHtml);
+  assert.ok(!cleanDetailsHtml.includes('data-review-ask-chip="Explain flags"'), "clean run without flags must omit Explain flags chip");
+  assert.ok(!cleanDetailsHtml.includes("data-review-ask-clear"), "empty thread must not show Clear button");
+
+  const flagDetailsHtml = renderDetailsHtml(byId.get("FLAG1"));
+  assert.ok(flagDetailsHtml.includes('data-review-ask-chip="Explain flags"'), "flagged run must show Explain flags chip");
+
+  let resolveFirstAsk = null;
+  nextAskHandler = () => new Promise((resolve) => {{ resolveFirstAsk = resolve; }});
+
+  const queueClickListeners = listeners.get("queue:click") || [];
+  for (const fn of queueClickListeners) {{
+    fn({{
+      target: {{
+        closest(sel) {{
+          if (sel === "[data-review-ask-chip]") {{
+            return {{ disabled: false, dataset: {{ reviewAskChip: "Explain flags", runKey: "FLAG1" }} }};
+          }}
+          return null;
+        }},
+      }},
+    }});
+  }}
+
+  assert.strictEqual(askRequests.length, 1, "clicking chip must immediately POST /api/runs/<id>/ask");
+  assert.strictEqual(askRequests[0].url, "/api/runs/FLAG1/ask");
+  assert.strictEqual(askRequests[0].method, "POST");
+  assert.strictEqual(askRequests[0].headers["X-Blyte-Token"], "tok-review-ask");
+  assert.deepStrictEqual(askRequests[0].body, {{ question: "Explain flags", history: [] }});
+
+  const loadingHtml = document.getElementById("queue").innerHTML;
+  assert.ok(loadingHtml.includes("Asking\u2026"), "in-flight state must show Asking… indicator");
+  assert.ok(loadingHtml.includes('data-review-ask-input="FLAG1"') && loadingHtml.includes(" disabled"), "input must be disabled while in flight");
+
+  resolveFirstAsk({{
+    ok: true,
+    status: 200,
+    async json() {{
+      return {{
+        answer: "Found **one issue** in `auth.rs` <script>alert(1)</script>",
+        model: "claude-sonnet",
+      }};
+    }},
+  }});
+  await new Promise(r => setTimeout(r, 0));
+
+  const answeredHtml = renderDetailsHtml(byId.get("FLAG1"));
+  assert.ok(answeredHtml.includes("<strong>one issue</strong>"), "assistant answer must render markdown");
+  assert.ok(answeredHtml.includes("<code>auth.rs</code>"), "assistant answer must render inline code");
+  assert.ok(answeredHtml.includes("&lt;script&gt;alert(1)&lt;/script&gt;"), "assistant answer must safely escape raw HTML");
+  assert.ok(!answeredHtml.includes("<script>alert(1)</script>"), "raw script tag must never appear");
+  assert.ok(answeredHtml.includes("claude-sonnet"), "assistant answer must show model badge");
+  assert.ok(answeredHtml.includes('data-review-ask-clear="FLAG1"'), "non-empty thread must render Clear action");
+  assert.ok(!answeredHtml.includes('data-review-ask-chip="Explain flags"'), "quick-prompt chips must hide once thread is non-empty");
+  assert.ok(answeredHtml.includes('data-review-ask-handoff="FLAG1"'), "assistant answer must include Send to chat to fix button");
+
+  const queueKeydownListeners = listeners.get("queue:keydown") || [];
+  let shiftEnterPrevented = false;
+  for (const fn of queueKeydownListeners) {{
+    fn({{
+      key: "Enter",
+      shiftKey: true,
+      preventDefault() {{ shiftEnterPrevented = true; }},
+      target: {{
+        closest(sel) {{
+          if (sel === "[data-review-ask-input]") {{
+            return {{ dataset: {{ reviewAskInput: "FLAG1" }}, value: "Line 1" }};
+          }}
+          return null;
+        }},
+      }},
+    }});
+  }}
+  assert.strictEqual(shiftEnterPrevented, false, "Shift+Enter must allow newline without submitting");
+  assert.strictEqual(askRequests.length, 1);
+
+  nextAskHandler = async () => ({{
+    ok: true,
+    status: 200,
+    async json() {{ return {{ answer: "Check line 42.", model: "claude-sonnet" }}; }},
+  }});
+  let enterPrevented = false;
+  for (const fn of queueKeydownListeners) {{
+    fn({{
+      key: "Enter",
+      shiftKey: false,
+      preventDefault() {{ enterPrevented = true; }},
+      target: {{
+        closest(sel) {{
+          if (sel === "[data-review-ask-input]") {{
+            return {{ dataset: {{ reviewAskInput: "FLAG1" }}, value: "Which line?" }};
+          }}
+          return null;
+        }},
+      }},
+    }});
+  }}
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(enterPrevented, true, "Enter without Shift must preventDefault and submit");
+  assert.strictEqual(askRequests.length, 2);
+  assert.deepStrictEqual(askRequests[1].body, {{
+    question: "Which line?",
+    history: [
+      {{ role: "user", content: "Explain flags" }},
+      {{ role: "assistant", content: "Found **one issue** in `auth.rs` <script>alert(1)</script>" }},
+    ],
+  }});
+
+  assert.ok(reviewAskThreads.has("surf-alpha:FLAG1"), "history map must be keyed by surfaceId:runId");
+  assert.strictEqual(reviewAskThreads.get("surf-alpha:FLAG1").length, 4);
+
+  nextAskHandler = async () => ({{
+    ok: false,
+    status: 500,
+    async text() {{ return JSON.stringify({{ error: "review ask backend overloaded" }}); }},
+  }});
+  reviewAskDrafts.set("surf-alpha:CLEAN1", "Any subtle edge cases?");
+  const failOk = await submitReviewAsk("CLEAN1");
+  assert.strictEqual(failOk, false);
+  assert.strictEqual(reviewAskThreads.has("surf-alpha:CLEAN1"), false, "failed ask must roll back uncommitted user turn");
+  assert.strictEqual(reviewAskDrafts.get("surf-alpha:CLEAN1"), "Any subtle edge cases?", "failed ask must restore draft for retry");
+  const errHtml = renderDetailsHtml(byId.get("CLEAN1"));
+  assert.ok(errHtml.includes("review ask backend overloaded"), "inline error banner must display server error");
+
+  openDetails.delete("FLAG1");
+  renderAll(true);
+  openDetails.add("FLAG1");
+  renderAll(true);
+  assert.strictEqual(reviewAskThreads.get("surf-alpha:FLAG1").length, 4, "closing and reopening run details must preserve ephemeral history");
+
+  for (const fn of queueClickListeners) {{
+    fn({{
+      target: {{
+        closest(sel) {{
+          if (sel === "[data-review-ask-clear]") {{
+            return {{ disabled: false, dataset: {{ reviewAskClear: "FLAG1" }} }};
+          }}
+          return null;
+        }},
+      }},
+    }});
+  }}
+  assert.strictEqual(reviewAskThreads.has("surf-alpha:FLAG1"), false, "Clear must empty the run Q&A thread");
+  assert.ok(renderDetailsHtml(byId.get("FLAG1")).includes('data-review-ask-chip="Explain flags"'), "chips must reappear after Clear");
+
+  openReport("RES1");
+  const readerHtml = document.getElementById("report-reader").innerHTML;
+  assert.ok(readerHtml.includes("Ask about this review"), "research report reader must also include inline Q&A panel");
+  assert.ok(readerHtml.includes('data-review-ask-chip="Explain flags"'), readerHtml);
+}})().catch(err => {{
+  console.error(err);
+  process.exit(1);
+}});
+"##,
+        review_queue_test_prelude()
+    );
+    run_surface_script(&script);
+}
+
+#[test]
+fn review_ask_stale_response_guards_and_send_to_chat_handoff() {
+    let script = format!(
+        r##"{}
+(async () => {{
+  const listeners = new Map();
+  const origGetEl = global.document.getElementById;
+  let focusCalls = 0;
+  let selRange = null;
+  global.document.addEventListener = () => {{}};
+  global.window = {{
+    innerHeight: 900,
+    addEventListener() {{}},
+    location: {{ hash: "", pathname: "/", search: "" }},
+    history: {{ replaceState() {{}} }},
+  }};
+  global.CSS = {{ escape(s) {{ return String(s); }} }};
+  global.document.getElementById = (id) => {{
+    const el = origGetEl(id);
+    if (!el.addEventListener) {{
+      el.addEventListener = (type, fn) => {{
+        const key = id + ":" + type;
+        if (!listeners.has(key)) listeners.set(key, []);
+        listeners.get(key).push(fn);
+      }};
+    }}
+    if (id === "conversation-input" && !el._patched) {{
+      el._patched = true;
+      el.value = "";
+      el.scrollHeight = 72;
+      el.focus = () => {{ focusCalls += 1; }};
+      el.setSelectionRange = (s, e) => {{ selRange = [s, e]; }};
+    }}
+    return el;
+  }};
+
+  bindEvents();
+  surfaceToken = "tok-guard-test";
+  hostSurfaceId = "surf-one";
+  activeSurfaceId = "surf-one";
+
+  stubRunsFetch([
+    makeRun("R1", {{ card: "exception", flags: ["risky path"], already_merged: null }}),
+    makeRun("R2", {{ card: "exception", flags: ["lint warning"], already_merged: null }}),
+  ]);
+
+  let resolveR1Ask = null;
+  let resolveSurfaceSwitchAsk = null;
+  let chatSubmitCalls = 0;
+  const origFetch = global.fetch;
+  global.fetch = async (url, opts) => {{
+    const s = String(url);
+    if (s === "/api/session/messages") {{
+      chatSubmitCalls += 1;
+      return {{ ok: true, status: 200, async json() {{ return {{ seq: 1 }}; }} }};
+    }}
+    if (s === "/api/runs/R1/ask") {{
+      return await new Promise((resolve) => {{ resolveR1Ask = resolve; }});
+    }}
+    if (s === "/api/runs/R2/ask") {{
+      return await new Promise((resolve) => {{ resolveSurfaceSwitchAsk = resolve; }});
+    }}
+    if (s.endsWith("/diff")) {{
+      return {{ ok: true, status: 200, async text() {{ return "+ok\n"; }} }};
+    }}
+    return origFetch(url, opts);
+  }};
+
+  await fetchRuns();
+  switchMode("review");
+  openDetails.add("R1");
+  renderAll(true);
+
+  const r1Promise = submitReviewAsk("R1", "Any risks?");
+  openDetails.delete("R1");
+  openDetails.add("R2");
+  renderAll(true);
+
+  resolveR1Ask({{
+    ok: true,
+    status: 200,
+    async json() {{ return {{ answer: "Stale answer for closed run R1", model: "m1" }}; }},
+  }});
+  const r1Res = await r1Promise;
+  assert.strictEqual(r1Res, false, "response for run closed mid-request must be ignored");
+  assert.strictEqual(reviewAskThreads.has("surf-one:R1"), false, "closed run must not record stale answer");
+  assert.ok(!document.getElementById("queue").innerHTML.includes("Stale answer for closed run R1"));
+
+  const r2Promise = submitReviewAsk("R2", "Summarize changes");
+  surfaceSwitchGeneration += 1;
+  activeSurfaceId = "surf-two";
+  resolveSurfaceSwitchAsk({{
+    ok: true,
+    status: 200,
+    async json() {{ return {{ answer: "Stale answer from old surface", model: "m1" }}; }},
+  }});
+  const r2Res = await r2Promise;
+  assert.strictEqual(r2Res, false, "response after surface switch must be ignored");
+  assert.strictEqual(reviewAskThreads.has("surf-one:R2"), false, "stale response after surface switch must not mutate history");
+  assert.strictEqual(reviewAskThreads.has("surf-two:R2"), false, "stale response must never leak into new surface");
+
+  activeSurfaceId = "surf-one";
+  reviewAskThreads.set("surf-one:R1", [
+    {{ role: "user", content: "Explain flags" }},
+    {{ role: "assistant", content: "Missing null check in parse_token() on line 88.", model: "claude-sonnet" }},
+  ]);
+  reviewAskThreads.set("surf-two:R1", [
+    {{ role: "user", content: "Summarize changes" }},
+    {{ role: "assistant", content: "Different surface history.", model: "claude-sonnet" }},
+  ]);
+  openDetails.add("R1");
+  renderAll(true);
+  assert.ok(document.getElementById("queue").innerHTML.includes("Missing null check in parse_token()"));
+  assert.ok(!document.getElementById("queue").innerHTML.includes("Different surface history."));
+
+  commandPaletteOpen = true;
+  const queueClickListeners = listeners.get("queue:click") || [];
+  for (const fn of queueClickListeners) {{
+    fn({{
+      target: {{
+        closest(sel) {{
+          if (sel === "[data-review-ask-handoff]") {{
+            return {{ disabled: false, dataset: {{ reviewAskHandoff: "R1", reviewAskIdx: "1" }} }};
+          }}
+          return null;
+        }},
+      }},
+    }});
+  }}
+
+  assert.strictEqual(mode, "design", "Send to chat to fix must switch to Design/Chat mode");
+  assert.strictEqual(commandPaletteOpen, false, "Send to chat to fix must close open modals");
+  const convInput = document.getElementById("conversation-input");
+  assert.ok(convInput.value.includes("Follow-up on run R1:"), convInput.value);
+  assert.ok(convInput.value.includes("Missing null check in parse_token() on line 88."), convInput.value);
+  assert.strictEqual(focusCalls, 1, "Send to chat to fix must focus #conversation-input");
+  assert.deepStrictEqual(selRange, [convInput.value.length, convInput.value.length]);
+  assert.strictEqual(chatSubmitCalls, 0, "Send to chat to fix must NOT auto-send to /api/session/messages");
+}})().catch(err => {{
+  console.error(err);
+  process.exit(1);
+}});
+"##,
+        review_queue_test_prelude()
+    );
+    run_surface_script(&script);
 }

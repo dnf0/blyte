@@ -69,6 +69,13 @@ pub type CustomAuthLoginRunner = Arc<
         + Sync,
 >;
 
+/// Hook allowing callers and tests to override the completion provider used by `POST /api/runs/<id>/ask`.
+pub type ReviewAskProviderFactory = Arc<
+    dyn Fn(Option<&str>) -> Result<Box<dyn blyte_provider::Provider>, blyte_provider::ProviderError>
+        + Send
+        + Sync,
+>;
+
 /// Outcome of requesting another running surface to stop.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PeerStopOutcome {
@@ -426,6 +433,7 @@ pub struct OpenCodes {
     custom_auth_checker: Mutex<Option<CustomAuthChecker>>,
     custom_auth_login_runner: Mutex<Option<CustomAuthLoginRunner>>,
     custom_auth_user_path: Mutex<Option<Option<PathBuf>>>,
+    review_ask_provider_factory: Mutex<Option<ReviewAskProviderFactory>>,
     surface_control_ops: Mutex<Option<SurfaceControlOps>>,
     files_cache: Mutex<Option<CachedWorkspaceFiles>>,
     git_status_cache: Mutex<Option<CachedGitStatus>>,
@@ -450,6 +458,7 @@ impl OpenCodes {
             custom_auth_checker: Mutex::new(None),
             custom_auth_login_runner: Mutex::new(None),
             custom_auth_user_path: Mutex::new(None),
+            review_ask_provider_factory: Mutex::new(None),
             surface_control_ops: Mutex::new(None),
             files_cache: Mutex::new(None),
             git_status_cache: Mutex::new(None),
@@ -672,6 +681,29 @@ impl Surface {
         if let Ok(mut guard) = self.open_codes.provider_reauth_runner.lock() {
             *guard = Some(runner);
         }
+    }
+
+    /// Installs a custom provider factory for stateless `POST /api/runs/<id>/ask` requests.
+    pub fn set_review_ask_provider_factory(&self, factory: ReviewAskProviderFactory) {
+        if let Ok(mut guard) = self.open_codes.review_ask_provider_factory.lock() {
+            *guard = Some(factory);
+        }
+    }
+
+    fn resolve_review_ask_provider(
+        &self,
+        model: Option<&str>,
+    ) -> Result<Box<dyn blyte_provider::Provider>, String> {
+        let custom = self
+            .open_codes
+            .review_ask_provider_factory
+            .lock()
+            .map_err(|e| format!("review ask provider factory lock poisoned: {e}"))?
+            .clone();
+        if let Some(factory) = custom {
+            return factory(model).map_err(|e| e.to_string());
+        }
+        blyte_provider::resolve_provider(model).map_err(|e| e.to_string())
     }
 
     /// Installs custom multi-surface stop and reload-all operations for this surface.
@@ -4213,6 +4245,83 @@ fn handle_run_undo(surface: &Surface, id: &str) -> Response {
     }
 }
 
+fn handle_run_ask(surface: &Surface, id: &str, req: &Request) -> Response {
+    if !is_valid_run_id(id) || crate::dispatch::validate_run_id(id).is_err() {
+        return json_error(404, format!("unknown run: {id}"));
+    }
+    let ask_req = match crate::review_ask::parse_ask_request(&req.body) {
+        Ok(parsed) => parsed,
+        Err(msg) => return json_error(400, msg),
+    };
+    let is_repo = match surface.is_repository_cached() {
+        Ok(v) => v,
+        Err(e) => return json_error(500, redact_surface_text(surface, &e)),
+    };
+    let base_dir = if !is_repo {
+        match crate::dispatch_in_place::records_dir_for(&surface.root) {
+            Ok(dir) => dir,
+            Err(e) => return json_error(500, redact_surface_text(surface, &e)),
+        }
+    } else {
+        surface.root.join(".wt")
+    };
+    let flat_exists = (is_repo && base_dir.join(id).exists())
+        || base_dir.join(format!("{id}.start.json")).exists()
+        || base_dir.join(format!("{id}.json")).exists()
+        || base_dir.join(format!("{id}.report.json")).exists()
+        || base_dir.join(format!("{id}.report.md")).exists();
+    let run_dir = if flat_exists {
+        base_dir
+    } else if let Some(archived_dir) = crate::clean::find_archived_run_dir(&base_dir, id) {
+        archived_dir
+    } else {
+        return json_error(404, format!("unknown run: {id}"));
+    };
+    if let Err(err) = crate::requests::run_owner_check_in(&run_dir, &surface.surface_id, id) {
+        return request_action_error_response(err);
+    }
+
+    let run_ctx = match crate::review_ask::collect_run_context(&surface.root, id, is_repo, &run_dir)
+    {
+        Ok(ctx) => ctx,
+        Err(e) => return json_error(500, redact_surface_text(surface, &e)),
+    };
+    let surface_ctx = match crate::review_ask::collect_surface_context(&surface.session) {
+        Ok(ctx) => ctx,
+        Err(e) => return json_error(500, redact_surface_text(surface, &e)),
+    };
+    let session_info = surface.session.info();
+    let model_spec = crate::review_ask::effective_model_spec(&session_info);
+
+    let provider = match surface.resolve_review_ask_provider(model_spec.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return json_error(500, redact_surface_text(surface, &e)),
+    };
+
+    let redactor = match blyte_agent::redact::Redactor::for_root(&surface.root) {
+        Ok(r) => r,
+        Err(e) => return json_error(500, redact_surface_text(surface, &e)),
+    };
+
+    match crate::review_ask::execute_ask(
+        provider.as_ref(),
+        &run_ctx,
+        &surface_ctx,
+        &ask_req,
+        &redactor,
+        |s| redact_surface_text(surface, s),
+    ) {
+        Ok(resp) => Response::json(
+            200,
+            &serde_json::json!({
+                "answer": resp.answer,
+                "model": resp.model,
+            }),
+        ),
+        Err(e) => json_error(500, redact_surface_text(surface, &e)),
+    }
+}
+
 fn parse_action(raw: &str) -> Result<Action, String> {
     match raw {
         "accept" => Ok(Action::Accept),
@@ -6770,6 +6879,14 @@ fn route_inner(
                             return method_not_allowed(req);
                         }
                         return handle_run_undo(surface, id);
+                    }
+                }
+                if let Some(id) = rest.strip_suffix("/ask") {
+                    if !id.is_empty() && !id.contains('/') {
+                        if req.method != "POST" {
+                            return method_not_allowed(req);
+                        }
+                        return handle_run_ask(surface, id, req);
                     }
                 }
             }
@@ -9953,5 +10070,467 @@ mod tests {
             resp_other.status, 403,
             "archived run owned by another surface must remain isolated"
         );
+    }
+
+    struct StubAskProvider {
+        model: String,
+        answer: String,
+        recorded: Arc<Mutex<Option<blyte_provider::Request>>>,
+    }
+
+    impl blyte_provider::Provider for StubAskProvider {
+        fn complete(
+            &self,
+            req: &blyte_provider::Request,
+        ) -> Result<blyte_provider::Response, blyte_provider::ProviderError> {
+            *self.recorded.lock().unwrap() = Some(req.clone());
+            Ok(blyte_provider::Response {
+                text: self.answer.clone(),
+                tool_calls: Vec::new(),
+                usage: blyte_provider::Usage::default(),
+                finish_reason: Some("STOP".to_string()),
+            })
+        }
+
+        fn model_id(&self) -> String {
+            self.model.clone()
+        }
+    }
+
+    struct BlockingPromptRunner {
+        started: Arc<(Mutex<bool>, Condvar)>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl crate::session::PromptRunner for BlockingPromptRunner {
+        fn run(
+            &mut self,
+            _prompt: &str,
+            _model: &str,
+            _emit: &(dyn Fn(crate::session::EntryBody) + Sync),
+        ) -> Result<(), String> {
+            {
+                let (lock, cv) = &*self.started;
+                let mut started = lock.lock().unwrap();
+                *started = true;
+                cv.notify_all();
+            }
+            let (lock, cv) = &*self.release;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cv.wait(released).unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git command");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn handle_run_ask_validates_routing_body_ownership_and_returns_answer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        git_ok(root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("clean.rs"), "pub fn clean() {}\n").unwrap();
+        git_ok(root, &["add", "."]);
+        git_ok(root, &["commit", "-qm", "init", "--no-gpg-sign"]);
+        let base_sha = git_ok(root, &["rev-parse", "HEAD"]);
+
+        let surface_id = "s0000000000000b01";
+        let other_surface_id = "s0000000000000b02";
+        let surface = test_surface_for_proxy(root, surface_id);
+
+        let wt_dir = root.join(".wt");
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        let wt_own = wt_dir.join("RUN_OWN");
+        git_ok(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wip/RUN_OWN",
+                wt_own.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        std::fs::write(
+            wt_own.join("clean.rs"),
+            "pub fn clean() { keep_archived_logs(); }\n",
+        )
+        .unwrap();
+        git_ok(&wt_own, &["add", "clean.rs"]);
+        git_ok(
+            &wt_own,
+            &[
+                "commit",
+                "-qm",
+                "fix(clean): keep archived logs",
+                "--no-gpg-sign",
+            ],
+        );
+
+        std::fs::write(
+            wt_dir.join("RUN_OWN.task.md"),
+            "# Keep archived logs\nUpdate clean.rs so archived logs remain readable.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            wt_dir.join("RUN_OWN.start.json"),
+            serde_json::json!({
+                "id": "RUN_OWN",
+                "pid": 999999,
+                "started_at": 1_700_000_000u64,
+                "surface": surface_id,
+                "base_sha": base_sha,
+                "task_file": ".wt/RUN_OWN.task.md",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            wt_dir.join("RUN_OWN.json"),
+            serde_json::json!({
+                "outcome": "verified",
+                "turns": 3,
+                "seconds": 25,
+                "final_message": "Updated clean.rs to preserve archived logs.",
+                "changed_files": ["clean.rs"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            wt_dir.join("RUN_OWN.checks.json"),
+            serde_json::json!({
+                "ts": 1_700_000_030u64,
+                "flags": [],
+                "fallbacks": [],
+                "model_review": {
+                    "status": "ok",
+                    "model": "test/review",
+                    "concerns": [
+                        {
+                            "file": "clean.rs",
+                            "line": 1,
+                            "severity": "low",
+                            "text": "check empty archive dir"
+                        }
+                    ],
+                    "fallbacks": []
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        std::fs::write(
+            wt_dir.join("RUN_OTHER.start.json"),
+            serde_json::json!({
+                "id": "RUN_OTHER",
+                "pid": 999999,
+                "started_at": 1_700_000_000u64,
+                "surface": other_surface_id,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            wt_dir.join("RUN_OTHER.json"),
+            serde_json::json!({ "outcome": "verified" }).to_string(),
+        )
+        .unwrap();
+
+        let _ = surface.session.summary_store().apply_patch(
+            crate::session::SurfaceSummaryPatch {
+                goal: Some("Make archived run review seamless".to_string()),
+                ..Default::default()
+            },
+            root,
+            None,
+        );
+
+        let recorded: Arc<Mutex<Option<blyte_provider::Request>>> = Arc::new(Mutex::new(None));
+        let recorded_clone = Arc::clone(&recorded);
+        surface.set_review_ask_provider_factory(Arc::new(move |model| {
+            Ok(Box::new(StubAskProvider {
+                model: model.unwrap_or("default-model").to_string(),
+                answer: "It updated `clean.rs` to keep archived logs.".to_string(),
+                recorded: Arc::clone(&recorded_clone),
+            }))
+        }));
+
+        let make_req = |method: &str, path: &str, body: Vec<u8>, with_token: bool| Request {
+            method: method.to_string(),
+            path: path.to_string(),
+            query: Vec::new(),
+            headers: if with_token {
+                vec![(TOKEN_HEADER.to_string(), surface.token.clone())]
+            } else {
+                Vec::new()
+            },
+            body,
+        };
+
+        let resp_unauth = route_inner(
+            &surface,
+            None,
+            &make_req(
+                "POST",
+                "/api/runs/RUN_OWN/ask",
+                br#"{"question":"hi"}"#.to_vec(),
+                false,
+            ),
+            1_700_000_100,
+            None,
+            None,
+        );
+        assert_eq!(resp_unauth.status, 403);
+
+        let resp_get = route_inner(
+            &surface,
+            None,
+            &make_req("GET", "/api/runs/RUN_OWN/ask", Vec::new(), true),
+            1_700_000_100,
+            None,
+            None,
+        );
+        assert_eq!(resp_get.status, 405);
+
+        let resp_bad_id = route_inner(
+            &surface,
+            None,
+            &make_req(
+                "POST",
+                "/api/runs/..bad/ask",
+                br#"{"question":"hi"}"#.to_vec(),
+                true,
+            ),
+            1_700_000_100,
+            None,
+            None,
+        );
+        assert_eq!(resp_bad_id.status, 404);
+
+        let resp_empty_q = route_inner(
+            &surface,
+            None,
+            &make_req(
+                "POST",
+                "/api/runs/RUN_OWN/ask",
+                br#"{"question":"   "}"#.to_vec(),
+                true,
+            ),
+            1_700_000_100,
+            None,
+            None,
+        );
+        assert_eq!(resp_empty_q.status, 400);
+
+        let resp_bad_role = route_inner(
+            &surface,
+            None,
+            &make_req(
+                "POST",
+                "/api/runs/RUN_OWN/ask",
+                br#"{"question":"why?","history":[{"role":"system","content":"nope"}]}"#.to_vec(),
+                true,
+            ),
+            1_700_000_100,
+            None,
+            None,
+        );
+        assert_eq!(resp_bad_role.status, 400);
+
+        let resp_unknown = route_inner(
+            &surface,
+            None,
+            &make_req(
+                "POST",
+                "/api/runs/NO_SUCH_RUN/ask",
+                br#"{"question":"why?"}"#.to_vec(),
+                true,
+            ),
+            1_700_000_100,
+            None,
+            None,
+        );
+        assert_eq!(resp_unknown.status, 404);
+
+        let resp_other = route_inner(
+            &surface,
+            None,
+            &make_req(
+                "POST",
+                "/api/runs/RUN_OTHER/ask",
+                br#"{"question":"why?"}"#.to_vec(),
+                true,
+            ),
+            1_700_000_100,
+            None,
+            None,
+        );
+        assert_eq!(resp_other.status, 403);
+
+        let ok_body = serde_json::json!({
+            "question": "Why did this touch clean.rs?",
+            "history": [
+                { "role": "user", "content": "What was the goal?" },
+                { "role": "assistant", "content": "Preserving archived logs." }
+            ]
+        });
+        let resp_ok = route_inner(
+            &surface,
+            None,
+            &make_req(
+                "POST",
+                "/api/runs/RUN_OWN/ask",
+                serde_json::to_vec(&ok_body).unwrap(),
+                true,
+            ),
+            1_700_000_100,
+            None,
+            None,
+        );
+        assert_eq!(
+            resp_ok.status,
+            200,
+            "body={}",
+            String::from_utf8_lossy(&resp_ok.body)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&resp_ok.body).unwrap();
+        assert_eq!(
+            json["answer"],
+            "It updated `clean.rs` to keep archived logs."
+        );
+        assert_eq!(json["model"], "gemini-4-neon");
+
+        let sent = recorded.lock().unwrap().clone().expect("provider invoked");
+        assert!(sent.tools.is_empty());
+        assert!(sent
+            .system
+            .contains("Update clean.rs so archived logs remain readable."));
+        assert!(sent.system.contains("keep_archived_logs()"));
+        assert!(sent.system.contains("check empty archive dir"));
+        assert!(sent.system.contains("Make archived run review seamless"));
+        assert_eq!(sent.messages.len(), 3);
+    }
+
+    #[test]
+    fn handle_run_ask_succeeds_concurrently_while_main_session_is_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        git_ok(root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("app.rs"), "fn main() {}\n").unwrap();
+        git_ok(root, &["add", "."]);
+        git_ok(root, &["commit", "-qm", "init", "--no-gpg-sign"]);
+
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let runner = BlockingPromptRunner {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        };
+        let session = Session::start(Box::new(runner), "gemini-4-neon".to_string());
+        let mcp = Arc::new(crate::mcp::McpManager::empty_in(root));
+        let surface_id = "s0000000000000b03";
+        let surface = Surface {
+            surface_id: surface_id.to_string(),
+            surface_name: "host".to_string(),
+            root: root.to_path_buf(),
+            repo: "host".to_string(),
+            session,
+            session_id: "sess-busy-ask-test".to_string(),
+            started_at: 1_700_000_000,
+            runtime: crate::surface_version::SurfaceRuntimeInfo::current().unwrap(),
+            days: 14,
+            token: generate_token().unwrap(),
+            message_credential: generate_token().unwrap(),
+            open_codes: OpenCodes::new(),
+            requests: Arc::new(RequestsState::new()),
+            publisher: Arc::new(crate::requests::RealPublisher),
+            mcp,
+            reconcile_lock: Mutex::new(()),
+            reconcile_requested: AtomicBool::new(false),
+        };
+
+        let wt_dir = root.join(".wt");
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        std::fs::write(
+            wt_dir.join("BUSY_RUN.start.json"),
+            serde_json::json!({
+                "id": "BUSY_RUN",
+                "pid": 999999,
+                "started_at": 1_700_000_000u64,
+                "surface": surface_id,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            wt_dir.join("BUSY_RUN.json"),
+            serde_json::json!({ "outcome": "verified", "final_message": "done" }).to_string(),
+        )
+        .unwrap();
+
+        let recorded: Arc<Mutex<Option<blyte_provider::Request>>> = Arc::new(Mutex::new(None));
+        let recorded_clone = Arc::clone(&recorded);
+        surface.set_review_ask_provider_factory(Arc::new(move |model| {
+            Ok(Box::new(StubAskProvider {
+                model: model.unwrap_or("default-model").to_string(),
+                answer: "Answered while main session was busy.".to_string(),
+                recorded: Arc::clone(&recorded_clone),
+            }))
+        }));
+
+        surface
+            .session
+            .submit("long running turn", Vec::new())
+            .unwrap();
+        {
+            let (lock, cv) = &*started;
+            let mut is_started = lock.lock().unwrap();
+            while !*is_started {
+                is_started = cv.wait(is_started).unwrap();
+            }
+        }
+        assert!(surface.session.info().busy, "main session should be busy");
+
+        let req = Request {
+            method: "POST".to_string(),
+            path: "/api/runs/BUSY_RUN/ask".to_string(),
+            query: Vec::new(),
+            headers: vec![(TOKEN_HEADER.to_string(), surface.token.clone())],
+            body: br#"{"question":"Does this work while busy?"}"#.to_vec(),
+        };
+        let resp = route_inner(&surface, None, &req, 1_700_000_100, None, None);
+        assert_eq!(
+            resp.status,
+            200,
+            "body={}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(json["answer"], "Answered while main session was busy.");
+
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
     }
 }

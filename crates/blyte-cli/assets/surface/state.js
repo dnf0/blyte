@@ -206,6 +206,12 @@
     let focusedGroup = null;
     const openDetails = new Set();
     const runDiffs = new Map();
+    const REVIEW_ASK_TIMEOUT_MS = 90000;
+    const reviewAskThreads = new Map();
+    const reviewAskDrafts = new Map();
+    const reviewAskInFlight = new Map();
+    const reviewAskErrors = new Map();
+    let reviewAskReqSeq = 0;
     const pendingNoteAction = new Map();
     const noteDrafts = new Map();
     const noteErrors = new Map();
@@ -3483,6 +3489,7 @@
       focusedGroup = null;
       openDetails.clear();
       runDiffs.clear();
+      reviewAskInFlight.clear();
       pendingNoteAction.clear();
       noteDrafts.clear();
       noteErrors.clear();

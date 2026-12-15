@@ -5,6 +5,453 @@
       return liveRuns.runs.find(r => r.key === runKey) || null;
     }
 
+    function getReviewAskSurfaceId() {
+      if (typeof getEffectiveActiveSurfaceId === "function") {
+        const eff = getEffectiveActiveSurfaceId();
+        if (eff) return eff;
+      }
+      if (typeof activeSurfaceId === "string" && activeSurfaceId) return activeSurfaceId;
+      if (typeof hostSurfaceId === "string" && hostSurfaceId) return hostSurfaceId;
+      return "default";
+    }
+
+    function reviewAskThreadKey(runOrId) {
+      const runId = typeof runOrId === "string"
+        ? runOrId
+        : (runOrId && typeof runOrId.id === "string" && runOrId.id
+          ? runOrId.id
+          : (runOrId && typeof runOrId.key === "string" ? runOrId.key : ""));
+      return getReviewAskSurfaceId() + ":" + runId;
+    }
+
+    function getReviewAskThread(threadKey) {
+      const list = reviewAskThreads.get(threadKey);
+      return Array.isArray(list) ? list : [];
+    }
+
+    function getReviewAskSig(run) {
+      const threadKey = reviewAskThreadKey(run);
+      const msgs = getReviewAskThread(threadKey);
+      const last = msgs.length > 0 ? msgs[msgs.length - 1] : null;
+      const lastSig = last
+        ? last.role + ":" + String(last.content.length) + ":" + (last.model || "")
+        : "";
+      const busyId = reviewAskInFlight.get(threadKey) || "";
+      const err = reviewAskErrors.get(threadKey) || "";
+      const hasTok = surfaceToken ? "1" : "0";
+      return [threadKey, String(msgs.length), lastSig, String(busyId), err, hasTok].join("~");
+    }
+
+    function isReviewAskRunActive(runKey, runId, wasReportReader) {
+      const run = findRunByKey(runKey);
+      if (!run || (runId && run.id !== runId)) return false;
+      if (wasReportReader) {
+        return openReportKey === runKey;
+      }
+      return mode === "review" && openDetails.has(runKey);
+    }
+
+    function renderReviewAskPanelHtml(run) {
+      const threadKey = reviewAskThreadKey(run);
+      const messages = getReviewAskThread(threadKey);
+      const draft = reviewAskDrafts.get(threadKey) || "";
+      const busy = reviewAskInFlight.has(threadKey);
+      const askErr = reviewAskErrors.get(threadKey) || "";
+      const noToken = !surfaceToken;
+      const disabledAttr = busy || noToken ? " disabled" : "";
+      const hasFlags = Array.isArray(run.flags) && run.flags.length > 0;
+      const clearBtnHtml = messages.length > 0 || askErr
+        ? '<button type="button" class="btn btn-ghost review-ask-clear" data-review-ask-clear="' + escapeHtml(run.key) + '">Clear</button>'
+        : "";
+
+      let chipsHtml = "";
+      if (messages.length === 0) {
+        const chips = ["Summarize changes"];
+        if (hasFlags) {
+          chips.push("Explain flags");
+        }
+        chips.push("Any risks?");
+        chipsHtml = '<div class="review-ask-chips">' +
+          chips.map(label =>
+            '<button type="button" class="review-ask-chip" data-review-ask-chip="' + escapeHtml(label) + '" data-run-key="' + escapeHtml(run.key) + '"' + disabledAttr + '>' +
+              escapeHtml(label) +
+            '</button>'
+          ).join("") +
+        '</div>';
+      }
+
+      let threadHtml = "";
+      if (messages.length > 0 || busy) {
+        const itemsHtml = messages.map((msg, idx) => {
+          if (msg.role === "user") {
+            return '<div class="review-ask-msg review-ask-msg-user">' +
+              '<div class="review-ask-msg-head"><span class="review-ask-msg-role">you</span></div>' +
+              '<div class="review-ask-msg-body">' + escapeHtml(msg.content) + '</div>' +
+            '</div>';
+          }
+          const modelBadge = msg.model
+            ? '<span class="review-ask-model mono">' + escapeHtml(msg.model) + '</span>'
+            : "";
+          return '<div class="review-ask-msg review-ask-msg-assistant">' +
+            '<div class="review-ask-msg-head">' +
+              '<span class="review-ask-msg-role">review assistant</span>' +
+              modelBadge +
+            '</div>' +
+            '<div class="review-ask-msg-body details-markdown">' + renderReportMarkdown(msg.content) + '</div>' +
+            '<div class="review-ask-msg-actions">' +
+              '<button type="button" class="btn btn-ghost review-ask-handoff-btn" data-review-ask-handoff="' + escapeHtml(run.key) + '" data-review-ask-idx="' + String(idx) + '">Send to chat to fix</button>' +
+            '</div>' +
+          '</div>';
+        }).join("");
+        const loadingHtml = busy
+          ? '<div class="review-ask-loading" role="status" aria-live="polite">Asking\u2026</div>'
+          : "";
+        threadHtml = '<div class="review-ask-thread">' + itemsHtml + loadingHtml + '</div>';
+      }
+
+      const errHtml = askErr
+        ? '<div class="card-error review-ask-error" role="alert">' + escapeHtml(askErr) + '</div>'
+        : "";
+
+      return '<div class="review-ask-panel" data-review-ask-panel="' + escapeHtml(run.key) + '" data-review-ask-run-id="' + escapeHtml(run.id) + '">' +
+        '<div class="review-ask-head">' +
+          '<span class="details-label review-ask-title">Ask about this review</span>' +
+          clearBtnHtml +
+        '</div>' +
+        chipsHtml +
+        threadHtml +
+        errHtml +
+        '<form class="review-ask-form" data-review-ask-form="' + escapeHtml(run.key) + '">' +
+          '<textarea class="review-ask-input" rows="2" data-review-ask-input="' + escapeHtml(run.key) + '" data-preserve-id="review-ask:' + escapeHtml(run.key) + '" placeholder="Ask about this diff, checks, or flags\u2026 (Enter sends, Shift+Enter newline)"' + disabledAttr + '>' +
+            escapeHtml(draft) +
+          '</textarea>' +
+          '<button type="submit" class="btn btn-primary review-ask-send" data-review-ask-send="' + escapeHtml(run.key) + '"' + disabledAttr + '>' +
+            (busy ? "Asking\u2026" : "Send") +
+          '</button>' +
+        '</form>' +
+      '</div>';
+    }
+
+    function clearReviewAsk(runKey) {
+      const run = findRunByKey(runKey);
+      const threadKey = reviewAskThreadKey(run || runKey);
+      reviewAskThreads.delete(threadKey);
+      reviewAskErrors.delete(threadKey);
+      reviewAskInFlight.delete(threadKey);
+      renderAll(true);
+    }
+
+    function buildReviewAskHandoffPrompt(runId, answerText) {
+      const cleaned = typeof answerText === "string"
+        ? answerText.replace(/\r\n?/g, "\n").replace(/\n{3,}/g, "\n\n").trim()
+        : "";
+      if (!cleaned) {
+        return "Follow-up on run " + runId + ": ";
+      }
+      const maxLen = 600;
+      const excerpt = cleaned.length > maxLen
+        ? cleaned.slice(0, maxLen).trimEnd() + "\u2026"
+        : cleaned;
+      return "Follow-up on run " + runId + ":\n" + excerpt + "\n\nPlease fix this issue.";
+    }
+
+    function handoffReviewAskToChat(runKey, messageIndex) {
+      const run = findRunByKey(runKey);
+      const runId = run && typeof run.id === "string" && run.id ? run.id : runKey;
+      const threadKey = reviewAskThreadKey(run || runKey);
+      const messages = getReviewAskThread(threadKey);
+      let targetMsg = null;
+      if (typeof messageIndex === "number" && Number.isInteger(messageIndex) && messageIndex >= 0 && messageIndex < messages.length) {
+        if (messages[messageIndex] && messages[messageIndex].role === "assistant") {
+          targetMsg = messages[messageIndex];
+        }
+      }
+      if (!targetMsg) {
+        for (let i = messages.length - 1; i >= 0; i -= 1) {
+          if (messages[i] && messages[i].role === "assistant") {
+            targetMsg = messages[i];
+            break;
+          }
+        }
+      }
+      const prompt = buildReviewAskHandoffPrompt(runId, targetMsg ? targetMsg.content : "");
+      if (openReportKey !== null) {
+        closeReport();
+      }
+      if (typeof openRunLogId !== "undefined" && openRunLogId !== null && typeof closeRunLog === "function") {
+        closeRunLog(false);
+      }
+      if (typeof commandPaletteOpen !== "undefined" && commandPaletteOpen && typeof closeCommandPalette === "function") {
+        closeCommandPalette(false);
+      }
+      if (typeof shortcutsModalOpen !== "undefined" && shortcutsModalOpen && typeof closeShortcutsModal === "function") {
+        closeShortcutsModal(false);
+      }
+      if (typeof mcpPanelOpen !== "undefined" && mcpPanelOpen && typeof closeIntegrationsPanel === "function") {
+        closeIntegrationsPanel();
+      }
+      if (typeof switchMode === "function") {
+        switchMode("design", null);
+      }
+      if (typeof setNarrowPane === "function") {
+        setNarrowPane("chat");
+      }
+      if (typeof document === "undefined") return prompt;
+      const input = document.getElementById("conversation-input");
+      if (input) {
+        const existing = typeof input.value === "string" ? input.value.trim() : "";
+        input.value = existing ? existing + "\n\n" + prompt : prompt;
+        if (typeof updateComposerMode === "function") {
+          updateComposerMode();
+        }
+        if (typeof resizeComposer === "function") {
+          try {
+            resizeComposer();
+          } catch (_) {
+          }
+        }
+        if (typeof input.focus === "function") {
+          input.focus();
+        }
+        if (typeof input.setSelectionRange === "function") {
+          const end = input.value.length;
+          input.setSelectionRange(end, end);
+        }
+      }
+      return prompt;
+    }
+
+    async function submitReviewAsk(runKey, explicitQuestion) {
+      const run = findRunByKey(runKey);
+      if (!run) return false;
+      const threadKey = reviewAskThreadKey(run);
+      if (reviewAskInFlight.has(threadKey)) return false;
+      const hadExplicit = typeof explicitQuestion === "string";
+      const rawQuestion = hadExplicit ? explicitQuestion : (reviewAskDrafts.get(threadKey) || "");
+      const question = rawQuestion.trim();
+      if (!question) return false;
+      if (!surfaceToken) {
+        reviewAskErrors.set(threadKey, MISSING_TOKEN_MSG);
+        renderAll(true);
+        return false;
+      }
+
+      const reqGen = surfaceSwitchGeneration;
+      const reqId = ++reviewAskReqSeq;
+      const runId = run.id;
+      const wasReportReader = openReportKey === run.key;
+      const prevMessages = getReviewAskThread(threadKey);
+      const historyPayload = prevMessages.map(m => ({ role: m.role, content: m.content }));
+      const nextMessages = prevMessages.concat([{ role: "user", content: question }]);
+
+      reviewAskThreads.set(threadKey, nextMessages);
+      reviewAskInFlight.set(threadKey, reqId);
+      reviewAskErrors.delete(threadKey);
+      if (!hadExplicit) {
+        reviewAskDrafts.delete(threadKey);
+      }
+      renderAll(true);
+
+      const rollbackPending = (restoreDraft) => {
+        if (reviewAskThreads.get(threadKey) === nextMessages) {
+          if (prevMessages.length > 0) {
+            reviewAskThreads.set(threadKey, prevMessages);
+          } else {
+            reviewAskThreads.delete(threadKey);
+          }
+        }
+        if (restoreDraft && !hadExplicit && !(reviewAskDrafts.get(threadKey) || "").trim()) {
+          reviewAskDrafts.set(threadKey, question);
+        }
+      };
+
+      const isStale = () => {
+        if (reqGen !== surfaceSwitchGeneration) return true;
+        if (reviewAskInFlight.get(threadKey) !== reqId) return true;
+        if (!isReviewAskRunActive(run.key, runId, wasReportReader)) return true;
+        return false;
+      };
+
+      const cleanupIfStale = () => {
+        if (!isStale()) return false;
+        rollbackPending(false);
+        if (reviewAskInFlight.get(threadKey) === reqId) {
+          reviewAskInFlight.delete(threadKey);
+        }
+        return true;
+      };
+
+      const url = "/api/runs/" + encodeURIComponent(runId) + "/ask";
+      let res;
+      try {
+        res = await fetchWithRetry(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ question, history: historyPayload }),
+          timeoutMs: REVIEW_ASK_TIMEOUT_MS,
+        });
+      } catch (err) {
+        if (cleanupIfStale() || (err && err.abortedBySurface)) {
+          rollbackPending(false);
+          if (reviewAskInFlight.get(threadKey) === reqId) {
+            reviewAskInFlight.delete(threadKey);
+          }
+          return false;
+        }
+        rollbackPending(true);
+        reviewAskInFlight.delete(threadKey);
+        reviewAskErrors.set(threadKey, url + " failed: " + (err && err.message ? err.message : String(err)));
+        renderAll(true);
+        return false;
+      }
+
+      if (cleanupIfStale()) return false;
+
+      if (!res.ok) {
+        const errMsg = await parseErrorPayload(res, url);
+        if (cleanupIfStale()) return false;
+        rollbackPending(true);
+        reviewAskInFlight.delete(threadKey);
+        reviewAskErrors.set(threadKey, errMsg);
+        renderAll(true);
+        return false;
+      }
+
+      let data;
+      try {
+        data = await res.json();
+      } catch (err) {
+        if (cleanupIfStale()) return false;
+        rollbackPending(true);
+        reviewAskInFlight.delete(threadKey);
+        reviewAskErrors.set(threadKey, url + " returned invalid JSON: " + (err && err.message ? err.message : String(err)));
+        renderAll(true);
+        return false;
+      }
+
+      if (cleanupIfStale()) return false;
+
+      if (!isPlainObject(data) || typeof data.answer !== "string") {
+        rollbackPending(true);
+        reviewAskInFlight.delete(threadKey);
+        reviewAskErrors.set(threadKey, url + " returned unexpected payload");
+        renderAll(true);
+        return false;
+      }
+
+      const modelName = typeof data.model === "string" ? data.model : "";
+      reviewAskThreads.set(
+        threadKey,
+        nextMessages.concat([{ role: "assistant", content: data.answer, model: modelName }])
+      );
+      reviewAskInFlight.delete(threadKey);
+      reviewAskErrors.delete(threadKey);
+      renderAll(true);
+      return true;
+    }
+
+    function handleReviewAskClick(e) {
+      if (!e || !e.target || typeof e.target.closest !== "function") return false;
+      const chipBtn = e.target.closest("[data-review-ask-chip]");
+      if (chipBtn) {
+        if (!chipBtn.disabled) {
+          const prompt = (chipBtn.dataset && chipBtn.dataset.reviewAskChip) ||
+            (typeof chipBtn.getAttribute === "function" ? chipBtn.getAttribute("data-review-ask-chip") : "");
+          const runKey = (chipBtn.dataset && chipBtn.dataset.runKey) ||
+            (typeof chipBtn.getAttribute === "function" ? chipBtn.getAttribute("data-run-key") : "");
+          if (runKey && prompt) {
+            submitReviewAsk(runKey, prompt);
+          }
+        }
+        return true;
+      }
+      const clearBtn = e.target.closest("[data-review-ask-clear]");
+      if (clearBtn) {
+        if (!clearBtn.disabled) {
+          const runKey = (clearBtn.dataset && clearBtn.dataset.reviewAskClear) ||
+            (typeof clearBtn.getAttribute === "function" ? clearBtn.getAttribute("data-review-ask-clear") : "");
+          if (runKey) {
+            clearReviewAsk(runKey);
+          }
+        }
+        return true;
+      }
+      const handoffBtn = e.target.closest("[data-review-ask-handoff]");
+      if (handoffBtn) {
+        if (!handoffBtn.disabled) {
+          const runKey = (handoffBtn.dataset && handoffBtn.dataset.reviewAskHandoff) ||
+            (typeof handoffBtn.getAttribute === "function" ? handoffBtn.getAttribute("data-review-ask-handoff") : "");
+          const rawIdx = (handoffBtn.dataset && handoffBtn.dataset.reviewAskIdx !== undefined)
+            ? handoffBtn.dataset.reviewAskIdx
+            : (typeof handoffBtn.getAttribute === "function" ? handoffBtn.getAttribute("data-review-ask-idx") : null);
+          const idx = rawIdx !== null && rawIdx !== "" ? Number(rawIdx) : undefined;
+          if (runKey) {
+            handoffReviewAskToChat(runKey, Number.isInteger(idx) ? idx : undefined);
+          }
+        }
+        return true;
+      }
+      return false;
+    }
+
+    function handleReviewAskInput(e) {
+      if (!e || !e.target || typeof e.target.closest !== "function") return false;
+      const askInp = e.target.closest("[data-review-ask-input]");
+      if (!askInp) return false;
+      const runKey = (askInp.dataset && askInp.dataset.reviewAskInput) ||
+        (typeof askInp.getAttribute === "function" ? askInp.getAttribute("data-review-ask-input") : "");
+      if (!runKey) return false;
+      const run = findRunByKey(runKey);
+      const threadKey = reviewAskThreadKey(run || runKey);
+      reviewAskDrafts.set(threadKey, typeof askInp.value === "string" ? askInp.value : "");
+      return true;
+    }
+
+    function handleReviewAskKeydown(e) {
+      if (!e || !e.target || typeof e.target.closest !== "function") return false;
+      const askInp = e.target.closest("[data-review-ask-input]");
+      if (!askInp) return false;
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+        if (typeof e.preventDefault === "function") {
+          e.preventDefault();
+        }
+        const runKey = (askInp.dataset && askInp.dataset.reviewAskInput) ||
+          (typeof askInp.getAttribute === "function" ? askInp.getAttribute("data-review-ask-input") : "");
+        if (runKey) {
+          const run = findRunByKey(runKey);
+          const threadKey = reviewAskThreadKey(run || runKey);
+          if (typeof askInp.value === "string") {
+            reviewAskDrafts.set(threadKey, askInp.value);
+          }
+          submitReviewAsk(runKey);
+        }
+        return true;
+      }
+      return false;
+    }
+
+    function handleReviewAskSubmit(e) {
+      if (!e || !e.target || typeof e.target.closest !== "function") return false;
+      const askForm = e.target.closest("[data-review-ask-form]");
+      if (!askForm) return false;
+      if (typeof e.preventDefault === "function") {
+        e.preventDefault();
+      }
+      const runKey = (askForm.dataset && askForm.dataset.reviewAskForm) ||
+        (typeof askForm.getAttribute === "function" ? askForm.getAttribute("data-review-ask-form") : "");
+      if (runKey) {
+        if (typeof askForm.querySelector === "function") {
+          const inp = askForm.querySelector("[data-review-ask-input]");
+          if (inp && typeof inp.value === "string") {
+            const run = findRunByKey(runKey);
+            reviewAskDrafts.set(reviewAskThreadKey(run || runKey), inp.value);
+          }
+        }
+        submitReviewAsk(runKey);
+      }
+      return true;
+    }
+
     function renderReportReader() {
       const readerEl = document.getElementById("report-reader");
       if (openReportKey === null) {
@@ -29,9 +476,21 @@
       const held = isHeld(run);
       const inFlightAction = decisionInFlight.get(run.key) || null;
       const busy = inFlightAction !== null;
-      const sig = [run.key, pending || "", noteErr, err, run.hold ? run.hold.note : "", inFlightAction || ""].join("|");
+      const sig = [
+        run.key,
+        pending || "",
+        noteErr,
+        err,
+        run.hold ? run.hold.note : "",
+        inFlightAction || "",
+        getReviewAskSig(run),
+      ].join("|");
       if (sig === lastReportReaderKey) return;
       lastReportReaderKey = sig;
+
+      const activeInput = typeof document !== "undefined" ? document.activeElement : null;
+      const activeInputId = activeInput && activeInput.dataset ? activeInput.dataset.preserveId : null;
+      const activeSelStart = activeInput && typeof activeInput.selectionStart === "number" ? activeInput.selectionStart : null;
 
       const hasReport = run.report !== null && run.report.trim().length > 0;
       const bodyHtml = hasReport
@@ -94,8 +553,20 @@
             questionHtml +
             bodyHtml +
             flagsHtml +
+            renderReviewAskPanelHtml(run) +
           '</div>' +
         '</div>';
+
+      if (activeInputId && typeof readerEl.querySelector === "function") {
+        const escId = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(activeInputId) : activeInputId;
+        const restored = readerEl.querySelector('[data-preserve-id="' + escId + '"]');
+        if (restored && typeof restored.focus === "function") {
+          restored.focus();
+          if (activeSelStart !== null && typeof restored.setSelectionRange === "function") {
+            restored.setSelectionRange(activeSelStart, activeSelStart);
+          }
+        }
+      }
     }
 
     function openReport(runKey) {
@@ -173,6 +644,7 @@
         : '<div class="mono" style="color: var(--color-muted);">(no task)</div>';
       return '<div class="details-box">' +
         '<div><div class="details-label">diff</div>' + diffHtml + '</div>' +
+        renderReviewAskPanelHtml(run) +
         '<div><div class="details-label">final_message</div>' + finalMsgHtml + '</div>' +
         '<div><div class="details-label">task</div>' + taskHtml + '</div>' +
         extraFlagsHtml +
@@ -409,6 +881,7 @@
               renderRunMetaStripHtml(r) +
             '</div>' +
             '<div class="row-actions">' +
+              '<button type="button" class="btn btn-ghost" data-review-ask-open="' + escapeHtml(r.key) + '">Ask</button>' +
               '<button type="button" class="btn btn-ghost" data-toggle-details="' + escapeHtml(r.key) + '">' + (isOpen ? "Hide details" : "Details") + '</button>' +
               renderUndoButtonHtml(r) +
               acceptBtnHtml +
@@ -487,6 +960,7 @@
               renderUndoButtonHtml(r) +
             '</div>' +
             '<div class="row-actions">' +
+              '<button type="button" class="btn btn-ghost" data-review-ask-open="' + escapeHtml(r.key) + '">Ask</button>' +
               '<button type="button" class="btn btn-ghost" data-toggle-details="' + escapeHtml(r.key) + '">' + (isOpen ? "Hide details" : "Details") + '</button>' +
             '</div>' +
           '</div>' +
@@ -512,7 +986,9 @@
       const mergedSig = mergedArrived.map(r => r.key + ":" + (r.hold ? r.hold.note : "") + ":" + (r.already_merged || "")).join(",");
       const detailsSig = Array.from(openDetails).map(k => {
         const d = runDiffs.get(k);
-        return k + ":" + (d ? (d.loading ? "L" : (d.error ? "E" : "T")) : "N");
+        const runObj = findRunByKey(k);
+        const askSig = runObj ? getReviewAskSig(runObj) : "";
+        return k + ":" + (d ? (d.loading ? "L" : (d.error ? "E" : "T")) : "N") + ":" + askSig;
       }).join(",");
       const pendingSig = Array.from(pendingNoteAction.entries()).map(([k, v]) => k + ":" + v).join(",");
       const noteErrSig = Array.from(noteErrors.entries()).map(([k, v]) => k + ":" + v).join(",");
@@ -644,10 +1120,11 @@
       queueEl.innerHTML = groupsHtml + runningHtml + mergedHtml;
 
       if (activeInputId) {
-        const restored = queueEl.querySelector('[data-preserve-id="' + CSS.escape(activeInputId) + '"]');
-        if (restored) {
+        const escId = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(activeInputId) : activeInputId;
+        const restored = queueEl.querySelector('[data-preserve-id="' + escId + '"]');
+        if (restored && typeof restored.focus === "function") {
           restored.focus();
-          if (activeSelStart !== null) {
+          if (activeSelStart !== null && typeof restored.setSelectionRange === "function") {
             restored.setSelectionRange(activeSelStart, activeSelStart);
           }
         }
