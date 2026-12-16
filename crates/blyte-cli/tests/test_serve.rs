@@ -9024,6 +9024,75 @@ fn session_cancel_endpoint_auth_idle_turn_and_shell() {
 }
 
 #[test]
+fn post_session_cancel_while_idle_dismisses_pending_approval() {
+    use blyte_agent::approval::{Approval, Approver, LandDetails};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let (surface, _calls) = make_surface(root, Vec::new());
+
+    let approver = surface.session.approver();
+    let details = LandDetails {
+        request: "req-27".to_string(),
+        number: 27,
+        title: "Merge feature PR".to_string(),
+        branch: "feat/x".to_string(),
+        base: "main".to_string(),
+        commit: "0123456789abcdef".to_string(),
+        pull_request_url: "https://example.com/org/repo/pull/27".to_string(),
+        check_command: "scripts/land.sh".to_string(),
+    };
+    let waiter = std::thread::spawn(move || approver.ask_land(&details));
+
+    let deadline = Instant::now() + WAIT;
+    while surface.session.info().state != blyte_cli::surface_registry::SurfaceState::Approval
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!surface.session.info().busy);
+    assert_eq!(
+        surface.session.info().state,
+        blyte_cli::surface_registry::SurfaceState::Approval
+    );
+
+    let cancel_resp = route(
+        &surface,
+        &post_json(&surface, "/api/session/cancel", &serde_json::json!({})),
+        1_700_000_150,
+    );
+    assert_eq!(cancel_resp.status, 200);
+    let cancel_json = parse_json(&cancel_resp);
+    assert_eq!(cancel_json["cancelled"], true);
+    assert_eq!(cancel_json["kind"], "approval");
+
+    assert_eq!(waiter.join().unwrap(), Approval::Denied);
+
+    let session_resp = route(
+        &surface,
+        &get(&surface, "/api/session", vec![]),
+        1_700_000_151,
+    );
+    assert_eq!(session_resp.status, 200);
+    let session_json = parse_json(&session_resp);
+    assert_eq!(session_json["busy"], false);
+    assert_eq!(session_json["state"], "idle");
+
+    let events_resp = route(
+        &surface,
+        &get(&surface, "/api/session/events", vec![("after", "0")]),
+        1_700_000_152,
+    );
+    assert_eq!(events_resp.status, 200);
+    let events_json = parse_json(&events_resp);
+    let entries = events_json["entries"].as_array().unwrap();
+    assert!(entries
+        .iter()
+        .any(|e| e["kind"] == "approval_answered" && e["answer"] == "no"));
+}
+
+#[test]
 fn post_messages_and_peer_messages_return_409_during_reload() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("repo");

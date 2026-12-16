@@ -25,6 +25,7 @@
     let oldestEventSeq = null;
     let loadingEarlierEvents = false;
     const answeredApprovalIds = new Map();
+    let lastPendingApprovalBarSig = "";
 
     function validateBeforeEvents(data) {
       if (!isPlainObject(data)) return "/api/session/events: response must be a JSON object";
@@ -2952,34 +2953,157 @@
       return null;
     }
 
+    function getPendingApprovals() {
+      const pending = [];
+      for (const [id, rec] of approvalsById.entries()) {
+        if (!rec || rec.answer !== null || answeredApprovalIds.has(id)) continue;
+        pending.push({ id, rec });
+      }
+      pending.sort((a, b) => {
+        const sa = typeof a.rec.seq === "number" && Number.isFinite(a.rec.seq) ? a.rec.seq : Number.MAX_SAFE_INTEGER;
+        const sb = typeof b.rec.seq === "number" && Number.isFinite(b.rec.seq) ? b.rec.seq : Number.MAX_SAFE_INTEGER;
+        return sa - sb;
+      });
+      return pending;
+    }
+
+    function formatPendingApprovalLabel(rec) {
+      if (!rec) return "Approval requested";
+      if (rec.land && typeof rec.land.number === "number") {
+        const title = typeof rec.land.title === "string" && rec.land.title.trim()
+          ? " \u2014 " + rec.land.title.trim()
+          : "";
+        return "land PR #" + String(rec.land.number) + title;
+      }
+      if (rec.publish && typeof rec.publish.request === "string") {
+        const req = rec.publish.request.trim();
+        const title = typeof rec.publish.title === "string" && rec.publish.title.trim()
+          ? " \u2014 " + rec.publish.title.trim()
+          : "";
+        const base = req ? "publish " + req : "publish";
+        return base + title;
+      }
+      if (rec.mcp_tool && typeof rec.mcp_tool.server === "string" && typeof rec.mcp_tool.tool === "string") {
+        const server = rec.mcp_tool.server.trim();
+        const tool = rec.mcp_tool.tool.trim();
+        if (server && tool) {
+          return "MCP " + server + "/" + tool;
+        }
+      }
+      if (typeof rec.command === "string" && rec.command.trim()) {
+        return rec.command.trim();
+      }
+      if (typeof rec.reason === "string" && rec.reason.trim()) {
+        return rec.reason.trim();
+      }
+      return "Approval requested";
+    }
+
+    function renderPendingApprovalBar() {
+      if (typeof document === "undefined") return;
+      const barEl = document.getElementById("pending-approval-bar");
+      if (!barEl) return;
+      const pending = getPendingApprovals();
+      if (pending.length === 0) {
+        lastPendingApprovalBarSig = "";
+        barEl.hidden = true;
+        barEl.innerHTML = "";
+        if (typeof barEl.removeAttribute === "function") {
+          barEl.removeAttribute("data-approval-id");
+        }
+        return;
+      }
+      const first = pending[0];
+      const fullLabel = formatPendingApprovalLabel(first.rec);
+      const shortLabel = truncateOneLine(fullLabel, 96);
+      const moreCount = pending.length - 1;
+      const disabled = !surfaceToken || Boolean(first.rec.inFlight);
+      const errMsg = typeof first.rec.error === "string" ? first.rec.error : "";
+      const sig = JSON.stringify([first.id, moreCount, shortLabel, disabled, errMsg]);
+      if (!barEl.hidden && barEl.innerHTML && lastPendingApprovalBarSig === sig) {
+        return;
+      }
+      lastPendingApprovalBarSig = sig;
+      const idAttr = escapeHtml(first.id);
+      const disabledAttr = disabled ? " disabled" : "";
+      const moreHtml = moreCount > 0
+        ? '<span class="pending-approval-more mono">(+' + String(moreCount) + ' more)</span>'
+        : "";
+      const errHtml = errMsg
+        ? '<div class="pending-approval-error">' + escapeHtml(errMsg) + '</div>'
+        : '<div class="pending-approval-error" hidden></div>';
+      barEl.innerHTML =
+        '<div class="pending-approval-row">' +
+          '<div class="pending-approval-info">' +
+            '<span class="pending-approval-badge">Needs approval:</span>' +
+            '<span class="pending-approval-label" title="' + escapeHtml(fullLabel) + '">' + escapeHtml(shortLabel) + '</span>' +
+            moreHtml +
+          '</div>' +
+          '<div class="pending-approval-actions">' +
+            '<button type="button" class="btn btn-ghost pending-approval-jump" data-approval-jump="' + idAttr + '">Jump</button>' +
+            '<button type="button" class="btn approval-btn approval-btn-yes" data-approval-id="' + idAttr + '" data-approval-answer="yes"' + disabledAttr + '>Approve</button>' +
+            '<button type="button" class="btn approval-btn approval-btn-no" data-approval-id="' + idAttr + '" data-approval-answer="no"' + disabledAttr + '>Deny</button>' +
+          '</div>' +
+        '</div>' +
+        errHtml;
+      if (typeof barEl.setAttribute === "function") {
+        barEl.setAttribute("data-approval-id", first.id);
+      }
+      barEl.hidden = false;
+    }
+
+    function jumpToApprovalCard(id) {
+      if (typeof document === "undefined" || !id) return false;
+      const threadEl = document.getElementById("conversation-thread");
+      const card = findApprovalCard(threadEl, id);
+      if (!card) return false;
+      if (typeof card.scrollIntoView === "function") {
+        card.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      if (card.classList && typeof card.classList.add === "function") {
+        card.classList.add("approval-card-highlight");
+        if (typeof setTimeout === "function") {
+          setTimeout(() => {
+            if (card.classList && typeof card.classList.remove === "function") {
+              card.classList.remove("approval-card-highlight");
+            }
+          }, 1600);
+        }
+      }
+      return true;
+    }
+
     function markApprovalCardAnswered(threadEl, id, answer) {
       const rec = approvalsById.get(id);
       if (rec) {
         rec.answer = answer;
         rec.inFlight = false;
+        rec.error = "";
       }
       const card = findApprovalCard(threadEl, id);
-      if (!card) return;
-      const approved = answer === "yes";
-      card.classList.add("approval-answered");
-      const badge = card.querySelector(".approval-badge");
-      if (badge) {
-        badge.className = "approval-badge " + (approved ? "approval-badge-yes" : "approval-badge-no");
-        badge.textContent = approved ? "Approved" : "Refused";
+      if (card) {
+        const approved = answer === "yes";
+        card.classList.add("approval-answered");
+        const badge = card.querySelector(".approval-badge");
+        if (badge) {
+          badge.className = "approval-badge " + (approved ? "approval-badge-yes" : "approval-badge-no");
+          badge.textContent = approved ? "Approved" : "Refused";
+        }
+        const actions = card.querySelector(".approval-actions");
+        if (actions) {
+          actions.hidden = true;
+        }
+        const btns = card.querySelectorAll(".approval-btn");
+        for (const btn of btns) {
+          btn.disabled = true;
+        }
+        const errEl = card.querySelector(".approval-error");
+        if (errEl) {
+          errEl.textContent = "";
+          errEl.hidden = true;
+        }
       }
-      const actions = card.querySelector(".approval-actions");
-      if (actions) {
-        actions.hidden = true;
-      }
-      const btns = card.querySelectorAll(".approval-btn");
-      for (const btn of btns) {
-        btn.disabled = true;
-      }
-      const errEl = card.querySelector(".approval-error");
-      if (errEl) {
-        errEl.textContent = "";
-        errEl.hidden = true;
-      }
+      renderPendingApprovalBar();
       updateDocumentTitle();
     }
 
@@ -5132,7 +5256,8 @@
             land: hasOwn(entry, "land") ? entry.land : null,
             mcp_tool: hasOwn(entry, "mcp_tool") ? entry.mcp_tool : null,
             answer: knownAnswer,
-            inFlight: false
+            inFlight: false,
+            error: ""
           });
           insertEntryHtml(threadEl, entry.seq, renderEntry(entry));
           if (knownAnswer !== null) {
@@ -5147,6 +5272,7 @@
               );
             }
           }
+          renderPendingApprovalBar();
           if (!isPrepend) {
             updateWorkingState();
           }
@@ -5166,6 +5292,7 @@
             }
             continue;
           }
+          renderPendingApprovalBar();
           if (!isPrepend) {
             updateWorkingState();
           }
@@ -7361,27 +7488,39 @@
     }
 
     async function submitApprovalAnswer(id, answer) {
+      const reqGen = surfaceSwitchGeneration;
       const threadEl = document.getElementById("conversation-thread");
       const card = findApprovalCard(threadEl, id);
       const errEl = card ? card.querySelector(".approval-error") : null;
+      const rec = approvalsById.get(id);
       const setErr = (msg) => {
-        if (!errEl) return;
-        errEl.textContent = msg;
-        errEl.hidden = !msg;
+        if (rec) rec.error = msg || "";
+        if (errEl) {
+          errEl.textContent = msg;
+          errEl.hidden = !msg;
+        }
+        renderPendingApprovalBar();
       };
       if (!surfaceToken) {
         setErr(MISSING_TOKEN_MSG);
         return;
       }
-      const rec = approvalsById.get(id);
       if (rec && (rec.answer !== null || rec.inFlight)) {
         return;
       }
-      if (rec) rec.inFlight = true;
+      if (rec) {
+        rec.inFlight = true;
+        rec.error = "";
+      }
+      if (errEl) {
+        errEl.textContent = "";
+        errEl.hidden = true;
+      }
       const btns = card ? card.querySelectorAll(".approval-btn") : [];
       for (const btn of btns) {
         btn.disabled = true;
       }
+      renderPendingApprovalBar();
       const route = "/api/session/approvals/" + encodeURIComponent(id);
       let res;
       try {
@@ -7391,43 +7530,50 @@
           body: JSON.stringify({ answer })
         });
       } catch (err) {
-        setErr(route + " failed: " + (err && err.message ? err.message : String(err)));
+        if (reqGen !== surfaceSwitchGeneration) return;
         if (rec) rec.inFlight = false;
         if (surfaceToken && (!rec || rec.answer === null)) {
           for (const btn of btns) {
             btn.disabled = false;
           }
         }
+        setErr(route + " failed: " + (err && err.message ? err.message : String(err)));
         return;
       }
+      if (reqGen !== surfaceSwitchGeneration) return;
       if (!res.ok) {
         const errMsg = await parseErrorPayload(res, route);
-        setErr(errMsg);
+        if (reqGen !== surfaceSwitchGeneration) return;
         if (rec) rec.inFlight = false;
         if (res.status !== 409 && surfaceToken && (!rec || rec.answer === null)) {
           for (const btn of btns) {
             btn.disabled = false;
           }
         }
+        setErr(errMsg);
         return;
       }
       markApprovalCardAnswered(threadEl, id, answer);
     }
 
     async function submitMcpAlwaysAllowApproval(id, server, tool) {
+      const reqGen = surfaceSwitchGeneration;
       const threadEl = document.getElementById("conversation-thread");
       const card = findApprovalCard(threadEl, id);
       const errEl = card ? card.querySelector(".approval-error") : null;
+      const rec = approvalsById.get(id);
       const setErr = (msg) => {
-        if (!errEl) return;
-        errEl.textContent = msg;
-        errEl.hidden = !msg;
+        if (rec) rec.error = msg || "";
+        if (errEl) {
+          errEl.textContent = msg;
+          errEl.hidden = !msg;
+        }
+        renderPendingApprovalBar();
       };
       if (!surfaceToken) {
         setErr(MISSING_TOKEN_MSG);
         return;
       }
-      const rec = approvalsById.get(id);
       if (rec && (rec.answer !== null || rec.inFlight)) {
         return;
       }
@@ -7437,12 +7583,19 @@
         setErr("Missing MCP tool metadata");
         return;
       }
-      setErr("");
-      if (rec) rec.inFlight = true;
+      if (rec) {
+        rec.inFlight = true;
+        rec.error = "";
+      }
+      if (errEl) {
+        errEl.textContent = "";
+        errEl.hidden = true;
+      }
       const btns = card ? card.querySelectorAll(".approval-btn") : [];
       for (const btn of btns) {
         btn.disabled = true;
       }
+      renderPendingApprovalBar();
       const reenableIfPending = () => {
         if (rec) rec.inFlight = false;
         if (surfaceToken && (!rec || rec.answer === null)) {
@@ -7450,6 +7603,7 @@
             btn.disabled = false;
           }
         }
+        renderPendingApprovalBar();
       };
       const ruleRoute = "/api/mcp/servers/" + encodeURIComponent(resolvedServer) + "/tools/" + encodeURIComponent(resolvedTool) + "/approval";
       let ruleRes;
@@ -7460,14 +7614,17 @@
           body: JSON.stringify({ approval: "auto" })
         });
       } catch (err) {
-        setErr(ruleRoute + " failed: " + (err && err.message ? err.message : String(err)));
+        if (reqGen !== surfaceSwitchGeneration) return;
         reenableIfPending();
+        setErr(ruleRoute + " failed: " + (err && err.message ? err.message : String(err)));
         return;
       }
+      if (reqGen !== surfaceSwitchGeneration) return;
       if (!ruleRes.ok) {
         const errMsg = await parseErrorPayload(ruleRes, ruleRoute);
-        setErr(errMsg);
+        if (reqGen !== surfaceSwitchGeneration) return;
         reenableIfPending();
+        setErr(errMsg);
         return;
       }
       let ruleData = null;
@@ -7476,6 +7633,7 @@
       } catch (_) {
         ruleData = null;
       }
+      if (reqGen !== surfaceSwitchGeneration) return;
       if (isPlainObject(ruleData) && isPlainObject(ruleData.server)) {
         upsertMcpServer(ruleData.server);
         renderIntegrationsPanel();
@@ -7489,10 +7647,12 @@
           body: JSON.stringify({ answer: "yes" })
         });
       } catch (err) {
-        setErr(answerRoute + " failed: " + (err && err.message ? err.message : String(err)));
+        if (reqGen !== surfaceSwitchGeneration) return;
         reenableIfPending();
+        setErr(answerRoute + " failed: " + (err && err.message ? err.message : String(err)));
         return;
       }
+      if (reqGen !== surfaceSwitchGeneration) return;
       if (answerRes.status === 409) {
         const resolvedAnswer = (rec && rec.answer !== null) ? rec.answer : "yes";
         markApprovalCardAnswered(threadEl, id, resolvedAnswer);
@@ -7500,15 +7660,22 @@
       }
       if (!answerRes.ok) {
         const errMsg = await parseErrorPayload(answerRes, answerRoute);
-        setErr(errMsg);
+        if (reqGen !== surfaceSwitchGeneration) return;
         reenableIfPending();
+        setErr(errMsg);
         return;
       }
       markApprovalCardAnswered(threadEl, id, "yes");
     }
 
     function hasActiveSessionWork() {
-      return Boolean((sessionState && sessionState.busy) || sessionBusy || shellInFlight || state.streamingShell);
+      return Boolean(
+        (sessionState && sessionState.busy) ||
+        sessionBusy ||
+        shellInFlight ||
+        state.streamingShell ||
+        hasPendingApproval()
+      );
     }
 
     async function cancelActiveWork() {
@@ -7550,8 +7717,19 @@
         }
         if (reqGen !== surfaceSwitchGeneration) return false;
         if (isPlainObject(data) && data.cancelled) {
+          if (data.kind === "approval") {
+            const threadEl = document.getElementById("conversation-thread");
+            pendingApprovalFromSession = false;
+            for (const item of getPendingApprovals()) {
+              answeredApprovalIds.set(item.id, "no");
+              markApprovalCardAnswered(threadEl, item.id, "no");
+            }
+            renderPendingApprovalBar();
+          }
           if (typeof showStatusToast === "function") {
-            const label = data.kind === "shell" ? "Stopping shell command\u2026" : "Stopping turn\u2026";
+            const label = data.kind === "shell"
+              ? "Stopping shell command\u2026"
+              : (data.kind === "approval" ? "Dismissed pending approval" : "Stopping turn\u2026");
             showStatusToast(label);
           }
         }

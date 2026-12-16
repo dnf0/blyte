@@ -1106,6 +1106,9 @@
         const rec = id ? approvalsById.get(id) : null;
         btn.disabled = missing || Boolean(rec && rec.inFlight);
       }
+      if (typeof renderPendingApprovalBar === "function") {
+        renderPendingApprovalBar();
+      }
       updateSurfaceRuntimeUI();
     }
 
@@ -1776,6 +1779,9 @@
         workingEl.hidden = !label;
       }
       updateComposerMode();
+      if (typeof renderPendingApprovalBar === "function") {
+        renderPendingApprovalBar();
+      }
       updateDocumentTitle();
       renderContextPopover();
     }
@@ -3440,6 +3446,7 @@
       if (typeof oldestEventSeq !== "undefined") oldestEventSeq = null;
       if (typeof loadingEarlierEvents !== "undefined") loadingEarlierEvents = false;
       if (typeof answeredApprovalIds !== "undefined") answeredApprovalIds.clear();
+      if (typeof lastPendingApprovalBarSig !== "undefined") lastPendingApprovalBarSig = "";
       if (typeof shellOutputsByKey !== "undefined") shellOutputsByKey.clear();
       if (typeof contextResetError !== "undefined") contextResetError = "";
       if (typeof contextResetInFlight !== "undefined") contextResetInFlight = false;
@@ -3611,6 +3618,7 @@
         const attachBtn = document.getElementById("composer-attach");
         if (attachBtn) attachBtn.disabled = !surfaceToken || uploadsInFlight > 0;
         if (typeof renderAttachedReports === "function") renderAttachedReports();
+        if (typeof renderPendingApprovalBar === "function") renderPendingApprovalBar();
         if (typeof renderLoadEarlierButton === "function") renderLoadEarlierButton();
         if (typeof renderPermissionModeButton === "function") renderPermissionModeButton();
         if (typeof renderIntegrationsPanel === "function") renderIntegrationsPanel();
