@@ -32799,3 +32799,225 @@ const assert = require("assert");
 "##;
     run_surface_script(harness);
 }
+
+#[test]
+fn stale_404_approval_response_auto_dismisses_bar_and_inline_card() {
+    let harness = r##"
+const assert = require("assert");
+(async () => {
+  const elements = new Map();
+  const docListeners = new Map();
+  const approvalCards = new Map();
+
+  function makeApprovalCard(id) {
+    const classes = new Set(["entry", "entry-approval"]);
+    const buttons = [{ disabled: false }, { disabled: false }];
+    const badge = { className: "approval-badge approval-badge-pending", textContent: "Waiting for approval" };
+    const actions = { hidden: false };
+    const errEl = { textContent: "prior error", hidden: false };
+    return {
+      id,
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+      },
+      getAttribute(k) { return k === "data-approval-card" ? id : null; },
+      querySelector(sel) {
+        if (sel === ".approval-badge") return badge;
+        if (sel === ".approval-actions") return actions;
+        if (sel === ".approval-error") return errEl;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === ".approval-btn") return buttons;
+        return [];
+      },
+      _buttons: buttons,
+      _badge: badge,
+      _actions: actions,
+      _errEl: errEl,
+    };
+  }
+
+  function makeEl(id) {
+    const attrs = new Map();
+    const classes = new Set();
+    const listeners = new Map();
+    return {
+      id,
+      value: "",
+      disabled: false,
+      hidden: id === "pending-approval-bar" || id === "working-indicator" || id === "chat-jump-latest" || id === "composer-error" || id === "composer-shell-indicator",
+      innerHTML: "",
+      textContent: "",
+      scrollHeight: 200,
+      scrollTop: 0,
+      clientHeight: 100,
+      children: [],
+      dataset: {},
+      style: {},
+      listeners,
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, force) {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+        contains(c) { return classes.has(c); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      appendChild(node) { this.children.push(node); return node; },
+      insertBefore(node) { this.children.push(node); return node; },
+      replaceChildren() { this.children.length = 0; },
+      querySelector() { return null; },
+      querySelectorAll(sel) {
+        if (id === "conversation-thread" && sel === "[data-approval-card]") {
+          return Array.from(approvalCards.values());
+        }
+        return [];
+      },
+    };
+  }
+
+  function getEl(id) {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  }
+
+  global.window = {
+    innerHeight: 900,
+    location: { pathname: "/", search: "", hash: "" },
+    history: { replaceState() {} },
+    sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+    localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+    addEventListener() {},
+    matchMedia() { return { matches: false, addEventListener() {} }; },
+  };
+  global.navigator = { platform: "MacIntel", userAgent: "Mac" };
+  global.localStorage = global.window.localStorage;
+  global.document = {
+    title: "blyte",
+    visibilityState: "visible",
+    activeElement: null,
+    getElementById(id) { return getEl(id); },
+    createElement(tag) {
+      if (tag === "template") {
+        let raw = "";
+        return {
+          set innerHTML(v) { raw = String(v); },
+          get content() {
+            const m = raw.match(/data-approval-card="([^"]+)"/);
+            if (m && !approvalCards.has(m[1])) {
+              approvalCards.set(m[1], makeApprovalCard(m[1]));
+            }
+            return { firstElementChild: makeEl("node") };
+          },
+        };
+      }
+      return makeEl(tag);
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+  };
+
+  global.fetch = async (url) => {
+    const s = String(url);
+    if (s === "/api/mcp/servers/linear/tools/create_issue/approval") {
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { server: { name: "linear", tool_approvals: { create_issue: "auto" } } }; },
+      };
+    }
+    if (s.startsWith("/api/session/approvals/")) {
+      const id = decodeURIComponent(s.slice("/api/session/approvals/".length));
+      return {
+        ok: false,
+        status: 404,
+        async json() { return { error: "unknown approval id: " + id }; },
+      };
+    }
+    return { ok: true, status: 200, async json() { return { ok: true }; } };
+  };
+
+  surfaceToken = "tok-stale-404";
+  sessionBusy = false;
+  sessionState = { busy: false, state: "idle", surface_name: "demo-repo" };
+
+  const bar = getEl("pending-approval-bar");
+  const ts = 1796920100;
+  applyLogEntries([
+    {
+      seq: 1,
+      ts,
+      kind: "approval_requested",
+      id: "approval-2",
+      command: "land req-2",
+      reason: "Stale pre-restart land approval",
+    },
+    {
+      seq: 2,
+      ts: ts + 1,
+      kind: "approval_requested",
+      id: "approval-3",
+      command: "mcp linear/create_issue",
+      reason: "Stale pre-restart MCP approval",
+      mcp_tool: { server: "linear", tool: "create_issue", args_summary: "{}", policy: "ask" },
+    },
+  ], { isReplay: true });
+
+  assert.strictEqual(bar.hidden, false);
+  assert.strictEqual(bar.getAttribute("data-approval-id"), "approval-2");
+
+  const rec2 = approvalsById.get("approval-2");
+  rec2.error = "previous transient error";
+  await submitApprovalAnswer("approval-2", "yes");
+
+  assert.strictEqual(answeredApprovalIds.get("approval-2"), "no");
+  assert.strictEqual(rec2.answer, "no");
+  assert.strictEqual(rec2.inFlight, false);
+  assert.strictEqual(rec2.error, "");
+  const card2 = approvalCards.get("approval-2");
+  assert.ok(card2.classList.contains("approval-answered"));
+  assert.strictEqual(card2._badge.textContent, "Refused");
+  assert.strictEqual(card2._actions.hidden, true);
+  assert.strictEqual(card2._errEl.hidden, true);
+  assert.strictEqual(card2._errEl.textContent, "");
+  assert.strictEqual(bar.hidden, false, "bar must advance to remaining approval-3");
+  assert.strictEqual(bar.getAttribute("data-approval-id"), "approval-3");
+
+  await submitMcpAlwaysAllowApproval("approval-3", "linear", "create_issue");
+  const rec3 = approvalsById.get("approval-3");
+  assert.strictEqual(answeredApprovalIds.get("approval-3"), "no");
+  assert.strictEqual(rec3.answer, "no");
+  assert.strictEqual(rec3.inFlight, false);
+  assert.strictEqual(rec3.error, "");
+  const card3 = approvalCards.get("approval-3");
+  assert.ok(card3.classList.contains("approval-answered"));
+  assert.strictEqual(card3._badge.textContent, "Refused");
+  assert.strictEqual(card3._actions.hidden, true);
+  assert.strictEqual(card3._errEl.hidden, true);
+  assert.strictEqual(bar.hidden, true, "bar must hide once stale 404 approvals are dismissed");
+  assert.strictEqual(bar.innerHTML, "");
+
+  stopAllPolling();
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}
