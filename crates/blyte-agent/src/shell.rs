@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::sandbox::Profile;
@@ -326,17 +326,25 @@ impl CancelHandle {
     }
 }
 
+#[cfg(unix)]
+fn kill_pgid(pgid: i32) {
+    if pgid > 0 {
+        // SAFETY: negative pid targets the process group created via `process_group(0)`.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_pgid(_pgid: i32) {}
+
 fn kill_child_group(child: &mut Child) {
-    // On Unix, kill the entire process group with a negative PGID.
-    // This ensures all child and grandchild processes are terminated simultaneously,
-    // releasing standard stream pipe handles so reader threads unblock promptly.
     #[cfg(unix)]
     {
         let pgid = child.id() as i32;
         if pgid > 0 {
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
+            kill_pgid(pgid);
         } else {
             let _ = child.kill();
         }
@@ -346,6 +354,142 @@ fn kill_child_group(child: &mut Child) {
         let _ = child.kill();
     }
     let _ = child.wait();
+}
+
+struct PgidGuard<'a>(&'a CancelHandle);
+
+impl Drop for PgidGuard<'_> {
+    fn drop(&mut self) {
+        self.0.clear_pgid();
+    }
+}
+
+const PIPE_EOF_GRACE: Duration = Duration::from_millis(500);
+const PIPE_EOF_MIN_GRACE: Duration = Duration::from_millis(50);
+const PIPE_KILL_DRAIN: Duration = Duration::from_millis(200);
+const LINGERING_PIPES_NOTE: &str =
+    "\n[blyte: closed lingering stdout/stderr pipes after command exit]";
+const PIPE_LOCK_POISONED: &str = "command pipe buffer lock poisoned";
+
+#[derive(Default)]
+struct PipeBuffers {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_eof: bool,
+    stderr_eof: bool,
+    closed: bool,
+}
+
+fn lock_pipe_buffers(
+    pipes: &(Mutex<PipeBuffers>, Condvar),
+) -> Result<std::sync::MutexGuard<'_, PipeBuffers>, String> {
+    pipes.0.lock().map_err(|_| PIPE_LOCK_POISONED.to_string())
+}
+
+fn close_pipe_buffers(pipes: &(Mutex<PipeBuffers>, Condvar)) -> Result<(), String> {
+    let mut guard = lock_pipe_buffers(pipes)?;
+    guard.closed = true;
+    Ok(())
+}
+
+fn take_pipe_buffers(
+    pipes: &(Mutex<PipeBuffers>, Condvar),
+) -> Result<(Vec<u8>, Vec<u8>, bool, bool), String> {
+    let mut guard = lock_pipe_buffers(pipes)?;
+    guard.closed = true;
+    Ok((
+        std::mem::take(&mut guard.stdout),
+        std::mem::take(&mut guard.stderr),
+        guard.stdout_eof,
+        guard.stderr_eof,
+    ))
+}
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    pipes: Arc<(Mutex<PipeBuffers>, Condvar)>,
+    is_stdout: bool,
+) -> std::thread::JoinHandle<Result<(), String>> {
+    std::thread::spawn(move || {
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => {
+                    let mut guard = lock_pipe_buffers(&pipes).inspect_err(|_| {
+                        pipes.1.notify_all();
+                    })?;
+                    if is_stdout {
+                        guard.stdout_eof = true;
+                    } else {
+                        guard.stderr_eof = true;
+                    }
+                    pipes.1.notify_all();
+                    return Ok(());
+                }
+                Ok(n) => {
+                    let mut guard = lock_pipe_buffers(&pipes).inspect_err(|_| {
+                        pipes.1.notify_all();
+                    })?;
+                    if guard.closed {
+                        return Ok(());
+                    }
+                    if is_stdout {
+                        guard.stdout.extend_from_slice(&chunk[..n]);
+                    } else {
+                        guard.stderr.extend_from_slice(&chunk[..n]);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    let mut guard = lock_pipe_buffers(&pipes).inspect_err(|_| {
+                        pipes.1.notify_all();
+                    })?;
+                    if is_stdout {
+                        guard.stdout_eof = true;
+                    } else {
+                        guard.stderr_eof = true;
+                    }
+                    pipes.1.notify_all();
+                    return Ok(());
+                }
+            }
+        }
+    })
+}
+
+fn wait_for_pipes_eof(
+    pipes: &(Mutex<PipeBuffers>, Condvar),
+    max_wait: Duration,
+    cancel: Option<&CancelHandle>,
+) -> Result<bool, String> {
+    let (_, cvar) = pipes;
+    let deadline = Instant::now() + max_wait;
+    let mut poll = POLL_START;
+    let mut guard = lock_pipe_buffers(pipes)?;
+    loop {
+        if cancel.is_some_and(CancelHandle::is_cancelled) {
+            return Ok(false);
+        }
+        if guard.stdout_eof && guard.stderr_eof {
+            return Ok(true);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(false);
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let wait = if cancel.is_some() {
+            let (w, next) = poll_backoff(poll, remaining);
+            poll = next;
+            w
+        } else {
+            remaining
+        };
+        let (g, _) = cvar
+            .wait_timeout(guard, wait)
+            .map_err(|_| PIPE_LOCK_POISONED.to_string())?;
+        guard = g;
+    }
 }
 
 pub const POLL_START: Duration = Duration::from_millis(1);
@@ -380,23 +524,14 @@ fn exec_command_cancellable(
     timeout: Duration,
     cancel: Option<&CancelHandle>,
 ) -> Result<Output, String> {
-    use std::process::Stdio;
-
     if cancel.is_some_and(CancelHandle::is_cancelled) {
         return Err("command cancelled".into());
     }
 
-    // The deadline is ENFORCED, not advisory.
-    // stdin is null so commands that read input (e.g. bare python, git commit, prompts)
-    // do not block forever on an unattended terminal.
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    // Place the spawned command in its own process group on Unix.
-    // Without this, background grandchildren (e.g., `(sleep 30) & wait`) stay alive
-    // when the immediate child is killed, keeping pipe handles open and causing
-    // the reader threads to hang indefinitely.
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -408,29 +543,24 @@ fn exec_command_cancellable(
         .spawn()
         .map_err(|e| format!("cannot run command `{program}`: {e}"))?;
 
-    if let Some(handle) = cancel {
-        if !handle.register_pgid(child.id() as i32) {
+    let pgid = child.id() as i32;
+    let _pgid_guard = if let Some(handle) = cancel {
+        if !handle.register_pgid(pgid) {
             kill_child_group(&mut child);
             return Err("command cancelled".into());
         }
-    }
+        Some(PgidGuard(handle))
+    } else {
+        None
+    };
 
-    // Drained on background threads: a command that fills the pipe buffer deadlocks against
-    // a parent that only reads after waiting, which turns a noisy command into a hang.
-    let mut so = child.stdout.take().ok_or("no stdout")?;
-    let mut se = child.stderr.take().ok_or("no stderr")?;
-    let t_out = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = so.read_to_end(&mut b);
-        String::from_utf8_lossy(&b).into_owned()
-    });
-    let t_err = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = se.read_to_end(&mut b);
-        String::from_utf8_lossy(&b).into_owned()
-    });
+    let so = child.stdout.take().ok_or("no stdout")?;
+    let se = child.stderr.take().ok_or("no stderr")?;
+    let pipes = Arc::new((Mutex::new(PipeBuffers::default()), Condvar::new()));
+    let t_out = spawn_pipe_reader(so, Arc::clone(&pipes), true);
+    let t_err = spawn_pipe_reader(se, Arc::clone(&pipes), false);
 
-    let deadline = std::time::Instant::now() + timeout;
+    let deadline = Instant::now() + timeout;
     let mut poll = POLL_START;
     let mut was_cancelled = false;
     let status = loop {
@@ -441,7 +571,7 @@ fn exec_command_cancellable(
                 kill_child_group(&mut child);
                 break None;
             }
-            None if std::time::Instant::now() >= deadline => {
+            None if Instant::now() >= deadline => {
                 kill_child_group(&mut child);
                 break None;
             }
@@ -454,29 +584,68 @@ fn exec_command_cancellable(
         }
     };
 
-    if let Some(handle) = cancel {
-        handle.clear_pgid();
-    }
-
-    let stdout = t_out.join().unwrap_or_default();
-    let stderr = t_err.join().unwrap_or_default();
-
-    if was_cancelled {
+    if was_cancelled || cancel.is_some_and(CancelHandle::is_cancelled) {
+        kill_pgid(pgid);
+        close_pipe_buffers(&pipes)?;
         return Err("command cancelled".into());
     }
 
+    let mut pipes_were_lingering = false;
     match status {
-        Some(s) => Ok(Output {
-            stdout,
-            stderr,
-            exit_code: s.code().unwrap_or(-1),
-        }),
-        // Reported as a failure the model can act on, with the output captured so far --
-        // a killed command that returns nothing tells it only that something went wrong.
+        Some(_) => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let min_grace = PIPE_EOF_MIN_GRACE.min(timeout);
+            let grace = remaining.clamp(min_grace, PIPE_EOF_GRACE);
+            if !wait_for_pipes_eof(&pipes, grace, cancel)?
+                && !cancel.is_some_and(CancelHandle::is_cancelled)
+            {
+                pipes_were_lingering = true;
+                kill_pgid(pgid);
+                wait_for_pipes_eof(&pipes, PIPE_KILL_DRAIN, cancel)?;
+            }
+        }
+        None => {
+            wait_for_pipes_eof(&pipes, PIPE_KILL_DRAIN, cancel)?;
+        }
+    }
+
+    if cancel.is_some_and(CancelHandle::is_cancelled) {
+        kill_pgid(pgid);
+        close_pipe_buffers(&pipes)?;
+        return Err("command cancelled".into());
+    }
+
+    let (stdout_bytes, stderr_bytes, stdout_eof, stderr_eof) = take_pipe_buffers(&pipes)?;
+
+    if stdout_eof {
+        t_out
+            .join()
+            .map_err(|_| "command stdout reader thread panicked".to_string())??;
+    }
+    if stderr_eof {
+        t_err
+            .join()
+            .map_err(|_| "command stderr reader thread panicked".to_string())??;
+    }
+
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let mut stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+
+    match status {
+        Some(s) => {
+            if pipes_were_lingering {
+                stderr.push_str(LINGERING_PIPES_NOTE);
+            }
+            Ok(Output {
+                stdout,
+                stderr,
+                exit_code: s.code().unwrap_or(-1),
+            })
+        }
         None => Ok(Output {
             stdout,
             stderr: format!("{stderr}\n[killed by blyte after {}s]", timeout.as_secs()),
-            exit_code: 124, // conventional timeout code, as GNU timeout(1) uses
+            exit_code: 124,
         }),
     }
 }
@@ -2057,5 +2226,192 @@ mod tests {
             )
             .expect("missing candidates must not fail the probe");
         assert!(bins.is_empty(), "got: {bins:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_command_cancellable_returns_promptly_when_background_child_holds_pipes_open() {
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", "echo before; sleep 60 &"]);
+
+        let started = Instant::now();
+        let out = exec_command_cancellable(cmd, Duration::from_secs(5), None).unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected prompt return despite lingering background child, took {elapsed:?}"
+        );
+        assert_eq!(out.exit_code, 0, "unexpected exit code: {out:?}");
+        assert_eq!(out.stdout, "before\n");
+        assert!(
+            out.stderr.contains(LINGERING_PIPES_NOTE.trim()),
+            "expected lingering pipes note in stderr, got: {:?}",
+            out.stderr
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_command_cancellable_cancel_unblocks_lingering_pipe_drain() {
+        let cancel = Arc::new(CancelHandle::new());
+        let cancel_trigger = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            cancel_trigger.cancel();
+        });
+
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", "sleep 60 &"]);
+
+        let started = Instant::now();
+        let err = exec_command_cancellable(cmd, Duration::from_secs(5), Some(&cancel)).unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert_eq!(err, "command cancelled");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected prompt cancellation during pipe drain, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn wait_for_pipes_eof_returns_false_when_reader_never_reaches_eof() {
+        struct BlockingReader {
+            first: Option<&'static [u8]>,
+            release: Receiver<()>,
+        }
+
+        impl Read for BlockingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if let Some(chunk) = self.first.take() {
+                    let n = chunk.len().min(buf.len());
+                    buf[..n].copy_from_slice(&chunk[..n]);
+                    return Ok(n);
+                }
+                let _ = self.release.recv();
+                Ok(0)
+            }
+        }
+
+        let (tx_out, rx_out) = mpsc::channel();
+        let pipes = Arc::new((Mutex::new(PipeBuffers::default()), Condvar::new()));
+        let t_out = spawn_pipe_reader(
+            BlockingReader {
+                first: Some(b"partial-output"),
+                release: rx_out,
+            },
+            Arc::clone(&pipes),
+            true,
+        );
+        let t_err = spawn_pipe_reader(std::io::empty(), Arc::clone(&pipes), false);
+
+        let started = Instant::now();
+        let reached_eof = wait_for_pipes_eof(&pipes, Duration::from_millis(80), None).unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(!reached_eof);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "wait_for_pipes_eof did not respect bound: {elapsed:?}"
+        );
+
+        let captured = {
+            let mut guard = pipes.0.lock().unwrap();
+            guard.closed = true;
+            assert!(!guard.stdout_eof);
+            assert!(guard.stderr_eof);
+            std::mem::take(&mut guard.stdout)
+        };
+        assert_eq!(captured, b"partial-output");
+
+        let _ = tx_out.send(());
+        t_out.join().unwrap().unwrap();
+        t_err.join().unwrap().unwrap();
+    }
+
+    fn poisoned_pipes() -> Arc<(Mutex<PipeBuffers>, Condvar)> {
+        let pipes = Arc::new((Mutex::new(PipeBuffers::default()), Condvar::new()));
+        let pipes_for_thread = Arc::clone(&pipes);
+        let handle = std::thread::spawn(move || {
+            let _guard = pipes_for_thread.0.lock().unwrap();
+            panic!("poison pipe buffer lock");
+        });
+        assert!(handle.join().is_err());
+        pipes
+    }
+
+    #[test]
+    fn spawn_pipe_reader_fails_loudly_on_poisoned_lock() {
+        struct FailingReader;
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("broken pipe"))
+            }
+        }
+
+        let err_eof = spawn_pipe_reader(std::io::empty(), poisoned_pipes(), true)
+            .join()
+            .unwrap()
+            .unwrap_err();
+        assert!(err_eof.contains(PIPE_LOCK_POISONED), "got: {err_eof}");
+
+        let err_data = spawn_pipe_reader(
+            std::io::Cursor::new(b"hello".to_vec()),
+            poisoned_pipes(),
+            true,
+        )
+        .join()
+        .unwrap()
+        .unwrap_err();
+        assert!(err_data.contains(PIPE_LOCK_POISONED), "got: {err_data}");
+
+        let err_read = spawn_pipe_reader(FailingReader, poisoned_pipes(), false)
+            .join()
+            .unwrap()
+            .unwrap_err();
+        assert!(err_read.contains(PIPE_LOCK_POISONED), "got: {err_read}");
+    }
+
+    #[test]
+    fn wait_for_pipes_eof_fails_loudly_on_poisoned_lock() {
+        let pipes = poisoned_pipes();
+        let err = wait_for_pipes_eof(&pipes, Duration::from_millis(50), None).unwrap_err();
+        assert!(err.contains(PIPE_LOCK_POISONED), "got: {err}");
+    }
+
+    #[test]
+    fn wait_for_pipes_eof_fails_loudly_when_lock_poisoned_during_wait() {
+        let pipes = Arc::new((Mutex::new(PipeBuffers::default()), Condvar::new()));
+        let pipes_for_poisoner = Arc::clone(&pipes);
+        let (tx, rx) = mpsc::channel();
+        let poisoner = std::thread::spawn(move || {
+            let _ = rx.recv();
+            std::thread::sleep(Duration::from_millis(30));
+            let _guard = pipes_for_poisoner.0.lock().unwrap();
+            pipes_for_poisoner.1.notify_all();
+            panic!("poison pipe buffer lock during wait");
+        });
+
+        let started = Instant::now();
+        let _ = tx.send(());
+        let err = wait_for_pipes_eof(&pipes, Duration::from_secs(5), None).unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(poisoner.join().is_err());
+        assert!(err.contains(PIPE_LOCK_POISONED), "got: {err}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected prompt wake on poisoned condvar wait, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn close_and_take_pipe_buffers_fail_loudly_on_poisoned_lock() {
+        let err_close = close_pipe_buffers(&poisoned_pipes()).unwrap_err();
+        assert!(err_close.contains(PIPE_LOCK_POISONED), "got: {err_close}");
+
+        let err_take = take_pipe_buffers(&poisoned_pipes()).unwrap_err();
+        assert!(err_take.contains(PIPE_LOCK_POISONED), "got: {err_take}");
     }
 }
