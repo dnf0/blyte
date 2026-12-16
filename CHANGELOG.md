@@ -1,3 +1,9 @@
+## v0.167.2 (2026-12-16)
+
+### Fix
+
+- **surface**: close orphaned pre-restart approvals on resume and dismiss 404 stale approvals in UI (#830)
+
 ## v0.167.1 (2026-12-16)
 
 ### Fix
