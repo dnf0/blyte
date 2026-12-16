@@ -1,3 +1,9 @@
+## v0.167.3 (2026-12-16)
+
+### Fix
+
+- **shell**: bound stdout/stderr pipe drain after command exit to prevent background-child hangs (#832)
+
 ## v0.167.2 (2026-12-16)
 
 ### Fix
