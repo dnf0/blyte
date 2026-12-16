@@ -7541,6 +7541,11 @@
         return;
       }
       if (reqGen !== surfaceSwitchGeneration) return;
+      if (res.status === 404) {
+        answeredApprovalIds.set(id, "no");
+        markApprovalCardAnswered(threadEl, id, "no");
+        return;
+      }
       if (!res.ok) {
         const errMsg = await parseErrorPayload(res, route);
         if (reqGen !== surfaceSwitchGeneration) return;
@@ -7653,6 +7658,11 @@
         return;
       }
       if (reqGen !== surfaceSwitchGeneration) return;
+      if (answerRes.status === 404) {
+        answeredApprovalIds.set(id, "no");
+        markApprovalCardAnswered(threadEl, id, "no");
+        return;
+      }
       if (answerRes.status === 409) {
         const resolvedAnswer = (rec && rec.answer !== null) ? rec.answer : "yes";
         markApprovalCardAnswered(threadEl, id, resolvedAnswer);

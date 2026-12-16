@@ -1664,10 +1664,18 @@ fn a_loaded_approval_request_is_not_live() {
             .unwrap();
 
     let loaded = session.entries_after(0, Duration::ZERO);
-    assert_eq!(loaded.len(), 3);
+    assert_eq!(loaded.len(), 4);
     assert_eq!(loaded[1], e2);
     assert_eq!(
         loaded[2].body,
+        EntryBody::ApprovalAnswered {
+            id: "approval-1".into(),
+            command: "rm -rf /tmp/old".into(),
+            answer: "no".into(),
+        }
+    );
+    assert_eq!(
+        loaded[3].body,
         EntryBody::Error {
             message: blyte_cli::session::RESTART_NOTICE_TEXT.to_string(),
         }
@@ -1683,16 +1691,16 @@ fn a_loaded_approval_request_is_not_live() {
     );
 
     session.submit("new prompt", Vec::new()).unwrap();
-    let after_prompt = wait_for_entries(&session, 6);
-    assert!(matches!(after_prompt[5].body, EntryBody::Idle { .. }));
+    let after_prompt = wait_for_entries(&session, 7);
+    assert!(matches!(after_prompt[6].body, EntryBody::Idle { .. }));
 
     let approver = session.approver();
     let (done_tx, done_rx) = mpsc::channel();
     let t = std::thread::spawn(move || {
         let _ = done_tx.send(approver.ask("echo fresh", "fresh approval"));
     });
-    let with_new_approval = wait_for_entries(&session, 7);
-    let new_id = match &with_new_approval[6].body {
+    let with_new_approval = wait_for_entries(&session, 8);
+    let new_id = match &with_new_approval[7].body {
         EntryBody::ApprovalRequested { id, .. } => id.clone(),
         other => panic!("expected ApprovalRequested, got {other:?}"),
     };

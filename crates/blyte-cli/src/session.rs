@@ -3393,6 +3393,34 @@ fn max_approval_id(entries: &[Entry]) -> u64 {
         .unwrap_or(0)
 }
 
+fn orphaned_approvals(entries: &[Entry]) -> Vec<(String, String)> {
+    let mut answered: std::collections::HashSet<&str> = entries
+        .iter()
+        .filter_map(|e| match &e.body {
+            EntryBody::ApprovalAnswered { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut orphaned = Vec::new();
+    for entry in entries {
+        let req = match &entry.body {
+            EntryBody::ApprovalRequested { id, command, .. }
+            | EntryBody::PublishApprovalRequested { id, command, .. }
+            | EntryBody::LandApprovalRequested { id, command, .. }
+            | EntryBody::McpToolApprovalRequested { id, command, .. } => {
+                Some((id.as_str(), command.as_str()))
+            }
+            _ => None,
+        };
+        if let Some((id, command)) = req {
+            if answered.insert(id) {
+                orphaned.push((id.to_string(), command.to_string()));
+            }
+        }
+    }
+    orphaned
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct TurnTelemetry {
     last_input_tokens: u64,
@@ -4002,6 +4030,7 @@ impl Shared {
                         | EntryBody::QueuedCancelled { .. }
                 )
         });
+        let orphaned = orphaned_approvals(&entries);
         let mut state = SessionState {
             entries,
             last_seq,
@@ -4038,6 +4067,13 @@ impl Shared {
             known_peer_ids_by_name: HashMap::new(),
             known_peer_names_by_id: HashMap::new(),
         };
+        for (id, command) in orphaned {
+            state.push_entry(EntryBody::ApprovalAnswered {
+                id,
+                command,
+                answer: ApprovalAnswer::No.as_str().to_string(),
+            });
+        }
         if had_entries {
             let notice = match resume_memory {
                 ResumeMemoryState::NotLoaded => RESTART_NOTICE_TEXT,
@@ -9212,6 +9248,184 @@ mod tests {
         assert_eq!(
             observed_states.lock().unwrap().last().copied(),
             Some(SurfaceState::Replied)
+        );
+    }
+
+    #[test]
+    fn resume_from_log_closes_orphaned_approvals_in_order_and_persists_them() {
+        use blyte_agent::approval::{LandDetails, McpToolDetails, PublishDetails};
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("entries.jsonl");
+
+        let pre_entries = [
+            Entry {
+                seq: 1,
+                ts: 1_700_000_001,
+                body: EntryBody::ApprovalRequested {
+                    id: "approval-1".to_string(),
+                    command: "echo already-answered".to_string(),
+                    reason: "answered before restart".to_string(),
+                },
+            },
+            Entry {
+                seq: 2,
+                ts: 1_700_000_002,
+                body: EntryBody::ApprovalAnswered {
+                    id: "approval-1".to_string(),
+                    command: "echo already-answered".to_string(),
+                    answer: ApprovalAnswer::Yes.as_str().to_string(),
+                },
+            },
+            Entry {
+                seq: 3,
+                ts: 1_700_000_003,
+                body: EntryBody::LandApprovalRequested {
+                    id: "approval-2".to_string(),
+                    command: "land req-27".to_string(),
+                    reason: "Merge PR #27".to_string(),
+                    land: LandDetails {
+                        request: "req-27".to_string(),
+                        number: 27,
+                        title: "Merge PR #27".to_string(),
+                        branch: "fix/approvals".to_string(),
+                        base: "main".to_string(),
+                        commit: "abcdef1234567890".to_string(),
+                        pull_request_url: "https://example.com/org/repo/pull/27".to_string(),
+                        check_command: "scripts/land.sh".to_string(),
+                    },
+                },
+            },
+            Entry {
+                seq: 4,
+                ts: 1_700_000_004,
+                body: EntryBody::ApprovalRequested {
+                    id: "approval-3".to_string(),
+                    command: "rm -rf /tmp/stale".to_string(),
+                    reason: "outside sandbox".to_string(),
+                },
+            },
+            Entry {
+                seq: 5,
+                ts: 1_700_000_005,
+                body: EntryBody::PublishApprovalRequested {
+                    id: "approval-4".to_string(),
+                    command: "publish req-28".to_string(),
+                    reason: "Publish PR".to_string(),
+                    publish: PublishDetails {
+                        request: "req-28".to_string(),
+                        remote_url: "https://example.com/org/repo.git".to_string(),
+                        branch: "feat/x".to_string(),
+                        base: "main".to_string(),
+                        commit: "1234567890abcdef".to_string(),
+                        commits: vec!["feat: x".to_string()],
+                        title: "Publish PR".to_string(),
+                        body: "Body".to_string(),
+                    },
+                },
+            },
+            Entry {
+                seq: 6,
+                ts: 1_700_000_006,
+                body: EntryBody::McpToolApprovalRequested {
+                    id: "approval-5".to_string(),
+                    command: "mcp linear/create_issue".to_string(),
+                    reason: "Create Linear issue".to_string(),
+                    mcp_tool: McpToolDetails {
+                        server: "linear".to_string(),
+                        tool: "create_issue".to_string(),
+                        args_summary: "{}".to_string(),
+                        policy: "ask".to_string(),
+                    },
+                },
+            },
+        ];
+        let raw = pre_entries
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&log_path, raw).unwrap();
+
+        let mut err_buf = Vec::new();
+        let resumed = Shared::new_with_log(
+            "gemini-4-neon".to_string(),
+            None,
+            Some(log_path.clone()),
+            ResumeMemoryState::Loaded,
+            &mut err_buf,
+        )
+        .unwrap();
+        assert!(err_buf.is_empty());
+
+        let entries = resumed.lock_state().entries.clone();
+        assert!(
+            orphaned_approvals(&entries).is_empty(),
+            "no unanswered approvals may remain after resume"
+        );
+        assert_eq!(entries.len(), pre_entries.len() + 5);
+        assert_eq!(
+            entries[6].body,
+            EntryBody::ApprovalAnswered {
+                id: "approval-2".to_string(),
+                command: "land req-27".to_string(),
+                answer: "no".to_string(),
+            }
+        );
+        assert_eq!(
+            entries[7].body,
+            EntryBody::ApprovalAnswered {
+                id: "approval-3".to_string(),
+                command: "rm -rf /tmp/stale".to_string(),
+                answer: "no".to_string(),
+            }
+        );
+        assert_eq!(
+            entries[8].body,
+            EntryBody::ApprovalAnswered {
+                id: "approval-4".to_string(),
+                command: "publish req-28".to_string(),
+                answer: "no".to_string(),
+            }
+        );
+        assert_eq!(
+            entries[9].body,
+            EntryBody::ApprovalAnswered {
+                id: "approval-5".to_string(),
+                command: "mcp linear/create_issue".to_string(),
+                answer: "no".to_string(),
+            }
+        );
+        assert_eq!(
+            entries[10].body,
+            EntryBody::Error {
+                message: RESUME_INTERRUPTED_NOTICE_TEXT.to_string(),
+            }
+        );
+        drop(resumed);
+
+        let mut err_buf2 = Vec::new();
+        let resumed_again = Shared::new_with_log(
+            "gemini-4-neon".to_string(),
+            None,
+            Some(log_path),
+            ResumeMemoryState::NotLoaded,
+            &mut err_buf2,
+        )
+        .unwrap();
+        assert!(err_buf2.is_empty());
+        let entries_again = resumed_again.lock_state().entries.clone();
+        assert_eq!(
+            entries_again.len(),
+            entries.len() + 1,
+            "second resume must not emit duplicate ApprovalAnswered entries"
+        );
+        assert_eq!(
+            entries_again.last().map(|e| &e.body),
+            Some(&EntryBody::Error {
+                message: RESTART_NOTICE_TEXT.to_string(),
+            })
         );
     }
 }
