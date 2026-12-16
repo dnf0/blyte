@@ -1,3 +1,9 @@
+## v0.167.1 (2026-12-16)
+
+### Fix
+
+- **surface**: pin pending approval banner above composer and allow cancelling approvals while idle (#828)
+
 ## v0.167.0 (2026-12-15)
 
 ### Feat
