@@ -1420,6 +1420,7 @@ pub struct SessionInfo {
 pub enum CancelKind {
     Turn,
     Shell,
+    Approval,
     None,
 }
 
@@ -3736,6 +3737,19 @@ impl SessionState {
                 return (CancelKind::Shell, false, false);
             }
         }
+        if self.has_pending_approval() {
+            let denied = self.deny_all_pending();
+            let sync_needed = if denied
+                && !self.has_pending_approval()
+                && self.surface_state == SurfaceState::Approval
+            {
+                self.surface_state = self.non_approval_surface_state();
+                true
+            } else {
+                false
+            };
+            return (CancelKind::Approval, denied, sync_needed);
+        }
         (CancelKind::None, false, false)
     }
 
@@ -5013,7 +5027,7 @@ impl Session {
         stream_result
     }
 
-    /// Cancels the currently running model turn or `!` shell command, if any.
+    /// Cancels the currently running model turn, `!` shell command, or pending approval, if any.
     pub fn cancel_active(&self) -> Result<CancelResult, String> {
         let (kind, denied, sync_needed) = {
             let mut state = self.guard.shared.lock_state();
@@ -9094,5 +9108,110 @@ mod tests {
             parse_tell_input(r#"{"name":"whizz","message":"hello world…"#).unwrap();
         assert_eq!(truncated_valid.name.as_deref(), Some("whizz"));
         assert_eq!(truncated_valid.message, "hello world");
+    }
+
+    #[test]
+    fn cancel_active_while_idle_denies_pending_approval_and_restores_surface_state() {
+        use blyte_agent::approval::{Approval, Approver, LandDetails};
+
+        struct NoopRunner;
+
+        impl PromptRunner for NoopRunner {
+            fn run(
+                &mut self,
+                _prompt: &str,
+                _model: &str,
+                _emit: &(dyn Fn(EntryBody) + Sync),
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let session = Session::start(Box::new(NoopRunner), "gemini-4-neon".to_string());
+        let observed_states = Arc::new(Mutex::new(Vec::<SurfaceState>::new()));
+        let states_for_hook = Arc::clone(&observed_states);
+        session.set_activity_hook(Box::new(move |_doing, state| {
+            states_for_hook.lock().unwrap().push(state);
+        }));
+
+        let approver = session.approver();
+        let details = LandDetails {
+            request: "req-27".to_string(),
+            number: 27,
+            title: "Fix stuck approval".to_string(),
+            branch: "fix/approval".to_string(),
+            base: "main".to_string(),
+            commit: "abcdef1234567890".to_string(),
+            pull_request_url: "https://example.com/org/repo/pull/27".to_string(),
+            check_command: "scripts/land.sh".to_string(),
+        };
+
+        let approver_for_thread = Arc::clone(&approver);
+        let details_for_thread = details.clone();
+        let waiter = std::thread::spawn(move || approver_for_thread.ask_land(&details_for_thread));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while session.info().state != SurfaceState::Approval && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!session.info().busy);
+        assert_eq!(session.info().state, SurfaceState::Approval);
+
+        let result = session.cancel_active().unwrap();
+        assert_eq!(
+            result,
+            CancelResult {
+                cancelled: true,
+                kind: CancelKind::Approval,
+            }
+        );
+
+        let decision = waiter.join().unwrap();
+        assert_eq!(decision, Approval::Denied);
+        assert_eq!(session.info().state, SurfaceState::Idle);
+        assert!(!session.guard.shared.lock_state().has_pending_approval());
+
+        let entries = session.entries_after(0, Duration::ZERO);
+        assert!(entries.iter().any(|entry| matches!(
+            &entry.body,
+            EntryBody::ApprovalAnswered { answer, .. } if answer == "no"
+        )));
+        assert_eq!(
+            observed_states.lock().unwrap().last().copied(),
+            Some(SurfaceState::Idle)
+        );
+
+        assert_eq!(
+            session.cancel_active().unwrap(),
+            CancelResult {
+                cancelled: false,
+                kind: CancelKind::None,
+            }
+        );
+
+        session.guard.shared.lock_state().persisted_unread_reply = true;
+        let approver_for_replied = Arc::clone(&approver);
+        let waiter_replied = std::thread::spawn(move || approver_for_replied.ask_land(&details));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while session.info().state != SurfaceState::Approval && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(session.info().state, SurfaceState::Approval);
+
+        let result_replied = session.cancel_active().unwrap();
+        assert_eq!(
+            result_replied,
+            CancelResult {
+                cancelled: true,
+                kind: CancelKind::Approval,
+            }
+        );
+        assert_eq!(waiter_replied.join().unwrap(), Approval::Denied);
+        assert_eq!(session.info().state, SurfaceState::Replied);
+        assert_eq!(
+            observed_states.lock().unwrap().last().copied(),
+            Some(SurfaceState::Replied)
+        );
     }
 }

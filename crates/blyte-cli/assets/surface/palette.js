@@ -725,19 +725,20 @@
       ];
 
       if (hasActiveSessionWork()) {
+        const isOnlyApproval = !((sessionState && sessionState.busy) || sessionBusy || shellInFlight || state.streamingShell) && hasPendingApproval();
         const cancelDisabled = !surfaceToken || cancelActiveInFlight;
         let cancelHint = "";
         if (!surfaceToken) {
           cancelHint = "Token required";
         } else if (cancelActiveInFlight) {
-          cancelHint = "Stopping...";
+          cancelHint = isOnlyApproval ? "Dismissing..." : "Stopping...";
         }
         items.push({
           id: "action-cancel-active",
           group: "Session Actions",
-          title: "Stop running turn / command",
+          title: isOnlyApproval ? "Dismiss pending approval" : "Stop running turn / command",
           shortcut: "Esc",
-          keywords: "stop cancel abort kill interrupt running turn shell command escape",
+          keywords: "stop cancel abort kill interrupt dismiss running turn shell command approval escape",
           disabled: cancelDisabled,
           hint: cancelHint,
           run: () => cancelActiveWork()

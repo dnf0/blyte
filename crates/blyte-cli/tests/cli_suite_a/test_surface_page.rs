@@ -32451,3 +32451,351 @@ fn review_ask_stale_response_guards_and_send_to_chat_handoff() {
     );
     run_surface_script(&script);
 }
+
+#[test]
+fn pending_approval_bar_pins_above_composer_jumps_answers_resets_and_escapes() {
+    let html = load_surface_html();
+    let bar_pos = html
+        .find("id=\"pending-approval-bar\"")
+        .expect("surface HTML must include #pending-approval-bar");
+    let form_pos = html
+        .find("id=\"conversation-form\"")
+        .expect("surface HTML must include #conversation-form");
+    assert!(
+        bar_pos < form_pos,
+        "#pending-approval-bar must be placed right above #conversation-form"
+    );
+    assert!(
+        html.contains(".pending-approval-bar {")
+            && html.contains(".pending-approval-bar[hidden] {"),
+        "surface CSS must style .pending-approval-bar"
+    );
+
+    let harness = r##"
+const assert = require("assert");
+
+(async () => {
+  const elements = new Map();
+  const docListeners = new Map();
+  const approvalCards = new Map();
+
+  function makeApprovalCard(id) {
+    const classes = new Set(["entry", "entry-approval"]);
+    const buttons = [{ disabled: false }, { disabled: false }];
+    const badge = { className: "approval-badge approval-badge-pending", textContent: "Waiting for approval" };
+    const actions = { hidden: false };
+    const errEl = { textContent: "", hidden: true };
+    const scrollCalls = [];
+    return {
+      id,
+      scrollCalls,
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+      },
+      getAttribute(k) { return k === "data-approval-card" ? id : null; },
+      querySelector(sel) {
+        if (sel === ".approval-badge") return badge;
+        if (sel === ".approval-actions") return actions;
+        if (sel === ".approval-error") return errEl;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel === ".approval-btn") return buttons;
+        return [];
+      },
+      scrollIntoView(opts) { scrollCalls.push(opts); },
+      _buttons: buttons,
+      _badge: badge,
+      _actions: actions,
+      _errEl: errEl,
+    };
+  }
+
+  function makeEl(id) {
+    const attrs = new Map();
+    const classes = new Set();
+    const listeners = new Map();
+    const el = {
+      id,
+      value: "",
+      disabled: false,
+      hidden: id === "pending-approval-bar" || id === "working-indicator" || id === "chat-jump-latest" || id === "composer-error" || id === "composer-shell-indicator",
+      innerHTML: "",
+      textContent: "",
+      scrollHeight: 200,
+      scrollTop: 0,
+      clientHeight: 100,
+      children: [],
+      dataset: {},
+      style: {},
+      listeners,
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, force) {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+        contains(c) { return classes.has(c); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      appendChild(node) { this.children.push(node); return node; },
+      insertBefore(node) { this.children.push(node); return node; },
+      replaceChildren() { this.children.length = 0; },
+      querySelector() { return null; },
+      querySelectorAll(sel) {
+        if (id === "conversation-thread" && sel === "[data-approval-card]") {
+          return Array.from(approvalCards.values());
+        }
+        return [];
+      },
+    };
+    return el;
+  }
+
+  function getEl(id) {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  }
+
+  global.window = {
+    innerHeight: 900,
+    location: { pathname: "/", search: "", hash: "" },
+    history: { replaceState() {} },
+    sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+    localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+    addEventListener() {},
+    matchMedia() { return { matches: false, addEventListener() {} }; },
+  };
+  global.navigator = { platform: "MacIntel", userAgent: "Mac" };
+  global.localStorage = global.window.localStorage;
+  global.document = {
+    title: "blyte",
+    visibilityState: "visible",
+    activeElement: null,
+    getElementById(id) { return getEl(id); },
+    createElement(tag) {
+      if (tag === "template") {
+        let raw = "";
+        return {
+          set innerHTML(v) { raw = String(v); },
+          get content() {
+            const m = raw.match(/data-approval-card="([^"]+)"/);
+            if (m && !approvalCards.has(m[1])) {
+              approvalCards.set(m[1], makeApprovalCard(m[1]));
+            }
+            return { firstElementChild: makeEl("node") };
+          },
+        };
+      }
+      return makeEl(tag);
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    dispatch(type, evt) {
+      const e = Object.assign({ defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } }, evt);
+      for (const fn of (docListeners.get(type) || [])) fn(e);
+      return e;
+    },
+  };
+
+  const fetchCalls = [];
+  let deferredApprovalResolve = null;
+  let deferApprovalPost = false;
+  let cancelResponse = { cancelled: true, kind: "approval" };
+  global.fetch = (url, opts) => {
+    const s = String(url);
+    const body = opts && opts.body ? JSON.parse(opts.body) : null;
+    fetchCalls.push({ url: s, method: opts && opts.method, body, headers: (opts && opts.headers) || {} });
+    if (s.startsWith("/api/session/approvals/") && deferApprovalPost) {
+      return new Promise((resolve) => {
+        deferredApprovalResolve = resolve;
+      });
+    }
+    if (s === "/api/session/cancel") {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        async json() { return cancelResponse; },
+      });
+    }
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      async json() { return { ok: true }; },
+    });
+  };
+
+  bindEvents();
+  surfaceToken = "tok-approval-bar";
+  sessionBusy = false;
+  sessionState = { busy: false, state: "idle", surface_name: "demo-repo" };
+
+  const bar = getEl("pending-approval-bar");
+  assert.strictEqual(bar.hidden, true, "bar must start hidden when no approvals exist");
+
+  const ts = 1796920000;
+  applyLogEntries([
+    {
+      seq: 10,
+      ts,
+      kind: "approval_requested",
+      id: "approval-7",
+      command: "land req-27",
+      reason: "Merge feature PR",
+      land: {
+        request: "req-27",
+        number: 27,
+        title: "Fix stuck approvals",
+        branch: "fix/approvals",
+        base: "main",
+        commit: "abcdef1234567890",
+        pull_request_url: "https://example.com/org/demo-repo/pull/27",
+        check_command: "scripts/land.sh",
+      },
+    },
+    {
+      seq: 11,
+      ts: ts + 1,
+      kind: "approval_requested",
+      id: "approval-8",
+      command: "rm -rf /tmp/stale",
+      reason: "Cleanup temp dir",
+    },
+  ], { isReplay: false });
+
+  assert.strictEqual(bar.hidden, false, "bar must appear when 1+ approvals are unanswered");
+  assert.strictEqual(bar.getAttribute("data-approval-id"), "approval-7");
+  assert.ok(bar.innerHTML.includes("Needs approval:"), bar.innerHTML);
+  assert.ok(bar.innerHTML.includes("land PR #27"), bar.innerHTML);
+  assert.ok(bar.innerHTML.includes("(+1 more)"), bar.innerHTML);
+  assert.ok(bar.innerHTML.includes('data-approval-jump="approval-7"'), bar.innerHTML);
+  assert.ok(bar.innerHTML.includes('data-approval-id="approval-7" data-approval-answer="yes">Approve</button>'), bar.innerHTML);
+  assert.ok(bar.innerHTML.includes('data-approval-id="approval-7" data-approval-answer="no">Deny</button>'), bar.innerHTML);
+
+  const clickBar = (closestFn) => {
+    for (const fn of (bar.listeners.get("click") || [])) {
+      fn({ target: { closest: closestFn } });
+    }
+  };
+
+  clickBar((sel) => sel === "[data-approval-jump]" ? { dataset: { approvalJump: "approval-7" } } : null);
+  const card7 = approvalCards.get("approval-7");
+  assert.ok(card7, "inline card for approval-7 must exist");
+  assert.strictEqual(card7.scrollCalls.length, 1, "Jump button must call scrollIntoView on inline approval card");
+  assert.deepStrictEqual(card7.scrollCalls[0], { behavior: "smooth", block: "center" });
+
+  deferApprovalPost = true;
+  clickBar((sel) => sel === "[data-approval-id][data-approval-answer]"
+    ? { disabled: false, dataset: { approvalId: "approval-7", approvalAnswer: "yes" } }
+    : null);
+  assert.strictEqual(fetchCalls.length, 1);
+  assert.strictEqual(fetchCalls[0].url, "/api/session/approvals/approval-7");
+  assert.strictEqual(fetchCalls[0].method, "POST");
+  assert.deepStrictEqual(fetchCalls[0].body, { answer: "yes" });
+  assert.ok(bar.innerHTML.includes('data-approval-answer="yes" disabled>Approve</button>'), "Approve button must disable while in flight");
+  assert.ok(bar.innerHTML.includes('data-approval-answer="no" disabled>Deny</button>'), "Deny button must disable while in flight");
+
+  deferredApprovalResolve({ ok: true, status: 200, async json() { return { ok: true }; } });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  assert.strictEqual(bar.hidden, false, "bar must remain visible for the second unanswered approval");
+  assert.strictEqual(bar.getAttribute("data-approval-id"), "approval-8");
+  assert.ok(bar.innerHTML.includes("rm -rf /tmp/stale"), bar.innerHTML);
+  assert.ok(!bar.innerHTML.includes("more)"), "count badge must disappear when only 1 approval remains");
+
+  deferApprovalPost = false;
+  clickBar((sel) => sel === "[data-approval-id][data-approval-answer]"
+    ? { disabled: false, dataset: { approvalId: "approval-8", approvalAnswer: "no" } }
+    : null);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(fetchCalls.length, 2);
+  assert.strictEqual(fetchCalls[1].url, "/api/session/approvals/approval-8");
+  assert.deepStrictEqual(fetchCalls[1].body, { answer: "no" });
+  assert.strictEqual(bar.hidden, true, "bar must hide automatically once all approvals are answered");
+  assert.strictEqual(bar.innerHTML, "");
+
+  applyLogEntries([
+    {
+      seq: 12,
+      ts: ts + 2,
+      kind: "approval_requested",
+      id: "approval-9",
+      command: "publish req-9",
+      reason: "Publish PR",
+      publish: {
+        request: "req-9",
+        remote_url: "https://example.com/org/demo-repo.git",
+        branch: "feat/y",
+        base: "main",
+        commit: "1234567890abcdef",
+        commits: ["feat: y"],
+        title: "Add feature Y",
+        body: "Body",
+      },
+    },
+  ], { isReplay: false });
+  assert.strictEqual(bar.hidden, false);
+  assert.ok(bar.innerHTML.includes("publish req-9"), bar.innerHTML);
+
+  const escEvt = global.document.dispatch("keydown", { key: "Escape" });
+  assert.strictEqual(escEvt.defaultPrevented, true, "Escape while idle with pending approval must trigger cancel");
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.ok(
+    fetchCalls.some(c => c.url === "/api/session/cancel" && c.method === "POST"),
+    "Escape while idle with pending approval must POST /api/session/cancel"
+  );
+  assert.strictEqual(bar.hidden, true, "bar must hide after Escape cancels pending approval");
+
+  applyLogEntries([
+    {
+      seq: 13,
+      ts: ts + 3,
+      kind: "approval_requested",
+      id: "approval-10",
+      command: "mcp linear/create_issue",
+      reason: "Create issue",
+      mcp_tool: { server: "linear", tool: "create_issue", args_summary: "{}", policy: "ask" },
+    },
+  ], { isReplay: false });
+  assert.strictEqual(bar.hidden, false);
+  assert.ok(bar.innerHTML.includes("MCP linear/create_issue"), bar.innerHTML);
+
+  deferApprovalPost = true;
+  clickBar((sel) => sel === "[data-approval-id][data-approval-answer]"
+    ? { disabled: false, dataset: { approvalId: "approval-10", approvalAnswer: "yes" } }
+    : null);
+
+  surfaceSwitchGeneration += 1;
+  resetPerSurfaceStateForSwitch();
+  assert.strictEqual(bar.hidden, true, "surface switch must immediately clear and hide pending approval bar");
+  assert.strictEqual(bar.innerHTML, "");
+
+  deferredApprovalResolve({ ok: true, status: 200, async json() { return { ok: true }; } });
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(bar.hidden, true, "stale approval POST resolution from prior surface must not affect new surface");
+
+  stopAllPolling();
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+    run_surface_script(harness);
+}

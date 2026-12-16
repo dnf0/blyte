@@ -529,6 +529,25 @@
         });
       }
 
+      const pendingApprovalBarEl = document.getElementById("pending-approval-bar");
+      if (pendingApprovalBarEl) {
+        pendingApprovalBarEl.addEventListener("click", (e) => {
+          if (!e || !e.target || typeof e.target.closest !== "function") return;
+          const jumpBtn = e.target.closest("[data-approval-jump]");
+          if (jumpBtn) {
+            const jumpId = jumpBtn.dataset ? jumpBtn.dataset.approvalJump : jumpBtn.getAttribute("data-approval-jump");
+            if (jumpId) jumpToApprovalCard(jumpId);
+            return;
+          }
+          const btn = e.target.closest("[data-approval-id][data-approval-answer]");
+          if (!btn || btn.disabled) return;
+          const approvalId = btn.dataset ? btn.dataset.approvalId : btn.getAttribute("data-approval-id");
+          const answer = btn.dataset ? btn.dataset.approvalAnswer : btn.getAttribute("data-approval-answer");
+          if (!approvalId || !answer) return;
+          submitApprovalAnswer(approvalId, answer);
+        });
+      }
+
       document.getElementById("attached-reports").addEventListener("click", (e) => {
         const detachAttBtn = e.target.closest("[data-attachment-detach]");
         if (detachAttBtn) {
