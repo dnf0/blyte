@@ -1,3 +1,9 @@
+## v0.168.0 (2026-12-17)
+
+### Feat
+
+- **agent**: add multi-step tool-call cycle breaker to stop runaway loops (#834)
+
 ## v0.167.3 (2026-12-16)
 
 ### Fix
