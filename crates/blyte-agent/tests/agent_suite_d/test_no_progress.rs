@@ -66,13 +66,17 @@ impl Provider for AlwaysBash {
         if let Some((clock, step)) = &self.clock_step {
             clock.advance(*step);
         }
-        self.requests.lock().unwrap().push(req.messages.clone());
+        let turn = {
+            let mut reqs = self.requests.lock().unwrap();
+            reqs.push(req.messages.clone());
+            reqs.len()
+        };
         Ok(Response {
             text: String::new(),
             tool_calls: vec![ToolCall {
                 id: "c1".into(),
                 name: "bash".into(),
-                arguments: json!({"command": "true"}),
+                arguments: json!({"command": format!("true # {turn}")}),
                 signature: None,
             }],
             usage: Usage::default(),
@@ -174,7 +178,11 @@ struct StopOnLastCall {
 
 impl Provider for StopOnLastCall {
     fn complete(&self, req: &Request) -> Result<Response, ProviderError> {
-        self.requests.lock().unwrap().push(req.messages.clone());
+        let turn = {
+            let mut reqs = self.requests.lock().unwrap();
+            reqs.push(req.messages.clone());
+            reqs.len()
+        };
         if count_user_messages_with(&req.messages, LAST_CALL_TEXT) > 0 {
             return Ok(Response {
                 text: "No code change is needed because the behaviour is already compliant.".into(),
@@ -188,7 +196,7 @@ impl Provider for StopOnLastCall {
             tool_calls: vec![ToolCall {
                 id: "c1".into(),
                 name: "bash".into(),
-                arguments: json!({"command": "true"}),
+                arguments: json!({"command": format!("true # {turn}")}),
                 signature: None,
             }],
             usage: Usage::default(),
@@ -259,7 +267,7 @@ impl Provider for WriteOnTurn3ThenBash {
             ToolCall {
                 id: "c1".into(),
                 name: "bash".into(),
-                arguments: json!({"command": "true"}),
+                arguments: json!({"command": format!("true # {turn}")}),
                 signature: None,
             }
         };

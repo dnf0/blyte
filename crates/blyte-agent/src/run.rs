@@ -160,7 +160,7 @@ pub struct RunReport {
     pub peak_read_repeats: u32,
     /// Whether the run stopped because consecutive turns kept folding the previous turn's results.
     pub fold_thrash: bool,
-    /// Run stopped because a fix run made no change and kept calling tools after the last call.
+    /// Run stopped because it made no progress after the last call or got stuck in a repeating tool-call cycle.
     pub stalled: bool,
     /// Turns whose tool output exceeded half of the fold budget.
     pub big_read_turns: u32,
@@ -305,6 +305,260 @@ pub const READ_LOOP_WARN: u32 = 20;
 const READ_LOOP_LIMIT: u32 = 30;
 /// Extra turns a research run gets after reaching `READ_LOOP_LIMIT` to write `report.md` and stop.
 pub const READ_LOOP_GRACE_TURNS: u32 = 3;
+/// Consecutive identical tool-call cycles before injecting a warning.
+pub const TOOL_CYCLE_WARN_REPEATS: usize = 3;
+/// Consecutive identical tool-call cycles before hard-stopping the run.
+pub const TOOL_CYCLE_STOP_REPEATS: usize = 5;
+/// Maximum cycle period (in turns) inspected by [`ToolCycleDetector`].
+pub const TOOL_CYCLE_MAX_PERIOD: usize = 4;
+
+/// Deterministic signature of a single executed tool call and its output.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ToolCallSignature {
+    pub tool_name: String,
+    pub input_hash: u64,
+    pub output_hash: u64,
+    pub is_error: bool,
+}
+
+impl ToolCallSignature {
+    /// Computes a deterministic signature from a tool call's name, canonical JSON input, and output.
+    pub fn new(
+        tool_name: &str,
+        arguments: &serde_json::Value,
+        output: &str,
+        is_error: bool,
+        images: &[blyte_provider::ImagePart],
+    ) -> Self {
+        use std::hash::Hasher;
+        let mut input_hasher = std::collections::hash_map::DefaultHasher::new();
+        hash_canonical_json(arguments, &mut input_hasher);
+        Self {
+            tool_name: tool_name.to_string(),
+            input_hash: input_hasher.finish(),
+            output_hash: hash_tool_output(output, is_error, images),
+            is_error,
+        }
+    }
+}
+
+/// Details of a repeating multi-turn tool-call cycle detected by [`ToolCycleDetector`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedCycle {
+    /// Number of turns in one cycle (`1..=TOOL_CYCLE_MAX_PERIOD`).
+    pub period: usize,
+    /// Number of consecutive identical cycles observed at the tail of the window.
+    pub repeats: usize,
+    /// Ordered tool names participating in one cycle.
+    pub tools_summary: String,
+}
+
+/// Action returned by [`ToolCycleDetector::record_turn`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CycleAction {
+    None,
+    Warn(DetectedCycle),
+    Stop(DetectedCycle),
+}
+
+/// Detects exact repeating tool-call cycles of period `1..=4` with identical inputs and outputs.
+#[derive(Debug, Default)]
+pub struct ToolCycleDetector {
+    window: Vec<Vec<ToolCallSignature>>,
+    warned_cycle: Option<Vec<Vec<ToolCallSignature>>>,
+}
+
+impl ToolCycleDetector {
+    /// Creates an empty detector.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clears recorded turns and warning state (called after workspace mutations).
+    pub fn reset(&mut self) {
+        self.window.clear();
+        self.warned_cycle = None;
+    }
+
+    /// Records the executed tool calls of one turn and checks for repeating cycles.
+    pub fn record_turn(&mut self, calls: Vec<ToolCallSignature>) -> CycleAction {
+        if calls.is_empty() {
+            return CycleAction::None;
+        }
+        const MAX_WINDOW: usize = TOOL_CYCLE_MAX_PERIOD * TOOL_CYCLE_STOP_REPEATS;
+        self.window.push(calls);
+        if self.window.len() > MAX_WINDOW {
+            let excess = self.window.len() - MAX_WINDOW;
+            self.window.drain(..excess);
+        }
+
+        let mut warn_match: Option<(usize, usize)> = None;
+        for period in 1..=TOOL_CYCLE_MAX_PERIOD {
+            let repeats = self.trailing_repeats(period);
+            if repeats >= TOOL_CYCLE_STOP_REPEATS {
+                return CycleAction::Stop(self.build_detected_cycle(period, repeats));
+            }
+            if repeats >= TOOL_CYCLE_WARN_REPEATS && warn_match.is_none() {
+                warn_match = Some((period, repeats));
+            }
+        }
+
+        if let Some((period, repeats)) = warn_match {
+            let n = self.window.len();
+            let canonical = canonical_rotation(&self.window[n - period..n]);
+            if self.warned_cycle.as_ref() != Some(&canonical) {
+                self.warned_cycle = Some(canonical);
+                return CycleAction::Warn(self.build_detected_cycle(period, repeats));
+            }
+            return CycleAction::None;
+        }
+
+        self.warned_cycle = None;
+        CycleAction::None
+    }
+
+    fn trailing_repeats(&self, period: usize) -> usize {
+        let n = self.window.len();
+        if n < period {
+            return 0;
+        }
+        let tail = &self.window[n - period..n];
+        let mut repeats = 1;
+        while n >= (repeats + 1) * period
+            && self.window[n - (repeats + 1) * period..n - repeats * period] == *tail
+        {
+            repeats += 1;
+        }
+        repeats
+    }
+
+    fn build_detected_cycle(&self, period: usize, repeats: usize) -> DetectedCycle {
+        let n = self.window.len();
+        let cycle = &self.window[n - period..n];
+        DetectedCycle {
+            period,
+            repeats,
+            tools_summary: format_cycle_tools(cycle),
+        }
+    }
+}
+
+fn canonical_rotation(cycle: &[Vec<ToolCallSignature>]) -> Vec<Vec<ToolCallSignature>> {
+    let len = cycle.len();
+    if len <= 1 {
+        return cycle.to_vec();
+    }
+    let mut best: Option<Vec<Vec<ToolCallSignature>>> = None;
+    for offset in 0..len {
+        let mut rotated = Vec::with_capacity(len);
+        rotated.extend_from_slice(&cycle[offset..]);
+        rotated.extend_from_slice(&cycle[..offset]);
+        if best.as_ref().is_none_or(|b| rotated < *b) {
+            best = Some(rotated);
+        }
+    }
+    best.unwrap_or_else(|| cycle.to_vec())
+}
+
+fn format_cycle_tools(cycle: &[Vec<ToolCallSignature>]) -> String {
+    cycle
+        .iter()
+        .map(|turn| {
+            turn.iter()
+                .map(|c| c.tool_name.as_str())
+                .collect::<Vec<_>>()
+                .join("+")
+        })
+        .collect::<Vec<_>>()
+        .join(" -> ")
+}
+
+fn format_cycle_warning(cycle: &DetectedCycle) -> String {
+    if cycle.period == 1 {
+        format!(
+            "[blyte] You have repeated the exact same tool call(s) ({}) with identical output {} times in a row. Stop repeating them and either take a different action or reply to the user now.",
+            cycle.tools_summary, cycle.repeats
+        )
+    } else {
+        format!(
+            "[blyte] You have repeated the exact same {}-turn tool-call cycle ({}) with identical output {} times in a row. Stop repeating them and either take a different action or reply to the user now.",
+            cycle.period, cycle.tools_summary, cycle.repeats
+        )
+    }
+}
+
+fn format_cycle_stop_message(cycle: &DetectedCycle) -> String {
+    if cycle.period == 1 {
+        format!(
+            "stopped: repeated identical tool-call cycle detected ({}, {} consecutive cycles)",
+            cycle.tools_summary, cycle.repeats
+        )
+    } else {
+        format!(
+            "stopped: repeated identical tool-call cycle detected ({}-turn cycle: {}, {} consecutive cycles)",
+            cycle.period, cycle.tools_summary, cycle.repeats
+        )
+    }
+}
+
+fn hash_canonical_json<H: std::hash::Hasher>(val: &serde_json::Value, h: &mut H) {
+    use std::hash::Hash;
+    match val {
+        serde_json::Value::Null => 0u8.hash(h),
+        serde_json::Value::Bool(b) => {
+            1u8.hash(h);
+            b.hash(h);
+        }
+        serde_json::Value::Number(n) => {
+            2u8.hash(h);
+            if let Some(i) = n.as_i64() {
+                0u8.hash(h);
+                i.hash(h);
+            } else if let Some(u) = n.as_u64() {
+                1u8.hash(h);
+                u.hash(h);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(h);
+                f.to_bits().hash(h);
+            }
+        }
+        serde_json::Value::String(s) => {
+            3u8.hash(h);
+            s.hash(h);
+        }
+        serde_json::Value::Array(items) => {
+            4u8.hash(h);
+            items.len().hash(h);
+            for item in items {
+                hash_canonical_json(item, h);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            5u8.hash(h);
+            map.len().hash(h);
+            let mut entries: Vec<(&str, &serde_json::Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_by_key(|(k, _)| *k);
+            for (k, v) in entries {
+                k.hash(h);
+                hash_canonical_json(v, h);
+            }
+        }
+    }
+}
+
+fn hash_tool_output(content: &str, is_error: bool, images: &[blyte_provider::ImagePart]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    is_error.hash(&mut h);
+    content.hash(&mut h);
+    images.len().hash(&mut h);
+    for img in images {
+        img.mime_type.hash(&mut h);
+        img.data.hash(&mut h);
+    }
+    h.finish()
+}
 
 /// Most time a research run's main loop leaves for the claim check.
 pub const CLAIM_CHECK_RESERVE_MAX: Duration = Duration::from_secs(180);
@@ -1417,6 +1671,7 @@ impl<'a> Runner<'a> {
         let mut repeats: u32 = 0;
         let mut read_warn_sent = false;
         let mut read_loop_turn: Option<u32> = None;
+        let mut cycle_detector = ToolCycleDetector::new();
         let mut change_fp = start_fp.clone();
         let mut fp_dirty = false;
         let mut progressed = false;
@@ -1558,27 +1813,32 @@ impl<'a> Runner<'a> {
                 && !progressed
             {
                 let elapsed = self.elapsed_fraction(deadline, now);
-                let refresh_fp = |fp_dirty: &mut bool,
-                                  progressed: &mut bool,
-                                  change_fp: &mut Option<String>,
-                                  call_counts: &mut HashMap<String, u32>,
-                                  repeats: &mut u32,
-                                  read_warn_sent: &mut bool| {
-                    if *fp_dirty {
-                        let current_fp = self.fingerprint();
-                        *fp_dirty = false;
-                        if current_fp != start_fp {
-                            *progressed = true;
+                let refresh_fp =
+                    |fp_dirty: &mut bool,
+                     progressed: &mut bool,
+                     change_fp: &mut Option<String>,
+                     call_counts: &mut HashMap<String, u32>,
+                     repeats: &mut u32,
+                     read_warn_sent: &mut bool,
+                     cycle_detector: &mut ToolCycleDetector| {
+                        if *fp_dirty {
+                            let current_fp = self.fingerprint();
+                            *fp_dirty = false;
+                            if current_fp != start_fp {
+                                *progressed = true;
+                            }
+                            if current_fp != *change_fp {
+                                if change_fp.is_some() {
+                                    cycle_detector.reset();
+                                }
+                                call_counts.clear();
+                                *repeats = 0;
+                                *read_warn_sent = false;
+                                *change_fp = current_fp;
+                            }
                         }
-                        if current_fp != *change_fp {
-                            call_counts.clear();
-                            *repeats = 0;
-                            *read_warn_sent = false;
-                            *change_fp = current_fp;
-                        }
-                    }
-                    *progressed
-                };
+                        *progressed
+                    };
                 if nudge_turn.is_none()
                     && (turn > NO_PROGRESS_TURNS
                         || (turn > NO_PROGRESS_MIN_TURNS
@@ -1591,6 +1851,7 @@ impl<'a> Runner<'a> {
                         &mut call_counts,
                         &mut repeats,
                         &mut read_warn_sent,
+                        &mut cycle_detector,
                     ) {
                         let n = turn - 1;
                         history.push(Message::User(format!(
@@ -1610,6 +1871,7 @@ impl<'a> Runner<'a> {
                             &mut call_counts,
                             &mut repeats,
                             &mut read_warn_sent,
+                            &mut cycle_detector,
                         ) {
                             history.push(Message::User(
                                 "[blyte] Still no change after the last reminder. Reply now with your conclusion and why, and do not call any tools: the run stops if this reply calls a tool without changing anything."
@@ -1626,6 +1888,7 @@ impl<'a> Runner<'a> {
                             &mut call_counts,
                             &mut repeats,
                             &mut read_warn_sent,
+                            &mut cycle_detector,
                         )
                     {
                         report.stalled = true;
@@ -2030,6 +2293,9 @@ impl<'a> Runner<'a> {
                         progressed = true;
                     }
                     if current_fp != change_fp {
+                        if change_fp.is_some() {
+                            cycle_detector.reset();
+                        }
                         call_counts.clear();
                         repeats = 0;
                         read_warn_sent = false;
@@ -2037,6 +2303,9 @@ impl<'a> Runner<'a> {
                     }
                 }
                 let mut interrupted_during_tools = false;
+                let mut turn_calls: Vec<ToolCallSignature> =
+                    Vec::with_capacity(resp.tool_calls.len());
+                let mut turn_mutated_workspace = false;
                 for (range, parallel_eligible) in partition_tool_runs(&resp.tool_calls, is_converse)
                 {
                     if interrupted_during_tools
@@ -2217,6 +2486,13 @@ impl<'a> Runner<'a> {
                                     ));
                                 }
                             }
+                            turn_calls.push(ToolCallSignature::new(
+                                &call.name,
+                                &call.arguments,
+                                &outcome.content,
+                                outcome.is_error,
+                                &outcome.images,
+                            ));
                             history.push(Message::ToolResult {
                                 id: call.id.clone(),
                                 name: call.name.clone(),
@@ -2371,6 +2647,7 @@ impl<'a> Runner<'a> {
                         }
                         if !outcome.is_error && matches!(call.name.as_str(), "edit" | "write") {
                             progressed = true;
+                            turn_mutated_workspace = true;
                             call_counts.clear();
                             repeats = 0;
                             read_warn_sent = false;
@@ -2402,6 +2679,13 @@ impl<'a> Runner<'a> {
                                 ));
                             }
                         }
+                        turn_calls.push(ToolCallSignature::new(
+                            &call.name,
+                            &call.arguments,
+                            &outcome.content,
+                            outcome.is_error,
+                            &outcome.images,
+                        ));
                         history.push(Message::ToolResult {
                             id: call.id.clone(),
                             name: call.name.clone(),
@@ -2439,6 +2723,46 @@ impl<'a> Runner<'a> {
                 if interrupted_during_tools || is_cancelled(cancel) {
                     return (Outcome::Finished, report);
                 }
+                if turn_mutated_workspace {
+                    cycle_detector.reset();
+                } else if !turn_calls.is_empty() {
+                    let action = cycle_detector.record_turn(turn_calls);
+                    if !matches!(action, CycleAction::None) {
+                        let mut fp_changed = false;
+                        if !self.research && fp_dirty {
+                            let current_fp = self.fingerprint();
+                            fp_dirty = false;
+                            if current_fp != start_fp {
+                                progressed = true;
+                            }
+                            if current_fp != change_fp {
+                                if change_fp.is_some() {
+                                    fp_changed = true;
+                                }
+                                call_counts.clear();
+                                repeats = 0;
+                                read_warn_sent = false;
+                                change_fp = current_fp;
+                            }
+                        }
+                        if fp_changed {
+                            cycle_detector.reset();
+                        } else {
+                            match action {
+                                CycleAction::None => {}
+                                CycleAction::Warn(cycle) => {
+                                    history.push(Message::User(format_cycle_warning(&cycle)));
+                                }
+                                CycleAction::Stop(cycle) => {
+                                    let msg = format_cycle_stop_message(&cycle);
+                                    report.stalled = true;
+                                    report.final_message = Some(msg.clone());
+                                    return (Outcome::Error(msg), report);
+                                }
+                            }
+                        }
+                    }
+                }
                 continue;
             }
 
@@ -2453,6 +2777,9 @@ impl<'a> Runner<'a> {
                     let fp = self.fingerprint();
                     fp_dirty = false;
                     if fp != change_fp {
+                        if change_fp.is_some() {
+                            cycle_detector.reset();
+                        }
                         call_counts.clear();
                         repeats = 0;
                         read_warn_sent = false;
@@ -2560,6 +2887,9 @@ impl<'a> Runner<'a> {
                 let fp = self.fingerprint();
                 fp_dirty = false;
                 if fp != change_fp {
+                    if change_fp.is_some() {
+                        cycle_detector.reset();
+                    }
                     call_counts.clear();
                     repeats = 0;
                     read_warn_sent = false;
@@ -2570,6 +2900,7 @@ impl<'a> Runner<'a> {
             if last_fingerprint != start_fp {
                 progressed = true;
             }
+            cycle_detector.reset();
 
             if self.rollback {
                 if let Some(base) = &baseline {
@@ -3805,6 +4136,11 @@ fn duration_ms_u64(duration: Duration, label: &str) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn sig(tool: &str, args: serde_json::Value, output: &str, is_error: bool) -> ToolCallSignature {
+        ToolCallSignature::new(tool, &args, output, is_error, &[])
+    }
 
     #[test]
     fn duration_ms_u64_errors_when_millis_exceeds_u64_max() {
@@ -3816,5 +4152,244 @@ mod tests {
         let err = duration_ms_u64(huge, "retry_wait_ms").unwrap_err();
         assert!(err.contains("retry_wait_ms"), "unexpected error: {err}");
         assert!(err.contains("u64::MAX"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn cycle_detector_period_1_warns_at_3_and_stops_at_5() {
+        let mut detector = ToolCycleDetector::new();
+        let turn_a = || {
+            vec![sig(
+                "bash",
+                json!({"command": "git status --short"}),
+                "",
+                false,
+            )]
+        };
+
+        assert_eq!(detector.record_turn(turn_a()), CycleAction::None);
+        assert_eq!(detector.record_turn(turn_a()), CycleAction::None);
+        assert_eq!(
+            detector.record_turn(turn_a()),
+            CycleAction::Warn(DetectedCycle {
+                period: 1,
+                repeats: 3,
+                tools_summary: "bash".to_string(),
+            })
+        );
+        assert_eq!(detector.record_turn(turn_a()), CycleAction::None);
+        assert_eq!(
+            detector.record_turn(turn_a()),
+            CycleAction::Stop(DetectedCycle {
+                period: 1,
+                repeats: 5,
+                tools_summary: "bash".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn cycle_detector_period_2_warns_once_at_3_cycles_and_stops_at_5_cycles() {
+        let mut detector = ToolCycleDetector::new();
+        let turn_status = || {
+            vec![sig(
+                "bash",
+                json!({"command": "git status --short"}),
+                " M src/run.rs\n",
+                false,
+            )]
+        };
+        let turn_log = || {
+            vec![sig(
+                "bash",
+                json!({"command": "git log -n 1 --oneline"}),
+                "abc1234 feat: latest\n",
+                false,
+            )]
+        };
+
+        for turn in 1..=10 {
+            let calls = if turn % 2 == 1 {
+                turn_status()
+            } else {
+                turn_log()
+            };
+            let action = detector.record_turn(calls);
+            match turn {
+                6 => assert_eq!(
+                    action,
+                    CycleAction::Warn(DetectedCycle {
+                        period: 2,
+                        repeats: 3,
+                        tools_summary: "bash -> bash".to_string(),
+                    })
+                ),
+                10 => assert_eq!(
+                    action,
+                    CycleAction::Stop(DetectedCycle {
+                        period: 2,
+                        repeats: 5,
+                        tools_summary: "bash -> bash".to_string(),
+                    })
+                ),
+                _ => assert_eq!(
+                    action,
+                    CycleAction::None,
+                    "unexpected action on turn {turn}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn cycle_detector_period_3_warns_once_at_3_cycles_and_stops_at_5_cycles() {
+        let mut detector = ToolCycleDetector::new();
+        let turn_a = || vec![sig("bash", json!({"command": "cmd_a"}), "out_a", false)];
+        let turn_b = || vec![sig("grep", json!({"pattern": "foo"}), "out_b", false)];
+        let turn_c = || vec![sig("glob", json!({"pattern": "*.rs"}), "out_c", false)];
+
+        for turn in 1..=15 {
+            let calls = match (turn - 1) % 3 {
+                0 => turn_a(),
+                1 => turn_b(),
+                _ => turn_c(),
+            };
+            let action = detector.record_turn(calls);
+            match turn {
+                9 => assert_eq!(
+                    action,
+                    CycleAction::Warn(DetectedCycle {
+                        period: 3,
+                        repeats: 3,
+                        tools_summary: "bash -> grep -> glob".to_string(),
+                    })
+                ),
+                15 => assert_eq!(
+                    action,
+                    CycleAction::Stop(DetectedCycle {
+                        period: 3,
+                        repeats: 5,
+                        tools_summary: "bash -> grep -> glob".to_string(),
+                    })
+                ),
+                _ => assert_eq!(
+                    action,
+                    CycleAction::None,
+                    "unexpected action on turn {turn}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn cycle_detector_period_4_warns_once_at_3_cycles_and_stops_at_5_cycles() {
+        let mut detector = ToolCycleDetector::new();
+        for turn in 1..=20 {
+            let idx = (turn - 1) % 4;
+            let calls = vec![sig(
+                "bash",
+                json!({"command": format!("step_{idx}")}),
+                &format!("output_{idx}"),
+                false,
+            )];
+            let action = detector.record_turn(calls);
+            match turn {
+                12 => assert_eq!(
+                    action,
+                    CycleAction::Warn(DetectedCycle {
+                        period: 4,
+                        repeats: 3,
+                        tools_summary: "bash -> bash -> bash -> bash".to_string(),
+                    })
+                ),
+                20 => assert_eq!(
+                    action,
+                    CycleAction::Stop(DetectedCycle {
+                        period: 4,
+                        repeats: 5,
+                        tools_summary: "bash -> bash -> bash -> bash".to_string(),
+                    })
+                ),
+                _ => assert_eq!(
+                    action,
+                    CycleAction::None,
+                    "unexpected action on turn {turn}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn cycle_detector_changing_output_or_error_flag_does_not_trip() {
+        let mut detector = ToolCycleDetector::new();
+        for i in 0..10 {
+            let calls = vec![sig(
+                "bash",
+                json!({"command": "poll-job"}),
+                &format!("progress {i}%"),
+                false,
+            )];
+            assert_eq!(detector.record_turn(calls), CycleAction::None);
+        }
+
+        let mut err_detector = ToolCycleDetector::new();
+        assert_eq!(
+            err_detector.record_turn(vec![sig("bash", json!({"command": "check"}), "msg", false)]),
+            CycleAction::None
+        );
+        assert_eq!(
+            err_detector.record_turn(vec![sig("bash", json!({"command": "check"}), "msg", true)]),
+            CycleAction::None
+        );
+        assert_eq!(
+            err_detector.record_turn(vec![sig("bash", json!({"command": "check"}), "msg", false)]),
+            CycleAction::None
+        );
+    }
+
+    #[test]
+    fn cycle_detector_reset_clears_cycle_count_and_warning_state() {
+        let mut detector = ToolCycleDetector::new();
+        let turn_a = || {
+            vec![sig(
+                "bash",
+                json!({"command": "cargo test"}),
+                "FAILED",
+                true,
+            )]
+        };
+
+        assert_eq!(detector.record_turn(turn_a()), CycleAction::None);
+        assert_eq!(detector.record_turn(turn_a()), CycleAction::None);
+        assert!(matches!(
+            detector.record_turn(turn_a()),
+            CycleAction::Warn(_)
+        ));
+        assert_eq!(detector.record_turn(turn_a()), CycleAction::None);
+
+        detector.reset();
+
+        assert_eq!(detector.record_turn(turn_a()), CycleAction::None);
+        assert_eq!(detector.record_turn(turn_a()), CycleAction::None);
+        assert!(matches!(
+            detector.record_turn(turn_a()),
+            CycleAction::Warn(_)
+        ));
+    }
+
+    #[test]
+    fn cycle_detector_canonicalizes_json_object_key_order() {
+        let sig1 = sig(
+            "read",
+            json!({"path": "a.rs", "start_line": 1}),
+            "ok",
+            false,
+        );
+        let sig2 = sig(
+            "read",
+            json!({"start_line": 1, "path": "a.rs"}),
+            "ok",
+            false,
+        );
+        assert_eq!(sig1, sig2);
     }
 }

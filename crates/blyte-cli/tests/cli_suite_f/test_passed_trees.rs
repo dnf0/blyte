@@ -558,8 +558,9 @@ fn dispatch_runs_base_check_when_base_tree_not_recorded() {
     let port = listener.local_addr().unwrap().port();
     let done_for_server = done_marker.clone();
     std::thread::spawn(move || {
-        let mut first = true;
+        let mut turn = 0usize;
         for mut s in listener.incoming().flatten() {
+            turn += 1;
             let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(30)));
             let mut buf = vec![0u8; 65536];
             let mut got = Vec::new();
@@ -584,11 +585,12 @@ fn dispatch_runs_base_check_when_base_tree_not_recorded() {
                     }
                 }
             }
-            if first {
-                first = false;
+            if turn == 1 {
                 wait_for_marker(&done_for_server, "base check never reached its gate step");
             }
-            let body = r#"{"id":"x","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"true\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}"#;
+            let body = format!(
+                r#"{{"id":"x","object":"chat.completion","choices":[{{"index":0,"message":{{"role":"assistant","content":null,"tool_calls":[{{"id":"c{turn}","type":"function","function":{{"name":"bash","arguments":"{{\"command\":\"true # {turn}\"}}"}}}}]}},"finish_reason":"tool_calls"}}],"usage":{{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}}}"#
+            );
             let _ = write!(
                 s,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

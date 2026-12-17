@@ -69,7 +69,7 @@ impl Provider for ScriptedAgent {
                 tool_calls: vec![ToolCall {
                     id: format!("c{turn}"),
                     name: "bash".into(),
-                    arguments: json!({"command": "true"}),
+                    arguments: json!({"command": format!("true # {turn}")}),
                     signature: None,
                 }],
                 ..Default::default()

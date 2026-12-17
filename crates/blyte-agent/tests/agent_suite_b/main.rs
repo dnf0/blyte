@@ -13,5 +13,6 @@ mod test_research_reminder;
 mod test_research_stop_check;
 mod test_run;
 mod test_state;
+mod test_tool_cycle;
 mod test_tool_event_input;
 mod test_unseen_paths;

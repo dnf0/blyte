@@ -61,7 +61,7 @@ impl Provider for Busy {
             tool_calls: vec![ToolCall {
                 id: format!("c{call}"),
                 name: "bash".into(),
-                arguments: json!({"command": "true"}),
+                arguments: json!({"command": format!("true # {call}")}),
                 signature: None,
             }],
             ..Default::default()
