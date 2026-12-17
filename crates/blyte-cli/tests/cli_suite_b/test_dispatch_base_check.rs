@@ -12,7 +12,11 @@ use blyte_cli::passed_trees::{check_key, has_passed, now_secs, tree_of};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const HANDSHAKE_POLL: Duration = Duration::from_millis(20);
 
-const TOOL_CALL_BODY: &str = r#"{"id":"x","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"true\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}"#;
+fn tool_call_body(n: usize) -> String {
+    format!(
+        r#"{{"id":"x","object":"chat.completion","choices":[{{"index":0,"message":{{"role":"assistant","content":null,"tool_calls":[{{"id":"c{n}","type":"function","function":{{"name":"bash","arguments":"{{\"command\":\"true # {n}\"}}"}}}}]}},"finish_reason":"tool_calls"}}],"usage":{{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}}}"#
+    )
+}
 const COMMIT_CALL_BODY: &str = r#"{"id":"x","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo ok > change.txt && git add change.txt && git commit -m change --no-gpg-sign\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}"#;
 const DONE_BODY: &str = r#"{"id":"x","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}"#;
 
@@ -188,7 +192,7 @@ fn test_dispatch_failing_gate_stops_as_blocked_before_model() {
     let task_file = repo_dir.join("task.md");
     std::fs::write(&task_file, "Do something").unwrap();
 
-    let (port, _requests) = model_server_with(|_| TOOL_CALL_BODY.to_string());
+    let (port, _requests) = model_server_with(tool_call_body);
     let out = dispatch_command(repo_dir, home.path(), port)
         .args([
             "dispatch",
@@ -490,7 +494,7 @@ fn test_dispatch_failing_parallel_base_gate_blocks_and_cleans_up() {
             );
             release_gate(&release_for_server, &ack_for_server);
         }
-        TOOL_CALL_BODY.to_string()
+        tool_call_body(n)
     });
 
     let out = dispatch_command(repo_dir, home.path(), port)
@@ -560,7 +564,7 @@ fn test_dispatch_pending_base_check_stopped_without_orphan_process_and_removes_b
                 "base check never reached its gate step",
             );
         }
-        TOOL_CALL_BODY.to_string()
+        tool_call_body(n)
     });
 
     let out = dispatch_command(repo_dir, home.path(), port)

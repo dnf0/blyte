@@ -398,7 +398,7 @@ fn a_provider_error_is_reported_as_an_error_not_as_failed_work() {
 fn the_turn_budget_bounds_a_model_that_never_stops() {
     let d = tempfile::tempdir().unwrap();
     let script: Vec<_> = (0..500)
-        .map(|_| calls("bash", json!({"command": "true"})))
+        .map(|i| calls("bash", json!({"command": format!("echo {i}")})))
         .collect();
     let p = ScriptedProvider::new(script);
     let mut st = State::new("g", "true");

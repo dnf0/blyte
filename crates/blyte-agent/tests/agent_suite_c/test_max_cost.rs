@@ -16,7 +16,11 @@ struct StubShell;
 
 impl Shell for StubShell {
     fn exec(&self, command: &str, _cwd: &Path, _timeout: Duration) -> Result<Output, String> {
-        let exit_code = if command.trim() == "true" { 0 } else { 1 };
+        let exit_code = if command.trim().starts_with("true") {
+            0
+        } else {
+            1
+        };
         Ok(Output {
             stdout: String::new(),
             stderr: String::new(),
@@ -55,7 +59,7 @@ impl Provider for Spender {
             tool_calls: vec![ToolCall {
                 id: format!("c{n}"),
                 name: "bash".into(),
-                arguments: json!({"command": "true"}),
+                arguments: json!({"command": format!("true # {n}")}),
                 signature: None,
             }],
             usage: Usage {

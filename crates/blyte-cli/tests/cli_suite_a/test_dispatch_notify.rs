@@ -7,7 +7,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use blyte_cli::serve::TOKEN_HEADER;
 
-const TOOL_CALL_BODY: &str = r#"{"id":"x","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"true\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}"#;
+fn tool_call_body(n: usize) -> String {
+    format!(
+        r#"{{"id":"x","object":"chat.completion","choices":[{{"index":0,"message":{{"role":"assistant","content":null,"tool_calls":[{{"id":"c{n}","type":"function","function":{{"name":"bash","arguments":"{{\"command\":\"true # {n}\"}}"}}}}]}},"finish_reason":"tool_calls"}}],"usage":{{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}}}"#
+    )
+}
 const COMMIT_CALL_BODY: &str = r#"{"id":"x","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo ok > change.txt && git add change.txt && git commit -m change --no-gpg-sign\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}"#;
 const DONE_BODY: &str = r#"{"id":"x","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}"#;
 
@@ -399,7 +403,7 @@ fn a_blocked_run_tells_the_surface_too() {
     let task_file = repo_dir.join("task.md");
     std::fs::write(&task_file, "Do something").unwrap();
 
-    let (model_port, _requests) = model_server_with(|_| TOOL_CALL_BODY.to_string());
+    let (model_port, _requests) = model_server_with(tool_call_body);
     let out = dispatch_command(repo_dir, home.path(), model_port)
         .args([
             "dispatch",
